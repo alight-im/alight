@@ -10,7 +10,12 @@ let package = Package(
       linkerSettings: [.linkedLibrary("crypto", .when(platforms: [.linux]))]),
     .testTarget(
       name: "ExternalReferenceTests",
-      dependencies: [.product(name: "TRFS", package: "trfs"), "XrefCrypto"],
+      dependencies: [
+        .product(name: "TRFS", package: "trfs"),
+        .product(name: "TarwinNetFS", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"),
+        "XrefCrypto",
+      ],
       path: "Tests/ExternalReferenceTests")
   ]
 )

@@ -14,6 +14,36 @@ public struct SchedulerCPUEnvironment: Equatable, Sendable {
   }
 }
 
+/// Exact energy evidence for one wake demand on one placement class. The
+/// values come from the machine's normalized performance-state table when it
+/// has one: `machineCapacityPpb` is invariant work capacity in the machine-wide
+/// scale and `energyCost` is the model's cost at the least-energy state that
+/// meets the demand under the present thermal ceiling. An over-demand result
+/// names the greatest available capacity exactly as section 12.6's fallback
+/// requires. The scheduler does not invent missing evidence; when a CPU has
+/// no table the platform answers nil and its static capacity/energy summary
+/// remains the ranking evidence.
+public struct SchedulerWakeEnergyEvaluation: Equatable, Sendable {
+  public let meetsDemand: Bool
+  public let machineCapacityPpb: UInt32
+  public let energyCost: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(meetsDemand: Bool, machineCapacityPpb: UInt32, energyCost: UInt32) {
+    self.meetsDemand = meetsDemand
+    self.machineCapacityPpb = machineCapacityPpb
+    self.energyCost = energyCost
+  }
+
+  /// Whether the result is internally consistent for `demandPpb`. Invalid
+  /// evidence is refused rather than allowed to manufacture an energy-optimal
+  /// placement class.
+  @_semantics("tarwin.context.any")
+  public func isValid(forDemand demandPpb: UInt32) -> Bool {
+    machineCapacityPpb != 0 && meetsDemand == (machineCapacityPpb >= demandPpb)
+  }
+}
+
 /// A stable reference to one per-CPU scheduler heart and its fixed hardware
 /// placement properties. The referenced heart is per-CPU or otherwise pinned
 /// memory whose lifetime covers the coordinator. Unchecked sendability is
@@ -28,6 +58,12 @@ public struct SchedulerCPUReference<Machine: SchedulerMachine & ~Copyable>: @unc
   public let energy: UInt32
   public let efficiency: Bool
   public let isolatedSiblings: Bool
+  /// The exact energy-evaluation class the composition assigned at boot.
+  /// CPUs may share one value only when every input to their normalized
+  /// performance-state evaluation is equivalent, including table content and
+  /// their frequency cluster. Zero is the unrefined class used when no
+  /// energy evaluation is composed.
+  public let energyPlacementClass: UInt16
 
   // Invariant: Stores the pointer without dereferencing it. The composition
   // that builds the reference keeps the heart alive and serialized under its
@@ -36,7 +72,7 @@ public struct SchedulerCPUReference<Machine: SchedulerMachine & ~Copyable>: @unc
   public init(
     heart: UnsafeMutablePointer<SchedulerHeart<Machine>>, cluster: UInt32,
     features: UInt64, capacity: UInt32, energy: UInt32, efficiency: Bool,
-    isolatedSiblings: Bool
+    isolatedSiblings: Bool, energyPlacementClass: UInt16 = 0
   ) {
     unsafe self.heart = unsafe heart
     self.cluster = cluster
@@ -45,6 +81,7 @@ public struct SchedulerCPUReference<Machine: SchedulerMachine & ~Copyable>: @unc
     self.energy = energy
     self.efficiency = efficiency
     self.isolatedSiblings = isolatedSiblings
+    self.energyPlacementClass = energyPlacementClass
   }
 }
 
@@ -387,6 +424,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       let key = reference.features ^ (UInt64(reference.capacity) << 32)
         ^ UInt64(reference.energy) ^ (reference.efficiency ? 1 << 30 : 0)
         ^ (reference.isolatedSiblings ? 1 << 31 : 0)
+        ^ (UInt64(reference.energyPlacementClass) &* 0x9E37_79B9_7F4A_7C15)
       var probe = Int(mixedKernelThreadID(key) % 8_192)
       var found = classes
       while true {
@@ -504,6 +542,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   ) -> Bool {
     a.features == b.features && a.capacity == b.capacity && a.energy == b.energy
       && a.efficiency == b.efficiency && a.isolatedSiblings == b.isolatedSiblings
+      && a.energyPlacementClass == b.energyPlacementClass
   }
 
   /// Record a CPU going offline or coming back, so wake placement stops or
@@ -1028,6 +1067,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
     ledger: inout DeadlineClusterLedger, owedAt: UInt64 = .max,
+    energyEvaluation: ((Int, UInt32) -> SchedulerWakeEnergyEvaluation?)? = nil,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard let demand = workIntervalPlacementDemand(
@@ -1038,7 +1078,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       requiredFeatures: requiredFeatures,
       demand: demand, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
       entitled: entitled, environments: environments,
-      ledger: &ledger, owedAt: owedAt, migrateMachineFrame: migrateMachineFrame)
+      ledger: &ledger, owedAt: owedAt, energyEvaluation: energyEvaluation,
+      migrateMachineFrame: migrateMachineFrame)
   }
 
   /// What one wake asks of a candidate CPU; fixed for the whole selection.
@@ -1055,6 +1096,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     let entitled: Bool
     let migration: BootstrapCPU.Migration
     let relaxSiblingRule: Bool
+    /// Exact energy evaluation of one CPU for this wake's demand, or nil
+    /// when the machine has no normalized performance-state evidence there.
+    let energyEvaluation: ((Int, UInt32) -> SchedulerWakeEnergyEvaluation?)?
   }
 
   /// The part of section 12.6's ranking that is the same for every CPU of a
@@ -1099,6 +1143,17 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     let cpu = unsafe cpus[Int(slotCPU[slot])]
     guard cpu.features & query.requiredFeatures == query.requiredFeatures else { return nil }
     if hasEfficiencyCores, !cpu.efficiency, query.qos == SchedClass.background { return nil }
+    if let evaluation = query.energyEvaluation?(Int(slotCPU[slot]), query.demand) {
+      // A malformed evaluation is not evidence for a cheaper machine state;
+      // fail the class closed rather than silently falling back to static
+      // energy after the composition claimed exact performance tables.
+      guard evaluation.isValid(forDemand: query.demand) else { return nil }
+      return WakeTier(
+        meets: evaluation.meetsDemand,
+        capacity: evaluation.meetsDemand ? 0 : evaluation.machineCapacityPpb,
+        preferred: query.qos == SchedClass.utility && cpu.efficiency,
+        energy: evaluation.energyCost)
+    }
     let meets = cpu.capacity >= query.demand
     return WakeTier(
       meets: meets, capacity: meets ? 0 : cpu.capacity,
@@ -1270,6 +1325,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// the next-best legal CPU.
   /// `owedAt` is the instant the wake-up was owed when that is before `now`
   /// (a timer's deadline); the section 12.11 measures count from it.
+  /// `energyEvaluation` supplies exact normalized performance-state evidence
+  /// for one CPU representative and demand. It is called only for placement
+  /// classes the selection examines; nil keeps the boot capacity/energy
+  /// summary as that CPU's evidence.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime.
@@ -1282,6 +1341,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     demand: UInt32, jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
     ledger: inout DeadlineClusterLedger, owedAt: UInt64 = .max,
+    energyEvaluation: ((Int, UInt32) -> SchedulerWakeEnergyEvaluation?)? = nil,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard thread != 0, job != 0 else { return rejection(.invalidRequest) }
@@ -1312,7 +1372,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
         requiredFeatures: requiredFeatures, demand: demand,
         qos: migration.effectiveSchedulingClass, jobUsedPpb: jobUsedPpb,
         jobLimitPpb: jobLimitPpb, entitled: entitled, migration: migration,
-        relaxSiblingRule: false),
+        relaxSiblingRule: false, energyEvaluation: energyEvaluation),
       environments: environments, ledger: ledger)
     if chosen == nil {
       // Every core that could take the thread executes another job. Where
@@ -1325,7 +1385,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
           requiredFeatures: requiredFeatures, demand: demand,
           qos: migration.effectiveSchedulingClass, jobUsedPpb: jobUsedPpb,
           jobLimitPpb: jobLimitPpb, entitled: entitled, migration: migration,
-          relaxSiblingRule: true),
+          relaxSiblingRule: true, energyEvaluation: energyEvaluation),
         environments: environments, ledger: ledger)
     }
     guard let destination = chosen else { return rejection(.noEligibleCPU) }
@@ -1769,6 +1829,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
     ledger: inout DeadlineClusterLedger,
     placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
+    energyEvaluation: ((Int, UInt32) -> SchedulerWakeEnergyEvaluation?)? = nil,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerBalanceOutcome {
     guard cluster != .max, unsafe environments.count == cpus.count
@@ -1826,7 +1887,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
             requiredFeatures: threadPlacement.requiredFeatures, demand: threadPlacement.demand,
             qos: migration.effectiveSchedulingClass, jobUsedPpb: threadPlacement.jobUsedPpb,
             jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-            migration: migration, relaxSiblingRule: false),
+            migration: migration, relaxSiblingRule: false, energyEvaluation: energyEvaluation),
           firstSegment: firstSegment, endSegment: endSegment, sourceLoad: sourceLoad,
           environments: environments, ledger: ledger)
         else {
@@ -1883,6 +1944,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     ledger: inout DeadlineClusterLedger,
     threads storage: UnsafeMutableBufferPointer<UInt64>,
     placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
+    energyEvaluation: ((Int, UInt32) -> SchedulerWakeEnergyEvaluation?)? = nil,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool,
     didMigrate: (UInt64, Int, Int) -> Void
   ) -> SchedulerEvacuationOutcome {
@@ -1929,7 +1991,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
           demand: threadPlacement.demand,
           qos: recaptured.effectiveSchedulingClass, jobUsedPpb: threadPlacement.jobUsedPpb,
           jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-          migration: recaptured, relaxSiblingRule: false),
+          migration: recaptured, relaxSiblingRule: false, energyEvaluation: energyEvaluation),
         environments: environments, ledger: ledger)
       if chosen == nil {
         chosen = unsafe selectWakeDestination(
@@ -1939,7 +2001,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
             demand: threadPlacement.demand,
             qos: recaptured.effectiveSchedulingClass, jobUsedPpb: threadPlacement.jobUsedPpb,
             jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
-            migration: recaptured, relaxSiblingRule: true),
+            migration: recaptured, relaxSiblingRule: true, energyEvaluation: energyEvaluation),
           environments: environments, ledger: ledger)
       }
       guard let destination = chosen else {

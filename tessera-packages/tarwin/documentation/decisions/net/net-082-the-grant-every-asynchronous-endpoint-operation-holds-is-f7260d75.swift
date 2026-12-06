@@ -18,7 +18,7 @@ enum DecisionNET082TheGrantEveryAsynchronousEndpointOperationF7260D75 {
         Tarwin §21.2 carries endpoint operations through port rings, and the kernel profile (AC-008, NET-036) allows no class. The grant was already allocation-free mechanism but could not compile in the profile while its file named the hosted stream class; the conformance is a fact of the class, not of the grant, so it belongs beside the class.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the conformance in the grant's file (not expressible in the profile, and nothing is gained: the grant never uses the concrete type). Make the grant generic in spirit but duplicate it per payload kind (three copies of one ownership discipline). Typeerase the payload behind a class box (an allocation and a class per operation, against the profile).

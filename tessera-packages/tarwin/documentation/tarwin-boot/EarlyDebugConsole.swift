@@ -71,6 +71,37 @@ enum EarlyDebugConsoleDocumentation {
     wire-byte count, status and poll count. `drain` separately waits for the
     shift-register-empty bit within the same caller-supplied bound so shutdown or
     reset cannot silently truncate the last byte.
+
+    For memory-mapped UARTs `UART16550MemoryMappedRegisters` is the volatile
+    byte-access adapter over a window architecture code has already mapped with
+    device-memory attributes. It owns no mapping and merely applies the board's
+    register stride. x64 port access remains architecture-specific because the
+    port I/O instructions and their authority are not portable memory evidence.
+    """#)
+
+    DocText("ACPI hardware selection").docHeading(1).tocID("acpi-spcr")
+    DocText(#"""
+    On an ACPI boot the SPCR table is hardware-selection evidence, not console
+    authority. `admitACPISerial16550Console` walks the checksum-valid RSDP and
+    XSDT chain, admits at most one SPCR and validates the revision 2 through 4
+    table encoding before naming a full 16550 register window. Redirection
+    disabled and valid tables for another UART interface are negative machine
+    evidence rather than malformation. Flow-control requirements are exact
+    unsupported evidence because the bounded early transmitter does not implement
+    DCD, RTS/CTS or XON/XOFF.
+
+    The positive artifact is deliberately small: system-memory or system-I/O
+    space, the base address, baud-rate evidence and an optional UART clock. It
+    neither maps memory nor claims ports. Early-boot composition binds the
+    complete checksum-covered RSDP and XSDT plus any SPCR against the immutable
+    handoff memory map before recording even the negative answer, because deciding
+    that no console exists is still a decision about the machine. A memory-mapped
+    positive answer also proves its eight-byte register window outside allocator-
+    owned memory; absence from the map is sufficient for an MMIO hole, while a
+    system-I/O window has no memory-map extent. Architecture
+    composition must join this firmware hardware evidence with the separate
+    noncopyable debug-image token before it creates the UART register access and
+    starts the transport.
     """#)
   }
 }

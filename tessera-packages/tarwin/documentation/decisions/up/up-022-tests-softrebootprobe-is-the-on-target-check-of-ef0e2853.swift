@@ -12,7 +12,7 @@ enum DecisionUP022TestsSoftrebootprobeIsTheOnTargetEF0E2853 {
         `tests/SoftRebootProbe` is the on-target check of §29.3: on QEMU's reference machine for each ISA a kernel image running with translation on and a second processor started performs `softReboot` with a platform that does every step on the machine, and the kernel inside the boot set checks its entry with TarwinBoot's readers (`readHandoff`, the per-ISA entry-state validators, the event-log replay of PCR 12), the consumed slot try, the held second processor and the three-second target. The TPM and slot variable are models kept in machine memory, the boot set is a probe container rather than the §6.3 signed archive, the authority is a harness double, there are no devices to quiesce and the interval ends when the new kernel has accepted the handoff.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §34.1 requires soft reboot to be exercised; step 4 cannot be shown on a host. The limits are stated so the probe is not read as hardware acceptance.

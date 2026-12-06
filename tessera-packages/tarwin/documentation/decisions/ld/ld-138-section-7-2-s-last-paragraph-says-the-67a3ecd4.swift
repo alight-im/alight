@@ -18,7 +18,7 @@ enum DecisionLD138Section72SLastParagraph67A3ECD4 {
         An instance is destroyed by its last unload already (LD-136), so an entry kept after it would name storage with nothing verified in it; evicting with the last hold keeps one lifetime. Reserving the attachment under the cache's lock makes a load unable to fail for want of one after the instance was found, and keeps the per-load cost independent of the instances cached (benchmark `ImageInstanceCacheBenchmarks`).
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Specification references").docHeading(1).tocID("specification-references")
 
         DocText(#"""
         Section 7.2 names the cache and its key (train) but no operation, lifetime or capacity behaviour.

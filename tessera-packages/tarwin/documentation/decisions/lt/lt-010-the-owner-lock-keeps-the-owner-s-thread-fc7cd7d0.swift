@@ -12,7 +12,7 @@ enum DecisionLT010TheOwnerLockKeepsTheOwnerFC7CD7D0 {
         The owner lock keeps the owner's thread id in bits 0–30 and the waiters flag in bit 31 (SY-003), takes and releases the word with no system call when uncontended, refuses re-entry by the owner and release by a non-owner with BadState, and after sleeping takes the word with the waiters flag kept.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §15.2 priority inheritance needs the owner readable from the word; keeping the flag after a sleep is what guarantees the next sleeper is woken by this owner's release.

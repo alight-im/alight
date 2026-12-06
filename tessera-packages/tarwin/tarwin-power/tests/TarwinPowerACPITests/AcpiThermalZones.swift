@@ -368,8 +368,9 @@ final class AcpiThermalEventTests: XCTestCase {
     }
   }
 
-  /// Notify 0x82 is meaningful firmware evidence even though Tarwin's zone
-  /// registry does not own cooling-device associations.
+  /// Notify 0x82 and 0x83 are meaningful firmware evidence even though
+  /// Tarwin's zone registry does not own cooling-device or relationship
+  /// attachments.
   func testDeviceAssociationNotifyIsRoutedWithoutMutatingThermalInput() throws {
     var acpi = loaded(x64Table)
     let decoded = try read(&acpi).get()
@@ -389,6 +390,11 @@ final class AcpiThermalEventTests: XCTestCase {
             &acpi, node: decoded[1].zone.node, value: 0x82, zones: &zones,
             trips: scratch, margins: margins, now: 11),
           .deviceAssociationsChanged(zone: zone))
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: decoded[1].zone.node, value: 0x83, zones: &zones,
+            trips: scratch, margins: margins, now: 12),
+          .thermalRelationshipsChanged(zone: zone))
         XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 30_050)
       }
     }

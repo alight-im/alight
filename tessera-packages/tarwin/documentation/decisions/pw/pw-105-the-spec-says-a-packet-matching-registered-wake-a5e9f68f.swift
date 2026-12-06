@@ -12,7 +12,7 @@ enum DecisionPW105TheSpecSaysAPacketMatchingA5E9F68F {
         The spec says a packet "matching registered wake patterns" is a wake source and does not say who matches it. A device that matches in hardware raises its wake interrupt. For a device that cannot, the kernel matches on its receive path: `WakeSourceRegistry` keeps the network patterns of each device in an intrusive chain under a device hash bucket (caller-pinned, a power of two, as the owner buckets are), and `matchPacket(device:token:…)` reads that chain only. The chain is ordered newest first and the first armed match is the wake's attribution; only patterns armed for the sleep whose token is given match, so a disabled, deselected or not yet armed pattern cannot wake the machine.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         Tarwin §26.2; AGENTS.md "Performance comes first"

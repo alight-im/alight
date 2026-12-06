@@ -233,3 +233,99 @@ public struct ProbeLifecycleProvider<Wrapped: CallProvider, M: ProbeCallMachine>
     return result
   }
 }
+
+/// The pinned probe half of a kernel's system-call composition. The object
+/// owns no storage: `probes` is the boot-pinned space and every value returned
+/// here is a per-thread adapter over it. Its purpose is to make the complete
+/// production ordering constructible as one operation rather than folklore:
+/// the base machine is first adapted for Probe destruction, `Probe.attach` is
+/// decoded against that exact machine and this exact probe space, the attach
+/// provider is routed beside the kernel's other providers without type
+/// erasure, and lifecycle settlement wraps the routed provider.
+///
+/// The composition allocates nothing at attach, dispatch or close time. A
+/// call owned by neither side is still the wrapped router's refusal, while a
+/// duplicated implementation is hidden by `CallProviderRouter` as a
+/// composition error instead of being routed arbitrarily.
+@safe
+public struct ProbeKernelIntegration {
+  /// The pinned kernel-wide probe space. It must belong to the same object
+  /// space and resource directory as every call context composed here.
+  public let probes: UnsafePointer<KernelProbeSpace>
+
+  /// `probes` is pinned for the kernel's life and outlives every machine,
+  /// provider and maintenance value constructed from this integration.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(probes: UnsafePointer<KernelProbeSpace>) {
+    unsafe self.probes = probes
+  }
+
+  /// Adapt `base` once for Probe object destruction. This is the machine
+  /// that both the attach context and lifecycle maintenance must share.
+  public func machine<Base: ProbeCallMachine>(
+    base: Base
+  ) -> ProbeKernelMachine<Base> {
+    unsafe ProbeKernelMachine(base: base, probes: probes)
+  }
+
+  /// The timer or idle-CPU maintenance adapter for this probe space.
+  public func maintenance<M: ProbeCallMachine>(
+    machine: M
+  ) -> ProbeKernelMaintenance<M> {
+    unsafe ProbeKernelMaintenance(machine: machine, probes: probes)
+  }
+
+  /// Wrap an already routed provider in post-call probe settlement. Use
+  /// `callProvider` for the complete production chain; this lower-level
+  /// adapter remains public for kernels whose provider routing has a shape
+  /// the fixed-size router cannot express.
+  public func lifecycleProvider<Wrapped: CallProvider, M: ProbeCallMachine>(
+    wrapped: Wrapped, machine: M
+  ) -> ProbeLifecycleProvider<Wrapped, M> {
+    unsafe ProbeLifecycleProvider(wrapped: wrapped, machine: machine, probes: probes)
+  }
+
+  /// Construct the `Probe.attach` provider against this integration's probe
+  /// space. `calls` must use the machine generation of the same kernel and
+  /// calling thread; the type carries that requirement rather than a second
+  /// independent probe-space argument.
+  public func attachProvider<M: ProbeCallMachine>(
+    calls: KernelCallContext<M>
+  ) -> ProbeAttachCalls<KernelProbeContext<M>> {
+    let context = unsafe KernelProbeContext(calls: calls, space: probes)
+    return ProbeAttachCalls(context: context)
+  }
+
+  /// Construct the complete per-thread system-call surface for probes.
+  /// `context` receives the exact Probe-aware machine after it is created,
+  /// builds that thread's native call context with it, and returns the
+  /// context together with the provider chain that handles the kernel's
+  /// other calls. The returned provider routes `Probe.attach` beside that
+  /// chain and runs settle/reclaim after every invocation, including an
+  /// attach, a close that destroys the Probe object and unrelated calls.
+  ///
+  /// The closure is composition-time wiring, not a run-time callback held by
+  /// the provider. It lets the compiler tie the machine inside
+  /// `KernelProbeContext` to the machine used for destruction and settlement
+  /// instead of relying on two separately constructed copies agreeing by
+  /// convention.
+  public func callProvider<Base: ProbeCallMachine, Wrapped: CallProvider>(
+    base: Base,
+    context: (ProbeKernelMachine<Base>) -> (
+      KernelCallContext<ProbeKernelMachine<Base>>, Wrapped
+    )
+  ) -> ProbeLifecycleProvider<
+    CallProviderRouter<
+      ProbeAttachCalls<KernelProbeContext<ProbeKernelMachine<Base>>>, Wrapped
+    >,
+    ProbeKernelMachine<Base>
+  > {
+    let machine = self.machine(base: base)
+    let composed = context(machine)
+    let attach: ProbeAttachCalls<KernelProbeContext<ProbeKernelMachine<Base>>> =
+      attachProvider(calls: composed.0)
+    let routed = CallProviderRouter(first: attach, second: composed.1)
+    return lifecycleProvider(wrapped: routed, machine: machine)
+  }
+}

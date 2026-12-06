@@ -19,8 +19,10 @@ rule 1: compiled with strict memory safety.
   Retention lives in a caller-pinned fixed hash directory: one slot per
   simultaneous unresolved operation port, buckets at least as many as slots
   so a full directory cannot collapse into lookups proportional to
-  outstanding operations, and construction refuses a narrower table. The
-  adapter allocates nothing and stores no ring or packet data of its own.
+  outstanding operations, and construction refuses a narrower table. A
+  capacity refusal fails closed and leaves sticky `didOverflow` evidence that
+  later slot reuse cannot erase. The adapter allocates nothing and stores no
+  ring or packet data of its own.
 - `withLockedPort` revisits only a retained object. Ports whose reservation
   was never made, or whose last reference has already gone, are absent
   rather than silently resolved by KOID again: close must not resurrect
@@ -38,6 +40,21 @@ rule 1: compiled with strict memory safety.
   data cannot become permanent backpressure or scheduler truth. Each drain
   is an explicit budgeted turn and costs the records it transfers, never a
   scan of queues or operation history.
+- `BlockKernelControlRing` binds an authenticated `BlockControlSession` to
+  the consumer endpoint constructed from the same control mapping. Initial
+  versus replacement registration, health ordering and bounded hostile-record
+  consumption remain the portable session's semantics; the kernel binding
+  removes the wrong-endpoint call-site failure and carries polling mode and
+  cursor-fatal evidence with the driver instance whose connection it is.
+- `BlockKernelRingSet` is the fixed multi-queue attachment over one pinned
+  pair per hardware queue. It validates hardware-position bindings at
+  construction, keeps persistent round-robin lane cursors and gives every
+  publication or completion turn explicit lane, per-lane-record and
+  total-record budgets. A full, idle or payload-blocked lane does not starve
+  the others; endpoint corruption reports the exact lane and stops because
+  the shared memory of that driver instance is no longer interpretable. The
+  set copies no endpoint, stores no operation history and never scans the
+  scheduler slab.
 - `BlockKernelPortSpace` is the object-space boundary. `KernelPortSpace`
   satisfies it with the production lookups: open-port resolution under the
   port lock, retained-port revisits running the completion queue beneath
@@ -60,10 +77,11 @@ rule 1: compiled with strict memory safety.
 Run filtered package tests on the host. `PortSpaceTests` covers the
 retention directory against a real object header and completion port:
 rejection of a bucket table narrower than the slot count, outstanding work
-surviving port close while new work is refused, capacity failing closed and
-reuse never dropping the wrong reference, exact-object completion and wake
-routing, and close finishing without a packet while releasing the exact
-object. The integration tests compose the production provider with
+surviving port close while new work is refused, capacity failing closed with
+sticky overflow evidence and reuse never dropping the wrong reference,
+exact-object completion and wake routing, and close finishing without a
+packet while releasing the exact object. The integration tests compose the
+production provider with
 `BlockQosSubmission.stamped`, a real IPC ring and the port-backed
 scheduler: the authenticated ceiling is the class on the published wire
 request, owner cancellation selects exactly the mediated operation whose
@@ -79,9 +97,22 @@ rejected before a valid completion retires exactly its operation, duplicate
 completion evidence retires nothing, port-backed completion acceptance still
 leaves buffer retirement and the port packet to terminal release, and
 completion-drain cost per record does not grow when the live-operation slab
-grows from 256 to 1,024 slots. `CallMachineTests` composes
-`BlockKernelPortCallMachine` with a real kernel object space, a real object
-wait table and real object headers: a readiness publication readies exactly
+grows from 256 to 1,024 slots. `RingFanoutTests` composes two real ring
+mappings as one two-queue attachment: a one-lane publication budget visits
+the persistent round-robin lane rather than every endpoint, a one-record
+per-lane bound stops a busy lane from taking a whole multi-queue turn, an
+unresolved payload on one lane still lets the other publish, completion
+fanout consumes hostile wrong-operation evidence without retiring it before
+the exact record, and a pair bound to the wrong hardware position cannot
+construct the attachment. `ControlRingTests` composes the authenticated
+control binding with real ring memory and the fixed control directory:
+registration then health is admitted in order through the bound consumer,
+a one-record budget preserves the second record for the next turn, polling
+mode follows the endpoint, and a producer cursor outside A.4 bounds is
+terminal evidence without admitting registration state. `CallMachineTests`
+composes `BlockKernelPortCallMachine` with a real kernel object space, a
+real object wait table and real object headers: a readiness publication
+readies exactly
 the `Object.wait` sleepers whose armed mask intersects the object's signal
 word and hands the exact object to observer delivery, ring traffic reaches
 the port machine's event hook without waking or signalling, and

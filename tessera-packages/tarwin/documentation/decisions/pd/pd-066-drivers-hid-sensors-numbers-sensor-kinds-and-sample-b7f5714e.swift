@@ -12,7 +12,7 @@ enum DecisionPD066DriversHidSensorsNumbersSensorKindsB7F5714E {
         `drivers/hid-sensors` numbers sensor kinds and sample formats as LibTessera 16.2 does (`SensorKind`, `SensorSampleFormat`). LibTessera gives no units; samples are single-precision values in m/s² (accelerometer, gravity), rad/s (gyroscope), µT (magnetometer), hPa (barometer), lux, cm (proximity), °C, percent, and a unit quaternion x, y, z, w (rotation vector). A presence-only proximity sensor reports 0 when something is near and 1 (its declared maximum) otherwise. One numbering from driver to application; SI-derived units the service can pass through. Changing a unit changes `Layout.swift`'s `Quantity.factor` only.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md 13.3 names the kinds and says samples are timestamped; neither it nor LibTessera 16.2 fixes units or a driver-side numbering.

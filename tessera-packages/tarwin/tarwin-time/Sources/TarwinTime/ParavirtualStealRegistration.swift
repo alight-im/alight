@@ -153,6 +153,15 @@ public enum Rv64StealTimeRegistrationOutcome: Equatable, Sendable {
   case refused(UInt64)
 }
 
+/// The outcome of executing an already validated STA encoding. Validation
+/// outcomes cannot occur here by construction, so callers composing their own
+/// memory lifetime do not have to handle impossible cases or mistake them for
+/// host evidence.
+public enum Rv64StealTimeExecutionOutcome: Equatable, Sendable {
+  case completed
+  case refused(UInt64)
+}
+
 public enum Rv64StealTimeRegistration {
   /// Validate and encode registration of one hart's 64-byte record. Positive
   /// steal-time evidence is required. The record must be naturally 64-byte
@@ -178,6 +187,19 @@ public enum Rv64StealTimeRegistration {
       a7: ParavirtualGuestABI.sbiStealTime, a6: 0, a0: .max, a1: .max, a2: 0)
   }
 
+  /// Execute an already validated registration encoding through the caller's
+  /// ECALL wrapper. This separation lets a composition finish all memory and
+  /// CPU-shape validation before the one architectural mutation while still
+  /// preserving the exact operands and nonzero completion evidence here.
+  @_semantics("tarwin.context.any")
+  public static func invoke(
+    _ call: Rv64StealTimeRegistrationCall,
+    ecall: (UInt64, UInt64, UInt64, UInt64, UInt64) -> (UInt64, UInt64)
+  ) -> Rv64StealTimeExecutionOutcome {
+    let result = ecall(call.a7, call.a6, call.a0, call.a1, call.a2)
+    return result.0 == 0 ? .completed : .refused(result.0)
+  }
+
   /// Register one hart's record through the caller's ECALL wrapper. At most
   /// one call is made; invalid placement or absent detection evidence makes
   /// none. The closure receives the exact extension, function, address and
@@ -191,7 +213,9 @@ public enum Rv64StealTimeRegistration {
     guard let call = encoding(
       address: address, physicalBits: physicalBits, hypervisor: hypervisor)
     else { return .invalidPlacement }
-    let result = ecall(call.a7, call.a6, call.a0, call.a1, call.a2)
-    return result.0 == 0 ? .completed : .refused(result.0)
+    switch invoke(call, ecall: ecall) {
+    case .completed: return .completed
+    case .refused(let error): return .refused(error)
+    }
   }
 }

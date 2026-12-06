@@ -100,6 +100,24 @@ import Testing
     #expect(completed == .completed)
   }
 
+  @Test func prevalidatedExecutionPreservesOnlyHostCompletionEvidence() throws {
+    let call = try #require(
+      Rv64StealTimeRegistration.encoding(
+        address: 0x8000_1000, physicalBits: 41, hypervisor: stealHost))
+    var invocations = 0
+    let completed = Rv64StealTimeRegistration.invoke(call) { a7, a6, a0, a1, a2 in
+      invocations += 1
+      #expect((a7, a6, a0, a1, a2) == (call.a7, call.a6, call.a0, call.a1, call.a2))
+      return (0, 0)
+    }
+    #expect(completed == .completed)
+    #expect(invocations == 1)
+
+    let denied = UInt64(bitPattern: -4)
+    let refused = Rv64StealTimeRegistration.invoke(call) { _, _, _, _, _ in (denied, 0) }
+    #expect(refused == .refused(denied))
+  }
+
   @Test func disableEncodingIsTheWideAllOnesContract() {
     let disable = Rv64StealTimeRegistration.disableEncoding()
     let decoded = hostDecodes(disable.a7, disable.a6, disable.a0, disable.a1, disable.a2, physicalBits: 41)

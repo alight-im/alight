@@ -61,6 +61,10 @@ public enum AcpiThermalNotifyOutcome: Equatable, Sendable {
   /// Tarwin's zone registry deliberately does not keep those associations;
   /// the outcome lets a composition that uses them re-read its own tables.
   case deviceAssociationsChanged(zone: UInt64)
+  /// Notify 0x83: `_TRT` or `_ART` thermal relationship evidence changed.
+  /// The zone registry owns temperatures and thresholds, not fan or device
+  /// relationships, so the composition must re-read that evidence itself.
+  case thermalRelationshipsChanged(zone: UInt64)
 }
 
 /// The fixed dispatch table from ACPI thermal-zone namespace nodes to their
@@ -227,8 +231,9 @@ public struct AcpiThermalEventTable: ~Copyable {
   ///
   /// Notify 0x80 records the replacement `_TMP`. Notify 0x81 re-reads the
   /// trip table into `trips` and derives replacement thresholds with the
-  /// same margins used at boot. Notify 0x82 is reported without changing the
-  /// zone because cooling-device associations are outside the zone registry.
+  /// same margins used at boot. Notify 0x82 and 0x83 are reported without
+  /// changing the zone because cooling-device associations and relationship
+  /// tables are outside the zone registry.
   /// When an event says input changed but its replacement evidence cannot be
   /// trusted, the previous sample is invalidated instead of left fresh
   /// forever on an event-driven channel.
@@ -268,6 +273,8 @@ public struct AcpiThermalEventTable: ~Copyable {
       }
     case 0x82:
       return .deviceAssociationsChanged(zone: binding.zone)
+    case 0x83:
+      return .thermalRelationshipsChanged(zone: binding.zone)
     default:
       return .unsupportedNotify(value)
     }

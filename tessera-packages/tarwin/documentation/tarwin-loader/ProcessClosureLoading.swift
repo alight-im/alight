@@ -36,11 +36,15 @@ enum TarwinProcessClosureLoadingGuide {
         """#)
 
         DocText(#"""
-        `ProcessImageSet.adoptInstalledClosure` is intentionally narrow. It does not open files, draw placements, map memory or close image holds; those are the batch installer's ownership operations. It validates the parallel closure arrays and the planned order, refuses reused steps that carry installation evidence, checks exact module-handle identity, stages registrations and commits entries only as one atomic publication step. A refusal withdraws the registrations made by that edge and commits no entry, while the caller remains responsible for rolling back the memory batch and its module bindings.
+        `ProcessImageSet.adoptInstalledClosure` is intentionally narrow. It does not open files, draw placements, map memory or close image holds; those are the batch installer's ownership operations. It validates the parallel closure arrays and the planned order, refuses reused steps that carry installation evidence, checks exact module-handle identity, stages registrations and commits entries only as one atomic publication step. A refusal withdraws the registrations made by that edge and commits no entry.
         """#)
 
         DocText(#"""
-        This separation is what keeps failure domains explicit. The memory installer knows how to unmap and return cache holds. The process set knows what counts as visible to trap handling, unwinding, initializer ordering and eventual unload. Neither side is allowed to infer the other's proof merely because its own operation succeeded.
+        `ProcessImageMemoryInstaller.installAndAdoptLinkClosure` is the production composition edge over those two narrow operations. It proves that the module-record witness is the exact backing of the process's own module table, fills publication record scratch from the validated immutable image evidence, runs the memory batch against that table and then adopts it. If adoption refuses, the composition itself removes the installed images newest first, restores the pre-batch static-TLS layout (including a surplus the unfinished initial load newly reserved), withdraws the eager bindings in reverse dependency order and closes every opened image before returning the publication refusal. On success it clears the caller's module-handle copies because ownership of those live bindings has moved into process entries.
+        """#)
+
+        DocText(#"""
+        This separation is what keeps failure domains explicit. The memory installer knows how to unmap and return cache holds. The process set knows what counts as visible to trap handling, unwinding, initializer ordering and eventual unload. The composition does not merge those proofs or let one side assume the other succeeded; it sequences their exact evidence and owns only the rollback path between them.
         """#)
 
         DocText("Initializer visibility").docHeading(1).tocID("initializers")

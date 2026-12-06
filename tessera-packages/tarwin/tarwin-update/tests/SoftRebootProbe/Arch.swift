@@ -79,16 +79,18 @@ func busyWait(nanoseconds wait: UInt64) {
   ) -> Bool {
     // In addition to the architectural entry state, the security state the
     // old kernel owned must be neutral: SCTLR_EL2's BTI and pointer-
-    // authentication enables, PAN, every PAC key word and both GCS controls
-    // where implemented (the boot code records zeroes when it is not).
+    // authentication enables, composition BT0/EPAN and MTE controls, PAN,
+    // TCO, every PAC key word, inherited stack-pointer state and both GCS
+    // controls where implemented (the boot code records zeroes when they are not).
     return aarch64KernelEntryStateValid(
       evidence: AArch64KernelEntryEvidence(
         currentEL: probe_evidence(0), sctlrEL2: probe_evidence(1), daif: probe_evidence(2),
         x0: probe_evidence(3), tbibPhysical: block),
       loadedImageExtents: images, cacheCleanToPointOfCoherency: readsBack)
       && SoftRebootTrampolineEntryControl.aarch64Neutral(
-        sctlrEL2: probe_evidence(1), pan: probe_evidence(7), gcscrEL2: probe_evidence(5),
-        gcscre0EL1: probe_evidence(6))
+        sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
+        gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
+      && probe_evidence(20) == 0
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),
@@ -204,8 +206,9 @@ func busyWait(nanoseconds wait: UInt64) {
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
-      // CET, the supervisor access protections, PCIDE and PGE are the
-      // security and translation-caching state the trampoline clears.
+      // CET, the protection-key and supervisor access controls, PCIDE and
+      // PGE are the security and translation-caching state the trampoline
+      // clears.
       && SoftRebootTrampolineEntryControl.x64Neutral(cr4: probe_evidence(3))
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

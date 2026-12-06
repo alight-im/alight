@@ -18,7 +18,7 @@ enum DecisionNET081AReceiveOperationSSnapshotOf34D7C3F9 {
         Tarwin §21.2 requires receives to fill buffers registered in advance without copying, and the kernel profile (AC-008, NET-036) allows no array. The scatter held its spans in a Swift array, so every receive operation allocated one at submission; the mapped-address helpers and the record writer took and returned arrays on the same path. Exact capacity is sufficient because a submission's vectors are fixed when the kernel validates them.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the array (not expressible in the profile). Copy the spans into one contiguous pinned region (a second copy of every byte, against §21.2). Cap the vectors and hold them inline (the cap is the caller's limit, not the structure's, and inline storage would multiply it by every operation). Leave the cursor in storage (copies of the handle would share one fill position, which the receive paths do not mean: each completion fills the spans once, independently of any other reader).

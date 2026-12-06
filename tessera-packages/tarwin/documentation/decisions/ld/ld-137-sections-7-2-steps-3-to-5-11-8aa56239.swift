@@ -18,7 +18,7 @@ enum DecisionLD137Sections72Steps3To8AA56239 {
         One order, so no caller can map an image under protections other than the ones its signed bytes give, bind it for an address the process does not have, or leave a process with an image but no entitlement record (or the reverse). Planning twice instead of sharing one buffer keeps the plan `loadProcess` reads apart from the buffers the installer writes.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Specification references").docHeading(1).tocID("specification-references")
 
         DocText(#"""
         Sections 7.2, 11.2 and 25.4 give the steps; the spec is silent on their order over memory objects and on partial failure.

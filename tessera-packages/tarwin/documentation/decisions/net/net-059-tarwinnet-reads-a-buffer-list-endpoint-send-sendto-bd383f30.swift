@@ -18,7 +18,7 @@ enum DecisionNET059TarwinnetReadsABufferListEndpointBD383F30 {
         Tarwin.md gives the list no layout; LibTessera encodes 16 and `TarwinKernelCalls.EndpointIoCalls` admits `count * 16` bytes at entry, so the stack read past what the entry check had validated and with the wrong stride: a list of more than one buffer was refused or misread (`spec-audit.md` section 31, 'Disagreement between two kernel readers of a buffer list'). The kernel is Swift (TW-023) and a kernel word is 64 bits; there is no 16-byte `UNumber` to carry.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keeping 24 and changing the entry check and LibTessera: three readers changed for a width no caller has. Accepting both strides by inspecting the bytes: a list is then ambiguous whenever the third word of an entry is zero.

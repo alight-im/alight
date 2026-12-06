@@ -12,7 +12,7 @@ enum DecisionPW052DevicesleepdriverMeasuresTheDevicePhaseOfC26FE129 {
         `DeviceSleepDriver` measures the device phase of each transition on the Boot clock: from the first suspend request to the last device's answer, and from the first resume request to the last device running, each as the latest and the longest value (`DeviceSleepTimes`).
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md section 16.3 bounds both at 300 ms on reference devices; without a measurement at the place the requests are made the bound cannot be checked there.

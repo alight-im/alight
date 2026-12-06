@@ -722,9 +722,11 @@ final class SchedulerPerformanceTests: XCTestCase {
   /// discovery path while leaving queue state unchanged.
   func testPeriodicClusterBalanceBenchmarkWithSmallClusterInLargeMachine() {
     let cpuCount = 1_024
-    let fixture = SMPFixture((0..<cpuCount).map {
-      SMPTopology(cluster: $0 < 2 ? 0 : UInt32($0 - 1), energy: UInt32($0 + 1))
-    })
+    let topology: [SMPTopology] = (0..<cpuCount).map { cpu in
+      let cluster: UInt32 = cpu < 2 ? 0 : UInt32(cpu - 1)
+      return SMPTopology(cluster: cluster, energy: UInt32(cpu + 1))
+    }
+    let fixture = SMPFixture(topology)
     XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
     XCTAssertTrue(fixture.heart(0).pointee.create(id: 2, qos: SchedClass.normal))
     XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
@@ -765,9 +767,11 @@ final class SchedulerPerformanceTests: XCTestCase {
   /// cluster remaining nil is the behavioral half of that boundary.
   func testMeasuredClusterUtilizationBenchmarkWithSmallClusterInLargeMachine() {
     let cpuCount = 1_024
-    let fixture = SMPFixture((0..<cpuCount).map {
-      SMPTopology(cluster: $0 < 2 ? 0 : UInt32($0 - 1), energy: UInt32($0 + 1))
-    })
+    let topology: [SMPTopology] = (0..<cpuCount).map { cpu in
+      let cluster: UInt32 = cpu < 2 ? 0 : UInt32(cpu - 1)
+      return SMPTopology(cluster: cluster, energy: UInt32(cpu + 1))
+    }
+    let fixture = SMPFixture(topology)
     for cpu in 0..<cpuCount {
       XCTAssertTrue(fixture.heart(cpu).pointee.create(
         id: UInt64(cpu + 1), qos: SchedClass.normal))

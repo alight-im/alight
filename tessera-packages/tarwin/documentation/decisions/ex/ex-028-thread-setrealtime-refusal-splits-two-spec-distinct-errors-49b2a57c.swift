@@ -12,7 +12,7 @@ enum DecisionEX028ThreadSetrealtimeRefusalSplitsTwoSpec49B2A57C {
         `Thread.setRealtime` refusal splits two spec distinct errors: policy refusal (qos over the job cap, AccessDenied 4) and a missing tessera.thread.realtime entitlement (NotEntitled 5). The boundary outcome enum carries them separately.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         The spec lists NotEntitled among the realtime errors and the §4 enum gives it its own code; an earlier lumped "denied" outcome collapsed both into AccessDenied.

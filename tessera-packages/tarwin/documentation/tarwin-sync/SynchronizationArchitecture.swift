@@ -51,6 +51,10 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        `KernelCondition` composes the wait queue with the sleeping mutex rather than adding a second kind of sleeper storage. A wait validates mutex ownership, inserts into the fixed FIFO queue before releasing the mutex, parks and then reacquires through ordinary mutex admission. Signal and broadcast validate the producer's ownership of the same mutex. That ordering is the condition-variable linearization: a producer cannot publish the condition and miss a waiter hidden in the release gap, while timeout and cancellation still resolve inside the wait primitive after the machine resumes. Full outcomes distinguish a resolved wait with the mutex reacquired from a resolved wait whose reacquisition failed, because those are different ownership states and must never be collapsed.
+        """#)
+
+        DocText(#"""
         `KernelOnce` covers exactly-once initialization at the same boundary. It selects one executor without running arbitrary initialization inside the primitive, queues later callers in fixed FIFO storage and makes successful completion permanent. A retryable uncommitted attempt can hand executor duty to the oldest waiter rather than thundering every waiter back into admission. Completion and execution grants are distinct evidence and remain occupied until the owner or a losing timeout consumes them; the blocking adapter therefore knows whether it must initialize or merely observe completion even when scheduler timeout and primitive grant race.
         """#)
 

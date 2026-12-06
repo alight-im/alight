@@ -150,6 +150,45 @@ final class SMPPeriodicBalanceTests: XCTestCase {
     guard case .migrated(9, 2_777, idle, _) = outcome else { return XCTFail("\(outcome)") }
   }
 
+
+  func testBalanceUsesExactEnergyCapacityBeforeCost() {
+    let topology = (0..<3).map {
+      var cpu = SMPTopology(cluster: 0, capacity: 1_000_000_000, energy: 8)
+      cpu.energyPlacementClass = UInt16($0 + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 100, qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(0).pointee.wake(100, now: 0))
+    _ = fixture.heart(0).pointee.dispatch(now: 1)
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(0).pointee.wake(9, now: 2))
+    let environments = fixture.environments()
+    let outcome = withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          coordinator.balanceCluster(
+            0, now: 10, environments: environmentBuffer, ledger: &ledger,
+            placement: { _, _ in
+              SchedulerThreadPlacement(
+                job: 7, requiredFeatures: 0, demand: 750_000_000,
+                jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+            },
+            energyEvaluation: { cpu, demand in
+              XCTAssertEqual(demand, 750_000_000)
+              return cpu == 2
+                ? SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 100)
+                : SchedulerWakeEnergyEvaluation(
+                  meetsDemand: false, machineCapacityPpb: 500_000_000, energyCost: 1)
+            },
+            migrateMachineFrame: { _, _, _ in true })
+        }
+      }
+    }
+    guard case .migrated(9, 0, 2, _) = outcome else { return XCTFail("\(outcome)") }
+  }
+
   func testBalanceLeavesAnEvenClusterAlone() {
     let fixture = SMPFixture((0..<6).map { _ in SMPTopology(cluster: 0, energy: 1) })
     var id: UInt64 = 0

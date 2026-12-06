@@ -12,7 +12,7 @@ enum DecisionPR047TheConformanceGuestSNativeProbesD0353E54 {
         The conformance guest's native Probes cases use probes of their own (`conformance/guest/probes/`), not the compiler's test fixtures, so each case's source says exactly what the case checks: `tally.swift` (a scheduler probe over one map of each kind), `guard.swift` (a packet filter that reads the packet), `route.swift` (a packet filter giving each of the four verdicts from its lanes), `deliver.swift` (an endpoint filter) and `record.swift`, compiled once per observing hook with that hook's lane count so the verifier proves each hook's context bound separately. `build.sh` builds `tarwin-probe-build` for the host, compiles every probe per architecture and embeds the text with its entry offset and verified cost; a hook point is armed with that verified cost. The guest has no retired-instruction meter and its trap vectors only report, so the meter stays the case's counter and trap recovery stays with `tests/NativeHitProbe`; native hits are entered on the boot processor acting as each kernel CPU in turn, because the guest's secondary processors have no per-processor identity the port function could read, and concurrency is exercised on the helper frames directly.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §27.2, §27.3, §34.1

@@ -8,10 +8,13 @@ import DocKit
 enum Section20StorageAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24156–24821. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "24156-24821")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -295,6 +298,9 @@ enum Section20StorageAudit {
         DocText(#"""
         • Re-read caller by caller at 2557. The rules are present in `tarwin-block`
           and `trfs`; what joins them to threads and to memory is not:
+        """#)
+
+        DocText(#"""
           ◦ §20.2 ("queued by the issuing thread's QoS"), closed in the packages
             (ST-058): `IoQos(threadQos:ioCeiling:)`
             (`tarwin-block/Sources/TarwinBlock/Issuer.swift`) is the thread's
@@ -308,6 +314,9 @@ enum Section20StorageAudit {
             device owner implements `issuer()` from a running thread and its
             job; the conformers are the test model, the guest check and the
             profile.
+        """#)
+
+        DocText(#"""
           ◦ §20.3 ("Its pager supplies the pages of file memory objects"),
             closed in the package (ST-063): `KernelFileContext.acquireFileMemory`
             and `releaseFileMemory`
@@ -345,6 +354,9 @@ enum Section20StorageAudit {
             `trfs/tests/TRFSTests/FilePagerCache.swift`. The gap is unchanged:
             the pager is constructed by tests and a benchmark only, and
             `abandon(object:)` has no caller outside its test.
+        """#)
+
+        DocText(#"""
           ◦ §20.3 ("kernel objects derived through the security service
             (section 25.7)"), closed in the package (ST-057): `TrfsVolumeKey`
             (`trfs/Sources/TRFSKeys/VolumeKey.swift`) builds the media binding
@@ -357,6 +369,9 @@ enum Section20StorageAudit {
             not mount it; no plaintext on the disk), `-no-allocations` on three
             targets `trfs/tests/KeysProfile/check.sh`. Gap: no image composes
             it; the callers are tests and the profile. See §25.7.
+        """#)
+
+        DocText(#"""
           ◦ §20.4: the `Node` and `File` calls end at context protocols without a
             kernel conformer (§10, boundary protocols below).
         """#)
@@ -399,6 +414,9 @@ enum Section20StorageAudit {
           `forEachEntry(of:in:from:body:)`
           (`trfs/Sources/TRFS/SnapshotVolume.swift:534`) lists a directory from
           a cursor. Gaps:
+        """#)
+
+        DocText(#"""
           ◦ The calls still end where they did. `NamespaceContext` and
             `FileIoContext`
             (`tarwin-syscall/providers/Sources/TarwinKernelCalls/NamespaceCalls.swift:32`,
@@ -410,16 +428,28 @@ enum Section20StorageAudit {
             "name resolution happens only relative to a `Node`, never escapes
             it" is `TrfsNamespace`'s (`trfs/Sources/TRFS/ScopedLookup.swift`),
             reached through `KernelMount` by no source yet.
+        """#)
+
+        DocText(#"""
           ◦ No source outside the package's tests constructs a
             `KernelFileSpace` or a `KernelMount`, and `build-kernel.sh` does
             not list the module (it lists `TRFS` and `TarwinFsWire`).
+        """#)
+
+        DocText(#"""
           ◦ The cursor of a snapshot answered from the record chain counts
             entries (`SnapshotVolume.swift:540` to `:545`), so resuming walks
             past every entry already returned and a listing read in k calls
             costs k walks; ST-060 states it, and an indexed snapshot resumes
             with one index descent.
+        """#)
+
+        DocText(#"""
           ◦ §20.5: no object here stands for a node of a file-system server;
             the record's key is a TRFS volume and object ID.
+        """#)
+
+        DocText(#"""
           ◦ The specification named no `Watch` in §20.4 or §20.5 until this
             round, while §31 sends the Namespace row's `Watch` objects to
             §20.4; corrected (TW-040, see Corrections). The implementation
@@ -453,6 +483,9 @@ enum Section20StorageAudit {
           `TRFS`, and no source of `tessera/build/tarwin-kernel/Sources/TarwinKernel`
           imports any of them; `TRFSBlock`, `TRFSKeys`, `TRFSCpuAes` and
           `TRFSKernel` are not in the list. What is new in this reading:
+        """#)
+
+        DocText(#"""
           ◦ §20.1 ("Storage drivers (NVMe, UFS, virtio-blk, USB mass storage)
             register block devices with the kernel through block rings"): the
             four drivers exist and each decodes `BlockRequest` records
@@ -467,6 +500,9 @@ enum Section20StorageAudit {
             outside tests a `BlockQueue` is made only inside `PortBlockQueue`
             (`PortBlockQueue.swift:65`), itself made only by the host harness
             `drivers/virtio/Tools/BlockQTest`.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §20.1 ("one ring pair per hardware queue", as corrected by
             TW-041): every driver registers one queue. NVMe requests "a
             single pair" of I/O queues and polls it (`Controller.swift:4`,
@@ -477,6 +513,9 @@ enum Section20StorageAudit {
             `drivers/virtio/Sources/VirtioGuest/Block*.swift`). The scheduler's
             per-queue state (`queueCount`, one ready tree per queue) is
             exercised with more than one queue only by its tests.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §20.1 ("zone operations on zoned devices, and atomic writes
             where the device supports them"): the operations exist in the
             wire and the scheduler (`BlockOp.zone`, `.atomic`,
@@ -494,6 +533,9 @@ enum Section20StorageAudit {
             mass storage read, write, flush, forced-unit-access and discard;
             virtio-blk read, write, flush, discard and write-zeroes, with
             forced-unit-access stated unsupported (`Service.swift:97`).
+        """#)
+
+        DocText(#"""
           ◦ §20.1 ("The block layer issues reads, writes, flushes,
             forced-unit-access writes, discards, write-zeroes"), ST-068: the
             one issuer of block commands in a kernel package is `TrfsBlockIO`.
@@ -509,10 +551,16 @@ enum Section20StorageAudit {
             `testFormatAndTheSwapExtentTellTheDeviceWhatIsFree` and
             `testPowerCutWithForcedUnitAccessAnchorsRemountsTheLastAcknowledgedState`
             (`trfs/tests/TRFSBlockTests/BlockVolume.swift`), run at 7683.
+        """#)
+
+        DocText(#"""
             ▪ Gap: no kernel package issues a write-zeroes; ST-068 (f)
               states why TRFS 1 has no use for one. `discardAll` has no caller
               outside tests, because no kernel image mounts a volume or opens
               its swap extent (the composition gap of this section).
+        """#)
+
+        DocText(#"""
             ▪ Read against its sources at 7724 (tests not run here); it
               stands. `formatBlank` tells the device of every sector after
               the anchors in one command
@@ -529,6 +577,9 @@ enum Section20StorageAudit {
               discard every sector after the anchors, that no sector a
               snapshot names is ever discarded, and that a writable mount may
               discard the swap extent; the code agrees with each.
+        """#)
+
+        DocText(#"""
           ◦ §20.2 ("`Background` I/O is throttled to a share of device
             bandwidth that rises when the device is idle and falls when
             foreground I/O is pending"): the share is measured over contended
@@ -552,12 +603,18 @@ enum Section20StorageAudit {
             and above (`QueueIndex.swift:160`): pending `Default` work does not
             throttle Background, which the specification's sentence leaves
             open.
+        """#)
+
+        DocText(#"""
           ◦ §20.2 target ("a `UserInteractive` 4 KiB read waits at most one
             in-flight request per queue behind lower classes"): held by
             `testAtMostOneIssuedLowerClassPrecedesInteractiveRead`
             (`tests/TarwinBlockTests/Queue.swift`) and the rule of
             `SchedulerModel.swift`, on the scheduler alone; no device, so no
             measured wait.
+        """#)
+
+        DocText(#"""
           ◦ §20.3 rules 1 to 3: unchanged. `programWrappedKey`
             (`trfs/Sources/TRFS/EncryptedVolume.swift:105`) is still a closure
             no source outside tests supplies, and no driver under `drivers/`
@@ -568,6 +625,9 @@ enum Section20StorageAudit {
             (`BlockQTest/NVMeVolume.swift:125`), and `TrfsFilePager`,
             `TrfsVolumeKey`, `TrfsBlockChannel`, `KernelFileSpace`,
             `KernelFileContext` and `KernelMount` by nothing.
+        """#)
+
+        DocText(#"""
           ◦ §20.4 ("A `Watch` is made from a `Node` handle under that handle's
             rights and reports changes to that node, or to its subtree where
             the handle allows traversal"): present in the package. A recursive
@@ -579,6 +639,9 @@ enum Section20StorageAudit {
             above the starting node and an absolute link target both end the
             walk as an escape (`trfs/Sources/TRFS/ScopedLookup.swift:109`,
             `:134`).
+        """#)
+
+        DocText(#"""
           ◦ §20.5, the kernel side, not described in this entry before:
             `FsRingSession` (`trfs/Sources/TRFS/FsRingSession.swift:37`) owns a
             volume's A.4 pair and the request-exclusive shares, and
@@ -586,6 +649,9 @@ enum Section20StorageAudit {
             `MountedWrite.swift:15`) carry one positional read or write of an
             open `File` to the server through a private staging share and
             complete it on the caller's port. Gaps:
+        """#)
+
+        DocText(#"""
             ▪ Folded here (ST-065, ST-066): the kernel presents a server's
               volume as `Node`, `File` and `Watch` objects. `ServerVolume`
               (`trfs/Sources/TRFS/ServerVolume.swift`) issues `lookup`,
@@ -629,6 +695,9 @@ enum Section20StorageAudit {
               complete a read or write on the port later; the kernel
               composition does not yet supply `withServer` with a mounted
               server.
+        """#)
+
+        DocText(#"""
             ▪ Folded here (ST-067): "and caches their data in memory objects".
               A `File` of a server volume carries `Map`;
               `KernelFileContext.acquireFileMemory` gives its mapping a
@@ -642,8 +711,14 @@ enum Section20StorageAudit {
               Read against its sources at 7431; it stands
               (`KernelFileMemoryCalls.swift:17`, `acquireFileMemory`; decision
               ST-067 (a) to (e)). Tests not run here.
+        """#)
+
+        DocText(#"""
             ▪ No source outside tests constructs an `FsRingSession`
               (`FsChannel` is made at `FsRingSession.swift:50` only).
+        """#)
+
+        DocText(#"""
             ▪ The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
               `lookup`, `read`, `readDirectory`, `getAttributes`,
               `statFileSystem`, `readLink`, `flush` and `sync`, refuse every
@@ -652,6 +727,9 @@ enum Section20StorageAudit {
               eager `ExFatVolume`.
               The host-folder server of `trfs/hosted` was not read. There is
               still no network file-system server.
+        """#)
+
+        DocText(#"""
             ▪ FAT removable media can be written since ST-069:
               `trfs/Sources/TarwinFAT/FileSystem.swift` (`FatFileSystem`:
               FAT12, FAT16, FAT32, long names; create, remove, rename, write,
@@ -665,6 +743,9 @@ enum Section20StorageAudit {
               launcher or media hotplug path mounts a partition with it. A cut
               inside a rename to a new name leaves both names (the format has
               no journal).
+        """#)
+
+        DocText(#"""
             ▪ exFAT removable media can be written since ST-070:
               `trfs/Sources/TarwinExFAT/FileSystem.swift` (`ExFatFileSystem`:
               create, remove, rename, write, append, resize, sync, statistics;
@@ -684,6 +765,9 @@ enum Section20StorageAudit {
               and two-table volumes are refused. A cut can leave a chain one
               link longer than its length, or both names of a rename, which
               exfatprogs 1.1.3 reports and does not repair.
+        """#)
+
+        DocText(#"""
           ◦ Folded at 11219 (ST-071 and ST-072, the change of 11189; read,
             the guest runs not made here), §20.1 to §20.3 with §34.1. The
             on-target Storage suite now has `storage.power-cut`,
@@ -709,6 +793,9 @@ enum Section20StorageAudit {
             `storage.trfs-format-reference` still has no reference
             implementation to compare against (ST-072). No row of §34.1 passes
             by this; it is target evidence for the storage mechanism.
+        """#)
+
+        DocText(#"""
           ◦ The specification was corrected here: §20.1 said "block rings, one
             per hardware queue" where §19.5 and Appendix A.4 have a ring pair
             (TW-041, see Corrections).

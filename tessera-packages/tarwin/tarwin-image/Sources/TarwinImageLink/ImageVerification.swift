@@ -93,6 +93,13 @@ public struct ImageVerification: Equatable, Sendable {
   /// Note 7's profile and kind bytes.
   public var profile: UInt8
   public var kind: UInt8
+  /// Complete zero-based PT_LOAD image extent rounded up to the
+  /// architecture page. This is the exact private reservation geometry of a
+  /// kernel image, not the ELF file's byte length.
+  public var imageExtentBytes: UInt64
+  /// Strictest alignment required by any PT_LOAD header, never smaller than
+  /// the architecture page.
+  public var strictestLoadAlignment: UInt64
   /// Whether the image carries note 6. The signed note itself decides this;
   /// verification never treats finalization as a caller-supplied format flag.
   public var finalized: Bool
@@ -103,11 +110,22 @@ public struct ImageVerification: Equatable, Sendable {
 }
 
 /// Whether an already structurally validated kernel-profile artifact carries
-/// the role-specific machinery Tarwin §7.5 and §8.1 forbid: a PT_TLS template
-/// or the unwind/TLS sections that name it. The generic native-image inventory
-/// admits those sections for executables, frameworks and drivers; role
-/// validation must narrow them for the kernel rather than trusting a producer.
-private func kernelProfileFormatViolation(_ raw: UnsafeRawBufferPointer) -> Bool {
+/// section machinery Tarwin §7.5 and §8.1 forbid, or misshapes the allocated
+/// inventory the kernel role does allow.
+///
+/// The generic native-image inventory necessarily admits executables,
+/// frameworks and drivers with unwind tables, TLS templates, native-binding
+/// sections and runtime metadata. The kernel-specific exception is narrower
+/// and exact. Verification therefore narrows the consumer inventory itself:
+/// allocated image content may be only the kernel's code, read-only, trap,
+/// relocated-read-only, writable-data and zero-fill sections with their exact
+/// protection spelling. Unwind machinery, TLS and the RELRO native binding
+/// sections are foreign to that role even though other native roles use them.
+/// PT_TLS is forbidden outright. Non-loaded metadata already constrained by
+/// the generic Tessera inventory remains generic image evidence; this is
+/// independent validation of the kernel-specific exception, not trust in the
+/// producer's role choice.
+func kernelProfileFormatViolation(_ raw: UnsafeRawBufferPointer) -> Bool {
   func u16(_ at: Int) -> UInt16 {
     UInt16(raw[at]) | UInt16(raw[at + 1]) << 8
   }
@@ -141,22 +159,57 @@ private func kernelProfileFormatViolation(_ raw: UnsafeRawBufferPointer) -> Bool
   let namesCount = Int(u64(stringHeader + 32))
   guard namesAt >= 0, namesCount > 0, namesAt + namesCount <= raw.count else { return true }
 
-  func named(_ section: Int, _ expected: String) -> Bool {
+  func name(_ section: Int) -> String? {
     let nameOffset = Int(u32(section))
-    guard nameOffset < namesCount else { return false }
-    let start = namesAt + nameOffset
-    let wanted = Array(expected.utf8)
-    guard start + wanted.count < namesAt + namesCount else { return false }
-    for index in wanted.indices where raw[start + index] != wanted[index] { return false }
-    return raw[start + wanted.count] == 0
+    guard nameOffset < namesCount else { return nil }
+    var end = namesAt + nameOffset
+    let limit = namesAt + namesCount
+    while end < limit && raw[end] != 0 { end += 1 }
+    guard end < limit else { return nil }
+    return String(decoding: raw[(namesAt + nameOffset)..<end], as: UTF8.self)
   }
+  let allocated: UInt64 = 2
+  let writable: UInt64 = 1
+  let executable: UInt64 = 4
+  let tls: UInt64 = 0x400
   for index in 1..<sectionCount where index != strings {
     let section = sectionsAt + index * 64
-    if named(section, ".eh_frame_hdr") || named(section, ".eh_frame")
-      || named(section, ".tdata") || named(section, ".tbss")
-    {
+    guard let sectionName = name(section) else { return true }
+    let type = u32(section + 4)
+    let flags = u64(section + 8)
+    let address = u64(section + 16)
+    switch sectionName {
+    case ".text.startup", ".text", ".text.cold":
+      guard type == 1, flags == allocated | executable else { return true }
+    case ".rodata", ".tirtrap":
+      guard type == 1, flags == allocated else { return true }
+    case ".eh_frame_hdr", ".eh_frame", ".tirlsda", ".tdata", ".tbss",
+      ".tirimport", ".tirfeat":
+      // IM-057 and IM-002: unwind and TLS machinery are kernel-specific
+      // foreign mechanisms, and no allocated native-binding section is part
+      // of the kernel's kept image inventory.
       return true
+    case ".data.rel.ro":
+      // Relocated read-only storage is writable before the loader's final
+      // protection transition and immutable afterwards. Both spellings are
+      // image evidence; execute and TLS are never part of either.
+      guard type == 1, flags == allocated || flags == allocated | writable else { return true }
+    case ".data":
+      guard type == 1, flags == allocated | writable else { return true }
+    case ".bss":
+      guard type == 8, flags == allocated | writable else { return true }
+    case ".tirload":
+      guard type == 1, flags == 0, address == 0 else { return true }
+    case ".note.tessera":
+      guard type == 7, flags == 0, address == 0 else { return true }
+    default:
+      // The generic inventory has already excluded unknown names. Remaining
+      // GPU/RIDL/dependency/bridge/runtime/initializer/export sections are
+      // non-loaded metadata of the native format; role narrowing does not
+      // rewrite that generic contract here, but they must stay non-loaded.
+      guard flags == 0, address == 0 else { return true }
     }
+    if flags & tls != 0 { return true }
   }
   return false
 }
@@ -365,6 +418,8 @@ func inspectImageArtifact(
     }
     let entry = u64at(24)
     var census = ImageSegmentCensus()
+    var zeroBasedImageEnd: UInt64 = 0
+    var strictestLoadAlignment = architecture.pageBytes
     let programsAt = Int(u64at(32))
     let programCount = u16at(56)
     for index in 0..<programCount {
@@ -380,6 +435,11 @@ func inspectImageArtifact(
       switch type {
       case 1:
         census.loads += 1
+        let virtualAddress = u64at(at + 16)
+        let memoryBytes = u64at(at + 40)
+        strictestLoadAlignment = max(strictestLoadAlignment, max(1, u64at(at + 48)))
+        guard memoryBytes <= UInt64.max - virtualAddress else { return .failure(.notAnImage) }
+        zeroBasedImageEnd = max(zeroBasedImageEnd, virtualAddress + memoryBytes)
         switch flags {
         case 4: census.readOnlyLoads += 1
         case 5: census.readExecuteLoads += 1
@@ -392,6 +452,10 @@ func inspectImageArtifact(
       default: census.otherHeaders += 1
       }
     }
+    let page = architecture.pageBytes
+    guard zeroBasedImageEnd != 0, zeroBasedImageEnd <= UInt64.max - (page - 1)
+    else { return .failure(.notAnImage) }
+    let imageExtentBytes = (zeroBasedImageEnd + page - 1) & ~(page - 1)
     let segments = census.loads
     let entitlementArray = Array(raw[entitlements])
     func version(_ at: Int) -> KernelImageVersion {
@@ -410,6 +474,7 @@ func inspectImageArtifact(
           buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),
           target: targetNote.target, featureCount: targetNote.features,
           scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind,
+          imageExtentBytes: imageExtentBytes, strictestLoadAlignment: strictestLoadAlignment,
           finalized: finalized, finalizerTVISAHash: finalizerTVISAHash,
           finalizerBuildHash: finalizerBuildHash),
         signedImage: signedImage))
@@ -438,4 +503,24 @@ public func verifyImageArtifact(
   case .success(let artifact): return artifact.verification
   case .failure(let rejection): throw rejection
   }
+}
+
+/// Verify one kernel image and return the exact measured placement geometry
+/// its PT_LOAD headers prove.
+///
+/// This is the bridge between image-format validation and §7.6 placement:
+/// the extent is the rounded zero-based image memory span and the alignment
+/// is the strictest load-segment requirement, both recomputed from bytes that
+/// passed the complete image proof. Callers must use this geometry for the
+/// physical reservation and handoff validation rather than the ELF file size
+/// or an independent allocation size.
+public func verifyKernelImagePlacementGeometry(
+  _ image: [UInt8], architecture: KernelImageArchitecture
+) throws(ImageVerificationRejection) -> KernelImagePlacementGeometry {
+  let verification = try verifyImageArtifact(image, architecture: architecture, role: .kernel)
+  guard let geometry = KernelImagePlacementGeometry(
+    architecture: architecture, bytes: verification.imageExtentBytes,
+    alignment: verification.strictestLoadAlignment)
+  else { throw .notAnImage }
+  return geometry
 }

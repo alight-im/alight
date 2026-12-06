@@ -43,10 +43,13 @@ long_entry:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
-    /* Where the processor implements each supervisor control, make it the
-     * old kernel's inherited security state so the probe proves the
-     * trampoline cleared it rather than merely finding a machine that never
-     * had it. CR0.WP is already set as the architecture requires before CET. */
+    /* Where the processor implements each supervisor control this low-half
+     * probe can arm, make it the old kernel's inherited security state so the
+     * probe proves the trampoline cleared it rather than merely finding a
+     * machine that never had it. LASS is necessarily absent here: arming it
+     * in low-half execution would fault the next fetch, which is why the
+     * production jump has an upper-half helper. CR0.WP is already set as the
+     * architecture requires before CET. */
     xor %eax, %eax
     cpuid
     cmp $7, %eax
@@ -64,10 +67,16 @@ long_entry:
 3:  test $0x4, %ecx               /* CPUID.7.0:ECX bit 2: UMIP */
     jz 4f
     or $0x800, %rax               /* UMIP */
-4:  test $0x80, %ecx              /* CPUID.7.0:ECX bit 7: CET_SS */
+4:  test $0x8, %ecx               /* CPUID.7.0:ECX bit 3: PKU */
     jz 5f
+    or $0x400000, %rax            /* PKE */
+5:  test $0x80, %ecx              /* CPUID.7.0:ECX bit 7: CET_SS */
+    jz 6f
     or $0x800000, %rax            /* CET */
-5:  mov %rax, %cr4
+6:  test $0x80000000, %ecx        /* CPUID.7.0:ECX bit 31: PKS */
+    jz 7f
+    or $0x1000000, %rax           /* PKS */
+7:  mov %rax, %cr4
 1:  mov %rsi, probe_evidence_words(%rip)
     lea probe_stack_top(%rip), %rsp
     xor %ebp, %ebp

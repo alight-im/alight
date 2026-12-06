@@ -49,11 +49,11 @@ enum TarwinBlockArchitecture {
         """#)
 
         DocText(#"""
-        Draining control records is deliberately bounded. The caller chooses the budget, receives the count, stop reason and producer-notification evidence, and pays cost only for records actually consumed. This keeps control ingestion proportional to control traffic rather than to the number of registered devices or the length of earlier health history.
+        Draining control records is deliberately bounded. The caller chooses the budget, receives the count, stop reason and producer-notification evidence, and pays cost only for records actually consumed. This keeps control ingestion proportional to control traffic rather than to the number of registered devices or the length of earlier health history. In the kernel composition, `BlockKernelControlRing` binds that authenticated session to the consumer endpoint constructed from the same control mapping, so registration and health evidence cannot be reattributed by passing a producer endpoint or another connection's endpoint at a later drain call.
         """#)
 
         DocText(#"""
-        Data rings receive the same treatment in the kernel composition. `BlockKernelRingPair` binds one hardware queue number to the request and completion endpoints constructed from one ring mapping. Publication is a bounded pass that leaves unwritten work pending at capacity; completion consumption is a bounded pass that consumes hostile malformed or stale records exactly once without letting them mutate scheduler truth. Hardware-queue fanout therefore remains a property of the ring attachment rather than a convention repeated at every endpoint call.
+        Data rings receive the same treatment in the kernel composition. `BlockKernelRingPair` binds one hardware queue number to the request and completion endpoints constructed from one ring mapping. Publication is a bounded pass that leaves unwritten work pending at capacity; completion consumption is a bounded pass that consumes hostile malformed or stale records exactly once without letting them mutate scheduler truth. `BlockKernelRingSet` is the fixed fanout over the pinned per-queue pairs: persistent round-robin lane cursors plus lane, per-lane-record and total-record budgets keep one full or payload-blocked hardware queue from starving the others without scanning scheduler history. Hardware-queue fanout therefore remains a property of the ring attachment rather than a convention repeated at every endpoint call.
         """#)
 
         DocText("Scheduling and quality of service").docHeading(1).tocID("scheduling")

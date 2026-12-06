@@ -12,7 +12,7 @@ enum DecisionUP006InstallationRefusesATrainWhoseTwelveD09C5978 {
         Installation refuses a train whose twelve Driver API versions exclude the version of any driver a built-in device requires and reports the first such driver. The window is the twelve `YY.M` versions ending with the train's month and never extends before 26.11.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit §19.2 states the refusal; Tarwin §33.3 states the window.

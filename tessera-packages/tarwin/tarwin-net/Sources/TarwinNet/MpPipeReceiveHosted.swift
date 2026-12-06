@@ -1,65 +1,46 @@
-/// Fixed receive-plane memory of one multipath pipe (decision NET-125).
+/// Fixed receive-plane memory of one multipath pipe (decisions NET-125
+/// and NET-130).
 ///
-/// The plane core is `MpReceiveStream`; this hosted owner supplies the
-/// out-of-order byte ring and run words once at pipe creation. Nothing in
-/// the data plane grows after that: memory the peer cannot use because the
-/// endpoint budget is smaller stays uncommitted inside the fixed storage,
-/// while a mapping beyond the position-indexed capacity is dropped whole
-/// for connection-level retransmission exactly as before. When the pipe
-/// itself becomes owner-supplied, this memory moves to the pipe's layout
-/// without a protocol change.
-final class MpPipeReceiveStore {
-  /// Out-of-order runs one plane can describe. This is the same bound the
-  /// growing hosted plane used; a fuller run table drops a new mapping
-  /// whole rather than growing memory behind the receive budget.
-  static var runs: Int { 32 }
-
+/// The plane core is `MpReceiveStream`. This value bundles the
+/// owner-supplied out-of-order byte ring and run words its operations
+/// need. Nothing here allocates or releases memory; the pipe layout
+/// decides where both slices lie before the pipe exists.
+struct MpPipeReceiveMemory {
   let bytes: UnsafeMutableRawBufferPointer
   let runWords: UnsafeMutableBufferPointer<UInt64>
-
-  init?(byteCapacity: Int) {
-    guard byteCapacity >= 1, byteCapacity <= MpReceiveStream.capacityLimit else { return nil }
-    bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCapacity, alignment: 8)
-    runWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: Self.runs)
-    runWords.initialize(repeating: 0)
-  }
-
-  deinit {
-    runWords.deinitialize()
-    runWords.deallocate()
-    bytes.deallocate()
-  }
 }
 
 /// The pipe-facing receive plane over fixed memory. The byte ring's
-/// capacity is the creation receive memory; adopting a smaller first-
-/// subflow capacity before input narrows the stream's position-indexed
-/// window inside that memory without moving or reallocating it.
+/// capacity is the pipe's creation receive memory; adopting a smaller
+/// first-subflow capacity before input narrows the stream's
+/// position-indexed window inside that memory without moving or
+/// reallocating it.
 struct MpPipeReceivePlane {
   private var core: MpReceiveStream
-  private let store: MpPipeReceiveStore
+  private let memory: MpPipeReceiveMemory
+  private let runs: Int
   /// Adoption is attachment-time memory policy. Once input has touched
   /// the plane, resizing it would either lose reassembly state or rewrite
   /// positions under data the wire already carried.
   private var inputTouched = false
 
-  init(idsn: UInt64, byteCapacity: Int) {
-    // MpPipe validates its receive-memory bound before construction, so
-    // the hosted geometry cannot fail here.
-    store = MpPipeReceiveStore(byteCapacity: byteCapacity)!
-    core = MpReceiveStream(
-      idsn: idsn, capacity: byteCapacity, maxRuns: MpPipeReceiveStore.runs)!
+  init(idsn: UInt64, byteCapacity: Int, memory: MpPipeReceiveMemory, runs: Int) {
+    self.memory = memory
+    self.runs = runs
+    // MpPipeLayout validates its receive-memory bound before construction,
+    // so this geometry cannot fail in a correctly formatted pipe.
+    core = MpReceiveStream(idsn: idsn, capacity: byteCapacity, maxRuns: runs)!
   }
 
-  /// Narrow the position-indexed reassembly window to the capacity the
-  /// first subflow negotiated. False when the fixed memory cannot honor it
-  /// or input already made the plane stateful. The allocated bytes remain
-  /// the pipe's creation geometry; only the window they stand for narrows.
+  /// Narrow or widen the position-indexed reassembly window to the
+  /// capacity the first subflow negotiated, within the fixed memory.
+  /// False when the memory cannot honor it or input already made the
+  /// plane stateful. The owner bytes remain the pipe's creation geometry;
+  /// only the window they stand for changes.
   @discardableResult
   mutating func adoptCapacity(_ bytes: Int) -> Bool {
-    guard !inputTouched, bytes >= 1, bytes <= store.bytes.count,
-      let narrowed = MpReceiveStream(
-        idsn: core.tip, capacity: bytes, maxRuns: MpPipeReceiveStore.runs)
+    guard !inputTouched, bytes >= 1, bytes <= memory.bytes.count,
+      let narrowed = MpReceiveStream(idsn: core.tip, capacity: bytes, maxRuns: runs)
     else { return false }
     core = narrowed
     return true
@@ -68,19 +49,19 @@ struct MpPipeReceivePlane {
   var tip: UInt64 { core.tip }
   var finReceived: Bool { core.finReceived }
   var dataAck: UInt64 { core.dataAck }
-  var heldBytes: Int { core.heldBytes(runs: store.runWords) }
+  var heldBytes: Int { core.heldBytes(runs: memory.runWords) }
 
   func coversTip(dsn: UInt64, length: Int) -> Bool {
     core.coversTip(dsn: dsn, length: length)
   }
 
   func uncoveredPayloadBytes(dsn: UInt64, length: Int) -> Int {
-    core.uncoveredPayloadBytes(dsn: dsn, length: length, runs: store.runWords)
+    core.uncoveredPayloadBytes(dsn: dsn, length: length, runs: memory.runWords)
   }
 
   mutating func discardHeld(from position: UInt64) {
     inputTouched = true
-    core.discardHeld(from: position, runs: store.runWords)
+    core.discardHeld(from: position, runs: memory.runWords)
   }
 
   /// Ingest one mapping; true when this call completes the DATA_FIN. The
@@ -96,7 +77,7 @@ struct MpPipeReceivePlane {
     return payload.withUnsafeBytes { bytes in
       core.receive(
         dsn: dsn, payload: PacketBytes(bytes), dataFin: dataFin,
-        ring: store.bytes, runs: store.runWords
+        ring: memory.bytes, runs: memory.runWords
       ) { piece in emit(Array(piece.base)[...]) }
     }
   }

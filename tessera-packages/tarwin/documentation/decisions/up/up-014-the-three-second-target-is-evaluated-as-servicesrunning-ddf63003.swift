@@ -12,7 +12,7 @@ enum DecisionUP014TheThreeSecondTargetIsEvaluatedDDF63003 {
         The three-second target is evaluated as `servicesRunning − quiesceStarted` on the monotonic clock; the instant step 3 began is handed to the trampoline entry so the platform can carry it to the conformance probe.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §29.3 step 4 defines the interval but Appendix A.1 has no field for its start; a soft reboot does not reset the monotonic counter.

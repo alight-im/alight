@@ -20,14 +20,21 @@ import TarwinReadOnlyFS
 /// the volume then reacquires an unopened fid for the new node.
 ///
 /// When the server negotiates 9P2000.L the volume uses its native getattr,
-/// readdir, setattr, mkdir/lcreate, rename/renameat, fsync and statfs
-/// operations. Base 9P2000 remains a truthful fallback: base has no statfs
-/// or volume-wide fsync, so those requests stay unsupported there. A base
-/// same-directory rename is issued as `wstat(name)`, the only atomic
-/// name-change primitive base 9P has; cross-directory and replacing renames
-/// are unsupported rather than emulated through a copy/remove window. Base
-/// servers using the common 9P2000.u `DMSYMLINK` bit are reported accurately
-/// in attributes, but base 9P still has no readlink transaction.
+/// readdir, setattr, mkdir/lcreate, rename/renameat, fsync, statfs, link,
+/// symlink/readlink and xattr operations. Hard links therefore share one
+/// A.5 node identity through the server qid, symbolic-link targets stay
+/// opaque bytes the volume never resolves, and an extended attribute is
+/// published only when its exact byte count arrived before the clunk.
+/// 9P2000.L has no remove-xattr operation, so removal stays unsupported
+/// rather than emulated by rewriting sibling attributes. Base 9P2000
+/// remains a truthful fallback: base has no statfs, volume-wide fsync,
+/// link, symlink or xattr transaction, so those requests stay unsupported
+/// there. A base same-directory rename is issued as `wstat(name)`, the
+/// only atomic name-change primitive base 9P has; cross-directory and
+/// replacing renames are unsupported rather than emulated through a
+/// copy/remove window. Base servers using the common 9P2000.u `DMSYMLINK`
+/// bit are reported accurately in attributes, but base 9P still has no
+/// readlink transaction.
 public final class NinePVolume: WritableVolume {
   public private(set) var broken = false
   public var wrote = false
@@ -87,7 +94,7 @@ public final class NinePVolume: WritableVolume {
         return FsFailure(.io)
       case .remoteError(let errno):
         switch errno {
-        case NinePL.enoent: return FsFailure(.notFound)
+        case NinePL.enoent, NinePL.enodata: return FsFailure(.notFound)
         case NinePL.enotdir: return FsFailure(.notDirectory)
         case NinePL.eexist: return FsFailure(.exists)
         case NinePL.eperm: return FsFailure(.denied)
@@ -540,6 +547,202 @@ public final class NinePVolume: WritableVolume {
       wrote = true
       dirtyDirectories.insert(parent)
       dirtyDirectories.insert(destination)
+    }
+  }
+
+  /// Validates one A.5 name or link target component carrier. Names are
+  /// exact byte strings without slash or NUL; the dot names are navigation
+  /// artifacts, never creatable entries.
+  private static func validName(_ name: [UInt8]) -> Bool {
+    !name.isEmpty && name.count <= FsEntry.maximumNameBytes && !name.contains(0)
+      && !name.contains(0x2f) && name != [46] && name != [46, 46]
+  }
+
+  /// Validates one extended-attribute name. 9P2000.L carries the Linux
+  /// `user.`/`system.` style dotted byte names opaquely; the volume's own
+  /// rules are only nonemptiness, no NUL and the protocol string bound.
+  private static func validXattrName(_ name: [UInt8]) -> Bool {
+    !name.isEmpty && name.count <= 255 && !name.contains(0)
+  }
+
+  public func link(_ id: UInt64, into directory: UInt64, name: [UInt8]) throws {
+    try convert {
+      // Base 9P2000 has no link operation; only the negotiated Linux
+      // dialect can perform one as a single server metadata transaction.
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      guard Self.validName(name) else { throw FsFailure(.invalid) }
+      let source = try node(id)
+      let sourceStat = try client.getattr(source.fid)
+      guard sourceStat.mode & NinePL.typeMask != NinePL.typeDirectory,
+        sourceStat.mode & NinePL.typeMask != NinePL.typeSymlink,
+        sourceStat.qid.type & NinePL.qidSymlink == 0
+      else { throw FsFailure(.invalid) }
+      let destination = try node(directory)
+      let destinationStat = try client.getattr(destination.fid)
+      guard destinationStat.mode & NinePL.typeMask == NinePL.typeDirectory else {
+        throw FsFailure(.notDirectory)
+      }
+      do {
+        _ = try lookup(parent: directory, name: name)
+        throw FsFailure(.exists)
+      } catch let failure as FsFailure {
+        guard failure.status == .notFound else { throw failure }
+      }
+      try client.link(source.fid, into: destination.fid, name: name)
+      directoryCache[directory] = nil
+      wrote = true
+      dirtyDirectories.insert(directory)
+    }
+  }
+
+  public func symbolicLink(parent: UInt64, name: [UInt8], target: [UInt8]) throws -> UInt64 {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      guard Self.validName(name), !target.isEmpty, target.count <= 4096, !target.contains(0)
+      else { throw FsFailure(.invalid) }
+      let base = try node(parent)
+      let baseStat = try client.getattr(base.fid)
+      guard baseStat.mode & NinePL.typeMask == NinePL.typeDirectory else {
+        throw FsFailure(.notDirectory)
+      }
+      do {
+        _ = try lookup(parent: parent, name: name)
+        throw FsFailure(.exists)
+      } catch let failure as FsFailure {
+        guard failure.status == .notFound else { throw failure }
+      }
+      // Tsymlink never resolves the target, exactly matching the A.5 rule
+      // that link contents are opaque bytes for the kernel's resolver.
+      let qid = try client.symlink(in: base.fid, name: name, target: target)
+      let fid = try allocateFid()
+      do {
+        _ = try client.walk(fid: base.fid, newfid: fid, components: [name])
+        let id = remember(qid: qid, fid: fid, parent: parent, name: name)
+        directoryCache[parent] = nil
+        wrote = true
+        dirtyDirectories.insert(parent)
+        return id
+      } catch {
+        try? client.clunk(fid)
+        throw error
+      }
+    }
+  }
+
+  public func readLink(_ id: UInt64) throws -> [UInt8] {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      let target = try node(id)
+      let stat = try client.getattr(target.fid)
+      guard stat.mode & NinePL.typeMask == NinePL.typeSymlink
+        || stat.qid.type & NinePL.qidSymlink != 0
+      else { throw FsFailure(.invalid) }
+      // Treadlink reads the unopened symlink fid itself. The answer is the
+      // opaque target bytes; this volume never opens what they name.
+      return try client.readlink(target.fid)
+    }
+  }
+
+  /// Reads the whole contents of one xattr walk fid. The fid is not open in
+  /// the 9P sense: xattr fids answer ordinary reads directly, and a short
+  /// read is a fragment boundary rather than end of data, so the exact
+  /// advertised size is accumulated before the fid is clunked.
+  private func readXattrFid(_ xfid: UInt32, size: UInt64) throws -> [UInt8] {
+    var result: [UInt8] = []
+    let room = max(1, client.maximumMessageBytes - 11)
+    while UInt64(result.count) < size {
+      let wanted = min(UInt64(room), size - UInt64(result.count))
+      let piece = try client.read(fid: xfid, offset: UInt64(result.count), count: Int(wanted))
+      if piece.isEmpty {
+        // The server advertised a size in Rxattrwalk; ending early means
+        // the value cannot be known exactly, which is damage rather than a
+        // short attribute.
+        throw FsFailure(.io)
+      }
+      result += piece
+    }
+    return result
+  }
+
+  public func getXattr(_ id: UInt64, name: [UInt8]) throws -> [UInt8] {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      guard Self.validXattrName(name) else { throw FsFailure(.invalid) }
+      let source = try node(id)
+      let xfid = try allocateFid()
+      do {
+        let size = try client.xattrwalk(from: source.fid, to: xfid, name: name)
+        let value = try readXattrFid(xfid, size: size)
+        try client.clunk(xfid)
+        return value
+      } catch {
+        try? client.clunk(xfid)
+        throw error
+      }
+    }
+  }
+
+  public func setXattr(_ id: UInt64, name: [UInt8], value: [UInt8]) throws {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      guard Self.validXattrName(name) else { throw FsFailure(.invalid) }
+      let source = try node(id)
+      // Txattrcreate repurposes the fid itself, so it must act on a clone:
+      // the volume's unopened node fid stays valid whatever happens next.
+      let xfid = try allocateFid()
+      do {
+        _ = try client.walk(fid: source.fid, newfid: xfid, components: [])
+        try client.xattrcreate(fid: xfid, name: name, size: UInt64(value.count))
+        // The server applies the attribute only when the fid is clunked
+        // after exactly the advertised byte count arrived; a failure
+        // part-way therefore publishes nothing rather than a value prefix.
+        let room = max(1, client.maximumMessageBytes - 23)
+        var done = 0
+        while done < value.count {
+          let count = min(room, value.count - done)
+          let piece = Array(value[done..<(done + count)])
+          let written = try client.write(fid: xfid, offset: UInt64(done), bytes: piece)
+          guard written != 0 else { throw FsFailure(.io) }
+          done += written
+          if written < piece.count { throw FsFailure(.io) }
+        }
+        try client.clunk(xfid)
+        wrote = true
+      } catch {
+        // Clunking an incomplete xattr stream discards it by protocol rule.
+        try? client.clunk(xfid)
+        throw error
+      }
+    }
+  }
+
+  public func listXattr(_ id: UInt64) throws -> [[UInt8]] {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      let source = try node(id)
+      let xfid = try allocateFid()
+      do {
+        // An empty walk name selects the attribute-list pseudo-value: a
+        // byte stream of 9P strings, one per name.
+        let size = try client.xattrwalk(from: source.fid, to: xfid, name: [])
+        let packed = try readXattrFid(xfid, size: size)
+        try client.clunk(xfid)
+        var names: [[UInt8]] = []
+        var at = 0
+        while at < packed.count {
+          guard packed.count - at >= 2 else { throw NinePClientError.malformed }
+          let count = Int(NinePWire.readU16(packed, at))
+          guard count != 0, packed.count - at - 2 >= count else {
+            throw NinePClientError.malformed
+          }
+          names.append(Array(packed[(at + 2)..<(at + 2 + count)]))
+          at += 2 + count
+        }
+        return names
+      } catch {
+        try? client.clunk(xfid)
+        throw error
+      }
     }
   }
 

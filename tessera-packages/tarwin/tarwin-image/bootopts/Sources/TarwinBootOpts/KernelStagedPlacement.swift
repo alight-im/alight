@@ -23,26 +23,11 @@ public struct KernelPhysicalMemorySpan: Equatable, Sendable {
   public var valid: Bool { length != 0 && length <= UInt64.max - base }
 }
 
-/// The exact geometry whose placement is drawn. `bytes` is the measured
-/// kernel image's zero-based extent rounded to the architecture page;
-/// `alignment` is the strictest alignment its load segments require. Both
-/// come from the authenticated image, never from caller policy.
-public struct KernelImagePlacementGeometry: Equatable, Sendable {
-  public let architecture: KernelImageArchitecture
-  public let bytes: UInt64
-  public let alignment: UInt64
-
-  public init?(architecture: KernelImageArchitecture, bytes: UInt64, alignment: UInt64) {
-    guard bytes != 0, bytes <= kernelImageByteLimit,
-      bytes % architecture.pageBytes == 0,
-      alignment != 0, alignment & (alignment - 1) == 0,
-      alignment >= architecture.pageBytes
-    else { return nil }
-    self.architecture = architecture
-    self.bytes = bytes
-    self.alignment = alignment
-  }
-}
+/// The exact geometry whose placement is drawn. The type lives in
+/// `TarwinImage` so the independent image verifier, this staged placement
+/// draw and the kernel's handoff validator consume one value rather than
+/// parallel interpretations of measured PT_LOAD geometry.
+public typealias KernelImagePlacementGeometry = TarwinImage.KernelImagePlacementGeometry
 
 /// One outcome of a physical-placement draw.
 public enum KernelPhysicalPlacementDraw: Equatable, Sendable {
@@ -99,21 +84,6 @@ private func normalizedPlacementSpans(
   return true
 }
 
-private func alignedPlacementStart(start: UInt64, alignment: UInt64) -> UInt64? {
-  let skip = (0 &- start) & (alignment - 1)
-  guard start <= UInt64.max - skip else { return nil }
-  return start + skip
-}
-
-private func placementPositionCount(
-  start: UInt64, end: UInt64, bytes: UInt64, alignment: UInt64
-) -> UInt64 {
-  guard start < end, let first = alignedPlacementStart(start: start, alignment: alignment),
-    first < end, bytes <= end - first
-  else { return 0 }
-  return 1 + (end - first - bytes) / alignment
-}
-
 private func scanKernelPhysicalPlacements(
   geometry: KernelImagePlacementGeometry,
   bankCount: UInt64,
@@ -128,8 +98,7 @@ private func scanKernelPhysicalPlacements(
   var rank = selectRank
 
   func account(start: UInt64, end: UInt64) {
-    let count = placementPositionCount(
-      start: start, end: end, bytes: geometry.bytes, alignment: geometry.alignment)
+    let count = kernelPhysicalPositionCount(in: start..<end, geometry: geometry)
     guard count != 0 else { return }
     if total > UInt64.max - count {
       malformed = true
@@ -137,13 +106,8 @@ private func scanKernelPhysicalPlacements(
     }
     total += count
     if rank != nil {
-      guard let first = alignedPlacementStart(start: start, alignment: geometry.alignment)
-      else {
-        malformed = true
-        return
-      }
       if selected == nil && rank! < count {
-        selected = first + rank! * geometry.alignment
+        selected = kernelPhysicalBase(in: start..<end, geometry: geometry, rank: rank!)
         rank = 0
       } else if selected == nil {
         rank! -= count

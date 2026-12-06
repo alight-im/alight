@@ -38,6 +38,11 @@ final class TestLog {
     log.report(report, cpu: cpu, at: { at })
   }
   func install(_ filter: KernelLogFilter, cpu: UInt64) -> Bool { log.install(filter, cpu: cpu) }
+  func installWire(length: UInt64, byte: @escaping (UInt64) -> UInt8, cpu: UInt64)
+    -> KernelLogListInstallResult
+  {
+    log.installListWire(length: length, byte: byte, cpu: cpu)
+  }
   func unattended(_ unattended: Bool) -> Bool { log.setUnattended(unattended, cpu: 0) }
   func capacity() -> Int { Int(log.capacity) }
   var tail: [UInt8] { (0..<log.tailBytes).map { log.tailByte($0) } }
@@ -209,6 +214,69 @@ final class TestLog {
   #expect(sampled > 0 && sampled < 200)
   #expect(box.take().entries.map(\.3).prefix(3) == ["loud", "now recorded", "frame"])
   #expect(box.view.lost == 0)
+}
+
+private func canonicalLogListWire(_ rules: [KernelLogListEntry]) -> [UInt8]? {
+  guard let bytes = KernelLogListWireLayout.byteCount(entries: UInt64(rules.count)) else {
+    return nil
+  }
+  var wire = [UInt8](repeating: 0, count: Int(bytes))
+  guard
+    encodeKernelLogListWire(
+      entryCount: UInt64(rules.count), entry: { rules[Int($0)] },
+      write: { index, byte in
+        wire[Int(index)] = byte
+        return true
+      })
+  else { return nil }
+  return wire
+}
+
+@Test func canonicalWireLogListInstallsAtomicallyAsTheKernelControlInput() throws {
+  let box = try #require(TestLog(capacity: 64, filter: KernelLogFilter(defaultLevel: .trace)))
+  #expect(box.write(.gpu, .debug, cpu: 0, at: { 1 }, "before") == .stored)
+  let wire = try #require(canonicalLogListWire([
+    KernelLogListEntry(category: .gpu, level: .debug, action: .disable),
+    KernelLogListEntry(category: .trfs, level: .info, action: .enable),
+  ]))
+  #expect(
+    box.installWire(length: UInt64(wire.count), byte: { wire[Int($0)] }, cpu: 1) == .installed)
+  #expect(box.write(.gpu, .debug, cpu: 0, at: { 2 }, "after") == .filtered)
+  #expect(box.write(.trfs, .info, cpu: 0, at: { 3 }, "admitted") == .stored)
+  #expect(box.take().entries.map(\.3) == ["before", "admitted"])
+}
+
+@Test func malformedWireLogListInstallsNothingAndLeavesAdmissionUnchanged() throws {
+  let box = try #require(TestLog(capacity: 64, filter: KernelLogFilter(defaultLevel: .trace)))
+  var wire = try #require(canonicalLogListWire([
+    KernelLogListEntry(category: .gpu, level: .debug, action: .disable)
+  ]))
+  wire[4] = 2
+  #expect(
+    box.installWire(length: UInt64(wire.count), byte: { wire[Int($0)] }, cpu: 0) == .malformed)
+  #expect(box.write(.gpu, .debug, cpu: 0, at: { 1 }, "still enabled") == .stored)
+  wire[4] = KernelLogListWireLayout.version
+  #expect(
+    box.installWire(length: UInt64(wire.count - 1), byte: { wire[Int($0)] }, cpu: 0)
+      == .malformed)
+  #expect(box.write(.gpu, .debug, cpu: 0, at: { 2 }, "still enabled") == .stored)
+}
+
+@Test func aBusyLogRefusesWireInstallationWithoutReplacingTheList() throws {
+  let box = try #require(TestLog(capacity: 64, filter: KernelLogFilter(defaultLevel: .trace)))
+  let wire = try #require(canonicalLogListWire([
+    KernelLogListEntry(category: .sched, level: .info, action: .disable)
+  ]))
+  var nested: KernelLogListInstallResult?
+  let outer = box.write(
+    .sched, .info, cpu: 0,
+    at: {
+      nested = box.installWire(length: UInt64(wire.count), byte: { wire[Int($0)] }, cpu: 1)
+      return 1
+    }, "holder")
+  #expect(outer == .stored)
+  #expect(nested == .busy)
+  #expect(box.write(.sched, .info, cpu: 0, at: { 2 }, "unchanged") == .stored)
 }
 
 @Test func aDiagnosticReportedThroughTheLogReachesTheServiceAsTheSameReport() throws {

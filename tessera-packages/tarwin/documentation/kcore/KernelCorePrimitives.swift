@@ -49,13 +49,17 @@ enum KernelCorePrimitives {
         """#)
 
         DocText(#"""
+        KernelAtomicBitset is the shared-processor bitmap form. Its backing is caller-pinned storage formatted as atomic machine words; setting or clearing one bit is a single atomic read-modify-write in the ordering named by the operation, and claimFirstClear uses compare-exchange so two processors cannot receive the same clear-to-set transition. Scans are linear in the fixed word count and are snapshots of independent bits, never a pretend multiword atomic value. Use FixedSummaryBitset where selection cost must be width-independent, and use a lock or bespoke multiword protocol when several bits must change or be observed as one state.
+        """#)
+
+        DocText(#"""
         Byte primitives perform explicit-width little-endian and big-endian access without depending on host endianness or unaligned host loads. They are the only acceptable spelling when a kernel structure is a wire, firmware or device format. A byte-order helper never licenses an unvalidated buffer extent; callers prove the range first.
         """#)
 
         DocText("Collections").docHeading(1).tocID("collections")
 
         DocText(#"""
-        FixedRing is a fixed-capacity FIFO over initialized caller storage. Intrusive singly and doubly linked lists provide ownership-exact queues and membership removal. Intrusive trees provide ordered unique-key lookup without allocation; intrusive hash tables provide fixed-bucket integer-keyed lookup where ordering is unnecessary; the intrusive heap provides duplicate-tolerant priority ordering with exact reverse indexes for cancellation and repair.
+        FixedRing is a fixed-capacity FIFO over initialized caller storage. KernelSPSCRing is the shared single-producer/single-consumer FIFO: the producer publishes a bitwise-copyable element by writing its slot before a release store of the monotonic producer cursor, the consumer acquires that cursor before reading, and the consumer's own release/acquire cursor protocol proves when a slot may be reused. Control cursors are cache-line-separated pinned atomic words. The ring is exact only for one producer and one consumer; it is not an MPMC queue and it carries no destructor ownership. Intrusive singly and doubly linked lists provide ownership-exact queues and membership removal. Intrusive trees provide ordered unique-key lookup without allocation; intrusive hash tables provide fixed-bucket integer-keyed lookup where ordering is unnecessary; the intrusive heap provides duplicate-tolerant priority ordering with exact reverse indexes for cancellation and repair.
         """#)
 
         DocText(#"""

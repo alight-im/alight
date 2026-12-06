@@ -20,7 +20,10 @@ public struct MpPipe {
   /// Endpoint SendBuffer budget for this session's connection-level send
   /// plane. Shrinking never discards already accepted data; it only stops
   /// further admission until subflow/data acknowledgments drain the excess.
-  public private(set) var sendBufferLimit = MpPipeScheduler.byteCapacity
+  public private(set) var sendBufferLimit: Int
+  /// Connection-level send byte memory fixed by the pipe layout. The
+  /// endpoint budget may move inside it but never beyond it.
+  private let sendByteCapacity: Int
   /// Assignments consumed from the plane but not yet fully written into
   /// their subflow. TcpConnection.write has cork semantics — it refuses
   /// while output is pending — so a service cycle can meet a full pipe.
@@ -30,10 +33,6 @@ public struct MpPipe {
   /// (decision NET-126); they store mappings rather than payload pointers,
   /// with the send stream lending its ring view back at each service pass.
   private var pending: MpPendingTable
-  /// Hosted owner of the pending-assignment storage, intermediate exactly
-  /// like the readable and integrity stores until the whole pipe layout
-  /// becomes owner-supplied.
-  private let pendingStore: MpPendingStore
   /// Endpoint ReceiveBuffer capacity for the session's reassembly surface.
   /// Ordered bytes waiting for the application plus bytes held out of order
   /// never exceed it. The first attached subflow replaces the standalone
@@ -45,10 +44,6 @@ public struct MpPipe {
   /// exceed this storage, so admission remains exactly what the memory
   /// holds rather than what a growing array could lazily become.
   private var readable: MpReadableRing
-  /// Hosted owner of the ring's storage. The pipe conversion is partial:
-  /// when the rest of the object graph converts, this memory becomes the
-  /// composition owner's supply exactly as the mailbox conversions did.
-  private let readableStore: MpReadableStore
   private var finDelivered = false
   /// Session fast-close: once either direction fires, the pipe carries
   /// no more data. Required subflow resets are emitted during service.
@@ -61,10 +56,6 @@ public struct MpPipe {
   /// connection table's slots, so a registration the table cannot hold is
   /// refused rather than lazily grown into.
   private var integrity: MpIntegrityTable
-  /// Hosted owner of the table's storage, exactly as `readableStore`
-  /// owns the ring's: when the rest of the pipe converts, this memory
-  /// becomes the composition owner's supply.
-  private let integrityStore: MpIntegrityStore
   /// Initial-subflow option stripping is only safely recoverable before
   /// any joined subflow has ever been added.
   private var joinedSubflowAdded = false
@@ -84,9 +75,6 @@ public struct MpPipe {
   /// for the composition, not per-subflow mechanism state, and their full
   /// rings are composition backpressure rather than growth.
   private var facts: MpSubflowFacts
-  /// Hosted owner of the facts table's storage, exactly as
-  /// `integrityStore` owns the registry's.
-  private let factsStore: MpFactsStore
   /// The sole subflow carrying infinite-mapping fallback. The session-wide
   /// decision is separate and irreversible: even if that subflow later dies,
   /// RFC 8684 §3.7 forbids returning to MPTCP or joining replacement paths.
@@ -105,7 +93,6 @@ public struct MpPipe {
   /// in a fixed owner-memory FIFO. Publication removes an echo only after
   /// the subflow accepts it, so egress refusal is retry rather than loss.
   private var addressEchoes: MpAddressEchoQueue
-  private let addressEchoStore: MpAddressEchoStore
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address with a validated HMAC, or echoes one
@@ -167,41 +154,90 @@ public struct MpPipe {
   /// taking further control evidence from subflow rings until composition
   /// drains the surface, so peer ordering is never silently rewritten.
   private var controlEvents: MpControlQueue
-  private let controlEventStore: MpControlEventStore
+  /// Hosted lifetime owner for the memory image made by the convenience
+  /// initializer. Kernel composition supplies the memory itself and leaves
+  /// this nil; the pipe's mechanisms only attach the slices.
+  var memoryOwner: MpPipeMemoryOwner?
 
-  public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
-    precondition((1...1_048_576).contains(receiveBufferLimit))
-    // Validated by the precondition: creation memory is exactly the initial
-    // budget, so a valid limit always formats.
-    let store = MpReadableStore(capacity: receiveBufferLimit)!
-    readableStore = store
-    readable = MpReadableRing(store.bytes)!
-    // The fixed subflow capacity is small and always valid, so its table
-    // always formats.
-    let machines = MpIntegrityStore()
-    integrityStore = machines
-    integrity = MpIntegrityTable(formatting: machines.words, capacity: MpIntegrityStore.subflows)!
-    let assignments = MpPendingStore()
-    pendingStore = assignments
-    // The store uses the integrity capacity, a small valid constant, so
-    // formatting cannot fail.
-    pending = MpPendingTable(formatting: assignments.words, capacity: MpPendingStore.subflows)!
-    let factStore = MpFactsStore()
-    factsStore = factStore
-    facts = MpSubflowFacts(formatting: factStore.words, capacity: MpFactsStore.subflows)!
-    let events = MpControlEventStore()
-    controlEventStore = events
-    controlEvents = MpControlQueue(
-      formatting: events.words, capacity: MpControlEventStore.events)!
-    let echoes = MpAddressEchoStore()
-    addressEchoStore = echoes
-    addressEchoes = MpAddressEchoQueue(
-      formatting: echoes.words, capacity: MpAddressEchoStore.echoes)!
-    self.session = MpPipeSession(freezing: session)
+  /// Create a pipe over owner-supplied layout memory (decision NET-130).
+  /// The buffers must be at least the layout's counts; larger memory is a
+  /// uniform owner slot of which the layout uses a prefix. Every fixed
+  /// mechanism is formatted inside those slices before the pipe exists:
+  /// registration, queue and control fullness afterwards is wire-visible
+  /// backpressure rather than hidden allocation. A nil creation has not
+  /// committed any pipe state, although formatting may have zeroed memory
+  /// the owner explicitly supplied for a fresh pipe.
+  public init?(
+    session source: MpSession, receiveBufferLimit: Int = 1 << 20,
+    layout: MpPipeLayout,
+    words: UnsafeMutableBufferPointer<UInt64>,
+    bytes: UnsafeMutableRawBufferPointer,
+    paths: UnsafeMutableBufferPointer<LiaPath>
+  ) {
+    guard (1...1_048_576).contains(receiveBufferLimit),
+      receiveBufferLimit <= layout.receiveBytes,
+      words.count >= layout.wordCount,
+      bytes.count >= layout.byteCount,
+      paths.count >= layout.pathCount
+    else { return nil }
+
+    let schedulerWords = MpPipeLayout.slice(words, layout.schedulerWords)
+    let schedulerFlights = MpPipeLayout.slice(words, layout.schedulerFlightWords)
+    let schedulerEarly = MpPipeLayout.slice(words, layout.schedulerEarlyWords)
+    let receiveRuns = MpPipeLayout.slice(words, layout.receiveRunWords)
+    let sessionWords = MpPipeLayout.slice(words, layout.sessionWords)
+    let integrityWords = MpPipeLayout.slice(words, layout.integrityWords)
+    let pendingWords = MpPipeLayout.slice(words, layout.pendingWords)
+    let factWords = MpPipeLayout.slice(words, layout.factWords)
+    let controlWords = MpPipeLayout.slice(words, layout.controlWords)
+    let echoWords = MpPipeLayout.slice(words, layout.echoWords)
+
+    MpPipeLayout.clear(schedulerWords)
+    MpPipeLayout.clear(schedulerFlights)
+    MpPipeLayout.clear(receiveRuns)
+    var pathIndex = 0
+    while pathIndex < layout.pathCount {
+      paths[pathIndex] = LiaPath()
+      pathIndex += 1
+    }
+
+    guard let readable = MpReadableRing(
+        MpPipeLayout.slice(bytes, layout.readableBytesRange)),
+      let integrity = MpIntegrityTable(formatting: integrityWords, capacity: layout.subflows),
+      let pending = MpPendingTable(formatting: pendingWords, capacity: layout.subflows),
+      let facts = MpSubflowFacts(formatting: factWords, capacity: layout.subflows),
+      let controlEvents = MpControlQueue(formatting: controlWords, capacity: layout.events),
+      let addressEchoes = MpAddressEchoQueue(formatting: echoWords, capacity: layout.echoes),
+      let schedulerMemory = MpPipeSchedulerMemory(
+        ring: MpPipeLayout.slice(bytes, layout.schedulerRingRange),
+        words: schedulerWords,
+        paths: UnsafeMutableBufferPointer(rebasing: paths[0..<layout.pathCount]),
+        flights: schedulerFlights,
+        earlyWords: schedulerEarly,
+        subflows: layout.subflows),
+      let frozenSession = MpPipeSession(freezing: source, words: sessionWords)
+    else { return nil }
+
+    self.readable = readable
+    self.integrity = integrity
+    self.pending = pending
+    self.facts = facts
+    self.controlEvents = controlEvents
+    self.addressEchoes = addressEchoes
+    session = frozenSession
+    sendByteCapacity = layout.sendBytes
+    sendBufferLimit = layout.sendBytes
     self.receiveBufferLimit = receiveBufferLimit
-    scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
-    plane = MpPipeReceivePlane(idsn: session.peerIdsn &+ 1, byteCapacity: receiveBufferLimit)
-    switch session.role {
+    scheduler = MpPipeScheduler(
+      idsn: source.localIdsn &+ 1, memory: schedulerMemory,
+      sendBytes: layout.sendBytes, chunks: layout.chunks)
+    plane = MpPipeReceivePlane(
+      idsn: source.peerIdsn &+ 1, byteCapacity: receiveBufferLimit,
+      memory: MpPipeReceiveMemory(
+        bytes: MpPipeLayout.slice(bytes, layout.receiveBytesRange), runWords: receiveRuns),
+      runs: layout.receiveRuns)
+    memoryOwner = nil
+    switch source.role {
     case .initiator: initialMappingRequired = true
     case .responder: initialMappingRequired = false
     }
@@ -419,7 +455,7 @@ public struct MpPipe {
   /// enters the plane, while previously accepted bytes drain normally.
   @discardableResult
   public mutating func setSendBufferLimit(_ bytes: Int) -> Bool {
-    guard bytes >= 0, bytes <= MpPipeScheduler.byteCapacity else { return false }
+    guard bytes >= 0, bytes <= sendByteCapacity else { return false }
     sendBufferLimit = bytes
     return true
   }
@@ -1064,167 +1100,6 @@ public struct MpPipe {
   public var dataAckPosition: UInt64 { plane.dataAck }
 }
 
-/// Hosted owner of one pipe's wire-order control-event storage (decision
-/// NET-128). 128 events cover several undrained input passes across the
-/// fixed per-subflow event rings; when composition does not drain even
-/// that surface, pipe input leaves further evidence in those subflow rings
-/// instead of growing memory.
-final class MpControlEventStore {
-  static var events: Int { 128 }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    let count = MpControlQueue.storageWords(capacity: Self.events)!
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
-/// Hosted owner of one pipe's ADD_ADDR echo obligations. Thirty-two echo
-/// slots match the pipe's fixed subflow/address scale; publication service
-/// drains them, and a full queue backpressures further control input.
-final class MpAddressEchoStore {
-  static var echoes: Int { 32 }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    let count = MpAddressEchoQueue.storageWords(capacity: Self.echoes)!
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
-/// Hosted owner of one pipe's pending-assignment table storage (decision
-/// NET-126). Creation fixes the memory geometry at the same subflow count
-/// as the integrity registry: because removal drops an entry before the
-/// subflow id can be reused and service holds at most one assignment per
-/// subflow, correct pipe operation never reaches the table's full state.
-/// The bound is still explicit memory rather than a growing dictionary.
-final class MpPendingStore {
-  static var subflows: Int { MpIntegrityStore.subflows }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    // The capacity is a small compile-time constant, so the geometry is
-    // always valid.
-    let count = MpPendingTable.storageWords(capacity: Self.subflows)!
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
-/// Hosted owner of one pipe's facts-table storage (decision NET-127).
-/// Creation fixes the memory geometry at the same subflow count as the
-/// integrity registry: facts entries exist exactly for registered
-/// subflows, so correct pipe operation never reaches the full state.
-/// When the rest of the pipe converts, this memory becomes the
-/// composition owner's supply exactly as the integrity store's does.
-final class MpFactsStore {
-  static var subflows: Int { MpIntegrityStore.subflows }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    // The capacity is a small compile-time constant, so the geometry is
-    // always valid.
-    let count = MpSubflowFacts.storageWords(capacity: Self.subflows)!
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
-/// Hosted owner of one pipe's integrity-table storage (decision NET-123).
-/// Creation fixes the memory geometry: the table inside never grows, so a
-/// session's subflow registry is exact memory accounting — a registration
-/// beyond the capacity is refused rather than lazily grown into, exactly
-/// the backpressure the owner-supplied layout means. When the rest of the
-/// pipe converts, this allocation moves to the composition owner exactly
-/// as the mailbox conversions did.
-final class MpIntegrityStore {
-  /// Subflows one pipe's table holds. Sessions carry single-digit subflow
-  /// counts in practice; the capacity is memory geometry, not a protocol
-  /// constant, and a join beyond it is refused like any table-full state.
-  static var subflows: Int { 32 }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    // The capacity is a small compile-time constant, so the geometry is
-    // always valid.
-    let count = MpIntegrityTable.storageWords(capacity: Self.subflows)!
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
-/// Hosted owner of one pipe's reassembly ring storage (decision NET-122).
-/// Creation fixes the memory geometry: the ring inside never grows, so
-/// receive admission is exact memory accounting rather than lazy array
-/// growth. When the rest of the pipe converts, this allocation moves to
-/// the composition owner exactly as the mailbox conversions did.
-final class MpReadableStore {
-  let bytes: UnsafeMutableRawBufferPointer
-
-  init?(capacity: Int) {
-    guard capacity >= 1, capacity <= MpReadableRing.byteBound else { return nil }
-    bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 8)
-  }
-
-  deinit { bytes.deallocate() }
-}
-
-/// Hosted owner of one pipe's session-table storage (decision NET-129).
-/// Creation fixes the memory geometry: four records per subflow the
-/// integrity registry can hold — one for the subflow itself, the rest for
-/// the target, observed and advertised history its peer identifier
-/// carries — covers every correct wire exchange, because a subflow's
-/// attachment replaces the oldest same-identifier target or observation
-/// before it ever needs memory beyond that bound. A local-address or
-/// advertisement count beyond it is refused exactly like a full integrity
-/// registration: exact memory accounting rather than lazy growth. When
-/// the pipe layout exists this memory becomes composition owner supply
-/// exactly as the other pipe stores' does.
-final class MpPipeSessionStore {
-  static var records: Int { 4 * MpIntegrityStore.subflows }
-  let words: UnsafeMutableBufferPointer<UInt64>
-
-  init() {
-    // The capacity is a small compile-time constant, so the geometry is
-    // always valid.
-    let count = MpSessionTable.storageWords(records: Self.records)
-    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    words.initialize(repeating: 0)
-  }
-
-  deinit {
-    words.deinitialize()
-    words.deallocate()
-  }
-}
-
 /// The pipe-owned session: the same wire state `MpSession` carries, over
 /// memory fixed at pipe creation rather than lazily grown arrays
 /// (decision NET-129). The growing form remains the composition and test
@@ -1241,22 +1116,22 @@ public struct MpPipeSession {
   public typealias PeerAdvertisement = MpSession.PeerAdvertisement
 
   private var core: MpSessionTable
-  private let store: MpPipeSessionStore
+  private let words: UnsafeMutableBufferPointer<UInt64>
 
   /// Freeze a growing session's exact state into fixed memory. Pipe
   /// adoption happens at session birth, where live records are the
   /// initial local address at most; the fixed capacity holds four records
   /// per admissible subflow, so a session that cannot freeze never
   /// existed in correct composition.
-  init(freezing source: MpSession) {
-    let store = MpPipeSessionStore()
-    guard let frozen = source.frozen(records: MpPipeSessionStore.records) else {
-      preconditionFailure("session records exceed the pipe's fixed session memory")
-    }
+  init?(freezing source: MpSession, words: UnsafeMutableBufferPointer<UInt64>) {
+    let records = words.count / MpSessionTable.recordWords
+    guard records > 0, words.count == MpSessionTable.storageWords(records: records),
+      let frozen = source.frozen(records: records), frozen.words.count == words.count
+    else { return nil }
     frozen.words.withUnsafeBufferPointer { frozenWords in
-      store.words.baseAddress!.update(from: frozenWords.baseAddress!, count: frozenWords.count)
+      words.baseAddress!.update(from: frozenWords.baseAddress!, count: frozenWords.count)
     }
-    self.store = store
+    self.words = words
     core = frozen.core
   }
 
@@ -1275,7 +1150,7 @@ public struct MpPipeSession {
   @discardableResult
   public mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
     guard let address = NetAddress(address) else { return false }
-    return core.setInitialLocalAddress(address, store.words)
+    return core.setInitialLocalAddress(address, words)
   }
   mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
     guard let address = NetAddress(address) else { return }
@@ -1283,21 +1158,21 @@ public struct MpPipeSession {
   }
   func permitsPeerJoin(address: [UInt8], port: UInt16) -> Bool {
     guard let address = NetAddress(address) else { return false }
-    return core.permitsPeerJoin(address: address, port: port, store.words)
+    return core.permitsPeerJoin(address: address, port: port, words)
   }
   mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
     guard let address = NetAddress(address) else { return false }
-    return core.reserveLocalAddress(address, id: id, store.words)
+    return core.reserveLocalAddress(address, id: id, words)
   }
   mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
     guard let address = NetAddress(localAddress) else { return nil }
-    return core.joinParameters(localAddress: address, store.words)
+    return core.joinParameters(localAddress: address, words)
   }
   public mutating func joinInitiator(localAddress: [UInt8], backup: Bool = false)
     -> (handshake: MpJoinHandshake, addressId: UInt8)?
   {
     guard let address = NetAddress(localAddress) else { return nil }
-    return core.joinInitiator(localAddress: address, backup: backup, store.words)
+    return core.joinInitiator(localAddress: address, backup: backup, words)
   }
   @discardableResult
   public mutating func attach(_ subflow: Subflow) -> Bool {
@@ -1308,11 +1183,11 @@ public struct MpPipeSession {
       local: local, remote: remote, localPort: subflow.localPort,
       remotePort: subflow.remotePort, localAddressId: subflow.localAddressId,
       remoteAddressId: subflow.remoteAddressId, active: subflow.active)
-    return core.attach(tuple, store.words)
+    return core.attach(tuple, words)
   }
   var subflows: [Subflow] {
     var all: [Subflow] = []
-    core.forEachSubflow(store.words) {
+    core.forEachSubflow(words) {
       all.append(
         Subflow(
           local: $0.local.bytes, remote: $0.remote.bytes, localPort: $0.localPort,
@@ -1323,12 +1198,12 @@ public struct MpPipeSession {
   }
   public func observedPeerAddresses(for id: UInt8) -> [[UInt8]] {
     var all: [[UInt8]] = []
-    core.forEachObservedPeerAddress(for: id, store.words) { all.append($0.bytes) }
+    core.forEachObservedPeerAddress(for: id, words) { all.append($0.bytes) }
     return all
   }
   public func advertisedPeerAddresses(for id: UInt8) -> [PeerAdvertisement] {
     var all: [PeerAdvertisement] = []
-    core.forEachAdvertisedPeerAddress(for: id, store.words) {
+    core.forEachAdvertisedPeerAddress(for: id, words) {
       all.append(PeerAdvertisement(address: $0.bytes, port: $1))
     }
     return all
@@ -1338,10 +1213,10 @@ public struct MpPipeSession {
   ) -> Bool {
     guard let address = NetAddress(address) else { return false }
     return core.recordPeerAdvertisement(
-      id: id, address: address, port: port, sourcePort: sourcePort, store.words)
+      id: id, address: address, port: port, sourcePort: sourcePort, words)
   }
   mutating func withdrawPeerAddress(id: UInt8) -> Bool {
-    core.withdrawPeerAddress(id: id, store.words)
+    core.withdrawPeerAddress(id: id, words)
   }
   @discardableResult
   public mutating func detach(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16)
@@ -1349,6 +1224,6 @@ public struct MpPipeSession {
   {
     guard let local = NetAddress(local), let remote = NetAddress(remote) else { return false }
     return core.detach(
-      local: local, remote: remote, localPort: localPort, remotePort: remotePort, store.words)
+      local: local, remote: remote, localPort: localPort, remotePort: remotePort, words)
   }
 }

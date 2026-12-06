@@ -170,32 +170,35 @@ final class CriticalServiceTests: XCTestCase {
   /// The timer path with nothing lost, and the loss path with a full table:
   /// the first is constant, the second bounded by the table's fixed size.
   func testSupervisionBenchmarkWithAFullTable() {
-    withTable(capacity: 256) { table in
-      for service in 1...256 as ClosedRange<UInt64> {
+    let storage = UnsafeMutableBufferPointer<CriticalServiceSlot>.allocate(capacity: 256)
+    defer { storage.deallocate() }
+    let tableMemory = UnsafeMutablePointer<CriticalServiceTable>.allocate(capacity: 1)
+    defer {
+      tableMemory.deinitialize(count: 1)
+      tableMemory.deallocate()
+    }
+    tableMemory.initialize(to: CriticalServiceTable(storage: storage)!)
+    XCTAssertTrue(tableMemory.pointee.registerSupervisor(process: initProcess))
+    for service in 1...256 as ClosedRange<UInt64> {
+      XCTAssertEqual(
+        tableMemory.pointee.register(service: service, process: 1_000 + service, caller: initProcess),
+        .registered)
+    }
+    var generation: UInt64 = 1_256
+    var now: UInt64 = 0
+    // The measurement closure captures the copyable pointer, never the
+    // noncopyable table itself; it runs synchronously while the table lives.
+    measure {
+      for _ in 0..<2_000 {
+        now += tableMemory.pointee.policy.windowNanoseconds
+        XCTAssertEqual(tableMemory.pointee.poll(now: now, cpu: 0), .none)
+        guard case .restart = tableMemory.pointee.processLost(
+          process: generation, reason: 0, now: now, cpu: 0)
+        else { return XCTFail() }
+        generation += 1
         XCTAssertEqual(
-          table.register(service: service, process: 1_000 + service, caller: initProcess),
-          .registered)
-      }
-      var generation: UInt64 = 1_256
-      var now: UInt64 = 0
-      // `measure` runs its body synchronously here, so the table pointer does
-      // not escape the table's lifetime. Passing the pointer also keeps the
-      // noncopyable table itself out of the measurement closure, which the
-      // compiler cannot yet verify.
-      withUnsafeMutablePointer(to: &table) { tablePointer in
-        measure {
-          for _ in 0..<2_000 {
-            now += tablePointer.pointee.policy.windowNanoseconds
-            XCTAssertEqual(tablePointer.pointee.poll(now: now, cpu: 0), .none)
-            guard case .restart = tablePointer.pointee.processLost(
-              process: generation, reason: 0, now: now, cpu: 0)
-            else { return XCTFail() }
-            generation += 1
-            XCTAssertEqual(
-              tablePointer.pointee.register(
-                service: 256, process: generation, caller: initProcess), .restarted)
-          }
-        }
+          tableMemory.pointee.register(
+            service: 256, process: generation, caller: initProcess), .restarted)
       }
     }
   }

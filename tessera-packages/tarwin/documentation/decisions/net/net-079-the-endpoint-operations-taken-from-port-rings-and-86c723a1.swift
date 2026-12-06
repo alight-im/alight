@@ -18,7 +18,7 @@ enum DecisionNET079TheEndpointOperationsTakenFromPort86C723A1 {
         Tarwin §21.2 requires endpoint operations through port rings, and the kernel profile (AC-008, NET-036) allows no dictionary or array. The operations map was two hosted dictionaries, so taking, completing or closing cost dictionary storage and a port close depended on keys no peer chose. Constant ticket lookup is required because cancellation and completion name exactly one operation; per-port chains are required because closing a port must not scan operations of every other port.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the dictionaries behind a growing wrapper (not expressible in the profile and allocation on every operation). Scan all outstanding operations for a port close (cost grows with unrelated traffic). Keep one table per port (the number of ports is not fixed and tickets would no longer have one owner-wide ordering). Copy operations out to a separate close list (duplicates mutable state and invites divergence under cancellation).

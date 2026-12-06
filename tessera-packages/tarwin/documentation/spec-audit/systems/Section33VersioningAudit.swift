@@ -8,10 +8,13 @@ import DocKit
 enum Section33VersioningAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Mechanism")
+            .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34238–34489. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "34238-34489")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -75,6 +78,9 @@ enum Section33VersioningAudit {
           `hypervisorDeclarationAvailable` are named by no source but
           `Versioning.swift` itself; `admitBootBlock` and `checkChangeLog` by
           the benchmark and, for the second, `tarwin-changes-check`). Added:
+        """#)
+
+        DocText(#"""
           ◦ Gap, rule 1 ("Tarwin carries the train's version"): the kernel's
             train exists twice in a build and nothing joins the two.
             `build-kernel.sh` takes the train as its third argument
@@ -89,6 +95,9 @@ enum Section33VersioningAudit {
             compile. So a kernel built as any train but the first carries one
             train in its header and judges boot blocks as another. Read, not
             built with a second train.
+        """#)
+
+        DocText(#"""
           ◦ Gap, rule 4 ("The kernel of train T accepts blocks from
             `tarboot` and from kernels of the 52 trains ending at T"): the
             linked kernel accepts one train. `decodeHandoff`
@@ -105,8 +114,14 @@ enum Section33VersioningAudit {
             the kernel it enters. The second implementation of the window
             (`tarwin-update`, `TrainWindow`, `Versioning.swift:81`) is still
             reached only by the benchmark.
+        """#)
+
+        DocText(#"""
           ◦ Rule 2: as recorded. What a kernel does with a LibTessera of another
             train is not decided in any composition, because none loads one.
+        """#)
+
+        DocText(#"""
           ◦ Rule 3: the window is checked in the hosted DeviceKit model's
             launch plan (`tarwin-device/Sources/TarwinDeviceKit/Launch.swift:132`,
             `driverAPIOutsideWindow`). DeviceKit.md 19.2 has "the twelve Driver
@@ -115,9 +130,15 @@ enum Section33VersioningAudit {
             version exists (26.11, `DriverAPIVersion.first`,
             `Versioning.swift:208`), so there is nothing yet for a kernel to
             bridge and the rule is untested beyond the admission arithmetic.
+        """#)
+
+        DocText(#"""
           ◦ Rule 5: as recorded; no hypervisor call provider is in a kernel that
             serves a process (section 23), so nothing consults
             `hypervisorDeclarationAvailable`.
+        """#)
+
+        DocText(#"""
           ◦ Rule 6, defect in the record at 3564.
             `TARWIN-CHANGES.md` (../TARWIN-CHANGES.md) has one entry, 26.11.1,
             with the nine headings at line starts (`Additions` `:7`, `Removals`
@@ -135,10 +156,16 @@ enum Section33VersioningAudit {
             file is the packages' record, not this audit's; both are for its
             writers to repair. The zero bytes make text tools treat the file
             as binary.
+        """#)
+
+        DocText(#"""
           ◦ Rule 6 at 3607: the zero bytes are gone. The file had them up to
             sequence 3604 and has none from 3605 (counted at 3575, 3605 and
             3607); the entry has 9 headings at the same lines and the file is
             text again. The joined paragraphs of line 51 are still there.
+        """#)
+
+        DocText(#"""
           ◦ Rule 6 at 3706 (UP-038, folded at 3717; read, tests not run): a
             train manifest is signed only with a change log that records its
             train. `TrainSigningIdentity.sign(manifest:changes:)`
@@ -156,6 +183,9 @@ enum Section33VersioningAudit {
             entry, 26.11.1, the nine headings at lines 7, 9, 11, 37, 88, 95,
             97, 99 and 103, no zero byte, and the joined paragraphs of line 51
             still there.
+        """#)
+
+        DocText(#"""
           ◦ Rule 6 cites "the headings of TIR.md section 24.8". `TIR.md` is not
             in the roadmap folder (open question 1), so the five headings the
             checker takes from it (`ChangeLog.swift`, `ChangeLogHeading`)
@@ -193,6 +223,9 @@ enum Section33VersioningAudit {
           `:278`, `SystemCallInterface` `:291`, `admitLibTessera` `:312`,
           `hypervisorDeclarationAvailable` `:339`; `checkChangeLog`
           `ChangeLog.swift:65`, `changeLogTrainWindow` `:175`).
+        """#)
+
+        DocText(#"""
           ◦ Rule 1, gap stands. `build-kernel.sh` still gives its train
             argument to the image linker only
             (`tessera/build/tarwin-kernel/build-kernel.sh:28`, `:427`) and the
@@ -202,6 +235,9 @@ enum Section33VersioningAudit {
             side is joined: `RunningTrainTests`
             (`theBootPackageAndTheBuildAreTheSameTrain`) holds the constant to
             the newest train of `TARWIN-CHANGES.md`.
+        """#)
+
+        DocText(#"""
           ◦ Rule 2, closed in part. The statement "`admitLibTessera` is
             named by no source but `Versioning.swift` itself" still holds, but
             the interface it judges now has a use: a train manifest carries the
@@ -214,6 +250,9 @@ enum Section33VersioningAudit {
             that remains: no loader and no system-call entry compares a
             LibTessera image's train or table with the kernel's, so a process
             linked with another train's LibTessera would be served.
+        """#)
+
+        DocText(#"""
           ◦ Rule 3, closed in part. `driverBlocking` is now called where a
             train is verified for installing
             (`tarwin-update/Sources/TarwinUpdate/TrainInstall.swift:202`,
@@ -230,6 +269,9 @@ enum Section33VersioningAudit {
             with a train's own month, and neither is tested against the other.
             One Driver API version still exists (26.11), so "A kernel supports
             every Driver API version within" the window has nothing to bridge.
+        """#)
+
+        DocText(#"""
           ◦ Rule 4, gap stands for every kernel that is linked. The
             statement above that the train manifest "carries none" is out of
             date: the manifest carries the window (`TrainManifest.swift:11`,
@@ -249,9 +291,15 @@ enum Section33VersioningAudit {
             source and compiles it in
             (`tarwin-panic/recovery/embedded-modules.sh:19`, `:61`). At the
             first train the one-train history and the window are equal.
+        """#)
+
+        DocText(#"""
           ◦ Rule 5: as recorded. `hypervisorDeclarationAvailable` and
             `hypervisorClientSupported` (`Versioning.swift:348`) are named by
             no source but their own file.
+        """#)
+
+        DocText(#"""
           ◦ Rule 6: `TARWIN-CHANGES.md` has 465 lines at 10241 and one entry, 26.11.1,
             with the nine headings at lines 7, 9, 11, 37, 88, 95, 97, 99 and
             103 and no zero byte; the joined paragraphs of line 51 are still

@@ -294,12 +294,173 @@ final class SMPWakePlacementTests: XCTestCase {
     XCTAssertLessThanOrEqual(heaviest, 3)
   }
 
+  func testExactEnergyEvaluationRanksCapacityBeforeCost() {
+    // Static boot summaries deliberately hide the machine-wide capacity
+    // difference. The exact model says CPU 0 alone meets the demand, so it
+    // must win even though CPU 1 is cheaper and CPU 2 is the sleeper's home.
+    let topology = (0..<3).map {
+      var cpu = SMPTopology(cluster: 0, capacity: 1_000_000_000, energy: 8)
+      cpu.energyPlacementClass = UInt16($0 + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    XCTAssertTrue(fixture.heart(2).pointee.create(id: 9, qos: SchedClass.interactive))
+    let environments = fixture.environments()
+    var evaluated: [Int] = []
+    withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          let outcome = coordinator.wake(
+            thread: 9, resident: 2, now: 100, job: 7, requiredFeatures: 0,
+            demand: 750_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            energyEvaluation: { cpu, demand in
+              evaluated.append(cpu)
+              XCTAssertEqual(demand, 750_000_000)
+              switch cpu {
+              case 0:
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 100)
+              case 1:
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: false, machineCapacityPpb: 500_000_000, energyCost: 1)
+              default:
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: false, machineCapacityPpb: 500_000_000, energyCost: 1)
+              }
+            },
+            migrateMachineFrame: { _, _, _ in true })
+          XCTAssertEqual(outcome, .migrated(from: 2, to: 0, transition: .leftIdle(to: 9)))
+        }
+      }
+    }
+    XCTAssertTrue(evaluated.contains(0))
+    XCTAssertTrue(evaluated.contains(1))
+  }
+
+  func testMalformedExactEnergyEvaluationFailsItsClassClosed() {
+    let topology = (0..<2).map {
+      var cpu = SMPTopology(cluster: 0, energy: 8)
+      cpu.energyPlacementClass = UInt16($0 + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    let environments = fixture.environments()
+    withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          let outcome = coordinator.wake(
+            thread: 9, resident: 0, now: 100, job: 7, requiredFeatures: 0,
+            demand: 100_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            energyEvaluation: { cpu, _ in
+              cpu == 0
+                ? SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 50_000_000, energyCost: 1)
+                : SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 10)
+            },
+            migrateMachineFrame: { _, _, _ in true })
+          XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 9)))
+        }
+      }
+    }
+  }
+
+
+  func testOfflineEvacuationUsesExactEnergyCapacityBeforeCost() {
+    let topology = (0..<3).map {
+      var cpu = SMPTopology(cluster: 0, capacity: 1_000_000_000, energy: 8)
+      cpu.energyPlacementClass = UInt16($0 + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    var environments = fixture.environments()
+    environments[0] = SchedulerCPUEnvironment(online: false, thermalHeadroom: true, runningSiblingJob: 0)
+    var threads = [UInt64](repeating: 0, count: 4)
+    var moved: (thread: UInt64, from: Int, to: Int)?
+    let outcome = withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          threads.withUnsafeMutableBufferPointer { storage in
+            coordinator.evacuateOfflineCPU(
+              0, now: 100, environments: environmentBuffer, ledger: &ledger,
+              threads: storage,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: 0, demand: 750_000_000,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              energyEvaluation: { cpu, demand in
+                XCTAssertEqual(demand, 750_000_000)
+                return cpu == 2
+                  ? SchedulerWakeEnergyEvaluation(
+                    meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 100)
+                  : SchedulerWakeEnergyEvaluation(
+                    meetsDemand: false, machineCapacityPpb: 500_000_000, energyCost: 1)
+              },
+              migrateMachineFrame: { _, _, _ in true },
+              didMigrate: { thread, from, to in moved = (thread, from, to) })
+          }
+        }
+      }
+    }
+    guard case .report(let report) = outcome else { return XCTFail("\(outcome)") }
+    XCTAssertEqual(report.migrated, 1)
+    XCTAssertEqual(report.remaining, 0)
+    XCTAssertNil(report.firstFailure)
+    XCTAssertEqual(moved?.thread, 9)
+    XCTAssertEqual(moved?.from, 0)
+    XCTAssertEqual(moved?.to, 2)
+  }
+
+  func testExactEnergyEvaluationCostIsBoundedByClassesNotCPUs() {
+    for cpus in [128, 1_024] {
+      let classes = 8
+      let topology = (0..<cpus).map {
+        var cpu = SMPTopology(cluster: 0, energy: 8)
+        cpu.energyPlacementClass = UInt16($0 % classes + 1)
+        return cpu
+      }
+      let fixture = SMPFixture(topology)
+      for cpu in 0..<cpus {
+        XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+        XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+      }
+      XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+      let environments = fixture.environments()
+      var evaluations = 0
+      withLedger(clusters: 1) { ledger in
+        fixture.withCoordinator { coordinator in
+          environments.withUnsafeBufferPointer { environmentBuffer in
+            let outcome = coordinator.wake(
+              thread: 9, resident: 0, now: 100, job: 7, requiredFeatures: 0,
+              demand: 100_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer, ledger: &ledger,
+              energyEvaluation: { _, _ in
+                evaluations += 1
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 8)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            if case .rejected(let reason) = outcome { XCTFail("\(reason)") }
+          }
+        }
+      }
+      XCTAssertLessThanOrEqual(evaluations, classes * 3, "\(cpus) CPUs")
+    }
+  }
+
   /// Nanoseconds for one wake and the block that undoes it, on a machine of
   /// `cpuCount` CPUs in clusters of eight.
   private func wakeCost(cpus cpuCount: Int, unloadedCPU: Bool) -> Double {
-    let fixture = SMPFixture((0..<cpuCount).map {
-      SMPTopology(cluster: UInt32($0 / 8), energy: $0 % 16 < 8 ? 10 : 4, efficiency: $0 % 16 >= 8)
-    })
+    let topology: [SMPTopology] = (0..<cpuCount).map { cpu in
+      let energy: UInt32 = cpu % 16 < 8 ? 10 : 4
+      return SMPTopology(cluster: UInt32(cpu / 8), energy: energy, efficiency: cpu % 16 >= 8)
+    }
+    let fixture = SMPFixture(topology)
     for cpu in 0..<cpuCount where !(unloadedCPU && cpu == cpuCount - 1) {
       XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
       XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))

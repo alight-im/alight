@@ -1,4 +1,5 @@
 import KCore
+internal import _Volatile
 
 /// Byte-wide registers of a 16550A-compatible UART. The values are the
 /// architectural register indexes before the platform's register stride is
@@ -55,6 +56,52 @@ public protocol UART16550Registers {
   /// Write one byte-wide register in the platform's order.
   @_semantics("tarwin.context.any")
   mutating func writeUART16550(_ register: UART16550Register, value: UInt8)
+}
+
+/// Volatile memory-mapped byte access to one 16550A register window.
+///
+/// The value owns no mapping: architecture code must already have mapped the
+/// admitted physical window with device-memory attributes and must serialize
+/// the writer it creates. The byte stride is architecture and board evidence
+/// because neither the 16550 register numbering nor ACPI's full-16550 generic
+/// address encoding carries that spacing. Every operation is exactly one
+/// volatile byte load or store at `base + registerIndex * stride`; the driver
+/// itself supplies the operation order. This type performs no allocation,
+/// sleep, interrupt use, DMA or mapping ownership.
+public struct UART16550MemoryMappedRegisters: UART16550Registers, Sendable {
+  /// User or kernel virtual address of the mapped register window's first
+  /// byte. This is never the physical ACPI address: mapping is architecture
+  /// evidence established before construction.
+  public let baseAddress: UInt
+  /// Bytes between adjacent architectural register numbers.
+  public let registerStride: UInt
+
+  /// Create access to an already mapped window. Construction refuses a null
+  /// base, zero stride and arithmetic that cannot represent the scratch
+  /// register's address. It performs no memory access.
+  public init?(baseAddress: UInt, registerStride: UInt) {
+    guard baseAddress != 0, registerStride != 0 else { return nil }
+    let (scratchOffset, overflow) = registerStride.multipliedReportingOverflow(by: 7)
+    guard !overflow else { return nil }
+    let (_, endOverflow) = baseAddress.addingReportingOverflow(scratchOffset)
+    guard !endOverflow else { return nil }
+    self.baseAddress = baseAddress
+    self.registerStride = registerStride
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func readUART16550(_ register: UART16550Register) -> UInt8 {
+    VolatileMappedRegister<UInt8>(
+      unsafeBitPattern: baseAddress + UInt(register.rawValue) * registerStride
+    ).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func writeUART16550(_ register: UART16550Register, value: UInt8) {
+    VolatileMappedRegister<UInt8>(
+      unsafeBitPattern: baseAddress + UInt(register.rawValue) * registerStride
+    ).store(value)
+  }
 }
 
 /// The exact reason a 16550A early console cannot be started.

@@ -635,10 +635,215 @@ final class WalkerTests: XCTestCase {
       .fault(.stage1Reserved(va)))
   }
 
+
+  /// Encode an LPA2 output address as a table or leaf descriptor does: the
+  /// low field remains contiguous through bit 49 while output bits 51:50 are
+  /// carried in descriptor bits 9:8. This is deliberately not the same bit
+  /// layout as a non-LPA2 descriptor, where those positions are shareability.
+  private func armLPA2Output(_ intermediate: UInt64) -> UInt64 {
+    (intermediate & ((UInt64(1) << 50) - 1)) | (((intermediate >> 50) & 3) << 8)
+  }
+
+  private func armLPA2Leaf(_ intermediate: UInt64, ap: UInt64, af: Bool, dbm: Bool = false) -> UInt64 {
+    armLPA2Output(intermediate) | 3 | (ap & 3) << 6 | (af ? 1 << 10 : 0)
+      | (dbm ? 1 << 51 : 0)
+  }
+
+  private func assertArmLPA2HighOutputWalk(granuleShift: UInt8) {
+    var (memory, stage2) = makeIdentityMachine()
+    let granule = UInt64(1) << UInt64(granuleShift)
+    let stride = UInt64(granuleShift) - 3
+    let root: UInt64 = 0x10000
+    let tableHost: UInt64 = granuleShift == 14 ? 0x20000 : 0x1c000
+    let tableIPA = (UInt64(1) << 50) + granule
+    let dataIPA = (UInt64(1) << 51) + granule * 4
+    let dataHost: UInt64 = 0x80000
+    let virtualBits: UInt8 = granuleShift == 14 ? 26 : 25
+    let va: UInt64 = granuleShift == 14 ? 0x234567 : 0x123456
+
+    stage2.map(intermediate: tableIPA, host: tableHost, length: granule)
+    stage2.map(intermediate: dataIPA, host: dataHost, length: granule)
+
+    func index(_ level: Int) -> UInt64 {
+      let low = UInt64(granuleShift) + stride * UInt64(3 - level)
+      return (va >> low) & ((UInt64(1) << stride) - 1)
+    }
+    // The configured widths start this walk at level 2. Both the next-table
+    // descriptor and the final leaf use the high-output encoding, proving the
+    // walker does not reserve the format only to leaves.
+    _ = memory.store64(root + index(2) * 8, armLPA2Output(tableIPA) | 3)
+    _ = memory.store64(tableHost + index(3) * 8, armLPA2Leaf(dataIPA, ap: 1, af: true))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(
+        virtualBits: virtualBits, physicalBits: 52, granuleShift: granuleShift,
+        largePhysicalAddresses: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: dataHost + (va & (granule - 1)),
+        intermediateAddress: dataIPA + (va & (granule - 1)), permissions: .all))
+  }
+
+  func testArmLPA2FourKWalkDecodesHighOutputBitsInTableAndLeaf() {
+    assertArmLPA2HighOutputWalk(granuleShift: 12)
+  }
+
+  func testArmLPA2SixteenKWalkDecodesHighOutputBitsInTableAndLeaf() {
+    assertArmLPA2HighOutputWalk(granuleShift: 14)
+  }
+
+  func testArmLPA2OutputWidthIsEvidenceGated() {
+    XCTAssertFalse(
+      ArmStageOneConfiguration(physicalBits: 52, largePhysicalAddresses: false).valid)
+    XCTAssertTrue(
+      ArmStageOneConfiguration(physicalBits: 52, largePhysicalAddresses: true).valid)
+    XCTAssertFalse(
+      ArmStageOneConfiguration(physicalBits: 53, largePhysicalAddresses: true).valid)
+  }
+
+  func testArmLPA2RejectsEncodedOutputAboveConfiguredWidth() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let tableIPA = UInt64(1) << 50
+    let dataIPA = UInt64(1) << 51
+    let va: UInt64 = 0x3456
+    stage2.map(intermediate: tableIPA, host: 0x1c000, length: 4096)
+    stage2.map(intermediate: dataIPA, host: 0x80000, length: 4096)
+    _ = memory.store64(root, armLPA2Output(tableIPA) | 3)
+    _ = memory.store64(0x1c000 + (va >> 12) * 8, armLPA2Leaf(dataIPA, ap: 1, af: true))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(
+        virtualBits: 25, physicalBits: 51, granuleShift: 12,
+        largePhysicalAddresses: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testArmLPA2DirtyBitModifierRemainsBit51NotOutputAddress() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let tableIPA = UInt64(1) << 50
+    let dataIPA = (UInt64(1) << 50) + 0x20000
+    let dataHost: UInt64 = 0x80000
+    let va: UInt64 = 0x3456
+    let leafHost: UInt64 = 0x1c000
+    stage2.map(intermediate: tableIPA, host: leafHost, length: 4096)
+    stage2.map(intermediate: dataIPA, host: dataHost, length: 4096)
+    _ = memory.store64(root, armLPA2Output(tableIPA) | 3)
+    let leafAddress = leafHost + (va >> 12) * 8
+    _ = memory.store64(leafAddress, armLPA2Leaf(dataIPA, ap: 3, af: true, dbm: true))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(
+        virtualBits: 25, physicalBits: 52, granuleShift: 12,
+        dirtyBitManagement: true, largePhysicalAddresses: true))
+    let result = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+      privilege: .user, stage2: stage2, memory: memory)
+    guard case .translated(let host, let intermediate, let permissions) = result else {
+      XCTFail("expected an LPA2 DBM write translation, got \(result)")
+      return
+    }
+    XCTAssertEqual(host, dataHost + (va & 0xfff))
+    XCTAssertEqual(intermediate, dataIPA + (va & 0xfff))
+    XCTAssertTrue(permissions.contains(.write))
+    XCTAssertTrue(memory.readWord(leafAddress) & (1 << 7) == 0)
+  }
+
+  func testArmLPA2SixteenKDescriptorAddressHoleRemainsReserved() {
+    let (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let va: UInt64 = 0x2000
+    _ = memory.store64(root, armTable(level1) | 0x2000)
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(
+        granuleShift: 14, largePhysicalAddresses: true))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+
+  func testArmSixteenKLevelOneBlockIsReservedInBaseFormatAndAdmittedByLPA2() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let blockIPA = UInt64(1) << 36
+    let va: UInt64 = 0x12000
+    let dataHost: UInt64 = 0x80000
+    _ = memory.store64(root, armTable(level1))
+    // A level-one 16 KiB-granule block descriptor: type 0b01, user read/write
+    // AP[2:1]=1 and AF set. Its output is exactly the 64 GiB span base.
+    let block = blockIPA | 1 | 1 << 6 | 1 << 10
+    _ = memory.store64(level1 + ((va >> 36) & 2047) * 8, block)
+    stage2.map(intermediate: blockIPA + va, host: dataHost, length: 4096)
+
+    let base = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14))
+    XCTAssertEqual(
+      base.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+
+    let lpa2 = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(
+        granuleShift: 14, largePhysicalAddresses: true))
+    XCTAssertEqual(
+      lpa2.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: dataHost + (va & 0xfff), intermediateAddress: blockIPA + va,
+        permissions: .all))
+  }
+
+  func testArmRootOutsideAdmittedOutputWidthFaultsBeforeTableUse() {
+    let (memory, stage2) = makeIdentityMachine()
+    let root = UInt64(1) << 48
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(physicalBits: 48, granuleShift: 12))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: 0, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(root)))
+  }
+
+  func testX64AndRVRootsOutsidePhysicalWidthFaultBeforeTableUse() {
+    let (memory, stage2) = makeIdentityMachine()
+    let x64Root = UInt64(1) << 48
+    XCTAssertEqual(
+      X64StageOneWalker(configuration: X64StageOneConfiguration(physicalBits: 48)).translate(
+        virtualAddress: 0, rootIntermediateAddress: x64Root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(x64Root)))
+
+    let rvRoot = UInt64(1) << 50
+    XCTAssertEqual(
+      RVStageOneWalker(configuration: RVStageOneConfiguration(physicalBits: 50)).translate(
+        virtualAddress: 0, rootIntermediateAddress: rvRoot, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(rvRoot)))
+  }
+
   func testStageOnePackedDescriptionsRoundTripAndRejectReservedBits() {
     let armConfiguration = ArmStageOneConfiguration(
-      virtualBits: 48, physicalBits: 48, granuleShift: 14,
-      accessFlagUpdate: true, dirtyBitManagement: true, writeExecuteNever: true)
+      virtualBits: 48, physicalBits: 52, granuleShift: 14,
+      accessFlagUpdate: true, dirtyBitManagement: true, writeExecuteNever: true,
+      largePhysicalAddresses: true)
     let arm = NestedStageOneDescription.arm(
       configuration: armConfiguration, rootIntermediateAddress: 0x10000)
     XCTAssertEqual(
@@ -646,13 +851,19 @@ final class WalkerTests: XCTestCase {
         mode: arm.mode, packedConfiguration: arm.packedConfiguration,
         rootIntermediateAddress: arm.rootIntermediateAddress),
       arm)
-    for bit in [UInt64(19), 20, 29, 63] {
+    for bit in [UInt64(20), 29, 63] {
       XCTAssertNil(
         NestedStageOneDescription(
           mode: arm.mode, packedConfiguration: arm.packedConfiguration | 1 << bit,
           rootIntermediateAddress: arm.rootIntermediateAddress),
         "aarch64 configuration bit \(bit) is reserved")
     }
+    let invalidWidth = (arm.packedConfiguration & ~(UInt64(0xff) << 8)) | UInt64(64) << 8
+    XCTAssertNil(
+      NestedStageOneDescription(
+        mode: arm.mode, packedConfiguration: invalidWidth,
+        rootIntermediateAddress: arm.rootIntermediateAddress),
+      "an impossible physical width is malformed before root preflight shifts it")
 
     let x64Configuration = X64StageOneConfiguration(
       levels: 5, physicalBits: 52, nxe: true, writeProtect: true,
@@ -726,6 +937,38 @@ final class WalkerTests: XCTestCase {
           mode: description.mode, packedConfiguration: description.packedConfiguration,
           rootIntermediateAddress: 0x1000))
     }
+  }
+
+
+  func testStageOneDescriptionsRejectRootsOutsidePhysicalWidth() {
+    let arm = NestedStageOneDescription.arm(
+      configuration: ArmStageOneConfiguration(physicalBits: 48),
+      rootIntermediateAddress: 0x1000)
+    let x64 = NestedStageOneDescription.x64(
+      configuration: X64StageOneConfiguration(physicalBits: 48),
+      rootIntermediateAddress: 0x1000)
+    let rv = NestedStageOneDescription.rv64(
+      configuration: RVStageOneConfiguration(physicalBits: 50),
+      rootIntermediateAddress: 0x1000)
+    for (description, root) in [
+      (arm, UInt64(1) << 48),
+      (x64, UInt64(1) << 48),
+      (rv, UInt64(1) << 50),
+    ] {
+      XCTAssertNil(
+        NestedStageOneDescription(
+          mode: description.mode, packedConfiguration: description.packedConfiguration,
+          rootIntermediateAddress: root))
+    }
+
+    let lpa2 = NestedStageOneDescription.arm(
+      configuration: ArmStageOneConfiguration(
+        physicalBits: 52, largePhysicalAddresses: true),
+      rootIntermediateAddress: 0x1000)
+    XCTAssertNotNil(
+      NestedStageOneDescription(
+        mode: lpa2.mode, packedConfiguration: lpa2.packedConfiguration,
+        rootIntermediateAddress: UInt64(1) << 50))
   }
 
   func testRVSvnapotEncodingIsReservedWithoutEvidence() {

@@ -213,10 +213,19 @@ final class CriticalEntryTests: XCTestCase {
 
   func testInstallationGeometryAndSingleInstallation() {
     XCTAssertNil(criticalEntryBytesRequired(serviceCapacity: 0))
-    XCTAssertTrue(install(capacity: 2))
-    let first = storage
-    XCTAssertNotNil(first)
-    XCTAssertFalse(installCriticalEntry(storage: first!, serviceCapacity: 2, policy: policy))
+    guard let bytes = criticalEntryBytesRequired(serviceCapacity: 2) else {
+      return XCTFail("no layout for two services")
+    }
+    let short = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes - 1, alignment: 64)
+    defer { short.deallocate() }
+    XCTAssertFalse(installCriticalEntry(storage: short, serviceCapacity: 2, policy: policy))
+
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes + 1, alignment: 64)
+    storage = memory
+    let misaligned = UnsafeMutableRawBufferPointer(start: memory.baseAddress! + 1, count: bytes)
+    XCTAssertFalse(installCriticalEntry(storage: misaligned, serviceCapacity: 2, policy: policy))
+    XCTAssertTrue(installCriticalEntry(storage: memory, serviceCapacity: 2, policy: policy))
+    XCTAssertFalse(installCriticalEntry(storage: memory, serviceCapacity: 2, policy: policy))
   }
 
   func testSupervisorAndServiceRegistrationThroughTheLinkedEntries() {

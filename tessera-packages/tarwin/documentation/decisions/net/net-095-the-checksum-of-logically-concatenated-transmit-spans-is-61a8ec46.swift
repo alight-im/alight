@@ -18,7 +18,7 @@ enum DecisionNET095TheChecksumOfLogicallyConcatenatedTransmit61A8EC46 {
         Tarwin §21.2 requires zero-copy UDP sends to validate the checksum over the logical datagram, not over each scatter span independently, while the kernel profile (AC-008, NET-036) allows no temporary concatenating copy. RFC 1071 byte order makes an odd span boundary part of the following word, so the carry is mechanism, not caller policy. Keeping the accumulator in already converted `NetBytes` makes it available wherever `PacketBytes` views are used without a new owner-storage type.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Sum each span independently (misaligns bytes after an odd boundary). Concatenate spans into a temporary buffer before checksumming (an extra copy and allocation the zero-copy path exists to avoid). Expose only the hosted address-and-copy callback form (not expressible without allocation in the kernel profile).

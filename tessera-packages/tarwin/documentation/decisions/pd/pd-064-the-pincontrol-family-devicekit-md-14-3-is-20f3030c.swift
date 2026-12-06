@@ -12,7 +12,7 @@ enum DecisionPD064ThePincontrolFamilyDevicekitMd1420F3030C {
         The `PinControl` family (DeviceKit.md 14.3) is defined in `drivers/scmi`'s `PlatformServices` target beside `Clock`, `Regulator`, `Reset` and `PowerDomain`. Its unit is a pin state: a node below the controller that firmware references by phandle (`pinctrl-0` and the like), numbered on the controller and found by that handle. A selected state holds its pins, and a state that needs a pin another selected state holds is refused with `invalidRequest` and nothing written; `select(state:replacing:)` moves a device from one of its states to another in one step, in which shared pins go straight to the new function. A pin's configuration (bias, input Schmitt trigger, drive strength, slew rate, low power mode) can be read and changed member by member. The manager is the only client.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md 14.3 and Tarwin.md 19.2 name the family and say who provides it, not its operations.

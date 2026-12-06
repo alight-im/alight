@@ -21,7 +21,10 @@ public struct ProbeBuild: Sendable {
 }
 
 /// A complete compile-service output: the canonical evidence artifact, the
-/// executable image it is embedded in and the detached hybrid signature.
+/// canonical executable image whose text it describes and the detached hybrid
+/// signature. The artifact is compile-service evidence returned beside the
+/// image; PR-016 deliberately keeps it out of the signed ELF's exact section
+/// set.
 public struct ProbeSignedBuild: Sendable {
   public let artifact: [UInt8]
   public let image: [UInt8]
@@ -43,6 +46,10 @@ public enum ProbeBuildFailure: Error {
   case refused([ProbeFinding])
   case rejected(AnalysisFailure)
   case link(ProbeLinkRefusal)
+  /// The source or kit input changed after its one compile-time snapshot.
+  /// No image or signature is published for input whose two compiler reads
+  /// cannot be shown to describe one module.
+  case compileInputChanged
   /// The verified term graph could not be written as canonical evidence or
   /// bound to the exact native text. No artifact is emitted for that build.
   case evidence
@@ -64,6 +71,53 @@ public func probeSwiftCompiler() -> String? {
     if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
   }
   return nil
+}
+
+/// One compile input copied exactly once into the build's private working
+/// folder. The byte array is the snapshot evidence used to detect replacement
+/// of the file between the verification and code-generation compilations.
+struct ProbeCompileInput {
+  let path: String
+  let bytes: [UInt8]
+}
+
+private func readCompileInput(_ path: String, named name: String, into folder: URL)
+  -> ProbeCompileInput?
+{
+  guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty
+  else { return nil }
+  let destination = folder.appendingPathComponent(name)
+  do {
+    try data.write(to: destination, options: [.withoutOverwriting])
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o400], ofItemAtPath: destination.path)
+  } catch {
+    return nil
+  }
+  guard let reread = try? Data(contentsOf: destination), reread == data else { return nil }
+  return ProbeCompileInput(path: destination.path, bytes: Array(data))
+}
+
+func probeCompileInputUnchanged(_ input: ProbeCompileInput) -> Bool {
+  guard let current = try? Data(contentsOf: URL(fileURLWithPath: input.path)) else { return false }
+  return current == Data(input.bytes)
+}
+
+/// Copy the probe source and ProbeKit exactly once for one build. Swift's
+/// driver consumes paths, so the compile service cannot pass memory directly;
+/// the private copies are the closest exact input boundary available to a host
+/// compiler. They are read-only in a private folder and their bytes are
+/// compared again before the second compilation, closing the ordinary rename
+/// or overwrite race instead of silently verifying one module and signing
+/// another. A machine that lets an attacker write inside the compile service's
+/// private folder is outside the trusted-compiler boundary.
+func installProbeCompileInputs(source: String, kit: String, into folder: URL)
+  -> (source: ProbeCompileInput, kit: ProbeCompileInput)?
+{
+  guard let copiedKit = readCompileInput(kit, named: "ProbeKit.swift", into: folder),
+    let copiedSource = readCompileInput(source, named: "Probe.swift", into: folder)
+  else { return nil }
+  return (copiedSource, copiedKit)
 }
 
 private func compile(
@@ -97,14 +151,17 @@ private func buildVerifiedProbe(
   }
   let folder = FileManager.default.temporaryDirectory
     .appendingPathComponent("tarwin-probe-build-\(UUID().uuidString)")
-  guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true))
-    != nil
+  guard (try? FileManager.default.createDirectory(
+    at: folder, withIntermediateDirectories: true,
+    attributes: [.posixPermissions: 0o700])) != nil
   else { return .failure(.environment("cannot create \(folder.path)")) }
   defer { try? FileManager.default.removeItem(at: folder) }
+  guard let inputs = installProbeCompileInputs(source: source, kit: kit, into: folder)
+  else { return .failure(.environment("cannot snapshot the probe compile inputs")) }
 
   let module: [UInt8]
   switch compile(
-    swiftc, architecture, .module, kit: kit, source: source,
+    swiftc, architecture, .module, kit: inputs.kit.path, source: inputs.source.path,
     to: folder.appendingPathComponent("probe.ll"))
   {
   case .success(let bytes): module = bytes
@@ -118,14 +175,18 @@ private func buildVerifiedProbe(
   case .unreadable(let error): return .failure(.unreadable(error))
   }
 
+  guard probeCompileInputUnchanged(inputs.source), probeCompileInputUnchanged(inputs.kit)
+  else { return .failure(.compileInputChanged) }
   let object: [UInt8]
   switch compile(
-    swiftc, architecture, .object, kit: kit, source: source,
+    swiftc, architecture, .object, kit: inputs.kit.path, source: inputs.source.path,
     to: folder.appendingPathComponent("probe.o"))
   {
   case .success(let bytes): object = bytes
   case .failure(let failure): return .failure(failure)
   }
+  guard probeCompileInputUnchanged(inputs.source), probeCompileInputUnchanged(inputs.kit)
+  else { return .failure(.compileInputChanged) }
   switch linkProbeObject(object, architecture: architecture) {
   case .linked(let code, let entryOffset):
     return .success(

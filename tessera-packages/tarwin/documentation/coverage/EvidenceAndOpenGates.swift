@@ -32,35 +32,35 @@ enum TarwinCoverageEvidenceAndOpenGates {
         The source table is unfolded below. Its columns are `Hosted QEMU (arm64, x64, rv64)`, `Demonstrated` and `Still unverified`. Each device cell is a heading and preserves the two evidence columns exactly as labelled fields.
         """#)
 
-        DocText("[virtio-net](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-net")
+        DocText("[virtio-net](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-net").docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "1").docAttribute("tarwin.coverage.column", "device")
 
         DocText(#"""
         Demonstrated: Stable MAC, carrier, MTU; isolated two-NIC UDP, including [IPv6 with padding-only Hop-by-Hop and Destination Options](../tarwin-net/README.md); ARP/ND, SLAAC, active/passive TCP against libslirp.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "1").docAttribute("tarwin.coverage.column", "demonstrated")
 
         DocText(#"""
         Still unverified: Other IPv6 extension options, multi-queue/RSS, offloads, native guest bindings, full TCP conformance and physical line rate.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "1").docAttribute("tarwin.coverage.column", "still-unverified")
 
-        DocText("[virtio-gpu](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-gpu")
+        DocText("[virtio-gpu](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-gpu").docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "2").docAttribute("tarwin.coverage.column", "device")
 
         DocText(#"""
         Demonstrated: Fenced 2D resource and backing lifecycle; every pixel of the captured QEMU scanout matches.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "2").docAttribute("tarwin.coverage.column", "demonstrated")
 
         DocText(#"""
         Still unverified: 3D/Venus and live Metal/MosaicDisplay, native guest services, physical fences, presentation deadlines and bandwidth.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "2").docAttribute("tarwin.coverage.column", "still-unverified")
 
-        DocText("[virtio-input](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-input")
+        DocText("[virtio-input](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-input").docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "3").docAttribute("tarwin.coverage.column", "device")
 
         DocText(#"""
         Demonstrated: Serialized ids/name/serial/absolute configuration decode, whole-record event/status queue validation, completion clamping, drain-before-release retirement, multi-buffer out-of-order completion ownership, fail-closed consumption of malformed used entries even with no live buffer, and deterministic device-response fuzzing of completion timing/content and pin ownership.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "3").docAttribute("tarwin.coverage.column", "demonstrated")
 
         DocText(#"""
         Still unverified: QTest device-model execution, force-feedback upload, input subsystem and MosaicDisplay integration, physical interrupt, continuous watchdog-protected fuzz deployment and booted-guest evidence.
-        """#)
+        """#).docAttribute("tarwin.coverage.table", "hosted-qemu").docAttribute("tarwin.coverage.row", "3").docAttribute("tarwin.coverage.column", "still-unverified")
 
         DocText("How to repeat host tests").docHeading(1).tocID("how-to-repeat-host-tests")
 

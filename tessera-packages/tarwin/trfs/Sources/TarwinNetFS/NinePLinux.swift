@@ -72,6 +72,7 @@ public enum NinePL {
   public static let eexist: UInt32 = 17
   public static let einval: UInt32 = 22
   public static let enotempty: UInt32 = 39
+  public static let enodata: UInt32 = 61
   public static let enotsup: UInt32 = 95
 }
 

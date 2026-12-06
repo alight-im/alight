@@ -16,7 +16,7 @@ enum TraceWireFormats {
     """#)
 
     DocText(#"""
-    Ring regions are page-aligned and self-describing. Their headers carry version, geometry, CPU identity where applicable, producer head, consumer tail and loss counts. Self-description lets the service prove which CPU a mapping represents instead of trusting the order in which a caller supplied memory objects.
+    Ring regions are page-aligned and self-describing. Their headers carry version, geometry, CPU identity where applicable, producer head, consumer tail and loss counts. Self-description lets the service prove which CPU a mapping represents instead of trusting the order in which a caller supplied memory objects. Loss counts are monotonic cumulative evidence: export compares them with a service-side high-water mark and emits Perfetto loss presence once for each still-unreported increase, without moving any record tail, while a count regression invalidates the ring input.
     """#)
 
     DocText("User trace records").docHeading(1).tocID("user-trace-records")
@@ -47,6 +47,12 @@ enum TraceWireFormats {
 
     DocText(#"""
     Panic records are larger fixed evidence: one mandatory cause TLV, repeating register/backtrace pairs in dense CPU order, then one log tail and one trace tail. Offline or unresponsive CPUs have explicit marker forms rather than fabricated register bytes. Validation proves capture structure and complete tail records before recovery exports or clears the record.
+    """#)
+
+    DocText("Kernel log-list control").docHeading(1).tocID("kernel-log-list-control")
+
+    DocText(#"""
+    A kernel log list is canonical `TKLL` bytes: version, entry count, the exact `tessera.kernel` subsystem spelling, zeroed reserved bytes and fixed four-byte category/level/action entries. `KernelLog.installListWire` is the kernel application point. It validates and compiles the whole immutable input before taking the log writer, so malformed input changes nothing; a bounded busy refusal leaves the prior list installed for retry; and a successful replacement updates the fixed matrix before publishing the fast-path admission bits. This keeps control input out of the logging hot path without making installation partially visible.
     """#)
 
     DocText("Validation rule").docHeading(1).tocID("validation-rule")

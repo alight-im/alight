@@ -8,16 +8,17 @@ private func performanceFixture(
 ) throws -> (URL, Reference, Budget, UUID) {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno"))
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno\tvmx"))
   let budget = try #require(budgets(false).first { $0.name == key })
   let collection = UUID()
+  try writeReferenceEvidence(root: root, ref: ref, collection: collection)
   return (root, ref, budget, collection)
 }
 
 private func writeSeries(
   root: URL, ref: Reference, budget: Budget, collection: UUID,
   tarwin: Int, comparator: Int, workload: String? = nil,
-  independent: String = "yes", raw: String = "complete"
+  independent: String = "yes", raw: String = "complete", samples: UInt64 = 128
 ) throws {
   let systems =
     budget.baseline == "best-fs"
@@ -27,12 +28,12 @@ private func writeSeries(
     try writePerformanceCapture(
       root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
       value: tarwin, collection: collection, workload: workload,
-      independent: independent, raw: raw)
+      independent: independent, raw: raw, samples: samples)
     for system in systems {
       try writePerformanceCapture(
         root: root, ref: ref, budget: budget, system: system, trial: trial,
         value: comparator, collection: collection, workload: workload,
-        independent: independent, raw: raw)
+        independent: independent, raw: raw, samples: samples)
     }
   }
 }
@@ -208,6 +209,81 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 }
 
+@Test func performanceCapturesMustMatchTheSealedMethodArtifacts() throws {
+  let (root, ref, budget, collection) = try performanceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 96, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  let versions = root.appendingPathComponent("board/reference/workload-versions.tsv")
+  let exactVersions = try String(contentsOf: versions, encoding: .utf8)
+  try exactVersions.replacingOccurrences(
+    of: "budget\tmetadata.lookup\treference-workload\t1.0",
+    with: "budget\tmetadata.lookup\treference-workload\t1.1"
+  ).write(to: versions, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try exactVersions.write(to: versions, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  let configurations = root.appendingPathComponent("board/reference/workload-configuration.tsv")
+  let exactConfigurations = try String(contentsOf: configurations, encoding: .utf8)
+  let originalPayload = "reference configuration for metadata.lookup"
+  let changedPayload = "sealed but different configuration for metadata.lookup"
+  try exactConfigurations.replacingOccurrences(
+    of: "budget\tmetadata.lookup\t" + referenceTestDigest(originalPayload) + "\t"
+      + referenceTestHex(originalPayload),
+    with: "budget\tmetadata.lookup\t" + referenceTestDigest(changedPayload) + "\t"
+      + referenceTestHex(changedPayload)
+  ).write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try exactConfigurations.write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+}
+
+@Test func malformedPerformanceMethodArtifactsAreMissingEvidence() throws {
+  let (root, ref, budget, collection) = try performanceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 96, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  let compilers = root.appendingPathComponent("board/reference/compiler-options.txt")
+  let exact = try String(contentsOf: compilers, encoding: .utf8)
+  try FileManager.default.removeItem(at: compilers)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+  try exact.write(to: compilers, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try exact.replacingOccurrences(
+    of: "budget\tmetadata.lookup\t-\t-\t-\toptions-utf8-hex",
+    with: "budget\tmetadata.lookup\treference-compiler\t-\t-\toptions-utf8-hex"
+  ).write(to: compilers, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+}
+
+@Test func performanceScoringCoversTheCanonicalBudgetPopulationAtScale() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tyes\tno\tno\tvmx"))
+  let collection = UUID()
+  try writeReferenceEvidence(root: root, ref: ref, collection: collection)
+
+  // Exercise every budget, including battery rows, with a complete ten-trial
+  // series for every required comparator. Equal comparative measurements pass
+  // every ratio gate; small absolute maxima correctly fail numerically rather
+  // than disappearing into missing evidence. The scale of the loop is the
+  // point: artifact parsing, health validation, series identity and geometric
+  // means all compose across the canonical population, not only one fixture.
+  for budget in budgets(true) {
+    try writeSeries(
+      root: root, ref: ref, budget: budget, collection: collection,
+      tarwin: 100, comparator: 100, samples: 1_000)
+    let expected: Verdict =
+      budget.baseline == "absolute" && budget.limit < 100 ? .missed : .passed
+    #expect(budgetVerdict(root.path, ref, budget, collection: collection) == expected)
+  }
+}
+
 @Test func physicalDefinitionsSealPerformanceMethodVocabulary() throws {
   let ref = try #require(reference("physical\taarch64\tboard\tt\tl\tyes\tno\tno"))
   let text = requiredDefinitions(ref, run: UUID())
@@ -225,4 +301,20 @@ private func writeSeries(
   #expect(spec.contains("spec-cpu-2017"))
   let fio = try #require(rows.first { $0.contains("fio.read4k.q1") })
   #expect(fio.contains("\tfio\t"))
+
+  let artifacts = text.components(separatedBy: "\n").filter {
+    $0.hasPrefix("performance-method-artifact\t")
+  }
+  #expect(artifacts.count == 3)
+  #expect(artifacts.contains {
+    $0.contains("workload-versions\tworkload-versions.tsv\ttarwin-workload-versions\tv1\tcollection-arch-serial-bound\tcanonical-budget-population")
+  })
+  #expect(artifacts.contains {
+    $0.contains("workload-configuration\tworkload-configuration.tsv\ttarwin-workload-configuration\tv1\tcollection-arch-serial-bound\tcanonical-budget-population")
+      && $0.contains("configuration-sha256-payload-configuration-utf8-hex")
+  })
+  #expect(artifacts.contains {
+    $0.contains("compiler-options\tcompiler-options.txt\ttarwin-compiler-options\tv1\tcollection-arch-serial-bound\tcanonical-budget-population")
+      && $0.contains("compiler-options-sha256-payload-options-utf8-hex")
+  })
 }

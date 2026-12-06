@@ -52,6 +52,31 @@ final class MpPipeTests: XCTestCase {
     MpPipe(session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
   }
 
+  /// One standalone pipe scheduler over a measured pipe-memory image. The
+  /// returned owner must outlive every use of the scheduler; pipe
+  /// composition itself supplies the same slices directly rather than
+  /// making a scheduler-sized allocation.
+  private func standaloneScheduler() -> (scheduler: MpPipeScheduler, owner: MpPipeMemoryOwner)? {
+    guard let layout = MpPipeLayout(
+      receiveBytes: 1024, sendBytes: MpPipeLayout.defaultSendBytes,
+      subflows: 1, chunks: MpPipeLayout.defaultChunks,
+      events: 1, echoes: 1, receiveRuns: 1)
+    else { return nil }
+    let owner = MpPipeMemoryOwner(layout: layout)
+    guard let memory = MpPipeSchedulerMemory(
+      ring: MpPipeLayout.slice(owner.bytes, layout.schedulerRingRange),
+      words: MpPipeLayout.slice(owner.words, layout.schedulerWords),
+      paths: UnsafeMutableBufferPointer(rebasing: owner.paths[0..<layout.pathCount]),
+      flights: MpPipeLayout.slice(owner.words, layout.schedulerFlightWords),
+      earlyWords: MpPipeLayout.slice(owner.words, layout.schedulerEarlyWords),
+      subflows: layout.subflows)
+    else { return nil }
+    return (
+      MpPipeScheduler(
+        idsn: 1, memory: memory, sendBytes: layout.sendBytes, chunks: layout.chunks), owner
+    )
+  }
+
   /// Feed the connection an inbound data segment with a DSS mapping.
   private func feedInbound(
     _ c: inout TcpConnection, seq: UInt32, dsn: UInt64, payload: [UInt8], fin: Bool = false, at: UInt64
@@ -1838,7 +1863,9 @@ final class MpPipeTests: XCTestCase {
   }
 
   func testPipeSchedulerReusesFixedRingAcrossAcknowledgments() {
-    var scheduler = MpPipeScheduler(idsn: 1)
+    guard let fixture = standaloneScheduler() else { return XCTFail("no scheduler memory") }
+    defer { withExtendedLifetime(fixture.owner) {} }
+    var scheduler = fixture.scheduler
     XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
     let rounds = MpPipeScheduler.byteCapacity / 1024 + 2
     for round in 0..<rounds {
@@ -1857,7 +1884,9 @@ final class MpPipeTests: XCTestCase {
   }
 
   func testPipeSchedulerRollbackReusesUnsentTail() {
-    var scheduler = MpPipeScheduler(idsn: 1)
+    guard let fixture = standaloneScheduler() else { return XCTFail("no scheduler memory") }
+    defer { withExtendedLifetime(fixture.owner) {} }
+    var scheduler = fixture.scheduler
     XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
     let original = [UInt8](repeating: 7, count: 100)
     XCTAssertTrue(scheduler.write(original[...]))
@@ -1879,7 +1908,9 @@ final class MpPipeTests: XCTestCase {
   }
 
   func testPipePendingPayloadReconstructsAcrossShortening() {
-    var scheduler = MpPipeScheduler(idsn: 1)
+    guard let fixture = standaloneScheduler() else { return XCTFail("no scheduler memory") }
+    defer { withExtendedLifetime(fixture.owner) {} }
+    var scheduler = fixture.scheduler
     XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
     let original: [UInt8] = [1, 2, 3, 4]
     XCTAssertTrue(scheduler.write(original[...]))

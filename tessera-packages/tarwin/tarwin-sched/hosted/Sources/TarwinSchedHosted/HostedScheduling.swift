@@ -1,5 +1,6 @@
 import TarwinArchHostedMachine
 import TarwinSched
+import TarwinSchedEnergy
 
 // The hosted port gives its scheduler boundary the shapes of
 // `SchedulerMachine` without importing the scheduler; the conformance lives
@@ -12,6 +13,7 @@ extension HostedSchedulerMachine: @retroactive SchedulerMachine {}
 /// the CPU's best static efficiency point.
 struct HostedSchedulerFrequencyConversion {
   let points: [FrequencyPoint]
+  let states: [CPUPerformanceState]
   let staticEnergy: CPUStaticEnergyModel
 }
 
@@ -72,6 +74,8 @@ func hostedSchedulerFrequencyConversion(
 
   var points: [FrequencyPoint] = []
   points.reserveCapacity(hostedPoints.count)
+  var states: [CPUPerformanceState] = []
+  states.reserveCapacity(hostedPoints.count)
   var best: (model: CPUStaticEnergyModel, hz: UInt64)?
   for point in hostedPoints {
     let domainCapacity = UInt64(point.capacity) * 1_000_000_000 / UInt64(maximumCapacity)
@@ -85,6 +89,11 @@ func hostedSchedulerFrequencyConversion(
 
     points.append(FrequencyPoint(
       hz: point.hz, capacity: UInt32(domainCapacity), energy: UInt32(energy)))
+    states.append(CPUPerformanceState(
+      performance: point.capacity, frequencyHz: point.hz,
+      domainCapacityPpb: UInt32(domainCapacity), machineCapacityPpb: UInt32(machineCapacity),
+      energyMicrowattsPerReferenceCPU: UInt32(energy),
+      powerMicrowatts: point.powerMicrowatts))
     let candidate = CPUStaticEnergyModel(
       capacityPpb: cpuCapacityPpb, efficientCapacityPpb: UInt32(machineCapacity),
       energyMicrowattsPerReferenceCPU: UInt32(energy))
@@ -102,7 +111,8 @@ func hostedSchedulerFrequencyConversion(
     }
   }
   guard let staticEnergy = best?.model else { return nil }
-  return HostedSchedulerFrequencyConversion(points: points, staticEnergy: staticEnergy)
+  return HostedSchedulerFrequencyConversion(
+    points: points, states: states, staticEnergy: staticEnergy)
 }
 
 /// The same conversion with the machine-wide capacity model looked up from

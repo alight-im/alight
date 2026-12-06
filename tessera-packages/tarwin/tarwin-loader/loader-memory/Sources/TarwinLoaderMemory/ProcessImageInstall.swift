@@ -683,6 +683,24 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     return layout.pointee.hasSurplus || layout.pointee.reserveSurplus()
   }
 
+  /// The whole static-TLS layout before a composed closure batch, when the
+  /// installer's pinned memory is owned. The layout is value state and the
+  /// batch runs under the process's image exclusion, so this copy is exact.
+  func tlsLayoutSnapshot() -> StaticTLSLayout? {
+    guard pinnedMemoryIsOwned else { return nil }
+    return layout.pointee
+  }
+
+  /// Restore a snapshot after every image of a refused composed batch has
+  /// been removed. Per-image removal deliberately keeps a published surplus,
+  /// but publication failure means the initial load never completed: its
+  /// newly reserved surplus leaves with the rest of the batch. Calls run in
+  /// that rollback edge alone, never as a general TLS mutation.
+  mutating func restoreTLSLayoutAfterRefusedBatch(_ snapshot: StaticTLSLayout?) {
+    guard pinnedMemoryIsOwned, let snapshot else { return }
+    layout.pointee = snapshot
+  }
+
   public mutating func remove(_ image: Int) {
     guard pinnedMemoryIsOwned else { return }
     guard var open = opened(image), let bound = open.bound, let placement = open.placement

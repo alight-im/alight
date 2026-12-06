@@ -88,4 +88,38 @@ public struct VerifiedProbeKernelIntegration<
   ) -> ProbeLifecycleProvider<Wrapped, M> {
     unsafe ProbeLifecycleProvider(wrapped: wrapped, machine: machine, probes: probes)
   }
+
+  /// Construct the complete per-thread system-call provider for verified
+  /// probes. The machine inside that provider is first the verified machine
+  /// (device-signature admission, helper-vector/text sealing, map pinning and
+  /// meter evidence) and then the Probe object machine (queued destruction).
+  /// `Probe.attach` is decoded against the same machine generation and this
+  /// integration's pinned probe space, routed beside `Wrapped` without type
+  /// erasure, and wrapped in post-call settle/reclaim maintenance.
+  ///
+  /// `context` is composition-time wiring rather than a retained callback:
+  /// it receives the exact machine after both adapters are applied, creates
+  /// the calling thread's `KernelCallContext` with that machine, and returns
+  /// the context together with the provider chain for the kernel's other
+  /// calls. This keeps the attach decoder, object destruction and lifecycle
+  /// settlement on one machine generation instead of three copies that agree
+  /// only by convention.
+  public func callProvider<Base: CallMachine, Wrapped: CallProvider>(
+    base: Base,
+    context: (ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>>) -> (
+      KernelCallContext<ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>>>, Wrapped
+    )
+  ) -> ProbeLifecycleProvider<
+    CallProviderRouter<
+      ProbeAttachCalls<
+        KernelProbeContext<ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>>>
+      >,
+      Wrapped
+    >,
+    ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>>
+  > {
+    let verified = unsafe VerifiedProbeMachine(base: base, verifier: verifier, backing: backing)
+    return unsafe ProbeKernelIntegration(probes: probes).callProvider(
+      base: verified, context: context)
+  }
 }

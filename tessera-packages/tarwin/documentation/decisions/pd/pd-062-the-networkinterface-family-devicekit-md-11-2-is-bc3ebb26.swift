@@ -12,7 +12,7 @@ enum DecisionPD062TheNetworkinterfaceFamilyDevicekitMd11BC3EBB26 {
         The `NetworkInterface` family (DeviceKit.md 11.2) is defined by `drivers/usb-net`'s `NetworkInterface` target until a shared package holds it: an endpoint carries what the interface is (hardware address, transmission unit range, number of queues, offload bits, whether it reports its link, whether it wakes on a pattern), `link()`, `counters()`, `setReceiveFilter` (promiscuous, and a list of group addresses or every group) and `framesWaiting(queue:)`, the stack's signal that a queue's ring has news. Frames never pass through the endpoint; they travel the network ring pair (Tarwin.md 21.4). A request on an interface that is leaving, stopped or unplugged answers `deviceRemoved`; on one whose device failed, `deviceNotResponding`.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md 11.2 lists what the family carries (queues as ring pairs, link state, speed, offloads, filters, wake patterns) without a method surface, and no package defines it.

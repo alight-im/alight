@@ -24,7 +24,7 @@ enum DecisionsConversionIntegrity {
         DocText("Fidelity rules").docHeading(1).tocID("fidelity-rules")
 
         DocText(#"""
-        Decision and reason cells are preserved verbatim. No row is compressed into a summary, no missing text is invented and no corrupt text is repaired by guessing. Test references and evidence references embedded in reason cells remain verbatim inside those cells. References carried in additional unheaded markdown columns are preserved as separately headed content on the affected pages rather than being compressed away.
+        Decision and reason cells are preserved verbatim. No row is compressed into a summary, no missing text is invented and no corrupt text is repaired by guessing. Test references and evidence references embedded in reason cells remain verbatim inside those cells. References, ledger status and design rationale carried in additional unheaded markdown columns are preserved as separately headed content on the affected pages rather than being compressed away.
         """#)
 
         DocText(#"""
@@ -33,6 +33,10 @@ enum DecisionsConversionIntegrity {
 
         DocText(#"""
         Rows whose markdown has only one populated cell after the identifier are converted with a single combined decision-and-rationale section: the conversion does not invent a boundary the source does not draw. 71 rows convert this way. Rows whose identifiers repeat in the markdown remain distinct pages in source order; the repeated identifiers are SY-001 (ledger lines 596 and 652), AR-045 (ledger lines 1732 and 1734) and RC-014 (ledger lines 2962 and 2986), and each affected page records its occurrence ordinal in its provenance.
+        """#)
+
+        DocText(#"""
+        The headed Reason column is positional rather than inferred from its prose. Whenever a row carries populated text in that column its page labels the text Reason, even when the cell is itself a list of specification sections or also names rejected alternatives. Specification references, evidence references, rejected alternatives and ledger status are separate headings only for additional unheaded cells after the headed reason; they never replace the Reason section of a row that has one. Additional cells that are design rationale rather than references, status or rejected alternatives are labelled Additional implementation rationale, so no converted page uses a generic additional-column heading.
         """#)
 
         DocText("Irregular source rows").docHeading(1).tocID("irregular-source-rows")
@@ -62,11 +66,11 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        In the reverse direction, the decision, combined decision-and-rationale, reason and additional-column sections of each page cover all non-table-delimiter text of their source row in source order. Once conversion metadata is excluded, every row reduces to its row marker, identifier, table delimiters and separating whitespace; the unheaded line 2897 is covered separately and exactly by the quoted stray suffix on the OB-093 page. No decision, reason, evidence reference or test reference was dropped.
+        In the reverse direction, the decision, combined decision-and-rationale, reason and additional headed sections of each page cover all non-table-delimiter text of their source row in source order. The section sequence was also checked against the row's cell boundaries: adjacent source-derived sections have exactly the table delimiter of their source cells between them, apart from the explicitly irregular line-2896 rows. Once conversion metadata is excluded, every row reduces to its row marker, identifier, table delimiters and separating whitespace; the unheaded line 2897 is covered separately and exactly by the quoted stray suffix on the OB-093 page. No decision, reason, evidence reference or test reference was dropped.
         """#)
 
         DocText(#"""
-        Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The original conversion audit also parsed every file cleanly as Swift under `swiftc -parse`. That audit was run with the workspace at main sequence 20002. A subsequent digest comparison of the conversion output against the same markdown inputs found the 3,098 ordinary rows unchanged byte-for-byte and both irregular line-2896 segments unchanged byte-for-byte.
+        Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The positional-heading audit found 3,029 decision pages with a separate Reason section exactly matching the rows with separate headed reason text and 71 pages with the combined decision-and-rationale section, with no page repeating a heading or table-of-contents identifier. A digest comparison at main sequence 20227 found all 3,091 Tarwin row digests and all 9 Tessera row digests unchanged byte-for-byte. All 3,103 files were parsed cleanly as Swift under `swiftc -parse` after those audits at main sequence 20227.
         """#)
     }
 }

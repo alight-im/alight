@@ -8,10 +8,13 @@ import DocKit
 enum Section28ObservabilityAndDebuggingAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "30596-31492")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -225,6 +228,9 @@ enum Section28ObservabilityAndDebuggingAudit {
 
         DocText(#"""
         • Gaps, read at 2449:
+        """#)
+
+        DocText(#"""
           ◦ §28.1: the seventeen categories are `KernelCategory`
             (`Rings.swift:1`) and the one-compare filter is `KernelLogFilter`
             (`KernelLog.swift:73`), but no source outside
@@ -233,6 +239,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             conformers only in host tests
             (`tarwin-syscall/providers/Tests/TarwinProviderTests/ProviderTests.swift:1038`,
             `libtessera/Tests/LibTesseraNativeTests/Support.swift:90`).
+        """#)
+
+        DocText(#"""
           ◦ §28.3: the `PerformanceSession` object and its owner and `Debug`
             scope rule are in `Native.swift:7` and `ObjectAuthority.swift:6`; the
             sample record and its sources (frame pointers, shadow stack, SPE, PEBS,
@@ -249,6 +258,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             scale benchmarks `ScaleBenchmarks.swift`, and on a QEMU aarch64 CPU
             `counters/tests/Aarch64CounterProbe/run.sh` (cycles and instructions
             per session, the privilege filter, one sample a period). Still open:
+        """#)
+
+        DocText(#"""
             ▪ nothing constructs it: the session calls are bound to the counters
               in `counters/Sources/TarwinCounterCalls/Calls.swift`
               (`performanceSessionCall`, `performanceSessionDestroyed`; OB-053,
@@ -261,13 +273,22 @@ enum Section28ObservabilityAndDebuggingAudit {
               (this entry, written at 2637, was removed by the push that landed as
               2643 and restored at 2645, when both functions still had no caller
               outside their tests);
+        """#)
+
+        DocText(#"""
             ▪ no architecture package routes a unit's overflow interrupt (the PMU
               PPI, the local APIC performance vector, the rv64 counter-overflow
               interrupt) to `CpuCounters.overflow`; the aarch64 probe polls the
               overflow flags with interrupts masked;
+        """#)
+
+        DocText(#"""
             ▪ the x64 and rv64 units have run only against their register models:
               QEMU's TCG x86 CPU has no counters and the rv64 probes boot without
               SBI firmware;
+        """#)
+
+        DocText(#"""
             ▪ the statistical profiling extensions are programmed in the units
               (OB-054 to OB-058): Arm SPE in `ArmProfiling.swift` (the profiling
               buffer and its packet decoder), Intel PEBS (the debug store area,
@@ -290,6 +311,9 @@ enum Section28ObservabilityAndDebuggingAudit {
               but cycles on IBS, a non-branch event on PEBS before the baseline)
               and a second sampling session on the same CPU are sampled by the
               counter's interrupt.
+        """#)
+
+        DocText(#"""
             ▪ At 2750 (AH-041, landed at 2742): the hosted machine has a
               performance monitoring unit as registers
               (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PerformanceUnit.swift`,
@@ -305,6 +329,9 @@ enum Section28ObservabilityAndDebuggingAudit {
               package, so `CpuCounters`' multiplexing, wrap handling and precise
               sampling have not run over it and the hosted kernel has no
               performance session; the open items above are unchanged.
+        """#)
+
+        DocText(#"""
             ▪ At 3629 (OB-062): the wrapper exists, the nested package
               `tarwin-trace/counters/hosted` (`TarwinCountersHosted`).
               `HostedCounterUnit` (`Sources/TarwinCountersHosted/Unit.swift`) is
@@ -326,6 +353,9 @@ enum Section28ObservabilityAndDebuggingAudit {
               depend on the package, so its scheduler calls neither `switched`
               nor `tick`, its interrupt handler does not route `.performance` to
               `interrupt`, and it still has no performance session.
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 2 ("and to the firmware's persistent error store where one
             exists"): the store is ACPI's Error Record Serialization
             Table: a bounded instruction interpreter, the panic record framed as a
@@ -335,6 +365,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             `ErstPlatform` (the table, register and physical-memory access), so no
             booted image writes a firmware store, and nothing has run against real
             firmware.
+        """#)
+
+        DocText(#"""
           ◦ §28.5 ("Release images contain no kernel debugger"): the image build
             has one kind of image and lists `TarwinDebugImage` among its modules
             (`tessera/build/tarwin-kernel/build-kernel.sh:101`). Nothing in the
@@ -343,6 +376,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             release or debug switch enforces the rule, and no transport (network
             or serial) is bound to `DebugTransport`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/Transport.swift:5`).
+        """#)
+
+        DocText(#"""
           ◦ `KernelObserverPlatform`, `CrashSnapshot` and `TraceCallContext` have
             conformers only in host tests; `PanicSnapshots` only there and in
             `tarwin-panic/tests/LivePanicProbe`.
@@ -351,6 +387,9 @@ enum Section28ObservabilityAndDebuggingAudit {
         DocText(#"""
         • Re-read clause by clause at 2645. The gaps of 2449 stand, with these
           changes of fact:
+        """#)
+
+        DocText(#"""
           ◦ §28.1: `TarwinTrace` is now imported outside its package by
             `tarwin-panic/record/Sources/TarwinPanicRecord/PanicRecord.swift`
             (whose `StoppedMachineSnapshots`, `:83`, is the one `PanicSnapshots`
@@ -364,6 +403,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             and `libtessera/Tests/LibTesseraNativeTests/Support.swift:90`. "Kernel
             log entries reach the logger service through a ring": no logger
             service and no mapping of the ring into one exist.
+        """#)
+
+        DocText(#"""
           ◦ §28.2 ("The trace service exports traces in the Perfetto trace
             format"): the exporter is a host library
             (`tarwin-trace/export/Sources/PerfettoExport/Perfetto.swift`); there is
@@ -372,16 +414,28 @@ enum Section28ObservabilityAndDebuggingAudit {
             calls": `TraceCallContext` still has conformers only in host tests
             (`ProviderTests.swift:1190`, `Support.swift:90`), so no kernel gives a
             thread its ring.
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 2: `ErstPlatform` has a second test conformer over the
             hosted machine,
             `tarwin-panic/tests/HostedPanic/Tests/HostedPanicTests/HostedErrorStore.swift:8`;
             none in non-test sources.
+        """#)
+
+        DocText(#"""
           ◦ §28.5: `TarwinDebugImage` is at `build-kernel.sh:116` and
             `--gc-sections` at `:211`; the build still has no release or debug
             switch.
+        """#)
+
+        DocText(#"""
           ◦ §28.5 at 4581 ("over the network or a serial line"): the hosted
             machine now models the serial line (AH-048, section 5); nothing
             joins `TarwinDebugImage`'s remote protocol to it or to any UART.
+        """#)
+
+        DocText(#"""
           ◦ Evidence on a target, new at 2629 (AC-033): six Trace cases of the
             conformance guest run `TarwinTrace` on the aarch64, x64 and rv64 QEMU
             machines (`conformance/guest/Sources/GuestCases/Trace.swift:1690`:
@@ -446,6 +500,9 @@ enum Section28ObservabilityAndDebuggingAudit {
           through `PolledDeviceAccess` (`:17`); memory is copied through the
           work area and the device is never given the address of dumped
           memory. Gaps that remain:
+        """#)
+
+        DocText(#"""
           ◦ No source outside the tests conforms to `PolledDeviceAccess`,
             constructs a `PolledWorkArea`, a `DumpPartition` or either device,
             or calls `writeKernelDump` (searched in every package and
@@ -455,6 +512,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             (`tarwin-panic/Sources/TarwinPanic/PanicCoordinator.swift:353`)
             records no dump on any image, debug or release; nothing reserves
             the work area at boot or finds the dump partition.
+        """#)
+
+        DocText(#"""
           ◦ "the boot device": the two writers cover NVMe and virtio-blk.
             `drivers/` also has UFS and USB storage drivers, and there is no
             polled writer for either, so an image that boots from one of them
@@ -499,6 +559,9 @@ enum Section28ObservabilityAndDebuggingAudit {
           `TarwinCounterCalls`, `TarwinCountersHosted` and `PerfettoExport` by
           nothing. The hosted kernel (`tessera/build/tarwin-hosted`) depends on
           none of them.
+        """#)
+
+        DocText(#"""
           ◦ §28.1 ("The kernel logs through the system logging framework under
             subsystem `tessera.kernel`"): unchanged in the linked kernel, which
             constructs no `KernelLog` and no `KernelLogFilter`; outside
@@ -524,6 +587,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             is now at `libtessera/Tests/TargetProbe/Kernel.swift:413`. "Kernel
             log entries reach the logger service through a ring": still no
             logger service on any kernel.
+        """#)
+
+        DocText(#"""
           ◦ §28.2 ("Per-CPU trace rings shared with the trace service carry
             kernel trace events"): the nine kinds of the sentence are the first
             nine of `TraceKind` (`Rings.swift:5`). `KernelTraceRings` is
@@ -548,6 +614,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             has no conformer outside tests; the hosted kernel's dispatch lists
             `LogCalls` and not `TraceCalls`. ("The trace service exports traces
             in the Perfetto trace format"): no source imports `PerfettoExport`.
+        """#)
+
+        DocText(#"""
           ◦ §28.3: unchanged since the entries of 3629 and 3633.
             `performanceSessionCall`
             (`tarwin-trace/counters/Sources/TarwinCounterCalls/Calls.swift:31`)
@@ -555,6 +624,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             four session calls (`CallNumbers.swift:141` to `:144`); `sampleChain`
             is called outside `tarwin-trace` by the guest case alone
             (`Trace.swift:1493`).
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 1 ("User-space crashes produce reports (section 11.4)
             for the crash handler service"): `captureCrashReport`
             (`CrashReport.swift:125`) and `CrashReportWriter` (`:34`) are named
@@ -563,6 +635,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             exists (`tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:103`,
             `.processTerminated(recordCrashReport: true)`); nothing acts on it,
             and no crash handler service exists.
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 2: the second entry's "Gap: the linked kernel does
             not call it yet" is superseded. The linked kernel finds the
             panic-record extent in the memory map of the boot information block
@@ -588,6 +663,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             replaces it" (its comment), so nothing archives or clears it. The
             other reader is `BootDiagnosticSource` of the recovery module
             (section 30), which no boot set holds.
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 3 at 5684 (OB-068; read): the first gap of the 4399
             entry is narrowed and OB-067's "Not yet run against a controller or
             QEMU's `ufs` device" is superseded. The conformance guest case
@@ -619,6 +697,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             statement); bus address equals physical address on these machines,
             so the writers have not run behind an IOMMU. OB-068 is in
             `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
+        """#)
+
+        DocText(#"""
           ◦ §28.5 ("Debug images include a kernel debugger stub … Release
             images contain no kernel debugger"): `handleDebugPacket`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift:151`)
@@ -633,6 +714,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             (`conformance/Sources/Acceptance/Catalog.swift:66`); the guest has
             no case of either name, so both rest on the host suite
             `trace.debug-image` (`conformance/Sources/HostSuites/Registry.swift:469`).
+        """#)
+
+        DocText(#"""
           ◦ Status stays Partial. Of the section's sentences a kernel performs
             two in part: the linked kernel writes a panic record to the
             reserved RAM region (rule 2, without the log, the trace or the
@@ -677,6 +761,9 @@ enum Section28ObservabilityAndDebuggingAudit {
           all CPUs while connected"). Until this change the stub had a
           protocol and a transport and nothing that stopped a processor or
           drove a line.
+        """#)
+
+        DocText(#"""
           ◦ "it stops all CPUs while connected": `DebugStopBoard`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/StopAll.swift:14`,
             OB-070) is a generation word, a count of parked processors and,
@@ -687,9 +774,15 @@ enum Section28ObservabilityAndDebuggingAudit {
             The stub shows processors as threads (OB-069) and serves a
             target description for the three architectures
             (`TargetDescription.swift:5`, `DebugTargetArchitecture`).
+        """#)
+
+        DocText(#"""
           ◦ "a serial line": `PolledSerial16550` (`Serial16550.swift:13`,
             OB-071), polled with interrupts off, over register access the
             composition gives (`DebugSerialRegisters`, `:8`).
+        """#)
+
+        DocText(#"""
           ◦ On a target (OB-072): the conformance guest's case
             `trace.stop-all`
             (`conformance/guest/Sources/GuestCases/TraceStopAll.swift:370`)
@@ -700,14 +793,23 @@ enum Section28ObservabilityAndDebuggingAudit {
             stopped. This supersedes "the guest has no case of either name"
             in the entry above for `trace.stop-all`; the guest still has no
             `trace.release-no-debugger`.
+        """#)
+
+        DocText(#"""
           ◦ Run here: the stop, remote and transport tests of
             `tarwin-trace/debug-image` (26 passed).
             `conformance/check-stop-guest.sh` was not run to a result here: a run
+        """#)
+
+        DocText(#"""
           of the aarch64 machine with two processors built the image and was
           refused by the case itself, which requires three to 64 processors
           (`TraceStopAll.swift:282`), and the run with the script's default of
           four was not repeated, so the on-target evidence is the change's own
           statement.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by OB-069 to OB-072 and recorded
             here: processors as GDB threads, refusing a partial stop, the
             16550 as the line, and, in the guest, refusing continue, step and
@@ -715,6 +817,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             threads that are not running are not listed. No contradiction
             with §28.5 was found. The four rows are in
             `tarwin-trace/decisions.md` only.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-trace` and the
             conformance guest names `DebugStopBoard`, `PolledSerial16550` or
             `DebugTargetArchitecture`: the linked kernel
@@ -743,6 +848,9 @@ enum Section28ObservabilityAndDebuggingAudit {
           `panicRecordTails(_:_:)` (`PanicTails.swift:131`) finds the two
           tail sections of a committed record for whoever collects it, and
           answers nothing for a record that fails its checksum.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `setUnattended` and `panicRecordTails` are
             called by no source outside `tarwin-trace`'s tests. The linked
             kernel's panic path is as read above: its log tail is the bytes
@@ -759,12 +867,18 @@ enum Section28ObservabilityAndDebuggingAudit {
           (`setUnattended` and `panicRecordTails` called by no source outside
           tests; the log tail being the bytes of the panic cause and the trace
           tail empty) are of before 8618.
+        """#)
+
+        DocText(#"""
           ◦ `startObservation` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Observation.swift:67`, called by the
             scheduler stage at `Scheduler.swift:339` once its clock exists)
             constructs `KernelLog` and `KernelTraceRings` on whole pages from
             the page allocator, reached through the direct map, and sets both
             unattended (`:84`), since no logger or trace service is composed.
             Timestamps are Monotonic (§28.1).
+        """#)
+
+        DocText(#"""
           ◦ Sites: the stages log (`kernelLog`, `:98`; `Scheduler.swift:340`,
             `:360`, `:375`), a section 35 diagnostic is logged under its own
             category (`:105`; the panic path logs its cause at
@@ -775,6 +889,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             off, and only the
             observation-probe build (`TARWIN_KERNEL_OBSERVE_PROBE`) turns the
             two classes on, standing in for the trace service.
+        """#)
+
+        DocText(#"""
           ◦ §28.4 rule 2: `ObservationTails` (`:131`) gives the capture the
             log and trace tails of the stopped machine
             (`Panic.swift:316`), and the kernel that boots after the reset
@@ -784,6 +901,9 @@ enum Section28ObservabilityAndDebuggingAudit {
             observe` passes when that kernel finds a log tail whose newest
             entry is the diagnostic the record names and a trace tail holding
             the run's context switches and timer interrupts.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. The rings are written for the boot processor
             only (`cpu: 0` at every site). No logger service or trace service
             reads them, so §28.1's "Kernel log
@@ -812,11 +932,17 @@ enum Section28ObservabilityAndDebuggingAudit {
           the `Debug` resource; `start`, `stop` and `read` answer only the
           creating process. A destroyed session is only queued by `destroy`
           and stopped by `settle` with no lock held.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by OB-075 and OB-076: which
             handle and right prove "its owner" (the specification names none),
             the rights of the session handle, the error set, and that a second
             call on a session being worked on is refused as `busy` rather than
             made to wait. No contradiction was found; no text was changed.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `TarwinCounterKernel` is imported by no
             source outside its own package (searched every package and
             `tessera/build`), and `CounterCallMachine` has no conformer but
@@ -864,6 +990,9 @@ enum Section28ObservabilityAndDebuggingAudit {
           transport reports as `interrupted` (`RemoteProtocol.swift:10`;
           OB-082). Section 28.5 names the protocol and not which of its
           packets a stub answers, so the rows are where that is chosen.
+        """#)
+
+        DocText(#"""
           ◦ What stands: `DebugBreakpointTable` and `armStep` are named
             only by `tarwin-trace/debug-image` and its tests (`Breakpoints`,
             `Step` and `Transport`, 25 tests): no kernel composition and no

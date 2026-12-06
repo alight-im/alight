@@ -7,7 +7,7 @@ import XCTest
 private final class PprMachine {
   var words: [UInt64: UInt64] = [:], owned: Set<UInt64> = [], next: UInt64 = 0x10_0000
   var features: UInt64 =
-    1 << 1 | 1 << 6 | 1 << 4 | 1 << 37 | 1 << 48 | 1 << 14 | 19 << 32
+    1 << 1 | 1 << 6 | 1 << 4 | 1 << 37 | 1 << 48 | 1 << 50 | 1 << 14 | 19 << 32
   var reg: [UInt32: UInt64] = [:]
   var control: UInt64 = 0, status: UInt64 = 0
   var stuck = false
@@ -44,15 +44,16 @@ private final class PprMachine {
     guard control & (1 << 13) != 0, status & 32 == 0 else { return }
     let base = reg[0x38, default: 0] & 0x000f_ffff_ffff_f000
     let tail = reg[0x2038, default: 0]
-    let after = (tail + 16) % 4096
+    let after = (tail + 16) % 8192
     guard after != reg[0x2030, default: 0] else {
-      status |= 32
+      status |= 32 | 64
       status &= ~128
       return
     }
     words[base + tail] = low
     words[base + tail + 8] = high
     reg[0x2038] = after
+    if control & (1 << 14) != 0 { status |= 64 }
   }
 }
 
@@ -136,6 +137,9 @@ final class AmdViPageRequestTests: XCTestCase {
     XCTAssertNotEqual(machine.reg[0x38, default: 0] & 0x000f_ffff_ffff_f000, 0)
 
     machine.offer(record(device: device, pasid: 0x1_0007, tag: 0x155, last: false))
+    XCTAssertNotEqual(machine.status & 64, 0)
+    XCTAssertTrue(unit.acknowledgePageRequestInterrupt(registers: &registers))
+    XCTAssertEqual(machine.status & 64, 0)
     guard case .request(let request, lost: false) = unit.nextPageRequest(
       page: 4096, registers: &registers, memory: &memory)
     else { return XCTFail("valid page request not reported") }
@@ -208,11 +212,11 @@ final class AmdViPageRequestTests: XCTestCase {
       else { return XCTFail("defect \(index) not reported") }
       XCTAssertEqual(invalid.defect, test.2)
       XCTAssertEqual(invalid.answerable, test.3)
-      guard test.3 else { continue }
-      XCTAssertTrue(
-        unit.completePageRequest(
-          device: invalid.device, pasid: invalid.pasid, tag: invalid.tag, status: .failure,
-          registers: &registers, memory: &memory))
+      if test.3 {
+        XCTAssertTrue(unit.failPageRequest(invalid, registers: &registers, memory: &memory))
+      } else {
+        XCTAssertFalse(unit.failPageRequest(invalid, registers: &registers, memory: &memory))
+      }
     }
     XCTAssertEqual(machine.completions.count, cases.filter { $0.3 }.count)
     XCTAssertTrue(machine.completions.allSatisfy { $0.status == 2 })
@@ -220,7 +224,7 @@ final class AmdViPageRequestTests: XCTestCase {
 
   func testOverflowIsExplicitAndLoggingRestartsOnlyAfterDrain() {
     var (machine, unit, memory, registers) = started()
-    for index: UInt32 in 0..<256 { machine.offer(record(pasid: 7, tag: UInt16(index & 0x1ff))) }
+    for index: UInt32 in 0..<512 { machine.offer(record(pasid: 7, tag: UInt16(index & 0x1ff))) }
     XCTAssertNotEqual(machine.status & 32, 0)
     var present = 0
     var terminal: AmdViPageRequestPoll?
@@ -232,13 +236,23 @@ final class AmdViPageRequestTests: XCTestCase {
         terminal = poll
       }
     }
-    XCTAssertEqual(present, 255)
+    XCTAssertEqual(present, 511)
     XCTAssertEqual(terminal, .lost)
     XCTAssertEqual(machine.status & 32, 0)
     machine.offer(record(pasid: 7, tag: 9))
     guard case .request(_, lost: false) = unit.nextPageRequest(
       page: 4096, registers: &registers, memory: &memory)
     else { return XCTFail("restarted log did not accept a fresh request") }
+  }
+
+  func testLegacyPageRequestFormatIsNotSharedAddressingEvidence() {
+    var (machine, unit, memory, registers) = started { $0.features &= ~(1 << 50) }
+    XCTAssertTrue(unit.pageRequests, "the hardware feature is still reported exactly")
+    XCTAssertFalse(unit.servicesPageRequests)
+    XCTAssertEqual(machine.control & (1 << 13 | 1 << 14 | 1 << 15), 0)
+    machine.offer(record())
+    XCTAssertEqual(
+      unit.nextPageRequest(page: 4096, registers: &registers, memory: &memory), .invalidLog)
   }
 
   func testAUnitWithoutSharedPasidPageRequestSupportNeverEnablesTheLog() {

@@ -329,6 +329,74 @@ private final class TraceEvidenceBox {
   #expect(box.userConsumed(box.userToken) == 1)
 }
 
+@Test func traceEvidenceExportsKernelRingLossBeforeQueuedEvidence() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64))
+  #expect(box.enable(.contextSwitch))
+  let event = KernelEvent.contextSwitch(previousThread: 4, nextThread: 9)
+  for index in 0...64 {
+    #expect(
+      box.emit(.contextSwitch, cpu: 0, at: UInt64(20 + index), event: event)
+        == (index == 64 ? .full : .stored))
+    #expect(
+      box.write("boot set accepted", monotonic: UInt64(20 + index))
+        == (index == 64 ? .full : .stored))
+  }
+
+  // Both kernel rings counted one full-ring loss. Output refusal retries the
+  // first marker without consuming a record or converting the loss into silence.
+  #expect(box.step { _ in false } == .backpressure)
+  #expect(box.logConsumed == 0 && box.kernelTraceConsumed == 0)
+  var markers: [[UInt8]] = []
+  for _ in 0..<2 {
+    #expect(
+      box.step { packet in
+        markers.append(packet)
+        return true
+      } == .progress)
+  }
+  #expect(markers == [perfettoLossMarker(), perfettoLossMarker()])
+  #expect(box.logConsumed == 0 && box.kernelTraceConsumed == 0)
+
+  // Once each ring's increase is reported its ordinary evidence follows; the
+  // marker does not consume, skip or reorder the queued records behind it.
+  #expect(box.drainOne() == .progress)
+  #expect(box.drainOne() == .progress)
+  #expect(box.logConsumed == 1)
+  #expect(box.kernelTraceConsumed == 1)
+}
+
+@Test func traceEvidenceExportsUserProducerLossWithoutConsumingRingEvidence() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64))
+  for index in 0...64 {
+    #expect(box.user.produce(monotonic: UInt64(30 + index)) == (index == 64 ? .full : .stored))
+  }
+
+  var refused = 0
+  #expect(
+    box.step { _ in
+      refused += 1
+      return false
+    } == .backpressure)
+  #expect(refused == 1)
+  #expect(box.activeUserCount == 1)
+  #expect(box.userConsumed(box.userToken) == 0)
+
+  var output: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      output.append(packet)
+      return true
+    } == .progress)
+  #expect(output == [perfettoLossMarker()])
+  #expect(box.activeUserCount == 1)
+  #expect(box.userConsumed(box.userToken) == 0)
+
+  // The accepted marker is not repeated, and the events that did fit in the
+  // ring remain behind it for ordinary ordered export.
+  #expect(box.drainOne() == .progress)
+  #expect(box.userConsumed(box.userToken) == 1)
+}
+
 /// Scale benchmark for the unified fan-in. Empty fixed slots must cost nothing:
 /// only the kernel source and the dense active user-ring list participate in a
 /// step, however many detached or never-used slots the service reserved.

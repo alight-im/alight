@@ -693,9 +693,27 @@ reading surface over the same words. With this conversion no state the
 pipe holds per session grows behind the wire's back; `MpSession` remains
 the growing creation/test bridge in `LegacyArrayForms.swift`.
 
+NET-130 gives the whole pipe an owner memory image. `MpPipeLayout`
+measures one words buffer, one bytes buffer and typed coupled-path storage
+for every fixed mechanism the pipe coordinates: ordered output, send ring,
+receive ring, scheduler stream/flight/early-backup words, receive runs,
+session records, integrity registry, pending assignments, fact entries,
+control events and address echoes. The layout-taking `MpPipe` initializer
+formats all of them in those owner slices; the hosted constructor merely
+allocates the measured image in `MpPipeMemoryOwner`, so the independent
+per-mechanism store allocations are gone. Custom geometry is explicit at
+creation and a table or ring beyond it is the same protocol backpressure
+the converted mechanisms already defined. The pipe value and its hosted
+array/Set control surface remain outside the kernel profile, but no pipe
+wire state now depends on memory that grows or allocates behind the
+composition owner's back. `MpPipeLayout` itself is in the kernel-profile
+compiled set, so the measurement and slicing contract cannot regress to
+allocation even though the pipe value remains hosted.
+
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets) and the MPTCP pipe object
-itself, whose per-session state is now entirely fixed-memory but whose
-layout is not yet owner-supplied. They reach converted code through
-`LegacyArrayForms.swift`.
+connections, mailboxes and queued packets) and the MPTCP pipe value's
+hosted control surface. Pipe wire-state memory is owner-supplied and the
+layout is kernel-profile-compiled through NET-130, but the pipe object
+itself and the pump/worker owner graph remain outside the kernel profile.
+They reach converted code through `LegacyArrayForms.swift`.

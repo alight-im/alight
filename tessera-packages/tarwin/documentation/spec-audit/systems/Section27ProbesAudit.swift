@@ -8,10 +8,13 @@ import DocKit
 enum Section27ProbesAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30035–30594. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "30035-30594")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -234,6 +237,9 @@ enum Section27ProbesAudit {
           at `tarwin-probe/Sources/TarwinProbeEntries/Entries.swift:10`, and
           `ProbeImageExtents` is used only by the package and the fuzz target).
           Added:
+        """#)
+
+        DocText(#"""
           ◦ §27.3, rows "Tracepoint", "Function entry and exit" and "Security
             audit": the report functions are `KernelObserver.tracepoint`,
             `functionEntry`, `functionExit` and `audit`
@@ -245,6 +251,9 @@ enum Section27ProbesAudit {
             no patching of an entry (terms searched outside tests:
             `.tracepoint(cpu`, `.functionEntry(cpu`, `.functionExit(cpu`,
             `.audit(cpu`).
+        """#)
+
+        DocText(#"""
           ◦ §27.2 rule 3 ("created as kernel objects with fixed capacities"):
             the four kinds are `ProbeMapKind`
             (`tarwin-probe/Sources/TarwinProbe/Profile.swift:49`), their owners
@@ -254,12 +263,18 @@ enum Section27ProbesAudit {
             (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:146`); the
             maps reach `attachSignedProbeImage` through its `attachmentMap`
             closure, which only tests, the fuzz target and the guest supply.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 1 ("The compile service verifies ... compiles ... and
             signs it with the device key in the probe role"): verification,
             compilation, linking and signing are the host libraries of
             `tarwin-probe/compiler` (`ProbeAnalysis/CompileSign.swift:64`,
             `Sign.swift:17`, `signProbeDeviceImage`). There is no compile service
             on a device and no device key behind the signer outside tests.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 2 ("Attaching a probe requires the `Probe` resource ...
             and a signed probe whose declared hook and maps match the
             attachment"): `attachSignedProbeImage`
@@ -272,6 +287,9 @@ enum Section27ProbesAudit {
             `tarwin-syscall` and LibTessera's backend, so no process can attach a
             probe to any kernel. Open question 15 is about which resource a packet
             filter needs.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"): not
             measured on any device; the conformance guest has no overhead case
             (§34), and the host figures of `tests/TarwinProbeTests/HelperScaleBenchmarks.swift`
@@ -282,6 +300,9 @@ enum Section27ProbesAudit {
         • Folded at 3525 (PR-044 and PR-045, the change of 3086; read, not
           run: `tests/NativeHitProbe/run.sh` needs QEMU for the three ISAs and
           was not started). Three things §27 needed and did not have:
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 1 ("under the kernel profile's code model and
             hardening"), and on whose stack a probe runs: a
             probe's machine code obeys a code model (no red zone, no
@@ -291,6 +312,9 @@ enum Section27ProbesAudit {
             any reachable function whose attributes do not state it. The
             specification says nothing of a probe's use of the interrupted
             stack or of vector state; PR-044 records the rule.
+        """#)
+
+        DocText(#"""
           ◦ A probe that traps (the specification has no rule for it: §27.2
             rule 1 has "Defined semantics only", and Swift's own run-time checks
             end in a trap; PR-038, PR-042: such a hit is a failed hit): the
@@ -301,12 +325,18 @@ enum Section27ProbesAudit {
             extent is answered by `probeTrapResume`
             (`Sources/TarwinProbeEntries/Entries.swift:128`), which unwinds that
             hit alone.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 1: `tarwin-probe-build`
             (`compiler/Sources/tarwin-probe-build`, `ProbeBuild/Build.swift`)
             compiles, verifies and links a probe source into an image on the
             host, and `tests/NativeHitProbe` runs such images natively on QEMU
             for aarch64, x64 and rv64, as its README states, with a bare image
             playing the kernel.
+        """#)
+
+        DocText(#"""
           Gaps that stand: no architecture port's trap handler calls
           `probeTrapResume` (the only callers are that probe's own vectors;
           searched in the sources of the three `tarwin-arch-*` packages and of
@@ -390,6 +420,9 @@ enum Section27ProbesAudit {
           the kernel's dispatcher enters it through the entry trampoline, the
           image answering `tarwin_probe_current_frame`
           (`conformance/guest/Sources/GuestMain/ProbePort.swift:6`).
+        """#)
+
+        DocText(#"""
           ◦ Closed in part, the PR-046 entry above ("no architecture port and
             no kernel composition constructs it (it has run on no target")):
             `ProbeDispatcher` is constructed on target by the guest
@@ -398,6 +431,9 @@ enum Section27ProbesAudit {
             still constructed by no kernel: outside the package and its tests
             the guest is its only user, and `TarwinProbeEntries` is still
             absent from `tessera/build/tarwin-kernel/build-kernel.sh`.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand, stated by the guest's README
             (`conformance/guest/README.md:319` to `:324`) and by PR-047: the
             instruction meter of §27.2 rule 2 is the case's counter (the guest
@@ -410,8 +446,14 @@ enum Section27ProbesAudit {
             the attach call (65544, no provider) are exercised by no case
             (`probes.signed-native` and `probes.resource` have none); §27.5's
             overhead has no on-target case.
+        """#)
+
+        DocText(#"""
           ◦ PR-047 is a row of `tarwin-probe/decisions.md` (`:46`) and not of
             `docs/decisions.md` (section 38).
+        """#)
+
+        DocText(#"""
           ◦ Run here at 6700 on QEMU 6.2 (`sh conformance/check-probes-guest.sh`):
             no verdict. The host tool and the aarch64 image were built; the
             run then waited on the machine's compiler queue and ended when the
@@ -440,6 +482,9 @@ enum Section27ProbesAudit {
           object is destroyed, and `settle` (`KernelProbeSpace.swift:414`)
           detaches with no lock held, keeping the image sealed while hits are
           still inside it.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by PR-048 to PR-050: the seven
             words of the call, the refusal for each failure, the rights of
             the new handle, and that a map handle is a `Memory` object handle
@@ -454,6 +499,9 @@ enum Section27ProbesAudit {
             capacity is the signed manifest's. The rule can also be read as
             asking for a map object of its own, which is open question 44.
             No text was changed.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `ProbeCallMachine`
             (`KernelProbeSpace.swift:34`: the device-key check, sealing and
             unsealing the text, pinning a memory object's pages, the hash
@@ -505,6 +553,9 @@ enum Section27ProbesAudit {
           `tests/NativeHitProbe/run.sh`, `conformance/check-probes-guest.sh`
           and the front end's and linker's tests, which compile for the
           three targets.
+        """#)
+
+        DocText(#"""
           ◦ §27.1 ("Probes are how Tarwin is extended at run time: there are
             no loadable modules"): stands as a gap in every kernel. The
             searches of 3633 and 9247 were repeated in the sources and
@@ -528,6 +579,9 @@ enum Section27ProbesAudit {
             `TarwinProbeKernel` or any module of `tarwin-trace/observe`, and
             no source under `tessera/build/tarwin-kernel/Sources` names a
             probe type, so the image keeps nothing of the section.
+        """#)
+
+        DocText(#"""
           ◦ §27.2 rule 2 ("a verified worst-case instruction count of at
             most 1,000,000"): the verifier's bound is as before
             (`Profile.swift:6`). The run-time meter the hook point reads on
@@ -540,6 +594,9 @@ enum Section27ProbesAudit {
             package's sources), so on a target the bound is the verifier's
             alone; the conformance guest says the same of its own meter
             (the entry of 6700).
+        """#)
+
+        DocText(#"""
           ◦ §27.2 rule 3 and §27.3, new finding: a filter probe may touch
             no map and no ring. `effectAllowed`
             (`tarwin-probe/Sources/TarwinProbe/Profile.swift:40`) gives the
@@ -568,6 +625,9 @@ enum Section27ProbesAudit {
             whole of what a filter may do is open question 46. It is recorded
             as a finding about an unrecorded choice, not as a deviation: the
             text allows the reading.
+        """#)
+
+        DocText(#"""
           ◦ §27.3, the eight rows: unchanged in the package (the eleven
             kinds, `Profile.swift:26` to `:36`). The packet verdicts reach
             the network worker, which acts on each: `PacketFilterVerdict`
@@ -578,11 +638,17 @@ enum Section27ProbesAudit {
             function entry and exit, security audit) have none still, and
             for the other five the sites raise events that only a
             constructed observer forwards, which no kernel has.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 1 ("signs it with the device key in the probe role"):
             as at 9247. No compile service exists on a device and no kernel
             composition names the keyring (section 25's entry of 10377), so
             there is no device key for the role; `tarwin-probe-build` does
             not sign.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 2 ("requires the `Probe` resource (held by the trace
             service and the network service)"): the provider's check is as
             the entry of 9247 has it. Standing, with section 9's entry of
@@ -590,6 +656,9 @@ enum Section27ProbesAudit {
             registers a `Probe` resource or hands one to a service, and
             neither service exists as a process of a booted system. Open
             question 15 stands.
+        """#)
+
+        DocText(#"""
           ◦ §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"):
             unmeasured on any target. Two host tests carry the figure and
             were not cited here before:
@@ -605,6 +674,9 @@ enum Section27ProbesAudit {
             that they are regression measurements and not the reference
             device's. The conformance guest has no overhead case (the entry
             of 6700).
+        """#)
+
+        DocText(#"""
           The status stays Partial.
         """#)
 

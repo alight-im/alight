@@ -17,6 +17,10 @@ enum ArtifactVerificationGuide {
         """#)
 
         DocText(#"""
+        `prepareImageSignature` is an artifact-production boundary rather than a raw note writer. Before note 2 is added it runs the same independent image proof for the caller's declared role, so a driver cannot be emitted as a signed kernel and kernel-foreign TLS, unwind or allocated native-binding storage cannot acquire a proof merely by passing through the signing tool.
+        """#)
+
+        DocText(#"""
         The same inspection powers validation. `inspectImageArtifact` on an unsigned image consumes the full ELF, notes, relocation, loader-record and role structure. On a signed image it first isolates the signature envelope, verifies the Ed25519 and ML-DSA-65 proofs against the leaf keys of the carried chain, then inspects the immutable bytes those proofs cover. There is no mode in which byte-level structure is skipped because a signature exists.
         """#)
 
@@ -27,13 +31,13 @@ enum ArtifactVerificationGuide {
         """#)
 
         DocText(#"""
-        For a kernel image this includes the native kernel-image authentication contract: exact loaded-extent census, certificate-chain and signature validation, build identity, image role, train and TIR version facts, target and scalable-vector constraints. Non-kernel members use the native non-kernel authentication contract appropriate to their role. Verification does not flatten these into a generic “signed file” result because boot evidence is role-specific.
+        For a kernel image this includes the native kernel-image authentication contract: exact loaded-extent census, certificate-chain and signature validation, build identity, image role, train and TIR version facts, target and scalable-vector constraints. The boot kernel member boundary independently requires the exact kernel role and kernel-profile section inventory before hybrid authentication, so a correctly signed driver at the kernel path is malformed kernel evidence rather than a near miss. Non-kernel members use the native non-kernel authentication contract appropriate to their role. Verification does not flatten these into a generic “signed file” result because boot evidence is role-specific.
         """#)
 
         DocText("Boot-set verification").docHeading(1).tocID("boot-set-verification")
 
         DocText(#"""
-        A boot set is a TIRA archive whose fixed members and policy drivers are named by an authenticated inventory and a canonical TSSC configuration. `verifyBootSetArtifact` authenticates the inventory and configuration before member validation, proves canonical image equivalence where the composition format requires it, checks debug-option coherence and then verifies every required member. The kernel must carry the exact inventory digest bound by the inventory authenticator; init, devicekit, libtessera and each driver must satisfy their required native-image roles. Every member must also be unfinalized: note 6 can be valid image evidence in the device finalization flow, but section 6.3 does not admit finalized native code as boot-set content.
+        A boot set is a TIRA archive whose fixed members and policy drivers are named by an authenticated inventory and a canonical TSSC configuration. `verifyBootSetArtifact` authenticates the inventory and configuration before member validation, proves canonical image equivalence where the composition format requires it, checks debug-option coherence and then verifies every required member. Native-image refusals preserve tarboot's deterministic BO-034 order: init, the DeviceKit manager, LibTessera and then boot-device drivers in boot order, with the kernel receiving the stricter measured-kernel rules. The kernel must carry the exact inventory digest bound by the inventory authenticator; init, devicekit, libtessera and each driver must satisfy their required native-image roles. Every member must also be unfinalized: note 6 can be valid image evidence in the device finalization flow, but section 6.3 does not admit finalized native code as boot-set content.
         """#)
 
         DocText(#"""
@@ -47,7 +51,7 @@ enum ArtifactVerificationGuide {
         """#)
 
         DocText(#"""
-        Reports are stable key/value lines so release automation can compare outcomes without scraping prose. They are evidence reports, not success theatre: unsigned bring-up is represented as unsigned, verification without authentication is represented distinctly from authenticated verification, and failure exits nonzero. This matters because release decisions must consume typed evidence rather than infer meaning from command output text.
+        Reports are stable key/value lines so release automation can compare outcomes without scraping prose. In addition to role, notes, entry and segment census, the report carries `image-extent-bytes` and `load-alignment`, the exact zero-based PT_LOAD reservation geometry recomputed from verified image bytes. They are evidence reports, not success theatre: unsigned bring-up is represented as unsigned, verification without authentication is represented distinctly from authenticated verification, and failure exits nonzero. This matters because release decisions must consume typed evidence rather than infer meaning from command output text.
         """#)
 
         DocText("Staged boot evidence").docHeading(1).tocID("staged-boot-evidence")

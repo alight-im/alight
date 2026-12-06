@@ -55,6 +55,9 @@ public enum ThreadControlBlock {
   public static let runtimeStateOffset = 24
   public static let libraryStateOffset = 32
   public static let shadowStackBaseOffset = 40
+  // Bytes 48 through 63 remain the kernel-reserved zero words of TVISA
+  // section 19. LibTessera's trace discovery facts live in ThreadRecord,
+  // which the runtime-owned control-block state word already names.
 }
 
 /// Where every image's block sits relative to the thread pointer: the same
@@ -143,8 +146,76 @@ public struct ThreadRecord {
   var watch: UInt64 = 0
   public var stackBase: UInt64 = 0
   public var stackSize: UInt64 = 0
+  /// Base of this thread's canonical user trace ring, zero when it has none.
+  /// Runtime-private discovery state, not service-side proof of ownership.
+  public var traceRingBase: UInt64 = 0
+  /// Base of the process's 4 KiB trace-category enable bitmap, zero when
+  /// the thread has no ring.
+  public var traceEnableMapBase: UInt64 = 0
   static let byteCount: UInt64 = 64
 }
+
+/// The process-local mapping and service authority of the trace-category
+/// enable bitmap. `memory` is the caller-owned handle to give the trace
+/// service; `base` is this process's read-only mapping.
+public struct ThreadTraceEnablePublication: Sendable {
+  public let memory: Handle
+  public let base: UInt64
+  public let bytes: UInt64
+}
+
+/// How the thread runtime makes per-thread trace rings (Tarwin.md section
+/// 28.2). The bitmap is the process-wide shared page the trace service
+/// writes; the capacity is the geometry of every ring this runtime makes.
+public struct ThreadTraceConfiguration: Sendable {
+  /// Address of the enable bitmap in this process. LibTessera's fixed extent
+  /// is exactly 4 KiB (32,768 category bits), independent of the machine's
+  /// possibly larger memory page.
+  public let enableMapBase: UInt64
+  public static let enableMapBytes: UInt64 = 4096
+  /// Records in each thread's ring: a power of two from 64 to 65,536.
+  public let ringCapacity: UInt64
+
+  /// Nil when the base or ring geometry cannot describe a canonical ring.
+  public init?(enableMapBase: UInt64, ringCapacity: UInt64) {
+    guard enableMapBase != 0,
+      enableMapBase % UserTraceRingLayout.pageBytes == 0,
+      UserTraceRingLayout.validCapacity(ringCapacity),
+      UserTraceRingLayout.regionBytes(capacity: ringCapacity) != nil
+    else { return nil }
+    self.enableMapBase = enableMapBase
+    self.ringCapacity = ringCapacity
+  }
+}
+
+/// The association evidence one traced spawn produces. `threadId` is the
+/// thread object's boot-unique kernel identifier: Tarwin thread handles
+/// deliberately cannot leave their process, so the service needs identity
+/// rather than a thread capability. `ringMemory` is a duplicate handle to
+/// the separate Memory object backing exactly that thread's ring. Hand the
+/// pair to the trace service (or close the handle when tracing is not being
+/// attached); the pairing is the association, since bytes inside user memory
+/// cannot authenticate themselves.
+public struct ThreadTraceAssociation: Sendable {
+  public let threadId: UInt64
+  public let ringMemory: Handle
+  public let ringBase: UInt64
+  public let ringBytes: UInt64
+  public let capacity: UInt64
+}
+
+/// What a spawn returns when the runtime has tracing enabled. The optional
+/// association is present exactly when a ring was made and initialized.
+public struct ThreadSpawnResult: Sendable {
+  public let thread: Handle
+  public let trace: ThreadTraceAssociation?
+}
+
+/// The authority a trace service needs in a trace Memory handle: map it, read
+/// its bytes and write the consumer tail or enable bits; duplicate or
+/// transfer it as service ownership requires. It receives no object-management
+/// authority.
+let threadTraceMemoryRights: Rights = [.duplicate, .transfer, .read, .write, .map]
 
 /// The process-wide thread state: one per process, shared by every thread.
 public struct ThreadRuntime: ~Copyable {
@@ -157,6 +228,9 @@ public struct ThreadRuntime: ~Copyable {
   /// The loaded images' TLS templates, in load order.
   public let images: UnsafeBufferPointer<TLSImage>
   public let layout: TLSLayout
+  /// Trace-ring publication facts shared by spawned threads, or nil for a
+  /// runtime that does not make rings.
+  public let trace: ThreadTraceConfiguration?
   /// Records of threads that have left, newest first.
   let exited = Atomic<UInt64>(0)
 
@@ -165,7 +239,7 @@ public struct ThreadRuntime: ~Copyable {
 
   public init?(
     side: ThreadPointerSide, pageSize: UInt64, defaultStackSize: UInt64, stackProtector: UInt64,
-    images: UnsafeBufferPointer<TLSImage>
+    images: UnsafeBufferPointer<TLSImage>, trace: ThreadTraceConfiguration? = nil
   ) {
     guard pageSize != 0, pageSize & (pageSize - 1) == 0, defaultStackSize != 0,
       let layout = TLSLayout(side: side, images: images)
@@ -176,6 +250,7 @@ public struct ThreadRuntime: ~Copyable {
     self.stackProtector = stackProtector
     self.images = images
     self.layout = layout
+    self.trace = trace
   }
 
   @inline(__always) func pages(_ bytes: UInt64) -> UInt64? {
@@ -190,9 +265,12 @@ extension LibTessera {
   /// point for `threadSpawn(…runtime:)`: the page size and default stack
   /// size are never assumed, while the TLS side is the architecture's fixed
   /// TVISA rule. `images` must remain valid for every spawn that uses the
-  /// returned runtime.
+  /// returned runtime. Pass a trace configuration made from
+  /// `threadTraceEnableMapCreate()` when every spawned thread is to receive
+  /// its own initialized user trace ring.
   public mutating func threadRuntime(
-    stackProtector: UInt64, images: UnsafeBufferPointer<TLSImage>
+    stackProtector: UInt64, images: UnsafeBufferPointer<TLSImage>,
+    trace: ThreadTraceConfiguration? = nil
   ) throws(TesseraError) -> ThreadRuntime {
     let machine = try machineInfo()
     let limits = try limitsInfo()
@@ -200,9 +278,127 @@ extension LibTessera {
       let runtime = ThreadRuntime(
         side: .native, pageSize: UInt64(machine.pageSize),
         defaultStackSize: UInt64(limits.defaultStackSize), stackProtector: stackProtector,
-        images: images)
+        images: images, trace: trace)
     else { throw TesseraError(.badState, subsystem: .kernel) }
     return runtime
+  }
+
+  /// Creates and maps the process-wide trace-category enable bitmap. The
+  /// object is one machine page; its first 4 KiB are LibTessera's fixed
+  /// bitmap extent (32,768 bits). The process initializes every word to zero
+  /// and then reduces its own mapping to read-only, while the returned Memory
+  /// handle is the reduced writable publication authority the caller gives
+  /// the trace service. Tracing is therefore disabled by default. The handle
+  /// is caller-owned.
+  public mutating func threadTraceEnableMapCreate() throws(TesseraError) -> ThreadTraceEnablePublication {
+    let machine = try machineInfo()
+    let pageBytes = UInt64(machine.pageSize)
+    guard pageBytes >= ThreadTraceConfiguration.enableMapBytes,
+      MemoryLayout<Atomic<UInt64>>.stride == 8
+    else { throw TesseraError(.badState, subsystem: .kernel) }
+    let memory = try memoryCreate(size: pageBytes)
+    var base: UInt64 = 0
+    var serviceMemory = Handle.invalid
+    var memoryOpen = true
+    do throws(TesseraError) {
+      base = try memoryMap(
+        memory, offset: 0, length: pageBytes, protection: Protection.read.union(.write))
+      guard base % UserTraceRingLayout.pageBytes == 0,
+        let wordsPointer = UnsafeMutableRawPointer(bitPattern: UInt(base))
+      else { throw TesseraError(.badState, subsystem: .kernel) }
+      // The process initializes the publication once, then gives up write
+      // permission. The service's later writable mapping is the only writer.
+      let words = wordsPointer.assumingMemoryBound(to: Atomic<UInt64>.self)
+      for index in 0..<Int(ThreadTraceConfiguration.enableMapBytes / 8) {
+        words.advanced(by: index).initialize(to: Atomic<UInt64>(0))
+      }
+      try memoryProtect(base: base, length: pageBytes, protection: .read)
+      serviceMemory = try handleDuplicate(memory, rights: threadTraceMemoryRights)
+      try handleClose(memory)
+      memoryOpen = false
+      return ThreadTraceEnablePublication(
+        memory: serviceMemory, base: base, bytes: ThreadTraceConfiguration.enableMapBytes)
+    } catch {
+      if serviceMemory.isValid { try? handleClose(serviceMemory) }
+      if base != 0 { try? memoryUnmap(base: base, length: pageBytes) }
+      if memoryOpen { try? handleClose(memory) }
+      throw error
+    }
+  }
+
+  /// Gives the calling thread its own trace ring after that thread has
+  /// already started. This is the path for the initial thread and for threads
+  /// not made by `threadSpawnTraced`: their control blocks are not necessarily
+  /// LibTessera's writable layout, so the ring base is returned in the
+  /// association rather than written as runtime discovery state. The caller
+  /// uses it with the enable base to make `ThreadTrace` on this same thread,
+  /// and hands the thread identifier and ring Memory handle to the trace
+  /// service. The association handle is caller-owned. Adopt at most one
+  /// ring for a thread; the second writer would violate the ring's one-writer
+  /// rule, and the library has no hidden global state in which to refuse it.
+  public mutating func threadTraceAdopt(
+    trace: ThreadTraceConfiguration
+  ) throws(TesseraError) -> ThreadTraceAssociation {
+    guard let ringBytes = UserTraceRingLayout.regionBytes(capacity: trace.ringCapacity) else {
+      throw TesseraError(.invalidArgument)
+    }
+    let ringObject = try memoryCreate(size: ringBytes)
+    var ringBase: UInt64 = 0
+    var serviceRing = Handle.invalid
+    var ringObjectOpen = true
+    do throws(TesseraError) {
+      ringBase = try memoryMap(
+        ringObject, offset: 0, length: ringBytes, protection: Protection.read.union(.write))
+      guard let ringPointer = UnsafeMutableRawPointer(bitPattern: UInt(ringBase)),
+        UserTraceRingLayout.initialize(
+          region: UnsafeMutableRawBufferPointer(start: ringPointer, count: Int(ringBytes)),
+          capacity: trace.ringCapacity)
+      else { throw TesseraError(.badState, subsystem: .kernel) }
+      serviceRing = try handleDuplicate(ringObject, rights: threadTraceMemoryRights)
+      ringObjectOpen = false
+      try handleClose(ringObject)
+      return ThreadTraceAssociation(
+        threadId: try handleInfo(threadCurrent()).objectId, ringMemory: serviceRing,
+        ringBase: ringBase, ringBytes: ringBytes, capacity: trace.ringCapacity)
+    } catch {
+      if serviceRing.isValid { try? handleClose(serviceRing) }
+      if ringObjectOpen { try? handleClose(ringObject) }
+      if ringBase != 0 { try? memoryUnmap(base: ringBase, length: ringBytes) }
+      throw error
+    }
+  }
+
+  /// Discovers this thread's trace addresses once and makes its no-entry
+  /// trace surface. Nil means the thread has no ring (or its control block is
+  /// not the spawning composition's), in which case the kernel-entering
+  /// `trace*` methods are the applicable implementation.
+  public mutating func threadTrace<C: CounterSource>(clock: TimePage<C>) -> ThreadTrace<C>? {
+    guard let addresses = threadTraceAddresses() else { return nil }
+    return ThreadTrace(
+      clock: clock, ringBase: addresses.ringBase, enableMapBase: addresses.enableMapBase)
+  }
+
+  /// The addresses this thread's spawning composition put in its runtime
+  /// record, or nil when it has no trace ring. This is a once-at-thread-start
+  /// discovery operation; it is intentionally not part of writing an event.
+  /// The control block's kernel-reserved words stay zero: discovery follows
+  /// its runtime-owned library-state word instead. After it returns, the
+  /// thread can make `TraceEnableMap` over 4 KiB at the enable base and
+  /// `ThreadTraceRing(attaching:)` over its ring.
+  public mutating func threadTraceAddresses() -> (ringBase: UInt64, enableMapBase: UInt64)? {
+    let tls = threadTlsBase()
+    guard tls != 0, tls % ThreadControlBlock.alignment == 0,
+      let block = UnsafeRawPointer(bitPattern: UInt(tls))
+    else { return nil }
+    let state = block.load(
+      fromByteOffset: ThreadControlBlock.libraryStateOffset, as: UInt64.self)
+    guard state != 0, state % 8 == 0,
+      let recordAddress = UnsafeRawPointer(bitPattern: UInt(state))
+    else { return nil }
+    let record = recordAddress.assumingMemoryBound(to: ThreadRecord.self)
+    let ring = record.pointee.traceRingBase
+    let enables = record.pointee.traceEnableMapBase
+    return ring != 0 && enables != 0 ? (ring, enables) : nil
   }
 
   /// Train-private `Thread.create`: a suspended thread on a stack mapping
@@ -226,17 +422,16 @@ extension LibTessera {
     _ = try call(TarwinCall.threadStart, thread.raw)
   }
 
-  /// `Thread.spawn` as LibTessera composes it on Tarwin: the stack is a
-  /// Memory mapping with an inaccessible guard below it, thread-local
-  /// storage is laid out and initialised from the images' templates, the
-  /// control block is written, and only then does the thread run. A
-  /// detached thread returns the invalid handle. Mappings of threads that
-  /// have terminated are given back on the way.
-  public mutating func threadSpawn(
+  /// `Thread.spawn` as LibTessera composes it on Tarwin, with trace-ring
+  /// association returned when `runtime` has tracing enabled. The ring is a
+  /// separate Memory object from the stack: sharing it with the trace service
+  /// never shares one byte of stack or TLS. The service-facing handle in the
+  /// result is a duplicate owned by the caller.
+  public mutating func threadSpawnTraced(
     entry: UInt64, argument: UInt64, options: ThreadOptions = ThreadOptions(),
     name: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0),
     runtime: borrowing ThreadRuntime
-  ) throws(TesseraError) -> Handle {
+  ) throws(TesseraError) -> ThreadSpawnResult {
     guard entry != 0 else { throw TesseraError(.invalidArgument) }
     guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
     guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
@@ -251,12 +446,21 @@ extension LibTessera {
         ThreadRecord.byteCount &+ layout.below &+ layout.above &+ layout.alignment - 1),
       stack <= 1 << 40, guardBytes <= 1 << 40
     else { throw TesseraError(.invalidArgument) }
-    // guard | stack | one inaccessible page | record, TLS and control block
+    var ringBytes: UInt64 = 0
+    if let trace = runtime.trace {
+      guard let bytes = UserTraceRingLayout.regionBytes(capacity: trace.ringCapacity) else {
+        throw TesseraError(.invalidArgument)
+      }
+      ringBytes = bytes
+    }
+    // guard | stack | one inaccessible page | record, TLS and control block | trace ring
     let gap = runtime.pageSize
-    let length = guardBytes + stack + gap + area
+    let length = guardBytes + stack + gap + area + ringBytes
     let base = try memoryReserve(length: length, alignment: runtime.pageSize)
     let stackBase = base + guardBytes
     let areaBase = stackBase + stack + gap
+    let ringBase = areaBase + area
+    var serviceRing = Handle.invalid
     do throws(TesseraError) {
       let memory = try memoryCreate(size: stack + area)
       do throws(TesseraError) {
@@ -272,6 +476,31 @@ extension LibTessera {
       }
       // The mappings keep the object alive.
       try handleClose(memory)
+
+      if let trace = runtime.trace {
+        let ringObject = try memoryCreate(size: ringBytes)
+        do throws(TesseraError) {
+          _ = try memoryMap(
+            ringObject, offset: 0, length: ringBytes, protection: Protection.read.union(.write),
+            options: .fixed, hint: ringBase)
+        } catch {
+          try? handleClose(ringObject)
+          throw error
+        }
+        guard let ringPointer = UnsafeMutableRawPointer(bitPattern: UInt(ringBase)),
+          UserTraceRingLayout.initialize(
+            region: UnsafeMutableRawBufferPointer(start: ringPointer, count: Int(ringBytes)),
+            capacity: trace.ringCapacity)
+        else {
+          try? handleClose(ringObject)
+          throw TesseraError(.badState, subsystem: .kernel)
+        }
+        // The service association handle is made before the creator closes
+        // its own name. The mapping keeps the ring alive for the thread even
+        // after both handles move or close.
+        serviceRing = try handleDuplicate(ringObject, rights: threadTraceMemoryRights)
+        try handleClose(ringObject)
+      }
 
       let mask = layout.alignment - 1
       let pointer = (areaBase + ThreadRecord.byteCount + layout.below + mask) & ~mask
@@ -299,17 +528,29 @@ extension LibTessera {
         of: stackBase, toByteOffset: ThreadControlBlock.stackLimitOffset, as: UInt64.self)
       block.storeBytes(
         of: areaBase, toByteOffset: ThreadControlBlock.libraryStateOffset, as: UInt64.self)
+      record.pointee.traceRingBase = runtime.trace == nil ? 0 : ringBase
+      record.pointee.traceEnableMapBase = runtime.trace?.enableMapBase ?? 0
+      // TVISA reserves the last two control-block words and Thread.create
+      // requires them zero; trace discovery reaches ThreadRecord through
+      // the runtime-state word above instead.
 
       let thread = try threadCreate(
         entry: entry, argument: argument, stackBase: stackBase, stackSize: stack,
         threadControlBlock: pointer)
       var watch = Handle.invalid
+      var traceThreadId: UInt64 = 0
       do throws(TesseraError) {
         if !name.isEmpty { try objectSetName(thread, name: name) }
         if options.qos != .default { try threadSetQos(thread, qos: options.qos) }
         // A joinable thread's handle is the caller's to close, so the
         // library watches its own; a detached thread's is the library's.
+        // Traced association uses the immutable kernel object identifier:
+        // thread handles intentionally cannot leave this process, and the
+        // trace service needs identity rather than control authority.
         watch = options.detached ? thread : try handleDuplicate(thread, rights: .wait)
+        if runtime.trace != nil {
+          traceThreadId = try handleInfo(thread).objectId
+        }
         record.pointee.watch = watch.raw
         try threadStart(thread)
       } catch {
@@ -319,11 +560,41 @@ extension LibTessera {
         try? handleClose(thread)
         throw error
       }
-      return options.detached ? .invalid : thread
+      let userThread = options.detached ? Handle.invalid : thread
+      var traceAssociation: ThreadTraceAssociation?
+      if let trace = runtime.trace {
+        traceAssociation = ThreadTraceAssociation(
+          threadId: traceThreadId, ringMemory: serviceRing, ringBase: ringBase,
+          ringBytes: ringBytes, capacity: trace.ringCapacity)
+      }
+      return ThreadSpawnResult(thread: userThread, trace: traceAssociation)
     } catch {
+      if serviceRing.isValid { try? handleClose(serviceRing) }
       try? memoryUnmap(base: base, length: length)
       throw error
     }
+  }
+
+  /// `Thread.spawn` as LibTessera composes it on Tarwin: the stack is a
+  /// Memory mapping with an inaccessible guard below it, thread-local
+  /// storage is laid out and initialised from the images' templates, the
+  /// control block is written, and only then does the thread run. A
+  /// detached thread returns the invalid handle. Mappings of threads that
+  /// have terminated are given back on the way. When the runtime has tracing
+  /// enabled but the caller does not need the service association handle,
+  /// that duplicate is closed here; the thread's own mapping still keeps the
+  /// ring object alive.
+  public mutating func threadSpawn(
+    entry: UInt64, argument: UInt64, options: ThreadOptions = ThreadOptions(),
+    name: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0),
+    runtime: borrowing ThreadRuntime
+  ) throws(TesseraError) -> Handle {
+    let spawned = try threadSpawnTraced(
+      entry: entry, argument: argument, options: options, name: name, runtime: runtime)
+    if let trace = spawned.trace {
+      try? handleClose(trace.ringMemory)
+    }
+    return spawned.thread
   }
 
   /// `Thread.exit` for a thread made by `threadSpawn(…runtime:)`: hands the

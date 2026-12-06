@@ -18,7 +18,7 @@ enum DecisionFZ025TheNatHarnessTvmmNatPlays4F5B954F {
         VM-048 makes the NAT the only path between a guest and the host's network, and section 5.1 puts the guest outside the VMM's trust while the host's sockets may fail at any call; an oracle that needed its own TCP would be a second implementation to debug, and one that copied the engine's routing would agree with its defects. Position-determined bytes make content, ordering and duplication one check.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A reference TCP endpoint for the guest: a second state machine whose disagreements would mostly be its own. Random payloads compared through a log of what was sent: cannot judge a retransmission that overlaps two sends. Asserting liveness for every operation: false failures whenever the 256-frame queue bound drops an answer.

@@ -27,11 +27,11 @@ enum FoundationSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        Top-level markdown dash bullets become `•`, first-level nested dash bullets become `◦` and second-level nested dash bullets become `▪`. Each source bullet is one payload node in this shard, including nested bullets, so the node order is the source scan order. Unbulleted informative section bodies are single payload nodes.
+        Top-level markdown dash bullets become `•`, first-level nested dash bullets become `◦` and second-level nested dash bullets become `▪`. List nesting in the ledger increments by exactly two spaces of indentation per level, the bullet marker is replaced in place and all indentation is preserved, so a top-level bullet starts with `•` at column zero, a first-level nested bullet carries two spaces before `◦` and a second-level nested bullet carries four spaces before `▪`. Continuation lines of a bullet are not transformed at all: they carry their source indentation into the payload unchanged. Each source bullet is one payload node in this shard, including nested bullets, so the node order is the source scan order. Unbulleted informative section bodies are single payload nodes.
         """#)
 
         DocText(#"""
-        Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis; asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so the visible label is followed by its target in prose when the two differ. No other citation, identifier, punctuation or line-break evidence is normalised.
+        Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis outside backtick code spans: a pair of asterisks wrapping prose letters, not adjacent to a word character or another asterisk. Asterisks inside backtick code spans and asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so the visible label is followed by its target in prose when the two differ: `[label](target)` becomes the label alone when label and target are identical, and otherwise becomes the label, one space and the target in parentheses, as in `decisions (decisions.md)`. No other citation, identifier, punctuation or line-break evidence is normalised; backtick code-span delimiters themselves are source text and are preserved.
         """#)
 
         DocText("Verification procedure").docHeading(1).tocID("verification-procedure")

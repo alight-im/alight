@@ -150,6 +150,7 @@ extension KernelScheduler {
     let outcome = unsafe coordinator.pointee.balanceCluster(
       id, now: now, environments: environmentBuffer, ledger: &ledger.pointee,
       placement: { thread, _ in Platform.placement(of: thread) },
+      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
     if case .migrated(let thread, let from, let to, _) = outcome {
       setResident(thread, to)

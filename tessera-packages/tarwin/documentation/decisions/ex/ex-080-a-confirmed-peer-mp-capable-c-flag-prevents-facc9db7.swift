@@ -12,7 +12,7 @@ enum DecisionEX080AConfirmedPeerMpCapableCFACC9DB7 {
         A confirmed peer MP_CAPABLE C flag prevents active joins to the peer's initial observed source address and port for the life of the session, including after the initial subflow detaches; joins to other address/port pairs remain eligible.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         RFC 8684 section 3.1 prohibits further subflows toward that source tuple, not toward all addresses or ports.

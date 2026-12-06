@@ -24,7 +24,12 @@ let package = Package(
     .package(path: "../tarboot"),
   ],
   targets: [
-    .target(name: "Acceptance", dependencies: ["ProcessControl"]),
+    .target(
+      name: "Acceptance",
+      dependencies: [
+        "ProcessControl",
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
     .target(name: "ProcessControl"),
     .target(name: "HostSuites", dependencies: ["ProcessControl"]),
     .target(name: "QemuMatrix", dependencies: ["ProcessControl"]),

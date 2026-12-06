@@ -111,6 +111,128 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   }
 }
 
+@Test func performanceMethodArtifactsRequireTheExactBudgetPopulation() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let facts = try #require(performanceMethodFacts(root: root.path, ref: ref, collection: collection))
+  #expect(facts.count == budgets(ref.battery).count)
+  #expect(
+    facts["metadata.lookup"]
+      == PerformanceMethodFacts(
+        workload: "reference-workload", workloadVersion: "1.0",
+        configuration: referenceTestDigest("reference configuration for metadata.lookup"), compiler: "-",
+        compilerOptions: "-"))
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  let versions = root.appendingPathComponent("board/reference/workload-versions.tsv")
+  let exactVersions = try String(contentsOf: versions, encoding: .utf8)
+  let missingRow = exactVersions.replacingOccurrences(
+    of: "budget\tmetadata.lookup\treference-workload\t1.0\n", with: "")
+  try missingRow.write(to: versions, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  let substitutedWorkload = exactVersions.replacingOccurrences(
+    of: "budget\tfio.read4k.q1\tfio\t1.0", with: "budget\tfio.read4k.q1\tlookalike\t1.0")
+  try substitutedWorkload.write(to: versions, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+
+  try exactVersions.write(to: versions, atomically: true, encoding: .utf8)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  // Battery references have additional power budgets in the middle of the
+  // canonical performance table, not as an adapter-chosen appendix.
+  let batteryRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: batteryRoot, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: batteryRoot) }
+  let batteryRef = try #require(
+    reference("physical\taarch64\tbattery-board\ttarwin-build\tlinux-build\tyes\tno\tno"))
+  try writeReferenceEvidence(root: batteryRoot, ref: batteryRef, collection: collection)
+  let batteryFacts = try #require(
+    performanceMethodFacts(root: batteryRoot.path, ref: batteryRef, collection: collection))
+  #expect(batteryFacts.count == budgets(true).count)
+  #expect(batteryFacts["power.idle"] != nil)
+}
+
+@Test func performanceMethodArtifactsCarryReviewableCanonicalInputs() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let configurations = root.appendingPathComponent("board/reference/workload-configuration.tsv")
+  let exactConfiguration = try String(contentsOf: configurations, encoding: .utf8)
+  let row = try #require(
+    exactConfiguration.components(separatedBy: "\n").first {
+      $0.hasPrefix("budget\tmetadata.lookup\t")
+    })
+  let fields = row.components(separatedBy: "\t")
+  #expect(fields.count == 5 && fields.last == "configuration-utf8-hex")
+  let payload = fields[3]
+  var bytes: [UInt8] = []
+  var index = payload.startIndex
+  while index < payload.endIndex {
+    let next = payload.index(index, offsetBy: 2)
+    bytes.append(try #require(UInt8(payload[index..<next], radix: 16)))
+    index = next
+  }
+  #expect(String(decoding: bytes, as: UTF8.self) == "reference configuration for metadata.lookup")
+
+  // Empty is a legitimate canonical configuration rather than a missing
+  // field: its digest is the SHA-256 empty-message digest and its hex payload
+  // is the empty string between two tabs.
+  let emptyDigest = Data().withUnsafeBytes { performanceSHA256Hex($0) }
+  #expect(emptyDigest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  try exactConfiguration.replacingOccurrences(
+    of: "\t" + fields[2] + "\t" + fields[3] + "\t",
+    with: "\t" + emptyDigest + "\t\t"
+  ).write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) != nil)
+  try exactConfiguration.write(to: configurations, atomically: true, encoding: .utf8)
+
+  try exactConfiguration.replacingOccurrences(
+    of: fields[3], with: String(fields[3].dropLast())
+  ).write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  try exactConfiguration.write(to: configurations, atomically: true, encoding: .utf8)
+
+  // Hex shape alone is insufficient: the payload must be reviewable UTF-8,
+  // even when its digest is correctly computed over those non-UTF-8 bytes.
+  let invalidUTF8Digest = Data([0xff]).withUnsafeBytes { performanceSHA256Hex($0) }
+  try exactConfiguration.replacingOccurrences(
+    of: "\t" + fields[2] + "\t" + fields[3] + "\t",
+    with: "\t" + invalidUTF8Digest + "\tff\t"
+  ).write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  try exactConfiguration.write(to: configurations, atomically: true, encoding: .utf8)
+
+  // A syntactically valid digest that does not match the decoded payload is
+  // malformed method evidence, not a legitimate alternative configuration.
+  try exactConfiguration.replacingOccurrences(
+    of: "\t" + fields[2] + "\t", with: "\t" + String(repeating: "c", count: 64) + "\t"
+  ).write(to: configurations, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  try exactConfiguration.write(to: configurations, atomically: true, encoding: .utf8)
+
+  let compilers = root.appendingPathComponent("board/reference/compiler-options.txt")
+  let exactCompilers = try String(contentsOf: compilers, encoding: .utf8)
+  let compilerRow = try #require(
+    exactCompilers.components(separatedBy: "\n").first { $0.hasPrefix("budget\tspec2017.rate\t") })
+  let compilerFields = compilerRow.components(separatedBy: "\t")
+  try exactCompilers.replacingOccurrences(
+    of: compilerRow,
+    with: compilerRow.replacingOccurrences(
+      of: "\t" + compilerFields[3] + "\t", with: "\t" + String(repeating: "c", count: 64) + "\t")
+  ).write(to: compilers, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  try exactCompilers.write(to: compilers, atomically: true, encoding: .utf8)
+
+  try exactCompilers.replacingOccurrences(
+    of: "budget\tspec2017.rate\treference-compiler",
+    with: "budget\tspec2017.rate\t-"
+  ).write(to: compilers, atomically: true, encoding: .utf8)
+  #expect(performanceMethodFacts(root: root.path, ref: ref, collection: collection) == nil)
+  try exactCompilers.write(to: compilers, atomically: true, encoding: .utf8)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+}
+
 @Test func x64ReferenceISAEvidenceUsesTheDeclaredBackendExactly() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

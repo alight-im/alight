@@ -121,29 +121,7 @@ private func decodedStagedBootInfo(_ bytes: [UInt8], at address: UInt64) -> Boot
 private func stagedKernelImageExtent(
   _ image: [UInt8], architecture: KernelImageArchitecture
 ) throws -> UInt64 {
-  return try image.withUnsafeBytes { raw in
-    var scratch = BootBlake3Scratch()
-    guard
-      let inspected = Tarboot.inspectUnsignedELF(
-        raw, target: architecture.machine, addressLimit: kernelImageByteLimit,
-        finalized: false, requiresEntry: true, requiresLoaderRecords: true,
-        scratch: &scratch)
-    else { throw CLIProcessFailure(detail: "the fixture kernel is not a bootable image") }
-    var imageBytes: UInt64 = 0
-    let page = architecture.pageBytes
-    for at in stride(
-      from: inspected.programHeaders.lowerBound, to: inspected.programHeaders.upperBound, by: 56)
-    where raw.loadUnaligned(fromByteOffset: at, as: UInt32.self) == 1 {
-      let end =
-        raw.loadUnaligned(fromByteOffset: at + 16, as: UInt64.self)
-        + raw.loadUnaligned(fromByteOffset: at + 40, as: UInt64.self)
-      imageBytes = max(imageBytes, (end + page - 1) & ~(page - 1))
-    }
-    guard imageBytes != 0 else {
-      throw CLIProcessFailure(detail: "the fixture kernel has no memory extent")
-    }
-    return imageBytes
-  }
+  try verifyKernelImagePlacementGeometry(image, architecture: architecture).bytes
 }
 
 private enum StagedFixtureError: Error {
@@ -256,6 +234,20 @@ private final class StagingBulkCountingBytes: BulkByteSource {
 }
 
 @Suite struct StagingArtifactTests {
+  /// The flat staging placement uses the strictest measured load alignment
+  /// for both the first candidate and the stride between candidates. A
+  /// handoff-start address aligned only to the architecture page does not
+  /// create misaligned low positions.
+  @Test func stagedPhysicalPositionsUseTheStrictestLoadAlignment() throws {
+    let geometry = try #require(
+      KernelImagePlacementGeometry(architecture: .aarch64, bytes: 2 * 16384, alignment: 32768))
+    let range: Range<UInt64> = 0x4000..<(0x4000 + 5 * 0x8000)
+    #expect(stagedKernelPhysicalPositionCount(in: range, geometry: geometry) == 4)
+    #expect(stagedKernelPhysicalBase(in: range, geometry: geometry, rank: 0) == 0x8000)
+    #expect(stagedKernelPhysicalBase(in: range, geometry: geometry, rank: 3) == 0x20000)
+    #expect(stagedKernelPhysicalBase(in: range, geometry: geometry, rank: 4) == nil)
+  }
+
   /// A staged boot set is evidence only when its kernel member is the image
   /// the staging tool installs; tarboot never measures one kernel and enters
   /// another.

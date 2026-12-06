@@ -8,10 +8,13 @@ import DocKit
 enum Section24ReferenceVirtualMachineMonitorAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 27343–28311. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "27343-28311")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -418,12 +421,18 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `:35`; on macOS the executable is Apple's Virtualization framework,
           `VZRunner.swift`, whose devices are Apple's and not these models; on
           any other host it prints "this build has no hypervisor backend").
+        """#)
+
+        DocText(#"""
           ◦ What that machine holds (`HostMachine.swift:7` to `:17`, `:158` to
             `:180`): RAM as one aperture from zero, a virtio console in slot 1,
             virtio disks from slot 2 (at most 28), the entropy device in slot 30
             (VM-050), the network device in slot 31, the PCIe bridge with its ECAM
             segment and memory window, the in-kernel local APIC and ACPI power
             control. "Nothing else exists" (`:16`).
+        """#)
+
+        DocText(#"""
           ◦ Gaps, §24.3. The device models of every other row are
             constructed by no source outside their own files and the tests:
             `VirtioVsock`,
@@ -435,6 +444,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `MetalPresentation.swift` is named only by a check tool
             (`metal-present-check`). So of the eleven rows of the table two have
             a device in a machine that runs, and on another kernel's hypervisor.
+        """#)
+
+        DocText(#"""
           ◦ §24.3 virtio-rng, closed for the KVM-hosted machine (VM-050):
             every machine has a `VirtioRNG` fed by the host's `getrandom`
             (`EntropySource`, `TVMMLinux/Hosts.swift`), and the device gives a
@@ -442,6 +454,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             source and reads it (`linuxGuestDrawsEntropyFromTheMachine`). Gaps
             that stand: the source is the hosting kernel's, not Tarwin's
             `Entropy` path; the Tessera guest has no driver for it.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §24.3 virtio-blk ("Multi-queue, discard, write-zeroes;
             images on TRFS with copy-on-write snapshots"): a composed disk has a
             request queue for each guest processor and, when its image is a
@@ -452,6 +467,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             file opened by path (`DiskImage`), not an image on TRFS, and its
             snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
             of every queue complete on the machine's one device lane.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 CPUs ("Up to the host's count; topology and features
             the configuration selects from the host's"): `HostMachine.run` takes
             at most the host's processor count and gives the guest the feature
@@ -463,6 +481,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             cannot be selected because the kernel answers the CPUID topology
             leaves from the vCPU index and §23.3's create call carries no
             topology. aarch64 and rv64 feature words are not defined.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 Memory, closed for the KVM-hosted machine ("ballooning
             and free-page reporting", VM-053): every machine has a
             `VirtioBalloon` whose host (`MemoryBalloon`, `TVMMLinux/Hosts.swift`)
@@ -475,6 +496,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `tvmm run` has no command that changes the balloon of a running
             machine; the Tessera guest has no balloon driver; guest RAM is still
             one memory object of the hosting kernel, not a Tarwin memory object.
+        """#)
+
+        DocText(#"""
           ◦ §24.3 virtio-vsock, closed for stream sockets on the KVM-hosted
             machine (VM-054): `TvmmVsockSwitch` (`TVMM/VsockSwitch.swift`) is
             the host side the device model left open, and a machine configured
@@ -498,6 +522,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             with an empty note and no file of the roadmap folder has those
             words, so the socket types are the decision's choice, not a
             requirement it quotes. Its tests were not run here.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 Memory, RAM past the device window on the KVM-hosted
             machine (VM-055): a machine with more RAM than fits below
             0xE000_0000 has the rest at 4 GiB (`HostMachine.ramAperture`,
@@ -515,6 +542,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             kernel has yet used memory above 4 GiB under tvmm (it stops before
             its `memory` stage); the VMX monitor gate has not been run with a
             machine this large.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §24.2 Firmware. "a virtual TPM": `VirtualTPM` is named only
             by `VirtualTPMFIFO.swift`, which nothing constructs, and neither
             `X64Acpi.swift` nor `MachineFirmware.swift` describes a TPM to the
@@ -525,6 +555,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             protocol (`LinuxBoot.swift`), which is not firmware. For a Tessera
             guest see open question 23: `TarwinGuest.run` enters the kernel with
             a boot set it has not verified and measures nothing.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §24.2, aarch64 and rv64. `HostMachine.run` creates an x64
             machine (`:127`, `architecture: .x64`). `ArmMachineFirmware`
             (`MachineFirmware.swift`, the device tree of an Arm machine) is
@@ -532,6 +565,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `MachineRuntime.swift`, which the one composer reaches for x64. No
             source describes an rv64 machine. So tvmm has no machine for two of
             the three architectures of §5.1.
+        """#)
+
+        DocText(#"""
           ◦ Gaps, §24.4. "restore" and "Snapshots": as recorded at 2648,
             `TvmmSnapshotStore` and `LinuxSnapshotDirectory` are constructed by
             nothing outside their files and tests, and `RunSpec`
@@ -550,6 +586,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             nothing is ever plugged; there is no device hot-plug source besides
             that queue. "per-VM resource limits through its job": stands as read
             at 2456.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §24.5. `AgentChannel`, `AndroidBridge`
             (`Android.swift`, `AgentChannel.swift`) and the guest side
             `GuestWindows` (`AndroidAgent/GuestWindows.swift`) are constructed
@@ -558,6 +597,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             transport, scoped host services, a bootable Android image and a
             physical run are still required." No `tvmm` configuration is an
             Android guest.
+        """#)
+
+        DocText(#"""
           ◦ §24.1 "over the hypervisor API": `VmxMonitorGate`
             (`TVMMLinux/VmxMonitorGate.swift`) answers the §23.3 call gate with
             Tarwin's own `VMXGuestCpu` running as the kernel of a nested
@@ -566,12 +608,18 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `tests/TVMMTests/VmxMonitorGate.swift`: the nearest evidence that
             tvmm's machine runs over Tarwin's hypervisor code, in a test
             composition and on x64 only. Not run here.
+        """#)
+
+        DocText(#"""
           ◦ Not rerun in this round: the Tessera guest test
             (`tests/TVMMTests/TarwinGuest.swift`, which needs a composed x64
             kernel in `TVMM_TARWIN_KERNEL`). Its halt at the first check of
             `bootstrapAtVirtualBase` stands as last observed; since 2983 a
             kernel that passes that check and faults later would panic and
             reset instead (§30).
+        """#)
+
+        DocText(#"""
           ◦ Cause of that halt, read at 8030 (not rerun: `build-kernel.sh x64`
             produced no image at 8030, see TARWIN-CHANGES "Fix, tarwin-hv kernel
             profile"): the x64 kernel leaves the `virtual` stage only when
@@ -594,6 +642,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (section 34) lists two open findings against `TvmmNat`
           (`conformance/fuzz/README.md:79`, `:80`), both read here in the
           source and still there:
+        """#)
+
+        DocText(#"""
           ◦ `frame-longer-than-asked`: `segment(of:maximumBytes:)`
             (`tvmm/Sources/TVMM/NatStream.swift:406`) returns a connection's
             answer and bare acknowledgments whatever the buffer, and a buffer
@@ -602,9 +653,15 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             again without end. `VirtioNet` always passes the link's frame
             limit, so no guest reaches it today; any other caller of the
             public interface does.
+        """#)
+
+        DocText(#"""
           ◦ `frame-from-guest-address`: `refuse` (`NatStream.swift:131`)
             answers a segment the guest addressed to its own address through
             the router with a reset carrying the guest's address as source.
+        """#)
+
+        DocText(#"""
           Neither changes the status of the section.
           Both are fixed with VM-057 (`natNeverGivesAFrameLongerThanTheReaderAsked`,
           `natAnswersNothingInTheGuestsOwnName` in `tests/TVMMTests/Nat.swift`);
@@ -645,6 +702,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           entry above were searched again in the sources, not the tests, of
           `tessera-packages/tarwin` and `tessera/build`. Three statements
           above are out of date; the rest stands.
+        """#)
+
+        DocText(#"""
           ◦ §24.4 "Snapshots" and "restore": the sentence of the 3028
             re-read, "`TvmmSnapshotStore` and `LinuxSnapshotDirectory` are
             constructed by nothing outside their files and tests", no longer
@@ -662,10 +722,16 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             host directory and not TRFS, and only the KVM-hosted x64 machine
             with console, block, balloon, entropy and network devices can be
             snapshotted.
+        """#)
+
+        DocText(#"""
           ◦ §24.3 Display: `MetalPresentation.swift` is no longer named by
             a check tool; `Package.swift` has no `metal-present-check` target
             and only `tests/TVMMTests/MetalPresentationTests.swift` constructs
             a `MetalPresentation`. The row still has no caller.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 Firmware: the refusal of a run without `--kernel` is now
             at `Run.swift:12` to `:15` and reads "the KVM backend boots a
             kernel image directly: --kernel is required"; the comment beside
@@ -673,6 +739,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             UEFI firmware, Secure Boot or virtual TPM reaches a guest:
             `VirtualTPM` is named only by `VirtualTPM.swift` and
             `VirtualTPMFIFO.swift`, and `VirtualTPMFIFO` by its own file.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 "Tessera guests boot directly with the Tarwin boot
             protocol": the executable reaches it, `tvmm run --kernel <tarwin
             kernel> --boot-set <set>` (`RunSpec.swift:84` to `:86`,
@@ -681,6 +750,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             to `:150`); no source of `TVMMLinux/TarwinGuest.swift` or
             `TarwinKernel.swift` verifies a signature or measures anything, so
             open question 23 stands.
+        """#)
+
+        DocText(#"""
           ◦ §24.2 Bus ("One PCIe host bridge with MSI and MSI-X; all devices
             are virtio 1.3 over PCI"), read for the first time by clause: a
             function carries a 64-bit single-message MSI capability and MSI-X
@@ -689,6 +761,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             (`HostMachine.swift:14` to `:18`), and a driver that does not
             accept `VERSION_1` is refused (`PCICommon.swift:44`, `:45`), so no
             legacy virtio device exists. Present for the KVM-hosted machine.
+        """#)
+
+        DocText(#"""
           ◦ The machine of `HostMachine.run` (`HostMachine.swift:219`) is as
             listed, with the balloon in slot 29 (`:210` to `:212`), at most 27
             disks (`:231`), and x64 only (`:255`, `:266`). The constructors
@@ -705,6 +780,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `VmxMonitorGate` are still constructed by no source outside their
             files and the tests; no source of `tvmm` names a job, `tvgpu` or
             Venus. `ANDROID.md:9` still lists what §24.5 lacks.
+        """#)
+
+        DocText(#"""
           ◦ Not run here: every test of `tvmm` (they need Linux guest images
             or a composed kernel). The section stays Partial.
         """#)
@@ -717,6 +795,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           from a hostile guest. It lists two open findings
           (`conformance/fuzz/README.md:82`, `:83`), both one defect of the
           device: it advertises more than its transport accepts.
+        """#)
+
+        DocText(#"""
           ◦ Gap, `advertised-write-size-refused`: INIT answers
             `max_write` of 1 MiB (`VirtioFS.maximumWrite = DeviceIoLimit.bytes`,
             `tvmm/Sources/TVMM/FileSystem.swift:230`; `DeviceIO.swift:4`), and
@@ -724,10 +805,16 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             1 MiB (`FileSystem.swift`, `transfer`). A WRITE of `max_write` bytes is 80
             bytes of headers more, so the request the device said it takes
             returns `.invalid` and breaks the request queue.
+        """#)
+
+        DocText(#"""
           ◦ Gap, `advertised-read-size-refused`: INIT advertises
             `max_pages` of 256 (`:399`); a READ answered into 256 pages needs
             16 bytes of `fuse_out_header` more than the transport accepts
             (the guard on the device-writable part, `:423`).
+        """#)
+
+        DocText(#"""
           ◦ A Linux guest writes and reads in units of `max_write` and
             `max_pages` when it can, so a large sequential write or read of a
             shared directory can hit either. The harness's tests subtract
@@ -753,12 +840,18 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           6.8 kernel's `virtiofs.ko`). The service's rules are in
           `tests/TVMMTests/FolderService.swift` (with its scale benchmark) and
           the host volume's in `LinuxFolders.swift`.
+        """#)
+
+        DocText(#"""
           ◦ The two gaps of the entry of 7724 just above are closed in the
             device: INIT advertises 120 pages and as many bytes, and the largest
             WRITE and READ so advertised are taken
             (`virtioFsTakesTheLargestRequestsItAdvertises`,
             `tests/TVMMTests/FileSystem.swift`). The fuzz harness still lists
             both as known findings (`conformance/fuzz/README.md:82`, `:83`).
+        """#)
+
+        DocText(#"""
           ◦ Found by the guest test: the transport refused an INIT whose
             payload is not 16 bytes, and every Linux driver since FUSE 7.36
             sends 64, so no current Linux guest could have mounted the device.
@@ -766,15 +859,27 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             old rule (`conformance/fuzz/Sources/TvmmFuzz/FsReference.swift:169`,
             `init-shape`) and will report the device's acceptance as a
             difference until it follows.
+        """#)
+
+        DocText(#"""
           ◦ Gap, DAX windows: the device model has the window
             (`VirtioFS(daxWindowSize:)`), the machine constructs the device
             without one: nothing maps a file's pages into the guest.
+        """#)
+
+        DocText(#"""
           ◦ Gap, snapshots: a machine with a folder is not snapshotted (the
             device has no stopped state; `tvmm run` refuses the two together).
+        """#)
+
+        DocText(#"""
           ◦ Gap, "the picker": the folder comes from `tvmm run`'s argument;
             no picker grant (§31) reaches tvmm. The hosted macOS backend passes
             the same folders to Virtualization.framework
             (`tvmm/Sources/tvmm-cli/VZRunner.swift`; not built here).
+        """#)
+
+        DocText(#"""
           The section stays Partial.
         """#)
 
@@ -804,19 +909,34 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           tells its router the light is on and delivers input to the program
           that was reading before. Unit tests and the benchmark are
           `tests/TVMMTests/InputDevices.swift`.
+        """#)
+
+        DocText(#"""
           ◦ Not verified: MosaicDisplay as the router. No display server
             connects here; the test plays the router. The machine has no
             display device (virtio-gpu has no running-machine constructor), so
             "the VM's surfaces" do not exist yet on this machine and the
             mapping from a surface's coordinates onto 0 to 32767 is the
             router's to do.
+        """#)
+
+        DocText(#"""
           ◦ Not verified: a Tessera guest. Nothing in the kernel image
             available here drives virtio-input.
+        """#)
+
+        DocText(#"""
           ◦ Limit: the socket is the Linux-hosted form; on Tarwin
             (`TVMMTarwin`) the same messages would arrive on a channel, and
             nothing there constructs the devices.
+        """#)
+
+        DocText(#"""
           ◦ Limit: an update the reader thread holds while its device is
             full, and updates still in the socket, are not part of a snapshot.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands: `VirtioSound`, `VirtioIOMMU`, `VirtioGPU`,
             `VirtioPmem` and `VirtioRTC` still have no constructor in a machine
             that runs.
@@ -847,18 +967,30 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           same PCRs. Unit tests and the benchmark are
           `tests/TVMMTests/TpmWindow.swift`; the runtime and ACPI tests are in
           `MachineRuntime.swift` and `X64Platform.swift`.
+        """#)
+
+        DocText(#"""
           ◦ Fixed on the way: `VirtualTPMFIFO` kept a fully read response
             until the locality was released, so a driver that holds the
             locality over several commands (Linux) had its next command's
             bytes dropped and timed out; the interface-capability register
             read as all ones.
+        """#)
+
+        DocText(#"""
           ◦ Limit: no TCG event log is published (§6.4 rule 3 asks for one
             for attestation); the model has no endorsement or attestation key,
             so quotes (§6.4 rule 3) cannot be produced by a guest; TPM state
             outlives a machine only in a snapshot.
+        """#)
+
+        DocText(#"""
           ◦ Not verified: a Tessera guest reading the PCRs. The kernel
             image available here was booted with the TPM present
             (`tarwinGuest*` tests) but nothing in it reads the TPM.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands: "other guests boot UEFI firmware built through
             KLF, with Secure Boot": there is no UEFI firmware; Linux guests are
             booted directly. The section stays Partial.
@@ -891,18 +1023,33 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           changes between extent sets and their benchmark),
           `kvmMemoryObjectShowsFileRanges` (`KvmGate.swift`),
           `x64AcpiBridgeNamesItsSixtyFourBitWindow` (`X64Platform.swift`).
+        """#)
+
+        DocText(#"""
           ◦ Limit: a guest that touches a mapped page beyond the host
             file's end (the file was shortened on the host, or the guest reads
             a mapping past the end outside its own file system's checks) is
             not served: its run ends with a host error. It harms only itself.
+        """#)
+
+        DocText(#"""
           ◦ Limit: the VMX monitor gate cannot show files; a machine on it
             has folders without windows. The arm64 device tree
             (`PCIFirmware.swift`) names no 64-bit range; no arm64 machine
             composes folders.
+        """#)
+
+        DocText(#"""
           ◦ Not verified: a Tessera guest with a folder is handed the
             64-bit range in `_CRS`; no Tessera guest test mounts a folder.
+        """#)
+
+        DocText(#"""
           ◦ For the fuzz harness: its `tvmm-fs` target constructs the BAR-0
             form, which is unchanged.
+        """#)
+
+        DocText(#"""
           The snapshot and picker gaps above stand; the section stays Partial.
         """#)
 
@@ -964,6 +1111,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           every installed snapshot against the machine's composition; a
           reference written from Virtio 1.3 section 5.13 says what each
           request is owed.
+        """#)
+
+        DocText(#"""
           ◦ Finding the target lists as known (`conformance/fuzz/README.md:87`,
             `dma-before-driver-ok`, with two replay inputs):
             `IommuBackend.drainEvents` (`tvmm/Sources/TVMM/Iommu.swift:758`)
@@ -989,6 +1139,9 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`VsockSwitch.swift:102`), and a host connection of messages to a
           guest that did not accept the feature is refused (`:401`), which is
           the fuzz finding `unnegotiated-kind-sent`.
+        """#)
+
+        DocText(#"""
           ◦ Finding, the fuzz harness's owner's to fix: the `tvmm-iommu`
             and `tvmm-vsock` tests still list the two as known, and the
             socket-switch model does not tell the switch what the guest

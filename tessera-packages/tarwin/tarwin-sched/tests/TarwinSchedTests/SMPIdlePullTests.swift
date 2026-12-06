@@ -222,9 +222,11 @@ final class SMPIdlePullTests: XCTestCase {
   /// thread. With `donor`, one far CPU also has threads waiting and each pull
   /// moves one; without, no CPU has anything to give.
   private func pullCost(cpus cpuCount: Int, donor: Bool) -> Double {
-    let fixture = SMPFixture((0..<cpuCount).map {
-      SMPTopology(cluster: UInt32($0 / 8), energy: $0 % 16 < 8 ? 10 : 4, efficiency: $0 % 16 >= 8)
-    })
+    let topology: [SMPTopology] = (0..<cpuCount).map { cpu in
+      let energy: UInt32 = cpu % 16 < 8 ? 10 : 4
+      return SMPTopology(cluster: UInt32(cpu / 8), energy: energy, efficiency: cpu % 16 >= 8)
+    }
+    let fixture = SMPFixture(topology)
     for cpu in 1..<cpuCount {
       XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
       XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))

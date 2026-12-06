@@ -119,11 +119,12 @@ import Testing
 @Test func allTenTrialsAndFasterFilesystemAreRequired() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }
-  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno"))
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno\tvmx"))
   let b = try #require(budgets(false).first { $0.name == "metadata.lookup" })
   let dir = root.appendingPathComponent("board/metadata.lookup")
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
   let collection = UUID()
+  try writeReferenceEvidence(root: root, ref: ref, collection: collection)
   func write(_ system: String, _ i: Int, _ n: Int) throws {
     try writePerformanceCapture(
       root: root, ref: ref, budget: b, system: system, trial: i, value: n,

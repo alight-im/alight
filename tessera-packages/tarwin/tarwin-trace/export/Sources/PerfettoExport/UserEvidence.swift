@@ -31,6 +31,7 @@ public struct PerfettoUserTraceRing: ~Copyable {
   public let declaration: PerfettoTrackDeclaration
   public private(set) var declared = false
   private var lastTime: UInt64 = 0
+  private var loss = PerfettoLossExportState()
 
   public var consumed: UInt64 { ring.drain.consumed }
   public var dropped: UInt64 { ring.view.dropped }
@@ -114,13 +115,18 @@ public struct PerfettoUserTraceRing: ~Copyable {
       counterDeclaration: counterDeclaration)
   }
 
-  /// Export at most one record under the same whole-packet backpressure
-  /// contract as `PerfettoKernelTraceRing.step`: the thread declaration and
-  /// any counter declaration precede the event that needs them, and the
-  /// shared tail moves only after the complete event packet is accepted.
+  /// Export at most one record, or one sequence-level marker for producer
+  /// loss counted in the shared header and not yet present in output, under
+  /// the same whole-packet backpressure contract as
+  /// `PerfettoKernelTraceRing.step`: the thread declaration and any counter
+  /// declaration precede the event that needs them, and the shared tail moves
+  /// only after the complete event packet is accepted. The loss count is
+  /// monotonic producer evidence; its regression is malformed user-ring input.
   public mutating func step(
     allocator: inout PerfettoTrackAllocator, sink: ([UInt8]) -> Bool
   ) -> DrainResult {
+    let lossResult = loss.step(current: ring.view.dropped, sink: sink)
+    if lossResult != .empty { return lossResult }
     var emittedDeclaration = declared
     var malformed = false
     var acceptedTime: UInt64?

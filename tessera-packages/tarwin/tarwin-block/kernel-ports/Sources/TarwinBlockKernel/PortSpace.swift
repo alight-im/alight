@@ -66,6 +66,11 @@ public struct BlockKernelPorts<
   private let buckets: UnsafeMutableBufferPointer<Int32>
   private var vacantHead: Int32 = -1
   public private(set) var count = 0
+  /// Sticky evidence that fixed retention storage or one slot's reference
+  /// count once refused a reservation. The refusal already fails closed; this
+  /// bit is the operational evidence that the composition was undersized and
+  /// must not be silently hidden by later reuse.
+  public private(set) var didOverflow = false
 
   /// Takes the kernel-pinned port space and caller-pinned slot and bucket
   /// storage. The storage is initialized here, must stay pinned for the
@@ -165,6 +170,7 @@ public struct BlockKernelPorts<
     var index = find(port)
     if index == -1 { index = unsafe insert(port, header: header) }
     guard index != -1, unsafe slots[index].references != .max else {
+      didOverflow = true
       if index != -1, unsafe slots[index].references == 0 { remove(index) }
       if unsafe header.pointee.release() == .destroy { _ = unsafe space.pointee.destroyPort(header) }
       return false

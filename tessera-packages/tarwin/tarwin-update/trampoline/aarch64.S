@@ -16,6 +16,8 @@
  * to the reserved trampoline page and branches to the copy.
  */
 .arch armv8.5-a
+/* MTE encodings are conditional at execution time. */
+.arch_extension memtag
 
 .section .text.tarwin_soft_reboot,"ax"
 .balign 16
@@ -54,7 +56,17 @@ tarwin_soft_reboot_trampoline:
      * code, rather than execute its entry shim under the replaced kernel's
      * access policy. */
     msr pan, #0
-    /* PAC keys are material of the replaced kernel. They are inert once the
+    /* Memory tagging's check modes and allocation-tag access controls are
+     * optional composition policy of the same kind. TCO is current PSTATE
+     * rather than a system-control field; clear it only where
+     * ID_AA64PFR1_EL1.MTE (bits [11:8]) makes the encoding exist. Checking
+     * is otherwise suppressed or enabled by residue the entered kernel did
+     * not choose. */
+    mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #8, #4
+    cbz x4, 4f
+    msr tco, #0
+4:  /* PAC keys are material of the replaced kernel. They are inert once the
      * enables below are clear, but leaving them would still make the entered
      * kernel's first authenticated operations depend on whether it had or had
      * not completed its own key installation. Clear all five banks. */
@@ -75,7 +87,13 @@ tarwin_soft_reboot_trampoline:
     bic x4, x4, #(1 << 27)        /* EnDA */
     bic x4, x4, #(1 << 30)        /* EnIB */
     bic x4, x4, #(1 << 31)        /* EnIA */
+    bic x4, x4, #(1 << 35)        /* BT0 */
     bic x4, x4, #(1 << 36)        /* BT */
+    bic x4, x4, #(3 << 38)        /* TCF0: user tag checking off */
+    bic x4, x4, #(3 << 40)        /* TCF: kernel tag checking off */
+    bic x4, x4, #(1 << 42)        /* ATA0 */
+    bic x4, x4, #(1 << 43)        /* ATA */
+    bic x4, x4, #(1 << 57)        /* EPAN */
     msr sctlr_el2, x4
     isb
     ic iallu

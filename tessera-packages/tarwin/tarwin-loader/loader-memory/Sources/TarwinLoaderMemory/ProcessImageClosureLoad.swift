@@ -380,3 +380,185 @@ extension ProcessImageMemoryInstaller {
     return .installed
   }
 }
+
+/// What publishing one memory-installed closure in a process image set came
+/// to. The install and adoption refusals remain distinct because they are
+/// different specification edges: step 3 memory/linkage failure and the
+/// step 4/5 process-publication failure.
+public enum ProcessImageClosurePublication: Equatable {
+  /// The closure is installed, registered and visible in process load
+  /// order. The result has the same meaning as `ProcessImageSetLoad.loaded`.
+  case published(first: Int, count: Int)
+  /// The caller's parallel storage or ownership evidence is malformed.
+  /// Nothing of the batch remains in the process.
+  case invalid
+  /// The placement-first memory batch was refused and rolled itself back.
+  case installRefused(ProcessImageClosureInstall)
+  /// Memory installation succeeded but process publication was refused.
+  /// The memory batch, its module bindings and its opened images were
+  /// rolled back before this result was returned.
+  case adoptionRefused(ProcessImageSetRefusal)
+}
+
+extension ProcessImageMemoryInstaller {
+  /// Install a validated dependency closure and publish it in `process` as
+  /// one atomic loader operation.
+  ///
+  /// This is the composition edge between the batch memory installer and
+  /// `ProcessImageSet.adoptInstalledClosure`: placement and symbol
+  /// resolution use the process's own module table, the memory batch is
+  /// installed in dependency order, and only then are trap/unwind tables
+  /// registered and initializer plans sealed. A refusal at either edge
+  /// leaves the process exactly as it was: publication refusal rolls back
+  /// the memory images newest first, restores the static-TLS layout from
+  /// before the batch (including a surplus `finishLoad` newly published),
+  /// withdraws the closure's module bindings in reverse dependency order
+  /// and closes every image the batch opened.
+  ///
+  /// The closure inputs and resolution storage are exactly those of
+  /// `installLinkClosure`, except that the module table is not passed
+  /// separately: it is the one owned by `process`, and `moduleRecords`
+  /// must prove itself as that table's exact pinned backing before any
+  /// scratch is written. `closureRecords` is additional pinned scratch
+  /// parallel to `images`, separately owned from the process's entry,
+  /// frame, module-record and registration backing. It is filled with the
+  /// validated image records for the publication edge and is unspecified
+  /// when this function returns; the process does not retain it. `context`
+  /// is the publication edge's witness of the installer's current thread
+  /// context: a mismatch is malformed input rather than a batch whose
+  /// initializers and TLS completion silently belong to different edges.
+  ///
+  /// `.invalid` is a refusal before ownership transfer: every image the
+  /// caller opened remains the caller's to close. Every other refusal is
+  /// of a well-formed batch whose opens the applicable edge has already
+  /// consumed and closed exactly once. On success the module handles in
+  /// `handles` are cleared because their ownership has moved into the
+  /// process entries. This keeps the exactly once ownership boundary
+  /// explicit: the caller must not withdraw a binding the process now owns,
+  /// and `unloadAll` remains the only path that withdraws it.
+  public mutating func installAndAdoptLinkClosure(
+    process: inout ProcessImageSet<ProcessImageMemoryInstaller<Port, Provider>>,
+    images: UnsafeMutableBufferPointer<LinkClosureImage>,
+    slots: UnsafeBufferPointer<Int>,
+    order: UnsafeBufferPointer<LoaderImageLoadStep>,
+    addresses: LinkClosureImportAddresses,
+    handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
+    orderMarks: UnsafeMutableBufferPointer<UInt32>,
+    moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
+    installed: UnsafeMutableBufferPointer<ProcessImageInstalled?>,
+    closureRecords: UnsafeMutableBufferPointer<ProcessImageRecords>,
+    context: ImageInitializerContext
+  ) -> ProcessImageClosurePublication {
+    let count = images.count
+    guard count > 0, closureRecords.count == count, context == self.context,
+      process.modules.usesBacking(moduleRecords)
+    else { return .invalid }
+
+    // Publication scratch is written before the memory batch begins. It
+    // must be separate from every input and output whose bytes direct or
+    // record that batch, and from the installer's pinned state. The process
+    // set validates its own pinned entries against these inputs at the
+    // adoption edge; this proof covers what only this composition can see.
+    guard
+      let imagesExtent = closureInstallMutableTypedExtent(images),
+      let slotsExtent = closureInstallTypedExtent(slots),
+      let orderExtent = closureInstallTypedExtent(order),
+      let startsExtent = closureInstallTypedExtent(addresses.starts),
+      let wordsExtent = closureInstallMutableTypedExtent(addresses.words),
+      let handlesExtent = closureInstallMutableTypedExtent(handles),
+      let marksExtent = closureInstallMutableTypedExtent(orderMarks),
+      let recordsExtent = closureInstallMutableTypedExtent(moduleRecords),
+      let installedExtent = closureInstallMutableTypedExtent(installed),
+      let publicationExtent = closureInstallMutableTypedExtent(closureRecords),
+      closureInstallSeparate(publicationExtent, imagesExtent),
+      closureInstallSeparate(publicationExtent, slotsExtent),
+      closureInstallSeparate(publicationExtent, orderExtent),
+      closureInstallSeparate(publicationExtent, startsExtent),
+      closureInstallSeparate(publicationExtent, wordsExtent),
+      closureInstallSeparate(publicationExtent, handlesExtent),
+      closureInstallSeparate(publicationExtent, marksExtent),
+      closureInstallSeparate(publicationExtent, recordsExtent),
+      closureInstallSeparate(publicationExtent, installedExtent),
+      separateFromPinnedMemory(publicationExtent)
+    else { return .invalid }
+    for image in images {
+      guard
+        closureInstallSeparate(
+          publicationExtent, closureInstallRawExtent(image.validated.file)),
+        closureInstallSeparate(
+          publicationExtent, closureInstallRawExtent(image.validated.section)),
+        closureInstallSeparate(
+          publicationExtent, closureInstallRawExtent(image.name))
+      else { return .invalid }
+    }
+
+    // Adoption consumes value copies of the same validated immutable
+    // records. Constructing them before the memory batch cannot make a
+    // half-installed closure visible: the process still receives no entry
+    // unless every memory and registration edge succeeds.
+    for index in 0..<count {
+      let image = images[index]
+      closureRecords[index] = ProcessImageRecords(
+        directory: image.validated.directory, section: image.validated.section,
+        name: image.name)
+    }
+
+    // `finishLoad` may close the initial TLS set inside an otherwise
+    // successful memory batch. Keep the whole value snapshot so a later
+    // publication refusal can roll that process state back as exactly as
+    // the images, bindings and opens.
+    let tlsBefore = tlsLayoutSnapshot()
+    let installedResult = process.mutateModulesForBatchResolution { modules in
+      installLinkClosure(
+        images: images, slots: slots, order: order, addresses: addresses,
+        handles: handles, orderMarks: orderMarks, moduleRecords: moduleRecords,
+        modules: &modules, installed: installed)
+    }
+    guard installedResult == .installed else {
+      // Malformed input is the same refusal wherever the composition's
+      // staged validation discovers it; `installRefused` is reserved for a
+      // well-formed batch the memory edge itself refused.
+      if installedResult == .invalid { return .invalid }
+      return .installRefused(installedResult)
+    }
+
+    let adoption = process.adoptInstalledClosure(
+      images: slots, records: UnsafeBufferPointer(closureRecords),
+      installed: UnsafeBufferPointer(installed), handles: UnsafeBufferPointer(handles),
+      order: order, orderMarks: orderMarks, context: context)
+    switch adoption {
+    case .loaded(let first, let added):
+      // The entries now own the live bindings. Clear the caller's copies so
+      // the handoff cannot later be withdrawn twice by mistake.
+      for index in 0..<count { handles[index] = nil }
+      return .published(first: first, count: added)
+
+    case .refused(let refusal):
+      // Adoption has already withdrawn any process registrations it made.
+      // The rest is still the memory batch's ownership: images newest
+      // first, then the eager module bindings in reverse dependency order,
+      // then the exactly once close of every image opened for the batch.
+      for index in 0..<count { installed[index] = nil }
+      var at = order.count
+      while at > 0 {
+        at -= 1
+        let slot = slots[Int(order[at].image)]
+        if slot >= 0 { remove(slot) }
+      }
+      // Per-image removal preserves a surplus only because an initial load
+      // that published it may keep using it. This load never published, so
+      // the pre-batch layout is the exact process state to restore.
+      restoreTLSLayoutAfterRefusedBatch(tlsBefore)
+      process.mutateModulesForBatchResolution { modules in
+        withdrawLinkClosureBindings(
+          handles: handles, order: order, moduleRecords: moduleRecords,
+          modules: &modules)
+      }
+      for step in order {
+        let slot = slots[Int(step.image)]
+        if slot >= 0 { close(slot) }
+      }
+      return .adoptionRefused(refusal)
+    }
+  }
+}

@@ -39,6 +39,52 @@ public protocol WritableVolume: AnyObject {
   ) throws
   func sync() throws
   func statistics() throws -> FsVolumeStatistics
+
+  /// Links the existing regular file `id` under `name` in directory
+  /// `directory`. Linking a directory or symbolic link is invalid; a format
+  /// without hard links is unsupported.
+  func link(_ id: UInt64, into directory: UInt64, name: [UInt8]) throws
+  /// Creates a symbolic link whose target is opaque bytes preserved for the
+  /// kernel's confined resolver and answers the new node. The target is
+  /// never resolved or opened by the volume itself.
+  func symbolicLink(parent: UInt64, name: [UInt8], target: [UInt8]) throws -> UInt64
+  /// Reads the opaque target bytes of the symbolic link `id`.
+  func readLink(_ id: UInt64) throws -> [UInt8]
+  /// Answers the exact value bytes of one extended attribute.
+  func getXattr(_ id: UInt64, name: [UInt8]) throws -> [UInt8]
+  /// Creates or replaces one extended attribute with exact value bytes.
+  func setXattr(_ id: UInt64, name: [UInt8], value: [UInt8]) throws
+  /// Answers every extended attribute name of the node.
+  func listXattr(_ id: UInt64) throws -> [[UInt8]]
+  /// Removes one extended attribute.
+  func removeXattr(_ id: UInt64, name: [UInt8]) throws
+}
+
+extension WritableVolume {
+  /// Formats such as FAT and exFAT have no hard links, symbolic links or
+  /// extended attributes: the truthful answer is unsupported, never an
+  /// emulation with a copy window or a silently dropped attribute.
+  public func link(_ id: UInt64, into directory: UInt64, name: [UInt8]) throws {
+    throw FsFailure(.unsupported)
+  }
+  public func symbolicLink(parent: UInt64, name: [UInt8], target: [UInt8]) throws -> UInt64 {
+    throw FsFailure(.unsupported)
+  }
+  public func readLink(_ id: UInt64) throws -> [UInt8] {
+    throw FsFailure(.unsupported)
+  }
+  public func getXattr(_ id: UInt64, name: [UInt8]) throws -> [UInt8] {
+    throw FsFailure(.unsupported)
+  }
+  public func setXattr(_ id: UInt64, name: [UInt8], value: [UInt8]) throws {
+    throw FsFailure(.unsupported)
+  }
+  public func listXattr(_ id: UInt64) throws -> [[UInt8]] {
+    throw FsFailure(.unsupported)
+  }
+  public func removeXattr(_ id: UInt64, name: [UInt8]) throws {
+    throw FsFailure(.unsupported)
+  }
 }
 
 /// Answers the A.5 requests of one mounted writable volume. Request shapes
@@ -47,8 +93,13 @@ public protocol WritableVolume: AnyObject {
 /// `remove` takes the name; `rename` takes `old 0x00 new` from directory
 /// `node` to directory `other`; `setAttributes` sets the file size to
 /// `offset`; `write` at offset `UInt64.max` appends; `flush` and `sync`
-/// make everything written so far durable. Operations the volume's format
-/// has nothing for (links, extended attributes) are unsupported.
+/// make everything written so far durable; `link` takes the new name as
+/// input, links regular file `node` into directory `other` and has no
+/// output; `symbolicLink` takes `name 0x00 target` and returns the new
+/// node; `readLink` returns the target bytes; extended-attribute requests
+/// carry the attribute name as input (`setXattr` as `name 0x00 value`),
+/// `listXattr` answers every name zero-terminated and sorted. A volume
+/// whose format has nothing for an operation answers unsupported.
 public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
   public let volume: V
   public init(_ volume: V) { self.volume = volume }
@@ -181,6 +232,54 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
         guard written == piece.count else { throw FsFailure(.noSpace) }
         at += UInt64(written)
       }
+      return 0
+    case .link:
+      // Input is the exact new name; `node` is the existing regular file
+      // and `other` its destination directory.
+      try require(r.output == 0 && r.offset == 0)
+      try volume.link(r.node, into: r.other, name: input(r, &shares))
+      return 0
+    case .symbolicLink:
+      // Input is the exact byte shape `name 0x00 target`. The target is
+      // opaque link contents preserved for the kernel's confined resolver;
+      // this handler never resolves it.
+      try require(r.offset == 0 && r.outputBytes >= 8)
+      let linkInput = try input(r, &shares)
+      guard let separator = linkInput.firstIndex(of: 0) else { throw FsFailure(.invalid) }
+      let id = try volume.symbolicLink(
+        parent: r.node, name: Array(linkInput[..<separator]),
+        target: Array(linkInput[(separator + 1)...]))
+      return try output(r, &shares, word(id))
+    case .readLink:
+      try require(r.input == 0 && r.offset == 0 && r.outputBytes > 0 && r.outputBytes <= 4096)
+      return try output(r, &shares, try volume.readLink(r.node))
+    case .getXattr:
+      // Input is the exact attribute name; output is its exact value bytes.
+      try require(r.offset == 0 && r.outputBytes > 0)
+      return try output(r, &shares, try volume.getXattr(r.node, name: input(r, &shares)))
+    case .setXattr:
+      // Input is `name 0x00 value`; the value is opaque and may itself
+      // hold zero bytes. Offset zero is an unconditional create-or-replace.
+      try require(r.output == 0 && r.offset == 0)
+      let xattrInput = try input(r, &shares)
+      guard let separator = xattrInput.firstIndex(of: 0) else { throw FsFailure(.invalid) }
+      try volume.setXattr(
+        r.node, name: Array(xattrInput[..<separator]),
+        value: Array(xattrInput[(separator + 1)...]))
+      return 0
+    case .listXattr:
+      // Output is every attribute name, each terminated by zero, sorted for
+      // a stable wire answer. An empty output is an empty list.
+      try require(r.input == 0 && r.offset == 0 && r.outputBytes > 0)
+      let names = try volume.listXattr(r.node)
+      for name in names where name.isEmpty || name.contains(0) {
+        throw FsFailure(.io)
+      }
+      let sorted = names.sorted { $0.lexicographicallyPrecedes($1) }
+      return try output(r, &shares, sorted.flatMap { $0 + [0] })
+    case .removeXattr:
+      try require(r.output == 0 && r.offset == 0)
+      try volume.removeXattr(r.node, name: input(r, &shares))
       return 0
     case .flush, .sync:
       try require(r.input == 0 && r.output == 0 && r.offset == 0)

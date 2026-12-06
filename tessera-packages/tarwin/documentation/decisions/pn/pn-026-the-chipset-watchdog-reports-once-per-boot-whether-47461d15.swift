@@ -12,7 +12,7 @@ enum DecisionPN026TheChipsetWatchdogReportsOncePer47461D15 {
         The chipset watchdog reports, once per boot, whether the previous boot ended in a watchdog reset, and clears the hardware's indication.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         A watchdog reset leaves no panic record (§28.4); this is the only evidence that the last boot stopped scheduling, and belongs in the diagnostics recovery exports.

@@ -316,6 +316,7 @@ private let compositionACPIRSDP = 0x50800
 private let compositionACPIXSDT = 0x50840
 private let compositionACPIMADT = 0x50880
 private let compositionACPIFADT = 0x50A00
+private let compositionACPISPCR = 0x50C00
 
 private func putHostLE(_ memory: inout HostBytes, at offset: Int, value: UInt64, width: Int) {
   for index in 0..<width {
@@ -346,8 +347,39 @@ private func compositionGICC(mpidr: UInt64, uid: UInt32) -> [UInt8] {
   return record
 }
 
+private func compositionSPCRTable(
+  interfaceType: UInt8 = 0, addressSpace: UInt8 = 1, baseAddress: UInt64 = 0x3f8,
+  flowControl: UInt8 = 0
+) -> [UInt8] {
+  var table = Array(repeating: UInt8(0), count: 90)
+  table.replaceSubrange(0..<4, with: "SPCR".utf8)
+  putLE(&table, at: 4, value: 90, width: 4)
+  table[8] = 4
+  table[36] = interfaceType
+  table[40] = addressSpace
+  table[41] = 8
+  table[43] = 1
+  putLE(&table, at: 44, value: baseAddress, width: 8)
+  table[58] = 7
+  table[60] = 1
+  table[61] = flowControl
+  table[62] = 2
+  putLE(&table, at: 64, value: 0xffff, width: 2)
+  putLE(&table, at: 66, value: 0xffff, width: 2)
+  putLE(&table, at: 76, value: 1_843_200, width: 4)
+  putLE(&table, at: 84, value: 2, width: 2)
+  putLE(&table, at: 86, value: 88, width: 2)
+  table[88] = 46
+  table[89] = 0
+  var sum: UInt8 = 0
+  for byte in table { sum &+= byte }
+  table[9] = 0 &- sum
+  return table
+}
+
 private func compositionACPIMemory(
-  records: [UInt8]? = nil, count: Int = 0x51000, includeFADT: Bool = false
+  records: [UInt8]? = nil, count: Int = 0x51000, includeFADT: Bool = false,
+  includeSPCR: Bool = false, spcr: [UInt8]? = nil
 ) -> HostBytes {
   var memory = HostBytes(count: count)
   let records = records
@@ -364,6 +396,7 @@ private func compositionACPIMemory(
 
   var entries = [compositionACPIMADT]
   if includeFADT { entries.append(compositionACPIFADT) }
+  if includeSPCR { entries.append(compositionACPISPCR) }
   let xsdtBytes = 36 + 8 * entries.count
   putHostLE(
     &memory, at: compositionACPIXSDT, value: UInt64(ACPIFirmwareTableLayout.xsdtSignature),
@@ -394,6 +427,13 @@ private func compositionACPIMemory(
     memory.putByte(UInt64(compositionACPIMADT + 44 + index), value: byte)
   }
   checksumHostACPI(&memory, start: compositionACPIMADT, length: madtBytes, checksumOffset: 9)
+
+  if includeSPCR {
+    let table = spcr ?? compositionSPCRTable()
+    for (index, byte) in table.enumerated() {
+      memory.putByte(UInt64(compositionACPISPCR + index), value: byte)
+    }
+  }
   return memory
 }
 
@@ -4664,4 +4704,162 @@ private final class CompositionUARTMock: UART16550Registers {
     Issue.record("UART-console admission preceded the handoff")
   }
   #expect(!composition.uartConsoleAdmissionConsumed)
+}
+
+@Test func acpiSerialConsoleEvidenceAdmitsFirmwareSelectionExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeSPCR: true)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+    case .success(.some(let console)):
+      #expect(
+        console.accessSpace == .systemIO && console.baseAddress == 0x3f8
+          && console.baudRate == 115_200)
+    case .success(nil):
+      Issue.record("valid SPCR evidence produced no console artifact")
+    case .failure(let failure):
+      Issue.record("valid SPCR evidence was refused: \(failure)")
+    }
+    #expect(composition.acpiSerialConsoleEvidenceAdmitted)
+    #expect(composition.acpiSerialConsole != nil)
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiSerialConsoleAlreadyAdmitted)
+    } else {
+      Issue.record("ACPI serial-console evidence was admitted twice")
+    }
+  }
+}
+
+@Test func acpiSerialConsoleEvidenceCanBeANegativeMachineAnswer() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory()
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+    case .success(let console):
+      #expect(console == nil)
+    case .failure(let failure):
+      Issue.record("an XSDT without SPCR was not negative evidence: \(failure)")
+    }
+  }
+  #expect(composition.acpiSerialConsoleEvidenceAdmitted)
+  #expect(composition.acpiSerialConsole == nil)
+}
+
+@Test func malformedSerialConsoleEvidenceDoesNotConsumeCompositionAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let malformed = compositionACPIMemory(
+    includeSPCR: true, spcr: compositionSPCRTable(flowControl: 2))
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      malformed, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiSerialConsoleDiscovery(.table(.unsupportedFlowControl(bits: 2))))
+    } else {
+      Issue.record("flow-control serial evidence was admitted by the bounded transport")
+    }
+    #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
+
+    let corrected = compositionACPIMemory(includeSPCR: true)
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      corrected, map: map, at: fixture.mapAddress)
+    {
+      Issue.record("corrected serial evidence remained refused: \(failure)")
+    }
+    #expect(composition.acpiSerialConsoleEvidenceAdmitted)
+  }
+}
+
+@Test func acpiSerialConsoleEvidenceRequiresTheHandoffAndItsMap() throws {
+  var composition = EarlyBootComposition()
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let memory = compositionACPIMemory(includeSPCR: true)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .ordering(.handoffNotAdmitted))
+    } else {
+      Issue.record("serial-console discovery preceded the handoff")
+    }
+  }
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress + 32)
+    {
+      #expect(
+        failure == .memoryMapAddressMismatch(
+          admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+    } else {
+      Issue.record("serial-console discovery accepted substituted map bytes")
+    }
+    #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
+  }
+}
+
+@Test func acpiSerialConsoleOwnershipNamesTheSPCRTableItself() throws {
+  let fixture = splitACPIOwnershipFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeSPCR: true)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiSerialConsoleOwnership(.spcrInUsableMemory))
+    } else {
+      Issue.record("an allocator-owned SPCR became serial-console evidence")
+    }
+  }
+  #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
+}
+
+@Test func acpiSerialConsoleOwnershipRequiresReadableTableBacking() throws {
+  let fixture = splitACPIOwnershipFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var changedMap = fixture.map
+  changedMap[6 * 32 + 16] = 2
+  let memory = compositionACPIMemory(includeSPCR: true)
+  changedMap.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiSerialConsoleOwnership(.uncoveredSPCR))
+    } else {
+      Issue.record("an unbacked SPCR became serial-console evidence")
+    }
+  }
+  #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
+}
+
+@Test func acpiSerialConsoleOwnershipKeepsMemoryMappedRegistersOutOfTheAllocator() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeSPCR: true,
+    spcr: compositionSPCRTable(addressSpace: 0, baseAddress: 0x51000))
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPISerial16550Console(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiSerialConsoleOwnership(.registerWindowInUsableMemory))
+    } else {
+      Issue.record("allocator-owned UART registers became serial-console evidence")
+    }
+  }
+  #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
 }

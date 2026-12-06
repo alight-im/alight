@@ -18,7 +18,7 @@ enum DecisionNET072AListenerSHalfOpenHandshakes5BF785D9 {
         The kernel profile (AC-008, NET-036) allows no array or dictionary, and the listener held an array of optional entries, a free list, a dictionary by peer, a dictionary of tokens and an array of payload per entry. The backlog is what a SYN flood fills, so its index must not be aimable: the dictionary was seeded per process, and the table keeps that property with a keyed hash. RFC 7413 section 4.2 lets a server fall back to the regular handshake at any time, and names resource limits as a reason; holding up to a window of unread data for each of up to 1,024 handshakes that cannot yet be accepted is such a limit, and the client sends the data again after the handshake.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the payload in a byte arena beside the table (storage for data no one can read yet, a second thing to grow, compact and bound); an unkeyed hash of the peer with chained collisions (a peer choosing addresses and ports makes every segment walk one chain); allocate the whole backlog when the listener is made (each listener would hold its full backlog's records from the start); index by the 4-tuple (a listener has one local port and, unless it is a wildcard, one address; the path is still compared whole before a segment is taken).

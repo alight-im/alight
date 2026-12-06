@@ -117,7 +117,9 @@ func nativeImageFinalizationState(
 }
 
 /// Add note 2 to an unsigned image and fix its build identifier. `chain` is
-/// the signer's certificate chain exactly as verifiers will read it.
+/// the signer's certificate chain exactly as verifiers will read it. The
+/// input must already pass the complete independent image proof for `role`;
+/// signing never turns malformed or role-mismatched bytes into an artifact.
 public func prepareImageSignature(
   _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel,
   chain: [UInt8]
@@ -135,6 +137,16 @@ public func prepareImageSignature(
   // arrival. Extract both keys now, exactly as the consumer's chain parsing
   // reads them.
   guard let keys = certificateChainLeafKeys(chain) else { throw .malformedChain }
+  // Signing is an artifact-production boundary, not a way around consumer
+  // validation. Run the same independent proof before adding note 2 so a
+  // driver cannot be emitted as a signed kernel, a kernel cannot carry
+  // kernel-foreign TLS/unwind/native-binding machinery, and kernel placement
+  // geometry is limited exactly as tarboot will limit it.
+  do {
+    _ = try verifyImageArtifact(image, architecture: architecture, role: role)
+  } catch {
+    throw .notAnUnsignedImage
+  }
   let machine = architecture.machine
   let finalized = image.withUnsafeBytes { raw in
     nativeImageFinalizationState(raw, machine: machine, requiresEntry: role.hasEntry, unsigned: true)

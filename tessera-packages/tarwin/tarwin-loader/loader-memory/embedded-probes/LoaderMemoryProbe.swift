@@ -445,5 +445,29 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   {
     completed += 1
   }
+
+  // The composed batch-publication edge is generic over the same installer.
+  // Specialize it as well: its rollback and ProcessImageSet adoption are
+  // production kernel code and must remain allocation-free.
+  let processEntries = probeBuffer(Optional<ProcessImageEntry<Int>>.self, 0x44000, count: 1)
+  let processFrames = probeBuffer(Optional<ProcessImageFrame<Int>>.self, 0x45000, count: 1)
+  let processRegistrations = probeBuffer(ProcessImageRecord.self, 0x46000, count: 1)
+  let publicationRecords = probeBuffer(ProcessImageRecords.self, 0x47000, count: 1)
+  // The process's table is a separate owner even in the probe: the direct
+  // batch specialization above already pinned `moduleRecords` to its own
+  // table, and two tables never share one backing store.
+  let processModuleRecords = probeBuffer(ImageModuleRecord.self, 0x48000, count: 1)
+  var process = ProcessImageSet<ProcessImageMemoryInstaller<LoaderMemoryProbePort, ProbeProvider>>(
+    entries: processEntries, frames: processFrames, modules: processModuleRecords,
+    registrations: processRegistrations)
+  if case .published = installer.installAndAdoptLinkClosure(
+    process: &process, images: closureImages, slots: closureSlots, order: closureOrder,
+    addresses: LinkClosureImportAddresses(words: closureWords, starts: closureStarts),
+    handles: closureHandles, orderMarks: closureMarks, moduleRecords: processModuleRecords,
+    installed: closureInstalled, closureRecords: publicationRecords,
+    context: .processMainThread)
+  {
+    completed += 1
+  }
   return completed
 }

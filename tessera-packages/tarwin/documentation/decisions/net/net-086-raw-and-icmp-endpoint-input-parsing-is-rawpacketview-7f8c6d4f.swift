@@ -18,7 +18,7 @@ enum DecisionNET086RawAndIcmpEndpointInputParsing7F8C6D4F {
         Tarwin §21.1 requires raw IP input as part of the kernel stack, and the kernel profile (AC-008, NET-036) allows no array. The parser copied both addresses into arrays for every packet even before any endpoint copy was admitted, and checksum validation copied the payload again merely to read it. Inline addresses and a checked payload view make parsing independent of payload size and keep wire memory borrowed only for the synchronous demux.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the array parser (not expressible in the profile and two allocations per packet). Parse only the base IPv6 header (padding-only extension bytes would be misreported as protocol and payload). Copy the payload once for every candidate before policy or checksum admission (copy-tap semantics require a copy only for an admitted endpoint). Expose mutable access (the parser has no ownership of the packet and mutation would violate the input chain's borrow discipline).

@@ -18,7 +18,7 @@ enum DecisionNET068AConnectionPutsEverySegmentTogether94949825 {
         The kernel profile (AC-008, NET-036) allows no array, and the array form made one for every option of every segment and copied a whole flight to checksum a partial retransmission. Forty bytes is the most a header carries (RFC 9293 §3.1), so the room is a value on the stack. Building the body apart keeps a refused option from leaving a kind and length behind.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep arrays behind `LegacyArrayForms.swift` (the connection could never be compiled for the kernel); write options straight into the packet after a header of unknown length (the header would have to move, or every option be sized before it is written); copy the flight's payload out to checksum it (an allocation, and a copy the size of the mapping, on a retransmission).

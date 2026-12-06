@@ -260,6 +260,12 @@ guard let file = FileManager.default.contents(atPath: positional[1]) else {
   fail("cannot read \(positional[1])")
 }
 let fileBytes = [UInt8](file)
+let kernelGeometry: KernelImagePlacementGeometry
+do {
+  kernelGeometry = try verifyKernelImagePlacementGeometry(fileBytes, architecture: architecture)
+} catch {
+  fail("\(positional[1]) is not a verifiable kernel image: \(error)")
+}
 
 // Without an archive the historical staged boot set is one zero page. With
 // --boot-set the archive is verified through a bounded file window against
@@ -432,24 +438,23 @@ let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: 
     guard let inspected else {
       fail("\(positional[1]) is neither an unsigned kernel image nor a verifiably signed one")
     }
-    // The image's extent in memory: the end of its last loadable segment.
-    var imageBytes: UInt64 = 0
-    for at in stride(from: inspected.programHeaders.lowerBound, to: inspected.programHeaders.upperBound, by: 56)
-    where raw.loadUnaligned(fromByteOffset: at, as: UInt32.self) == 1 {
-      let end =
-        raw.loadUnaligned(fromByteOffset: at + 16, as: UInt64.self)
-        + raw.loadUnaligned(fromByteOffset: at + 40, as: UInt64.self)
-      imageBytes = max(imageBytes, (end + page - 1) & ~(page - 1))
-    }
-    guard imageBytes != 0, imageBytes <= kernelImageByteLimit else { fail("image has no extent") }
+    // The measured geometry comes from the verified image boundary above:
+    // the rounded zero-based PT_LOAD extent and strictest load alignment,
+    // never the ELF file length.
+    let imageBytes = kernelGeometry.bytes
     guard
       let virtualBase = kernelImagePosition(architecture, index: virtualWord & ((1 << 18) - 1))
     else { fail("no virtual position") }
-    // Suitable memory: page-aligned positions after the handoff pages that
-    // leave the whole image inside the RAM extent.
+    // Suitable memory: every position after the handoff pages aligned to
+    // the strictest authenticated load alignment and leaving the whole
+    // measured image inside the RAM extent.
+    guard handoffPages <= (UInt64.max - load) / page else { fail("no aligned kernel position") }
     let first = load + handoffPages * page
-    guard ramEnd >= first + imageBytes else { fail("--ram is too small") }
-    let positions = (ramEnd - first - imageBytes) / page + 1
+    var positions: UInt64 = 0
+    if first <= ramEnd {
+      positions = stagedKernelPhysicalPositionCount(in: first..<ramEnd, geometry: kernelGeometry)
+    }
+    guard positions != 0 else { fail("--ram is too small") }
     var physicalIndex: UInt64?
     for word in physicalWords {
       if case .index(let index) = chooseKernelUniformIndex(count: positions, word: word) {
@@ -458,7 +463,10 @@ let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: 
       }
     }
     guard let physicalIndex else { fail("no unbiased physical placement draw") }
-    let physicalBase = first + physicalIndex * page
+    guard
+      let physicalBase = stagedKernelPhysicalBase(
+        in: first..<ramEnd, geometry: kernelGeometry, rank: physicalIndex)
+    else { fail("no aligned kernel position") }
     var memory = [UInt8](repeating: 0, count: Int(imageBytes))
     let entry = memory.withUnsafeMutableBytes { target in
       Tarboot.installKernelImage(

@@ -18,7 +18,7 @@ enum DecisionNET073TheJoinRejectionsAListenerCouldF20245E0 {
         The listener kept each unsent reset as an array frame in a dictionary keyed by tuple, beside an array of admission order with serial numbers that it compacted when stale entries passed twice the backlog; none of that can exist in the kernel profile (NET-036), and the order array made the pump read entries of resets long gone. A reset is forty to sixty-four bytes that follow entirely from six fields, so holding the fields and writing the frame on demand removes the per-reset allocation and the stale-order compaction at once. The index is keyed because the tuple is chosen by the peer.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the frame bytes inline in the record (larger records for nothing: the frame is a pure function of the fields); share one table with the half-open handshakes (their records, orders and keys differ, and a join rejection must be found by local address as well); a fixed table that drops the oldest rejection when full (the listener already bounds them by its backlog, so the bound stays in one place).

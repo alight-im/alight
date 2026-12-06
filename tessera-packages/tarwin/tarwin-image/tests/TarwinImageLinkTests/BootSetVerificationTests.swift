@@ -11,9 +11,12 @@ private let verificationBootConfiguration =
   "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
 let bootDriverPath = "drivers/nvme"
 
-func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
+func bootSetImage(
+  _ role: ImageRole, metadataSections: [(name: String, content: [UInt8])] = []
+) throws -> [UInt8] {
   var link = StaticLink(architecture: .aarch64)
   link.relocatedSlots = 64
+  link.metadataSections = metadataSections
   var metadata = KernelImageMetadata.baseline(
     .aarch64, buildTrain: bootSetTrain, tirVersion: bootSetTrain,
     expiryTrain: bootSetTrain)!
@@ -153,6 +156,22 @@ func verificationBootSet(
     #expect(
       throws: BootSetVerificationRejection.image(
         member: bootDriverPath, rejection: .roleMismatch(profile: 1, kind: 0)))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+
+  /// Multiple bad members still fail in BO-034's deterministic admission
+  /// order. Even when the driver is invalid as well, tessera.init is the
+  /// first refusal because tarboot validates it before DeviceKit manager,
+  /// LibTessera and boot-device drivers.
+  @Test func firstNativeImageRefusalFollowsTarbootAdmissionOrder() throws {
+    let fixture = try verificationBootSet(
+      driver: bootSetImage(.systemExecutable), initProcess: bootSetImage(.driver))
+    #expect(
+      throws: BootSetVerificationRejection.image(
+        member: "tessera.init", rejection: .roleMismatch(profile: 2, kind: 3)))
     {
       try verifyBootSetArtifact(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])

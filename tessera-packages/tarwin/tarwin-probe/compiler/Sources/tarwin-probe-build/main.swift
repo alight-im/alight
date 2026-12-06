@@ -113,7 +113,7 @@ guard let architecture, let hook, let kit, let output, let source else {
 
 func write(_ bytes: [UInt8], to path: String) {
   do {
-    try Data(bytes).write(to: URL(fileURLWithPath: path))
+    try Data(bytes).write(to: URL(fileURLWithPath: path), options: [.atomic])
   } catch {
     fail("cannot write \(path)")
   }
@@ -131,6 +131,8 @@ func reportFailure(_ failure: ProbeBuildFailure) -> Never {
         .joined(separator: "\n"))
   case .rejected(let failure): fail("rejected by the analysis: \(failure)")
   case .link(let refusal): fail("cannot link: \(refusal)")
+  case .compileInputChanged:
+    fail("the probe source or ProbeKit changed during compilation; no output is trustworthy")
   case .evidence: fail("cannot bind the verified evidence to the linked probe")
   case .signing(let result): fail("cannot sign the verified probe: \(result)")
   }
@@ -144,15 +146,17 @@ if signedOutput != nil || artifactOutput != nil || publicKeysOutput != nil {
       "signing needs --signed-output, --device-seed, --hook-identifier, --train and --hardening"
     )
   }
-  guard let seedData = try? Data(contentsOf: URL(fileURLWithPath: deviceSeedPath)),
+  guard var seedData = try? Data(contentsOf: URL(fileURLWithPath: deviceSeedPath)),
     seedData.count == 32
   else { fail("the device seed is not exactly 32 bytes") }
 
   let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 4)
   defer { storage.deallocate() }
   guard var keyring = KernelKeyring(storage: storage) else { fail("cannot make the keyring") }
-  var seed = [UInt8](seedData)
-  guard let parent = seed.withUnsafeMutableBytes({
+  // Hand the keyring the only file-backed seed bytes. `install` erases that
+  // buffer on every outcome, so neither success nor refusal leaves a second
+  // seed copy in the byte array used as a staging buffer.
+  guard let parent = seedData.withUnsafeMutableBytes({
     keyring.install(material: $0, as: .derivation)
   }) else { fail("the device seed did not enter the keyring") }
   let context = [UInt8]("probe device".utf8)

@@ -12,7 +12,7 @@ enum DecisionPN012DebugImagesWriteTheFullKernelB471404F {
         Debug images write the full kernel dump after the panic record and before the reset; a failure in the dump does not prevent the reset. Release images never call the dump writer.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §28.4. The record is small and must be safe first; the dump is best effort.

@@ -358,6 +358,12 @@ public func verifyBootKernelImageSignature<S: ByteSource>(
       let image = Tarboot.inspectELF(
         kernel, target: architecture.machine, addressLimit: kernelImageByteLimit,
         finalized: false, requiresEntry: true, requiresLoaderRecords: true),
+      let profile = image.notes.profile,
+      profile.count == 2,
+      kernel[profile.lowerBound] == 3,
+      kernel[profile.lowerBound + 1] == 4,
+      validImageTLSHeaders(kernel),
+      !kernelProfileFormatViolation(kernel),
       let transcriptBytes = bootKernelSigningTranscriptBytes(kernel: kernel, notes: image.notes),
       let sizes = bootKernelAuthenticationBufferSizes(kernel: kernel, notes: image.notes)
     else { return BootKernelAuthenticationOutcome.malformedKernelImage }

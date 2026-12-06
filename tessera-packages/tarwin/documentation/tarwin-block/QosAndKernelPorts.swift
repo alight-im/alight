@@ -40,6 +40,10 @@ enum TarwinBlockQosKernelPorts {
         Both directions are bounded drains. Publication stops at the caller's budget, at scheduler idle, at ring capacity or on exact endpoint evidence without losing the ready operation. Completion consumption treats malformed, stale, forged and duplicate driver records as hostile input: each record is consumed exactly once so it cannot act as permanent backpressure, but only a record naming the current queue, epoch and live operation retires storage work. The per-record cost does not scan other hardware queues or the live-operation slab.
         """#)
 
+        DocText(#"""
+        `BlockKernelRingSet` is the fixed multi-queue attachment above those pairs. It owns only persistent round-robin lane cursors over caller-pinned pair storage, never copies ring endpoints and never stores operation history. Each publication or completion turn has three explicit bounds: how many hardware lanes may be visited, how many records one lane may transfer and how many records the whole turn may transfer. A lane with a full ring, no ready operation or an unresolved DMA payload does not starve the other lanes. Cursor corruption or wrong-side endpoint evidence stops the turn with the exact lane because that driver instance's shared memory can no longer be interpreted safely.
+        """#)
+
         DocText("Wakeup and event routing").docHeading(1).tocID("wakeups")
 
         DocText(#"""

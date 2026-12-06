@@ -8,10 +8,13 @@ import DocKit
 enum Section23HypervisorAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 26799–27341. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "26799-27341")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -236,6 +239,9 @@ enum Section23HypervisorAudit {
           `tessera/build/tarwin-kernel/README.md:59`, which still lists
           `TarwinHV` as not compiling there, is out of date. The rest of the
           read found the following, each a Gap unless said otherwise.
+        """#)
+
+        DocText(#"""
           ◦ §23.3, the calls. `VirtualMachineCalls`
             (`tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:113`) and
             `IntegerRegisterCalls` (`IntegerCalls.swift:74`) decode the eleven
@@ -250,6 +256,9 @@ enum Section23HypervisorAudit {
             the linked kernel (`tessera/build/tarwin-kernel`) nor the hosted one
             composes them, so every hypervisor call from a process is refused as
             unknown.
+        """#)
+
+        DocText(#"""
           ◦ §23.1 ("Creating virtual machines requires the entitlement
             `tessera.hypervisor` (VMMs, the Android subsystem, developer tools)
             or the `Hypervisor` resource."):
@@ -258,6 +267,9 @@ enum Section23HypervisorAudit {
             has no caller in any source; `admitGuest` (`Guest.swift:78`) takes the
             answer as booleans that only tests and the conformance guest
             (`conformance/guest/Sources/GuestCases/Limits.swift:424`) supply.
+        """#)
+
+        DocText(#"""
           ◦ §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
             host mode on x64, and in HS-mode on rv64."): on aarch64 the linked
             kernel does enter the VHE host regime and checks the read-back
@@ -269,6 +281,9 @@ enum Section23HypervisorAudit {
             its caller's duty. On rv64 nothing outside tests writes `hgatp`,
             `hedeleg` or `hideleg` (`tarwin-arch-rv64/Sources/TarwinArchRv64/GuestEntry.swift:33`
             leaves `hgatp` to its caller).
+        """#)
+
+        DocText(#"""
           ◦ §23.2 ("One guest CPU, run by the thread that created it"):
             `VirtualCpuState` refuses another thread (`Guest.swift:176`, `:206`) -
             mechanism. `admitVcpu` (`Guest.swift`) bounds a machine at §32's 512
@@ -277,6 +292,9 @@ enum Section23HypervisorAudit {
             neither §23 nor §32 states and that refused the processor overcommit
             §23.8's density target presumes. §24.2's "Up to the host's count" is
             tvmm's, not the kernel's.
+        """#)
+
+        DocText(#"""
           ◦ §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
             run."): `GuestExit` (`Guest.swift:149`) names the ten kinds and the
             exit record carries them (`ExitWire.swift`, twelve words). `.reset`
@@ -293,10 +311,16 @@ enum Section23HypervisorAudit {
             (`Native.swift:58`), `changeMapping` (`Native.swift:97`) and
             `admitAssignment` (`Guest.swift:105`) have no caller outside the
             package and its tests.
+        """#)
+
+        DocText(#"""
           ◦ §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
             the call returns the bitmap only, at most 64 words a call
             (`MachineCalls.swift:92`, `:222`). The ring of decision HV-011
             (`DirtyRing.swift`) is reached by no call and by no run path.
+        """#)
+
+        DocText(#"""
           ◦ §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
             on x64 the sets are now the complete context of a stopped virtual CPU
             (HV-028, landed at 2933, entry above; `IntegerCalls.swift:127` to
@@ -307,6 +331,9 @@ enum Section23HypervisorAudit {
             read what §24.4 ("Snapshots of complete machine state to TRFS
             (incremental, using TRFS clones), restore, live migration between
             hosts") has to save. Open question 22.
+        """#)
+
+        DocText(#"""
           ◦ §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
             and scaling"): the VMX run path writes the TSC offset
             (`VMXGuestCpu.swift:441`) and neither TSC scaling nor APICv or posted
@@ -314,11 +341,17 @@ enum Section23HypervisorAudit {
             file only. The vGIC with ITS, the AIA guest interrupt file
             (`GuestInterruptFile.swift`), the virtual timers and `GuestClock`
             have no caller outside the package and its tests.
+        """#)
+
+        DocText(#"""
           ◦ §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
             resource or a DeviceKit grant"): `Assignment.swift:14` orders the
             steps over five closures (reserve the stopped device, install nested
             translation, route posted interrupts, map isolated, enable); nothing
             in `tarwin-device` or an architecture package supplies them.
+        """#)
+
+        DocText(#"""
           ◦ §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
             (virtio and the paravirtual GPU), the paravirtual clock, steal-time
             accounting and paravirtual spin and yield hints."): the guest side is
@@ -342,6 +375,9 @@ enum Section23HypervisorAudit {
             outside `tarwin-arch-hosted` names any of it, and the gap above
             stands (no scheduler, lock, clock or watchdog code of Tarwin
             consumes a paravirtual record on the host or on a target).
+        """#)
+
+        DocText(#"""
           ◦ §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
             LibTessera's versioning."): `tarwin-update/Sources/TarwinUpdate/Versioning.swift:316`
             and `:325` hold the version comparison; `tessera/roadmap/16-libtessera.md`
@@ -428,6 +464,9 @@ enum Section23HypervisorAudit {
           the sources of every package and of `tessera/build`, outside tests.
           The section's status does not change: the mechanisms are in
           `tarwin-hv`, and no kernel runs a guest.
+        """#)
+
+        DocText(#"""
           ◦ Closed since 2973, a correction of the entries above: the
             composition's README no longer lists `TarwinHV` as not compiling in
             the kernel profile (`tessera/build/tarwin-kernel/README.md:88` to
@@ -436,6 +475,9 @@ enum Section23HypervisorAudit {
             (`tessera/build/tarwin-kernel/build-kernel.sh:144`, `:145`). No
             source of the kernel composition imports either, so the link keeps
             none of it.
+        """#)
+
+        DocText(#"""
           ◦ Closed in part, the first of the Gaps above ("nothing in
             `tarwin-hv` calls the x64 or rv64 guest-entry routines yet"): the
             VMX machine monitor enters guests through the architecture
@@ -450,6 +492,9 @@ enum Section23HypervisorAudit {
             caller outside tests, and aarch64 still has no guest-entry routine
             (no symbol of `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S`
             enters a guest).
+        """#)
+
+        DocText(#"""
           ◦ §23.3, the calls. Gap, stands. The conformers of
             `VirtualMachineCallContext` (`MachineCalls.swift:29`) and
             `RegisterCallContext` (`IntegerCalls.swift:8`) are the fuzzer's
@@ -465,6 +510,9 @@ enum Section23HypervisorAudit {
             compose no hypervisor provider, so the eleven calls
             (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151` to
             `:161`) are refused as unknown by every kernel that boots.
+        """#)
+
+        DocText(#"""
           ◦ §23.3 ("CPU feature set"), new since 2973: on x64 the create
             call's feature word is the set of feature groups `X64GuestFeatures`
             (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:9`; HV-030,
@@ -474,6 +522,9 @@ enum Section23HypervisorAudit {
             each architecture and neither has defined it), so a guest there is
             shown whatever the run path of that architecture will pass through,
             and there is no such run path to say what that is.
+        """#)
+
+        DocText(#"""
           ◦ §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
             `Hypervisor` resource"). Gap, stands:
             `virtualMachineCreationPermitted`
@@ -483,6 +534,9 @@ enum Section23HypervisorAudit {
             the conformance guest's limit case
             (`conformance/guest/Sources/GuestCases/Limits.swift:558`, `:563`,
             `:572`), which passes the permission as a constant.
+        """#)
+
+        DocText(#"""
           ◦ §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
             Stands as written: the linked kernel enters the VHE host regime on
             aarch64 and checks the read-back
@@ -493,6 +547,9 @@ enum Section23HypervisorAudit {
             those that put back what a suspended hart had
             (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:1878`), and
             nothing writes `hgatp`.
+        """#)
+
+        DocText(#"""
           ◦ §23.3, the exits. Stands: `.reset` is produced by nothing
             (`ExitWire.swift:19` encodes it, `ProgramState.swift:66` accepts
             it); `.shutdown` on x64 only (`SVMHost.swift:454`,
@@ -502,6 +559,9 @@ enum Section23HypervisorAudit {
             bitmap is written as zero (`VMXGuestCpu.swift:447`), so "guest
             exception the VMM asked to see" has no way to be asked (open
             question 22).
+        """#)
+
+        DocText(#"""
           ◦ §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
             `X64TscScaling`, `GuestClock`, the virtual timers of aarch64 and
             rv64 (`ArmVirtualTimer.swift`, `RVVirtualTimer.swift`), the AIA
@@ -513,23 +573,35 @@ enum Section23HypervisorAudit {
             (`HostedKernel.swift:280`), with the hosted machine's assignment,
             direct-injection, confidential and nested models (entries of 4354,
             5259 and 6370 above) still named only inside `tarwin-arch-hosted`.
+        """#)
+
+        DocText(#"""
           ◦ §23.7. Gap, stands: `HypervisorPresence`, `ParavirtualClock`,
             `StealTimeClock`, `StealTimeAccount`, `ParavirtualKick` and
             `paravirtualSpinStep` (`Paravirtual.swift:462`, `:24`, `:244`,
             `:144`, `:264`, `:540`) are named by no source outside `tarwin-hv`
             and its tests. No kernel that boots under QEMU or tvmm asks whether
             it is a guest.
+        """#)
+
+        DocText(#"""
           ◦ §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
             operation refused for a missing feature is made from an `HvError`
             or a `VirtualObjectCreateOutcome`
             (`tarwin-trace/observe/Sources/TarwinObserveSites/SecurityDiagnostics.swift:75`,
             `:82`). `TarwinObserveSites` is imported by its tests only, so no
             refusal of §23.6 is reported by a kernel.
+        """#)
+
+        DocText(#"""
           ◦ §33 rule 5. Gap, stands: tvmm still reaches the calls through
             its own `TvmmNativeHypervisor`
             (`tvmm/Sources/TVMM/HypervisorCalls.swift:78`, made at
             `tvmm/Sources/TVMMLinux/HostMachine.swift:212`), not through
             LibTessera's hypervisor domain.
+        """#)
+
+        DocText(#"""
           ◦ §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
             "Hypercall handled in the kernel | ≤ 0.5 µs", "Guest CPU-bound
             performance | ≥ 98% of bare metal"). Gap, with a first
@@ -556,6 +628,9 @@ enum Section23HypervisorAudit {
             (`linuxGuestBootsOnTheVmxRunPath`) was not run. Nothing measures
             guest CPU-bound performance, and SVM, aarch64 and rv64 have no
             measurement of any kind.
+        """#)
+
+        DocText(#"""
           ◦ Gap, new (§8.1 rule 2): `TarwinHV` does not compile with
             `-no-allocations` since HV-030
             (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26`, `:50`);
@@ -577,6 +652,9 @@ enum Section23HypervisorAudit {
           refused with #GP (`Paravirtual.swift:372`). Section 23.3 says
           nothing of NMI blocking, INIT or the records' alignment, so the row
           is where each is chosen, as §1.4 rule 1 asks.
+        """#)
+
+        DocText(#"""
           ◦ Finding, the fuzz harness's owner's to fix: the harness still
             treats the four as open, so its test fails on main; section 34
             has the entry of this sequence.

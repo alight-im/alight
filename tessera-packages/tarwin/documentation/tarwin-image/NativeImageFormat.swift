@@ -80,7 +80,7 @@ enum NativeImageFormatGuide {
         DocText("Roles").docHeading(1).tocID("roles")
 
         DocText(#"""
-        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts. Role validation is narrower than note comparison for the kernel: even when note 7 honestly says kernel and note 1 has been recomputed, verification refuses PT_TLS, `.tdata`, `.tbss` and unwind-table sections because sections 7.5 and 8.1 do not admit that machinery in kernel images.
+        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts. Role validation is narrower than note comparison for the kernel: even when note 7 honestly says kernel and note 1 has been recomputed, verification refuses PT_TLS, `.tdata`, `.tbss`, unwind-table sections and allocated `.tirimport`/`.tirfeat` native-binding storage because IM-002, IM-057 and sections 7.5 and 8.1 do not admit that machinery in kernel images.
         """#)
 
         DocText(#"""

@@ -8,10 +8,13 @@ import DocKit
 enum Section31LibTesseraOnTarwinAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 33276–34037. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "33276-34037")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -463,6 +466,9 @@ enum Section31LibTesseraOnTarwinAudit {
         • Re-read row by row, caller by caller, at 4581 (last at 2465). What
           the earlier entries say of each row's tests stands; this entry is who
           runs the row outside tests.
+        """#)
+
+        DocText(#"""
           ◦ Gap, the section's first sentence ("Tarwin is LibTessera's native
             backend"): no process runs on the native backend.
             `import LibTesseraNative` occurs only under `libtessera/Tests` and
@@ -471,6 +477,9 @@ enum Section31LibTesseraOnTarwinAudit {
             or conformance guest is built on it, so every row below has host
             tests and, for the calls of the target probe, an unprivileged test
             process as its only callers.
+        """#)
+
+        DocText(#"""
           ◦ Gap, "Every LibTessera guarantee is enforced by the kernel": the
             linked kernel enforces none, since its exception dispatch panics on
             a system call (section 10, the re-read of 4254). `TarwinCallKernel`,
@@ -488,6 +497,9 @@ enum Section31LibTesseraOnTarwinAudit {
             20.4) and process and job limits and kill (section 11);
             "Entitlements (network, jit, realtime, devices)" is as section 25
             records it, decisions without a caller in a kernel.
+        """#)
+
+        DocText(#"""
           ◦ Objects and handles; Events; Threads and synchronization; Processes
             and jobs: the kernel call context conforms to the providers'
             contexts (`HandleCallContext`, `ObjectPropertyContext`,
@@ -503,10 +515,16 @@ enum Section31LibTesseraOnTarwinAudit {
             `Launch` resource": the check exists, no source constructs the
             resource registry (section 9, the re-read of 3607), and there is no
             Launcher.
+        """#)
+
+        DocText(#"""
           ◦ Ports and completions: `KernelPortContext` and
             `KernelObserverContext` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel`)
             are generic over `PortCallMachine`, which only tests and the target
             probe implement (section 16, the re-read of 4400).
+        """#)
+
+        DocText(#"""
           ◦ Memory: `MemoryCallContext`
             (`tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift:14`) has
             one conformer outside tests, the hosted kernel's
@@ -515,6 +533,9 @@ enum Section31LibTesseraOnTarwinAudit {
             (`tarwin-syscall/providers/Sources/TarwinKernelCalls/MemoryObjectCalls.swift`)
             has none. No native kernel context joins the memory calls to
             `tarwin-mm`.
+        """#)
+
+        DocText(#"""
           ◦ Time: `TimePage` reads the counter through `CounterSource`
             (`libtessera/Sources/LibTesseraNative/Time.swift:39`, `:45`), which
             only `Tests/LibTesseraNativeTests/FastPathTests.swift:14`
@@ -522,13 +543,22 @@ enum Section31LibTesseraOnTarwinAudit {
             counter. `TimeCallClock` is implemented by tests and the target probe,
             `TimeDetailsSource` by tests; the timer calls end at
             `TimerCallMachine`, implemented by tests (section 17).
+        """#)
+
+        DocText(#"""
           ◦ Channels and IPC: `KernelChannelContext` conforms to the creation
             and handle contexts; `ChannelCallContext` has no conformer outside
             tests, and the service contexts end at `ServiceCallMachine`,
             implemented by one test rig (section 16).
+        """#)
+
+        DocText(#"""
           ◦ The System channel: the client is
             `libtessera/Sources/LibTesseraNative/SystemChannel.swift`; no source
             is the other end of `tessera.system` (unchanged).
+        """#)
+
+        DocText(#"""
           ◦ Namespace: `NamespaceContext` and `FileIoContext` have conformers
             in `trfs/kernel/Sources/TRFSKernel` (`KernelNamespaceCalls.swift`,
             `KernelFileIoCalls.swift`; section 20, folded at 4111), which
@@ -536,12 +566,18 @@ enum Section31LibTesseraOnTarwinAudit {
             over it. They end at `FileCallMachine`, implemented by its tests.
             Nothing registers the `Namespace` resource, and there is no
             Namespace service.
+        """#)
+
+        DocText(#"""
           ◦ Grants and presence: the rule on rights is enforced where a handle
             is made and where an object is created
             (`tarwin-object/Sources/TarwinObject/Handle.swift:49`,
             `ObjectHeader.swift:56`). Gap: `PresenceContext` has no
             conformer outside tests, and no source outside the tests and the
             conformance guest creates an object of kind `presence`.
+        """#)
+
+        DocText(#"""
           ◦ Network: `EndpointCallContext` has a conformer in the hosted kernel
             only (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift`);
             `EndpointIoContext` has none. The disagreement over the buffer
@@ -552,22 +588,34 @@ enum Section31LibTesseraOnTarwinAudit {
             `NetworkKernelTests.swift:191` still marks the transfers a known
             issue. (The stride is closed by NET-059: both readers take 16
             bytes an entry.)
+        """#)
+
+        DocText(#"""
           ◦ Device streams: unchanged. `StreamContext` has no conformer outside
             tests, and no source names the object kind `stream`
             (`tarwin-object/Sources/TarwinObject/ObjectKind.swift:18`) or
             raises `OVERRUN` for one: the two user-space rings that count
             overruns are drivers' own (`drivers/mac-audio`, `drivers/mac-hid`),
             not kernel-mediated.
+        """#)
+
+        DocText(#"""
           ◦ GPU devices, buffers and fences: the fence and doorbell contexts
             have kernel conformers (`KernelFenceContext`,
             `KernelGpuDoorbellContext`, GP-052) over `FenceCallMachine` and
             `DoorbellCallMachine`, which tests implement (section 22).
+        """#)
+
+        DocText(#"""
           ◦ Power and thermal: `PowerCallBridge`
             (`tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift:64`)
             conforms to `PowerCallContext` over `PowerCallHost` and
             `PowerCallUserMemory`, which no source outside tests implements; no
             source outside tests names the object kind `wakeLock`, so no
             `WakeLock` object is made (section 26).
+        """#)
+
+        DocText(#"""
           ◦ Random: gap, "reseeds them when the kernel reports a
             virtual-machine generation change". The kernel side returns the
             generation with each seed and requires the caller to compare it
@@ -588,6 +636,9 @@ enum Section31LibTesseraOnTarwinAudit {
             for the kernel to report a change; corrected (TW-042: a read-only
             page mapped into every process, section 10.4). The two providers
             of `Random.fill` still take different words (section 10).
+        """#)
+
+        DocText(#"""
           ◦ Diagnostics: `LogCallContext` is implemented by tests and the
             target probe, `TraceCallContext` by tests, `DebugCallContext` and
             `CrashReporterContext` by nothing outside tests; crash reporting
@@ -606,6 +657,9 @@ enum Section31LibTesseraOnTarwinAudit {
           freeze, thaw, kill, a killed job admitting nothing, and at the end
           the job reclaimed with only the root left. A test composition, like
           the rest of the probe; processes and threads are not created in it.
+        """#)
+
+        DocText(#"""
           ◦ Gap, section 11.5 (a job with no process left that can have none
             again signals TERMINATED): `Job.kill` of a job that is already
             empty publishes nothing. `JobControlCalls` kills with
@@ -708,6 +762,9 @@ enum Section31LibTesseraOnTarwinAudit {
           is a package of its own because one SwiftPM graph cannot hold both
           `trfs/kernel` and `tarwin-ipc/kernel` (the decision's reason).
           Before it, the row's two halves had been tested apart.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand, in the test file's own words: the test
             supplies "what no kernel composition links to the file space
             yet", the media, the completion port's queue, the bytes of a
@@ -757,10 +814,16 @@ enum Section31LibTesseraOnTarwinAudit {
           `:234`). Five topics are written once into one pinned page by
           `PublishedSystemInfo.init` (`:103`) and copied with no lock; Session
           is the calling process's identity, koid and job.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by EX-171: the page's layout and
             who fills it, and that Session is not in it. LibTessera 20.3's
             "shared read-only page mapped at init" is not met yet: the page
             is copied from by the call, and no source maps it into a process.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `SystemInfoMachine` has no conformer outside
             the package's test host
             (`Tests/TarwinCallKernelTests/Host.swift:703`), and nothing outside

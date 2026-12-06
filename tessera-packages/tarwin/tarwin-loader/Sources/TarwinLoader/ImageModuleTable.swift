@@ -112,6 +112,15 @@ public struct ImageModuleTable: ~Copyable {
     self.records = records
   }
 
+  /// Whether `storage` is the exact pinned backing this table reads and
+  /// writes. Batch edges cannot inspect the private storage otherwise, yet
+  /// their rollback is memory-safe only when the witness buffer they are
+  /// handed is the same extent rather than merely another record array of
+  /// the same length.
+  public func usesBacking(_ storage: UnsafeMutableBufferPointer<ImageModuleRecord>) -> Bool {
+    records.baseAddress == storage.baseAddress && records.count == storage.count
+  }
+
   private static func order(
     _ record: ImageModuleRecord, hash: UInt64, name: UnsafeRawBufferPointer
   ) -> Int {

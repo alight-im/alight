@@ -16,6 +16,10 @@ import TarwinUpdateAuthority
 
 @_extern(c, "probe_train") func probe_train() -> UInt64
 @_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ page: UInt64)
+#if arch(x86_64)
+  @_extern(c, "tarwin_soft_reboot_x64_enter") func tarwin_soft_reboot_x64_enter(
+    _ entry: UInt64, _ block: UInt64, _ root: UInt64, _ trampoline: UInt64)
+#endif
 
 /// What the machine holds of the train to reboot into, as
 /// `tarwin-probe-train` signed it: slot B's boot set on boot storage, the
@@ -225,9 +229,16 @@ struct OldKernel: SoftRebootPlatform {
     setState(.quiesceStarted, quiesceStarted)
     cleanForOtherProcessors(stateAddress, 0x1_0000)
     tarwin_soft_reboot_install(jump.trampoline)
-    typealias Trampoline = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> Void
-    let enter = unsafeBitCast(UnsafeRawPointer(bitPattern: UInt(jump.trampoline)), to: Trampoline.self)
-    enter(jump.entry, jump.blockAddress, jump.third, jump.fourth)
+    #if arch(x86_64)
+      // LASS, where the machine has it, makes the first low-half fetch of the
+      // trampoline fault. The upper-half kernel helper clears that one control
+      // immediately before branching; the copied trampoline clears the rest.
+      tarwin_soft_reboot_x64_enter(jump.entry, jump.blockAddress, jump.third, jump.trampoline)
+    #else
+      typealias Trampoline = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> Void
+      let enter = unsafeBitCast(UnsafeRawPointer(bitPattern: UInt(jump.trampoline)), to: Trampoline.self)
+      enter(jump.entry, jump.blockAddress, jump.third, jump.fourth)
+    #endif
   }
 }
 

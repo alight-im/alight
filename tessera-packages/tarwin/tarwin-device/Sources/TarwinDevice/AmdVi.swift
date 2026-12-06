@@ -151,6 +151,7 @@ public struct AmdViUnit {
   let contextLevels: Bool
   let table: UInt64, commands: UInt64, events: UInt64, completion: UInt64, requests: UInt64
   private static let slots: UInt64 = 256
+  static let requestBytes: UInt64 = 8192
   enum Reg {
     static let table: UInt32 = 0x00, commands: UInt32 = 0x08, events: UInt32 = 0x10
     static let control: UInt32 = 0x18, features: UInt32 = 0x30, pageRequests: UInt32 = 0x38
@@ -178,7 +179,8 @@ public struct AmdViUnit {
   enum Status {
     static let overflow: UInt64 = 1, eventsRunning: UInt64 = 1 << 3
     static let commandsRunning: UInt64 = 1 << 4
-    static let pageRequestOverflow: UInt64 = 1 << 5, pageRequestsRunning: UInt64 = 1 << 7
+    static let pageRequestOverflow: UInt64 = 1 << 5, pageRequestInterruptStatus: UInt64 = 1 << 6
+    static let pageRequestsRunning: UInt64 = 1 << 7
   }
   static let limit: UInt64 = (1 << 52) - 1
   /// A blocked device: valid, translation valid, no table, no permission.
@@ -206,10 +208,12 @@ public struct AmdViUnit {
     let shared =
       features & (1 << 4) != 0 && features & (1 << 37) != 0 && features & (1 << 48) != 0
       && (features >> 12) & 3 <= 1 && (features >> 14) & 3 != 3
-    // A page-request feature without PASID translation is unusable to
-    // Tarwin and gets no kernel memory. When usable, its architectural
-    // registers must be inside the caller's trusted register extent.
-    let wantsPageRequests = features & 2 != 0 && shared
+    // A page-request feature without PASID translation or the enhanced
+    // request format (EPHSUP, bit 50) is unusable to Tarwin and gets no
+    // kernel memory: legacy requests cannot carry the nonzero PASID and
+    // permission evidence shared addressing needs. When usable, the
+    // architectural registers must be inside the caller's trusted extent.
+    let wantsPageRequests = features & 2 != 0 && shared && features & (1 << 50) != 0
     guard !wantsPageRequests || registerBytes >= Reg.pageRequestTail + 8 else { return nil }
     let pages = max(1, (UInt32(1) << deviceBits) * 32 / 4096)
     guard let table = memory.allocateContiguous(pages: pages), Self.page(table),
@@ -218,8 +222,10 @@ public struct AmdViUnit {
       let events = memory.allocatePage(), Self.page(events),
       let completion = memory.allocatePage(), Self.page(completion)
     else { return nil }
-    let requests = wantsPageRequests ? memory.allocatePage() ?? 0 : 0
-    guard !wantsPageRequests || Self.page(requests) else { return nil }
+    let requests = wantsPageRequests ? memory.allocateContiguous(pages: 2) ?? 0 : 0
+    guard !wantsPageRequests || Self.page(requests),
+      !wantsPageRequests || requests <= Self.limit - 8191
+    else { return nil }
     let end = table + UInt64(pages) * 4096
     guard
       commands < table || commands >= end, events < table || events >= end,
@@ -275,10 +281,12 @@ public struct AmdViUnit {
     }
     let pages = max(1, UInt64(entries) * 32 / 4096)
     let tableBase = table | (pages - 1)
-    // Length code 8 is 256 sixteen-byte entries: one page.
+    // Length code 8 is 256 sixteen-byte entries: one page. The PPR log
+    // follows the architectural default of 512 entries in two contiguous
+    // pages (length code 9), halving overflow pressure for bursty faults.
     let commandBase = commands | 8 << 56
     let eventBase = events | 8 << 56
-    let requestBase = requests | 8 << 56
+    let requestBase = requests | 9 << 56
     r.write64(Reg.table, tableBase)
     r.write64(Reg.commands, commandBase)
     r.write64(Reg.events, eventBase)

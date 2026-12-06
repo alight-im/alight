@@ -18,7 +18,7 @@ enum DecisionNET094TheReceiveDriverItselfIsRxdriverD1BEA04A {
         Tarwin §21.4 requires one ring pair per hardware queue and safe DMA buffer ownership on the kernel fast path, while the kernel profile (AC-008, NET-036) allows no class, allocation or stored closure. Static queue-major partitioning keeps one queue's traffic from starving another's buffers; lending the completed bytes only for the synchronous consumer preserves immediate pool reuse without hiding the copy-or-parse decision inside the driver. Clearing retries at recovery is required because those completions belonged to the drained DMA domain, not because their identifiers necessarily repeat.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the hosted class as the only form (not expressible in the profile). Copy the frame inside the kernel driver before offering it upward (an extra copy the consumer may not need). Store the IOVA closure in the driver (an escaping closure is hosted state the profile cannot carry). Leave synchronization retries across recovery (they can never complete after reclaim and eventually occupy the bounded table). Revalidate a retry record (the lane rightly rejects a second receive of the same completion).

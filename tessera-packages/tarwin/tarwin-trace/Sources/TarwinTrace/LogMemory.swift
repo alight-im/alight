@@ -143,6 +143,17 @@ public enum KernelLogWriteResult: Equatable, Sendable {
   case stored
 }
 
+/// What installing one canonical wire log list did.
+public enum KernelLogListInstallResult: Equatable, Sendable {
+  /// The whole list compiled and every later log admission uses it.
+  case installed
+  /// The input was not exactly one canonical `TKLL` list. Nothing changed.
+  case malformed
+  /// The log stayed write-busy for the bounded installation attempt. The
+  /// previous list remains installed and the caller may retry the same input.
+  case busy
+}
+
 /// What the log keeps outside the shared region: the producer, the installed
 /// log list, the bits a disabled entry is tested against, and the writer.
 @usableFromInline
@@ -390,6 +401,30 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     publishRecorded(filter)
     release()
     return true
+  }
+
+  /// Install exactly one canonical `TKLL` wire list received by the kernel.
+  ///
+  /// `byte` must read fixed immutable input already copied out of the sender's
+  /// writable memory. The whole input is validated and compiled before the log
+  /// is taken, so a malformed list installs nothing and a busy log can be
+  /// retried with the same bytes. Installation and log writes serialize on the
+  /// log's bounded writer admission: an entry already being written finishes
+  /// under the list that admitted it, while the atomic category/level bits make
+  /// the new list visible to later fast-path checks only after the matrix has
+  /// been replaced. No allocation, unbounded wait or partial installation
+  /// exists on this path.
+  public borrowing func installListWire(
+    length: UInt64, byte: (UInt64) -> UInt8, cpu: UInt64
+  ) -> KernelLogListInstallResult {
+    guard let filter = parseKernelLogListWire(length: length, byte: byte) else {
+      return .malformed
+    }
+    guard cpu < 4096, acquire(cpu: cpu) else { return .busy }
+    state.pointee.filter = filter
+    publishRecorded(filter)
+    release()
+    return .installed
   }
 
   /// Say whether a service reads the ring, from `cpu`. A log starts attended:

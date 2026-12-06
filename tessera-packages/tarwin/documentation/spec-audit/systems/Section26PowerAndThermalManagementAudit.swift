@@ -8,10 +8,13 @@ import DocKit
 enum Section26PowerAndThermalManagementAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Mechanism")
+            .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "29105-30034")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -364,6 +367,9 @@ enum Section26PowerAndThermalManagementAudit {
         • Re-read clause by clause at 2719, each operation searched for its
           callers outside `tarwin-power` and outside tests. What follows adds to
           the entries above; nothing above was found wrong.
+        """#)
+
+        DocText(#"""
           ◦ §26.1, "Tarwin does not hibernate": present by absence.
             `SystemPowerState` has the four states of the table
             (`tarwin-power/Sources/TarwinPower/PowerState.swift:3`), `SleepMode`
@@ -380,6 +386,9 @@ enum Section26PowerAndThermalManagementAudit {
             power-off primitive is given to it. "Devices are required to sustain
             suspend-to-idle with low drain" is a requirement on hardware with no
             figure; no drain has been measured (the package's README says so).
+        """#)
+
+        DocText(#"""
           ◦ §26.2, "network packets matching registered wake patterns": the
             registration and the match exist (`WakeSources.swift:1`, `:12`,
             `activate(id:rawPacket:)` `:474`). Gap: no network driver and no
@@ -394,6 +403,9 @@ enum Section26PowerAndThermalManagementAudit {
             `forEachHolder` (`:425`). Gap: the only caller of `forEachHolder`
             is the conformance guest (`PowerWake.swift:485`); no call gives the
             list to the power service (open question 9).
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 1, "Thermal zones come from firmware tables and from
             sensor drivers": both origins are registrations of one registry
             (`ThermalZones.swift:1`, `register` `:214`, `record` `:245`).
@@ -415,6 +427,9 @@ enum Section26PowerAndThermalManagementAudit {
             the choice is recorded under question 18. On the
             hosted machine the zones reach the frequency pass since 2719
             (TS-123, section 12 above).
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 2, "Processes see the thermal state ... through
             LibTessera": the state is the thermal word of the power page
             (`PowerPage.swift:47`), which LibTessera reads without a call
@@ -427,6 +442,9 @@ enum Section26PowerAndThermalManagementAudit {
             16-libtessera.md has the power service publish the page (`:1842`,
             `:2403`), so the service needs the band from the kernel, and no call
             gives it (open question 9).
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
             including when they are docked": skin zones count when the machine
             is handheld, a handheld with no skin zone is Critical, and being
@@ -435,6 +453,9 @@ enum Section26PowerAndThermalManagementAudit {
             caller's argument and the only non-test caller is the conformance
             guest, which passes both values; nothing takes it from the machine's
             description.
+        """#)
+
+        DocText(#"""
           ◦ §26.5: "CPU energy from the energy model and its run time per
             frequency" is `EnergyLedger.switchCPU` (`EnergyLedger.swift:206`),
             called at dispatch, at an observed frequency change and at idle, over
@@ -457,6 +478,9 @@ enum Section26PowerAndThermalManagementAudit {
             (PW-115, `PowerEnergyCallTests`); nothing composes `KernelEnergySpace`
             into a kernel or opens accounts for real processes. The conformance guest has no
             energy case, and §34.1's Power row does not ask for one.
+        """#)
+
+        DocText(#"""
           ◦ DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
             cycles" as its exit test, §34.1 "10,000 suspend-resume cycles per
             reference device". They are a milestone's exit and the release's
@@ -553,11 +577,17 @@ enum Section26PowerAndThermalManagementAudit {
           (`TarwinPowerPorts`): `ArmIdlePort` (WFI and PSCI `CPU_SUSPEND`),
           `RvIdlePort` (WFI and SBI `hart_suspend`) and `X64IdlePort`
           (MONITOR and MWAIT). Gaps:
+        """#)
+
+        DocText(#"""
           ◦ No source outside `tarwin-power` names `enterIdle`,
             `IdleEntryPort` or `TarwinPowerPorts`: the linked kernel's idle
             thread does not call it and `build-kernel.sh` does not list the
             module, so no processor of a linked kernel enters a state deeper
             than its architectural wait.
+        """#)
+
+        DocText(#"""
           ◦ x64 (PW-094): a `_CST` state entered by reading a
             processor-control I/O port is not admitted, and a CPU without
             MONITOR and MWAIT gets no port at all, so it has no idle entry
@@ -565,6 +595,9 @@ enum Section26PowerAndThermalManagementAudit {
             row does not require MONITOR and MWAIT.
             (Closed in the package at 6440, PW-095 and PW-096; last entry of
             this section.)
+        """#)
+
+        DocText(#"""
           ◦ The four decisions are in `tarwin-power/decisions.md` and not in
             `docs/decisions.md` (§1.4 rule 1; section 38).
         """#)
@@ -574,6 +607,9 @@ enum Section26PowerAndThermalManagementAudit {
           by caller; read, tests not run. Every operation named below was
           searched for outside `tarwin-power` and outside tests and benchmarks.
           No gap of the entries above is closed; the status stays Mechanism.
+        """#)
+
+        DocText(#"""
           ◦ What changed since 2719. `tarwin-power/Sources/TarwinPower` is
             in the linked kernel's module list
             (`tessera/build/tarwin-kernel/build-kernel.sh:153`), so the module
@@ -583,6 +619,9 @@ enum Section26PowerAndThermalManagementAudit {
             `TarwinPowerPorts`, `TarwinPowerKernel` and `TarwinPowerPolicy`
             are named outside the package only by the host-suite registry
             (`conformance/Sources/HostSuites/Registry.swift`).
+        """#)
+
+        DocText(#"""
           ◦ §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
             devices in low-power states, memory in self-refresh, wake on
             configured interrupts"). `SuspendPlatform` has two kinds of
@@ -601,6 +640,9 @@ enum Section26PowerAndThermalManagementAudit {
             standby … on mobile devices": `connectedStandbySupported` has no
             reader outside the package. "Tarwin does not hibernate": no source
             writes memory to storage for a power state; conformant by absence.
+        """#)
+
+        DocText(#"""
           ◦ §26.2 ("interrupts from devices DeviceKit marks wake-capable,
             timers flagged as wake sources, and network packets matching
             registered wake patterns"). Timers: the kernel timer space carries
@@ -623,6 +665,9 @@ enum Section26PowerAndThermalManagementAudit {
             conformance guest; no power service exists to see them
             (`grantRingPolling` is still only defined, in
             `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift`).
+        """#)
+
+        DocText(#"""
           ◦ §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
             order and resumes them in reverse order"). `SystemShutdown`,
             `DeviceManagerLink` and `DevicePowerPlane` have one new user
@@ -631,6 +676,9 @@ enum Section26PowerAndThermalManagementAudit {
             (the soft reboot's quiesce, section 29). The suspend path itself
             is still driven only by the conformance guest and the hosted
             machine.
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 1 ("Thermal zones come from firmware tables and from
             sensor drivers. The kernel's thermal policy caps cluster
             frequencies, then restricts `Background` and `Utility` work, then
@@ -658,6 +706,9 @@ enum Section26PowerAndThermalManagementAudit {
             caller outside the package. `ClusterGovernor` is used outside it
             by the conformance guest and by
             `tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`.
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
             `Serious`, `Critical`) through LibTessera"). The four names agree:
             `ThermalLevel` (`tarwin-power/Sources/TarwinPower/Thermal.swift:2`–`:5`)
@@ -666,11 +717,17 @@ enum Section26PowerAndThermalManagementAudit {
             `PowerPage` it reads is written outside the package by the
             conformance guest and by `drivers/mac-power`; no kernel
             composition maps it into a process.
+        """#)
+
+        DocText(#"""
           ◦ §26.4 rule 3 ("Skin-temperature targets apply to handheld
             devices, including when they are docked and driving a display").
             `handheld` and the chassis kind are named outside the package only
             by the conformance guest (`GuestCases/PowerThermal.swift`); no
             firmware decoder or DeviceKit source sets a machine's chassis.
+        """#)
+
+        DocText(#"""
           ◦ §26.5 ("CPU energy from the energy model and its run time per
             frequency, plus GPU, display and radio energy reported by
             drivers. The power service exposes it"). `switchCPU`,
@@ -678,6 +735,9 @@ enum Section26PowerAndThermalManagementAudit {
             `EnergySource` have no caller outside the package: the scheduler's
             context switch does not account run time per frequency, no driver
             reports a component's energy, and there is no power service.
+        """#)
+
+        DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
             PW-100) and `docs/decisions.md` has all of them (§1.4 rule 1;
             section 38).
@@ -689,6 +749,9 @@ enum Section26PowerAndThermalManagementAudit {
           and under hardware virtualization"; the package's host tests not
           run), §26.1. The x64 gap of the entry folded at 5609 is closed in
           the package:
+        """#)
+
+        DocText(#"""
           ◦ A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
             (`tarwin-power/power-ports/Sources/TarwinPowerPorts/X64.swift:278`):
             its architectural wait is `sti; hlt; cli` in the package's own
@@ -696,12 +759,18 @@ enum Section26PowerAndThermalManagementAudit {
             `X64IdleInterruptWake` (`X64.swift:101`; `x64InterruptWait`,
             `:164`), two atomic words with which a waker sends an interrupt
             only to a CPU that marked itself waiting (PW-095).
+        """#)
+
+        DocText(#"""
           ◦ Both x64 ports admit a `_CST` state entered by a processor-control
             port read when the board gives them an `X64PortReadIdle`
             (`:81`; `x64IdleAdmits` `:32`, `x64HaltIdleAdmits` `:48`); port
             zero is never admitted, and a board is to make the value only for
             a processor that needs neither bus-master arbitration turned off
             nor a cache flush in those states (PW-096).
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-power` constructs
             `X64HaltIdlePort`, `X64PortReadIdle` or `X64IdleInterruptWake`
             (searched in `tarwin-arch-x64`, `tarwin-sched`, the conformance
@@ -713,6 +782,9 @@ enum Section26PowerAndThermalManagementAudit {
             `ARB_DIS` or a cache flush stays withdrawn on every board (PW-096
             says why: an `IdleEntry` carries a port and no C type). The probe
             is not in the host-suite registry (section 34).
+        """#)
+
+        DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
             PW-096); PW-049 to PW-096 are only in the package file.
         """#)
@@ -723,6 +795,9 @@ enum Section26PowerAndThermalManagementAudit {
           and §26.1, with §18.4 and §25.8. `tarwin-arch-x64` now has the two
           x64 idle entries that need no wake word, beside the MONITOR and
           MWAIT of AX-053:
+        """#)
+
+        DocText(#"""
           ◦ `x64HaltWait(clearBuffers:)`
             (`tarwin-arch-x64/Sources/TarwinArchX64/IdleWait.swift:70`): STI
             directly before HLT, CLI after, so an interrupt pending at the
@@ -733,6 +808,9 @@ enum Section26PowerAndThermalManagementAudit {
             last (§25.8). System I/O ports are `x64PortRead8/16/32` and
             `x64PortWrite8/16/32` (`PortIO.swift:27` to `:62`;
             `x64PortAccessValid`, `:73`).
+        """#)
+
+        DocText(#"""
           ◦ Two changes to the exception path, which bear on §18.4
             ("Exception entry saves the interrupted context ... and
             dispatches"): a trap delivered exactly on the HLT or MWAIT of a
@@ -742,8 +820,14 @@ enum Section26PowerAndThermalManagementAudit {
             that stops a CPU, and the shadow-stack rewrite (no emulator here
             has CET shadow stacks); `tests/check-entry-assembly.sh` checks
             only that the instructions are in the exit.
+        """#)
+
+        DocText(#"""
           ◦ The probe is registered: `probe.x64.idle-wait`, suite `power`
             (`conformance/Sources/HostSuites/Registry.swift:1081`).
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-arch-x64` names
             `x64HaltWait`, `x64PortWait`, `X64PortIdleState` or the port
             accessors (searched in every package's sources, the conformance
@@ -765,6 +849,9 @@ enum Section26PowerAndThermalManagementAudit {
           tests passed), §26.5 ("CPU energy from the energy model and its run
           time per frequency") with §12.5. The package now has the form the
           dispatch path of a kernel with more than one CPU can use:
+        """#)
+
+        DocText(#"""
           ◦ `EnergyRunBook`
             (`tarwin-power/Sources/TarwinPower/EnergyRunBook.swift:23`): one
             cache-line slot a CPU and one cell a process, added to atomically
@@ -775,6 +862,9 @@ enum Section26PowerAndThermalManagementAudit {
             account is sampled or closed; a sample holds what each CPU added
             up to its last boundary (PW-102), and a close while a CPU runs
             for the account is refused (PW-103).
+        """#)
+
+        DocText(#"""
           ◦ `EnergyAccountingMachine`
             (`EnergyAccountingMachine.swift:35`) wraps a CPU's
             `SchedulerMachine` and makes the scheduler's accounting hooks the
@@ -783,8 +873,14 @@ enum Section26PowerAndThermalManagementAudit {
             donated service billed to the caller (PW-104); its inputs are an
             `EnergyDispatchBinding` (`:4`: the clock, a thread's account, the
             CPU's frequency).
+        """#)
+
+        DocText(#"""
           ◦ `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
             the kernel profile for the three targets (not run here).
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-power` and its
             tests names `EnergyRunBook`, `EnergyAccountingMachine` or
             `EnergyDispatchBinding` (searched in every package's sources, the
@@ -796,6 +892,9 @@ enum Section26PowerAndThermalManagementAudit {
             component's energy, and there is no power service. The serialized
             `EnergyLedger.switchCPU` is called outside the package only by
             `conformance/tests/PowerConformanceTests/Power.swift`.
+        """#)
+
+        DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
             PW-104) and `docs/decisions.md` has all of them.
         """#)
@@ -836,16 +935,25 @@ enum Section26PowerAndThermalManagementAudit {
           signals the `WakeGate` with cause `networkPattern` without consuming
           the packet. `WakePattern.matches(count:byteAt:)` (`:81`) matches a
           packet in place in a ring or a buffer chain.
+        """#)
+
+        DocText(#"""
           ◦ PW-107 changes the Power suite's cycle runner: a cycle whose own
             self-wake came due before admission is planned again (bounded)
             and counted as `replanned`, since the refusal was correct (§26.2)
             and the cycle never suspended. The 10,000 cycles of §34.1 are
             still 10,000 suspensions; a replanned one is neither counted nor
             failed.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by PW-105: who matches. A device
             that matches in hardware raises its wake interrupt; for one that
             cannot, the kernel matches on its receive path. §26.2 names the
             source and not the matcher; no text was changed.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands. No source outside `tarwin-power` and the
             conformance guest names `matchPacket` or `PacketWakeWatch`
             (searched every package and `tessera/build`): no network driver

@@ -214,6 +214,15 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement
 
+  /// Exact normalized performance-state evidence for `cpu` at one wake or
+  /// balancing demand, evaluated under the cluster's current thermal ceiling.
+  /// Nil means the CPU has no modelled table and the placement summary in
+  /// `KernelSchedulerCPU` remains its evidence. The implementation must be
+  /// bounded and allocation-free; its invocations inside the scheduler lock
+  /// are proportional to examined placement classes, never to CPU count.
+  @_semantics("tarwin.context.any")
+  static func wakeEnergyEvaluation(cpu: Int, demandPpb: UInt32) -> SchedulerWakeEnergyEvaluation?
+
   /// The scheduler has taken `thread` out of its run queues for good. A
   /// composition with WorkInterval objects forwards this to their space's
   /// `threadExited`, so the thread leaves the interval it was in before any
@@ -297,6 +306,11 @@ extension KernelSchedulerPlatform {
   ) -> KernelSchedulerWakeResult {
     programWake(on: cpu, schedulerWake: schedulerWake, at: now)
   }
+
+  @_semantics("tarwin.context.any")
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32
+  ) -> SchedulerWakeEnergyEvaluation? { nil }
 
   @_semantics("tarwin.context.any")
   public static func workIntervalThreadExited(_ thread: UInt64) {}
@@ -446,11 +460,16 @@ public struct KernelSchedulerCPU: Equatable, Sendable {
   /// may leave both at their defaults.
   public let core: UInt32
   public let vulnerableToSiblingLeak: Bool
+  /// The exact energy-evaluation class assigned after comparing normalized
+  /// performance-state table content. CPUs may share a nonzero class only
+  /// when their evaluation inputs are equivalent. Zero is the unrefined
+  /// class of a composition with no energy evaluation.
+  public let energyPlacementClass: UInt16
 
   @_semantics("tarwin.context.any")
   public init(
     cluster: UInt32, features: UInt64, capacity: UInt32, energy: UInt32, efficiency: Bool,
-    core: UInt32 = 0, vulnerableToSiblingLeak: Bool = false
+    core: UInt32 = 0, vulnerableToSiblingLeak: Bool = false, energyPlacementClass: UInt16 = 0
   ) {
     self.cluster = cluster
     self.features = features
@@ -459,6 +478,7 @@ public struct KernelSchedulerCPU: Equatable, Sendable {
     self.efficiency = efficiency
     self.core = core
     self.vulnerableToSiblingLeak = vulnerableToSiblingLeak
+    self.energyPlacementClass = energyPlacementClass
   }
 }
 

@@ -254,7 +254,8 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
           heart: hearts + cpu, cluster: described.cluster, features: described.features,
           capacity: described.capacity, energy: described.energy,
           efficiency: described.efficiency,
-          isolatedSiblings: topologyStorage.pointee.isolatesSiblings(cpu: cpu)))
+          isolatedSiblings: topologyStorage.pointee.isolatesSiblings(cpu: cpu),
+          energyPlacementClass: described.energyPlacementClass))
     }
     let coordinator = unsafe reserve(Coordinator.self, 1)
     // In place: the coordinator is larger than a kernel stack.
@@ -699,6 +700,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       requiredFeatures: facts.requiredFeatures, demand: facts.demand,
       jobUsedPpb: facts.jobUsedPpb, jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled,
       environments: environmentBuffer, ledger: &ledger.pointee, owedAt: owedAt,
+      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
     switch outcome {
     case .woke(let cpu, _):

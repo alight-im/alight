@@ -12,7 +12,7 @@ enum DecisionPN017TheHardwareWatchdogIsServicedBy025A1922 {
         The hardware watchdog is serviced by a kernel thread only when the service interval has passed and the machine-wide count of completed scheduling decisions has advanced since the last service. It is never serviced from an interrupt handler, and not once the kernel has panicked.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §30.2 item 1 ties the watchdog to scheduling: a timer interrupt still fires in a kernel that has stopped scheduling, and servicing from it would defeat the watchdog.

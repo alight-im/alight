@@ -190,7 +190,15 @@ node/CPU/cluster chains: Notify 0x80 re-reads `_PPC`, aggregates the lowest
 valid limit over a coordinated frequency cluster and invalidates the cluster
 input when firmware says the limit changed but no trustworthy replacement
 evaluates; Notify 0x81 through 0x85 keep their distinct idle, throttling and
-CPPC meanings for their owning compositions (PW-164).
+CPPC meanings for their owning compositions (PW-164). Legacy duty-cycle input
+is represented separately: `acpiThrottlingStates` validates `_TSS`, `_PTC` and
+`_TSD` into shared caller-pinned state slices, `acpiThrottlingLimit` evaluates
+the positional `_TPC` ceiling, `acpiThrottlingStateIndex` chooses the greatest
+certified percentage not above a policy ceiling, and
+`AcpiThrottlingEventTable` consumes processor Notify 0x82 through fixed
+node/CPU/domain chains. Coordinated domains aggregate their lowest valid
+member ceiling and fail closed when replacement firmware input is unreadable
+(PW-166).
 Malformed objects refuse the read with an `AcpiPerformanceFailure` (PW-079).
 A processor with `_CPC` alone has no energy model: CPPC states no power.
 The board's part stays what only it knows: what a register's address means
@@ -368,7 +376,9 @@ its accepted frequencies reach the energy observer, shared-frequency
 observation on every member's own pass, CPUs on their own threads converging
 on the last request, and request and pass cost on 16 and 4,096 CPUs),
 `AcpiFrequencyControlTests` (including domain
-formation and its 64/4,096-CPU scaling), and in `power-ports`
+formation and its 64/4,096-CPU scaling), `AcpiThrottlingTests` (exact state,
+register, positional-limit and domain semantics plus malformed-input,
+invalidation and 64/1,024-processor event-dispatch scaling), and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
 assembles the SBI calls. `sh

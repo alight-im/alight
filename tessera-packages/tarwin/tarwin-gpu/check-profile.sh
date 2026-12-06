@@ -47,6 +47,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/VideoSession.swift" \
     "$here/Sources/TarwinGPU/OutputProtection.swift" \
     "$here/Sources/TarwinGPU/Program.swift" \
+    "$here/Sources/TarwinGPU/Accelerator.swift" \
     "$here/Sources/TarwinGPU/Recovery.swift" \
     "$here/Sources/TarwinGPU/Observability.swift" \
     "$here/Sources/TarwinGPU/SharedVirtual.swift" \

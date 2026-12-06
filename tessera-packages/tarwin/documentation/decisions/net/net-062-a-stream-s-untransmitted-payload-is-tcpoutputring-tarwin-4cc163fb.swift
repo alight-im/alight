@@ -18,7 +18,7 @@ enum DecisionNET062AStreamSUntransmittedPayloadIs4CC163FB {
         AC-008 and NET-036: the previous form was two `ArraySlice`s compacted by reallocation, and `adopt` built a merged array. The connection is the next file to convert and holds this queue; converting the queue first lets the connection take storage for it from its owner. Adoption has to be exact because the sequence space of the ranges is already committed: a queue left half-adopted after a failed read would send bytes from memory the sender withdrew.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keeping owned bytes as separate chunks beside the ranges so adoption never moves bytes: a segment would then span chunks and every emission would need a gather. Refusing adoption unless the ring has scratch space for a second copy: doubles the worst-case memory of a send buffer for a rare operation.

@@ -1,6 +1,7 @@
 import TarwinArchHostedMachine
 import TarwinPower
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinSchedKernel
 import TarwinSchedHosted
 import TarwinTime
@@ -178,7 +179,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
       "the fixed energy run-book size is valid")
     energyRunMemory = UnsafeMutableRawBufferPointer.allocate(
       byteCount: energyBytes, alignment: 64)
-    energyRunMemory.initializeMemory(as: UInt8.self, repeating: 0, count: energyBytes)
+    energyRunMemory.initializeMemory(as: UInt8.self, repeating: 0)
     energyRunBook = Self.require(
       EnergyRunBook(
         id: 91, memory: energyRunMemory,
@@ -732,6 +733,18 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(cpus[2].energy, 400_000)
     XCTAssertFalse(cpus[2].efficiency)
     XCTAssertEqual(cpus[2].core, 1)
+    XCTAssertEqual(cpus[0].energyPlacementClass, cpus[1].energyPlacementClass)
+    XCTAssertNotEqual(cpus[0].energyPlacementClass, 0)
+    XCTAssertNotEqual(cpus[0].energyPlacementClass, cpus[2].energyPlacementClass)
+
+    let exactSmall = try XCTUnwrap(tables.wakeEvaluationTable?.wakeEvaluation(
+      cpu: 0, demandPpb: 100_000_000, thermalCeilingHz: .max))
+    XCTAssertEqual(exactSmall, SchedulerWakeEnergyEvaluation(
+      meetsDemand: true, machineCapacityPpb: 150_000_000, energyCost: 200_000))
+    let exactBig = try XCTUnwrap(tables.wakeEvaluationTable?.wakeEvaluation(
+      cpu: 2, demandPpb: 400_000_000, thermalCeilingHz: .max))
+    XCTAssertEqual(exactBig, SchedulerWakeEnergyEvaluation(
+      meetsDemand: true, machineCapacityPpb: 500_000_000, energyCost: 400_000))
     XCTAssertNil(tables.kernelSchedulerCPUs(features: [3], efficiency: [true, true, false]))
   }
 

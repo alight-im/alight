@@ -8,10 +8,13 @@ import DocKit
 enum Section22GPUAndAcceleratorSupportAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 25973–26797. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "25973-26797")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -472,6 +475,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
           of `tarwin-gpu/gpu-kernel` run here, 48 tests passed; the guest cases
           were not rerun). Status stays Partial. No change to `tarwin-gpu` has
           landed since GP-054 (5740), so what follows is about who calls it.
+        """#)
+
+        DocText(#"""
           ◦ Who calls what now. `TarwinGPU` is imported, outside its own
             packages and tests, by the conformance guest
             (`conformance/guest/Sources/GuestCases/Gpu.swift`,
@@ -489,6 +495,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (`tessera/build/tarwin-hosted`) has none either. So the 2707
             finding stands for both kernels: every rule of this section runs in
             the guest cases and host tests only.
+        """#)
+
+        DocText(#"""
           ◦ The three calls of this section (`Fence.signal` 65802, `Fence.wait`
             65803, `MmioRange.grantDoorbell` 65805,
             `tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:172`, `:173`,
@@ -502,6 +511,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (`conformance/syscall-boundary.tsv` has no row for them; section
             34's entry of AC-041), and `gpu.fences` enters `FenceCalls` from
             the guest image, not through a trap from user mode.
+        """#)
+
+        DocText(#"""
           ◦ §22.1 rule 1 ("allocate system memory for GPUs as Memory objects
             and map them into devices through `DmaBuffer`s"):
             `GpuAllocation.validateSystemBinding`
@@ -514,6 +526,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (`conformance/guest/Sources/GuestCases/Gpu.swift:162`) and the
             tests, from values they choose, so nothing ties a GPU allocation to
             a `DmaBuffer` the kernel's `DmaBuffer.create` made.
+        """#)
+
+        DocText(#"""
           ◦ §22.1 rule 2 ("charged to that process's footprint (section
             13.13)"): `GpuFootprint.charge` (`Memory.swift:190`) adds the bytes
             to the job tree's record of the process
@@ -543,6 +558,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             footprint (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryFootprint.swift`)
             has no GPU term. So no reader of a footprint (`ProcessInfo`, the
             pressure policy of §13.10) sees GPU memory in any kernel.
+        """#)
+
+        DocText(#"""
           ◦ §22.1 rule 3 ("for shared virtual addressing they use the
             process's page tables (section 13.12)"): the admission and the
             retirement order exist (`SharedVirtual.swift`, `AddressSpace.swift`,
@@ -562,6 +580,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             implements `GpuSharedVirtualHardware` (the IOMMU's attach and the
             six retirement steps); no call binds a PASID (open question 29);
             there is no on-target case.
+        """#)
+
+        DocText(#"""
           ◦ §22.2 ("Ember's shared events are fences"): Ember's client-side
             shared event is a value of its own
             (`ember/Sources/Ember/SharedEvent.swift:17`; its comment has the
@@ -583,6 +604,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (`KernelPathSites.swift:59`: only a reply that advanced the
             timeline is recorded); its callers are its tests, so the 2707 gap
             (nothing passes a signal to `KernelObserver.fenceSignal`) stands.
+        """#)
+
+        DocText(#"""
           ◦ §22.3: `MmioRange.grantDoorbell` has two native contexts, as
             section 19's entry of DV-101 records: `KernelGpuDoorbellContext`
             (GP-052, above) and `KernelDeviceContext`
@@ -605,6 +629,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             store-only, which GP-044 found is every native process on the three
             architectures; it now has the kernel refuse the grant there, as
             Ember.md §29.4 already did, and names never-executable.
+        """#)
+
+        DocText(#"""
           ◦ §22.4: unchanged. `FenceDonation` (GP-053) and `PresentationQueue`
             are composed with a scheduler by tests and the guest cases only;
             the waiters of `gpu.fences` are processors parked in the call.
@@ -624,13 +651,22 @@ enum Section22GPUAndAcceleratorSupportAudit {
           written before 9368 quotes §22 with "Ember" in it, the quotation is
           of the text as it then stood. What main implements against the
           corrected text:
+        """#)
+
+        DocText(#"""
           ◦ The kernel side (`tarwin-gpu`, its `gpu-kernel` providers,
             `drivers/tvgpu`) names no API above it and is unaffected: every
             status of this section stands.
+        """#)
+
+        DocText(#"""
           ◦ Above it, the only user of §22 on main is still Ember: the
             package `tessera-packages/ember` and `ember/ember-tarwin`'s fence
             (GP-061, the change of 9333). That code is written against
             `Ember.md`, which is now superseded.
+        """#)
+
+        DocText(#"""
           ◦ Gap. KMetal does not use §22. Its one hardware family has a
             Tarwin adapter
             (`kios/KMetal/Sources/KMetal/Driver/Hardware/Adreno/Kernel/Tarwin/`,
@@ -643,8 +679,14 @@ enum Section22GPUAndAcceleratorSupportAudit {
             on the paravirtual GPU" and "KMetal on the paravirtual GPU" have
             nothing behind them, where the Ember rows had a test
             (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
+        """#)
+
+        DocText(#"""
           ◦ The entitlement names `tessera.ember.*` are unchanged in the text
             and in `tarwin-security` (open question 45).
+        """#)
+
+        DocText(#"""
           The status stays Partial.
         """#)
 
@@ -697,6 +739,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
           (`tarwin-gpu`, `drivers/tvgpu`, `MosaicDisplay.md`, the guest case
           and `check-gpu-guest.sh`) changed in comments and prose only, as
           far as this read found.
+        """#)
+
+        DocText(#"""
           ◦ What this does and does not change of the gap of 9368. The
             rows of §34.1 and §36.2, "KMetal presentation on the paravirtual
             GPU" and "KMetal on the paravirtual GPU", again have the
@@ -711,6 +756,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             `kmetal-driver` (searched here), and `kios/KMetal/Drivers/README.md:39`
             still has the adapter "unassigned until staffed". The gap of
             9368, KMetal does not use §22, stands as written.
+        """#)
+
+        DocText(#"""
           ◦ Finding, the GPU package's owner's: the row misstates the
             specification. GP-062 says "The spec text still says Ember in
             all of those places and is not edited here; the spec-audit ledger
@@ -722,6 +770,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             The row also takes its authority from "the user's direction of
             2026-12-04" where the specification's own decision is the thing
             to cite.
+        """#)
+
+        DocText(#"""
           ◦ Finding, the same owner's: the rules are cited from a document
             that is no longer normative. GP-062 keeps `Ember.md section N`
             "wherever a rule is taken from that document, because the rule's
@@ -739,6 +790,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             that document. This is part (c) of open question 45, which GP-062
             answers for the code (the Tarwin side lives in
             `tarwin-gpu/kmetal-driver`) and not for the text.
+        """#)
+
+        DocText(#"""
           ◦ The names GP-062 leaves alone are as it says: the entitlement
             family `tessera.ember.*` (`TarwinEntitlement.ember`), DeviceKit's
             `ember` client class and the case identifiers
@@ -797,6 +851,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
           11919; read clause by clause, the sources cited run in their
           packages' suites, not rerun here beyond `DeviceSpaceTests`), §22.5
           to §22.12, which this landing added to the specification.
+        """#)
+
+        DocText(#"""
           ◦ §22.5 rule 4 and §22.11 rule 2 (no compiler in a driver; no
             source text, intermediate IR or unverified machine code):
             `tarwin-gpu/Sources/TarwinGPU/Program.swift:9`-`:10` names
@@ -804,6 +861,9 @@ enum Section22GPUAndAcceleratorSupportAudit {
             `:154`-`:155` refuses them and source text, and `:115` has the
             family code identify the compiler backend whose binaries the
             device executes.
+        """#)
+
+        DocText(#"""
           ◦ §22.8 rules 3 to 5 (the ring geometry, the position discipline,
             the bidirectional-control composition): the geometry guard of
             `UserQueue.swift:15`-`:16` is exactly power-of-two 64 to 65,536
@@ -823,21 +883,33 @@ enum Section22GPUAndAcceleratorSupportAudit {
             and `:44`-`:45` latches a position outside the capacity window as
             corruption rather than consuming it. No hardware driver endpoint
             exists.
+        """#)
+
+        DocText(#"""
           ◦ §22.9 rules 4 and 5 (the deadline is one value; a compositor
             release distinct from GPU completion): `kmetal-driver`'s
             `Presentation.swift` holds a frame through GPU completion into
             `.released` (`:29`, `:97`-`:98`, `:254`-`:259`) and makes the
             drawable reusable only then, which the MosaicDisplay profile
             entries above already record on the kernel side.
+        """#)
+
+        DocText(#"""
           ◦ §22.11 rule 1 (explicit video sessions): `VideoSession.swift:18`-`:36`
             binds codec, profile, level, resolution range, reference-frame
             capacity, output format and protectedness as exact session facts.
+        """#)
+
+        DocText(#"""
           ◦ §22.10: recovery scope, quarantine and fresh epochs are
             `Recovery.swift` (already in this entry from GP-042's fold);
             output protection `OutputProtection.swift`; the counter,
             capture and debugging rules `Observability.swift`; completion
             ordering `CompletionOrder.swift`, whose lane faults noncanonical
             evidence (`:46`, `:81`, `:203`).
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand: §22.5 rules 1 to 3 are duties of a hardware
             driver, and there is still no hardware family driver — the only
             endpoints are the paravirtual guest's and the portable software

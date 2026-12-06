@@ -18,7 +18,7 @@ enum DecisionNET087NetworkServiceAuthorityIsNetworkauthorityAloneC5AD213B {
         Tarwin §21.3 rule 2 gives policy installation to the service holding the Network resource. The kernel profile (AC-008, NET-036) can represent that proof as an empty value, but the file previously also extended the hosted worker class and so could never compile in the profile. Splitting authority from enforcement keeps the capability proof in kernel mechanism while the object-owning worker is converted separately.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the worker extension in the same file (not expressible in the profile). Pass the resource object through every policy operation (the proof would be re-evaluated or could be confused with a different object). Use an entitlement bit instead (§21.3 names resource ownership, not merely a caller entitlement).

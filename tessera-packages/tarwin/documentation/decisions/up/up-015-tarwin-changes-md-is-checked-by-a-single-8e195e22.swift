@@ -12,7 +12,7 @@ enum DecisionUP015TarwinChangesMdIsCheckedBy8E195E22 {
         `TARWIN-CHANGES.md` is checked by a single-pass validator: every `## YY.M.W` entry must contain all nine headings at the start of a line (Markdown emphasis allowed), entries run strictly newest-first or oldest-first, and the train being built must have an entry.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §33.6 states the required contents; a strict order makes duplicate detection constant-state however many trains the log holds.

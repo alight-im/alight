@@ -315,6 +315,28 @@ public func stagedBootEventLog(
 /// at most four directories below 4 GiB and the four edge small-page tables.
 public let stagedX64IdentityTablePages: UInt64 = 10
 
+/// The number of aligned starts inside one contiguous free physical range
+/// that can hold a measured kernel image.
+///
+/// `range` starts at the first byte the staging layout may use; bytes before
+/// it are already owned by the handoff. The strictest image alignment, not
+/// merely the architecture page, determines both the first candidate and the
+/// stride between candidates. This is the single contiguous-range case of
+/// the boot-options uniform placement proof used by the flat staged image.
+public func stagedKernelPhysicalPositionCount(
+  in range: Range<UInt64>, geometry: KernelImagePlacementGeometry
+) -> UInt64 {
+  kernelPhysicalPositionCount(in: range, geometry: geometry)
+}
+
+/// The physical base of `rank` in the same uniform contiguous-range position
+/// set counted by `stagedKernelPhysicalPositionCount`, or nil outside it.
+public func stagedKernelPhysicalBase(
+  in range: Range<UInt64>, geometry: KernelImagePlacementGeometry, rank: UInt64
+) -> UInt64? {
+  kernelPhysicalBase(in: range, geometry: geometry, rank: rank)
+}
+
 /// Byte layout of the objects before the kernel's drawn physical placement
 /// in one staged memory image. Offsets are relative to the memory image's
 /// load base.

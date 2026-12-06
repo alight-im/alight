@@ -18,7 +18,7 @@ enum DecisionNET065TheMappingsASubflowHasBound8BB00390 {
         Section 21 puts TCP, and with it MPTCP subflows, in the kernel, and the kernel profile (AC-008, NET-036) allows no allocation. The connection kept the table as an array it read in full for every segment it built and rebuilt in full on every drain of acknowledged mappings, so a segment cost more the more mappings were unacknowledged. A subflow binds at its next sequence number, which never goes back, so order and non-overlap are the scheduler's contract (RFC 8684 section 3.3.1) rather than a new restriction.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A `WordMap` keyed by subflow sequence number (finds a start but not the mapping a mid-mapping retransmission continues, and has no order for acknowledgment). Keeping the mapping in the flight record (a mapping is bound before its flight exists and survives the flight being split for retransmission).

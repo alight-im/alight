@@ -12,7 +12,7 @@ enum DecisionPW053ADeviceSWakeSourceAn4473E0C5 {
         A device's wake source (an interrupt or a network pattern) is registered through `registerDeviceSource`, which accepts it only for a device the registry holds and marks wake-capable. Timers are not device sources and keep the existing path.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §26.2: "interrupts from devices DeviceKit marks wake-capable". The registry's `wakeCapable` is where DeviceKit's mark reaches the kernel.

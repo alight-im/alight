@@ -8,10 +8,13 @@ import DocKit
 enum Section29UpdatesAndSoftRebootAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Mechanism")
+            .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 31493–32522. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "31493-32522")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -382,20 +385,35 @@ enum Section29UpdatesAndSoftRebootAudit {
           only when it reads back with the manifest's digests, rewrites what
           fails and arms the slot; `restoreSlot(from:repair:)` (`:141`) is
           either operation from a completed download. Gaps that stand:
+        """#)
+
+        DocText(#"""
           ◦ `EspTrainSource` is constructed only by the package's tests and its
             benchmark (`Sources/tarwin-update-bench/main.swift:590`); no
             recovery boot set is built that carries such a volume.
+        """#)
+
+        DocText(#"""
           ◦ It is still the only transport: nothing fetches a train over the
             network stack, so §29.1's "downloads" has a source only on carried
             media.
+        """#)
+
+        DocText(#"""
           ◦ UP-036 states a limit the specification does not: a FAT file is
             below 4 GiB, so a larger system image is not carried this way.
+        """#)
+
+        DocText(#"""
           ◦ UP-036's rationale cites §30.3 as having recovery "fetch what it
             restores". §30.3 is one sentence ("can repair or reinstall both
             slots, erase the device after confirming the user's credential, and
             export diagnostics") and names no source for what is reinstalled;
             the decision supplies one. The citation is in a file this audit
             does not own.
+        """#)
+
+        DocText(#"""
           ◦ This `repairSlot` and the one section 30 records at 3525
             (`TarwinPanicRecovery.repairSlot`) are two different repairs under
             one name: see that entry.
@@ -533,6 +551,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           (`SoftReboot.swift:254`). The tables are carved from memory the
           caller pins (`SoftRebootQuiesceStorage`), so the step allocates
           nothing.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands (§29.3 step 3): `SoftRebootDeviceKit` is
             constructed by the benchmark
             (`Sources/tarwin-update-bench/main.swift:1011`) and the tests
@@ -543,6 +564,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             its storage or carries its requests to a DeviceKit manager, so no
             device is quiesced by a soft reboot on any target; the QEMU probe
             (`tests/SoftRebootProbe`) has no devices to stop.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-041 and recorded here: a
             device that arrives or leaves during the quiesce fails it; every
             failure of the step leaves devices running. The second holds for
@@ -558,6 +582,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             through firmware; UP-041's reason for restoring devices ("which
             needs devices running to shut down in order") covers the first
             case and not this one. Open question 33.
+        """#)
+
+        DocText(#"""
           ◦ Status stays Mechanism.
         """#)
 
@@ -583,6 +610,9 @@ enum Section29UpdatesAndSoftRebootAudit {
         • Folded at 5751 (UP-043, the change of 5736; `TrainEditionTests` run
           here, 9 tests passed), §29.1's second paragraph (TW-043), each of its
           three clauses:
+        """#)
+
+        DocText(#"""
           ◦ "asks for a train by the root of the snapshot the inactive slot
             holds": `TrainDownload.advance(…holding:)`
             (`tarwin-update/Sources/TarwinUpdate/UpdateService.swift:193`)
@@ -594,6 +624,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             manifest, signature and delta are under `FROM-<64 hexadecimal
             digits of the root>/` below the train's prefix
             (`HttpTrainSource.swift:107`–`110`, `:198`).
+        """#)
+
+        DocText(#"""
           ◦ "takes the train's whole system image when no delta from that
             snapshot is published": a manifest that ends at offset zero is an
             edition not published, and the download asks again for the whole
@@ -604,16 +637,25 @@ enum Section29UpdatesAndSoftRebootAudit {
             formatting its volume and installing (`TrainInstall.swift:291`–
             `316`); `aPowerCutWhileAWholeImageReplacesASlotLeavesTheRunningSlotNextAndARetryCompletes`
             cuts power at each write.
+        """#)
+
+        DocText(#"""
           ◦ "refuses a delta whose base the inactive slot does not hold before
             it downloads the delta": `.baseNotHeld` on the authenticated
             manifest, before the boot set or the delta is fetched
             (`UpdateService.swift:283`–`290`;
             `aDeltaWhoseBaseTheSlotDoesNotHoldIsRefusedBeforeItIsDownloaded`).
+        """#)
+
+        DocText(#"""
           ◦ Gap: the caller that reads the root and passes it does not
             exist. `publishedRoot(of:)` is called by the benchmark only
             (`Sources/tarwin-update-bench/main.swift:195`), and
             `advance(…holding:)` by the benchmark and the tests; no program is
             the update service (the entry above), so on a device nothing asks.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-043 and recorded here: (1) a
             whole image is refused, `.systemImageInUse`
             (`UpdateService.swift:226`, `:241`; `TrainInstall.swift:295`–`297`),
@@ -627,6 +669,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             (`EspBootSets.swift:872`–`874`). (3) The form of the request over
             HTTP, which open question 30 asked about, is the path; the
             specification still names no download protocol.
+        """#)
+
+        DocText(#"""
           ◦ UP-043 is a row of `tarwin-update/decisions.md:50` and not of
             `docs/decisions.md`, whose last update row is UP-042 (§1.4 rule 1;
             the count in the section 1 entry was made at 3717).
@@ -646,6 +691,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           step 3 in the specification's order (`SoftReboot.swift:263`–`:265`:
           `quiesceDevices`, `stopProcesses`, `maskInterrupts`, then parking at
           `:266`). Gaps:
+        """#)
+
+        DocText(#"""
           ◦ `SoftRebootJobStop` is constructed only by the benchmark
             (`tarwin-update/Sources/tarwin-update-bench/main.swift:1126`,
             `:1135`) and tests. `JobTable` and `JobFreezeController` are
@@ -653,6 +701,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             `conformance/guest/Sources/GuestCases/Limits.swift`; no kernel
             composition has a job tree to freeze, so no process of a kernel is
             stopped by this step.
+        """#)
+
+        DocText(#"""
           ◦ `softReboot` returns `fullRebootRequired(.parking)`,
             `(.placement)` or `(.bootBlock)` after the stop without calling
             `resumeProcesses` (`:266`–`:275`); UP-044 leaves the resume to the
@@ -688,11 +739,17 @@ enum Section29UpdatesAndSoftRebootAudit {
           QEMU probe's new kernel (`tests/SoftRebootProbe/New.swift:30`) call
           it in place of the two copies there were. The row is in both
           `tarwin-update/decisions.md` and `docs/decisions.md`.
+        """#)
+
+        DocText(#"""
           ◦ UP-045 decides what §29.3 leaves open (the section says how the
             new kernel is entered and nothing about what makes the block
             trustworthy). Not a defect of the specification: step 2 already
             has PCR 12 extended with the boot set's hash, which is what the
             check holds the entry to.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands. Those are its only two callers. No module of
             `tarwin-update` is in the linked kernel's list
             (`tessera/build/tarwin-kernel/build-kernel.sh`), and the
@@ -712,6 +769,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           (`tarwin-update/Sources/TarwinUpdateLive/LiveSystemImages.swift:60`),
           the system snapshots a running system has mounted, over the two
           slots' TRFS volumes.
+        """#)
+
+        DocText(#"""
           ◦ `mountMeasured` (`:162`) finds the volume whose anchor publishes
             the root, the inactive slot's first, opens a second read-only
             mount pinned to that root through TRFS's `mountSystem`
@@ -722,25 +782,40 @@ enum Section29UpdatesAndSoftRebootAudit {
             mount that fails after the measurement was asked for is `failed`.
             A root mounted already is measured again and shares the mount
             (`holds`).
+        """#)
+
+        DocText(#"""
           ◦ `restartServices` (`:205`) hands the snapshot table to a
             `SystemServiceManager` (`:45`) and unmounts every root the
             restart reported as left, whether or not all services came back;
             `releaseProcess` (`:144`) unmounts the snapshot a process's exit
             left without a user; `adoptBootSnapshot` (`:122`) takes over the
             snapshot the kernel mounted at boot.
+        """#)
+
+        DocText(#"""
           ◦ Storage is seventeen caller-provided pages, nothing allocates, and
             the benchmark is in the same change (`tarwin-update-bench`,
             "live snapshot mount and unmount", `main.swift:1200`).
+        """#)
+
+        DocText(#"""
           ◦ Run here: `LiveSystemImagesTests` (9 tests passed): a train served
             beside the one applications still run from, two trains activated
             one after another on one volume, the refusals with nothing
             measured, a failed measurement and services that do not come back
             each needing a reboot.
+        """#)
+
+        DocText(#"""
           ◦ UP-046 decides what §29.2 leaves open: where the new snapshot is
             found, how two snapshots of one volume are served at once, and
             that "retired" is unmounting (a TRFS volume only appends, so the
             space returns when the slot is next formatted). No contradiction
             with the specification was found and its text is unchanged.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `SystemServiceManager` has no conformer
             outside the tests and the benchmark (`BenchServices`,
             `ModelServices`), and nothing outside them constructs a
@@ -764,6 +839,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           kernel") with §7.5 and §7.6. Until this change the package verified
           the boot set (`PlatformTrainAuthority`, UP-029) and left its kernel
           image to `tarboot`, which a soft reboot does not run.
+        """#)
+
+        DocText(#"""
           ◦ `admitSoftRebootKernel`
             (`tarwin-update/Sources/TarwinUpdateAuthority/SoftRebootKernel.swift:89`)
             admits the `kernel` member of the reserved copy with the checks
@@ -775,6 +853,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             (`PlatformTrainAuthority.kernelImageAdmitted`,
             `PlatformTrainAuthority.swift:225`). Each refusal is a case of
             `SoftRebootKernelRefusal` (`:14`).
+        """#)
+
+        DocText(#"""
           ◦ `placeSoftRebootKernel` (`:164`) draws the physical base from the
             aligned positions of the layout's kernel space and the virtual
             base from `tarboot`'s `KernelPositions` (the 2^18 positions of
@@ -782,21 +863,33 @@ enum Section29UpdatesAndSoftRebootAudit {
             `tarboot`'s `installKernelImage` stage the segments and apply the
             relative relocations (§7.5). It refuses a boot set other than the
             copy the admission was made in.
+        """#)
+
+        DocText(#"""
           ◦ `installedKernelCodeMatches` (`:207`) is the entered kernel's
             check of an installed image: every executable segment at its
             place equals the boot set's kernel file. `acceptSoftReboot`
             takes it with `installedMachine`
             (`SoftRebootArrival.swift:72`, `:109`); without it the check of
             UP-045 (the member's bytes at the kernel's address) is unchanged.
+        """#)
+
+        DocText(#"""
           ◦ Nothing allocates, and the benchmark is in the same change
             (`tarwin-update-bench`, `main.swift:1309` to `:1340`: admitted,
             installed, code held to the boot set).
+        """#)
+
+        DocText(#"""
           ◦ Run here: `SoftRebootKernelTests` (7 tests passed, one of them
             for each of the three architectures): the placed image equals
             what `tarboot` installs, placement follows the two entropy words,
             and a kernel of another train, architecture or shape, one needing
             a feature the machine lacks, and one signed by another class or
             changed after signing are each refused.
+        """#)
+
+        DocText(#"""
           ◦ Specification corrected (TW-049). §7.5 had the relative
             relocations "applied by `tarboot`" and §7.6 had `tarboot` choose
             the virtual base and the physical placement; §29.3 has no
@@ -804,6 +897,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             who admits, relocates or places the kernel image. §7.5, §7.6 and
             steps 2 and 3 of §29.3 now give all of it to the running kernel,
             as UP-047 implements it.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. The three functions have no caller outside
             `SoftRebootKernelTests.swift` and the benchmark. Both
             `SoftRebootPlatform` conformers still place the member's file
@@ -831,6 +927,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           devices quiesced, processes stopped and interrupts masked, and the
           resume left to a caller that did not exist) are closed in the
           sequence itself.
+        """#)
+
+        DocText(#"""
           ◦ `softReboot` undoes step 3 in the reverse of its order before it
             returns (`undoStop`,
             `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:319` to
@@ -841,10 +940,16 @@ enum Section29UpdatesAndSoftRebootAudit {
             fails has stopped nothing else, so only `resumeDevices` is called
             (`:291` to `:295`). A failure before step 3 (measurement, slot
             selection) now also frees the reserved memory (`:278`, `:285`).
+        """#)
+
+        DocText(#"""
           ◦ The outcome is `fullRebootRequired` when processes and devices
             run again and the new `resetRequired` (`:162`) when one stays
             stopped: the shutdown in order cannot complete and the machine is
             reset as it stands.
+        """#)
+
+        DocText(#"""
           ◦ `SoftRebootDeviceKit.resumeDevices`
             (`Sources/TarwinUpdateDevices/DeviceQuiesce.swift:226`, the former
             `restoreDevices`) after a full quiesce asks the manager to resume
@@ -857,6 +962,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             `HostedSoftRebootPlatform` restores the interrupt state its first
             mask found and releases the CPUs it parked
             (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:185` to `:191`).
+        """#)
+
+        DocText(#"""
           ◦ Run here: `SoftRebootTests` (11, among them
             `aFailureAfterTheStopUndoesStepThreeInReverse`,
             `aQuiesceThatFailsAsksOnlyTheDevicesBack`,
@@ -867,10 +975,16 @@ enum Section29UpdatesAndSoftRebootAudit {
             processor, releases it and restores interrupts on the three
             instruction sets (`Old.swift:343` to `:349`); it has no processes
             or devices to resume (`:120` to `:127` return true).
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-048: all of the above.
             §29.3 still names no failure of step 3; open question 33 is
             updated with the choice. Nothing in the specification contradicts
             it, so no text was changed.
+        """#)
+
+        DocText(#"""
           ◦ Standing. No source outside `tarwin-update` matches
             `resetRequired` or conforms to `SoftRebootThreadRelease`
             (searched every package): no scheduler gives a stopped thread
@@ -890,6 +1004,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           the UP-047 entry above is closed in the sequence: "neither soft
           reboot that runs anywhere admits its kernel image" is of before
           8698.
+        """#)
+
+        DocText(#"""
           ◦ `SoftRebootPlatform` gained `admitKernelImage(bootSet:train:signed:)`
             (`tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:72`), which
             `softReboot` calls on the copy in reserved memory after the boot
@@ -901,6 +1018,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             `SoftRebootAuthority` (`:116`) refines `TrainAuthority` with
             `kernelImageSigned` (`:119`), which `PlatformTrainAuthority`
             implements (`Sources/TarwinUpdateAuthority/PlatformTrainAuthority.swift:264`).
+        """#)
+
+        DocText(#"""
           ◦ Both platforms that run admit and place:
             `HostedSoftRebootPlatform.admitKernelImage`
             (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:176`) and its
@@ -911,10 +1031,16 @@ enum Section29UpdatesAndSoftRebootAudit {
             and packed by `tarwin-probe-train`. `acceptHostedSoftReboot`
             passes `installedMachine` (`:312`), so the entered kernel holds
             its code to the installation.
+        """#)
+
+        DocText(#"""
           ◦ Order, against §29.3: admission comes before step 2's "extends
             PCR 12 with its hash", so an image `tarboot` would refuse is never
             measured. That is the order of the step's sentence; nothing was
             changed.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `softReboot` is still called only by the
             tests, the benchmark and the QEMU probe; no module of
             `tarwin-update` is in the linked kernel's list, and the probe's
@@ -941,6 +1067,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           machine only when the measurement log may describe software that
           does not run (`:121` to `:123`), and otherwise the system stays
           with the train armed.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-050: applications are given
             the termination event and budget of §29.3 step 1 before a restart
             through firmware too ("the spec states the save-state step only
@@ -950,6 +1079,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             step of the soft reboot, and no sentence says what applications
             are told before a full reboot. It is open question 43. No text
             was changed.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `TrainSwitchPlatform` is conformed to by
             `HostedSoftRebootPlatform`
             (`tarwin-update/Sources/TarwinUpdateHosted/HostedSoftReboot.swift:256`)
@@ -977,11 +1109,17 @@ enum Section29UpdatesAndSoftRebootAudit {
           `installTrain` refused fetched again. The cost of a continuation
           does not grow with what was downloaded (measured in
           `tarwin-update-bench`).
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-051: the record, and that
             a continuation is re-judged against the system that runs now (a
             train no longer newer, a slot that changed, a base the inactive
             slot no longer holds). §29.1 says only "downloads". No text was
             changed.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. No source outside the tests and the
             benchmark constructs a download from a record or stores
             one: "The service stores it beside the staging memory, which it
@@ -1018,6 +1156,9 @@ enum Section29UpdatesAndSoftRebootAudit {
           `tarwin-train-publish` (`Sources/tarwin-train-publish/main.swift`),
           over `VolumeImageFile` and `TrainDirectory`
           (`TrainPublishFiles.swift:10`, `:59`).
+        """#)
+
+        DocText(#"""
           ◦ What it holds a train to before it writes, read at the lines:
             the change log records the train (§33.6, `:234` to `:240`); a
             train with one before it needs that train's manifest (`:247` to
@@ -1033,10 +1174,16 @@ enum Section29UpdatesAndSoftRebootAudit {
             half of the 2573 gap that asked where the record comes from.
             Manifests are written after their signatures and after everything
             they name (`:440` to `:447`).
+        """#)
+
+        DocText(#"""
           ◦ Cost: one pass over each base and one over each edition's
             sectors, two sectors of scratch, nothing held
             (`tarwin-update-bench`, "train publication, whole image and one
             delta", at three image sizes; not run here).
+        """#)
+
+        DocText(#"""
           ◦ Finding, reproduced here: a publication over an earlier one
             leaves that one's editions, and a device that asks for one is
             refused for good. `publishTrain` and `TrainDirectory` remove
@@ -1079,6 +1226,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             write, manifests first, or each train's objects are under a name
             of the train. Not fixed here (`tarwin-update` is another
             owner's).
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by UP-052 and by UP-036, UP-040
             and UP-043 before it: the object names and the directory layout;
             that a base must be an append-only ancestor of the image; that
@@ -1086,6 +1236,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             order in which objects become visible. §29.1 says "published"
             and no more, so none of these contradicts it. No text was
             changed.
+        """#)
+
+        DocText(#"""
           ◦ `firmwareChanged` and `tarbootChanged` are the operator's
             (`--firmware`, `--tarboot`, `main.swift:117`), not computed as
             `kernelChanged` is, and a publication has no object that carries
@@ -1095,6 +1248,9 @@ enum Section29UpdatesAndSoftRebootAudit {
             and nothing that delivers or installs either. A train whose
             `tarboot` changed and whose flag was not given is entered by a
             soft reboot under the old `tarboot`'s measurement.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. `publishTrain` is called by its command, the
             benchmark and the tests; no build script, release step or CI job
             names `tarwin-train-publish` (searched `tessera-packages/tarwin`

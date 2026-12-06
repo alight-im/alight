@@ -72,7 +72,15 @@ enum TarwinParavirtualTimekeeping {
         """#)
 
         DocText(#"""
-        Accounting consumes only deltas after the accrual starts. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread.
+        Those architectural contracts are joined as per-vCPU lanes rather than loose pointers. A lane setup first validates the scheduler's current-CPU evidence, then feature evidence, then placement, and only then executes the one architecture-specific registration or discovery operation. A lane exists only after exact completion evidence: x64 requires enabled MSR readback, rv64 requires a successful SBI completion, and Arm requires a validated host IPA plus a successful translation of that IPA. The lane carries CPU identity and record format so a scheduler cannot charge one virtual CPU's theft to another or interpret the wrong payload layout. Arm preemption is explicitly unknown because DEN0057A has no preemption bit; it is never flattened into false evidence that the holder is running.
+        """#)
+
+        DocText(#"""
+        Lane teardown is also lifetime evidence. x64 teardown writes the disabled steal-time MSR encoding on the current CPU and requires exact zero readback before the caller may unpin record memory; write refusal, readback uncertainty or a nonzero mismatch means the host-write lifetime is continuing or unknown. rv64 teardown emits the wide all-ones STA encoding once and preserves refusal. Arm memory is host-owned, so there is no guest unregister operation to imitate.
+        """#)
+
+        DocText(#"""
+        Accounting consumes only deltas after the accrual starts. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread. A torn sample consumes no accrual state and returns explicit unavailability. Because the record is specified as a monotonic lifetime total, a backwards total is host-contract corruption: the accounting epoch terminates fail-closed instead of using wrapping subtraction to invent an enormous theft.
         """#)
 
         DocText("Directed hints and waiting policy").docHeading(1).tocID("waiting")

@@ -19,6 +19,7 @@ public struct PerfettoKernelTraceRing: ~Copyable {
   public let declaration: PerfettoTrackDeclaration
   public private(set) var declared = false
   private var lastTime: UInt64 = 0
+  private var loss = PerfettoLossExportState()
 
   public var cpu: UInt64 { ring.view.cpu }
   public var consumed: UInt64 { ring.drain.consumed }
@@ -39,10 +40,15 @@ public struct PerfettoKernelTraceRing: ~Copyable {
     self.declaration = declaration
   }
 
-  /// Export at most one record. `sink` either accepts a complete packet or
-  /// returns false without consuming it; the caller serializes use of this
-  /// value and the output stream.
+  /// Export at most one record, or one sequence-level marker for ring loss
+  /// not yet present in the output stream. `sink` either accepts a complete
+  /// packet or returns false without consuming it; the caller serializes use
+  /// of this value and the output stream. Loss-marker backpressure is retried
+  /// before record output, and a regression of the ring's monotonic loss
+  /// count is invalid shared evidence.
   public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
+    let lossResult = loss.step(current: ring.view.lost, sink: sink)
+    if lossResult != .empty { return lossResult }
     var emittedDeclaration = declared
     var malformed = false
     var acceptedTime: UInt64?
@@ -153,6 +159,7 @@ public struct PerfettoKernelLogRing: ~Copyable {
   public let declaration: PerfettoTrackDeclaration
   public private(set) var declared = false
   private var lastTime: UInt64 = 0
+  private var loss = PerfettoLossExportState()
 
   public var consumed: UInt64 { ring.drain.consumed }
   public var lost: UInt64 { ring.view.lost }
@@ -172,9 +179,12 @@ public struct PerfettoKernelLogRing: ~Copyable {
     self.declaration = declaration
   }
 
-  /// Export at most one entry under the same whole-packet backpressure
-  /// contract as `PerfettoKernelTraceRing.step`.
+  /// Export at most one entry, or one still-unreported ring-loss marker,
+  /// under the same whole-packet backpressure contract as
+  /// `PerfettoKernelTraceRing.step`.
   public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
+    let lossResult = loss.step(current: ring.view.lost, sink: sink)
+    if lossResult != .empty { return lossResult }
     var emittedDeclaration = declared
     var malformed = false
     var acceptedTime: UInt64?

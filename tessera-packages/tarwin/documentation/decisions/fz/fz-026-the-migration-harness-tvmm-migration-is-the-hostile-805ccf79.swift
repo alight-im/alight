@@ -18,7 +18,7 @@ enum DecisionFZ026TheMigrationHarnessTvmmMigrationIs805CCF79 {
         Section 24.4 and VM-024 make the migration peer the network: its bytes arrive before the destination trusts anything, and one accepted malformed frame is a write into a guest's memory or CPU state. Receivers that persist across operations are the only way to see the property that matters most, that a refused frame moves nothing. An oracle that used tvmm's encoder or its HMAC would agree with their defects.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         One receiver per operation: cannot see state left behind by a refusal. Random payloads compared through a log: cannot judge a page sent again in a later frame. Using tvmm's own digest for the tags: it is the code under test. No payload budget: a few inputs of 48 operations at the limit would take the cost of thousands.

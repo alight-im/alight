@@ -8,10 +8,13 @@ import DocKit
 enum Section32LimitsAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34038–34236. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "34038-34236")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -107,6 +110,9 @@ enum Section32LimitsAudit {
           `composedProcessorCount`) and no process, so it exercises no row;
           the hosted kernel (`tessera/build/tarwin-hosted`) is the one
           composition with processes.
+        """#)
+
+        DocText(#"""
           ◦ "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
             (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:181`,
             enforced at `:283`), `SchedulerPlacementBoard`
@@ -115,11 +121,17 @@ enum Section32LimitsAudit {
             (`tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/KernelScheduler.swift:76`)
             and the allocator (`tarwin-mm/Sources/TarwinMM/AllocatorStructure.swift:42`,
             `BuddySet.swift:58`, `KernelHeap.swift:37`).
+        """#)
+
+        DocText(#"""
           ◦ "Physical memory | 2^52 bytes": present.
             `physicalMemoryAddressLimit`
             (`tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`) is checked
             for every entry of a map (`:66`, `validPhysicalMemoryMap` `:76`) and
             for the direct map's blocks (`KernelAddressSpace.swift:382`).
+        """#)
+
+        DocText(#"""
           ◦ "Processes (system) | 1,048,576": present as the ceiling of a job
             policy, in two places that agree:
             `tarwin-object/Sources/TarwinObject/JobTree.swift:41` with
@@ -127,18 +139,30 @@ enum Section32LimitsAudit {
             and `tarwin-task/Sources/TarwinTaskCore/JobContract.swift:39`
             (counted at `:391`, `addProcess` `:438`). The system's count is the
             root job's; no source keeps a count apart from the job tree.
+        """#)
+
+        DocText(#"""
           ◦ "Threads per process": present. `ThreadLayout`
             (`JobTree.swift:63`, `:64`; the default applied at `:75`), enforced
             at `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:548`.
+        """#)
+
+        DocText(#"""
           ◦ "Handles per process": present. `HandleLayout`
             (`tarwin-object/Sources/TarwinObject/Handle.swift:2`, `:3`; the
             default applied at `JobTree.swift:80`), the table's storage bound
             at `HandleTable.swift:187`.
+        """#)
+
+        DocText(#"""
           ◦ "Channel message | 65,536 bytes and 64 handles": present.
             `channelMessageFits`
             (`tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:105`), called by
             the queue (`TarwinIPCChannels/ChannelQueue.swift:112`, `:148`,
             `:220`) and by ring submissions (`PortSubmissions.swift:243`).
+        """#)
+
+        DocText(#"""
           ◦ "Channel queue | 1,024 messages by default, 65,536 by option":
             the upper bound is present (`ChannelQueue.maxMessages`,
             `ChannelQueue.swift:46`, enforced at `:79` and at
@@ -150,15 +174,27 @@ enum Section32LimitsAudit {
             depth its composition chose (`messages`, `:131`); no source gives a
             channel 1,024 messages because its creator stated nothing, and no
             create call carries the option that selects a deeper queue.
+        """#)
+
+        DocText(#"""
           ◦ "Port pending user packets | 65,536": present
             (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:161`,
             `PortCredits.swift:11`).
+        """#)
+
+        DocText(#"""
           ◦ "Ring entries | 64 to 65,536, powers of two": present
             (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; the port call at
             `TarwinIPCObservers/PortCalls.swift:249`).
+        """#)
+
+        DocText(#"""
           ◦ "Mappings per process" and "Memory object size | 2^46 bytes":
             present (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:157`,
             `:180`; `MemoryObject.swift:35`, `:405`).
+        """#)
+
+        DocText(#"""
           ◦ Gap, new: "Timers per process | 65,536". No source counts the
             timers of a process. The bound the entry cited,
             `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:148`, is the
@@ -187,6 +223,9 @@ enum Section32LimitsAudit {
             queue it then constructs refuses more than 65,536, so `compose`
             fails for a count `storageBytes` sized. What the row counts is
             open question 40.
+        """#)
+
+        DocText(#"""
           ◦ Gap, new: "Virtual machines per process | 64". No source
             counts the machines of a process. `admitGuest`
             (`tarwin-hv/Sources/TarwinHV/Guest.swift:78`, the limit at `:84`)
@@ -199,6 +238,9 @@ enum Section32LimitsAudit {
             on, `KvmGate.createMachine`
             (`tvmm/Sources/TVMMLinux/KvmGate.swift:252`), counts nothing and
             answers `limit` only when KVM itself refuses.
+        """#)
+
+        DocText(#"""
           ◦ "Virtual CPUs per machine | 512": the constant is present and
             `admitVcpu` (`Guest.swift:247`) has the same callers as
             `admitGuest`: tests and the guest case (`Limits.swift:572`). The
@@ -206,11 +248,17 @@ enum Section32LimitsAudit {
             (`tarwin-hv/Sources/TarwinHV/GICv3.swift:219`), and the stand-in
             refuses index 512 itself (`KvmGate.swift:429`). Mechanism without
             a kernel caller, as section 23 records.
+        """#)
+
+        DocText(#"""
           ◦ "Probe worst-case instructions" and "Probe map capacity": present
             (`tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`; checked
             at `Artifact.swift:119`, `:191`, `HookPoint.swift:111`, `:174`,
             `Runtime.swift:62`, `Hash.swift:32`, `Profile.swift:66`, and by
             the probe compiler, `compiler/Sources/ProbeAnalysis/Analyze.swift:199`).
+        """#)
+
+        DocText(#"""
           ◦ "NUMA nodes | 64": Gap, narrowed at 8396 and standing in the
             kernel (AH-063, the changes of 8347 and 8370; read).
             The hosted machine can now state nodes:

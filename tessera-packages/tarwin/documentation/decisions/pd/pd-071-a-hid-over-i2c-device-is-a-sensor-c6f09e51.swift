@@ -18,7 +18,7 @@ enum DecisionPD071AHidOverI2cDeviceIsC6F09E51 {
         The firmware identifiers (`PNP0C50`, `hid-over-i2c`) are the same for a touchpad and a hub, so only the descriptor can tell them apart; the node has one driver, so one driver offers either family. HID over I2C's sleep state lets a device stop sampling, which would silence a wake sensor. A mixed device would need both families on one node and one report stream split in two; none is known, and serving it as input loses nothing that worked before.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Specification references").docHeading(1).tocID("specification-references")
 
         DocText(#"""
         DeviceKit.md 13.3 (sensor drivers provide `Sensors`; wake-up sensors can wake the system) and 6.4 name HID over I2C but not how a hub is told from an input device, nor what sleep means for a hub with a wake sensor.

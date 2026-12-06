@@ -7,7 +7,7 @@ import DocKit
 enum AdvancedBlocking {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
+        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
         """#)
 
         DocText("Parking is evidence, not a hint").docHeading(1).tocID("parking-evidence")
@@ -48,6 +48,16 @@ enum AdvancedBlocking {
         Edge queues add one more owner-side edge: consumption. Wake removal readies the owner, but the fixed slot is not reusable until the owner consumes that completion and receives the frozen snapshot. The edge blocking adapter therefore consumes a winning wake before returning `.satisfied`. A timeout that resumes first is still not authoritative: `finish` may report that wake had already won, in which case the adapter consumes that completion and returns the publication snapshot rather than timeout. This is the same grant-before-cancellation linearization as a sleeping lock, with the additional fixed-storage reclamation rule made explicit.
         """#)
 
+        DocText("Mutex/condition composition").docHeading(1).tocID("mutex-condition")
+
+        DocText(#"""
+        `KernelCondition` closes the remaining condition-variable race that a bare wait queue cannot close by itself: the waiter must be visible before the associated mutex is released. Its blocking adapter validates that the caller owns the mutex, inserts the fixed waiter slot, releases the mutex and only then parks. A producer that validates the same ownership before signalling therefore cannot publish the condition and wake in the gap between insertion and release. The mutex release and later reacquisition are not separate semantic locks: they use the same `KernelMutex` admission, donation, cancellation, FIFO handoff and interrupt-safe forms as any other blocking acquisition.
+        """#)
+
+        DocText(#"""
+        The full wait outcome is deliberately two-dimensional. `.complete` means the condition wait was resolved and the caller owns the mutex again, whether the wait outcome was signal, timeout or cancellation. `.reacquireFailed` means the condition ticket was already resolved exactly once but mutex reacquisition did not produce ownership; the carried acquisition evidence distinguishes timeout, cancellation, full fixed storage and invalid use. This prevents a convenience composition from silently converting a lockless thread into one that believes it owns the mutex. `waitBlockingUntil` evaluates its predicate only with mutex ownership: before release, or after each successful reacquisition.
+        """#)
+
         DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
 
         DocText(#"""
@@ -73,7 +83,7 @@ enum AdvancedBlocking {
         DocText("Validation evidence").docHeading(1).tocID("validation-evidence")
 
         DocText(#"""
-        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
+        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
         """#)
 
         DocText(#"""

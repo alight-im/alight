@@ -18,7 +18,7 @@ enum DecisionNET060EndpointOperationsAreCarriedOnA3E7082D9 {
         Tarwin §21.2 says operations are submitted through port rings and §10.5 rule 3 that completions are written in completion order per object; an endpoint operation reads user memory, which may sleep, and nothing sleeps under a port's lock (the pattern of IP-076). Running the call's own code keeps one decoder and one set of refusals for both entries.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Decoding again in the backend (two decoders to keep equal); ordering by endpoint (a receive waiting for the peer would hold back the completion of every later send on that endpoint); resolving a port handle at completion as the system call does (the ring's port is already known and held by the reservation).

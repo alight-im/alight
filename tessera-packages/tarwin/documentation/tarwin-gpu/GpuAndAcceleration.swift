@@ -41,6 +41,18 @@ enum GpuAndAccelerationGuide {
         Compute is the generic accelerator execution surface: GPUs, NPUs and other accelerator engines admit verified programs through the same boundary, with family-private command encoding and hardware-limit validation remaining in the family backend. Video is different because bitstream state, reference frames, reconstruction images and entropy state have object lifetime and protection rules of their own; decode and encode therefore use explicit session admission rather than ambient commands. Generic matrix, neural-network or media fast paths may be family commands only when they resolve the same validated memory, program, context, epoch and lifetime evidence; they may not bypass verification or infer authority from a hardware queue.
         """#)
 
+        DocText(#"""
+        Firmware batching is ownership composition, not a merge of client authority. `GpuAcceleratorScheduler` accepts only work whose queue ownership and verified-program proof name the same process, context, device epoch, operation class and engine. Queue numbers are local object identities rather than global ordering keys, so the scheduler keys serial ordering by exact context and queue and keys completion attribution by exact process, context, queue and sequence. A batch holds at most one lane from a serial queue and batches execute in formation order, so firmware parallelism cannot reorder one queue. The scheduler keeps fixed caller-owned AVL ordering state for every exact queue with live admitted work and refuses a queue-local sequence at or below the newest sequence still owned by a live batch; the ordering guarantee is therefore enforced by the composition rather than merely by an unwritten caller convention. Its live-lane links likewise visit only occupied batch lanes rather than scanning all fixed storage, keeping lifecycle cost independent of both retired history and the maximum batch width. When lanes cross a process or context ownership boundary, admission requires trusted concurrent-work isolation evidence; without that evidence the batch remains single-ownership even if the hardware could physically run the commands.
+        """#)
+
+        DocText(#"""
+        Completion evidence must name the exact batch generation, owning process, context, queue and queue-local sequence. Unknown, stale, cross-context or duplicate evidence faults the batch and is never coalesced into a neighbouring lane's success. Terminal events carry the owning process, context, program, allocation and scheduling class back to the driver, which alone maps them to the exact timeline success or failure transition. Reset and power loss publish failure for every unfinished lane exactly once; positive completion evidence already published is never rewritten as failure.
+        """#)
+
+        DocText(#"""
+        Accelerator power management is part of the same ownership contract. Quiescing closes new admission but allows already executing work to finish. Live execution may enter a suspended or off state only when the trusted family capability and the current firmware evidence both prove exact execution-state preservation; otherwise the work must drain or fail first. Resumption is valid only in the same device epoch. An epoch change, reset or power loss uses explicit recovery draining rather than in-place retry, so batching, firmware scheduling and power management preserve per-process memory and timeline isolation together.
+        """#)
+
         DocText("User-mode queue transport").docHeading(1).tocID("user-mode-queue-transport")
 
         DocText(#"""

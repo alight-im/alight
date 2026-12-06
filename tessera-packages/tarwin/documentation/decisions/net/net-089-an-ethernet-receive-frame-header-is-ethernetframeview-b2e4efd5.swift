@@ -18,7 +18,7 @@ enum DecisionNET089AnEthernetReceiveFrameHeaderIsB2E4EFD5 {
         Tarwin §21.4 makes VLAN insertion/removal and frame demultiplexing part of the kernel interface path, while the kernel profile (AC-008, NET-036) allows no array. The hosted link re-read bytes through integer indexing for VLAN classification and copied frames before transport processing; an inline view is the boundary the allocation-free input path can build on without changing wire behavior.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the array byte indexing (not expressible in the profile and repeats the same bounds reasoning at each use). Copy or physically remove a tag before classifying (one copy of every tagged frame merely to parse four bytes). Collapse priority and identifier into the reported tag control value (the link's membership decision is by identifier, and priority is orthogonal). Accept stacked tags as outer VLAN membership (the implemented profile never negotiated provider bridging, and guessing an inner payload offset would misdeliver traffic).

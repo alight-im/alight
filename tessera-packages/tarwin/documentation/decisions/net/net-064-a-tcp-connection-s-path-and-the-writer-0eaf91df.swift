@@ -18,7 +18,7 @@ enum DecisionNET064ATcpConnectionSPathAnd0EAF91DF {
         Section 21 puts TCP in the kernel, and the kernel profile (AC-008, NET-036) allows no allocation: every segment the connection sent was a fresh array built from two address arrays. Writing at a cursor lets the owner place a segment directly in an interface's transmit storage. The old writer stored the pseudo-header seed after a single fold, which loses a carry when that fold reaches 0x10000; the seed is now fully folded.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Converting the whole connection in one request (3,400 lines with multipath tables, event queues and closures over arrays; carved by leaf as NET-062 and NET-063 did). Keeping `encode` and returning an inline fixed-size buffer (a 64 KB value copied per segment). Patching the traffic class after the header is written (a second pass over bytes the header writer already owns).

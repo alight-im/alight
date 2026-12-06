@@ -103,7 +103,7 @@ public enum AmdViPageRequestPoll: Equatable, Sendable {
 extension AmdViCommand {
   /// COMPLETE_PPR_REQUEST. The low command word carries the requester in
   /// bits 15...0, the type in bits 63...60 and the PASID in bits 51...32.
-  /// The high word carries the group-response-needed bit, then the tag in
+  /// The high word carries the PASID-valid bit, then the tag in
   /// bits 40...32 and response status in bits 47...44. Tarwin uses PASID-
   /// carrying guest translation for every serviced SVA binding, so the
   /// response always carries the PASID.
@@ -118,7 +118,28 @@ extension AmdViCommand {
 
 extension AmdViUnit {
   private func requestOffset(_ value: UInt64) -> UInt64? {
-    value != .max && value & 15 == 0 && value < 4096 ? value : nil
+    value != .max && value & 15 == 0 && value < Self.requestBytes ? value : nil
+  }
+
+  /// Acknowledge the page-request-log interrupt without erasing overflow
+  /// evidence. AMD's ERBT1312 erratum can leave the interrupt bit set after a
+  /// write-one-to-clear acknowledgement, so the bit is read back and clearing
+  /// retried until the platform deadline. Overflow remains for
+  /// `nextPageRequest` to drain and restart exactly once.
+  public func acknowledgePageRequestInterrupt<R: AmdViRegisters & ~Copyable>(
+    registers r: inout R
+  ) -> Bool {
+    guard servicesPageRequests else { return false }
+    while true {
+      let before = r.read64(Reg.status)
+      guard before != .max else { return false }
+      if before & Status.pageRequestInterruptStatus == 0 { return true }
+      r.write64(Reg.status, Status.pageRequestInterruptStatus)
+      let after = r.read64(Reg.status)
+      guard after != .max else { return false }
+      if after & Status.pageRequestInterruptStatus == 0 { return true }
+      if r.expired() { return false }
+    }
   }
 
   /// Consume one peripheral page-service record without blocking. The record
@@ -164,7 +185,7 @@ extension AmdViUnit {
     // stores are definite.
     guard memory.publish(requests + head, 0), memory.publish(requests + head + 8, 0)
     else { return .invalidLog }
-    r.write64(Reg.pageRequestHead, (head + 16) % 4096)
+    r.write64(Reg.pageRequestHead, (head + 16) % Self.requestBytes)
 
     let flags = UInt16((low >> 48) & 0xfff)
     let device = UInt16(truncatingIfNeeded: low)
@@ -199,6 +220,22 @@ extension AmdViUnit {
         device: device, pasid: service.pasid, address: service.address,
         access: service.access, last: service.last, tag: tag),
       lost: overflow)
+  }
+
+  /// Fail one consumed malformed or unserviceable request with its exact
+  /// architectural identity. Unsupported record types are not answerable:
+  /// their bit positions are not a proven page-request group, so answering
+  /// them would invent device evidence. true means the command completed;
+  /// false is either a definite refusal of unanswerable evidence or uncertain
+  /// command completion, distinguished only by the caller retaining the exact
+  /// poll record it already owns.
+  public func failPageRequest<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+    _ request: AmdViInvalidPageRequest, registers r: inout R, memory: inout M
+  ) -> Bool {
+    guard request.answerable else { return false }
+    return completePageRequest(
+      device: request.device, pasid: request.pasid, tag: request.tag, status: .failure,
+      registers: &r, memory: &memory)
   }
 
   /// Answer one consumed page-request group. `status` must reflect the whole
