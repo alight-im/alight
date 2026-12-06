@@ -436,8 +436,8 @@ private func checkBundleInventoryObject(
 private func validateReleaseBundleTree(
   root: URL,
   validateRelease: (_ release: String) throws -> TrainReleaseLayoutReport,
-  validateArchive: (_ archive: String) throws -> TrainReleaseLayoutReport,
-  validateDiskImage: (_ image: String) throws -> MacOSReleaseDiskImageReport
+  validateArchive: (_ archive: String) throws -> MacOSReleaseArchiveValidationReport,
+  validateDiskImage: (_ image: String) throws -> MacOSReleaseDiskImageValidationReport
 ) throws -> TrainReleaseBundleReport {
   let releaseURL = root.appendingPathComponent(trainReleaseBundleReleaseObjectName, isDirectory: true)
   let archiveURL = root.appendingPathComponent(trainReleaseBundleArchiveObjectName, isDirectory: false)
@@ -455,9 +455,9 @@ private func validateReleaseBundleTree(
           name: "\(trainReleaseBundleReleaseObjectName)/\(trainReleaseInventoryObjectName)"))
     }
     if index == 1 {
-      let transportRelease = try validateArchive(archiveURL.path)
+      let transport = try validateArchive(archiveURL.path)
       return ReleaseBundleEvidence(
-        release: transportRelease,
+        release: transport.release,
         object: try hashReleaseBundleObject(archiveURL, name: trainReleaseBundleArchiveObjectName))
     }
     let image = try validateDiskImage(diskImageURL.path)

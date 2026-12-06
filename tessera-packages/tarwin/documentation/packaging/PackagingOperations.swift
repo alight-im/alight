@@ -44,7 +44,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        For a train package or macOS transport the subject is the artifact's whole byte object. Train-package evidence uses the size and digest the archive validation pass itself proved rather than reopening the mutable input afterward. For a release layout the subject is the canonical TRL1 inventory and for a bundle the canonical TRB1 inventory, so the record stays small while remaining tied to the object digests validation established. Evidence output is atomic and never overwrites an existing audit record.
+        For a train package or macOS transport the subject is the artifact's whole byte object. Train-package evidence uses the size and digest the archive validation pass itself proved rather than reopening the mutable input afterward. ZIP64 validation likewise hashes the exact local-record, object, central-directory and end-record sequence it checks and extracts, while UDIF validation hashes the ordered media, XML and trailer bytes whose checksums and structure it checks. Transport evidence therefore comes from validation reports that carry the artifact digest, never from a second open of a mutable path. For a release layout the subject is the canonical TRL1 inventory and for a bundle the canonical TRB1 inventory, so the record stays small while remaining tied to the object digests validation established. Evidence output is atomic and never overwrites an existing audit record.
         """#)
 
         DocCode(#"""
@@ -79,7 +79,7 @@ enum PackagingOperationsGuide {
         DocText("Library surface").docHeading(1).tocID("library-surface")
 
         DocText(#"""
-        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present. The report carries the kernel architecture established by boot-set artifact validation. `validateTrainPackage` is the end-to-end artifact gate; `validateTrainPackageArtifact` is that same gate together with the package size and whole-object digest validation itself verified.
+        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present. The report carries the kernel architecture established by boot-set artifact validation. `validateTrainPackage` is the end-to-end artifact gate; `validateTrainPackageArtifact` is that same gate together with the package size and whole-object digest validation itself verified. macOS transport validation returns validation reports carrying the complete artifact digest established by the validating pass, so evidence construction cannot accidentally bind bytes replaced after validation.
         """#)
 
         DocText(#"""

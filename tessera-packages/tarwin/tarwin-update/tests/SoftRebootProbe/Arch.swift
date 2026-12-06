@@ -93,6 +93,8 @@ func busyWait(nanoseconds wait: UInt64) {
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
+      && SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+        hcrEL2: probe_evidence(50), cptrEL2: probe_evidence(51), cpacrEL1: probe_evidence(52))
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),
@@ -216,7 +218,8 @@ func busyWait(nanoseconds wait: UInt64) {
       // controls, PCIDE and PGE are the security and translation-caching
       // state the trampoline clears.
       && SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: probe_evidence(1), cr4: probe_evidence(3), rflags: probe_evidence(5))
+        cr0: probe_evidence(1), cr4: probe_evidence(3), efer: probe_evidence(4),
+        rflags: probe_evidence(5))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

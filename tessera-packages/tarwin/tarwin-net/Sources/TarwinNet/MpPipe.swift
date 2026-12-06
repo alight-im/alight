@@ -150,10 +150,15 @@ public struct MpPipe {
   /// taking further control evidence from subflow rings until composition
   /// drains the surface, so peer ordering is never silently rewritten.
   private var controlEvents: MpControlQueue
-  /// Hosted lifetime owner for the memory image made by the convenience
-  /// initializer. Kernel composition supplies the memory itself and leaves
-  /// this nil; the pipe's mechanisms only attach the slices.
-  var memoryOwner: MpPipeMemoryOwner?
+  #if !hasFeature(Embedded)
+    /// Hosted lifetime owner for the memory image made by the convenience
+    /// initializer. Kernel composition supplies the memory itself and has
+    /// no such field; the pipe's mechanisms only attach the slices. The
+    /// conditional is lifetime ownership, not protocol behavior, so the
+    /// same value can compile allocation-free in the kernel profile while
+    /// the hosted constructor remains memory-safe.
+    var memoryOwner: MpPipeMemoryOwner?
+  #endif
 
   /// Create a pipe over owner-supplied layout memory (decision NET-130).
   /// The buffers must be at least the layout's counts; larger memory is a
@@ -232,7 +237,9 @@ public struct MpPipe {
       memory: MpPipeReceiveMemory(
         bytes: MpPipeLayout.slice(bytes, layout.receiveBytesRange), runWords: receiveRuns),
       runs: layout.receiveRuns)
-    memoryOwner = nil
+    #if !hasFeature(Embedded)
+      memoryOwner = nil
+    #endif
     switch source.role {
     case .initiator: initialMappingRequired = true
     case .responder: initialMappingRequired = false
@@ -480,27 +487,36 @@ public struct MpPipe {
 
   /// Adopt TFO data outside DSS space and reserve any unacknowledged SYN
   /// suffix as the first mapping before session writes can be scheduled.
+  /// Both transfers use the fixed byte views where TCP already holds them:
+  /// a wrapped flight or receive ring crosses as two pieces and no hosted
+  /// array rendering participates in adoption.
   mutating func adoptFastOpen(subflow id: UInt64, connection: inout TcpConnection) -> Bool {
-    if let unacknowledged = connection.fastOpenMappingPayload {
+    if connection.fastOpenMappingCandidate != nil {
       // The scheduler's memory is shared by every value copy, so the old
       // transaction shape cannot copy the value and discard it on failure.
       // Adoption is valid only on a pristine plane; every failure before
       // publication rewinds the exact tail it wrote.
       guard scheduler.bufferedBytes == 0,
-        scheduler.nextDataSequence == session.localIdsn &+ 1,
-        scheduler.write(unacknowledged)
+        scheduler.nextDataSequence == session.localIdsn &+ 1
       else { return false }
+      var payloadLength = 0
+      var written = false
+      _ = connection.withFastOpenMappingPayload { payload in
+        payloadLength = payload.count
+        written = scheduler.write(payload)
+      }
+      guard written else { return false }
       guard let (mapping, payload) = scheduler.assignment(
-        subflow: id, limit: unacknowledged.count)
+        subflow: id, limit: payloadLength)
       else {
-        _ = scheduler.discardUnassignedTail(unacknowledged.count)
+        _ = scheduler.discardUnassignedTail(payloadLength)
         return false
       }
-      guard payload.count == unacknowledged.count,
+      guard payload.count == payloadLength,
         connection.bindFastOpenMapping(dsn: mapping.dsn)
       else {
         scheduler.subflowFailed(id)
-        _ = scheduler.discardUnassignedTail(unacknowledged.count)
+        _ = scheduler.discardUnassignedTail(payloadLength)
         return false
       }
     }
@@ -509,9 +525,11 @@ public struct MpPipe {
     // which the adopted budget matches when memory geometry is correct, so
     // a refusal here is owner geometry damage rather than wire pressure.
     guard connection.fastOpenPrefixBytes <= readable.remaining else { return false }
-    let prefix = connection.takeFastOpenPrefix()
-    if !prefix.isEmpty {
-      precondition(prefix.withUnsafeBytes { readable.append($0) })
+    connection.takeFastOpenPrefix { piece in
+      // Invariant: the whole prefix was just proven to fit the fixed
+      // readable ring, and the pieces TCP hands here are exactly that
+      // prefix without overlap or omission.
+      precondition(readable.append(piece.base))
     }
     return true
   }
@@ -691,7 +709,7 @@ public struct MpPipe {
       }
     }
     if !addressEchoes.isEmpty {
-      guard var echo = addressEchoes.peek() else { return 0 }
+      guard let echo = addressEchoes.peek() else { return 0 }
       let sent = echo.withBytes { body in
         connection.sendMultipathControl(body: body, at: now, emit: emit)
       }

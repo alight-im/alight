@@ -252,12 +252,21 @@ public final class NetPump {
   /// surface, never through connection ids.
   private final class SessionBox {
     var pipe: MpPipe
+    /// The pump-hosted owner of the pipe layout memory. Retaining it here,
+    /// rather than inside the pipe mechanism value, is the ownership seam
+    /// kernel composition follows: the pipe only attaches memory its owner
+    /// supplies, while this hosted graph remains responsible for allocation
+    /// lifetime.
+    let memoryOwner: MpPipeMemoryOwner
     /// (subflowId, connectionId) pairs in attach order.
     var subflows: [(subflow: UInt64, connection: UInt64)] = []
     /// EndpointInfo application-payload counters at the session surface.
     /// Subflow TCP counters measure pipe movement, not endpoint traffic.
     var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
-    init(_ pipe: MpPipe) { self.pipe = pipe }
+    init(_ pipe: MpPipe, memoryOwner: MpPipeMemoryOwner) {
+      self.pipe = pipe
+      self.memoryOwner = memoryOwner
+    }
   }
 
   /// Shared MP_JOIN resolution state handed to listeners. This object is
@@ -868,7 +877,18 @@ public final class NetPump {
   public func addSession(_ session: MpSession) -> UInt64 {
     nextSessionOrdinal &+= 1
     let token = session.receiverToken
-    let box = SessionBox(MpPipe(session: session))
+    // The hosted pump is the composition owner of session pipe memory. It
+    // uses the same default geometry as the compatibility constructor, but
+    // binds lifetime to SessionBox explicitly rather than asking the pipe
+    // mechanism value to carry a hosted allocation owner.
+    let receiveBytes = 1 << 20
+    guard let layout = MpPipeLayout(receiveBytes: receiveBytes) else { preconditionFailure() }
+    let owner = MpPipeMemoryOwner(layout: layout)
+    guard let pipe = MpPipe(
+      session: session, receiveBufferLimit: receiveBytes, layout: layout,
+      words: owner.words, bytes: owner.bytes, paths: owner.paths)
+    else { preconditionFailure() }
+    let box = SessionBox(pipe, memoryOwner: owner)
     sessions[nextSessionOrdinal] = box
     joinDirectory.add(box)
     sessionsByKeyPair[

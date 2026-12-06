@@ -36,7 +36,7 @@ import TarwinUpdate
 public let macOSTrainReleaseArchiveEntryNames =
   trainReleaseLayoutObjectNames + [trainReleaseInventoryObjectName]
 
-/// What staging or validating a macOS transport archive established.
+/// What staging a macOS transport archive established.
 public struct MacOSReleaseArchiveReport: Equatable {
   public var release: TrainReleaseLayoutReport
   public var archiveBytes: UInt64
@@ -44,6 +44,25 @@ public struct MacOSReleaseArchiveReport: Equatable {
   public init(release: TrainReleaseLayoutReport, archiveBytes: UInt64) {
     self.release = release
     self.archiveBytes = archiveBytes
+  }
+}
+
+/// What end-to-end validation of a macOS transport archive established about
+/// the artifact itself in addition to the authenticated release it carries.
+/// `archiveDigest` is the SHA-256 of the complete byte object as that object
+/// was structurally checked and extracted, so validation evidence never needs
+/// to reopen the mutable artifact path to learn what was validated.
+public struct MacOSReleaseArchiveValidationReport: Equatable {
+  public var release: TrainReleaseLayoutReport
+  public var archiveBytes: UInt64
+  public var archiveDigest: Digest256
+
+  public init(
+    release: TrainReleaseLayoutReport, archiveBytes: UInt64, archiveDigest: Digest256
+  ) {
+    self.release = release
+    self.archiveBytes = archiveBytes
+    self.archiveDigest = archiveDigest
   }
 }
 
@@ -114,6 +133,9 @@ private struct ZipEntry: Equatable {
 
 private struct ParsedMacOSArchive {
   var entries: [ZipEntry]
+  var centralOffset: UInt64
+  var centralBytes: UInt64
+  var archiveBytes: UInt64
 }
 
 private enum ZipCopyFailure: Error {
@@ -567,19 +589,45 @@ private func parseMacOSReleaseArchive(path: String) throws -> ParsedMacOSArchive
       endData, centralOffset: centralOffset, centralBytes: centralBytes,
       entries: entries.count, zip64Offset: zip64Offset)
   else { throw malformedZip("canonical layout") }
-  return ParsedMacOSArchive(entries: entries)
+  return ParsedMacOSArchive(
+    entries: entries, centralOffset: centralOffset, centralBytes: centralBytes,
+    archiveBytes: totalBytes)
+}
+
+private func readMacOSArchiveRecord(
+  input: FileHandle, archive: String, offset: UInt64, expected: [UInt8], kind: String,
+  hash: inout SHA256
+) throws {
+  let actual: Data
+  do { actual = try readZipAt(input, offset: offset, count: expected.count) }
+  catch { throw MacOSReleaseArchiveError.unreadable(archive) }
+  guard actual.count == expected.count, actual == Data(expected) else {
+    throw MacOSReleaseArchiveError.malformedArchive(kind)
+  }
+  actual.withUnsafeBytes { hash.update($0) }
 }
 
 private func extractMacOSReleaseArchive(
   parsed: ParsedMacOSArchive, archive: String, directory: URL
-) throws {
+) throws -> Digest256 {
   do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
   catch { throw MacOSReleaseArchiveError.unwritable(directory.path) }
   guard let input = FileHandle(forReadingAtPath: archive) else {
     throw MacOSReleaseArchiveError.unreadable(archive)
   }
   defer { try? input.close() }
+  var archiveHash = SHA256()
+  var position: UInt64 = 0
   for entry in parsed.entries {
+    guard entry.localOffset == position else {
+      throw MacOSReleaseArchiveError.malformedArchive("canonical layout")
+    }
+    let localHeader = zipLocalHeader(name: entry.name, size: entry.size, crc: entry.crc)
+    try readMacOSArchiveRecord(
+      input: input, archive: archive, offset: position, expected: localHeader,
+      kind: "local entry bytes \(entry.name)", hash: &archiveHash)
+    position = entry.dataOffset
+
     let outputURL = directory.appendingPathComponent(entry.name, isDirectory: false)
     guard FileManager.default.createFile(atPath: outputURL.path, contents: nil),
       let output = try? FileHandle(forWritingTo: outputURL)
@@ -594,7 +642,10 @@ private func extractMacOSReleaseArchive(
         guard let piece = try input.read(upToCount: Int(count)), !piece.isEmpty else {
           throw ZipCopyFailure.read
         }
-        piece.withUnsafeBytes { crc.update($0) }
+        piece.withUnsafeBytes { raw in
+          crc.update(raw)
+          archiveHash.update(raw)
+        }
         try output.write(contentsOf: piece)
         remaining -= UInt64(piece.count)
       }
@@ -613,7 +664,32 @@ private func extractMacOSReleaseArchive(
     guard complete, crc.finish() == entry.crc else {
       throw MacOSReleaseArchiveError.entryChecksumMismatch(entry.name)
     }
+    guard let nextPosition = checkedZipOffset(position, adding: entry.size) else {
+      throw MacOSReleaseArchiveError.malformedArchive("overflow")
+    }
+    position = nextPosition
   }
+  guard position == parsed.centralOffset else {
+    throw MacOSReleaseArchiveError.malformedArchive("canonical layout")
+  }
+  for entry in parsed.entries {
+    let record = zipCentralHeader(entry: entry)
+    try readMacOSArchiveRecord(
+      input: input, archive: archive, offset: position, expected: record,
+      kind: "central entry bytes \(entry.name)", hash: &archiveHash)
+    position += UInt64(record.count)
+  }
+  let end = zipEndRecords(
+    centralOffset: parsed.centralOffset, centralBytes: parsed.centralBytes,
+    entryCount: UInt64(parsed.entries.count), zip64Offset: position)
+  try readMacOSArchiveRecord(
+    input: input, archive: archive, offset: position, expected: end,
+    kind: "end record bytes", hash: &archiveHash)
+  position += UInt64(end.count)
+  guard position == parsed.archiveBytes else {
+    throw MacOSReleaseArchiveError.malformedArchive("canonical layout")
+  }
+  return archiveHash.finish()
 }
 
 /// Stage the canonical macOS transport archive of a complete release layout.
@@ -656,13 +732,16 @@ func stageMacOSTrainReleaseArchive(
 @discardableResult
 public func validateMacOSTrainReleaseArchive(
   path: String, options: TrainPublicationValidationOptions
-) throws -> TrainReleaseLayoutReport {
+) throws -> MacOSReleaseArchiveValidationReport {
   let parsed = try parseMacOSReleaseArchive(path: path)
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
-  try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: extraction)
-  return try validateTrainReleaseLayout(release: extraction.path, options: options)
+  let archiveDigest = try extractMacOSReleaseArchive(
+    parsed: parsed, archive: path, directory: extraction)
+  let report = try validateTrainReleaseLayout(release: extraction.path, options: options)
+  return MacOSReleaseArchiveValidationReport(
+    release: report, archiveBytes: parsed.archiveBytes, archiveDigest: archiveDigest)
 }
 
 /// Transport validation with an already composed authority and recovery
@@ -671,15 +750,18 @@ public func validateMacOSTrainReleaseArchive(
 func validateMacOSTrainReleaseArchive(
   path: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
   authenticateRecovery: RecoveryBootSetAuthentication
-) throws -> TrainReleaseLayoutReport {
+) throws -> MacOSReleaseArchiveValidationReport {
   let parsed = try parseMacOSReleaseArchive(path: path)
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
-  try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: extraction)
-  return try validateTrainReleaseLayout(
+  let archiveDigest = try extractMacOSReleaseArchive(
+    parsed: parsed, archive: path, directory: extraction)
+  let report = try validateTrainReleaseLayout(
     release: extraction.path, authority: authority, securityFloor: securityFloor,
     authenticateRecovery: authenticateRecovery)
+  return MacOSReleaseArchiveValidationReport(
+    release: report, archiveBytes: parsed.archiveBytes, archiveDigest: archiveDigest)
 }
 
 /// Materialize a canonical macOS transport archive as its release layout.
@@ -695,7 +777,7 @@ public func materializeMacOSTrainReleaseArchive(
   let parsed = try parseMacOSReleaseArchive(path: path)
   return try materializeValidatedReleaseTree(
     output: output,
-    extract: { try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
+    extract: { _ = try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
     validate: { try validateTrainReleaseLayout(release: $0, options: options) })
 }
 
@@ -709,7 +791,7 @@ func materializeMacOSTrainReleaseArchive(
   let parsed = try parseMacOSReleaseArchive(path: path)
   return try materializeValidatedReleaseTree(
     output: output,
-    extract: { try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
+    extract: { _ = try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
     validate: {
       try validateTrainReleaseLayout(
         release: $0, authority: authority, securityFloor: securityFloor,

@@ -13,7 +13,7 @@ import TarwinUpdate
 // integrity only; installation trust remains the release layout validation
 // performed after extraction.
 
-/// What staging or validating a macOS release disk image established.
+/// What staging a macOS release disk image established.
 public struct MacOSReleaseDiskImageReport: Equatable {
   public var release: TrainReleaseLayoutReport
   public var imageBytes: UInt64
@@ -21,6 +21,25 @@ public struct MacOSReleaseDiskImageReport: Equatable {
   public init(release: TrainReleaseLayoutReport, imageBytes: UInt64) {
     self.release = release
     self.imageBytes = imageBytes
+  }
+}
+
+/// What end-to-end validation of a macOS release disk image established about
+/// the artifact itself in addition to the authenticated release it carries.
+/// `imageDigest` is produced in the same ordered media/XML/trailer pass whose
+/// bytes transport validation checked, so audit evidence never reopens the
+/// mutable image after validation to rediscover its subject.
+public struct MacOSReleaseDiskImageValidationReport: Equatable {
+  public var release: TrainReleaseLayoutReport
+  public var imageBytes: UInt64
+  public var imageDigest: Digest256
+
+  public init(
+    release: TrainReleaseLayoutReport, imageBytes: UInt64, imageDigest: Digest256
+  ) {
+    self.release = release
+    self.imageBytes = imageBytes
+    self.imageDigest = imageDigest
   }
 }
 
@@ -467,15 +486,19 @@ private func checkedMacOSDiskImageRange(
 
 private func validateMacOSUDIFContainer(
   medium: RecoveryVolumeImageFile, path: String
-) throws -> (mediaBytes: UInt64, sectorCount: UInt64, xmlLength: UInt64) {
+) throws -> (mediaBytes: UInt64, sectorCount: UInt64, xmlLength: UInt64, imageDigest: Digest256) {
   let range = try checkedMacOSDiskImageRange(medium: medium, path: path)
   var crc = MacOSDiskCRC32()
+  var imageHash = SHA256()
   var position: UInt64 = 0
   while position < range.mediaBytes {
     let amount = min(UInt64(macOSDiskCopyChunkBytes), range.mediaBytes - position)
     guard let bytes = medium.read(at: position, count: Int(amount)), UInt64(bytes.count) == amount
     else { throw MacOSReleaseDiskImageError.unreadable(path) }
-    bytes.withUnsafeBytes { crc.update($0) }
+    bytes.withUnsafeBytes { raw in
+      crc.update(raw)
+      imageHash.update(raw)
+    }
     position += amount
   }
   let mediaCRC = crc.finish()
@@ -489,6 +512,7 @@ private func validateMacOSUDIFContainer(
   guard xml == expectedXML else {
     throw MacOSReleaseDiskImageError.malformedImage("noncanonical UDIF block table")
   }
+  xml.withUnsafeBytes { imageHash.update($0) }
   let trailer = medium.read(
     at: medium.byteCount - UInt64(macOSUDIFTrailerBytes), count: macOSUDIFTrailerBytes) ?? []
   let expectedTrailer = macOSUDIFTrailer(
@@ -498,7 +522,8 @@ private func validateMacOSUDIFContainer(
   guard trailer == expectedTrailer else {
     throw MacOSReleaseDiskImageError.malformedImage("UDIF checksums or trailer")
   }
-  return range
+  trailer.withUnsafeBytes { imageHash.update($0) }
+  return (range.mediaBytes, range.sectorCount, range.xmlLength, imageHash.finish())
 }
 
 private func requireZeroMacOSDiskBytes(
@@ -688,7 +713,7 @@ func stageMacOSTrainReleaseDiskImage(
 @discardableResult
 public func validateMacOSTrainReleaseDiskImage(
   path: String, options: TrainPublicationValidationOptions
-) throws -> MacOSReleaseDiskImageReport {
+) throws -> MacOSReleaseDiskImageValidationReport {
   guard let medium = RecoveryVolumeImageFile(updatingAt: path) else {
     throw MacOSReleaseDiskImageError.unreadable(path)
   }
@@ -702,7 +727,8 @@ public func validateMacOSTrainReleaseDiskImage(
   let report = try validateTrainReleaseLayout(release: extraction.path, options: options)
   try checkMacOSDiskImageGeometry(
     medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
-  return MacOSReleaseDiskImageReport(release: report, imageBytes: medium.byteCount)
+  return MacOSReleaseDiskImageValidationReport(
+    release: report, imageBytes: medium.byteCount, imageDigest: range.imageDigest)
 }
 
 /// Disk-image validation with an already composed authority and recovery
@@ -711,7 +737,7 @@ public func validateMacOSTrainReleaseDiskImage(
 func validateMacOSTrainReleaseDiskImage(
   path: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
   authenticateRecovery: RecoveryBootSetAuthentication
-) throws -> MacOSReleaseDiskImageReport {
+) throws -> MacOSReleaseDiskImageValidationReport {
   guard let medium = RecoveryVolumeImageFile(updatingAt: path) else {
     throw MacOSReleaseDiskImageError.unreadable(path)
   }
@@ -727,7 +753,8 @@ func validateMacOSTrainReleaseDiskImage(
     authenticateRecovery: authenticateRecovery)
   try checkMacOSDiskImageGeometry(
     medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
-  return MacOSReleaseDiskImageReport(release: report, imageBytes: medium.byteCount)
+  return MacOSReleaseDiskImageValidationReport(
+    release: report, imageBytes: medium.byteCount, imageDigest: range.imageDigest)
 }
 
 /// Materialize a canonical macOS UDIF release disk image as its release

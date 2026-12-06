@@ -88,6 +88,10 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
     return withUnsafeMutableBytes(of: &storage) { scratch -> CallResult in
       guard unsafe copy(words[0], words[1], cap: 64, into: scratch, at: 0) else { return Self.error(1) }
       let category = unsafe UnsafeRawBufferPointer(rebasing: scratch[0..<Int(words[1])])
+      // Validate the kernel snapshot after copying. LibTessera checks its own
+      // input first, but the source pages remain mutable while the syscall is
+      // entered; only these bytes are race-proof wire contents.
+      guard validCopiedUTF8(category) else { return Self.error(1) }
       switch number {
       case TarwinCall.traceEnabled:
         return unsafe CallResult(first: context.categoryEnabled(category) ? 1 : 0)
@@ -99,9 +103,10 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
         guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64),
           unsafe copy(words[4], words[5], cap: 4096, into: scratch, at: 192)
         else { return Self.error(1) }
-        guard unsafe context.categoryEnabled(category) else { return CallResult() }
         let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
         let args = unsafe UnsafeRawBufferPointer(rebasing: scratch[192..<192 + Int(words[5])])
+        guard validCopiedUTF8(name) else { return Self.error(1) }
+        guard unsafe context.categoryEnabled(category) else { return CallResult() }
         if number == TarwinCall.traceBegin {
           unsafe context.recordBegin(category: category, name: name, args: args)
         } else {
@@ -110,21 +115,21 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
         return CallResult()
       case TarwinCall.traceCounter:
         guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64) else { return Self.error(1) }
+        let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
+        guard validCopiedUTF8(name) else { return Self.error(1) }
         guard unsafe context.categoryEnabled(category) else { return CallResult() }
         unsafe context.recordCounter(
-          category: category,
-          name: UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])]),
-          value: Int64(bitPattern: words[4]))
+          category: category, name: name, value: Int64(bitPattern: words[4]))
         return CallResult()
       case TarwinCall.traceFlow:
         guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64),
           let phase = unsafe UInt32(exactly: words[5]), phase <= 2
         else { return Self.error(1) }
+        let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
+        guard validCopiedUTF8(name) else { return Self.error(1) }
         guard unsafe context.categoryEnabled(category) else { return CallResult() }
         unsafe context.recordFlow(
-          category: category,
-          name: UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])]),
-          flowId: words[4], phase: phase)
+          category: category, name: name, flowId: words[4], phase: phase)
         return CallResult()
       default:
         preconditionFailure("arity table and dispatch disagree")

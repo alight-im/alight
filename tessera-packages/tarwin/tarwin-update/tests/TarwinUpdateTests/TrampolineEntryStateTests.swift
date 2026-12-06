@@ -32,6 +32,33 @@ import Testing
         sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 1 << 63))
   }
 
+  /// The architectural aarch64 host regime is exact: the baseline bits must
+  /// be present, while every inherited optional trap or vector encoding makes
+  /// the handoff non-neutral.
+  @Test func aarch64HostControlNeutralStateIsExact() {
+    let host: UInt64 = (1 << 34) | (1 << 31) | (1 << 27)
+    let vector: UInt64 = 3 << 20
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+        hcrEL2: host, cptrEL2: vector, cpacrEL1: vector))
+    for bit in [0, 3, 4, 5, 8, 26, 28, 33, 35, 63] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+          hcrEL2: host | (UInt64(1) << bit), cptrEL2: vector, cpacrEL1: vector))
+    }
+    for bit in [27, 31, 34] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+          hcrEL2: host & ~(UInt64(1) << bit), cptrEL2: vector, cpacrEL1: vector))
+    }
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+        hcrEL2: host, cptrEL2: 1 << 20, cpacrEL1: vector))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
+        hcrEL2: host, cptrEL2: vector, cpacrEL1: vector | (3 << 16)))
+  }
+
   /// Every one of the ten aarch64 PAC-key words is independently observable:
   /// one surviving nonzero word makes the whole bank non-neutral.
   @Test func aarch64PACKeyBankNeutralStateIsExact() {
@@ -69,18 +96,22 @@ import Testing
     let flags: UInt64 = 0x2
     #expect(
       SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0, cr4: architecturalCR4, rflags: flags))
-    for bit in [7, 11, 17, 20, 21, 22, 23, 24, 27] {
+        cr0: architecturalCR0, cr4: architecturalCR4, efer: 0xd00, rflags: flags))
+    for bit in [7, 11, 13, 14, 17, 20, 21, 22, 23, 24, 27] {
       #expect(
         !SoftRebootTrampolineEntryControl.x64Neutral(
-          cr0: architecturalCR0, cr4: architecturalCR4 | (UInt64(1) << bit), rflags: flags))
+          cr0: architecturalCR0, cr4: architecturalCR4 | (UInt64(1) << bit), efer: 0xd00,
+          rflags: flags))
     }
     #expect(
       !SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0 | (1 << 16), cr4: architecturalCR4, rflags: flags))
+        cr0: architecturalCR0 | (1 << 16), cr4: architecturalCR4, efer: 0xd00, rflags: flags))
     #expect(
       !SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0, cr4: architecturalCR4, rflags: flags | (1 << 18)))
+        cr0: architecturalCR0, cr4: architecturalCR4, efer: 0xd00 | (1 << 12), rflags: flags))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 18)))
   }
 
   /// rv64's unrelated environment and floating-point/vector state survive;

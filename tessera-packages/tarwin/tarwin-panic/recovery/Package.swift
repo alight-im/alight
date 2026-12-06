@@ -14,7 +14,9 @@ let package = Package(
   products: [
     .library(name: "TarwinPanicRecovery", targets: ["TarwinPanicRecovery"]),
     .library(name: "TarwinRecoveryHost", targets: ["TarwinRecoveryHost"]),
+    .library(name: "TarwinRecoveryInspect", targets: ["TarwinRecoveryInspect"]),
     .executable(name: "tarwin-recover", targets: ["tarwin-recover"]),
+    .executable(name: "tarwin-recovery-inspect", targets: ["tarwin-recovery-inspect"]),
   ],
   dependencies: [
     .package(name: "TarwinPanic", path: ".."),
@@ -45,6 +47,17 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
       ]),
+    // Host renderers for the canonical diagnostic artifacts whose formats
+    // this package owns or consumes. They are host-only evidence tools: the
+    // kernel export path remains allocation-free and does not format text.
+    .target(
+      name: "TarwinRecoveryInspect",
+      dependencies: [
+        "TarwinPanicRecovery",
+        .product(name: "TarwinPanic", package: "TarwinPanic"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
+      ]),
     .executableTarget(
       name: "tarwin-recover",
       dependencies: [
@@ -53,12 +66,15 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
       ]),
+    .executableTarget(
+      name: "tarwin-recovery-inspect",
+      dependencies: ["TarwinRecoveryInspect"]),
     // Scrubs, restores and recovers system images and exports panic records of
     // growing size and prints what each cost.
     .executableTarget(
       name: "tarwin-recovery-bench",
       dependencies: [
-        "TarwinPanicRecovery", "TarwinRecoveryHost",
+        "TarwinPanicRecovery", "TarwinRecoveryHost", "TarwinRecoveryInspect",
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TRFS", package: "trfs"),
@@ -66,7 +82,7 @@ let package = Package(
     .testTarget(
       name: "TarwinPanicRecoveryTests",
       dependencies: [
-        "TarwinPanicRecovery", "TarwinRecoveryHost", "tarwin-recover",
+        "TarwinPanicRecovery", "TarwinRecoveryHost", "TarwinRecoveryInspect", "tarwin-recover",
         .product(name: "TarwinPanic", package: "TarwinPanic"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),

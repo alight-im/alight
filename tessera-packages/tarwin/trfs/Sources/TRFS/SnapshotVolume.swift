@@ -1456,9 +1456,11 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   public func kind(of id: UInt64, in root: TrfsSnapshot) -> TrfsNodeKind? {
     inode(id, root)?.0
   }
-  /// Push every committed sector and anchor to the trusted media contract.
-  /// TRFS transactions already flush before acknowledgement; File.sync still
-  /// completes only after the device reports this terminal flush.
+  /// Push every sector and anchor to the trusted media contract. Ordinary
+  /// committed transactions already flushed before acknowledgement, so this
+  /// terminal operation is for media shared with out-of-transaction users
+  /// such as reserved extents, not for making an acknowledged file mutation
+  /// durable a second time.
   public func flush() -> Bool { io.flush() }
   /// Caller holds Write and serializes the VM range lock with publication.
   /// Check actual live mappings before shrinking, not just active I/O leases.

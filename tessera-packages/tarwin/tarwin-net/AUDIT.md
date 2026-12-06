@@ -703,12 +703,10 @@ formats all of them in those owner slices; the hosted constructor merely
 allocates the measured image in `MpPipeMemoryOwner`, so the independent
 per-mechanism store allocations are gone. Custom geometry is explicit at
 creation and a table or ring beyond it is the same protocol backpressure
-the converted mechanisms already defined. The pipe value and its hosted
-array/Set control surface remain outside the kernel profile, but no pipe
-wire state now depends on memory that grows or allocates behind the
-composition owner's back. `MpPipeLayout` itself is in the kernel-profile
-compiled set, so the measurement and slicing contract cannot regress to
-allocation even though the pipe value remains hosted.
+the converted mechanisms already defined. No pipe wire state depends on
+memory that grows or allocates behind the composition owner's back.
+`MpPipeLayout` itself is in the kernel-profile compiled set, so the
+measurement and slicing contract cannot regress to allocation.
 
 The pipe endpoint surface has since been split along the same ownership
 line. Kernel composition can append contiguous caller memory with
@@ -734,11 +732,29 @@ a split view rather than a copied payload array, and ordered emission
 appends synchronously into the fixed endpoint ring. `MpPipeReceiveHosted`
 (despite its inherited filename) is in the kernel-profile compiled set.
 
-Not converted: every other file of `Sources/TarwinNet`. The heaviest are
-the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets) and the MPTCP pipe object/lifetime
-boundary. Pipe wire-state memory is owner-supplied and the layout is
-kernel-profile-compiled through NET-130, but the pipe value still carries a
-hosted `MpPipeMemoryOwner` reference for its convenience initializer and the
-pump/worker owner graph remains outside the kernel profile. They reach
-converted code through `LegacyArrayForms.swift` and `MpPipeHosted.swift`.
+NET-131 brings the pipe object itself across the boundary. In the Embedded
+shape `MpPipe` has no hosted memory-owner field and no owner-allocating
+constructor; composition supplies memory measured by `MpPipeLayout` to the
+layout-taking initializer. The hosted compatibility constructor remains
+only outside Embedded compilation for legacy direct callers and tests.
+`NetPump` now allocates the same measured image explicitly and retains it
+in `SessionBox`, so even the hosted pump's production composition uses the
+kernel ownership shape rather than lifetime capture inside the mechanism
+value. The pipe-facing scheduler's collection write moved into
+`MpPipeHosted.swift` as an adapter; the mechanism accepts contiguous
+memory or a two-piece `TcpPayload`. That split write is atomic at
+sequence-range accounting and admission granularity, copies both pieces
+directly into the fixed send ring across its wrap, and is used by Fast
+Open adoption: an unacknowledged SYN suffix moves from the TCP flight's
+fixed storage without array materialization, while accepted prefix bytes
+append straight into the fixed readable ring. `MpPipe`,
+`MpPipeSchedulerHosted` (a fixed-memory file despite its inherited name)
+and the two send-plane write forms are in the kernel-profile compiled set.
+
+Not converted: the pump and the worker remain classes holding dictionaries
+and arrays of connections, sessions, mailboxes, endpoint objects and
+queued operations, and the other unconverted files of `Sources/TarwinNet`
+remain hosted. Pipe memory geometry and pipe protocol mechanics no longer
+belong to that remainder. The remaining conversion is therefore the
+pump/worker owner graph and retirement or externalization of hosted
+compatibility adapters, not further multipath pipe state.

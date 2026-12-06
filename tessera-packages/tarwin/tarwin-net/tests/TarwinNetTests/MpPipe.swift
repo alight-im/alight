@@ -48,6 +48,34 @@ final class MpPipeTests: XCTestCase {
     return c
   }
 
+  /// An active MP_CAPABLE Fast Open whose SYN data the SYN/ACK did not
+  /// acknowledge. Unlike `openExternal`, nothing pumps the fallback data
+  /// before the session adopts it: that ordering is exactly the composition
+  /// contract the adoption path exists to serve.
+  private func openFastOpenCandidate(_ payload: [UInt8]) -> TcpConnection? {
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    guard let synAck = tcpSegment(synAckBytes),
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500),
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        multipathKey: clientKey)
+    else { return nil }
+    let cookie = (1...16).map(UInt8.init)
+    guard c.connect(at: 0, fastOpen: .cookie(cookie), data: payload[...], emit: { _ in true }),
+      (c.input(synAck, at: 1) { _ in true }),
+      c.installScheduler()
+    else { return nil }
+    return c
+  }
+
   private func makePipe() -> MpPipe {
     MpPipe(session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
   }
@@ -56,9 +84,11 @@ final class MpPipeTests: XCTestCase {
   /// returned owner must outlive every use of the scheduler; pipe
   /// composition itself supplies the same slices directly rather than
   /// making a scheduler-sized allocation.
-  private func standaloneScheduler() -> (scheduler: MpPipeScheduler, owner: MpPipeMemoryOwner)? {
+  private func standaloneScheduler(
+    sendBytes: Int = MpPipeLayout.defaultSendBytes
+  ) -> (scheduler: MpPipeScheduler, owner: MpPipeMemoryOwner)? {
     guard let layout = MpPipeLayout(
-      receiveBytes: 1024, sendBytes: MpPipeLayout.defaultSendBytes,
+      receiveBytes: 1024, sendBytes: sendBytes,
       subflows: 1, chunks: MpPipeLayout.defaultChunks,
       events: 1, echoes: 1, receiveRuns: 1)
     else { return nil }
@@ -109,6 +139,41 @@ final class MpPipeTests: XCTestCase {
     else { return XCTFail("no dss") }
     XCTAssertEqual(dss.dataSequence, clientIdsn)
     XCTAssertEqual(dss.dataLevelLength, 50)
+  }
+
+  func testFastOpenSuffixAdoptionPublishesMappedFixedPayload() {
+    let payload: [UInt8] = [1, 2, 3]
+    guard var connection = openFastOpenCandidate(payload) else { return XCTFail("no fast-open connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.adoptFastOpen(subflow: 1, connection: &connection))
+    XCTAssertEqual(pipe.bufferedBytes, payload.count)
+
+    var segments: [TcpSegment] = []
+    XCTAssertTrue(
+      connection.pump(at: 2) { wire in
+        segments.append(tcpSegment(wire)!)
+        return true
+      })
+    guard let data = segments.first(where: { Array($0.payload) == payload })
+    else { return XCTFail("adopted fast-open suffix did not publish") }
+
+    // The first post-handshake emission may carry the final MP_CAPABLE
+    // proof or an ordinary DSS mapping, depending on option packing. Either
+    // way the data-level length must describe exactly the adopted suffix;
+    // in DSS form its position is the session's first data sequence.
+    var mapped = false
+    if let body = data.options.multipath.first(where: { $0.subtype == 0 })?.body,
+      let capable = MpCapable.decode(body)
+    {
+      mapped = capable.dataLevelLength == UInt16(payload.count)
+    }
+    if let body = data.options.multipath.first(where: { $0.subtype == 2 })?.body,
+      let dss = DssOption.decode(body, checksumNegotiated: false)
+    {
+      mapped = dss.dataSequence == clientIdsn && dss.dataLevelLength == UInt16(payload.count)
+    }
+    XCTAssertTrue(mapped)
   }
 
   func testFirstCapableDataDoesNotConsumeDataFin() {
@@ -1948,6 +2013,57 @@ final class MpPipeTests: XCTestCase {
       XCTAssertTrue(scheduler.dataAck(assignment.mapping.end))
     }
     XCTAssertEqual(scheduler.bufferedBytes, 0)
+  }
+
+  func testPipeSchedulerSplitWriteCrossesRingWrapAtomically() {
+    guard let fixture = standaloneScheduler(sendBytes: 16) else { return XCTFail("no scheduler memory") }
+    defer { withExtendedLifetime(fixture.owner) {} }
+    var scheduler = fixture.scheduler
+    XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
+
+    // Settle ten bytes so the fixed send ring's write cursor is ten bytes
+    // from its end. The split write below then crosses the ring wrap.
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 0, count: 10)[...]))
+    guard let initial = scheduler.assignment(subflow: 1, limit: 10)
+    else { return XCTFail("initial wrap-positioning write did not schedule") }
+    scheduler.chunkAcknowledged(dsn: initial.mapping.dsn, subflow: 1)
+    XCTAssertTrue(scheduler.dataAck(initial.mapping.end))
+    XCTAssertEqual(scheduler.bufferedBytes, 0)
+
+    let first: [UInt8] = [1, 2, 3, 4]
+    let second: [UInt8] = [5, 6, 7, 8]
+    first.withUnsafeBytes { firstBytes in
+      second.withUnsafeBytes { secondBytes in
+        XCTAssertTrue(scheduler.write(TcpPayload(PacketBytes(firstBytes), PacketBytes(secondBytes))))
+      }
+    }
+    XCTAssertEqual(scheduler.bufferedBytes, 8)
+
+    guard let across = scheduler.assignment(subflow: 1, limit: 8)
+    else { return XCTFail("split write did not schedule") }
+    XCTAssertEqual(across.payload.count, 6)
+    var acrossBytes: [UInt8] = []
+    for index in 0..<across.payload.count { acrossBytes.append(across.payload[index]) }
+    XCTAssertEqual(acrossBytes, [1, 2, 3, 4, 5, 6])
+
+    guard let tail = scheduler.assignment(subflow: 1, limit: 8)
+    else { return XCTFail("wrapped split tail did not schedule") }
+    XCTAssertEqual(tail.payload.count, 2)
+    XCTAssertEqual(tail.payload[0], 7)
+    XCTAssertEqual(tail.payload[1], 8)
+
+    // Admission is still all-or-none for a split logical write: capacity
+    // refusal changes neither the occupied bytes nor the schedulable tail.
+    let occupied = scheduler.bufferedBytes
+    let extraFirst: [UInt8] = [9, 9, 9, 9, 9]
+    let extraSecond: [UInt8] = [9, 9, 9, 9]
+    extraFirst.withUnsafeBytes { firstBytes in
+      extraSecond.withUnsafeBytes { secondBytes in
+        XCTAssertFalse(scheduler.write(TcpPayload(PacketBytes(firstBytes), PacketBytes(secondBytes))))
+      }
+    }
+    XCTAssertEqual(scheduler.bufferedBytes, occupied)
+    XCTAssertNil(scheduler.assignment(subflow: 1, limit: 8))
   }
 
   func testPipeSchedulerRollbackReusesUnsentTail() {

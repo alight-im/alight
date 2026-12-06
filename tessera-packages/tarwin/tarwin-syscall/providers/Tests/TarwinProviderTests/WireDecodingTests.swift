@@ -15,6 +15,30 @@ final class WireDecodingTests: XCTestCase {
     }
   }
 
+  func testCopiedUTF8ValidationAcceptsScalarsAndRejectsMalformedEncodings() {
+    for bytes in [
+      [UInt8](),
+      Array("plain ascii".utf8),
+      Array("héllo".utf8),
+      Array("τessera".utf8),
+      Array("􀀀 boundary".utf8),
+    ] {
+      bytes.withUnsafeBufferPointer { XCTAssertTrue(validCopiedUTF8(UnsafeRawBufferPointer($0))) }
+    }
+    for bytes in [
+      [UInt8(0x80)],
+      [UInt8(0xc0), 0x80],  // overlong NUL
+      [UInt8(0xc2)],
+      [UInt8(0xe0), 0x80, 0x80],  // overlong three-byte form
+      [UInt8(0xed), 0xa0, 0x80],  // UTF-16 surrogate half
+      [UInt8(0xf4), 0x90, 0x80, 0x80],  // above U+10FFFF
+      [UInt8(0xf5), 0x80, 0x80, 0x80],
+      [UInt8(0x61), 0xe2, 0x28, 0xa1],
+    ] {
+      bytes.withUnsafeBufferPointer { XCTAssertFalse(validCopiedUTF8(UnsafeRawBufferPointer($0))) }
+    }
+  }
+
   func testStartupEntryValidationAtFullCapAndReservedBoundaries() {
     func putTag(_ tag: UInt32, _ bytes: inout [UInt8], _ index: Int) {
       let at = index * 16

@@ -40,6 +40,53 @@ func copyTailWordsThroughBytes(
   return true
 }
 
+/// Validate UTF-8 in memory the kernel has already copied. The check runs at
+/// the syscall boundary rather than trusting LibTessera's earlier validation:
+/// another user thread may mutate the source bytes between that validation and
+/// the kernel's copy, so only this immutable snapshot can prove the record's
+/// encoding. The validator accepts exactly RFC 3629 UTF-8: no overlong forms,
+/// no UTF-16 surrogate halves and no scalar above U+10FFFF.
+// Invariant: `index` is advanced only by the width whose continuation bytes
+// were first proved in range, so every byte read lies inside `bytes`.
+func validCopiedUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  var index = 0
+  while index < bytes.count {
+    let first = unsafe bytes[index]
+    if first < 0x80 {
+      index += 1
+      continue
+    }
+    let width: Int
+    var scalar: UInt32
+    var minimum: UInt32
+    if first & 0xe0 == 0xc0 {
+      width = 2
+      scalar = UInt32(first & 0x1f)
+      minimum = 0x80
+    } else if first & 0xf0 == 0xe0 {
+      width = 3
+      scalar = UInt32(first & 0x0f)
+      minimum = 0x800
+    } else if first & 0xf8 == 0xf0 {
+      width = 4
+      scalar = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    } else {
+      return false
+    }
+    guard index + width <= bytes.count else { return false }
+    for offset in 1..<width {
+      let continuation = unsafe bytes[index + offset]
+      guard continuation & 0xc0 == 0x80 else { return false }
+      scalar = scalar << 6 | UInt32(continuation & 0x3f)
+    }
+    guard scalar >= minimum, scalar <= 0x10ffff, !(scalar >= 0xd800 && scalar <= 0xdfff)
+    else { return false }
+    index += width
+  }
+  return true
+}
+
 /// Validate the tags of a copied parent-supplied StartupEntry list. Tags 1
 /// and 2 are minted only by the Launcher, 15...4095 are reserved for Tessera,
 /// and zero is not a StartupTag. Validation intentionally does not resolve

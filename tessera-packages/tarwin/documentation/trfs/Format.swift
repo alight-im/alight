@@ -31,6 +31,10 @@ enum TrfsFormatGuide {
         A forced-unit-access anchor write is both write and flush where the device honestly states that operation. Otherwise the anchor is written and then flushed. Failure or uncertainty fences the writer until remount. A pre-publication crash can leak unreachable sectors; a post-publication crash cannot expose half of the transaction when the device honors flush. TRFS does not rely on 4 KiB sector atomicity.
         """#)
 
+        DocText(#"""
+        This ordering also defines `File.sync` on TRFS. Once a mutation call has returned, its data and metadata are already beneath a durable anchor; the volume has no transaction-scoped writeback left to commit. Sync therefore performs no second media flush. Kernel memory-object writeback is settled into ordinary transactions before sync is acknowledged, while reserved extents remain outside file durability because they are boot-scoped mutable media rather than file contents.
+        """#)
+
         DocText("Records").docHeading(1).tocID("records")
 
         DocText(#"""
