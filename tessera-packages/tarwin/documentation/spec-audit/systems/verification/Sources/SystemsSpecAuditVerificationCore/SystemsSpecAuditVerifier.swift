@@ -1,6 +1,6 @@
 import Foundation
 
-/// Executable fidelity checker for the systems specification-audit conversion.
+/// Fidelity checker core for the systems specification-audit conversion.
 ///
 /// This is the reference implementation of the ledger check, node-boundary
 /// check, list-structure scan, node-provenance scan, provenance and
@@ -9,7 +9,10 @@ import Foundation
 /// in `SystemsSpecAuditConversionVerification.swift`. It preserves
 /// the exact transformation contract of the original conversion checker while
 /// following the repository rule that tools are Swift packages.
-struct SystemsSpecAuditVerifier {
+public struct SystemsSpecAuditVerifier {
+  /// Create a verifier with no accumulated failures.
+  public init() {}
+
   static let sectionFiles: [Int: String] = [
     19: "Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift",
     20: "Section20StorageAudit.swift",
@@ -77,11 +80,118 @@ struct SystemsSpecAuditVerifier {
 
   mutating func fail(_ check: String, _ message: String) {
     failures.append(Failure(check: check, message: message))
-    print("FAIL [\(check)] \(message)")
   }
 
   func continuationIndent(_ level: Int) -> Int {
     level * 2 + 2
+  }
+
+  /// Derive the canonical lowercase DocKit path for a section title. ASCII
+  /// alphanumerics are retained and every other character is a collapsed word
+  /// separator, matching the shard's audited route names.
+  func canonicalDocPath(sectionNumber: Int, titlePart: String) -> String {
+    var slug = ""
+    var separatorPending = false
+    for scalar in titlePart.lowercased().unicodeScalars {
+      if isASCIIAlphanumericScalar(scalar) {
+        if separatorPending, !slug.isEmpty {
+          slug.append("-")
+        }
+        separatorPending = false
+        slug.append(Character(scalar))
+      } else {
+        separatorPending = true
+      }
+    }
+    return "tarwin/spec-audit/systems/\(sectionNumber)-\(slug)"
+  }
+
+  func isASCIIAlphanumericScalar(_ scalar: UnicodeScalar) -> Bool {
+    (scalar.value >= 48 && scalar.value <= 57)
+      || (scalar.value >= 97 && scalar.value <= 122)
+  }
+
+  /// Extract the shard index's machine-readable status-to-section census.
+  mutating func extractStatusSectionCensus(_ text: String) -> [String: [Int]] {
+    var census: [String: [Int]] = [:]
+    let matches = allMatches(
+      pattern: ##"docAttribute\("audit-([a-z]+)-sections", "([0-9,]*)"\)"##,
+      in: text
+    )
+    for match in matches {
+      let status = capture(match, 1, in: text)
+      let list = capture(match, 2, in: text)
+      if census[status] != nil {
+        fail("shard-index", "duplicate audit-\(status)-sections census attribute")
+        continue
+      }
+      var sections: [Int] = []
+      var malformed = false
+      for part in list.split(separator: ",", omittingEmptySubsequences: false) {
+        guard let section = Int(part) else {
+          malformed = true
+          break
+        }
+        sections.append(section)
+      }
+      if malformed || sections.isEmpty {
+        fail("shard-index", "malformed audit-\(status)-sections census \(debug(list))")
+        continue
+      }
+      census[status] = sections
+    }
+    return census
+  }
+
+  func statusSectionCensus(
+    pageMetadata: [Int: (title: String?, docPath: String?, status: String?)]
+  ) -> [String: [Int]] {
+    var census: [String: [Int]] = [:]
+    for (number, metadata) in pageMetadata.sorted(by: { $0.key < $1.key }) {
+      guard let status = metadata.status else { continue }
+      census[status.lowercased(), default: []].append(number)
+    }
+    return census
+  }
+
+  /// Render the visible shard-index status summary implied by a census. The
+  /// verifier compares this whole sentence so the prose cannot drift from the
+  /// machine-readable metadata while both remain easy to audit.
+  func expectedStatusSummary(_ census: [String: [Int]]) -> String? {
+    guard let mechanism = census["mechanism"],
+          let partial = census["partial"],
+          let gap = census["gap"] else { return nil }
+    return "In this conversion the systems ledger has "
+      + "\(englishNumber(mechanism.count)) Mechanism \(sectionNoun(mechanism.count)) (\(sectionList(mechanism))), "
+      + "\(englishNumber(partial.count)) Partial \(sectionNoun(partial.count)) and "
+      + "\(englishNumber(gap.count)) Gap \(sectionNoun(gap.count)) (\(sectionList(gap)))."
+  }
+
+  func englishNumber(_ value: Int) -> String {
+    let words = [
+      "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+      "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+    ]
+    guard value >= 0, value < words.count else { return String(value) }
+    return words[value]
+  }
+
+  func sectionNoun(_ count: Int) -> String {
+    count == 1 ? "section" : "sections"
+  }
+
+  func sectionList(_ sections: [Int]) -> String {
+    let names = sections.map { "§\($0)" }
+    switch names.count {
+    case 0:
+      return ""
+    case 1:
+      return names[0]
+    case 2:
+      return "\(names[0]) and \(names[1])"
+    default:
+      return names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
+    }
   }
 
   mutating func stripContinuation(_ line: String, level: Int) -> String {
@@ -423,14 +533,19 @@ struct SystemsSpecAuditVerifier {
       }
     }
 
-    // Provenance scan: span metadata, source digest, page title, status node
-    // and documentation comment.
+    // Provenance scan: visible and metadata source paths and spans, source
+    // digest, canonical page path, page title, status node and documentation
+    // comment.
+    let sourcePath = "tessera-packages/tarwin/docs/spec-audit.md"
     let visibleSpan = "\(start)–\(end)"
-    if !text.contains("lines \(visibleSpan)") {
-      fail("provenance", "§\(number): visible source span lines \(visibleSpan) missing")
+    if !text.contains("Source span: `\(sourcePath)` lines \(visibleSpan)") {
+      fail("provenance", "§\(number): visible source path and span \(sourcePath) lines \(visibleSpan) missing")
     }
-    if !text.contains("\"audit-source-lines\", \"\(start)-\(end)\"") {
-      fail("provenance", "§\(number): audit-source-lines metadata \(start)-\(end) missing")
+    if text.occurrences(of: "\"audit-source-path\", \"\(sourcePath)\"") != 1 {
+      fail("provenance", "§\(number): audit-source-path metadata \(sourcePath) count != 1")
+    }
+    if text.occurrences(of: "\"audit-source-lines\", \"\(start)-\(end)\"") != 1 {
+      fail("provenance", "§\(number): audit-source-lines metadata \(start)-\(end) count != 1")
     }
 
     let digest = sourceSpanDigest(markdownLines: markdownLines, start: start, end: end)
@@ -454,11 +569,19 @@ struct SystemsSpecAuditVerifier {
     let titlePart = capture(headingMatch, 1, in: heading)
     let status = capture(headingMatch, 2, in: heading)
     let wantedTitle = "§\(number) \(titlePart) — \(status)"
+    let wantedDocPath = canonicalDocPath(sectionNumber: number, titlePart: titlePart)
     let pageMatch = firstMatch(pattern: ##"@DocPage\(title: "([^"]+)", path: "([^"]+)"\)"##, in: text)
     if pageMatch == nil {
       fail("provenance", "§\(number): no @DocPage attribute found")
-    } else if let pageMatch, capture(pageMatch, 1, in: text) != wantedTitle {
-      fail("provenance", "§\(number): page title \(debug(capture(pageMatch, 1, in: text))) != \(debug(wantedTitle))")
+    } else if let pageMatch {
+      let actualTitle = capture(pageMatch, 1, in: text)
+      if actualTitle != wantedTitle {
+        fail("provenance", "§\(number): page title \(debug(actualTitle)) != \(debug(wantedTitle))")
+      }
+      let actualDocPath = capture(pageMatch, 2, in: text)
+      if actualDocPath != wantedDocPath {
+        fail("provenance", "§\(number): DocKit path \(debug(actualDocPath)) != canonical \(debug(wantedDocPath))")
+      }
     }
 
     let statusMatch = firstMatch(
@@ -628,7 +751,8 @@ struct SystemsSpecAuditVerifier {
     isASCIILetter(byte) || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
   }
 
-  mutating func run(arguments: [String]) -> Int {
+  /// Run all shard checks and return the process-style exit code.
+  public mutating func run(arguments: [String]) -> Int {
     let parsed = parseArguments(arguments)
     guard let repository = parsed.repository else {
       if let error = parsed.error {
@@ -703,6 +827,9 @@ struct SystemsSpecAuditVerifier {
       let flatCensus = checkFlatNodeCensus(shardDirectory: shardDirectory)
 
       if !failures.isEmpty {
+        for failure in failures {
+          print("FAIL [\(failure.check)] \(failure.message)")
+        }
         print("\n\(failures.count) check failure(s)")
         return 1
       }
@@ -741,6 +868,25 @@ struct SystemsSpecAuditVerifier {
         fail("shard-index", "§\(number): index visible link text \(debug(wantedLinkText)) count != 1")
       }
     }
+
+    let documentedCensus = extractStatusSectionCensus(indexText)
+    let actualCensus = statusSectionCensus(pageMetadata: pageMetadata)
+    if documentedCensus != actualCensus {
+      fail(
+        "shard-index",
+        "status section census \(describeStatusCensus(documentedCensus)) != actual \(describeStatusCensus(actualCensus))"
+      )
+    }
+    if let expectedSummary = expectedStatusSummary(actualCensus), !indexText.contains(expectedSummary) {
+      fail("shard-index", "visible status summary does not match actual section census")
+    }
+  }
+
+  func describeStatusCensus(_ census: [String: [Int]]) -> String {
+    census.keys.sorted().map { status in
+      let sections = (census[status] ?? []).map { String($0) }.joined(separator: ",")
+      return "\(status): \(sections)"
+    }.joined(separator: "; ")
   }
 
   mutating func checkListCensuses(

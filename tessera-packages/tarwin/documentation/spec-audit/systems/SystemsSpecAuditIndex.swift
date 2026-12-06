@@ -29,6 +29,9 @@ enum SystemsSpecAuditIndex {
         DocText(#"""
         In this conversion the systems ledger has three Mechanism sections (§26, §29 and §33), thirteen Partial sections and one Gap section (§34). A Mechanism status is not release acceptance: it means the section's rules exist as package code with host tests, while no linked kernel runs them on a target.
         """#)
+            .docAttribute("audit-mechanism-sections", "26,29,33")
+            .docAttribute("audit-partial-sections", "19,20,21,22,23,24,25,27,28,30,31,32,35")
+            .docAttribute("audit-gap-sections", "34")
 
         DocText(#"""
         Within each page every source bullet starts a `DocMarkdown` payload node in source scan order. Top-level audit entries have zero-based audit level `0` and typed DocKit list level `1`; first-level and second-level nested rows use audit levels `1` and `2` with typed list levels `2` and `3`. When a parent bullet resumes after nested rows, that resumed continuation block is a separate unlisted markdown node carrying `audit-continuation-level` metadata, so its parent relationship remains structural evidence without being misread as a new list item or normalised away as whitespace. Every one-based `audit-node-index` follows that source scan order and every `audit-node-source-lines` span points back to the bounding rolling-ledger lines, including continuation blocks. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.

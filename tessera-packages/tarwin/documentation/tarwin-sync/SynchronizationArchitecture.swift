@@ -59,7 +59,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, barrier, latch and resettable event. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion, permanent completion and signal transfer cannot be revoked by a losing cancellation edge.
+        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, fixed-party and dynamically registered phase barriers, latch, resettable event and dynamically counted work group. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion, permanent completion and signal transfer cannot be revoked by a losing cancellation edge.
         """#)
 
         DocText(#"""
@@ -79,7 +79,15 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        `KernelPhaser` is the dynamically registered generational rendezvous. Exact fixed registration capabilities, rather than bare thread identifiers, define the bounded parties of each phase. Registration joins the generation collecting arrivals; duplicate arrival in that generation is refused, and deregistration retires the party from future accounting. Retirement completes the generation immediately when the reduced denominator has already been reached, while an already committed arrival remains counted as the exact arrive-and-leave edge. Winning cancellation retracts both the numerator contribution and the same live registration's duplicate mark, so an explicit retry is possible without letting a predecessor ticket affect its replacement. Waiter capacity is proved at initialization for one fewer than the maximum registration population, so valid admission cannot dynamically exhaust storage. Phasers have no single dependency owner and no priority-inheritance edge.
+        """#)
+
+        DocText(#"""
         `KernelLatch` is the one-use countdown fan-in. Count-down events are producer evidence rather than thread ownership; the final event permanently opens the latch and releases the committed FIFO batch in the same gate edge, while later waits complete immediately. Cancellation of a waiter never restores producer count. Like semaphores and barriers, latches have no single dependency owner and no priority-inheritance edge.
+        """#)
+
+        DocText(#"""
+        `KernelWorkGroup` is the reusable dynamically counted fan-in. Its active count may rise and fall as bounded machine work is admitted and completed; the meaningful edge is complete drainage to zero. The final completion releases every committed waiter in FIFO order inside the same gate edge, and a later addition begins a new activity epoch over the same fixed storage. Addition overflow and completion underflow validate complete batches before mutation. Cancellation retracts only the spectator wait and never fabricates work or erases a zero transition that already won.
         """#)
 
         DocText(#"""

@@ -1,0 +1,592 @@
+import TarwinSync
+
+/// Caller-pinned registration and generation state of one dynamic phase
+/// barrier. Every word is exact synchronization state protected by the
+/// primitive's outer gate, never a racy statistical sample.
+public struct KernelPhaserState {
+  fileprivate var generation: UInt64 = 0
+  fileprivate var registered: UInt64 = 0
+  fileprivate var arrived: UInt64 = 0
+  fileprivate var partyFreeHead = -1
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// Fixed registration record of one dynamic-phase participant. A registration
+/// is the capability by which a bounded machine party — a CPU, device subtree,
+/// task group or other fixed owner — participates in successive generations.
+public struct KernelPhaserParty {
+  fileprivate var active = false
+  fileprivate var serial: UInt64 = 0
+  fileprivate var nextFree = -1
+  fileprivate var arrivedGeneration: UInt64 = .max
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// Exact capability for one live dynamic-phase registration. The slot is
+/// stable diagnostic evidence; the serial is the validity edge. Retirement
+/// invalidates every copy and reuse of the fixed slot gives its replacement a
+/// new serial.
+public struct PhaserRegistration: Equatable, Sendable {
+  /// Fixed registration record occupied by this use.
+  public let slot: Int
+  fileprivate let serial: UInt64
+
+  @_semantics("tarwin.context.any")
+  fileprivate init(slot: Int, serial: UInt64) {
+    self.slot = slot
+    self.serial = serial
+  }
+}
+
+/// Result of dynamic-phase registration.
+public enum PhaserRegisterResult: Equatable, Sendable {
+  /// One fixed registration record is now live in the generation that was
+  /// collecting arrivals at the registration edge.
+  case registered(PhaserRegistration)
+  /// Every caller-pinned registration record is live.
+  case full
+  /// A fixed registration serial reached the end of its exact number space.
+  case serialExhausted
+}
+
+/// Result of removing one registration from phase accounting.
+public enum PhaserDeregisterResult: Equatable, Sendable {
+  /// The registration was retired. If it had already arrived, that committed
+  /// arrival remains part of the current generation's numerator.
+  case deregistered
+  /// Retirement reduced the denominator enough to complete the named
+  /// generation; `releases` queued arrivals released in FIFO order.
+  case completed(generation: UInt64, releases: UInt32)
+  /// The registration was stale, already retired or malformed.
+  case invalid
+}
+
+/// One committed non-final dynamic-phase arrival.
+public struct PhaserTicket: Equatable, Sendable {
+  /// Fixed waiter slot occupied by this use.
+  public let slot: Int
+  /// Generation in which this arrival was committed.
+  public let generation: UInt64
+  /// Exact wait-queue ticket carried inside the module to the scheduler
+  /// boundary. It is deliberately not public: cancelling directly against the
+  /// embedded queue would bypass generation/count accounting.
+  let wait: WaitTicket
+  /// Registration capability whose committed arrival this ticket represents.
+  /// It is internal for the same reason as `wait`: cancellation must pass
+  /// through generation accounting rather than the embedded queue directly.
+  let registration: PhaserRegistration
+
+  @_semantics("tarwin.context.any")
+  fileprivate init(
+    generation: UInt64,
+    registration: PhaserRegistration,
+    wait: WaitTicket
+  ) {
+    self.slot = wait.slot
+    self.generation = generation
+    self.wait = wait
+    self.registration = registration
+  }
+}
+
+/// Result of one nonblocking dynamic-phase arrival.
+public enum PhaserArriveResult: Equatable, Sendable {
+  /// This arrival completed the named generation and published FIFO release
+  /// evidence for `releases` already queued participants.
+  case completed(generation: UInt64, releases: UInt32)
+  /// The arrival is committed and occupies fixed FIFO storage until its
+  /// generation completes or timeout/cancellation retracts it.
+  case queued(PhaserTicket)
+  /// This exact registration already contributed to the generation; the
+  /// duplicate was not counted and no storage changed.
+  case alreadyArrived
+  /// Fixed waiter storage was exhausted despite the initialized capacity
+  /// invariant. This is fail-closed corruption evidence, not dynamic capacity.
+  case full
+  /// The registration was stale or retired, or the thread identifier was zero.
+  case invalid
+}
+
+/// Gate-consistent diagnostic snapshot of one dynamic phase barrier.
+public struct KernelPhaserSnapshot: Equatable, Sendable {
+  public let generation: UInt64
+  public let registered: UInt64
+  public let arrived: UInt64
+  public let queued: Int
+  public let capacity: Int
+
+  @_semantics("tarwin.context.any")
+  public init(
+    generation: UInt64,
+    registered: UInt64,
+    arrived: UInt64,
+    queued: Int,
+    capacity: Int
+  ) {
+    self.generation = generation
+    self.registered = registered
+    self.arrived = arrived
+    self.queued = queued
+    self.capacity = capacity
+  }
+}
+
+/// Completion of a blocking dynamic-phase arrival.
+public enum BlockingPhaserEnd: Equatable, Sendable {
+  /// The caller's generation completed. This includes the final arrival and
+  /// the race in which timeout or cancellation resumed a queued participant
+  /// after completion had already released it.
+  case released
+  /// The deadline won before generation completion and retracted the arrival.
+  case timeout
+  /// Cancellation won before generation completion and retracted the arrival.
+  case cancelled
+  /// The registration already contributed to the generation.
+  case alreadyArrived
+  /// Defensive corruption evidence for impossible waiter-storage exhaustion.
+  case full
+  /// The registration or thread identifier was not valid for admission.
+  case invalid
+}
+
+/// Fixed-storage phase barrier with dynamic registration.
+///
+/// `KernelBarrier` expresses a rendezvous whose party count never changes.
+/// Kernel machine composition also needs the generational form in which CPUs,
+/// devices, tasks or memory owners enter and leave a repeating rendezvous:
+/// hot-plug publication, device-tree preparation, update quiescence and
+/// multiprocessor maintenance have bounded owner tables whose membership is
+/// exact but not constant. `KernelPhaser` provides that form without
+/// allocation.
+///
+/// Each live registration is expected to arrive at most once in the current
+/// generation. Registration joins the generation then collecting arrivals.
+/// Deregistration retires the registration from future accounting and, when
+/// the reduced denominator has already been reached by committed arrivals,
+/// completes that generation immediately. A party that has already arrived may
+/// also deregister: its arrival remains counted, which is the exact
+/// arrive-and-leave edge. Duplicate arrival in one generation is refused
+/// rather than silently inflating the numerator.
+///
+/// Non-final arrivals occupy intrusive FIFO waiter slots. The arrival that
+/// reaches the denominator never queues: it atomically resets the count,
+/// advances the generation and publishes release evidence for every queued
+/// participant in arrival order. Waiter capacity is proved at initialization
+/// to cover one fewer than the maximum registration count, so valid admission
+/// cannot dynamically run out of storage; `.full` is corruption evidence.
+///
+/// Cancellation retracts an arrival only while that exact wait ticket is still
+/// queued. Retraction decrements the committed count, so a participant whose
+/// timeout wins no longer contributes; when the same live registration remains
+/// present its duplicate-arrival mark is retracted too, allowing an explicit
+/// retry of the generation. If cancellation fails for a ticket the scheduler
+/// knows was live, generation completion had already won and the blocking
+/// adapter reports release.
+///
+/// A phaser has no owner and no priority-inheritance edge. Missing
+/// participants are a dynamic set rather than one executable owner, and the
+/// completing participant does not own the threads it releases. Scheduler
+/// policy for a rendezvous dependency belongs outside this primitive.
+///
+/// All registration and waiter storage is caller-pinned. Interrupt-safe forms
+/// mask exactly the outer generation gate. Because the embedded wait queue is
+/// private, that mask covers registration accounting, admission, generation
+/// completion, wake publication and cancellation as one serialized edge.
+public struct KernelPhaser: ~Copyable {
+  private let gate = KernelSpinLock(class: .phaserState)
+  private let state: AdvancedPinnedCell<KernelPhaserState>
+  private let parties: AdvancedPinnedSlab<KernelPhaserParty>
+  private let queue: KernelWaitQueue
+
+  /// Create a dynamic phase barrier over caller-pinned state, a nonempty
+  /// caller-pinned registration table and one empty fixed-storage wait queue.
+  /// Consumption is part of the contract: after adoption the queue is private
+  /// to the phaser and cannot be used independently.
+  ///
+  /// The wait queue must have capacity for `parties.count - 1` simultaneous
+  /// waiters, the largest possible non-final arrival population when every
+  /// registration record is live. Larger waiter storage is accepted; exact
+  /// storage is the intended shape.
+  // Invariant: The caller's promise, taken once (see the type's comment):
+  // the state and party storage is initialized, pinned and reached only
+  // through this value for as long as it exists.
+  @_semantics("tarwin.context.any")
+  public init?(
+    state: UnsafeMutablePointer<KernelPhaserState>,
+    parties: UnsafeMutableBufferPointer<KernelPhaserParty>,
+    queue: consuming KernelWaitQueue
+  ) {
+    guard let parties = unsafe AdvancedPinnedSlab(parties),
+      queue.capacity() >= parties.count - 1
+    else { return nil }
+    let state = unsafe AdvancedPinnedCell(state)
+    state.pointee = KernelPhaserState()
+    state.pointee.partyFreeHead = 0
+    for index in parties.indices {
+      parties[index] = KernelPhaserParty()
+      parties[index].nextFree = index + 1 == parties.count ? -1 : index + 1
+    }
+    self.state = state
+    self.parties = parties
+    self.queue = consume queue
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func validRegistration(_ registration: PhaserRegistration) -> Bool {
+    parties.indices.contains(registration.slot)
+      && parties[registration.slot].active
+      && parties[registration.slot].serial == registration.serial
+  }
+
+  // Caller holds the outer generation gate. Completion inside that gate makes
+  // count reset, release publication and successor admission one edge.
+  @_semantics("tarwin.context.any")
+  private borrowing func completeCritical(
+    release: (WaitWake) -> Void
+  ) -> (generation: UInt64, releases: UInt32) {
+    let completed = state.pointee.generation
+    state.pointee.arrived = 0
+    state.pointee.generation &+= 1
+    let releases = queue.wake(count: .max, ready: release)
+    return (completed, releases)
+  }
+
+  // Caller holds the outer generation gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func registerCritical() -> PhaserRegisterResult {
+    let slot = state.pointee.partyFreeHead
+    guard slot != -1 else { return .full }
+    guard parties[slot].serial != .max else { return .serialExhausted }
+    state.pointee.partyFreeHead = parties[slot].nextFree
+    parties[slot].serial &+= 1
+    parties[slot].active = true
+    parties[slot].nextFree = -1
+    parties[slot].arrivedGeneration = .max
+    state.pointee.registered &+= 1
+    return .registered(PhaserRegistration(slot: slot, serial: parties[slot].serial))
+  }
+
+  /// Register one additional party in the generation currently collecting
+  /// arrivals. Registration itself never completes that generation because the
+  /// new party has not arrived.
+  @_semantics("tarwin.context.any")
+  public borrowing func register() -> PhaserRegisterResult {
+    gate.lock()
+    let result = registerCritical()
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `register`, masking the complete fixed-table
+  /// admission edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func registerInterrupts(
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> PhaserRegisterResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = registerCritical()
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the outer generation gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func deregisterCritical(
+    _ registration: PhaserRegistration,
+    release: (WaitWake) -> Void
+  ) -> PhaserDeregisterResult {
+    guard validRegistration(registration) else { return .invalid }
+    parties[registration.slot].active = false
+    parties[registration.slot].nextFree = state.pointee.partyFreeHead
+    state.pointee.partyFreeHead = registration.slot
+    state.pointee.registered &-= 1
+
+    if state.pointee.arrived >= state.pointee.registered {
+      let completion = completeCritical(release: release)
+      return .completed(generation: completion.generation, releases: completion.releases)
+    }
+    return .deregistered
+  }
+
+  /// Retire one live registration. If it had not arrived, the current
+  /// generation's denominator decreases. If it had arrived, that committed
+  /// numerator remains counted; in both cases the generation completes when
+  /// every remaining registration has arrived. `release` receives frozen FIFO
+  /// evidence inside the gate and must be bounded fixed work.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregister(
+    _ registration: PhaserRegistration,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserDeregisterResult {
+    gate.lock()
+    let result = deregisterCritical(registration, release: release)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `deregister`. Retirement, denominator reduction,
+  /// completion, reset and the complete FIFO release batch are one masked edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterInterrupts(
+    _ registration: PhaserRegistration,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserDeregisterResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = deregisterCritical(registration, release: release)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the outer generation gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func arriveCritical(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    release: (WaitWake) -> Void
+  ) -> PhaserArriveResult {
+    guard thread != 0, validRegistration(registration) else { return .invalid }
+    let generation = state.pointee.generation
+    guard parties[registration.slot].arrivedGeneration != generation else {
+      return .alreadyArrived
+    }
+
+    let nextCount = state.pointee.arrived + 1
+    if nextCount == state.pointee.registered {
+      parties[registration.slot].arrivedGeneration = generation
+      let completion = completeCritical(release: release)
+      return .completed(generation: completion.generation, releases: completion.releases)
+    }
+
+    guard let ticket = queue.prepare(thread: thread, context: context) else {
+      return .full
+    }
+    parties[registration.slot].arrivedGeneration = generation
+    state.pointee.arrived = nextCount
+    return .queued(PhaserTicket(
+      generation: generation, registration: registration, wait: ticket))
+  }
+
+  /// Commit one arrival for a live registration. `.queued` is the exact ticket
+  /// a scheduler parks; `.completed` means this caller released the generation
+  /// and continues immediately. A registration can contribute at most once per
+  /// generation and may arrive in its successor after completion.
+  @_semantics("tarwin.context.any")
+  public borrowing func arrive(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserArriveResult {
+    gate.lock()
+    let result = arriveCritical(
+      registration, thread: thread, context: context, release: release)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `arrive`. Validation, duplicate suppression,
+  /// admission, generation completion, reset and FIFO release publication are
+  /// one masked edge. The scheduler transition represented by each release
+  /// remains outside this primitive even though its evidence is published here.
+  @_semantics("tarwin.context.any")
+  public borrowing func arriveInterrupts(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserArriveResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = arriveCritical(
+      registration, thread: thread, context: context, release: release)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the outer generation gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func cancelCritical(_ ticket: PhaserTicket) -> Bool {
+    guard queue.cancel(ticket.wait) else { return false }
+    state.pointee.arrived -= 1
+    // Retraction makes the contribution as absent as if admission had never
+    // completed. When the same live registration is still present, clear its
+    // duplicate-arrival mark so the participant can retry this generation.
+    // A replacement registration carries a new serial and is deliberately not
+    // affected by cancellation of its predecessor's still-queued contribution.
+    if validRegistration(ticket.registration),
+      parties[ticket.registration.slot].arrivedGeneration == ticket.generation
+    {
+      parties[ticket.registration.slot].arrivedGeneration = .max
+    }
+    return true
+  }
+
+  /// Retract one still-queued arrival. True means timeout or cancellation won
+  /// before generation completion and the arrival no longer counts. False
+  /// means the ticket is stale or generation completion had already won; for a
+  /// ticket known to be live, the blocking adapter treats false as release.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancel(_ ticket: PhaserTicket) -> Bool {
+    gate.lock()
+    let removed = cancelCritical(ticket)
+    gate.unlock()
+    return removed
+  }
+
+  /// Interrupt-safe form of `cancel`. Ticket-generation validation, count
+  /// retraction and queue-list surgery occur in the same masked edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancelInterrupts(
+    _ ticket: PhaserTicket,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> Bool {
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let removed = cancelCritical(ticket)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return removed
+  }
+
+  // Caller holds the outer generation gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func snapshotCritical() -> KernelPhaserSnapshot {
+    KernelPhaserSnapshot(
+      generation: state.pointee.generation,
+      registered: state.pointee.registered,
+      arrived: state.pointee.arrived,
+      queued: queue.queuedCount(),
+      capacity: parties.count)
+  }
+
+  /// Exact constant-time diagnostic state serialized with registration,
+  /// arrival, completion and cancellation rather than assembled from racy
+  /// counter samples.
+  @_semantics("tarwin.context.any")
+  public borrowing func snapshot() -> KernelPhaserSnapshot {
+    gate.lock()
+    let snapshot = snapshotCritical()
+    gate.unlock()
+    return snapshot
+  }
+
+  /// Interrupt-safe form of `snapshot`.
+  @_semantics("tarwin.context.any")
+  public borrowing func snapshotInterrupts(
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> KernelPhaserSnapshot {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let snapshot = snapshotCritical()
+    gate.unlockInterrupts(ticket, restore: restore)
+    return snapshot
+  }
+
+  /// Complete scheduler-boundary blocking arrival. Admission and generation
+  /// accounting are performed by the primitive; `machine` performs only the
+  /// thread-state transition for the exact ticket. Timeout and cancellation
+  /// are linearized by `cancel` after the machine resumes, so release that
+  /// already won is never erased by a late scheduler edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func arriveBlocking<M: WaitQueueBlockingMachine>(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingPhaserEnd {
+    switch arrive(
+      registration, thread: thread, context: context,
+      release: { machine.wakeWait($0) })
+    {
+    case .completed:
+      return .released
+    case .alreadyArrived:
+      return .alreadyArrived
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .released
+      case .timeout:
+        return cancel(ticket) ? .timeout : .released
+      case .cancelled:
+        return cancel(ticket) ? .cancelled : .released
+      }
+    }
+  }
+
+  /// Interrupt-safe admission and cancellation form of `arriveBlocking`. The
+  /// park itself remains a thread-context scheduler operation; `mask` and
+  /// `restore` wrap only generation-gate critical sections.
+  @_semantics("tarwin.context.any")
+  public borrowing func arriveBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingPhaserEnd {
+    switch arriveInterrupts(
+      registration, thread: thread, context: context,
+      mask: mask, restore: restore,
+      release: { machine.wakeWait($0) })
+    {
+    case .completed:
+      return .released
+    case .alreadyArrived:
+      return .alreadyArrived
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .released
+      case .timeout:
+        return cancelInterrupts(ticket, mask: mask, restore: restore)
+          ? .timeout : .released
+      case .cancelled:
+        return cancelInterrupts(ticket, mask: mask, restore: restore)
+          ? .cancelled : .released
+      }
+    }
+  }
+
+  /// Scheduler-boundary form of `deregister`, forwarding every frozen release
+  /// to the machine in the same FIFO order the primitive publishes it.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBlocking<M: WaitQueueBlockingMachine>(
+    _ registration: PhaserRegistration,
+    machine: inout M
+  ) -> PhaserDeregisterResult {
+    deregister(registration, release: { machine.wakeWait($0) })
+  }
+
+  /// Interrupt-safe form of `deregisterBlocking`.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    _ registration: PhaserRegistration,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> PhaserDeregisterResult {
+    deregisterInterrupts(
+      registration, mask: mask, restore: restore,
+      release: { machine.wakeWait($0) })
+  }
+}
