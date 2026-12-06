@@ -307,7 +307,7 @@ final class ObjectRightsLifetimeTests: XCTestCase {
     XCTAssertEqual(fixture.router.activeOperationCount, 1)
     XCTAssertEqual(fixture.observers.armedCount(), 1)
 
-    let publication = ObjectRightsLifetime.publishSignals(
+    let publication = ObjectRightsLifetime.publishObserverSignals(
       header: fixture.header.pointee, observers: fixture.observers,
       clear: 0, set: TarwinSignal.readable,
       objectKoid: fixture.objectKoid, router: fixture.router, post: { postings.append($0) })
@@ -439,7 +439,7 @@ final class ObjectRightsLifetimeTests: XCTestCase {
     XCTAssertEqual(fixture.router.activeOperationCount, 1)
     XCTAssertEqual(fixture.router.activeRouteCount, 1)
 
-    let mismatchedPublication = ObjectRightsLifetime.publishSignals(
+    let mismatchedPublication = ObjectRightsLifetime.publishObserverSignals(
       header: fixture.header.pointee, observers: fixture.observers,
       clear: 0, set: TarwinSignal.readable,
       objectKoid: wrongObject, router: fixture.router, post: { _ in })
@@ -613,7 +613,7 @@ final class ObjectRightsLifetimeTests: XCTestCase {
           admissionValid: { true }, post: { _ in })) != nil
         else { return XCTFail("scale wait admission failed") }
       }
-      let publication = ObjectRightsLifetime.publishSignals(
+      let publication = ObjectRightsLifetime.publishObserverSignals(
         header: fixture.header.pointee, observers: fixture.observers,
         clear: 0, set: TarwinSignal.readable,
         objectKoid: fixture.objectKoid, router: fixture.router, post: { _ in })
@@ -656,6 +656,244 @@ final class ObjectRightsLifetimeTests: XCTestCase {
     }
     XCTAssertEqual(sink.count % 256, 0)
     XCTAssertEqual(routerOperationCount(fixture.router), UInt64(capacity) - 1)
+  }
+
+  func testBlockingWaitImmediateSatisfactionAndInvalidMasksOccupyNoRouteOrSlot() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    _ = fixture.header.pointee.updateSignals(
+      clear: 0, set: TarwinSignal.readable | TarwinSignal.writable)
+    XCTAssertEqual(
+      ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: 90, handleOwner: 77, handle: 100, key: 1,
+        argument: 0, portToken: fixture.portToken,
+        signals: TarwinSignal.readable, admissionValid: { true }),
+      .satisfied(TarwinSignal.readable))
+    XCTAssertEqual(fixture.operations.armedCount(), 0)
+    XCTAssertEqual(fixture.router.activeRouteCount, 0)
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+
+    XCTAssertEqual(
+      ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: 91, handleOwner: 77, handle: 100, key: 1,
+        argument: 0, portToken: fixture.portToken,
+        signals: 0, admissionValid: { true }),
+      .invalid)
+    XCTAssertEqual(
+      ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: 91, handleOwner: 77, handle: 100, key: 1,
+        argument: 0, portToken: fixture.portToken,
+        signals: 1 << 16, admissionValid: { true }),
+      .invalid)
+    XCTAssertEqual(fixture.operations.armedCount(), 0)
+    XCTAssertEqual(fixture.router.activeRouteCount, 0)
+  }
+
+  func testBlockingWaitSignalPublicationCompletesInRegistrationOrderAndSettlesRoutes() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 4, routes: 4)
+    else { return XCTFail("fixture creation failed") }
+    guard case .armed = ObjectRightsLifetime.beginOperation(
+      router: fixture.router, objectKoid: fixture.objectKoid, operations: fixture.operations,
+      operation: 1, handleOwner: 77, handle: 100, key: 1,
+      argument: 0, portToken: fixture.portToken,
+      requiredRights: TarwinRights.read, admissionValid: { true })
+    else { return XCTFail("ordinary operation did not arm") }
+    var tickets: [ObjectRightsOperationTicket] = []
+    for (operation, handle, mask) in [
+      (UInt64(20), UInt64(100), TarwinSignal.readable),
+      (21, 100, TarwinSignal.writable),
+      (22, 101, TarwinSignal.readable),
+    ] {
+      guard case .armed(let ticket) = ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: operation, handleOwner: 77, handle: handle, key: operation,
+        argument: 0, portToken: fixture.portToken,
+        signals: mask, admissionValid: { true })
+      else { return XCTFail("blocking wait did not arm") }
+      tickets.append(ticket)
+    }
+    XCTAssertEqual(fixture.router.activeOperationCount, 4)
+
+    var sink = LifetimeCompletionSink()
+    let publication = ObjectRightsLifetime.publishSignals(
+      header: fixture.header.pointee, observers: fixture.observers,
+      operations: fixture.operations,
+      clear: 0, set: TarwinSignal.readable,
+      objectKoid: fixture.objectKoid, router: fixture.router,
+      sink: &sink, post: { _ in XCTFail("no asynchronous observer was armed") })
+    XCTAssertEqual(publication, ObjectRightsBlockingPublication(
+      signals: TarwinSignal.readable, blockingWaitsCompleted: 2, routesConsistent: true))
+    XCTAssertEqual(sink.completions.map(\.operation), [20, 22])
+    XCTAssertEqual(sink.completions.map(\.end), [.completed, .completed])
+    XCTAssertEqual(sink.completions.map(\.waitMask), [TarwinSignal.readable, TarwinSignal.readable])
+    XCTAssertEqual(sink.completions.map(\.waitSignals), [TarwinSignal.readable, TarwinSignal.readable])
+    XCTAssertEqual(fixture.operations.armedCount(), 2)
+    XCTAssertEqual(fixture.router.activeOperationCount, 2)
+
+    XCTAssertEqual(
+      ObjectRightsLifetime.stopBlockingWait(
+        operations: fixture.operations, ticket: tickets[0], objectKoid: fixture.objectKoid,
+        router: fixture.router, sink: &sink),
+      .stale)
+    XCTAssertEqual(sink.completions.count, 2)
+  }
+
+  func testBlockingWaitCloseAndWaitDowngradeUseTheOrdinaryExactOperationLanes() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 4, routes: 4)
+    else { return XCTFail("fixture creation failed") }
+    for (operation, handle) in [(UInt64(30), UInt64(100)), (31, UInt64(101))] {
+      guard case .armed = ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: operation, handleOwner: 77, handle: handle, key: operation,
+        argument: 0, portToken: fixture.portToken,
+        signals: TarwinSignal.readable, admissionValid: { true })
+      else { return XCTFail("blocking wait did not arm") }
+    }
+    var sink = LifetimeCompletionSink()
+    var observerSink = LifetimeObserverEndSink()
+    let noWaitLoss = ObjectRightsLifetime.downgradeHandle(
+      router: fixture.router, owner: 77, handle: 100, revokedRights: TarwinRights.write,
+      withObject: { koid, operationSink, observerEndSink, body in
+        koid == fixture.objectKoid ? body(fixture.operations, fixture.observers, &operationSink, &observerEndSink) : nil
+      }, sink: &sink, observerSink: &observerSink)
+    XCTAssertEqual(noWaitLoss, .propagated(objectKoid: fixture.objectKoid, cancelled: 0))
+    XCTAssertEqual(fixture.operations.armedCount(), 2)
+
+    let waitLoss = ObjectRightsLifetime.downgradeHandle(
+      router: fixture.router, owner: 77, handle: 100, revokedRights: TarwinRights.wait,
+      withObject: { koid, operationSink, observerEndSink, body in
+        koid == fixture.objectKoid ? body(fixture.operations, fixture.observers, &operationSink, &observerEndSink) : nil
+      }, sink: &sink, observerSink: &observerSink)
+    XCTAssertEqual(waitLoss, .propagated(objectKoid: fixture.objectKoid, cancelled: 1))
+    XCTAssertEqual(sink.completions.map(\.operation), [30])
+    XCTAssertEqual(sink.completions.first?.end, .rightsDowngraded)
+    XCTAssertTrue(sink.completions.first?.cancelled == true)
+    XCTAssertEqual(fixture.operations.armedCount(), 1)
+
+    let close = ObjectRightsLifetime.closeHandle(
+      router: fixture.router, owner: 77, handle: 101,
+      withObject: { koid, operationSink, observerEndSink, body in
+        koid == fixture.objectKoid ? body(fixture.operations, fixture.observers, &operationSink, &observerEndSink) : nil
+      }, sink: &sink, observerSink: &observerSink)
+    XCTAssertEqual(close, .propagated(objectKoid: fixture.objectKoid, cancelled: 1))
+    XCTAssertEqual(sink.completions.map(\.operation), [30, 31])
+    XCTAssertEqual(sink.completions.last?.end, .handleClosed)
+    XCTAssertEqual(fixture.operations.armedCount(), 0)
+    XCTAssertEqual(fixture.router.activeRouteCount, 0)
+  }
+
+  func testBlockingWaitTimeoutAndThreadStopAreExactlyOnceNonCancellationEndings() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 2, routes: 2)
+    else { return XCTFail("fixture creation failed") }
+    var tickets: [ObjectRightsOperationTicket] = []
+    for operation in [UInt64(40), 41] {
+      guard case .armed(let ticket) = ObjectRightsLifetime.beginBlockingWait(
+        router: fixture.router, objectKoid: fixture.objectKoid,
+        header: fixture.header.pointee, operations: fixture.operations,
+        operation: operation, handleOwner: 77, handle: 100 + operation, key: operation,
+        argument: 0, portToken: fixture.portToken,
+        signals: TarwinSignal.readable, admissionValid: { true })
+      else { return XCTFail("blocking wait did not arm") }
+      tickets.append(ticket)
+    }
+    var sink = LifetimeCompletionSink()
+    XCTAssertEqual(
+      ObjectRightsLifetime.timeoutBlockingWait(
+        operations: fixture.operations, ticket: tickets[0], objectKoid: fixture.objectKoid,
+        router: fixture.router, sink: &sink),
+      .settled)
+    XCTAssertEqual(
+      ObjectRightsLifetime.stopBlockingWait(
+        operations: fixture.operations, ticket: tickets[1], objectKoid: fixture.objectKoid,
+        router: fixture.router, sink: &sink),
+      .settled)
+    XCTAssertEqual(sink.completions.map(\.end), [.timeout, .threadStopped])
+    XCTAssertEqual(sink.completions.map(\.cancelled), [false, false])
+    XCTAssertEqual(sink.completions.map(\.waitSignals), [0, 0])
+    XCTAssertEqual(fixture.router.activeRouteCount, 0)
+    XCTAssertEqual(
+      ObjectRightsLifetime.timeoutBlockingWait(
+        operations: fixture.operations, ticket: tickets[0], objectKoid: fixture.objectKoid,
+        router: fixture.router, sink: &sink),
+      .stale)
+    XCTAssertEqual(sink.completions.count, 2)
+  }
+
+  func testBlockingWaitDestructionSharesOneRegistrationOrderWithOtherOperations() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 3, routes: 3)
+    else { return XCTFail("fixture creation failed") }
+    guard case .armed = ObjectRightsLifetime.beginOperation(
+      router: fixture.router, objectKoid: fixture.objectKoid, operations: fixture.operations,
+      operation: 50, handleOwner: 77, handle: 100, key: 50,
+      argument: 0, portToken: fixture.portToken,
+      requiredRights: TarwinRights.read, admissionValid: { true })
+    else { return XCTFail("first operation did not arm") }
+    guard case .armed = ObjectRightsLifetime.beginBlockingWait(
+      router: fixture.router, objectKoid: fixture.objectKoid,
+      header: fixture.header.pointee, operations: fixture.operations,
+      operation: 51, handleOwner: 77, handle: 101, key: 51,
+      argument: 0, portToken: fixture.portToken,
+      signals: TarwinSignal.readable, admissionValid: { true })
+    else { return XCTFail("blocking wait did not arm") }
+    guard case .armed = ObjectRightsLifetime.beginOperation(
+      router: fixture.router, objectKoid: fixture.objectKoid, operations: fixture.operations,
+      operation: 52, handleOwner: 77, handle: 102, key: 52,
+      argument: 0, portToken: fixture.portToken,
+      requiredRights: TarwinRights.write, admissionValid: { true })
+    else { return XCTFail("last operation did not arm") }
+
+    var sink = LifetimeCompletionSink()
+    _ = fixture.header.pointee.release()
+    let evidence = ObjectRightsLifetime.destroy(
+      header: fixture.header.pointee, observers: fixture.observers,
+      operations: fixture.operations, objectKoid: fixture.objectKoid,
+      router: fixture.router, sink: &sink, postObserverEnd: { _ in })
+    XCTAssertEqual(evidence.operationsCancelled, 3)
+    XCTAssertTrue(evidence.routesConsistent)
+    XCTAssertEqual(sink.completions.map(\.operation), [50, 51, 52])
+    XCTAssertEqual(sink.completions.map(\.end), [
+      .objectDestroyed, .objectDestroyed, .objectDestroyed,
+    ])
+    XCTAssertEqual(sink.completions[1].waitMask, TarwinSignal.readable)
+    XCTAssertEqual(fixture.router.activeRouteCount, 0)
+  }
+
+  func testBlockingWaitPublicationBenchmarkAtObjectScale() {
+    let capacity = 512
+    guard let fixture = RightsLifetimeFixture(
+      observers: 1, operations: capacity, routes: capacity)
+    else { return XCTFail("fixture creation failed") }
+    var sink = CountingCompletionSink()
+    measureKernelOperations {
+      for iteration in 0..<256 {
+        let handle = UInt64(0x2000 + iteration)
+        guard case .armed = ObjectRightsLifetime.beginBlockingWait(
+          router: fixture.router, objectKoid: fixture.objectKoid,
+          header: fixture.header.pointee, operations: fixture.operations,
+          operation: UInt64(iteration) + 1, handleOwner: 77, handle: handle, key: 0,
+          argument: 0, portToken: fixture.portToken,
+          signals: TarwinSignal.readable, admissionValid: { true })
+        else { return XCTFail("scale wait admission failed") }
+      }
+      let publication = ObjectRightsLifetime.publishSignals(
+        header: fixture.header.pointee, observers: fixture.observers,
+        operations: fixture.operations,
+        clear: 0, set: TarwinSignal.readable,
+        objectKoid: fixture.objectKoid, router: fixture.router,
+        sink: &sink, post: { _ in })
+      XCTAssertTrue(publication.routesConsistent)
+      _ = fixture.header.pointee.updateSignals(clear: TarwinSignal.readable, set: 0)
+    }
+    XCTAssertEqual(sink.count % 256, 0)
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
   }
 }
 

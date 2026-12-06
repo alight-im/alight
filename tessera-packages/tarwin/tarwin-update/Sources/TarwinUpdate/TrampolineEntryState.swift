@@ -89,9 +89,16 @@ public enum SoftRebootTrampolineEntryControl {
   /// shadow stacks and landing pads. Tarwin's rv64 profile makes both
   /// mechanisms mandatory, so the trampoline clears them unconditionally;
   /// the entered kernel enables and proves its own Zicfiss/Zicfilp state in
-  /// the CPU bring-up order of §6.7.
-  public static func rv64Neutral(senvcfg: UInt64) -> Bool {
-    senvcfg & 0xc == 0
+  /// the CPU bring-up order of §6.7. `senvcfg.PMM` (bits 33 and 32) is the
+  /// user pointer-masking mode Tarwin never enables: inherited masking would
+  /// make user/kernel address-half proofs mean something other than the
+  /// architectural addresses the new kernel validated. `sstatus.SUM` (bit
+  /// 18) is supervisor access to user memory, the same class of replaced
+  /// access policy as aarch64 PAN and x64 SMAP; only a user-copy primitive
+  /// may open it after the entered kernel installs its own state. All three
+  /// controls must therefore be clear at the first entered instruction.
+  public static func rv64Neutral(senvcfg: UInt64, sstatus: UInt64) -> Bool {
+    senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & (1 << 18) == 0
   }
 
   /// Whether the sampled non-argument integer registers are neutral.

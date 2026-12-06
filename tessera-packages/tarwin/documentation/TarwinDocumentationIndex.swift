@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 258 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 264 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -80,6 +80,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin coverage conversion integrity (`tarwin/coverage/conversion-integrity`) — `coverage/ConversionIntegrity.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage source fidelity audit (`tarwin/coverage/source-fidelity-audit`) — `coverage/SourceFidelityAudit.swift`.
         """#)
 
         DocText(#"""
@@ -670,6 +674,10 @@ enum TarwinDocumentationIndex {
         ACPI thermal relationships (`tarwin/drivers/acpi-thermal-relationships`) — `drivers/ACPIThermalRelationships.swift`.
         """#)
 
+        DocText(#"""
+        SPI and the PL022 controller (`tarwin/drivers/spi-pl022`) — `drivers/PL022SPI.swift`.
+        """#)
+
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
         DocText(#"""
@@ -694,6 +702,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         aarch64 stage-two translation control (`tarwin/arch-aarch64/stage-two-translation-control`) — `tarwin-arch-aarch64/HypervisorStageTwoTranslation.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 nested virtualization (`tarwin/arch-aarch64/nested-virtualization`) — `tarwin-arch-aarch64/NestedVirtualization.swift`.
         """#)
 
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
@@ -730,6 +742,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         rv64 translation and memory ownership (`tarwin/arch/rv64/translation`) — `tarwin-arch-rv64/TranslationMemory.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin rv64 IOMMU (`tarwin/arch/rv64/iommu`) — `tarwin-arch-rv64/IOMMU.swift`.
         """#)
 
         DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
@@ -812,6 +828,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin nested virtualization architecture (`tarwin/hv/nested`) — `tarwin-hv/NestedVirtualization.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.
         """#)
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
@@ -904,6 +924,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin process closure loading (`tarwin/loader/process-closure-loading`) — `tarwin-loader/ProcessClosureLoading.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin process startup (`tarwin/loader/process-startup`) — `tarwin-loader/ProcessStartup.swift`.
         """#)
 
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")

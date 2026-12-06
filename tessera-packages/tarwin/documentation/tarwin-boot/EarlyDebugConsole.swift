@@ -103,5 +103,38 @@ enum EarlyDebugConsoleDocumentation {
     noncopyable debug-image token before it creates the UART register access and
     starts the transport.
     """#)
+
+    DocText("Device-tree hardware selection").docHeading(1).tocID("device-tree-uart")
+    DocText(#"""
+    On a flattened-device-tree boot `/chosen/stdout-path` is the console
+    selection, not merely a hint. The scanner consumes and validates the whole
+    flattened structure before it trusts the property, takes the path portion
+    before the specification's colon option suffix and resolves either a
+    canonical absolute path or a `/aliases` property in place. It copies no
+    path bytes, allocates no scratch and never touches the device.
+
+    A selected node is positive only when its compatible string list names
+    `ns16550` or `ns16550a`, its status is enabled, and its first and only
+    `reg` tuple can be translated through exact ancestor bus evidence. Empty
+    `ranges` is the devicetree identity mapping; absent `ranges` means no
+    parent mapping exists and is exact refusal, never an implicit identity.
+    Every nonempty translation must contain the complete register window in
+    one triplet. `reg-shift` becomes the byte stride, `reg-io-width` other
+    than byte access is unsupported for this early interface, and the window
+    must reach the last architectural register at that stride. A zero
+    `clock-frequency` is the binding's indeterminate-clock encoding, while a
+    present zero `current-speed` is malformed baud evidence.
+
+    Firmware can validly answer no: no selected console, another compatible
+    UART interface or a disabled selected device is successful negative
+    machine evidence. Positive evidence carries the physical base, byte stride,
+    complete window length, optional firmware baud rate and optional UART clock,
+    but it still neither maps memory nor creates a writer. Early-boot
+    composition binds the complete consumed tree and refuses overlap between a
+    positive register window and allocator-owned memory before recording the
+    exact-once positive or negative answer. Architecture composition must join
+    that hardware selection with the separate debug-image token, establish a
+    device-memory mapping and only then start `UART16550`.
+    """#)
   }
 }

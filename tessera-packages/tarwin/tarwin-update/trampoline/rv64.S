@@ -25,14 +25,21 @@ tarwin_soft_reboot_trampoline:
     .4byte 0x00000017             /* lpad 0 */
     csrci sstatus, 2              /* SIE */
     csrw sie, zero
-    /* senvcfg bits 3 (SSE) and 2 (LPE) are the supervisor control-flow
-     * enables of the kernel being replaced.  Clear them before the jump: the
-     * entered kernel enables and proves its own Zicfiss/Zicfilp state before
-     * kernel code runs, and a call made with the old state would push onto the
-     * old kernel's shadow stack.  Tarwin's rv64 profile makes the CSR and both
-     * mechanisms mandatory, so this is not conditional. */
-    li t3, 0xc
+    /* senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE) are the user
+     * pointer-masking and supervisor control-flow enables of the kernel being
+     * replaced; sstatus.SUM is its supervisor access to user memory.  Clear
+     * them before the jump: the entered kernel proves pointer masking disabled
+     * and enables and proves its own access policy and Zicfiss/Zicfilp state
+     * before kernel code runs.  A call made with the old control-flow state
+     * would push onto the old kernel's shadow stack, while inherited SUM or
+     * PMM would change the meaning of the first user-memory access or address
+     * proof.  Tarwin's rv64 profile makes the CSR and control-flow mechanisms
+     * mandatory; PMM is WARL, and writing zero is architecturally legal whether
+     * or not the machine implements pointer masking. */
+    li t3, 0x30000000c
     csrc senvcfg, t3
+    li t3, 0x40000
+    csrc sstatus, t3
     csrw satp, zero
     sfence.vma
     mv t2, a0

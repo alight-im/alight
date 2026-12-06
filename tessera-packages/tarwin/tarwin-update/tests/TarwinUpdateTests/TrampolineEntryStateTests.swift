@@ -70,13 +70,29 @@ import Testing
     }
   }
 
-  /// rv64's unrelated environment configuration survives; only the two
-  /// control-flow enables are trampoline-owned residue.
+  /// rv64's unrelated environment and floating-point/vector state survive;
+  /// pointer masking, control-flow enforcement and supervisor user access are
+  /// trampoline-owned residue.
   @Test func rv64NeutralStateIsExact() {
     let configuration: UInt64 = 1 | (1 << 4) | (1 << 6)
-    #expect(SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration))
-    #expect(!SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration | 0x4))
-    #expect(!SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration | 0x8))
+    let status: UInt64 = 0x6600  // FS=Dirty and VS=Dirty, as kernel entry establishes.
+    #expect(
+      SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration, sstatus: status))
+    #expect(
+      !SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: configuration | 0x4, sstatus: status))
+    #expect(
+      !SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: configuration | 0x8, sstatus: status))
+    #expect(
+      !SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: configuration | (1 << 32), sstatus: status))
+    #expect(
+      !SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: configuration | (1 << 33), sstatus: status))
+    #expect(
+      !SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: configuration, sstatus: status | (1 << 18)))
   }
 
   /// Every sampled non-argument integer register is independently

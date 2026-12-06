@@ -49,6 +49,34 @@ public enum ObjectRightsObserverArm: Equatable {
   case completed
 }
 
+/// Routed admission of one synchronous `Object.wait`. The synchronous wait is
+/// an in-flight operation for the whole time its thread is blocked; an
+/// already satisfied wait neither blocks nor reserves capability metadata.
+public enum ObjectRightsBlockingWaitAdmission: Equatable {
+  case invalid
+  case capacity
+  case revokedBeforeAdmission
+  case inconsistent
+  case satisfied(UInt32)
+  case armed(ObjectRightsOperationTicket)
+}
+
+/// Evidence of one object signal publication edge that includes synchronous
+/// waits. `blockingWaitsCompleted` counts exactly the wait operations whose
+/// terminal signal evidence and route accounting were produced in this edge.
+public struct ObjectRightsBlockingPublication: Equatable, Sendable {
+  public let signals: UInt32
+  public let blockingWaitsCompleted: Int
+  public let routesConsistent: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(signals: UInt32, blockingWaitsCompleted: Int, routesConsistent: Bool) {
+    self.signals = signals
+    self.blockingWaitsCompleted = blockingWaitsCompleted
+    self.routesConsistent = routesConsistent
+  }
+}
+
 /// Evidence of one rights-aware signal publication edge. `routesConsistent`
 /// is exact accounting evidence for terminal one-shot observer deliveries:
 /// every such delivery must retire the revocation route reserved when the
@@ -70,8 +98,9 @@ public struct ObjectRightsSignalPublication: Equatable, Sendable {
 /// base object layer. This surface adds the capability-owned half that only
 /// the revocation layer can know: route reservation at admission, exactly-once
 /// route settlement at normal or explicit termination, exact-handle close and
-/// replacement propagation, and destruction that drains operations before
-/// observers in the order pinned by OL-001. Kernel object spaces should use
+/// replacement propagation, synchronous object waits as first-class routed
+/// operations, and destruction that drains operations before observers in the
+/// order pinned by OL-001. Kernel object spaces should use
 /// these edges rather than re-pairing the router and operation registry by
 /// hand; every hand-paired edge is an opportunity to leak a route, settle one
 /// twice or publish terminal evidence before its accounting edge.
@@ -120,6 +149,66 @@ public enum ObjectRightsLifetime {
       admissionValid: admissionValid)
   }
 
+  /// Admit one synchronous `Object.wait` as a routed in-flight operation. The
+  /// operation token is the composition's opaque nonzero waiter identity and
+  /// the port token is its opaque nonzero sleep-completion identity; this
+  /// layer never interprets either. The wait evaluates the header's live
+  /// signal word inside the operation lock after exact-name revalidation. If
+  /// already satisfied, its route reservation is settled in this same edge
+  /// and no ticket exists. If armed, close, replacement withdrawal of Wait,
+  /// timeout, thread stop, signal publication or destruction must retire the
+  /// generationed ticket exactly once.
+  @_semantics("tarwin.context.any")
+  public static func beginBlockingWait(
+    router: borrowing ObjectRevocationRouter,
+    objectKoid: UInt64,
+    header: borrowing ObjectHeader,
+    operations: borrowing ObjectRightsRevocationSet,
+    operation: UInt64, handleOwner: UInt64, handle: UInt64, key: UInt64,
+    argument: UInt64, portToken: UInt64, signals: UInt32,
+    admissionValid: () -> Bool
+  ) -> ObjectRightsBlockingWaitAdmission {
+    guard objectKoid != 0, header.koid == objectKoid else { return .invalid }
+    switch router.begin(owner: handleOwner, handle: handle, objectKoid: objectKoid) {
+    case .invalid:
+      return .invalid
+    case .capacity:
+      return .capacity
+    case .objectMismatch:
+      return .inconsistent
+    case .admitted:
+      break
+    }
+
+    func rollback() -> Bool {
+      switch router.finish(owner: handleOwner, handle: handle, objectKoid: objectKoid) {
+      case .active, .removed:
+        return true
+      case .invalid, .missing, .objectMismatch, .inconsistent:
+        return false
+      }
+    }
+
+    let armed = operations.beginBlockingWait(
+      kind: header.kind,
+      operation: operation, handleOwner: handleOwner, handle: handle,
+      key: key, argument: argument, portToken: portToken, signals: signals,
+      currentSignals: { header.signals },
+      admissionValid: admissionValid)
+    switch armed {
+    case .invalid:
+      return rollback() ? .invalid : .inconsistent
+    case .capacity:
+      return rollback() ? .capacity : .inconsistent
+    case .revokedBeforeAdmission:
+      return rollback() ? .revokedBeforeAdmission : .inconsistent
+    case .satisfied(let bits):
+      return rollback() ? .satisfied(bits) : .inconsistent
+    case .armed(let ticket):
+      return .armed(ticket)
+    }
+  }
+
   /// Publish normal completion and settle its exact route as one terminal
   /// edge. A stale ticket posts nothing and touches no route.
   @_semantics("tarwin.context.any")
@@ -151,8 +240,85 @@ public enum ObjectRightsLifetime {
       ticket, objectKoid: objectKoid, router: router, sink: &sink)
   }
 
-  /// Publish one signal change and settle the routes of every terminal
-  /// one-shot userspace wait in the same object-lock edge. The supplied route
+  /// Publish one signal change to synchronous waiters first and asynchronous
+  /// observers second, matching the kernel notification order of Tarwin §9.6.
+  /// A satisfied blocking wait is an operation completion in registration
+  /// order and settles its exact route before its slot is recycled. A terminal
+  /// one-shot observer delivery likewise settles its route in arming order.
+  /// The two populations have different specification order domains —
+  /// operations by registration, observers by arming — and this edge keeps
+  /// both exact rather than forcing one registry to impersonate the other.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func publishSignals<Sink: ObjectRightsOperationCompletionSink>(
+    header: borrowing ObjectHeader,
+    observers: borrowing SignalObserverSet,
+    operations: borrowing ObjectRightsRevocationSet,
+    clear: UInt32, set: UInt32,
+    objectKoid: UInt64,
+    router: borrowing ObjectRevocationRouter,
+    sink: inout Sink,
+    post: (SignalPosting) -> Void
+  ) -> ObjectRightsBlockingPublication {
+    guard objectKoid != 0, header.koid == objectKoid else {
+      return ObjectRightsBlockingPublication(
+        signals: header.signals, blockingWaitsCompleted: 0, routesConsistent: false)
+    }
+    let word = header.updateSignals(clear: clear, set: set)
+    let report = operations.publishBlockingWaitsSettlingRoutes(
+      word, objectKoid: objectKoid, router: router, sink: &sink)
+    var consistent = report.consistent
+    observers.signalChanged(word) { posting in
+      if posting.terminal {
+        if !settleObserverRoute(
+          owner: posting.handleOwner, handle: posting.handle,
+          objectKoid: objectKoid, router: router)
+        {
+          consistent = false
+        }
+      }
+      post(posting)
+    }
+    return ObjectRightsBlockingPublication(
+      signals: word, blockingWaitsCompleted: report.cancelled,
+      routesConsistent: consistent)
+  }
+
+  /// Retire one synchronous wait at its deadline and settle its exact route
+  /// in the same terminal edge. A stale ticket means publication, revocation
+  /// or thread stop already won; nothing is posted and no route is touched.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func timeoutBlockingWait<Sink: ObjectRightsOperationCompletionSink>(
+    operations: borrowing ObjectRightsRevocationSet,
+    ticket: ObjectRightsOperationTicket,
+    objectKoid: UInt64,
+    router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationTerminalSettlement {
+    operations.timeoutBlockingWaitSettlingRoute(
+      ticket, objectKoid: objectKoid, router: router, sink: &sink)
+  }
+
+  /// Retire one synchronous wait because its thread stopped or was
+  /// interrupted, settling its exact route in the same terminal edge.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func stopBlockingWait<Sink: ObjectRightsOperationCompletionSink>(
+    operations: borrowing ObjectRightsRevocationSet,
+    ticket: ObjectRightsOperationTicket,
+    objectKoid: UInt64,
+    router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationTerminalSettlement {
+    operations.stopBlockingWaitSettlingRoute(
+      ticket, objectKoid: objectKoid, router: router, sink: &sink)
+  }
+
+  /// Observer-only publication primitive for compositions that have no
+  /// synchronous object waits. Signal-capable user objects normally use
+  /// `publishSignals`, whose edge includes blocking-wait completion before
+  /// observer delivery. The supplied route
   /// object identity must be the header's exact koid; a mismatch is corruption
   /// evidence and publishes no signal or observer completion. Repeating and
   /// edge-triggered postings do not settle routes because their observers
@@ -160,7 +326,7 @@ public enum ObjectRightsLifetime {
   /// cancellation edge performs the one settlement.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public static func publishSignals(
+  public static func publishObserverSignals(
     header: borrowing ObjectHeader,
     observers: borrowing SignalObserverSet,
     clear: UInt32, set: UInt32,

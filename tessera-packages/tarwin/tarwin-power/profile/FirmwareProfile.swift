@@ -69,7 +69,9 @@ public func firmwarePowerLinkProfile(
   _ providers: UnsafeMutablePointer<DeviceTreeFirmwareProvider>, _ providerCount: Int,
   _ references: UnsafeMutablePointer<DeviceTreeFirmwareReference>, _ referenceCount: Int,
   _ dependencies: UnsafeMutablePointer<DeviceTreeFirmwareLinkDependency>,
-  _ scratch: UnsafeMutablePointer<DeviceTreeFirmwareLinkScanFrame>, _ depthCount: Int
+  _ scratch: UnsafeMutablePointer<DeviceTreeFirmwareLinkScanFrame>, _ depthCount: Int,
+  _ referenceScratch: UnsafeMutablePointer<DeviceTreeFirmwareReference>,
+  _ regulatorScratch: UnsafeMutablePointer<DeviceTreeRegulatorScanFrame>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -91,6 +93,17 @@ public func firmwarePowerLinkProfile(
         providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
         into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
     }
+  }
+  if case .success(let tables) = deviceTreeRegulators(
+    tree, providers: providerBuffer, references: referenceBuffer,
+    scratchReferences: UnsafeMutableBufferPointer(start: referenceScratch, count: referenceCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: regulatorScratch, count: depthCount))
+  {
+    total += tables.providerCount + tables.referenceCount
+    total += deviceTreeFirmwareLinkDependencies(
+      references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
+      providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+      into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
   }
   return total
 }

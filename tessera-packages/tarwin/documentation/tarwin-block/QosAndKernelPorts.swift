@@ -44,6 +44,16 @@ enum TarwinBlockQosKernelPorts {
         `BlockKernelRingSet` is the fixed multi-queue attachment above those pairs. It owns only persistent round-robin lane cursors over caller-pinned pair storage, never copies ring endpoints and never stores operation history. Each publication or completion turn has three explicit bounds: how many hardware lanes may be visited, how many records one lane may transfer and how many records the whole turn may transfer. A lane with a full ring, no ready operation or an unresolved DMA payload does not starve the other lanes. Cursor corruption or wrong-side endpoint evidence stops the turn with the exact lane because that driver instance's shared memory can no longer be interpreted safely.
         """#)
 
+        DocText("Registered device composition").docHeading(1).tocID("device-composition")
+
+        DocText(#"""
+        `BlockKernelPortDevice` is the composition those pieces exist for. It is one move-only kernel attachment whose constructor consults the authenticated control directory, derives the port-backed scheduler from the registered media limits and queue geometry and requires one position-bound ring pair per registered hardware queue. There is no constructor path that copies geometry through an unauthenticated caller or attaches rings to a device the control plane never admitted. Client admission likewise has one path: `BlockQosSubmission.stamped` chooses the enforced class, reserves the completion operation and enters exactly that operation as one step.
+        """#)
+
+        DocText(#"""
+        Recovery and removal are ordering surfaces rather than loose calls composed correctly by convention. Replacement first requires the control directory to name a different driver instance with unchanged registered geometry. Fresh replacement rings are then validated against that geometry. Publication stops, the old backend supplies exact drain evidence, recovery advances the operation epoch and only then the ring attachment changes. A backend that cannot drain leaves the stopped old attachment retryable instead of half-replaced. Removal repeats the drain-first rule, proves the control entry still carries this attachment's unchanged registered shape, and erases the control identity only after all live operations have become terminal. The serving control driver may already be the admitted replacement: removal is the escalation path when replacement cannot complete, because the data plane still owns the old backend's drain. A re-registered shape is never stolen by a stale attachment; client completion authority and block-device discoverability end in the same order as data-path truth.
+        """#)
+
         DocText("Wakeup and event routing").docHeading(1).tocID("wakeups")
 
         DocText(#"""

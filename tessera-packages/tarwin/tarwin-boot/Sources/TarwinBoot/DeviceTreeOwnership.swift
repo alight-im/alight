@@ -19,6 +19,11 @@ public enum DeviceTreeOwnershipFailure: Error, Equatable {
   /// The complete tree is not covered by readable memory whose kind is not
   /// assigned to the kernel allocator or another handoff object.
   case uncoveredDeviceTree
+  /// Part of an admitted device-memory window named by the tree lies in
+  /// memory the map hands to the kernel allocator. Device-memory holes need
+  /// no affirmative coverage because absence is already non-allocation
+  /// evidence, but allocator overlap is always two-owner corruption.
+  case deviceMemoryWindowInUsableMemory
 }
 
 /// Bind the complete flattened-tree extent to the immutable handoff memory
@@ -28,10 +33,14 @@ public enum DeviceTreeOwnershipFailure: Error, Equatable {
 @_semantics("tarwin.context.any")
 @unsafe func bindDeviceTreeOwnership(
   base: UInt64, bytes: UInt64,
-  map: UnsafeRawBufferPointer, mapCount: UInt64
+  map: UnsafeRawBufferPointer, mapCount: UInt64,
+  deviceMemoryWindow: (base: UInt64, bytes: UInt64)? = nil
 ) -> Result<Void, DeviceTreeOwnershipFailure> {
   guard validExtent(base, length: bytes) else {
     return .failure(.unrepresentableDeviceTreeExtent(base: base, bytes: bytes))
+  }
+  if let deviceMemoryWindow, !validExtent(deviceMemoryWindow.base, length: deviceMemoryWindow.bytes) {
+    return .failure(.deviceMemoryWindowInUsableMemory)
   }
   let (mapBytes, overflow) = mapCount.multipliedReportingOverflow(by: 32)
   guard !overflow, mapBytes <= UInt64(map.count) else {
@@ -42,6 +51,7 @@ public enum DeviceTreeOwnershipFailure: Error, Equatable {
   var cursor = beginMemoryMap(mapCount, available: UInt64(map.count))
   var covered: UInt64 = 0
   var inUsable = false
+  var deviceWindowInUsable = false
   for index in 0..<Int(mapCount) {
     func word(_ offset: Int) -> UInt64 {
       UInt64(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + offset, as: UInt64.self))
@@ -54,17 +64,23 @@ public enum DeviceTreeOwnershipFailure: Error, Equatable {
       reserved: word(24))
     else { return .failure(.malformedMemoryMap(entryIndex: index)) }
 
-    let overlap = bootOwnershipOverlap(base, bytes, entryBase, entryLength)
-    guard overlap != 0 else { continue }
     let kind = UInt32(truncatingIfNeeded: flags)
     let attributes = UInt32(truncatingIfNeeded: flags >> 32)
-    if kind == 0 { inUsable = true }
-    if bootFirmwareTableBackingKind(kind, attributes: attributes) {
-      covered = bootOwnershipCoverage(current: covered, overlap: overlap, needed: bytes)
+    let overlap = bootOwnershipOverlap(base, bytes, entryBase, entryLength)
+    if overlap != 0 {
+      if kind == 0 { inUsable = true }
+      if bootFirmwareTableBackingKind(kind, attributes: attributes) {
+        covered = bootOwnershipCoverage(current: covered, overlap: overlap, needed: bytes)
+      }
     }
+    if let deviceMemoryWindow, kind == 0,
+      bootOwnershipOverlap(
+        deviceMemoryWindow.base, deviceMemoryWindow.bytes, entryBase, entryLength) != 0
+    { deviceWindowInUsable = true }
   }
   guard completeMemoryMap(cursor) else { return .failure(.incompleteMemoryMap) }
   if inUsable { return .failure(.deviceTreeInUsableMemory) }
+  if deviceWindowInUsable { return .failure(.deviceMemoryWindowInUsableMemory) }
   guard covered == bytes else { return .failure(.uncoveredDeviceTree) }
   return .success(())
 }

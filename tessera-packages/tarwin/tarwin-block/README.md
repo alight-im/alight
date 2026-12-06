@@ -144,6 +144,16 @@ command under the new epoch: the enforced class reaches the wire byte-identicall
 the operation keeps its one port credit rather than reserving again, a completion
 of the dead driver's epoch is not accepted, and the replayed operation still
 finishes through the exact retained port object.
+`BlockKernelPortDevice` is the production registered-device composition above
+that adapter. It has no unauthenticated constructor: the control directory must
+already resolve the device, the scheduler comes from the admitted registration's
+exact geometry and the ring fanout must contain one position-bound pair per
+registered hardware queue. Driver replacement is admitted at the control plane
+before data-ring exchange, requires unchanged registered geometry and exact
+old-backend drain evidence, and exchanges rings only after epoch recovery;
+removal requires that unchanged shape even when the admitted replacement
+instance is already the serving control driver, then erases control identity
+only after live work has become terminal.
 `BlockKernelPortCallMachine` supplies the production Object.wait, observer
 and Port.wait wakeup path over the kernel object space. Its retention
 directory is caller-pinned fixed storage sized by the composition; the adapter
