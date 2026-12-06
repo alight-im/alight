@@ -526,6 +526,41 @@ extension KernelRwLock {
       wake: { wake in machine.wakeRw(wake) },
       mask: mask, restore: restore)
   }
+
+  /// Atomically convert exclusive ownership to shared ownership at the
+  /// scheduler boundary. The primitive performs the continuous ownership
+  /// conversion; this adapter forwards exact post-conversion inheritance
+  /// publications and any same-edge reader batch wake evidence to the machine.
+  /// No park occurs: the calling thread never loses ownership in a successful
+  /// downgrade.
+  @_semantics("tarwin.context.any")
+  public borrowing func downgradeWriteBlocking<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    machine: inout M
+  ) -> RwDowngradeResult {
+    downgradeWrite(
+      thread: thread,
+      wake: { wake in machine.wakeRw(wake) },
+      publishInheritance: { state in machine.publishRwInheritance(state) })
+  }
+
+  /// Interrupt-safe scheduler-boundary downgrade. The architecture mask wraps
+  /// exactly the conversion, inheritance publication and batch activation gate
+  /// section; the machine callbacks have the same bounded fixed-work contract
+  /// as every other reader-writer publication made inside that gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func downgradeWriteBlockingInterrupts<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> RwDowngradeResult {
+    downgradeWriteInterrupts(
+      thread: thread,
+      wake: { wake in machine.wakeRw(wake) },
+      publishInheritance: { state in machine.publishRwInheritance(state) },
+      mask: mask, restore: restore)
+  }
 }
 
 /// Scheduler boundary for blocking waits on `KernelWaitQueue`.

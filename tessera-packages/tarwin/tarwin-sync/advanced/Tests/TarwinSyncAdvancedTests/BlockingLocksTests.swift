@@ -480,6 +480,66 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
   }
 
+  /// The scheduler-boundary downgrade performs no park because ownership is
+  /// continuous. It forwards the exact post-conversion inheritance states and
+  /// same-edge FIFO reader batch wakes through the machine rather than asking
+  /// a composition to interpret raw primitive callbacks.
+  func testRwDowngradeBlockingForwardsInheritanceAndReaderWakesWithoutParking() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    XCTAssertEqual(
+      fixture.lock.writeLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine),
+      .acquired)
+    guard case .queued = fixture.lock.readLock(thread: 2, context: 202, precedence: 5),
+      case .queued = fixture.lock.readLock(thread: 3, context: 303, precedence: 6)
+    else { return XCTFail("readers did not queue behind writer") }
+
+    XCTAssertEqual(
+      fixture.lock.downgradeWriteBlocking(thread: 1, machine: &machine),
+      .downgradedWithGrants)
+    XCTAssertTrue(machine.rwParks.isEmpty)
+    XCTAssertEqual(machine.rwPublications.map(\.thread), [1, 2, 3])
+    XCTAssertEqual(machine.rwPublications.map(\.inheritedPrecedence), [4, 5, 6])
+    XCTAssertEqual(machine.rwWakes.map(\.thread), [2, 3])
+    XCTAssertEqual(machine.rwWakes.map(\.kind), [.read, .read])
+
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 1, machine: &machine), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 2, machine: &machine), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
+  }
+
+  /// A queued writer keeps writer preference across downgrade. The converting
+  /// owner becomes a reader, no reader batch is woken early, and releasing
+  /// that shared ownership hands exclusive ownership to the waiting writer.
+  func testRwDowngradeBlockingPreservesWriterPreference() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    XCTAssertEqual(
+      fixture.lock.writeLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine),
+      .acquired)
+    guard case .queued = fixture.lock.writeLock(thread: 2, context: 202, precedence: 7),
+      case .queued = fixture.lock.readLock(thread: 3, context: 303, precedence: 9)
+    else { return XCTFail("waiters did not queue") }
+
+    XCTAssertEqual(
+      fixture.lock.downgradeWriteBlocking(thread: 1, machine: &machine),
+      .downgraded)
+    XCTAssertTrue(machine.rwParks.isEmpty)
+    XCTAssertTrue(machine.rwWakes.isEmpty)
+    XCTAssertEqual(machine.rwPublications.map(\.thread), [1])
+    XCTAssertEqual(machine.rwPublications.last?.inheritedContext, 303)
+
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 1, machine: &machine), .handedOff)
+    XCTAssertEqual(machine.rwWakes.last?.kind, .write)
+    XCTAssertEqual(machine.rwWakes.last?.thread, 2)
+    XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 2, machine: &machine), .handedOff)
+    XCTAssertEqual(machine.rwWakes.last?.kind, .read)
+    XCTAssertEqual(machine.rwWakes.last?.thread, 3)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
+  }
+
   func testRwWriterGrantAndCancellationPreserveWriterPreference() throws {
     let fixture = try XCTUnwrap(RwFixture())
     var machine = BlockingMachine()

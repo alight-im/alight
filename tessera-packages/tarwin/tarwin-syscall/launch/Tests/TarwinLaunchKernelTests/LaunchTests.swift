@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinABI
 import TarwinLaunchKernel
 import TarwinObject
@@ -304,32 +305,19 @@ final class LaunchTests: XCTestCase {
     XCTAssertEqual(world.host.take()?.aux, child.koid)
   }
 
-  func testAParentThatIsGoneOrStoppedListeningHoldsNothing() {
+  func testAPortThatStoppedListeningHoldsNothing() {
     // The port closed while the Launcher worked.
     var world = World()
     XCTAssertEqual(world.parent.launch(world.executable.name).code, 0)
-    var request = world.launcher.next(world.resource).request!
-    var child = world.child()
+    let request = world.launcher.next(world.resource).request!
+    let child = world.child()
     let before = world.parent.handleCount()
     world.host.port.close()
-    var answered = world.launcher.complete(
+    let answered = world.launcher.complete(
       world.resource, request.id, process: child.process, channel: child.channel)
     XCTAssertEqual(answered.status, 0)
     XCTAssertEqual(answered.first, 0)
     XCTAssertEqual(world.parent.handleCount(), before)
-    XCTAssertTrue(world.host.destroyed.contains(child.koid))
-
-    // The parent ended.
-    world = World()
-    XCTAssertEqual(world.parent.launch(world.executable.name).code, 0)
-    request = world.launcher.next(world.resource).request!
-    child = world.child()
-    world.host.end(world.parent.process)
-    answered = world.launcher.complete(
-      world.resource, request.id, process: child.process, channel: child.channel)
-    XCTAssertEqual(answered.status, 0)
-    XCTAssertEqual(answered.first, 0)
-    XCTAssertNil(world.launcher.held(child.process))
     XCTAssertTrue(world.host.destroyed.contains(child.koid))
   }
 
@@ -351,6 +339,86 @@ final class LaunchTests: XCTestCase {
     XCTAssertEqual(world.launcher.complete(world.resource, taken.id, status: 90).code, 20)
     XCTAssertNil(world.launcher.next(world.resource).request)
     XCTAssertTrue(host.destroyed.contains(input.koid))
+    XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+  }
+
+  func testCancellingOneParentPreservesTheQueueOfOtherParents() {
+    let host = Host(records: 5, perProcess: 5)
+    var world = World(host)
+    var other = Caller(host, memory: 16_384)
+    let otherExecutable = other.object(
+      TarwinKind.node, rights: TarwinRights.read | TarwinRights.execute)
+
+    XCTAssertEqual(other.launch(otherExecutable.name, name: "before").code, 0)
+    XCTAssertEqual(world.parent.launch(world.executable.name, name: "cancelled").code, 0)
+    XCTAssertEqual(other.launch(otherExecutable.name, name: "after").code, 0)
+
+    host.end(world.parent.process)
+
+    let first = world.launcher.next(world.resource).request
+    let second = world.launcher.next(world.resource).request
+    XCTAssertEqual(first?.name, "before")
+    XCTAssertEqual(first?.parent, other.process.pointee.koid)
+    XCTAssertEqual(second?.name, "after")
+    XCTAssertEqual(second?.parent, other.process.pointee.koid)
+    XCTAssertNil(world.launcher.next(world.resource).request)
+    XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+    XCTAssertEqual(other.process.pointee.pendingLaunches.load(ordering: .relaxed), 2)
+  }
+
+  func testARequeuedLaunchIsChainedOnceAndCancelled() {
+    let host = Host(records: 2, perProcess: 2)
+    var world = World(host, launcherHandles: 2)
+    XCTAssertEqual(world.parent.launch(world.executable.name).code, 0)
+
+    // The Launcher has no free handle cell for the request's executable
+    // grant, so `next` puts the record back at the head of the queue.
+    XCTAssertEqual(world.launcher.next(world.resource).code, 33)
+    host.end(world.parent.process)
+
+    XCTAssertNil(world.launcher.next(world.resource).request)
+    XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+  }
+
+  func testTerminationDuringDeliveryWinsTheTakenPublicationRace() {
+    var world = World()
+    let submitted = world.parent.launch(world.executable.name)
+    XCTAssertEqual(submitted.code, 0)
+
+    // Terminate after `next` has dequeued the record but before it can
+    // publish it as taken. The termination walk correctly finds nothing it
+    // can own in the delivering state; publication must therefore concede
+    // the race instead of leaving a taken launch behind the dead parent.
+    world.host.terminateOnWrite = world.parent.process
+    let request = world.launcher.next(world.resource).request
+    XCTAssertNotNil(request)
+
+    let completion = world.host.take()
+    XCTAssertEqual(completion?.key, submitted.key)
+    XCTAssertEqual(completion?.error, 26)
+    XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+    if let request {
+      XCTAssertEqual(world.launcher.complete(world.resource, request.id, status: 90).code, 20)
+    }
+  }
+
+  func testARequeueAfterTerminationIsCancelledNotPublished() {
+    let host = Host(records: 2, perProcess: 2)
+    var world = World(host, launcherHandles: 2)
+    let submitted = world.parent.launch(world.executable.name)
+    XCTAssertEqual(submitted.code, 0)
+
+    // Model the interleaving in which termination passes while `next` owns
+    // the record in delivering. A failed delivery caused by the Launcher's
+    // full table must cancel the launch rather than requeue it where no
+    // later termination edge will find it.
+    world.parent.process.pointee.launchTermination.store(1, ordering: .releasing)
+    XCTAssertEqual(world.launcher.next(world.resource).code, 33)
+
+    XCTAssertNil(world.launcher.next(world.resource).request)
+    let completion = world.host.take()
+    XCTAssertEqual(completion?.key, submitted.key)
+    XCTAssertEqual(completion?.error, 26)
     XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
   }
 

@@ -65,6 +65,34 @@ final class LaunchBenchmarks: XCTestCase {
     XCTAssertLessThan(costs[1], costs[0] * 4)
   }
 
+  /// Terminating a parent settles its own launch chain. In particular it
+  /// must not scan a long queue of requests belonging to other parents: the
+  /// queue can be as wide as the machine's launch traffic while termination
+  /// remains proportional to the records it actually settles.
+  func testTerminationCancellationBesideOtherParentsBenchmark() {
+    var costs: [Double] = []
+    for records in [8, 2048] {
+      var samples: [Double] = []
+      for _ in 0..<3 {
+        let host = Host(records: records, perProcess: UInt32(records), portSlots: records + 8)
+        var world = LaunchTests.World(host, launcherHandles: 32)
+        var other = Caller(host, memory: 16_384)
+        let otherExecutable = other.object(
+          TarwinKind.node, rights: TarwinRights.read | TarwinRights.execute)
+        for index in 0..<records - 2 {
+          XCTAssertEqual(
+            other.launch(otherExecutable.name, name: "other\(index)").code, 0)
+        }
+        XCTAssertEqual(world.parent.launch(world.executable.name, name: "target").code, 0)
+        samples.append(perOperation(1) { host.end(world.parent.process) })
+        XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+      }
+      costs.append(samples.min()!)
+      print("LaunchBenchmarks terminate beside \(records - 2) other launches: \(costs.last!) ns")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
   /// A launch that gives its child the most handles a launch can carry.
   func testALaunchCarryingTheMostHandlesBenchmark() {
     let host = Host(records: 2, perProcess: 2)

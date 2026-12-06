@@ -43,8 +43,17 @@ public struct LaunchRecord: ~Copyable {
   var generation: UInt32 = 1
   var next = -1
   var previous = -1
-  // The launching process: the record's own reference to its object.
+  // The launching process: the record's own reference to its object, the
+  // pinned call state beside it and the record's place in that parent's
+  // chain. The chain spans the queued, delivering, taken and completing
+  // states: the launch is unanswered until the record is discarded, and
+  // termination must arbitrate with every one of those states without
+  // scanning other parents.
   var parent: UnsafePointer<ObjectHeader>? = nil
+  var parentState: UnsafeMutablePointer<ProcessCallState>? = nil
+  var nextForParent = -1
+  var previousForParent = -1
+  var inParentChain = false
   var parentJob: UInt64 = 0
   var flags: UInt32 = 0
   var stackSize: UInt64 = 0
@@ -68,11 +77,13 @@ public struct LaunchRecord: ~Copyable {
 /// The kernel's launch requests (Tarwin §11.2; LibTessera §11.2, §11.3): a
 /// pool of records over storage the kernel pins, a first-in first-out queue
 /// of the requests the Launcher has not taken, and the list of those it took
-/// and has not answered. Every step is constant time: a record is found by
-/// its index, queued and unqueued by links, and its handles are in cells of
-/// its own. A record carries the handles the parent gives its child (they
-/// left the parent's table when the call was accepted, LibTessera §11.2)
-/// until the Launcher takes the request.
+/// and has not answered. A record is found by its index, queued and unqueued
+/// by links, and its handles are in cells of its own; termination follows an
+/// intrusive chain of only the terminating parent's unanswered records rather
+/// than scanning launch traffic belonging to other processes. A record
+/// carries the handles the parent gives its child (they left the parent's
+/// table when the call was accepted, LibTessera §11.2) until the Launcher
+/// takes the request.
 ///
 /// The lock covers only the links and the states; no handle is moved, no
 /// port touched and no other lock taken under it.
@@ -136,6 +147,44 @@ public struct KernelLaunchSpace: ~Copyable {
   @_semantics("tarwin.context.any")
   func base(_ record: Int) -> Int { record * KernelLaunchSpace.handlesPerRequest }
 
+  /// Put `record` at the front of its parent's unanswered-launch chain.
+  /// Called under the lock when the record first waits; a requeue after a
+  /// failed delivery is already chained and must not be inserted twice.
+  // Invariant: `parentState` is the pinned task-space state beside the
+  // record's parent reference, so it outlives the chain. The chain links and
+  // its head are written only under the lock.
+  @_semantics("tarwin.context.any")
+  private mutating func linkParent(_ record: Int) {
+    guard unsafe !records[record].inParentChain else { return }
+    guard let parent = unsafe records[record].parentState else { return }
+    let old = unsafe parent.pointee.launchChainHead
+    unsafe records[record].previousForParent = -1
+    unsafe records[record].nextForParent = old
+    if old >= 0 { unsafe records[old].previousForParent = record }
+    unsafe parent.pointee.launchChainHead = record
+    unsafe records[record].inParentChain = true
+  }
+
+  /// Take `record` out of its parent's chain. Called under the lock exactly
+  /// once for a chained record, when the record becomes free; until then it
+  /// is still unanswered even while one call is delivering or answering it.
+  // Invariant: As `linkParent`.
+  @_semantics("tarwin.context.any")
+  private mutating func unlinkParent(_ record: Int) {
+    guard unsafe records[record].inParentChain else { return }
+    guard let parent = unsafe records[record].parentState else { return }
+    let before = unsafe records[record].previousForParent
+    let after = unsafe records[record].nextForParent
+    if before >= 0 { unsafe records[before].nextForParent = after } else {
+      unsafe parent.pointee.launchChainHead = after
+    }
+    if after >= 0 { unsafe records[after].previousForParent = before }
+    unsafe records[record].previousForParent = -1
+    unsafe records[record].nextForParent = -1
+    unsafe records[record].parentState = nil
+    unsafe records[record].inParentChain = false
+  }
+
   /// The id the Launcher names a request by: never zero, and different each
   /// time a record is used.
   // Invariant: `record` is a record this caller holds, so inside the pool.
@@ -156,6 +205,10 @@ public struct KernelLaunchSpace: ~Copyable {
     guard record >= 0 else { return nil }
     unsafe free = records[record].next
     unsafe records[record].next = -1
+    unsafe records[record].parentState = nil
+    unsafe records[record].nextForParent = -1
+    unsafe records[record].previousForParent = -1
+    unsafe records[record].inParentChain = false
     unsafe records[record].state = LaunchRecord.building
     return record
   }
@@ -166,6 +219,7 @@ public struct KernelLaunchSpace: ~Copyable {
   @_semantics("tarwin.context.any")
   mutating func discard(_ record: Int) {
     lock.lock()
+    unlinkParent(record)
     unsafe records[record].generation =
       records[record].generation == .max ? 1 : records[record].generation + 1
     unsafe records[record].state = LaunchRecord.free
@@ -175,25 +229,49 @@ public struct KernelLaunchSpace: ~Copyable {
     lock.unlock()
   }
 
+  /// Whether termination has claimed every later publication race for the
+  /// record's parent. Called under the lock; the bit itself is atomic because
+  /// termination publishes it before scanning the chain.
+  // Invariant: `parentState` is pinned for as long as the record is chained.
+  @_semantics("tarwin.context.any")
+  private func terminating(_ record: Int) -> Bool {
+    guard let parent = unsafe records[record].parentState else { return false }
+    return unsafe parent.pointee.launchTermination.load(ordering: .acquiring) != 0
+  }
+
   /// The parent's call filled `record`: it waits for the Launcher, behind
   /// the requests already waiting (or ahead of them, for one a `Launch.next`
-  /// could not deliver and puts back).
+  /// could not deliver and puts back). False when process termination won
+  /// the publication race first; the record then stays this caller's in
+  /// `completing`, so the caller can cancel and finish it rather than
+  /// publishing a launch nobody will cancel.
   // Invariant: As `allocate`; the caller holds `record`.
   @_semantics("tarwin.context.any")
-  mutating func enqueue(_ record: Int, first: Bool = false) {
+  @discardableResult
+  mutating func enqueue(_ record: Int, first: Bool = false) -> Bool {
     lock.lock()
+    guard !terminating(record) else {
+      unsafe records[record].state = LaunchRecord.completing
+      lock.unlock()
+      return false
+    }
+    linkParent(record)
     unsafe records[record].state = LaunchRecord.queued
     if first {
+      unsafe records[record].previous = -1
       unsafe records[record].next = head
+      if head >= 0 { unsafe records[head].previous = record }
       head = record
       if tail < 0 { tail = record }
     } else {
+      unsafe records[record].previous = tail
       unsafe records[record].next = -1
       if tail >= 0 { unsafe records[tail].next = record } else { head = record }
       tail = record
     }
     lock.unlock()
     waiting.add(1, ordering: .relaxed)
+    return true
   }
 
   /// The oldest waiting request, now the caller's to deliver.
@@ -204,7 +282,8 @@ public struct KernelLaunchSpace: ~Copyable {
     let record = head
     if record >= 0 {
       unsafe head = records[record].next
-      if head < 0 { tail = -1 }
+      if head >= 0 { unsafe records[head].previous = -1 } else { tail = -1 }
+      unsafe records[record].previous = -1
       unsafe records[record].next = -1
       unsafe records[record].state = LaunchRecord.delivering
     }
@@ -214,17 +293,27 @@ public struct KernelLaunchSpace: ~Copyable {
     return record
   }
 
-  /// The Launcher has `record`'s handles: it is answered by its id.
+  /// The Launcher has `record`'s handles: it is answered by its id. False
+  /// when process termination won the publication race first; as with a
+  /// refused requeue, the record stays this caller's in `completing` rather
+  /// than entering the taken list after the cancellation walk has passed.
   // Invariant: As `allocate`; the caller holds `record`.
   @_semantics("tarwin.context.any")
-  mutating func delivered(_ record: Int) {
+  @discardableResult
+  mutating func delivered(_ record: Int) -> Bool {
     lock.lock()
+    guard !terminating(record) else {
+      unsafe records[record].state = LaunchRecord.completing
+      lock.unlock()
+      return false
+    }
     unsafe records[record].state = LaunchRecord.taken
     unsafe records[record].previous = -1
     unsafe records[record].next = taken
     if taken >= 0 { unsafe records[taken].previous = record }
     taken = record
     lock.unlock()
+    return true
   }
 
   /// Take one unanswered request of `parent` out of the queue or the taken
@@ -243,38 +332,41 @@ public struct KernelLaunchSpace: ~Copyable {
   // lock, and the caller becomes the record's sole owner before the lock is
   // released.
   @_semantics("tarwin.context.any")
-  mutating func cancelOne(parent: UnsafePointer<ObjectHeader>) -> (record: Int, queued: Bool)? {
+  mutating func cancelOne(
+    parent: UnsafePointer<ObjectHeader>, state: UnsafeMutablePointer<ProcessCallState>
+  ) -> (record: Int, queued: Bool)? {
     lock.lock()
     defer { lock.unlock() }
 
-    var previous = -1
-    var record = head
+    var record = unsafe state.pointee.launchChainHead
     while record >= 0 {
+      let next = unsafe records[record].nextForParent
       if unsafe records[record].parent == parent {
-        let after = unsafe records[record].next
-        if previous >= 0 { unsafe records[previous].next = after } else { head = after }
-        if tail == record { tail = previous }
-        unsafe records[record].next = -1
-        unsafe records[record].state = LaunchRecord.completing
-        waiting.subtract(1, ordering: .relaxed)
-        return (record, true)
+        switch unsafe records[record].state {
+        case LaunchRecord.queued:
+          let (before, after) = unsafe (records[record].previous, records[record].next)
+          if before >= 0 { unsafe records[before].next = after } else { head = after }
+          if after >= 0 { unsafe records[after].previous = before }
+          if tail == record { tail = before }
+          unsafe records[record].previous = -1
+          unsafe records[record].next = -1
+          unsafe records[record].state = LaunchRecord.completing
+          waiting.subtract(1, ordering: .relaxed)
+          return (record, true)
+        case LaunchRecord.taken:
+          let (before, after) = unsafe (records[record].previous, records[record].next)
+          if before >= 0 { unsafe records[before].next = after } else { taken = after }
+          if after >= 0 { unsafe records[after].previous = before }
+          unsafe records[record].previous = -1
+          unsafe records[record].next = -1
+          unsafe records[record].state = LaunchRecord.completing
+          return (record, false)
+        default:
+          // Delivering or completing belongs to the Launcher call doing it.
+          break
+        }
       }
-      previous = record
-      record = unsafe records[record].next
-    }
-
-    record = taken
-    while record >= 0 {
-      if unsafe records[record].parent == parent {
-        let (before, after) = unsafe (records[record].previous, records[record].next)
-        if before >= 0 { unsafe records[before].next = after } else { taken = after }
-        if after >= 0 { unsafe records[after].previous = before }
-        unsafe records[record].previous = -1
-        unsafe records[record].next = -1
-        unsafe records[record].state = LaunchRecord.completing
-        return (record, false)
-      }
-      record = unsafe records[record].next
+      record = next
     }
     return nil
   }
