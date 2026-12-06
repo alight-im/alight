@@ -41,3 +41,35 @@ public func validDiceBoundAttestation(
     },
     identityChainValid: identityChainValid)
 }
+
+/// Parse and verify one canonical `TAS1` attestation envelope whose quote is
+/// Tarwin DICE evidence. A malformed envelope reaches neither the identity
+/// chain nor the public-key extraction callback; an accepted envelope is
+/// verified exactly as `validDiceBoundAttestation`, with the DICE chain root
+/// taken from the identity certificate and the quote covering the transcript
+/// reconstructed from the same parsed statement.
+public func validDiceAttestationStatementWire(
+  _ bytes: UnsafeRawBufferPointer,
+  expectedNonce: [UInt8],
+  trustedMeasurements: AttestationMeasurementCatalog,
+  certifiedReleaseRoot: Bool,
+  enrolledUserRoot: Bool,
+  measuredDeveloperMode: Bool,
+  measuredDebugImage: Bool,
+  transcriptStorage: UnsafeMutableRawBufferPointer,
+  identityPublicKey: ([UInt8], UnsafeMutableRawBufferPointer) -> Bool,
+  identityChainValid: ([UInt8]) -> Bool
+) -> Bool {
+  guard let statement = parseAttestationStatementWire(bytes) else { return false }
+  return validDiceBoundAttestation(
+    statement,
+    expectedNonce: expectedNonce,
+    trustedMeasurements: trustedMeasurements,
+    certifiedReleaseRoot: certifiedReleaseRoot,
+    enrolledUserRoot: enrolledUserRoot,
+    measuredDeveloperMode: measuredDeveloperMode,
+    measuredDebugImage: measuredDebugImage,
+    transcriptStorage: transcriptStorage,
+    identityPublicKey: identityPublicKey,
+    identityChainValid: identityChainValid)
+}

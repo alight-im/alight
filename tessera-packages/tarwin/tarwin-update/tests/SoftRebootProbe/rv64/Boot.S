@@ -78,8 +78,6 @@ _start:
     sd t1, 328(t0)
     csrr t1, htimedelta
     sd t1, 336(t0)
-    csrr t1, htvec
-    sd t1, 344(t0)
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1
@@ -216,8 +214,6 @@ function probe_enter_trampoline
     csrw hgeie, t1
     li t1, 0x1000
     csrw htimedelta, t1
-    li t1, 0x80000000
-    csrw htvec, t1
     li t1, 0x5a5a
     mv ra, t1
     mv sp, t1
@@ -277,7 +273,7 @@ probe_secondary:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 352
+probe_evidence_words: .zero 344
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16

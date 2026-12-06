@@ -15,7 +15,8 @@ import TarwinUpdate
 import TarwinUpdateAuthority
 
 @_extern(c, "probe_train") func probe_train() -> UInt64
-@_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ linear: UInt64, _ physical: UInt64)
+@_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(
+  _ linear: UInt64, _ physical: UInt64)
 #if arch(x86_64)
   @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
     _ entry: UInt64, _ block: UInt64, _ root: UInt64, _ trampoline: UInt64)

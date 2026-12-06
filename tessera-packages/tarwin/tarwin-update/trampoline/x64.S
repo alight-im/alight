@@ -101,9 +101,9 @@ tarwin_soft_reboot_trampoline_long:
     mov %cr4, %rax
     /* FRED (32), LASS (27), PKS (24), CET (23), PKE (22), SMAP (21),
      * SMEP (20), PCIDE (17), SMXE (14), VMXE (13), UMIP (11) and PGE (7)
-     * off.  The protection and control-flow controls are what section 6.7
-     * and the protected-data composition have the entered kernel install
-     * and prove itself; dropping PGE also flushes global translations,
+     * off.  The protection and control-flow controls are what section
+     * 6.7's protected-data composition has the entered kernel install and
+     * prove itself; dropping PGE also flushes global translations,
      * which the root switch below would keep.  FRED is the replaced
      * kernel's event-delivery mechanism: an entered kernel must publish
      * its own FRED or IDT entry machinery rather than inherit control of

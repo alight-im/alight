@@ -118,6 +118,12 @@ private func ufsDescriptor(type: UInt8, length: Int) -> Bytes {
   device.bytes[16] = 0x04
   device.bytes[17] = 0xa0
   #expect(ufsVersion(deviceDescriptor: device) == nil)
+  // The low minor nibble is reserved in the published BCD encoding. It is
+  // not silently folded into the minor version the platform row compares.
+  device.bytes[17] = 0x11
+  #expect(ufsVersion(deviceDescriptor: device) == nil)
+  device.bytes[17] = 0x10
+  #expect(ufsVersion(deviceDescriptor: device)?.minor == 1)
 }
 
 @Test func aUFSDescriptorOfAnotherKindOrCutShortIsNotRead() {

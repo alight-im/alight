@@ -34,16 +34,56 @@ public struct InteractionToken: Equatable, Sendable {
 
 public enum GrantLifetime: UInt32, Sendable { case once, session, persistent }
 
+/// The trusted-picker operation being requested. The raw values are the
+/// section 14.2 wire enumerants; in particular `openDirectories` is the
+/// multi-directory mode whose result is a Selection virtual directory.
 public enum PickerMode: UInt32, Sendable {
-  case openFile, openFiles, openDirectory, saveFile, selection, saveInto
+  case openFile, openFiles, openDirectory, openDirectories, saveFile, saveInto
+}
+
+/// User-interface flags of one picker request. Undefined bits are not
+/// forward-compatible payload: version 1 reserves them and they are refused.
+public struct PickerFlags: OptionSet, Sendable {
+  public var rawValue: UInt32
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  /// Request Traverse rights below a chosen directory.
+  public static let allowSubtree = PickerFlags(rawValue: 1 << 0)
+  /// Show hidden entries in the trusted picker.
+  public static let showHidden = PickerFlags(rawValue: 1 << 1)
+  /// Every flag defined for wire version 1.
+  static let wireMask = allowSubtree.union(.showHidden)
 }
 
 public enum GrantState: UInt32, Sendable { case active, expired, revoked, released, denied }
 
+/// The largest text span the Presence boundary carries in one request
+/// (EX-128/EX-187). This is a wire-size bound only; the meaning of a kind
+/// list or title remains the trusted picker's policy.
+private let maximumPresenceTextBytes: UInt64 = 4096
+
+/// The memory a nonzero picker text buffer names, or nil when its address
+/// and length cannot describe readable caller memory. Empty buffers are
+/// valid regardless of address, as they are everywhere else on the wire.
+private func pickerTextView(_ buffer: Buffer) -> UnsafeRawBufferPointer? {
+  guard buffer.length <= maximumPresenceTextBytes else { return nil }
+  if buffer.length == 0 { return UnsafeRawBufferPointer(start: nil, count: 0) }
+  guard let word = UInt(exactly: buffer.address), word != 0,
+    let base = UnsafeRawPointer(bitPattern: word)
+  else { return nil }
+  return UnsafeRawBufferPointer(start: base, count: Int(buffer.length))
+}
+
+/// Whether a picker text field has the wire type the portable API's String
+/// already proves: bounded, present when nonempty, and well-formed UTF-8.
+private func validPickerText(_ buffer: Buffer) -> Bool {
+  guard let view = pickerTextView(buffer) else { return false }
+  return wireValidUTF8(view)
+}
+
 public struct PickerOptions: Sendable {
   public var rights: Rights
   public var lifetime: GrantLifetime
-  public var flags: UInt32 = 0
+  public var flags: PickerFlags = []
   /// Process the grant is for; invalid means the caller.
   public var forProcess: Handle = .invalid
   /// Node the picker opens at; invalid lets the system choose.
@@ -59,7 +99,7 @@ public struct PickerOptions: Sendable {
   func encode(into b: UnsafeMutableRawBufferPointer) {
     Wire.put(rights.rawValue, b, 0)
     Wire.put(lifetime.rawValue, b, 8)
-    Wire.put(flags, b, 12)
+    Wire.put(flags.rawValue, b, 12)
     Wire.put(forProcess.raw, b, 16)
     Wire.put(startLocation.raw, b, 24)
     Wire.put(suggestedName.address, b, 32)
@@ -154,12 +194,16 @@ public struct GrantRecordList {
 
 extension LibTessera {
   /// Asks the user to grant `rights` on `target`. Completion kind `Grant`:
-  /// result0 is the granted Node handle.
+  /// result0 is the granted Node handle. Empty rights, reserved bits and the
+  /// duplication sentinel are impossible requests and are refused before the
+  /// kernel entry; whether they widen the current handle is kernel evidence.
   public mutating func grantRequest(
     presence: Handle, target: Handle, rights: Rights, lifetime: GrantLifetime,
     forProcess: Handle = .invalid, token: InteractionToken, port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard rights != .same, !rights.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !rights.isEmpty, rights.rawValue & ~Rights.validMask.rawValue == 0 else {
+      throw TesseraError(.invalidArgument)
+    }
     try withRecord(InteractionToken.byteCount) { (bytes) throws(TesseraError) in
       token.encode(into: bytes, at: 0)
       _ = try callWide(
@@ -171,14 +215,26 @@ extension LibTessera {
     }
   }
 
-  /// Presents the system picker. The option buffers must stay valid until
-  /// this call returns; the kernel copies them at entry.
+  /// Presents the system picker. `mode` is the exact section 14.2 wire mode,
+  /// including `openDirectories` for a multi-directory Selection result. The
+  /// option buffers must stay valid until this call returns; the kernel
+  /// copies them at entry. Reserved flags and rights bits, oversized or
+  /// malformed UTF-8 text, and a suggested save name that is not one path
+  /// component are refused locally because no version-1 request can carry
+  /// them. Kind-list grammar and title presentation remain picker policy.
   public mutating func pickerPresent(
     presence: Handle, mode: PickerMode, options: PickerOptions, token: InteractionToken,
     port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard options.suggestedName.length <= UInt64(Path.maximumComponentBytes) else {
-      throw TesseraError(.nameTooLong)
+    guard !options.rights.isEmpty, options.rights.rawValue & ~Rights.validMask.rawValue == 0,
+      options.flags.rawValue & ~PickerFlags.wireMask.rawValue == 0,
+      validPickerText(options.suggestedName), validPickerText(options.allowedKinds),
+      validPickerText(options.title)
+    else { throw TesseraError(.invalidArgument) }
+    if mode == .saveFile || mode == .saveInto, options.suggestedName.length != 0,
+      let suggested = pickerTextView(options.suggestedName)
+    {
+      try Path.validate(suggested, singleComponent: true)
     }
     try withRecord(PickerOptions.byteCount + InteractionToken.byteCount) {
       (bytes) throws(TesseraError) in
@@ -224,12 +280,19 @@ extension LibTessera {
       UInt64(out.count), port.raw, key)
   }
 
-  /// Asks the user to authorise a capability (camera, location, …).
+  /// Asks the user to authorise a capability (`tessera.camera`,
+  /// `tessera.location.precise`, …). The name is transported as bytes and
+  /// must fit the Presence boundary's 1...4,096-byte wire shape; parameters
+  /// are one wire-format object of at most 64 KiB. Whether either is a known
+  /// capability or a meaningful parameter object is service policy, not a
+  /// client-side registry.
   public mutating func authorizationRequest(
     presence: Handle, capability: UnsafeRawBufferPointer, parameters: UnsafeRawBufferPointer,
     forProcess: Handle = .invalid, token: InteractionToken, port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard !capability.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !capability.isEmpty, capability.count <= Int(maximumPresenceTextBytes),
+      parameters.count <= 65_536
+    else { throw TesseraError(.invalidArgument) }
     try withRecord(InteractionToken.byteCount) { (bytes) throws(TesseraError) in
       token.encode(into: bytes, at: 0)
       _ = try callWide(
@@ -243,11 +306,15 @@ extension LibTessera {
   }
 
   /// Sends the user to the system setting that governs a refused request.
+  /// The setting name has the same 1...4,096-byte transport shape as an
+  /// authorization capability; which names exist remains Settings policy.
   public mutating func settingsRedirect(
     presence: Handle, setting: UnsafeRawBufferPointer, token: InteractionToken, port: Handle,
     key: UInt64
   ) throws(TesseraError) {
-    guard !setting.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !setting.isEmpty, setting.count <= Int(maximumPresenceTextBytes) else {
+      throw TesseraError(.invalidArgument)
+    }
     try withRecord(InteractionToken.byteCount) { (bytes) throws(TesseraError) in
       token.encode(into: bytes, at: 0)
       _ = try call(

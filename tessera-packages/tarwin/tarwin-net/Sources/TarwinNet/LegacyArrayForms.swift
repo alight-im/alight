@@ -49,6 +49,102 @@ public final class NetScatterStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one worker's Fast Open client-cookie cache storage
+/// (decision NET-132). Kernel composition formats `TcpFastOpenCookieTable`
+/// in memory measured and supplied by the owner graph; this owner exists so
+/// the hosted worker already uses the same fixed-memory mechanism rather
+/// than a parallel dictionary and array FIFO.
+final class TcpFastOpenCookieStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TcpFastOpenCookieTable
+
+  init?(capacity: Int) {
+    guard let needed = TcpFastOpenCookieTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = TcpFastOpenCookieTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's loopback reinjection memory (decision
+/// NET-133). Kernel composition formats `LoopbackQueue` in memory measured
+/// and supplied by the owner graph; this owner lets the hosted pump use the
+/// same fixed-memory mechanism rather than a growing array of frames.
+final class LoopbackQueueStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let bytes: UnsafeMutableRawBufferPointer
+  let queue: LoopbackQueue
+
+  init?(packets: Int, byteCapacity: Int) {
+    guard byteCapacity > 0, let needed = LoopbackQueue.storageWords(packets: packets)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCapacity, alignment: 1)
+    guard let queue = LoopbackQueue(formatting: words, bytes: bytes, packets: packets) else {
+      bytes.deallocate()
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.bytes = bytes
+    self.queue = queue
+  }
+
+  deinit {
+    bytes.deallocate()
+    words.deallocate()
+  }
+}
+
+extension LoopbackFrame {
+  /// Array rendering of one frame for the hosted input surface. The kernel
+  /// mechanism lends `first` and `second` directly and never materializes
+  /// this array.
+  var bytes: [UInt8] {
+    var out = [UInt8](repeating: 0, count: length)
+    out.withUnsafeMutableBytes { raw in
+      if first.count > 0 {
+        UnsafeMutableRawBufferPointer(rebasing: raw[0..<first.count])
+          .copyMemory(from: first.base)
+      }
+      if second.count > 0 {
+        UnsafeMutableRawBufferPointer(rebasing: raw[first.count..<length])
+          .copyMemory(from: second.base)
+      }
+    }
+    return out
+  }
+}
+
+/// The hosted owner of one worker's interface-address inventory (decision
+/// NET-134). The registration-facing `NetInterface` already formats its
+/// list in fixed memory; this owner lets the worker's mutable network-
+/// service inventory use the same mechanism rather than copying it into a
+/// growing array.
+final class InterfaceAddressStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let list: InterfaceAddressList
+
+  init?(limit: Int) {
+    guard let needed = InterfaceAddressList.storageWords(limit: limit) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let list = InterfaceAddressList(formatting: words, limit: limit) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.list = list
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff/96), nil for any
 /// other spelling. RFC 4291's mapped form is endpoint-surface evidence only:
 /// the wire transport remains IPv4.

@@ -367,7 +367,7 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     #expect(try tessera.streamNext(stream.device) == nil)
 
     try tessera.streamComplete(
-      stream.device, index: 2, packet: StreamPacket(timestamp: 777, length: 480, flags: 1))
+      stream.device, index: 2, packet: StreamPacket(timestamp: 777, length: 480, flags: .discontinuity))
     let done = try #require(kernel.take())
     #expect(done.key == 11)
     #expect(done.error == nil)
@@ -375,7 +375,7 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     #expect(done.streamSlot == 2)
     #expect(done.streamPacket.timestamp == 777)
     #expect(done.streamPacket.length == 480)
-    #expect(done.streamPacket.flags == 1)
+    #expect(done.streamPacket.flags == .discontinuity)
     // One object's completions come in submission order: the start's
     // follows the slot's.
     #expect(kernel.take()?.key == 12)
@@ -404,7 +404,7 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     for index in [UInt32(3), 0, 1] {
       try tessera.streamEnqueue(
         stream.client, index: index,
-        packet: StreamPacket(timestamp: 5000 + UInt64(index), length: 256 + index, flags: 2),
+        packet: StreamPacket(timestamp: 5000 + UInt64(index), length: 256 + index, flags: .endOfStream),
         port: kernel.port, key: UInt64(100 + index))
     }
     let events = try tessera.events(stream.device)
@@ -415,7 +415,7 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     #expect(slots.map(\.index) == [3, 0, 1])
     #expect(slots.map(\.packet.timestamp) == [5003, 5000, 5001])
     #expect(slots.map(\.packet.length) == [259, 256, 257])
-    #expect(slots.allSatisfy { $0.packet.flags == 2 })
+    #expect(slots.allSatisfy { $0.packet.flags == .endOfStream })
     #expect(raised(.writable, on: stream.device, &tessera))
 
     // An output slot's memory is the client's to write.
@@ -578,9 +578,9 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     var tessera = kernel.tessera(isa)
     let stream = try tessera.stream(kernel, count: 2)
     var wanted = descriptor(count: 3, size: 8192)
-    wanted.flags = 1
-    wanted.format.0 = 48_000
-    wanted.format.7 = 0xFEED
+    wanted.flags = [.lowLatency]
+    wanted.format.rawWords.0 = 48_000
+    wanted.format.rawWords.7 = 0xFEED
 
     try tessera.streamReconfigure(stream.client, descriptor: wanted, port: kernel.port, key: 1)
     // Until the device answers the ring is not usable.
@@ -593,9 +593,9 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
     #expect(asked.deviceId == 7)
     #expect(asked.bufferCount == 3)
     #expect(asked.bufferSize == 8192)
-    #expect(asked.flags == 1)
-    #expect(asked.format.0 == 48_000)
-    #expect(asked.format.7 == 0xFEED)
+    #expect(asked.flags == [.lowLatency])
+    #expect(asked.format.rawWords.0 == 48_000)
+    #expect(asked.format.rawWords.7 == 0xFEED)
 
     // The hardware cannot: the client's call fails and the stream keeps
     // its ring.
@@ -663,6 +663,18 @@ private func state(_ event: StreamDeviceEvent?) -> StreamState? {
   for isa in everyStreamISA {
     let kernel = StreamKernel(streams: 1)
     var tessera = kernel.tessera(isa)
+    // Over the stream wire ceiling is a range failure before object or ring
+    // evidence is inspected, and it never reaches the kernel's stream space.
+    let oversized = kernel.ring(2)
+    let entries = tessera.gate.entries
+    #expect(
+      refusal {
+        try oversized.withUnsafeBufferPointer {
+          _ = try tessera.streamCreate(
+            descriptor(count: 2, size: StreamDescriptor.maximumBufferSize + 1), buffers: $0)
+        }
+      } == .outOfRange)
+    #expect(tessera.gate.entries == entries)
     // One slot is not a ring; the kernel says so.
     let one = kernel.ring(1)
     #expect(

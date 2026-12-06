@@ -784,7 +784,7 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
         for pcr in 0..<Self.pcrCount where asked[pcr / 8] >> UInt8(pcr % 8) & 1 != 0 {
           guard returned < 8 else { break }
           given[pcr / 8] |= 1 << UInt8(pcr % 8)
-          digests += sized(pcrs[pcr])
+          digests += big(0x000b, 2) + pcrs[pcr]
           returned += 1
         }
         selection += big(0x000b, 2) + [3] + given

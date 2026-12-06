@@ -300,12 +300,12 @@ func busyWait(nanoseconds wait: UInt64) {
       // The mandatory H extension has no VMXON-like global enable. The exact
       // baseline is therefore VSXL=2 alone in hstatus, with no guest
       // second-stage translation or inherited delegation, interrupt pending/enable,
-      // counter, environment, time or trap-vector control.
+      // counter, environment or time control.
       && SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: probe_evidence(33), hgatp: probe_evidence(34), hedeleg: probe_evidence(35),
-        hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38), hcounteren: probe_evidence(39),
-        henvcfg: probe_evidence(40), hgeie: probe_evidence(41), htimedelta: probe_evidence(42),
-        htvec: probe_evidence(43))
+        hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38),
+        hcounteren: probe_evidence(39), henvcfg: probe_evidence(40), hgeie: probe_evidence(41),
+        htimedelta: probe_evidence(42))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }

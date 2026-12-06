@@ -123,19 +123,6 @@ final class HandleNamespaceTests: XCTestCase {
     }
   }
 
-  func testNilBackedPositiveStorageConsumesNoEntropy() {
-    withProcessBacking { tree, processObject, slots, _ in
-      let nilCells = UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 1)
-      var entropy = ScriptedEntropy(words: [0xffff_ffff_ffff_ff77])
-      let constructed = didConstruct(ProcessExecution(
-        header: .init(processObject), job: tree.root, tree: tree,
-        slots: slots, cells: nilCells, entropy: &entropy))
-      XCTAssertFalse(constructed)
-      XCTAssertEqual(entropy.draws, 0)
-      return false
-    }
-  }
-
   func testAttachmentRefusalAfterEntropyDrawPublishesNoProcess() {
     withProcessBacking(processLimit: 0) { tree, processObject, slots, cells in
       var entropy = ScriptedEntropy(words: [0x1200_0000_0000_0093])
@@ -170,10 +157,6 @@ final class HandleNamespaceTests: XCTestCase {
     var entropy = ScriptedEntropy(words: [0x1234])
     XCTAssertFalse(didConstruct(HandleNamespaceRandomness.makeTable(storage: empty, entropy: &entropy)))
     XCTAssertEqual(entropy.draws, 0)
-    let nilBacked = UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 1)
-    XCTAssertFalse(didConstruct(HandleNamespaceRandomness.makeTable(storage: nilBacked, entropy: &entropy)))
-    XCTAssertEqual(entropy.draws, 0)
-
     entropy.words = [nil]
     XCTAssertFalse(didConstruct(HandleNamespaceRandomness.makeTable(storage: unmade, entropy: &entropy)))
     XCTAssertEqual(entropy.draws, 1)

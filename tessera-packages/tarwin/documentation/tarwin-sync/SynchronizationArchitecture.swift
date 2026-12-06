@@ -48,6 +48,10 @@ enum SynchronizationArchitecture {
         Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. `EpochReclaimer` keeps pending, grace-period and ready work in distinct intrusive chains and maintains their exact cardinalities incrementally, so a backpressure report is constant-time even when a large object population is waiting. `inspectLag` composes that backlog with the epoch domain's diagnostic scan. The scan is deliberately outside the reader fast path, visits exact participant slots and nested-read counts and rechecks the ticket after scanning; evidence from a grace period that completed during the scan is reported inactive rather than reused as a valid snapshot.
         """#)
 
+        DocText(#"""
+        Fixed lock-free word rings cover evidence movement that has no executable owner and therefore no meaningful inheritance or cancellation edge. `KernelSpscWordRing` uses one-writer-per-side position ownership, `KernelMpscWordRing` lets many producers contend while one accountable drain owner consumes without a position compare-exchange, and `KernelMpmcWordRing` provides the general multi-producer/multi-consumer cell-generation protocol. All three use caller-pinned power-of-two storage, exact non-destructive full/empty outcomes and constant-time operations. Sleeping policy remains outside the rings: a composition that needs blocking makes that edge explicit through a wait queue rather than hiding scheduler state in interrupt-capable data transfer.
+        """#)
+
         DocText("Wait queues and completion").docHeading(1).tocID("wait-queues")
 
         DocText(#"""

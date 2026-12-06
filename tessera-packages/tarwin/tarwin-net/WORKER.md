@@ -857,10 +857,50 @@ The scheduler's collection-shaped write is now only a hosted adapter in
 a split payload across the send ring's wrap and proves a Fast Open suffix
 publishes with exact multipath data-length mapping.
 
-What remains outside the kernel profile is the pump/worker owner graph:
-connection/session dictionaries, endpoint tables, mailboxes, operation
-queues and hosted compatibility adapters. Pipe memory geometry and pipe
-protocol mechanics are no longer part of that remainder.
+NET-132 begins the worker owner graph with active Fast Open cookie state.
+`TcpFastOpenCookieTable` holds client cookies in owner-supplied words:
+exact remote family/address/port keys in a half-full open-addressed index,
+cookies inline, expiry removal in lookup, and an intrusive FIFO list for
+update and eviction order. The table is in the kernel-profile compiled set;
+the hosted worker's `TcpFastOpenCookieStore` is only the measured owner of
+its words. This replaces the worker's dictionary plus array order without
+changing wire behavior: cookies remain opaque, exact remote-port identity
+isolates services, plausible implementation expiry prefixes act only as
+hints, foreign cookies survive until FIFO eviction, and a full cache evicts
+the oldest key as composition memory policy. Behavioral parity with the
+former dictionary/FIFO oracle and scale coverage at fixed-table capacity
+land with the mechanism.
+
+NET-133 converts loopback reinjection ownership. `LoopbackQueue` is a
+fixed-memory FIFO over the converted message-ring primitive: one packet
+slot plus the frame's bytes, with the oldest frame removed only after
+input has finished reading it so a same-pass answer cannot overwrite the
+frame being parsed. NetPump sizes the ring once at creation, NetWorker
+sizes it from the loopback fair queue's sixty-four packets and the largest
+representable link frame, and publication beyond the memory is transmit
+backpressure rather than silent loss or lazy growth. The hosted array
+rendering exists only at the input adapter boundary; the benchmark now
+sizes burst memory explicitly and continues to prove drain cost linear in
+frames drained. The mechanism is in the kernel-profile compiled set.
+
+NET-134 converts the worker's interface-address inventory. NetWorker no
+longer copies registration inventory into a growing array: it owns one
+`InterfaceAddressList` through `InterfaceAddressStore`, sized to the
+registration's address limit when composed from a registration and to the
+mechanism bound for a directly constructed worker. Replacement is atomic
+at capacity: a list naming too many records is refused before the old
+inventory changes, while duplicate assignment refreshes the same record.
+IPv4/IPv6 source selection, RFC 4443 error-source selection, temporary
+address preference and membership-report source selection traverse the
+fixed list directly, preserving assignment order without per-pass array
+filters.
+
+What remains outside the kernel profile is the rest of the pump/worker
+owner graph: connection/session dictionaries, endpoint tables, mailboxes,
+operation queues and hosted compatibility adapters. Pipe memory geometry,
+pipe protocol mechanics, the worker's active Fast Open cookie cache,
+loopback reinjection memory and interface-address inventory are no longer
+part of that remainder.
 
 ### Step 3: retire LegacyArrayForms
 

@@ -439,10 +439,10 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
 
   try ring.deviceList(.audioInput, out: outputBytes, key: 1)
   try ring.streamOpen(
-    StreamDescriptor(deviceClass: .audioInput, deviceId: 0x51, bufferCount: 8, bufferSize: 2048),
+    StreamDescriptor(deviceClass: .audioInput, deviceId: 0x51, bufferCount: 8, bufferSize: 0),
     storage: descriptor, key: 2)
   try ring.streamEnqueue(
-    Handle(raw: 50), index: 3, packet: StreamPacket(timestamp: 99, length: 128, flags: 3, sequence: 77),
+    Handle(raw: 50), index: 3, packet: StreamPacket(timestamp: 99, length: 128, flags: [.discontinuity, .endOfStream], sequence: 77),
     storage: packet, key: 3)
   try ring.streamStart(Handle(raw: 50), key: 4)
   try ring.streamStop(Handle(raw: 50), key: 5)
@@ -494,7 +494,7 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
   #expect(Array(descriptorBytes[0..<4]) == byteArray(DeviceClass.audioInput.rawValue.littleEndian))
   #expect(Array(descriptorBytes[8..<16]) == byteArray(UInt64(0x51).littleEndian))
   #expect(Array(descriptorBytes[16..<20]) == byteArray(UInt32(8).littleEndian))
-  #expect(Array(descriptorBytes[20..<24]) == byteArray(UInt32(2048).littleEndian))
+  #expect(Array(descriptorBytes[20..<24]) == byteArray(UInt32(0).littleEndian))
   #expect(descriptorBytes[24...].allSatisfy { $0 == 0 })
   let packetBytes = Array(packet)
   #expect(Array(packetBytes[0..<8]) == byteArray(UInt64(99).littleEndian))
@@ -506,6 +506,44 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
   for key in 1...8 {
     let completion = port.completion()
     #expect(completion?.key == UInt64(key))
+  }
+
+  // Ring submission has exactly the system call's geometry validation:
+  // impossible slot counts and unknown flags publish nothing, while the
+  // zero size above proves computed-size negotiation is not confused with
+  // an invalid zero-sized ring.
+  for count: UInt32 in [1, 33] {
+    let impossible = StreamDescriptor(
+      deviceClass: .audioInput, deviceId: 0x51, bufferCount: count, bufferSize: 1024)
+    #expect(
+      refused { try ring.streamOpen(impossible, storage: descriptor, key: 20) }
+        == .invalidArgument)
+    #expect(
+      refused {
+        try ring.streamReconfigure(
+          Handle(raw: 50), descriptor: impossible, storage: replacement, key: 21)
+      } == .invalidArgument)
+  }
+  var unknownFlags = StreamDescriptor(
+    deviceClass: .audioInput, deviceId: 0x51, bufferCount: 2, bufferSize: 1024)
+  unknownFlags.flags = StreamFlags(rawValue: 1 << 4)
+  #expect(
+    refused { try ring.streamOpen(unknownFlags, storage: descriptor, key: 22) }
+      == .invalidArgument)
+  let oversize = StreamDescriptor(
+    deviceClass: .audioInput, deviceId: 0x51, bufferCount: 2,
+    bufferSize: StreamDescriptor.maximumBufferSize + 1)
+  #expect(
+    refused { try ring.streamOpen(oversize, storage: descriptor, key: 23) }
+      == .outOfRange)
+  #expect(
+    refused {
+      try ring.streamReconfigure(
+        Handle(raw: 50), descriptor: oversize, storage: replacement, key: 24)
+    } == .outOfRange)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 0)
   }
 }
 
@@ -669,6 +707,20 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
       try ring.endpointSend(
         Handle(raw: 31), buffers: UnsafeBufferPointer(timed), flags: [.transmitTime, .more],
         key: 4)
+    } == .invalidArgument)
+  // Undefined send and receive bits are no more ring payload than syscall
+  // payload: they are refused before a submission is published.
+  #expect(
+    refused {
+      try ring.endpointSend(
+        Handle(raw: 31), buffers: UnsafeBufferPointer(timed),
+        flags: SendFlags(rawValue: 1 << 3), key: 44)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.endpointReceive(
+        Handle(raw: 31), buffers: UnsafeBufferPointer(plain),
+        flags: ReceiveFlags(rawValue: 1 << 2), key: 45)
     } == .invalidArgument)
   messages[1] = Datagram(buffers: UnsafeBufferPointer(plain), address: destination)
   #expect(

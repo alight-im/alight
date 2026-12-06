@@ -159,3 +159,33 @@ public func unsealStorage(
     context: context,
     into: output)
 }
+
+/// Capability-checked canonical sealed-storage production. The key handle
+/// must carry `KernelKeyRights.seal`; after admission the byte format,
+/// disjointness and write-nothing behavior are exactly `sealStorage`.
+public func sealStorage(
+  keyring: borrowing KernelKeyring, key: KernelKeyObjectCapability,
+  context: UnsafeRawBufferPointer, plaintext: UnsafeRawBufferPointer,
+  nonce: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard kernelKeyUseAdmission(keyring: keyring, capability: key, use: .seal) == .admitted
+  else { return false }
+  return sealStorage(
+    keyring: keyring, key: key.reference, context: context, plaintext: plaintext,
+    nonce: nonce, into: output)
+}
+
+/// Capability-checked canonical sealed-storage opening. The key handle must
+/// carry `KernelKeyRights.open`; after admission the byte format, context
+/// equality proof, tag proof and write-nothing failure behavior are exactly
+/// `unsealStorage`.
+public func unsealStorage(
+  keyring: borrowing KernelKeyring, key: KernelKeyObjectCapability,
+  context: UnsafeRawBufferPointer, sealed: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard kernelKeyUseAdmission(keyring: keyring, capability: key, use: .open) == .admitted
+  else { return false }
+  return unsealStorage(
+    keyring: keyring, key: key.reference, context: context, sealed: sealed, into: output)
+}

@@ -31,6 +31,9 @@ public struct KernelMcsNode: ~Copyable, Sendable {
     UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
   ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
+  /// Initialize a clear node. The node is not independently valid storage for
+  /// acquisitions until the caller pins a slab containing it and constructs
+  /// the lock, which reinitializes every protocol word as one admission edge.
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -92,7 +95,10 @@ public enum KernelMcsReleaseResult: Equatable, Sendable {
 /// by the architecture mask operation and is consumed only by the matching
 /// restore operation supplied to `unlockInterrupts`.
 public struct KernelMcsInterruptTicket: Equatable, Sendable {
+  /// Ownership evidence for the lock queue position.
   public let ticket: KernelMcsTicket
+  /// Opaque architecture token returned by the mask operation and consumed by
+  /// its matching restore operation.
   public let token: UInt64
 }
 
@@ -100,8 +106,11 @@ public struct KernelMcsInterruptTicket: Equatable, Sendable {
 /// the architecture interrupt state before returning, so no token escapes a
 /// failed acquisition.
 public enum KernelMcsInterruptAcquireResult: Equatable, Sendable {
+  /// The lock was acquired while interrupts were masked.
   case acquired(KernelMcsInterruptTicket)
+  /// The node was already in use; interrupt state was restored.
   case contextBusy
+  /// The node index was outside fixed storage; interrupt state was restored.
   case invalid
 }
 
@@ -109,9 +118,13 @@ public enum KernelMcsInterruptAcquireResult: Equatable, Sendable {
 /// architecture interrupt state before returning, so no token escapes a
 /// failed attempt.
 public enum KernelMcsInterruptTryAcquireResult: Equatable, Sendable {
+  /// The empty tail was claimed while interrupts were masked.
   case acquired(KernelMcsInterruptTicket)
+  /// The tail was occupied; nothing was queued and interrupt state was restored.
   case contended
+  /// The node was already in use; interrupt state was restored.
   case contextBusy
+  /// The node index was outside fixed storage; interrupt state was restored.
   case invalid
 }
 
@@ -209,7 +222,7 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
       guard (current & 3) == 0 else { return nil }
       let ticket = current &+ 1
       if nodes[node].state.compareExchange(
-        expected: current, desired: ticket, ordering: .acquiringAndReleasing
+        expected: current, desired: ticket, ordering: .acquiring
       ).exchanged {
         return ticket
       }
@@ -247,17 +260,6 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     return KernelMcsTicket(node: node, serial: serial)
   }
 
-  // Caller does not hold the lock and has not claimed the node. Lock-order
-  // validation, when compiled, happens in the public wrapper before this
-  // queue operation so a waiting acquisition has the same ordering edge as
-  // every other spinlock acquisition.
-  @_semantics("tarwin.context.any")
-  private borrowing func lockCritical(node: Int) -> KernelMcsAcquireResult {
-    guard let serial = claim(node) else { return .contextBusy }
-    arm(node)
-    return .acquired(enqueueAndWait(node: node, serial: serial))
-  }
-
   /// Acquire the lock, spinning on this caller's own node until every earlier
   /// queued owner has released. The caller must not already be using `node`
   /// for another acquisition and must eventually pass the returned ticket to
@@ -265,18 +267,16 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public borrowing func lock(node: Int) -> KernelMcsAcquireResult {
     guard valid(node) else { return .invalid }
+    guard let serial = claim(node) else { return .contextBusy }
+    // A refused overlapping acquisition neither waits nor becomes held, so it
+    // must not record even a temporary lock-order edge. Validation starts here,
+    // after admission but before tail insertion, and therefore covers every
+    // acquisition that can actually wait.
     #if TARWIN_LOCK_ORDER
-      let orderContext = LockOrderDebug.acquire(lockClass)
-      let result = lockCritical(node: node)
-      switch result {
-      case .acquired: break
-      case .contextBusy, .invalid:
-        LockOrderDebug.release(lockClass, context: orderContext)
-      }
-      return result
-    #else
-      return lockCritical(node: node)
+      LockOrderDebug.acquire(lockClass)
     #endif
+    arm(node)
+    return .acquired(enqueueAndWait(node: node, serial: serial))
   }
 
   /// Try to acquire without queueing or spinning. `.contended` means the
@@ -315,11 +315,14 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     // Enter the exclusive releasing state before touching queue ownership.
     // This one compare-exchange is the exactly-once release edge: a copied or
     // stale ticket that races the live release observes a different lifecycle
-    // word and cannot perform a second handoff.
+    // word and cannot perform a second handoff. Atomicity alone selects the
+    // releaser, so the compare-exchange is relaxed; the ownership-release
+    // ordering is supplied below by the tail retirement compare-exchange or
+    // successor waiting-word store as appropriate.
     guard nodes[node].state.compareExchange(
       expected: ticket.serial,
       desired: ticket.serial &+ 2,
-      ordering: .acquiringAndReleasing
+      ordering: .relaxed
     ).exchanged else { return .stale }
 
     let mine = encoded(node)

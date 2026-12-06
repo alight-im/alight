@@ -189,6 +189,32 @@ final class LockOrderDebugTests: XCTestCase {
     }
   }
 
+  /// Refused overlapping node admission neither waits nor becomes held. It
+  /// must therefore leave no validator edge behind; otherwise the refusal
+  /// itself would fabricate lock ordering (or even a self-cycle) that no
+  /// acquisition ever created.
+  func testARefusedMcsNodeAdmissionRecordsNoOrder() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedMcsLock(LockClass(56)) { outer in
+      withClassedMcsLock(LockClass(57)) { inner in
+        guard case .acquired(let outerTicket) = outer.lock(node: 0) else {
+          return XCTFail("outer MCS acquisition failed")
+        }
+        XCTAssertEqual(outer.lock(node: 0), .contextBusy)
+        guard case .acquired(let innerTicket) = inner.lock(node: 1) else {
+          return XCTFail("inner MCS acquisition failed")
+        }
+        XCTAssertFalse(installed.validator.pointee.hasEdge(outer: 56, nested: 56))
+        XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 56, nested: 57))
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
+        XCTAssertEqual(inner.unlock(innerTicket), .released)
+        XCTAssertEqual(outer.unlock(outerTicket), .released)
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+      }
+    }
+  }
+
   /// A successful MCS try acquisition is a held-class event rather than a
   /// false waiting edge, matching the ticket spinlock's SY-024 behavior.
   func testAClassedMcsTryLockIsHeldButNotOrdered() throws {

@@ -222,3 +222,35 @@ public func validTpmBoundAttestation(
     },
     identityChainValid: identityChainValid)
 }
+
+/// Parse and verify one canonical `TAS1` attestation envelope whose quote is
+/// Tarwin TPM evidence. The wire parser must accept the complete envelope
+/// before any identity or signature callback is reachable; after that the
+/// behavior is exactly `validTpmBoundAttestation`, including reconstruction
+/// of the signed transcript from the parsed statement rather than trust in a
+/// second transcript copy transported beside the quote.
+public func validTpmAttestationStatementWire(
+  _ bytes: UnsafeRawBufferPointer,
+  expectedNonce: [UInt8],
+  trustedMeasurements: AttestationMeasurementCatalog,
+  certifiedReleaseRoot: Bool,
+  enrolledUserRoot: Bool,
+  measuredDeveloperMode: Bool,
+  measuredDebugImage: Bool,
+  transcriptStorage: UnsafeMutableRawBufferPointer,
+  quoteSignatureValid: ([UInt8], UnsafeRawBufferPointer, UnsafeRawBufferPointer) -> Bool,
+  identityChainValid: ([UInt8]) -> Bool
+) -> Bool {
+  guard let statement = parseAttestationStatementWire(bytes) else { return false }
+  return validTpmBoundAttestation(
+    statement,
+    expectedNonce: expectedNonce,
+    trustedMeasurements: trustedMeasurements,
+    certifiedReleaseRoot: certifiedReleaseRoot,
+    enrolledUserRoot: enrolledUserRoot,
+    measuredDeveloperMode: measuredDeveloperMode,
+    measuredDebugImage: measuredDebugImage,
+    transcriptStorage: transcriptStorage,
+    quoteSignatureValid: quoteSignatureValid,
+    identityChainValid: identityChainValid)
+}

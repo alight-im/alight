@@ -89,14 +89,15 @@ private func big<S: ByteSource>(_ bytes: S, at offset: UInt64, bytes count: UInt
 
 /// The UFS version a Device descriptor reports (wSpecVersion, bytes
 /// 16..<18, big-endian: major in bits 15..8, minor in bits 7..4, both
-/// binary-coded decimal). Zero, or a digit past nine, is no version.
+/// binary-coded decimal). Zero, a digit past nine or a nonzero reserved low
+/// minor nibble is no version.
 public func ufsVersion<S: ByteSource>(deviceDescriptor: S) -> (major: UInt16, minor: UInt16)? {
   guard ufsDescriptor(deviceDescriptor, type: 0, minimum: 18) else { return nil }
   let version = big(deviceDescriptor, at: 16, bytes: 2)
   let tens = version >> 12
   let ones = (version >> 8) & 0xf
   let minor = (version >> 4) & 0xf
-  guard version != 0, tens <= 9, ones <= 9, minor <= 9 else { return nil }
+  guard version != 0, tens <= 9, ones <= 9, minor <= 9, version & 0xf == 0 else { return nil }
   return (UInt16(tens * 10 + ones), UInt16(minor))
 }
 

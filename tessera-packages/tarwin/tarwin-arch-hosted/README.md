@@ -918,7 +918,8 @@ the code it would run on hardware in its host tests:
   `HostedResetDomain` has a TPM 2.0, `rootOfTrust`, a `HostedDeviceRegisters`
   device behind the locality-zero FIFO register window that
   `mapDeviceMemory` maps like any other device. It runs real commands:
-  PCR extend and read (one SHA-256 bank), hash and event sequences,
+  PCR extend and read (one SHA-256 bank, with each read digest in the
+  wire's algorithm-plus-value `TPMT_HA` form), hash and event sequences,
   non-volatile ordinary and counter indexes (define, read public, read,
   write, increment, write-lock), the platform and owner authorizations and
   random bytes, read-lock and undefine, with password, HMAC, policy and
@@ -1097,10 +1098,13 @@ runs against the hosted model (decision AH-074):
   and `HostedMachine.calibrateBootCounter(tables:bus:policy:)`, the boot
   calibration over the references firmware's tables name (section 17.1).
 - `TarwinArchHostedSecurity`: `HostedProtectionKey` as tarwin-security's
-  `ProtectionKeyHardware`, and `HostedKeyedProtectedData`, the kernel's
+  `ProtectionKeyHardware`, `HostedKeyedProtectedData`, the kernel's
   `KernelProtectedData` over pages mapped once under a protection key
-  (section 25.2). A store outside the gated writer is a protection-key
-  fault that changes nothing.
+  (section 25.2), and `HostedAliasProtectedData`, the same production
+  protected-data object over the primary read-only-pages/per-CPU-alias form
+  of section 25.2.1. A store outside the keyed gated writer is a
+  protection-key fault that changes nothing; the alias form has no writable
+  representation at all outside the calling CPU's one open page alias.
 - `TarwinArchHostedSyscall`: `HostedUserCopy` as tarwin-syscall's
   fault-recoverable `UserCopyPrimitive` (section 10.3), including the bulk
   copies the system-call provider adapter uses.
@@ -1113,6 +1117,14 @@ runs against the hosted model (decision AH-074):
   `UART16550Registers`, so the production early-console driver starts,
   writes logical text and binary bytes and paces output against the hosted
   UART's real FIFO and wire state (sections 4, 6 and 28.5).
+  `TPMProtectedSlotByteStore` adapts the pinned protected-slot object of
+  decisions BO-012 and BO-054 to tarwin-boot's `ProtectedSlotByteStore`;
+  hosted validation composes it with tarboot's production pinned public-area
+  Names so slot arming, selection, try accounting and confirmation run
+  through real TPM FIFO commands. The same validation runs tarwin-boot's
+  production security-floor reader, bounded increment sequence and
+  boot-lifetime write lock (decision BO-004) against the pinned counter on
+  the hosted TPM.
   `publishHostedUEFITables` writes the checksummed UEFI system and runtime
   services tables firmware publishes, so production
   `admitUEFIRuntimeServices` validates real bytes, and

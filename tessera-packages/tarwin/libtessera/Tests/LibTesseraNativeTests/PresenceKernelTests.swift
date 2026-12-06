@@ -179,6 +179,12 @@ private func onEveryPresence(
           presence: presence, target: node, rights: [], lifetime: .session, token: token,
           port: port, key: 2)
       } == .invalidArgument)
+    #expect(
+      refusal {
+        try tessera.grantRequest(
+          presence: presence, target: node, rights: Rights(rawValue: UInt64(1) << 32),
+          lifetime: .session, token: token, port: port, key: 3)
+      } == .invalidArgument)
     #expect(service.requests.count == before)
   }
 }
@@ -188,6 +194,7 @@ private func onEveryPresence(
     let suggested = Array("notes.txt".utf8)
     try suggested.withUnsafeBytes { name in
       var options = PickerOptions(rights: [.read, .write], lifetime: .session)
+      options.flags = [.allowSubtree, .showHidden]
       options.forProcess = child
       options.startLocation = node
       options.suggestedName = Buffer(name)
@@ -197,10 +204,13 @@ private func onEveryPresence(
     let request = try #require(service.requests.last)
     #expect(request.number == TarwinCall.pickerPresent)
     #expect(request.words[0] == presence.raw)
-    #expect(request.words[1] == UInt64(PickerMode.saveFile.rawValue))
+    // Wire contract section 14.2: SaveFile follows OpenDirectories as mode 4.
+    #expect(request.words[1] == 4)
     #expect(request.words[4] == port.raw && request.words[5] == 41)
     #expect(Rights(rawValue: request.word(request.options, 0)) == [.read, .write])
     #expect(UInt32(truncatingIfNeeded: request.word(request.options, 8)) == GrantLifetime.session.rawValue)
+    // Wire contract section 14.2: ALLOW_SUBTREE and SHOW_HIDDEN are bits 0 and 1.
+    #expect(UInt32(truncatingIfNeeded: request.word(request.options, 12)) == 3)
     #expect(request.word(request.options, 16) == child.raw)
     #expect(request.word(request.options, 24) == node.raw)
     #expect(request.suggestedName == suggested)
@@ -215,6 +225,102 @@ private func onEveryPresence(
           key: 42)
       } == .accessDenied)
     #expect(service.requests.count == 1)
+  }
+}
+
+
+@Test func pickerModesAndReservedFlagsAreExactAtTheBoundary() throws {
+  try onEveryPresence { tessera, service in
+    let options = PickerOptions(rights: [.read], lifetime: .session)
+    try tessera.pickerPresent(
+      presence: presence, mode: .openDirectories, options: options, token: token, port: port,
+      key: 42)
+    let request = try #require(service.requests.last)
+    // Wire contract section 14.2: OpenDirectories is the multi-selection mode 3.
+    #expect(request.words[1] == 3)
+
+    var reserved = PickerOptions(rights: [.read], lifetime: .session)
+    reserved.flags = PickerFlags(rawValue: 1 << 2)
+    let before = service.requests.count
+    #expect(
+      refusal {
+        try tessera.pickerPresent(
+          presence: presence, mode: .openFile, options: reserved, token: token, port: port,
+          key: 43)
+      } == .invalidArgument)
+    // Reserved bits are a local wire-shape failure: the kernel is not entered
+    // and the Presence service sees no request.
+    #expect(service.requests.count == before)
+  }
+}
+
+@Test func pickerTextAndRequestedRightsAreValidatedBeforeEntry() throws {
+  try onEveryPresence { tessera, service in
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    let slashName = Array("bad/name".utf8)
+    let oversizedText = [UInt8](repeating: UInt8(ascii: "x"), count: 4097)
+    let entries = service.requests.count
+
+    try malformed.withUnsafeBytes { malformed in
+      try slashName.withUnsafeBytes { slash in
+        try oversizedText.withUnsafeBytes { oversized in
+          let emptyRights = PickerOptions(rights: [], lifetime: .session)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .openFile, options: emptyRights, token: token,
+                port: port, key: 60)
+            } == .invalidArgument)
+
+          let reservedRights = PickerOptions(
+            rights: Rights(rawValue: UInt64(1) << 32), lifetime: .session)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .openFile, options: reservedRights, token: token,
+                port: port, key: 61)
+            } == .invalidArgument)
+
+          var malformedTitle = PickerOptions(rights: [.read], lifetime: .session)
+          malformedTitle.title = Buffer(malformed)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .openFile, options: malformedTitle, token: token,
+                port: port, key: 62)
+            } == .invalidArgument)
+
+          var nullText = PickerOptions(rights: [.read], lifetime: .session)
+          nullText.allowedKinds = Buffer(address: 0, length: 1)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .openFile, options: nullText, token: token,
+                port: port, key: 63)
+            } == .invalidArgument)
+
+          var longTitle = PickerOptions(rights: [.read], lifetime: .session)
+          longTitle.title = Buffer(oversized)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .openFile, options: longTitle, token: token,
+                port: port, key: 64)
+            } == .invalidArgument)
+
+          var badSaveName = PickerOptions(rights: [.create], lifetime: .session)
+          badSaveName.suggestedName = Buffer(slash)
+          #expect(
+            refusal {
+              try tessera.pickerPresent(
+                presence: presence, mode: .saveFile, options: badSaveName, token: token,
+                port: port, key: 65)
+            } == .invalidPath)
+        }
+      }
+    }
+    // Every malformed shape was local: no request crossed the kernel boundary.
+    #expect(service.requests.count == entries)
   }
 }
 
@@ -289,5 +395,47 @@ private func onEveryPresence(
     #expect(redirect.name == capability)
     #expect(redirect.words[4] == port.raw && redirect.words[5] == 52)
     #expect(redirect.tokenWords == [0xAA, 0xBB, 4, 900])
+  }
+}
+
+@Test func authorizationAndSettingsRespectTheirExactTransportBounds() throws {
+  try onEveryPresence { tessera, service in
+    let largestName = [UInt8](repeating: UInt8(ascii: "a"), count: 4096)
+    let tooLongName = [UInt8](repeating: UInt8(ascii: "a"), count: 4097)
+    let largestParameters = [UInt8](repeating: 0, count: 65_536)
+    let tooLongParameters = [UInt8](repeating: 0, count: 65_537)
+    try largestName.withUnsafeBytes { name in
+      try tooLongName.withUnsafeBytes { longName in
+        try largestParameters.withUnsafeBytes { parameters in
+          try tooLongParameters.withUnsafeBytes { longParameters in
+            try tessera.authorizationRequest(
+              presence: presence, capability: name, parameters: parameters, token: token,
+              port: port, key: 70)
+            try tessera.settingsRedirect(
+              presence: presence, setting: name, token: token, port: port, key: 71)
+            let entries = service.requests.count
+            #expect(entries == 2)
+            #expect(
+              refusal {
+                try tessera.authorizationRequest(
+                  presence: presence, capability: longName, parameters: parameters,
+                  token: token, port: port, key: 72)
+              } == .invalidArgument)
+            #expect(
+              refusal {
+                try tessera.authorizationRequest(
+                  presence: presence, capability: name, parameters: longParameters,
+                  token: token, port: port, key: 73)
+              } == .invalidArgument)
+            #expect(
+              refusal {
+                try tessera.settingsRedirect(
+                  presence: presence, setting: longName, token: token, port: port, key: 74)
+              } == .invalidArgument)
+            #expect(service.requests.count == entries)
+          }
+        }
+      }
+    }
   }
 }

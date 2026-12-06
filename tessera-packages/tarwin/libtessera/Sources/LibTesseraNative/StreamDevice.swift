@@ -56,11 +56,12 @@ extension StreamDescriptor {
     self.init(
       deviceClass: deviceClass, deviceId: Wire.u64(b, 8), bufferCount: Wire.u32(b, 16),
       bufferSize: Wire.u32(b, 20))
-    flags = Wire.u32(b, 24)
-    format = (
-      Wire.u64(b, 32), Wire.u64(b, 40), Wire.u64(b, 48), Wire.u64(b, 56), Wire.u64(b, 64),
-      Wire.u64(b, 72), Wire.u64(b, 80), Wire.u64(b, 88)
-    )
+    flags = StreamFlags(rawValue: Wire.u32(b, 24))
+    format = StreamFormat(
+      rawWords: (
+        Wire.u64(b, 32), Wire.u64(b, 40), Wire.u64(b, 48), Wire.u64(b, 56), Wire.u64(b, 64),
+        Wire.u64(b, 72), Wire.u64(b, 80), Wire.u64(b, 88)
+      ))
   }
 }
 
@@ -78,7 +79,7 @@ extension Completion {
   public var streamPacket: StreamPacket {
     StreamPacket(
       timestamp: result1, length: UInt32(truncatingIfNeeded: aux),
-      flags: UInt32(truncatingIfNeeded: aux >> 32))
+      flags: StreamPacketFlags(rawValue: UInt32(truncatingIfNeeded: aux >> 32)))
   }
 }
 
@@ -106,7 +107,7 @@ public enum StreamDeviceEvent: Sendable {
         index: Wire.u32(b, 4),
         packet: StreamPacket(
           timestamp: Wire.u64(payload, 0), length: Wire.u32(payload, 8),
-          flags: Wire.u32(payload, 12), sequence: Wire.u64(payload, 16)))
+          flags: StreamPacketFlags(rawValue: Wire.u32(payload, 12)), sequence: Wire.u64(payload, 16)))
     case 2: self = .state(StreamState(rawValue: Wire.u32(payload, 0)))
     case 4: self = .flush
     case 5:
@@ -156,9 +157,8 @@ extension LibTessera {
     _ descriptor: StreamDescriptor, buffers: UnsafeBufferPointer<Handle>
   ) throws(TesseraError) -> StreamEnds {
     // The kernel reads `bufferCount` names from the address it is given.
-    guard descriptor.bufferSize != 0, descriptor.bufferCount != 0,
-      buffers.count == Int(descriptor.bufferCount)
-    else { throw TesseraError(.invalidArgument) }
+    try descriptor.validateRingShape()
+    guard buffers.count == Int(descriptor.bufferCount) else { throw TesseraError(.invalidArgument) }
     return try withRecord(StreamDescriptor.byteCount) { (bytes) throws(TesseraError) in
       descriptor.encode(into: bytes)
       let result = try call(
@@ -188,10 +188,11 @@ extension LibTessera {
   public mutating func streamComplete(
     _ stream: Handle, index: UInt32, packet: StreamPacket, status: StreamSlotStatus = .delivered
   ) throws(TesseraError) {
+    guard packet.hasValidFlags else { throw TesseraError(.invalidArgument) }
     try withRecord(StreamPacket.byteCount) { (bytes) throws(TesseraError) in
       Wire.put(packet.timestamp, bytes, 0)
       Wire.put(packet.length, bytes, 8)
-      Wire.put(packet.flags, bytes, 12)
+      Wire.put(packet.flags.rawValue, bytes, 12)
       Wire.put(packet.sequence, bytes, 16)
       _ = try call(
         TarwinCall.streamComplete, stream.raw, UInt64(index), address(bytes.baseAddress),
@@ -216,9 +217,8 @@ extension LibTessera {
   public mutating func streamConfigure(
     _ stream: Handle, descriptor: StreamDescriptor, buffers: UnsafeBufferPointer<Handle>
   ) throws(TesseraError) {
-    guard descriptor.bufferSize != 0, descriptor.bufferCount != 0,
-      buffers.count == Int(descriptor.bufferCount)
-    else { throw TesseraError(.invalidArgument) }
+    try descriptor.validateRingShape()
+    guard buffers.count == Int(descriptor.bufferCount) else { throw TesseraError(.invalidArgument) }
     try withRecord(StreamDescriptor.byteCount) { (bytes) throws(TesseraError) in
       descriptor.encode(into: bytes)
       _ = try call(

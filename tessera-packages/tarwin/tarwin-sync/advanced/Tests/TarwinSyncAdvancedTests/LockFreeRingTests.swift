@@ -251,7 +251,7 @@ final class LockFreeRingTests: XCTestCase {
   func testMpscEmptyEdgeNeverSkipsAGenerationAcrossWraparound() throws {
     let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
     var next = UInt64(0)
-    for round in 0..<256 {
+    for _ in 0..<256 {
       while fixture.ring.enqueue(next) == .enqueued {
         next &+= 1
       }

@@ -298,6 +298,99 @@ final class NetHostedTests: XCTestCase {
     XCTAssertEqual(try datagram6.hopLimit(), 21)
     try datagram6.setTypeOfService(9)
     XCTAssertEqual(try datagram6.typeOfService(), 9)
+    try datagram6.setBroadcastAllowed(true)
+    XCTAssertTrue(try datagram6.broadcastAllowed(),
+      "the gate is datagram endpoint state even though IPv6 has no limited-broadcast destination form")
+  }
+
+  func testBroadcastEndpointGateIsIndependentOfPolicy() throws {
+    let broadcastPrefix = NetPrefix("255.255.255.255/32")!
+    let broadcast = NetAddress("255.255.255.255", port: 9)!
+    let p = NetPolicy(rules: [
+      NetRule(.allow, proto: .udp, direction: .outbound, prefix: broadcastPrefix)
+    ])
+    p.setEntitlements(NetEntitlements(client: true), for: "app")
+    let n = HostedNetwork(policy: p)
+    let endpoint = try n.datagram(app: "app", on: v4)
+    XCTAssertFalse(try endpoint.broadcastAllowed())
+    let payload = Array("b".utf8)
+    XCTAssertThrowsError(
+      try payload.withUnsafeBytes { try endpoint.sendDatagram($0, to: broadcast) }
+    ) {
+      XCTAssertEqual($0 as? NetError, .denied("broadcast"),
+        "a policy-allowed limited broadcast is still refused until the endpoint option is enabled")
+    }
+    XCTAssertEqual(n.deniedCount, 0,
+      "the endpoint gate is not network-policy denial accounting")
+
+    try endpoint.setBroadcastAllowed(true)
+    XCTAssertTrue(try endpoint.broadcastAllowed())
+    _ = try payload.withUnsafeBytes { try endpoint.sendDatagram($0, to: broadcast) }
+    XCTAssertEqual(n.deniedCount, 0,
+      "reaching the host routing decision means both endpoint and policy gates passed")
+
+    let associated = try n.connectDatagram(app: "app", on: v4, to: broadcast)
+    XCTAssertEqual(payload.withUnsafeBytes { associated.send(vector: [$0]) }, .denied,
+      "endpointConnect cannot bypass the per-endpoint broadcast gate")
+    XCTAssertThrowsError(
+      try payload.withUnsafeBytes {
+        var batch = [HostedDatagramSendMessage(buffers: [$0])]
+        return try associated.sendDatagrams(&batch)
+      }
+    ) {
+      XCTAssertEqual($0 as? NetError, .denied("broadcast"),
+        "a batch whose first connected message hits the endpoint gate reports the refusal rather than an empty success")
+    }
+    try associated.setBroadcastAllowed(true)
+    XCTAssertNotEqual(payload.withUnsafeBytes { associated.send(vector: [$0]) }, .denied,
+      "once enabled, connected broadcast emission is decided by the host route rather than the endpoint gate")
+  }
+
+  func testDatagramReceiveTimestampsAndTruncationIPv4AndIPv6() throws {
+    for family in [NetAddress.Family.v4, .v6] {
+      let n = net()
+      let receiver = try n.datagram(app: "app", on: .loopback(family))
+      let sender = try n.datagram(app: "app", on: .loopback(family))
+      let receiverAddress = try XCTUnwrap(receiver.local)
+      try receiver.setReceiveTimestamps(true)
+      XCTAssertTrue(try receiver.receiveTimestamps())
+
+      let longPayload = Array("truncated".utf8)
+      XCTAssertEqual(
+        try longPayload.withUnsafeBytes { try sender.sendDatagram($0, to: receiverAddress) },
+        .bytes(longPayload.count))
+      wait(receiver.fd)
+      var short = [UInt8](repeating: 0, count: 4)
+      let truncated = try short.withUnsafeMutableBytes {
+        try receiver.receiveDatagramDetailed(vector: [$0])
+      }
+      XCTAssertEqual(truncated?.transferred, short.count)
+      XCTAssertEqual(truncated?.truncated, true,
+        "the metadata keeps a datagram's loss-of-tail evidence instead of presenting it as a short stream read")
+      let firstStamp = try XCTUnwrap(truncated?.timestampNanoseconds,
+        "the host must attach receive-time evidence once the datagram timestamp option is enabled")
+      XCTAssertGreaterThan(firstStamp, 0)
+      XCTAssertEqual(truncated?.destination, NetAddress.loopback(family),
+        "packet information exposes the local destination tuple fact rather than the sender or bound port")
+
+      let fullPayload = Array("whole".utf8)
+      XCTAssertEqual(
+        try fullPayload.withUnsafeBytes { try sender.sendDatagram($0, to: receiverAddress) },
+        .bytes(fullPayload.count))
+      wait(receiver.fd)
+      var whole = [UInt8](repeating: 0, count: 16)
+      let complete = try whole.withUnsafeMutableBytes {
+        try receiver.receiveDatagramDetailed(vector: [$0])
+      }
+      XCTAssertEqual(complete?.transferred, fullPayload.count)
+      XCTAssertEqual(complete?.truncated, false)
+      let secondStamp = try XCTUnwrap(complete?.timestampNanoseconds)
+      XCTAssertGreaterThanOrEqual(secondStamp, firstStamp,
+        "receive-time evidence is ordered with packet arrival, not with application inspection")
+      XCTAssertEqual(Array(whole.prefix(fullPayload.count)), fullPayload)
+      receiver.close()
+      sender.close()
+    }
   }
 
   func testListenerDropsFilteredPeers() throws {
@@ -347,6 +440,48 @@ final class NetHostedTests: XCTestCase {
     n.policy.setRules([NetRule(.deny, direction: .outbound, ports: 9...9)])
     XCTAssertThrowsError(
       try Array("z".utf8).withUnsafeBytes { try a.sendDatagram($0, to: .loopback(.v4, port: 9)) })
+  }
+
+  func testDatagramReuseAddressRequiresBothEndpoints() throws {
+    let n = net()
+
+    let exclusive = try n.datagram(app: "app", on: v4)
+    let exclusivePort = try XCTUnwrap(exclusive.local?.port)
+    let exclusiveTuple = NetAddress.loopback(.v4, port: exclusivePort)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: exclusiveTuple)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "an endpoint without the creation bit cannot take an occupied tuple")
+    }
+    exclusive.close()
+
+    let first = try n.datagram(app: "app", on: v4, reuseAddress: true)
+    let port = try XCTUnwrap(first.local?.port)
+    let tuple = NetAddress.loopback(.v4, port: port)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: tuple)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "reuse is not unilateral: the newcomer must carry the bit as well")
+    }
+    let second = try n.datagram(app: "app", on: tuple, reuseAddress: true)
+    XCTAssertEqual(second.local, tuple,
+      "two datagram endpoints created with ReuseAddress share the exact tuple")
+
+    let peer = try n.datagram(app: "app", on: v4)
+    let payload = Array("shared".utf8)
+    XCTAssertEqual(
+      try payload.withUnsafeBytes { try peer.sendDatagram($0, to: tuple) }, .bytes(payload.count))
+    XCTAssertTrue(ready(first.fd, timeout: 500) || ready(second.fd, timeout: 500),
+      "the shared tuple remains a live datagram binding rather than a merely tolerated bind")
+
+    let first6 = try n.datagram(app: "app", on: .loopback(.v6), reuseAddress: true)
+    let port6 = try XCTUnwrap(first6.local?.port)
+    let tuple6 = NetAddress.loopback(.v6, port: port6)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: tuple6)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "the IPv6 ownership rule is the same as IPv4's")
+    }
+    let second6 = try n.datagram(app: "app", on: tuple6, reuseAddress: true)
+    XCTAssertEqual(second6.local, tuple6,
+      "ReuseAddress is transport-independent datagram endpoint state")
   }
 
   func testDatagramBroadcastOptionAndMulticastMembership() throws {
@@ -500,6 +635,8 @@ final class NetHostedTests: XCTestCase {
       "the pre-connect bind fixes the source tuple visible to the peer")
     wait(client.fd, write: true)
     XCTAssertEqual(client.connectResult(), .some(nil))
+    try server.setReceiveTimestamps(true)
+    XCTAssertTrue(try server.receiveTimestamps())
 
     let first = Array("he".utf8)
     let second = Array("llo".utf8)
@@ -512,12 +649,16 @@ final class NetHostedTests: XCTestCase {
     wait(server.fd)
     var head = [UInt8](repeating: 0, count: 2)
     var tail = [UInt8](repeating: 0, count: 8)
-    let received = head.withUnsafeMutableBytes { headBytes in
+    let reception = head.withUnsafeMutableBytes { headBytes in
       tail.withUnsafeMutableBytes { tailBytes in
-        server.receive(vector: [headBytes, tailBytes])
+        server.receiveDetailed(vector: [headBytes, tailBytes])
       }
     }
-    XCTAssertEqual(received, .bytes(first.count + second.count))
+    XCTAssertEqual(reception.outcome, .bytes(first.count + second.count))
+    if let timestamp = reception.timestampNanoseconds {
+      XCTAssertGreaterThan(timestamp, 0,
+        "a host that exports stream receive timestamps supplies real nonzero packet evidence")
+    }
     XCTAssertEqual(head + Array(tail.prefix(second.count)), first + second)
 
     let clientInfo = client.info()
@@ -601,6 +742,7 @@ final class NetHostedTests: XCTestCase {
   func testDatagramBatchPreservesMessageBoundaries() throws {
     let n = net()
     let server = try n.datagram(app: "app", on: .loopback(.v4))
+    try server.setReceiveTimestamps(true)
     let serverAddress = try XCTUnwrap(server.local)
     let client = try n.datagram(app: "app", on: .loopback(.v4))
 
@@ -633,6 +775,16 @@ final class NetHostedTests: XCTestCase {
             HostedDatagramReceiveMessage(buffers: [thirdBytes]),
           ]
           let count = try server.receiveDatagrams(&incoming)
+          if count > 0 {
+            XCTAssertNotNil(incoming[0].timestampNanoseconds,
+              "batch entries carry the same host receive-time evidence as singleton receives")
+            XCTAssertEqual(incoming[0].destination, .loopback(.v4))
+            XCTAssertFalse(incoming[0].truncated)
+          }
+          if count > 1 {
+            XCTAssertNotNil(incoming[1].timestampNanoseconds)
+            XCTAssertGreaterThanOrEqual(incoming[1].timestampNanoseconds!, incoming[0].timestampNanoseconds!)
+          }
           return (
             count,
             incoming[0].transferred, Array(firstBytes.prefix(incoming[0].transferred)),

@@ -29,6 +29,11 @@ public struct Rights: OptionSet, Sendable {
   public static let delete = Rights(rawValue: 1 << 13)
   public static let traverse = Rights(rawValue: 1 << 14)
   public static let grant = Rights(rawValue: 1 << 15)
+  /// Every right bit defined by the version-1 object model: the sixteen
+  /// generic bits and sixteen type-specific bits. Bits 32...63 are reserved
+  /// wire space, while `same` is a separate all-ones sentinel valid only in
+  /// handle duplication.
+  public static let validMask = Rights(rawValue: 0xffff_ffff)
   /// "The same rights as the source"; valid only where a call says so.
   public static let same = Rights(rawValue: .max)
   /// The rights an object gets when the calling process creates it.

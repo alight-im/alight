@@ -211,13 +211,11 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>
   ) -> Bool {
     guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
-      slots.baseAddress != nil,
       let policy = tree.policy(job), cells.count > 0,
-      cells.baseAddress != nil,
       cells.count <= Int(policy.handlesPerProcess),
       cells.count <= Int(HandleLayout.maximumSlots)
     else { return false }
-    for i in slots.indices where slots[i].thread != nil { return false }
+    for i in slots.indices where unsafe slots[i].thread != nil { return false }
     return true
   }
 
@@ -241,7 +239,7 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
     entropy: inout Source, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
   ) {
-    guard Self.backingShapeValid(
+    guard unsafe Self.backingShapeValid(
       initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells),
       let salt = HandleNamespaceRandomness.drawSalt(from: &entropy)
     else { return nil }
@@ -268,7 +266,7 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
     salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
   ) {
-    guard Self.backingShapeValid(
+    guard unsafe Self.backingShapeValid(
       initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells)
     else { return nil }
     let slots = unsafe PinnedSlab(slots)

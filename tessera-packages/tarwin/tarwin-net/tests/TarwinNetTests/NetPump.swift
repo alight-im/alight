@@ -1406,4 +1406,24 @@ final class NetPumpLoopbackTests: XCTestCase {
       publish: { e in sink.publish(e) })
     XCTAssertEqual(n, 0)
   }
+
+  func testLoopbackPublicationHonorsFixedMemoryAndDrainingReusesIt() {
+    let pump = NetPump(capacity: 4, loopbackPackets: 2, loopbackBytes: 4)
+    XCTAssertTrue(pump.publishLoopback([1, 1, 1]))
+    XCTAssertTrue(pump.publishLoopback([2]))
+    XCTAssertFalse(pump.publishLoopback([3]))
+    var seen: [[UInt8]] = []
+    let drained = pump.drainLoopback(
+      interface: 0, epoch: 1, mtu: 1500, at: 5,
+      permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { _ in true }, inputFilter: { frame in
+        seen.append(frame)
+        return false
+      })
+    XCTAssertEqual(drained, 0)
+    XCTAssertEqual(seen, [[1, 1, 1], [2]])
+    XCTAssertFalse(pump.loopbackPending)
+    XCTAssertTrue(pump.publishLoopback([3, 3, 3, 3]))
+  }
 }

@@ -151,11 +151,13 @@ final class NetPumpBenchmarkTests: XCTestCase {
     XCTAssertLessThan(perInput, 200_000, "listener-miss input exceeded the constant-time bound")
   }
 
-  /// Loopback reinjection drains in arrival order. Its queue mechanics must
-  /// cost the frames drained, not the square of a burst: a service burst is
-  /// already bounded by transport backpressure and must not amplify it here.
+  /// Loopback reinjection drains in arrival order. Its fixed-memory queue
+  /// mechanics must cost the frames drained, not the square of a burst: a
+  /// service burst is already bounded by transport backpressure and must not
+  /// amplify it here. The pump memory is sized explicitly for the burst.
   func testLoopbackDrainCostScalesWithFramesDrained() {
-    let pump = NetPump(capacity: 4)
+    let pump = NetPump(
+      capacity: 4, loopbackPackets: 16_384, loopbackBytes: 16_384 * 20)
     let frame = [UInt8](repeating: 0, count: 20)
     func measure(_ frames: Int) -> UInt64 {
       var best = UInt64.max
