@@ -98,7 +98,7 @@ func load(_ index: UInt) -> (text: UInt64, bytes: UInt64) {
   let page = UInt(ProbeHelperVector.pageBytes)
   let mapped = carve(page + (bytes + page - 1) / page * page, alignment: page)
   let vector = UnsafeMutableRawBufferPointer(rebasing: mapped[0..<Int(page)])
-  check(ProbeHelperVector.fill(vector, entry: probeHelperEntryAddress), "vector fill")
+  check(ProbeHelperVector.fill(vector, stackGuard: 0x5441_5257_494e_0000, stackFailure: 0x7000, entry: probeHelperEntryAddress), "vector fill")
   let text = mapped.baseAddress! + Int(page)
   text.copyMemory(from: source, byteCount: Int(bytes))
   harnessSyncText(text, bytes)

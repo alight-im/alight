@@ -1,0 +1,49 @@
+import DocKit
+
+/// How block quality of service crosses the scheduler boundary and how the
+/// block package uses kernel IPC objects without turning port machinery into
+/// storage policy.
+@DocPage(title: "Tarwin block QoS and kernel ports", path: "tarwin/block/qos-kernel-ports")
+enum TarwinBlockQosKernelPorts {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Block quality of service has two representations. The wire uses operation classes because every request must carry the issuer's intent across address spaces. The kernel scheduler uses its internal execution classes because preemption and inheritance belong to CPU scheduling. Block QoS composition translates between them exactly once, at the boundary where a request is admitted.
+        """#)
+
+        DocText("Class translation").docHeading(1).tocID("classes")
+
+        DocText(#"""
+        `UserInteractive` and `UserInitiated` requests bypass queued `Utility` and `Background` work. `Standard` sits between those bands. The ordering is urgency, not privilege: a background operation already issued to the device may finish, but a queued lower-class operation must not keep new foreground work waiting behind an arbitrary train of bulk I/O. Background I/O receives a share of device bandwidth rather than starvation. That share rises while the device is idle and falls when foreground work is pending.
+        """#)
+
+        DocText(#"""
+        Process ceilings are fixed-capacity evidence rather than a global scan. The kernel QoS surface keeps process membership and terminal state in caller-pinned hash slots. A terminating process keeps that fact sticky so a late child or restarted identifier cannot silently escape enforcement. This matters to block storage because an attacker or runaway process must not convert storage QoS into a memory or lookup amplification primitive.
+        """#)
+
+        DocText("Port-backed completion").docHeading(1).tocID("ports")
+
+        DocText(#"""
+        `BlockPortQueue` preserves the scheduler's ordering and restart semantics while delivering completions through Tarwin IPC ports. Completion-port reservation is exact: a scheduler operation cannot be accepted merely because a port appears to exist, and a terminal operation cannot be released while a stale ring copy could still resurrect it. Cancellation drains the reserved completion slot rather than fabricating a successful device completion.
+        """#)
+
+        DocText(#"""
+        `TarwinBlockKernel` provides the production kernel object-space implementation of the port protocol. It retains the exact port objects used by the scheduler and indexes them in fixed storage. It does not reinterpret them as file descriptors, capabilities or request identifiers. Object identity remains the kernel object's identity; scheduler identity remains the operation identifier and epoch pair. Keeping those namespaces separate is what makes exact completion validation possible.
+        """#)
+
+        DocText("Wakeup and event routing").docHeading(1).tocID("wakeups")
+
+        DocText(#"""
+        The kernel-port call machine routes object readiness, port waits and probe events. Its tests cover the wake path because a correct storage state machine is useless if the thread that owns restart or completion cannot be woken. Event routing is observational evidence only. A probe event may report acceptance, completion, restart or removal, but it never authorizes the underlying operation and never replaces exact ring validation.
+        """#)
+
+        DocText("Boundary rules").docHeading(1).tocID("boundaries")
+
+        DocText(#"""
+        Nothing in the portable block package imports K frameworks. Kernel integration is a separate package that implements the small port surface against kernel objects. Conversely, the kernel port implementation does not contain media policy: it does not decide whether a write overlaps a zone, whether an atomic unit is aligned or whether background bandwidth should rise. Those are block-layer decisions tested independently of kernel object plumbing.
+        """#)
+
+        DocText(#"""
+        This boundary keeps both sides honest. The portable scheduler can be tested at scale on a host without pretending the host test is a kernel boot. The kernel composition can be embedded-checked without hiding scheduling policy behind object-system callbacks. Parity comes from using the same wire records and scheduler state machines in both places.
+        """#)
+    }
+}

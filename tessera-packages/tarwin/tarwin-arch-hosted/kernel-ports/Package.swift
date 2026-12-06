@@ -32,6 +32,10 @@ import PackageDescription
 // - `TarwinArchHostedSched`: the hosted machine boundary and machine counter
 //   as tarwin-sched's `SchedulerMachine` and `SchedulerCounterSource`
 //   (sections 11.3, 12.10 and 17.1).
+// - `TarwinArchHostedMM`: the hosted translation cache as tarwin-mm's
+//   `TranslationInvalidator`, with exact ranges widened only as far as the
+//   address-space identifier and broadcastless units completed through the
+//   machine's remote-call interrupt (sections 13.1 and 18.3).
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],
@@ -43,6 +47,7 @@ let package = Package(
     .library(name: "TarwinArchHostedBoot", targets: ["TarwinArchHostedBoot"]),
     .library(name: "TarwinArchHostedDevice", targets: ["TarwinArchHostedDevice"]),
     .library(name: "TarwinArchHostedSched", targets: ["TarwinArchHostedSched"]),
+    .library(name: "TarwinArchHostedMM", targets: ["TarwinArchHostedMM"]),
   ],
   dependencies: [
     .package(path: ".."),
@@ -54,6 +59,7 @@ let package = Package(
     .package(path: "../../tarwin-boot"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-sched"),
+    .package(path: "../../tarwin-mm"),
     .package(path: "../../kcore"),
   ],
   targets: [
@@ -127,6 +133,19 @@ let package = Package(
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "KCore", package: "kcore"),
+      ]),
+    .target(
+      name: "TarwinArchHostedMM",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
+      ]),
+    .testTarget(
+      name: "TarwinArchHostedMMTests",
+      dependencies: [
+        "TarwinArchHostedMM",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
       ]),
   ],
   swiftLanguageModes: [.v6])

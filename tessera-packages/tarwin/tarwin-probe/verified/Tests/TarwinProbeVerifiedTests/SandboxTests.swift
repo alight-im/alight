@@ -13,7 +13,7 @@ func verifiedProbeTestCurrentFrame() -> UnsafeMutableRawPointer? { nil }
   let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 4096, alignment: 4096)
   defer { memory.deallocate() }
   let text = UnsafeMutableRawBufferPointer(start: memory.baseAddress! + 4096, count: 16)
-  #expect(installProbeHelperVector(belowText: text))
+  #expect(installProbeHelperVector(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
   guard let vector = probeHelperVectorPage(belowText: text) else {
     Issue.record("no helper vector page below aligned text")
     return
@@ -26,19 +26,21 @@ func verifiedProbeTestCurrentFrame() -> UnsafeMutableRawPointer? { nil }
     }
     #expect(word == probeHelperEntryAddress(helper))
   }
-  #expect(vector[64...].allSatisfy { $0 == 0 })
-  #expect(installedProbeHelperVectorIsExact(belowText: text))
+  #expect(vector.loadUnaligned(fromByteOffset: 56, as: UInt64.self).littleEndian == 0x1122_3344_5566_7700)
+  #expect(vector.loadUnaligned(fromByteOffset: 64, as: UInt64.self).littleEndian == 0x9000)
+  #expect(vector[72...].allSatisfy { $0 == 0 })
+  #expect(installedProbeHelperVectorIsExact(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
 
   vector[8] ^= 1
-  #expect(!installedProbeHelperVectorIsExact(belowText: text))
-  #expect(installProbeHelperVector(belowText: text))
-  #expect(installedProbeHelperVectorIsExact(belowText: text))
+  #expect(!installedProbeHelperVectorIsExact(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
+  #expect(installProbeHelperVector(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
+  #expect(installedProbeHelperVectorIsExact(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
   vector[4095] = 1
-  #expect(!installedProbeHelperVectorIsExact(belowText: text))
+  #expect(!installedProbeHelperVectorIsExact(belowText: text, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
 
   let unalignedText = UnsafeMutableRawBufferPointer(start: memory.baseAddress! + 4097, count: 16)
   #expect(probeHelperVectorPage(belowText: unalignedText) == nil)
-  #expect(!installProbeHelperVector(belowText: unalignedText))
+  #expect(!installProbeHelperVector(belowText: unalignedText, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000))
 }
 
 @Test func executionHarnessOwnsFixedPerCPUState() throws {

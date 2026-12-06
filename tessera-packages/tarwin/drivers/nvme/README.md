@@ -53,6 +53,16 @@ count. No client buffer is mapped. Cap each request at `maxDiscardBlocks`:
 the smaller of the reported single-range and total limits, or one block when
 the optional NVM-specific Identify limits are unavailable. Read-only media
 and out-of-bounds requests are refused before queue publication.
+A namespace whose packed identification descriptors report the zoned command
+set publishes `zoneBlocks` from the selected LBA format's ZNS Identify entry.
+The driver validates that exact geometry, including a final short zone, and
+translates Tarwin close/finish/open/reset actions to single-zone Zone
+Management Send commands with Select All clear. Missing or malformed
+command-set evidence, unsupported command sets, nonzero zone operation
+characteristics, zero/non-power-of-two zone sizes and zones larger than the
+namespace are binding failures rather than guesses. Ordinary pre-1.3 NVM
+controllers that do not implement namespace descriptors remain bindable when
+the controller does not advertise command-set-indexed namespaces.
 One- and two-page transfers use direct PRPs. For larger requests, supply
 private device-readable PRP list pages at startup. One list page holds 512
 data-page entries. A larger transfer chains list pages: the last entry of

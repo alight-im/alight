@@ -75,7 +75,7 @@ public struct NVMePages {
 struct Command {
   let opcode: UInt8
   var ns: UInt32 = 0, prp1: UInt64 = 0, prp2: UInt64 = 0, d10: UInt32 = 0, d11: UInt32 = 0,
-    d12: UInt32 = 0
+    d12: UInt32 = 0, d13: UInt32 = 0
   init(_ op: UInt8) { opcode = op }
 }
 enum PrivatePayload {
@@ -203,6 +203,7 @@ struct Queue: ~Copyable {
         case 10: cmd.d10
         case 11: cmd.d11
         case 12: cmd.d12
+        case 13: cmd.d13
         default: 0
         }
       io.store(entry + UInt64(i * 4), v)

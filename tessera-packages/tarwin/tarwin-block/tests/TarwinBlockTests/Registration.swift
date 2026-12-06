@@ -7,7 +7,9 @@ final class BlockRegistrationTests: XCTestCase {
   private func limits() -> BlockLimits {
     BlockLimits(
       capacity: 4096, blockBytes: 4096, maxVectors: 33, flush: true, fua: true,
-      discard: true, zero: true, readOnly: false, atomicUnit: 2, zoneBlocks: 128)!
+      discard: true, zero: true, readOnly: false, atomicUnit: 2, zoneBlocks: 128,
+      physicalBlockBytes: 8192, optimalTransferBlocks: 32, writeCache: .writeBack,
+      zoneModel: .hostManaged, inlineEncryption: .aes256XtsWrappedKeys, inlineKeySlots: 4)!
   }
 
   func testRegistrationRecordRoundTripsTheEntireDeviceShape() {
@@ -18,9 +20,9 @@ final class BlockRegistrationTests: XCTestCase {
   func testRegistrationRecordRejectsMalformedReservedAndImpossibleShape() {
     var row = BlockDeviceRegistration(limits: limits(), queueCount: 7, queueDepth: 23)!.record()
     let valid = BlockDeviceRegistration(record: row) != nil
-    row.words[11] = 1
+    row.words[18] = 1
     let reserved = BlockDeviceRegistration(record: row) == nil
-    row.words[11] = 0
+    row.words[18] = 0
     row.words[9] = 0
     let depth = BlockDeviceRegistration(record: row) == nil
     row.words[9] = 23

@@ -76,6 +76,12 @@ public func probeCompilerArguments(
 ) -> [String] {
   [
     "-enable-experimental-feature", "Embedded", "-enable-experimental-feature", "Extern",
+    // A probe runs on the kernel stack it interrupted. Frame checks are not
+    // optional hardening: the compiler emits the architecture's guard compare
+    // for protected frames, and the linker resolves `__stack_chk_guard` and
+    // `__stack_chk_fail` into the read-only vector rather than leaving a load
+    // dependency or dropping the check.
+    "-Xfrontend", "-enable-stack-protector",
     "-swift-version", "6", "-wmo", "-O", "-no-allocations", "-parse-as-library",
     "-module-name", "probe", "-target", probeCompilerTarget(architecture),
   ] + probeCodeModelArguments(architecture) + (output == .object ? ["-Xfrontend", "-function-sections"] : []) + [

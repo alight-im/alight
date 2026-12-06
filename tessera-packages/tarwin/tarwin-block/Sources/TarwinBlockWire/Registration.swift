@@ -8,7 +8,10 @@ import TarwinIPC
 // bits flush, FUA, discard, zero and read-only from bit 0 upward. Capacity
 // and zoneBlocks are u64s in words 2/3 and 4/5. blockBytes, maxVectors,
 // queueCount, queueDepth and atomicUnit occupy words 6 through 10. queueDepth
-// is the depth of each hardware queue.
+// is the depth of each hardware queue. physicalBlockBytes is word 11,
+// optimalTransferBlocks the u64 in words 12/13, and the zone model,
+// write-cache state, inline-encryption form and wrapped-key slot count are
+// words 14 through 17. Words 18 onward remain reserved zero.
 public struct BlockDeviceRegistration: Equatable {
   public let limits: BlockLimits
   public let queueCount: UInt32
@@ -40,6 +43,12 @@ public struct BlockDeviceRegistration: Equatable {
     r.words[8] = queueCount
     r.words[9] = queueDepth
     r.words[10] = limits.atomicUnit
+    r.words[11] = limits.physicalBlockBytes
+    set(&r, 12, limits.optimalTransferBlocks)
+    r.words[14] = limits.zoneModel.rawValue
+    r.words[15] = limits.writeCache.rawValue
+    r.words[16] = limits.inlineEncryption.rawValue
+    r.words[17] = limits.inlineKeySlots
     return r
   }
 
@@ -47,16 +56,21 @@ public struct BlockDeviceRegistration: Equatable {
     let tag = r.words[0]
     let features = r.words[1]
     guard tag & 0xffff == 1, (tag >> 16) & 0xff == Self.kind,
-      tag >> 24 == 0, features & ~Self.featureMask == 0
+      tag >> 24 == 0, features & ~Self.featureMask == 0,
+      let zoneModel = BlockZoneModel(rawValue: r.words[14]),
+      let writeCache = BlockWriteCache(rawValue: r.words[15]),
+      let inlineEncryption = BlockInlineEncryption(rawValue: r.words[16])
     else { return nil }
-    for i in 11..<32 where r.words[i] != 0 { return nil }
+    for i in 18..<32 where r.words[i] != 0 { return nil }
     guard
       let limits = BlockLimits(
         capacity: get(r, 2), blockBytes: r.words[6], maxVectors: r.words[7],
         flush: features & 1 != 0, fua: features & 2 != 0,
         discard: features & 4 != 0, zero: features & 8 != 0,
         readOnly: features & 16 != 0, atomicUnit: r.words[10],
-        zoneBlocks: get(r, 4))
+        zoneBlocks: get(r, 4), physicalBlockBytes: r.words[11],
+        optimalTransferBlocks: get(r, 12), writeCache: writeCache, zoneModel: zoneModel,
+        inlineEncryption: inlineEncryption, inlineKeySlots: r.words[17])
     else { return nil }
     self.init(limits: limits, queueCount: r.words[8], queueDepth: r.words[9])
   }

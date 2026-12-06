@@ -23,7 +23,7 @@ enum SignedProbePipeline {
         """#)
 
         DocText(#"""
-        `ProbeLink` links the compiler's relocatable object itself. The image text begins with an architecture-correct entry veneer and the seven helper-vector stubs, then contains only sections reached from the entry. Padding is trap instructions, writable or thread-local sections are refused, absolute and load-address-dependent relocations are refused, and the architecture audit proves landing pads and, where the machine model requires it, return-address authentication from the emitted bytes rather than from flag names.
+        `ProbeLink` links the compiler's relocatable object itself. The image text begins with an architecture-correct entry veneer and the seven helper-vector stubs and the stack-protector failure stub, then contains only sections reached from the entry. Compiler frame checks are enabled rather than dropped: `__stack_chk_guard` resolves to the guard value in vector slot 7 below the text, while `__stack_chk_fail` reaches the vector-indirect failure stub. Padding is trap instructions, writable or thread-local sections are refused, absolute and load-address-dependent relocations are refused, and the architecture audit proves landing pads and, where the machine model requires it, return-address authentication from the emitted bytes rather than from flag names.
         """#)
 
         DocText("Canonical image and signature").docHeading(1).tocID("canonical-image-and-signature")

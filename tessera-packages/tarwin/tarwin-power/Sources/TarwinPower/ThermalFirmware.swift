@@ -145,6 +145,23 @@ extension ThermalZones {
       owner: owner, origin: .firmwareTable, role: role, fair: thresholds.fair,
       serious: thresholds.serious, critical: thresholds.critical, staleAfter: staleAfter)
   }
+
+  /// Re-read thresholds for a firmware zone after firmware reports a trip
+  /// table change. The same derivation used at boot applies to the new
+  /// table; the zone's sample and freshness window are preserved. False
+  /// changes nothing, so a malformed replacement cannot silently lower or
+  /// remove the protection that is already registered.
+  public mutating func updateFirmwareThresholds(
+    owner: UInt64, id: UInt64, trips: UnsafeBufferPointer<ThermalTrip>,
+    margins: ThermalTripMargins
+  ) -> Bool {
+    guard let thresholds = thermalThresholds(fromFirmwareTrips: trips, margins: margins),
+      zone(id: id)?.origin == .firmwareTable
+    else { return false }
+    return updateThresholds(
+      owner: owner, id: id, fair: thresholds.fair,
+      serious: thresholds.serious, critical: thresholds.critical)
+  }
 }
 
 extension ThermalPoll {

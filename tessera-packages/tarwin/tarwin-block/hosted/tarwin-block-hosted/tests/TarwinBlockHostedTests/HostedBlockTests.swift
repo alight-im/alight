@@ -295,6 +295,20 @@ final class HostedBlockTests: XCTestCase {
       qos: .standard, payload: BlockPayload(list: 0x1000, vectors: 1))!
     XCTAssertEqual(drv.serve(write, vectors: noVectors, map: refused).status, .unsupported)
   }
+
+  func testDriverRegistrationAndHealthExposeHostedEvidenceWithoutInventingMediaFacts() throws {
+    let dev = try HostedBlockDevice.create(path: dir + "/control.img", blocks: 32)
+    let drv = HostedBlockDriver(device: dev)
+    let registration = drv.registration(queueCount: 2, queueDepth: 8)!
+    let health = drv.health(generation: 3)!
+    XCTAssertTrue(
+      registration.limits.physicalBlockBytes == UInt32(HostedBlockDevice.blockBytes)
+        && registration.limits.optimalTransferBlocks == min(128, dev.blocks)
+        && registration.limits.writeCache == .writeBack
+        && registration.limits.inlineEncryption == .none
+        && health.wearMilliPercent == .max && health.temperatureMilliKelvin == 0
+        && health.mediaErrors == .max && health.selfTest == .unknown)
+  }
 }
 
 func removeTree(_ path: String) {

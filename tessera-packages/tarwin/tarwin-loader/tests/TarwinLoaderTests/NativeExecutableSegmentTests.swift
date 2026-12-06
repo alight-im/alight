@@ -284,7 +284,8 @@ final class NativeExecutableSegmentTests: XCTestCase {
     var tampered = pristine
     tampered[0] ^= 1
 
-    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+    // Slot zero is sacrificial; one live image instance needs two links.
+    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
     defer { links.deallocate() }
     guard var table = ProtectedCodeSigningTable(links: links) else { return XCTFail("no table") }
     let pages = TablePages(table.wordCount)

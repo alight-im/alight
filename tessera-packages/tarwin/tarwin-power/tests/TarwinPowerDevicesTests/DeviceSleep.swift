@@ -93,10 +93,11 @@ private final class Machine {
   let count: Int
 
   init(_ snapshot: [HardwareDevice], extra: [DevicePowerDependency] = []) {
-    registry = HardwareRegistry(limit: min(snapshot.count + 8, HardwareRegistry.maximumLimit))!
+    var staged = HardwareRegistry(limit: min(snapshot.count + 8, HardwareRegistry.maximumLimit))!
     var teardown = Teardown()
-    precondition(registry.stage(snapshot, reason: .orderly))
-    precondition(registry.commit(&teardown))
+    precondition(staged.stage(snapshot, reason: .orderly))
+    precondition(staged.commit(&teardown))
+    registry = staged
     count = snapshot.count
     devices = .allocate(capacity: count)
     edges = .allocate(capacity: count + extra.count)

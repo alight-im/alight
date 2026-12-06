@@ -96,6 +96,55 @@ private let architectures: [ProbeArchitecture] = [.aarch64, .x64, .rv64]
   }
 }
 
+
+
+/// The compiler's two stack-protector symbols are not external load
+/// dependencies: the guard becomes a PC-relative load of the guard value in
+/// vector slot 7 below the text, and a failing check reaches the synthetic
+/// failure stub at offset 128 rather than an unresolved kernel symbol.
+@Test func stackProtectorRuntimeReferencesResolveThroughTheVector() {
+  var builder = ObjectBuilder()
+  builder.parts.append(
+    .init(
+      name: ".text.entry",
+      bytes: ObjectBuilder.endbr + [
+        0x48, 0x8b, 0x05, 0, 0, 0, 0,  // mov rax, [rip + guard]
+        0x48, 0x89, 0x44, 0x24, 0x08,  // mov [rsp + 8], rax
+        0x48, 0x3b, 0x05, 0, 0, 0, 0,  // cmp rax, [rip + guard]
+        0x75, 0x01,  // jne failure call
+        0xc3,  // ret
+        0xe8, 0, 0, 0, 0,  // call __stack_chk_fail
+      ],
+      relocations: [(7, 2, 1, -4), (19, 2, 1, -4), (27, 4, 2, -4)]))
+  builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  builder.names.append(.init(name: "__stack_chk_guard", part: nil, info: 0x10))
+  builder.names.append(.init(name: "__stack_chk_fail", part: nil))
+  guard let (code, entry) = linked(linkProbeObject(builder.build(), architecture: .x64)) else {
+    Issue.record("protected frame references did not link")
+    return
+  }
+  #expect(entry == 0)
+  func displacement(_ at: Int) -> Int64 {
+    var word: UInt32 = 0
+    for byte in 0..<4 { word |= UInt32(code[at + byte]) << UInt32(byte * 8) }
+    return Int64(Int32(bitPattern: word))
+  }
+  let base = Int(ProbeLinkLayout.headerBytes)
+  #expect(
+    displacement(base + 7)
+      == -Int64(ProbeHelperVector.distanceBelowText(slot: ProbeHelperVector.guardSlot)) - 4
+        - Int64(base + 7))
+  #expect(
+    displacement(base + 19)
+      == -Int64(ProbeHelperVector.distanceBelowText(slot: ProbeHelperVector.guardSlot)) - 4
+        - Int64(base + 19))
+  #expect(
+    displacement(base + 27)
+      == Int64(ProbeLinkLayout.stackFailureStubOffset) - 4 - Int64(base + 27))
+  #expect(code[Int(ProbeLinkLayout.stackFailureStubOffset)] == 0xff)
+  #expect(code[Int(ProbeLinkLayout.stackFailureStubOffset) + 1] == 0x25)
+}
+
 private func codeContains(_ code: [UInt8], after: UInt64, _ needle: [UInt8]) -> Bool {
   var at = Int(after)
   while at + needle.count <= code.count {
