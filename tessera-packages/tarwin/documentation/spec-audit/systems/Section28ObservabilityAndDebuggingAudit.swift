@@ -11,7 +11,7 @@ enum Section28ObservabilityAndDebuggingAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "30596-31492")
@@ -31,6 +31,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "30598-30605")
 
         DocMarkdown(#"""
         Folded at 16161 (the change of 15996; read, not run), §28.4 and §28.5. The
@@ -46,6 +48,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "30607-30616")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15629; read, not run), §28.1. The
@@ -59,6 +63,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "30618-30625")
 
         DocMarkdown(#"""
         Folded at 15526 (the change of 15499; read, not run), §28.3. The
@@ -71,6 +77,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "30627-30633")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15136; read, not run), §28.5. The
@@ -85,6 +93,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "30635-30643")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14946; read, not run): the debug
@@ -96,6 +106,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "30645-30650")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14880, OB-102; read, not run): the
@@ -115,6 +127,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "30652-30665")
 
         DocMarkdown(#"""
         Folded at 14593 (the changes of 14565 and 14572, OB-101 and AR-072;
@@ -141,6 +155,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "30668-30688")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14050, OB-097; read, not run): the same
@@ -157,6 +173,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "30690-30700")
 
         DocMarkdown(#"""
         Folded at 13693 (the change of 13672, OB-092; `CounterTrack` tests run
@@ -172,6 +190,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "30702-30711")
 
         DocMarkdown(#"""
         Folded at 13659 (the changes of 13598 and 13621, AR-069 with the OB-091
@@ -189,6 +209,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "30713-30724")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13488, 13530 and 13568; read, not run):
@@ -207,6 +229,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "30726-30738")
 
         DocMarkdown(#"""
         §28.1: `tarwin-trace/Sources/TarwinTrace/KernelLog.swift:3`. §28.2: rings
@@ -219,6 +243,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "30740-30746")
 
         DocMarkdown(#"""
         §28.2 shared rings: `tarwin-trace/Sources/TarwinTrace/RingMemory.swift`
@@ -231,6 +257,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "30747-30753")
 
         DocMarkdown(#"""
         §28.1 shared ring and writer: `tarwin-trace/Sources/TarwinTrace/LogMemory.swift`
@@ -240,6 +268,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "30754-30757")
 
         DocMarkdown(#"""
         §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
@@ -251,6 +281,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "30758-30763")
 
         DocMarkdown(#"""
         **Gap:** no booted kernel image constructs the observer and maps the ring
@@ -260,12 +292,16 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "30764-30767")
 
         DocMarkdown(#"""
         **Gaps, read at 2449:**
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "30768-30768")
 
         DocMarkdown(#"""
         §28.1: the seventeen categories are `KernelCategory`
@@ -279,6 +315,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "30769-30776")
 
         DocMarkdown(#"""
         §28.3: the `PerformanceSession` object and its owner and `Debug`
@@ -300,6 +338,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "30777-30792")
 
         DocMarkdown(#"""
         nothing constructs it: the session calls are bound to the counters
@@ -317,6 +357,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "30793-30804")
 
         DocMarkdown(#"""
         no architecture package routes a unit's overflow interrupt (the PMU
@@ -326,6 +368,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "30805-30808")
 
         DocMarkdown(#"""
         the x64 and rv64 units have run only against their register models:
@@ -334,6 +378,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "30809-30811")
 
         DocMarkdown(#"""
         the statistical profiling extensions are programmed in the units
@@ -361,6 +407,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "30812-30833")
 
         DocMarkdown(#"""
         At 2750 (AH-041, landed at 2742): the hosted machine has a
@@ -381,6 +429,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "30834-30848")
 
         DocMarkdown(#"""
         At 3629 (OB-062): the wrapper exists, the nested package
@@ -407,6 +457,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "30849-30869")
 
         DocMarkdown(#"""
         §28.4 rule 2 ("and to the firmware's persistent error store where one
@@ -421,6 +473,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "30870-30878")
 
         DocMarkdown(#"""
         §28.5 ("Release images contain no kernel debugger"): the image build
@@ -434,6 +488,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "30879-30886")
 
         DocMarkdown(#"""
         `KernelObserverPlatform`, `CrashSnapshot` and `TraceCallContext` have
@@ -442,6 +498,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "30887-30889")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2645. The gaps of 2449 stand, with these
@@ -449,6 +507,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "30890-30891")
 
         DocMarkdown(#"""
         §28.1: `TarwinTrace` is now imported outside its package by
@@ -467,6 +527,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "30892-30904")
 
         DocMarkdown(#"""
         §28.2 ("The trace service exports traces in the Perfetto trace
@@ -480,6 +542,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "30905-30912")
 
         DocMarkdown(#"""
         §28.4 rule 2: `ErstPlatform` has a second test conformer over the
@@ -489,6 +553,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "30913-30916")
 
         DocMarkdown(#"""
         §28.5: `TarwinDebugImage` is at `build-kernel.sh:116` and
@@ -497,6 +563,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "30917-30919")
 
         DocMarkdown(#"""
         §28.5 at 4581 ("over the network or a serial line"): the hosted
@@ -505,6 +573,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "30920-30922")
 
         DocMarkdown(#"""
         Evidence on a target, new at 2629 (AC-033): six Trace cases of the
@@ -525,6 +595,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "30923-30937")
 
         DocMarkdown(#"""
         §28.1 at 2868 (PW-069 to PW-071, folded at 2904): the power and
@@ -546,6 +618,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "30939-30954")
 
         DocMarkdown(#"""
         §28.3 at 3633: the entry "At 3629 (OB-062)" above was written by the
@@ -558,6 +632,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "30956-30962")
 
         DocMarkdown(#"""
         §28.4 rule 3 at 4399 (OB-063 to OB-066, folded at 4400; read, tests
@@ -580,6 +656,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "30964-30980")
 
         DocMarkdown(#"""
         No source outside the tests conforms to `PolledDeviceAccess`,
@@ -594,6 +672,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "30981-30989")
 
         DocMarkdown(#"""
         "the boot device": the two writers cover NVMe and virtio-blk.
@@ -603,6 +683,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "30990-30993")
 
         DocMarkdown(#"""
         §28.4 rule 3 at 4873 (OB-067, folded at 4943; read, tests not run).
@@ -630,6 +712,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "30995-31016")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 5719 (last re-read at
@@ -647,6 +731,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "31018-31029")
 
         DocMarkdown(#"""
         §28.1 ("The kernel logs through the system logging framework under
@@ -677,6 +763,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "31030-31054")
 
         DocMarkdown(#"""
         §28.2 ("Per-CPU trace rings shared with the trace service carry
@@ -706,6 +794,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "31055-31078")
 
         DocMarkdown(#"""
         §28.3: unchanged since the entries of 3629 and 3633.
@@ -718,6 +808,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "31079-31085")
 
         DocMarkdown(#"""
         §28.4 rule 1 ("User-space crashes produce reports (section 11.4)
@@ -731,6 +823,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "31086-31093")
 
         DocMarkdown(#"""
         §28.4 rule 2: the second entry's "**Gap:** the linked kernel does
@@ -761,6 +855,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "31094-31118")
 
         DocMarkdown(#"""
         §28.4 rule 3 at 5684 (OB-068; read): the first gap of the 4399
@@ -797,6 +893,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "31119-31149")
 
         DocMarkdown(#"""
         §28.5 ("Debug images include a kernel debugger stub … Release
@@ -816,6 +914,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "31150-31163")
 
         DocMarkdown(#"""
         Status stays Partial. Of the section's sentences a kernel performs
@@ -828,6 +928,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "31164-31170")
 
         DocMarkdown(#"""
         Folded at 6700 (AH-057, the change of 6618; read, tests not run),
@@ -858,6 +960,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "31172-31196")
 
         DocMarkdown(#"""
         Folded at 7912 (OB-069 to OB-072, the change of 7877; read, tests
@@ -869,6 +973,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "31198-31203")
 
         DocMarkdown(#"""
         "it stops all CPUs while connected": `DebugStopBoard`
@@ -884,6 +990,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "31204-31213")
 
         DocMarkdown(#"""
         "a serial line": `PolledSerial16550` (`Serial16550.swift:13`,
@@ -892,6 +1000,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "31214-31216")
 
         DocMarkdown(#"""
         On a target (OB-072): the conformance guest's case
@@ -907,6 +1017,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "31217-31226")
 
         DocMarkdown(#"""
         Run here: the stop, remote and transport tests of
@@ -915,6 +1027,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "31227-31229")
 
         DocMarkdown(#"""
         of the aarch64 machine with two processors built the image and was
@@ -924,6 +1038,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         statement.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "31230-31234")
 
         DocMarkdown(#"""
         Not in the specification, chosen by OB-069 to OB-072 and recorded
@@ -936,6 +1052,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "31235-31241")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `tarwin-trace` and the
@@ -952,6 +1070,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "31242-31252")
 
         DocMarkdown(#"""
         Folded at 8572 (OB-073, the change of 8424; read, its tests run
@@ -971,6 +1091,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "31254-31267")
 
         DocMarkdown(#"""
         **Gaps that stand.** `setUnattended` and `panicRecordTails` are
@@ -982,6 +1104,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "31268-31273")
 
         DocMarkdown(#"""
         Folded at 9032 (the change of 8618, which wrote no decision row in
@@ -994,6 +1118,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "31275-31281")
 
         DocMarkdown(#"""
         `startObservation` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Observation.swift:67`, called by the
@@ -1005,6 +1131,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "31282-31287")
 
         DocMarkdown(#"""
         Sites: the stages log (`kernelLog`, `:98`; `Scheduler.swift:340`,
@@ -1020,6 +1148,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "31288-31297")
 
         DocMarkdown(#"""
         §28.4 rule 2: `ObservationTails` (`:131`) gives the capture the
@@ -1034,6 +1164,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "31298-31306")
 
         DocMarkdown(#"""
         **Gaps that stand.** The rings are written for the boot processor
@@ -1051,6 +1183,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "31307-31318")
 
         DocMarkdown(#"""
         Folded at 9032 (OB-075 to OB-077, the change of 8898; read), §28.3
@@ -1069,6 +1203,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "31320-31332")
 
         DocMarkdown(#"""
         Not in the specification, chosen by OB-075 and OB-076: which
@@ -1079,6 +1215,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "31333-31337")
 
         DocMarkdown(#"""
         **Gaps that stand.** `TarwinCounterKernel` is imported by no
@@ -1093,6 +1231,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "31338-31346")
 
         DocMarkdown(#"""
         Folded at 9247 (LT-040, the change of 9205; read), §28.3. The gap of
@@ -1112,6 +1252,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "31347-31360")
 
         DocMarkdown(#"""
         Folded at 9598 (OB-078 to OB-082, the change of 9513; read,
@@ -1135,6 +1277,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "31361-31378")
 
         DocMarkdown(#"""
         **What stands:** `DebugBreakpointTable` and `armStep` are named
@@ -1147,6 +1291,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "31379-31385")
 
         DocMarkdown(#"""
         Folded at 11219 (OB-083 to OB-086, the change of 11157; read,
@@ -1172,6 +1318,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "31387-31406")
 
         DocMarkdown(#"""
         Folded at 11264 (AA-066, the change of 11253; read, the probe not
@@ -1193,6 +1341,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "31408-31423")
 
         DocMarkdown(#"""
         Folded at 11387 (OB-087 of 11337 and AA-067 of 11377; read, probes
@@ -1216,6 +1366,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "31425-31442")
 
         DocMarkdown(#"""
         Folded at 12129 (OB-088, the change of 12062; `userTraceEnable` tests
@@ -1234,6 +1386,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "31444-31456")
 
         DocMarkdown(#"""
         Folded at 12654 (AA-067, the change of 12645; read, the probe not
@@ -1250,6 +1404,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "31458-31468")
 
         DocMarkdown(#"""
         Folded at 12645 (request #13357; `KernelDebugSMPProbe` run here),
@@ -1270,6 +1426,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "31470-31484")
 
         DocMarkdown(#"""
         Folded at 15123 (the decision-only change of 14633; read), §28.4's
@@ -1282,6 +1440,8 @@ enum Section28ObservabilityAndDebuggingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "31486-31492")
 
     }
 }

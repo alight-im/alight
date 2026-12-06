@@ -11,7 +11,7 @@ enum Section32LimitsAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34038–34236. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34038–34236. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "34038-34236")
@@ -32,6 +32,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "34040-34048")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15265, AC-048; read, not run). The new
@@ -48,6 +50,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "34050-34060")
 
         DocMarkdown(#"""
         Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -61,6 +65,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "34063-34070")
 
         DocMarkdown(#"""
         Row by row at 2464. CPUs:
@@ -83,6 +89,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "34071-34087")
 
         DocMarkdown(#"""
         "Mappings per process | 1,048,576": closed at 2635 (MM-195).
@@ -93,6 +101,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "34088-34092")
 
         DocMarkdown(#"""
         **Gaps:** "NUMA nodes | 64": no NUMA code in any kernel package (only the
@@ -101,6 +111,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "34093-34095")
 
         DocMarkdown(#"""
         Folded at 4484 (AC-037, the change of 4482; read, not run):
@@ -116,6 +128,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "34096-34105")
 
         DocMarkdown(#"""
         Re-read row by row, caller by caller, at 8320 (read, nothing run).
@@ -128,6 +142,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "34107-34113")
 
         DocMarkdown(#"""
         "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
@@ -141,6 +157,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "34114-34121")
 
         DocMarkdown(#"""
         "Physical memory | 2^52 bytes": present.
@@ -151,6 +169,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "34122-34126")
 
         DocMarkdown(#"""
         "Processes (system) | 1,048,576": present as the ceiling of a job
@@ -163,6 +183,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "34127-34133")
 
         DocMarkdown(#"""
         "Threads per process": present. `ThreadLayout`
@@ -171,6 +193,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "34134-34136")
 
         DocMarkdown(#"""
         "Handles per process": present. `HandleLayout`
@@ -180,6 +204,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "34137-34140")
 
         DocMarkdown(#"""
         "Channel message | 65,536 bytes and 64 handles": present.
@@ -190,6 +216,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "34141-34145")
 
         DocMarkdown(#"""
         "Channel queue | 1,024 messages by default, 65,536 by option":
@@ -206,6 +234,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "34146-34156")
 
         DocMarkdown(#"""
         "Port pending user packets | 65,536": present
@@ -214,6 +244,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "34157-34159")
 
         DocMarkdown(#"""
         "Ring entries | 64 to 65,536, powers of two": present
@@ -222,6 +254,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "34160-34162")
 
         DocMarkdown(#"""
         "Mappings per process" and "Memory object size | 2^46 bytes":
@@ -230,6 +264,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "34163-34165")
 
         DocMarkdown(#"""
         **Gap, new: "Timers per process | 65,536".** No source counts the
@@ -263,6 +299,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "34166-34193")
 
         DocMarkdown(#"""
         **Gap, new: "Virtual machines per process | 64".** No source
@@ -280,6 +318,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "34194-34205")
 
         DocMarkdown(#"""
         "Virtual CPUs per machine | 512": the constant is present and
@@ -292,6 +332,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "34206-34212")
 
         DocMarkdown(#"""
         "Probe worst-case instructions" and "Probe map capacity": present
@@ -302,6 +344,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "34213-34217")
 
         DocMarkdown(#"""
         "NUMA nodes | 64": **Gap, narrowed at 8396 and standing in the
@@ -326,6 +370,8 @@ enum Section32LimitsAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "34218-34236")
 
     }
 }

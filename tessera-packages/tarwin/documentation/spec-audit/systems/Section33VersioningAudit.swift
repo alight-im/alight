@@ -11,7 +11,7 @@ enum Section33VersioningAudit {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34238–34489. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34238–34489. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "34238-34489")
@@ -30,6 +30,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "34240-34246")
 
         DocMarkdown(#"""
         Folded at 15526 (the change of 15415; read, not run), §33. The
@@ -41,6 +43,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "34248-34253")
 
         DocMarkdown(#"""
         `tarwin-update/Sources/TarwinUpdate/Versioning.swift` holds the rules as
@@ -53,6 +57,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "34255-34261")
 
         DocMarkdown(#"""
         Rule 3 at driver launch:
@@ -65,6 +71,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "34262-34268")
 
         DocMarkdown(#"""
         Gaps: the 52-train window exists twice (`tarwin-boot` and
@@ -81,6 +89,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "34269-34279")
 
         DocMarkdown(#"""
         Re-read clause by clause at 3564, caller by caller. The entries above
@@ -92,6 +102,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "34280-34285")
 
         DocMarkdown(#"""
         **Gap, rule 1** ("Tarwin carries the train's version"): the kernel's
@@ -111,6 +123,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "34286-34299")
 
         DocMarkdown(#"""
         **Gap, rule 4** ("The kernel of train T accepts blocks from
@@ -132,6 +146,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "34300-34315")
 
         DocMarkdown(#"""
         Rule 2: as recorded. What a kernel does with a LibTessera of another
@@ -139,6 +155,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "34316-34317")
 
         DocMarkdown(#"""
         Rule 3: the window is checked in the hosted DeviceKit model's
@@ -152,6 +170,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "34318-34325")
 
         DocMarkdown(#"""
         Rule 5: as recorded; no hypervisor call provider is in a kernel that
@@ -160,6 +180,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "34326-34328")
 
         DocMarkdown(#"""
         **Rule 6, defect in the record at 3564.**
@@ -182,6 +204,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "34329-34345")
 
         DocMarkdown(#"""
         Rule 6 at 3607: the zero bytes are gone. The file had them up to
@@ -191,6 +215,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "34346-34349")
 
         DocMarkdown(#"""
         Rule 6 at 3706 (UP-038, folded at 3717; read, tests not run): a
@@ -213,6 +239,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "34350-34366")
 
         DocMarkdown(#"""
         Rule 6 cites "the headings of TIR.md section 24.8". `TIR.md` is not
@@ -222,6 +250,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "34367-34370")
 
         DocMarkdown(#"""
         Folded at 4111 (UP-039, the change of 3982; read, tests not run),
@@ -240,6 +270,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "34371-34383")
 
         DocMarkdown(#"""
         Re-read clause by clause at 10198, caller by caller, last re-read at
@@ -259,6 +291,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "34385-34398")
 
         DocMarkdown(#"""
         **Rule 1, gap stands.** `build-kernel.sh` still gives its train
@@ -273,6 +307,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "34399-34407")
 
         DocMarkdown(#"""
         **Rule 2, closed in part.** The statement "`admitLibTessera` is
@@ -290,6 +326,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "34408-34419")
 
         DocMarkdown(#"""
         **Rule 3, closed in part.** `driverBlocking` is now called where a
@@ -311,6 +349,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "34420-34435")
 
         DocMarkdown(#"""
         **Rule 4, gap stands for every kernel that is linked.** The
@@ -335,6 +375,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "34436-34454")
 
         DocMarkdown(#"""
         Rule 5: as recorded. `hypervisorDeclarationAvailable` and
@@ -343,6 +385,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "34455-34457")
 
         DocMarkdown(#"""
         Rule 6: `TARWIN-CHANGES.md` has 465 lines at 10241 and one entry, 26.11.1,
@@ -357,6 +401,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "34458-34466")
 
         DocMarkdown(#"""
         Folded at 14533 (the change of 14506, UP-061; read, not run):
@@ -384,6 +430,8 @@ enum Section33VersioningAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "34468-34489")
 
     }
 }

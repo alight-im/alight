@@ -3,17 +3,43 @@
 /// lower priority. Ancestor policies are always enforced as additional
 /// ceilings, so a child cannot widen any limit it is offered.
 public struct JobPolicy: Equatable, Sendable {
+  /// LibTessera JobPolicy denial bit 0: no new process may attach beneath a
+  /// job carrying this denial. The bit is inherited downward and can only be
+  /// added by policy replacement, never removed.
+  public static let denyLaunch: UInt32 = 1 << 0
+  /// LibTessera JobPolicy denial bit 1. Mapping the network endpoint
+  /// entitlement bits out of this value is the object/entitlement owner's
+  /// responsibility; the job table owns exact inheritance and monotonicity.
+  public static let denyNetwork: UInt32 = 1 << 1
+  /// LibTessera JobPolicy denial bit 2, denying dynamic executable-code
+  /// authority through the same inherited-ceiling mechanism.
+  public static let denyJIT: UInt32 = 1 << 2
+  /// Every denial bit defined by version-one LibTessera job policy. Bits
+  /// outside this mask are malformed input rather than ignored future flags.
+  public static let validDenialsMask: UInt32 = denyLaunch | denyNetwork | denyJIT
+
   public let memoryLimit: UInt64
   public let jetsamBand: UInt32
   public let qosCeiling: UInt8
   public let cpuLimitPpb: UInt64
   public let cpuWindowNS: UInt64
   public let ioCeiling: UInt8
+  /// Most processes in the whole job subtree. Zero is a valid normalized
+  /// ceiling that admits no process; it is not the inherit/default marker
+  /// used by some other width fields on the public wire.
   public let maximumProcesses: UInt32
+  /// Resolved nonzero per-process thread width. Public zero means default
+  /// width and must be normalized by the decoder before this value is built.
   public let maximumThreadsPerProcess: UInt32
+  /// Resolved nonzero per-process handle-table width, normalized by the same
+  /// rule as thread width.
   public let maximumHandlesPerProcess: UInt32
   public let entitlementCeiling: UInt64
   public let killOnClose: Bool
+  /// Denial bits in the LibTessera JobPolicy encoding. Unlike ordinary
+  /// numeric ceilings, tightening is additive: once an ancestor denies an
+  /// operation, descendants and later replacements must keep that denial.
+  public let denials: UInt32
   /// Cap on the total deadline-class reservation, in the same parts per
   /// billion of one core as reservationPpb, that processes in this job may
   /// hold at once. Section 12.3 permits the cap but does not require one;
@@ -32,13 +58,16 @@ public struct JobPolicy: Equatable, Sendable {
     maximumHandlesPerProcess: UInt32,
     entitlementCeiling: UInt64,
     killOnClose: Bool,
+    denials: UInt32 = 0,
     realtimeLimitPpb: UInt64 = .max
   ) {
     guard cpuLimitPpb <= 1_000_000_000,
       cpuLimitPpb == 1_000_000_000 || cpuWindowNS != 0,
-      maximumProcesses != 0, maximumProcesses <= 1_048_576,
+      jetsamBand <= 6, qosCeiling <= 5,
+      maximumProcesses <= 1_048_576,
       maximumThreadsPerProcess != 0, maximumThreadsPerProcess <= 65_536,
-      maximumHandlesPerProcess != 0, maximumHandlesPerProcess <= 1_048_576
+      maximumHandlesPerProcess != 0, maximumHandlesPerProcess <= 1_048_576,
+      denials & ~Self.validDenialsMask == 0
     else { return nil }
     self.memoryLimit = memoryLimit
     self.jetsamBand = jetsamBand
@@ -51,6 +80,7 @@ public struct JobPolicy: Equatable, Sendable {
     self.maximumHandlesPerProcess = maximumHandlesPerProcess
     self.entitlementCeiling = entitlementCeiling
     self.killOnClose = killOnClose
+    self.denials = denials
     self.realtimeLimitPpb = realtimeLimitPpb
   }
 
@@ -58,7 +88,9 @@ public struct JobPolicy: Equatable, Sendable {
   /// ceiling but may never widen one. Lower jetsam and I/O numbers mean less
   /// protected bands and lower priority; higher QoS numbers mean more urgent
   /// work. CPU windows themselves are measurement intervals, not additional
-  /// shares, so they are not ordered against each other.
+  /// shares, so they are not ordered against each other. Denials are the
+  /// inverse-shaped axis: every denial already present in the ceiling must
+  /// remain set, while the child may add bits of its own.
   public func isWithinCeiling(_ ceiling: JobPolicy) -> Bool {
     memoryLimit <= ceiling.memoryLimit
       && jetsamBand <= ceiling.jetsamBand
@@ -70,7 +102,46 @@ public struct JobPolicy: Equatable, Sendable {
       && maximumHandlesPerProcess <= ceiling.maximumHandlesPerProcess
       && entitlementCeiling & ~ceiling.entitlementCeiling == 0
       && (!ceiling.killOnClose || killOnClose)
+      && ceiling.denials & ~denials == 0
       && realtimeLimitPpb <= ceiling.realtimeLimitPpb
+  }
+}
+
+/// The job state exposed by LibTessera `JobInfo`. The numeric ordering is
+/// the version-one public wire ordering, but this type is the kernel-owned
+/// semantic value rather than a serialized object record.
+public enum JobInformationState: UInt32, Equatable, Sendable {
+  case active = 0
+  case killing = 1
+  case dead = 2
+}
+
+/// One consistent job-information snapshot. `processCount` and
+/// `childJobCount` are direct membership counts, matching LibTessera's
+/// object-information contract; `residentBytes` and `cpuTime` remain exact
+/// subtree accounting because those resources are owned recursively by the
+/// job. The counts are maintained on the admission/removal edges themselves
+/// so producing this snapshot never scans child or process membership.
+public struct JobInformation: Equatable, Sendable {
+  public let jobId: UInt64
+  public let parentJobId: UInt64
+  public let processCount: UInt32
+  public let childJobCount: UInt32
+  public let state: JobInformationState
+  public let residentBytes: UInt64
+  public let cpuTime: UInt64
+
+  public init(
+    jobId: UInt64, parentJobId: UInt64, processCount: UInt32, childJobCount: UInt32,
+    state: JobInformationState, residentBytes: UInt64, cpuTime: UInt64
+  ) {
+    self.jobId = jobId
+    self.parentJobId = parentJobId
+    self.processCount = processCount
+    self.childJobCount = childJobCount
+    self.state = state
+    self.residentBytes = residentBytes
+    self.cpuTime = cpuTime
   }
 }
 
@@ -78,13 +149,34 @@ public struct JobSlot {
   fileprivate var id: UInt64 = 0
   fileprivate var parent: UInt64 = 0
   fileprivate var policy: JobPolicy?
+  /// Processes in this job's whole subtree. This aggregate enforces the
+  /// inherited population ceiling and decides when terminal death is vacant.
   fileprivate var processes: UInt32 = 0
+  /// Direct process membership only. Object information exposes this value;
+  /// it must not be confused with the recursive accounting total above.
+  fileprivate var directProcesses: UInt32 = 0
+  /// Direct live child-job objects, maintained at link/unlink time so job
+  /// information never walks the sibling chain to count them.
+  fileprivate var childJobs: UInt32 = 0
+  /// Recursive memory bytes charged to this subtree. This total deliberately
+  /// combines process footprint and kernel-object memory because both consume
+  /// the same LibTessera job memory ceiling and the same resident-byte fact.
   fileprivate var memory: UInt64 = 0
+  /// Recursive bytes within `memory` owned by kernel objects rather than by a
+  /// process teardown edge. Keeping the kind bit exact prevents an object
+  /// release from debiting process footprint merely because the combined
+  /// total is large enough.
+  fileprivate var kernelMemory: UInt64 = 0
   fileprivate var handles: UInt32 = 0
   fileprivate var frozen = false
   fileprivate var cpuWindowActive = false
   fileprivate var cpuWindowStart: UInt64 = 0
   fileprivate var cpuUsedInWindow: UInt64 = 0
+  /// Monotonic CPU nanoseconds accepted beneath this job, including all
+  /// descendants. Unlike the windowed throttle accumulator this total never
+  /// rolls over; it is the execution-accounting value object information and
+  /// termination diagnostics consume.
+  fileprivate var cpuTime: UInt64 = 0
   fileprivate var realtimeUsedPpb: UInt64 = 0
   fileprivate var exceptionChannel: UInt64 = 0
   fileprivate var killed = false
@@ -293,6 +385,7 @@ public struct JobTable: ~Copyable {
     slots[slot].nextSibling = sibling
     if sibling != -1 { slots[sibling].previousSibling = slot }
     slots[parentSlot].firstChild = slot
+    slots[parentSlot].childJobs += 1
   }
 
   private mutating func unlinkChild(_ slot: Int) {
@@ -306,6 +399,7 @@ public struct JobTable: ~Copyable {
       slots[previous].nextSibling = next
     }
     if next != -1 { slots[next].previousSibling = previous }
+    slots[parent].childJobs -= 1
     slots[slot].parentSlot = -1
     slots[slot].previousSibling = -1
     slots[slot].nextSibling = -1
@@ -493,6 +587,54 @@ public struct JobTable: ~Copyable {
   public func policy(of id: UInt64) -> JobPolicy? {
     guard let i = index(of: id) else { return nil }
     return slots[i].policy
+  }
+
+  /// Union of denial bits offered by the whole live ancestry. Denials are
+  /// additive rather than minimum-shaped ceilings: the stored bit on any
+  /// ancestor is part of every descendant's effective policy. The walk is the
+  /// same bounded ancestry walk used by admission and never scans the tree.
+  public func inheritedDenials(in job: UInt64) -> UInt32? {
+    var result: UInt32 = 0
+    guard ancestors(of: job, body: { i in
+      guard let policy = slots[i].policy else { return false }
+      result |= policy.denials
+      return true
+    }) else { return nil }
+    return result
+  }
+
+  /// Whether a new process may attach beneath this job under the inherited
+  /// LibTessera launch denial. Terminal standing is reported separately by
+  /// `isTerminal`; this predicate names only the policy bit so callers can
+  /// compose the two refusal causes without scanning ancestry themselves.
+  public func allowsProcessLaunch(in job: UInt64) -> Bool {
+    guard let denials = inheritedDenials(in: job) else { return false }
+    return denials & JobPolicy.denyLaunch == 0
+  }
+
+  /// Produce the complete execution/accounting snapshot behind version-one
+  /// LibTessera `JobInfo`. Direct process and child counts are fixed slot
+  /// facts maintained exactly on the membership edges. Resident bytes and CPU
+  /// time are the table's exact recursive accounting values. State is derived
+  /// rather than copied: a job is active while no ancestor terminal bit
+  /// condemns it, killing while terminal standing still has process population
+  /// beneath it, and dead as soon as that recursive population reaches zero —
+  /// even while empty child-job objects or the death-publication queue are
+  /// still being retired.
+  public func jobInformation(of job: UInt64) -> JobInformation? {
+    guard let slot = index(of: job), live(slot) else { return nil }
+    let terminal = terminalAt(slot)
+    let state: JobInformationState = !terminal
+      ? .active
+      : (slots[slot].processes == 0 ? .dead : .killing)
+    return JobInformation(
+      jobId: slots[slot].id,
+      parentJobId: slots[slot].parent,
+      processCount: slots[slot].directProcesses,
+      childJobCount: slots[slot].childJobs,
+      state: state,
+      residentBytes: slots[slot].memory,
+      cpuTime: slots[slot].cpuTime)
   }
 
   /// Replace a job policy only when every observable axis is within the
@@ -691,11 +833,31 @@ public struct JobTable: ~Copyable {
 
   /// Admit one process and its initial footprint. On failure no counter
   /// changes. A terminal job admits nothing: this is the hard edge that makes
-  /// a killed empty job unable ever to become populated again.
+  /// a killed empty job unable ever to become populated again. Inherited
+  /// `denyLaunch` is part of the same admission edge rather than a separate
+  /// launcher habit, so no composition can accidentally attach a child after
+  /// validating only population and footprint ceilings.
   public mutating func addProcess(to job: UInt64, initialFootprint: UInt64) -> Bool {
-    guard !isTerminal(job), admissionChainAllows(job, memoryDelta: initialFootprint, processDelta: 1)
+    guard let slot = index(of: job), live(slot), !terminalAt(slot),
+      allowsProcessLaunch(in: job),
+      admissionChainAllows(job, memoryDelta: initialFootprint, processDelta: 1)
     else { return false }
-    return updateChain(job, memoryDelta: initialFootprint, processDelta: 1, remove: false)
+    guard updateChain(job, memoryDelta: initialFootprint, processDelta: 1, remove: false) else {
+      return false
+    }
+    slots[slot].directProcesses += 1
+    return true
+  }
+
+  private func processFootprintChainAllows(_ job: UInt64, bytes: UInt64) -> Bool {
+    ancestors(of: job) { i in
+      // Process footprint is the combined resident total minus the recursive
+      // kernel-object kind. Validating that derived kind prevents teardown or
+      // a shrink edge from debiting bytes owned by object lifetime merely
+      // because the job's combined total is large enough.
+      slots[i].memory >= slots[i].kernelMemory
+        && bytes <= slots[i].memory - slots[i].kernelMemory
+    }
   }
 
   /// Remove one process and its final footprint after the process owner's
@@ -704,23 +866,84 @@ public struct JobTable: ~Copyable {
   /// nearest-first ancestry order; the job closest to the process necessarily
   /// becomes vacant no later than any ancestor whose count includes it.
   public mutating func removeProcess(from job: UInt64, finalFootprint: UInt64) -> Bool {
-    guard contains(job) else { return false }
+    guard let slot = index(of: job), live(slot), slots[slot].directProcesses != 0,
+      processFootprintChainAllows(job, bytes: finalFootprint)
+    else { return false }
     guard updateChain(job, memoryDelta: finalFootprint, processDelta: 1, remove: true) else {
       return false
     }
+    slots[slot].directProcesses -= 1
     queueDeadAncestors(of: job)
     return true
   }
 
+  /// Grow process footprint beneath this job after validation against every
+  /// ancestor memory ceiling. The edge changes no counter when any ancestor
+  /// lacks headroom. Kernel-object memory is deliberately not chargeable here;
+  /// it has its own exact charge owner.
   public mutating func growFootprint(of job: UInt64, by delta: UInt64) -> Bool {
     guard delta != 0, admissionChainAllows(job, memoryDelta: delta, processDelta: 0)
     else { return false }
     return updateChain(job, memoryDelta: delta, processDelta: 0, remove: false)
   }
 
+  /// Shrink only the process-footprint kind beneath this job. Validation
+  /// proves each recursive combined total minus its kernel-object memory can
+  /// pay the debit, so object lifetime bytes cannot be consumed by a process
+  /// memory edge even accidentally.
   public mutating func shrinkFootprint(of job: UInt64, by delta: UInt64) -> Bool {
-    guard delta != 0, contains(job) else { return false }
+    guard delta != 0, contains(job), processFootprintChainAllows(job, bytes: delta)
+    else { return false }
     return updateChain(job, memoryDelta: delta, processDelta: 0, remove: true)
+  }
+
+  private func kernelMemoryChainAllows(_ job: UInt64, bytes: UInt64, remove: Bool) -> Bool {
+    ancestors(of: job) { i in
+      guard let policy = slots[i].policy else { return false }
+      if remove { return slots[i].kernelMemory >= bytes }
+      // Overflow-free form of memory + bytes <= memoryLimit. A tightened
+      // policy can leave existing usage above its ceiling, but every new
+      // kernel-object charge must still fit in whatever headroom remains.
+      guard slots[i].memory <= policy.memoryLimit else { return false }
+      return bytes <= policy.memoryLimit - slots[i].memory
+    }
+  }
+
+  /// Charge kernel memory owned by an object beneath this job to the whole
+  /// ancestry. Object lifetime belongs to the object registry, not process
+  /// teardown, so these bytes remain resident after the creating process exits
+  /// and are released only by the object's exact destruction edge. They share
+  /// the process memory ceiling and the `JobInfo.residentBytes` account. A
+  /// terminal job cannot gain a new object charge; teardown releases remain
+  /// valid through `unchargeKernelMemory`.
+  @discardableResult
+  public mutating func chargeKernelMemory(in job: UInt64, bytes: UInt64) -> Bool {
+    guard bytes != 0, contains(job), !isTerminal(job),
+      kernelMemoryChainAllows(job, bytes: bytes, remove: false)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      slots[i].memory += bytes
+      slots[i].kernelMemory += bytes
+      return true
+    }
+    return true
+  }
+
+  /// Release exactly one prior kernel-object charge along the whole ancestry.
+  /// Validation first proves every recursive kernel-memory counter can pay the
+  /// debit; unlike the combined resident total, that kind-specific counter
+  /// cannot be satisfied by unrelated process footprint. On failure no ancestor
+  /// is partially debited. Terminal standing does not block destruction.
+  @discardableResult
+  public mutating func unchargeKernelMemory(in job: UInt64, bytes: UInt64) -> Bool {
+    guard bytes != 0, kernelMemoryChainAllows(job, bytes: bytes, remove: true)
+    else { return false }
+    _ = ancestors(of: job) { i in
+      slots[i].memory -= bytes
+      slots[i].kernelMemory -= bytes
+      return true
+    }
+    return true
   }
 
   public func canCreateThread(in job: UInt64, existingThreadsInProcess: UInt32) -> Bool {
@@ -742,6 +965,25 @@ public struct JobTable: ~Copyable {
       guard let policy = slots[i].policy else { return false }
       return entitlements & ~policy.entitlementCeiling == 0
     }
+  }
+
+  /// Filter an already ceiling-admissible entitlement request through the
+  /// inherited network and JIT denial bits. The entitlement bit layout is
+  /// deliberately an input: tarwin-object owns the kernel entitlement
+  /// encoding, while this package owns the job-policy inheritance edge. Nil
+  /// means the request already violates a stored entitlement ceiling; a
+  /// non-nil result is the exact effective authority after additive denials.
+  public func denialFilteredEntitlements(
+    in job: UInt64, requesting entitlements: UInt64,
+    networkMask: UInt64, dynamicCodeBit: UInt64
+  ) -> UInt64? {
+    guard allowsEntitlements(in: job, entitlements: entitlements),
+      let denials = inheritedDenials(in: job)
+    else { return nil }
+    var effective = entitlements
+    if denials & JobPolicy.denyNetwork != 0 { effective &= ~networkMask }
+    if denials & JobPolicy.denyJIT != 0 { effective &= ~dynamicCodeBit }
+    return effective
   }
 
   public func allowsQoS(in job: UInt64, qos: UInt8) -> Bool {
@@ -913,7 +1155,7 @@ public struct JobTable: ~Copyable {
     ancestors(of: job) { i in
       guard let policy = slots[i].policy else { return false }
       let used = rolledCPUUse(i, now: now)
-      guard runtime <= .max - used else { return false }
+      guard runtime <= .max - used, runtime <= .max - slots[i].cpuTime else { return false }
       if policy.cpuLimitPpb != 1_000_000_000 {
         // Exact floor(window * ppb / 1e9). The wide product can overflow a
         // single word for valid policy windows, but the quotient cannot: ppb
@@ -943,6 +1185,7 @@ public struct JobTable: ~Copyable {
         slots[i].cpuUsedInWindow = 0
       }
       slots[i].cpuUsedInWindow += runtime
+      slots[i].cpuTime += runtime
       return true
     }
     return true
@@ -955,6 +1198,16 @@ public struct JobTable: ~Copyable {
       || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
     { return 0 }
     return slots[i].cpuUsedInWindow
+  }
+
+  /// Monotonic CPU nanoseconds charged to this job and every descendant.
+  /// This is cumulative execution accounting, not the throttle window: window
+  /// rollover never decreases it, terminal standing does not erase CPU already
+  /// consumed while condemned threads reach their safe points, and overflow
+  /// refuses the whole new charge rather than publishing a wrapped total.
+  public func cpuTime(of job: UInt64) -> UInt64? {
+    guard let i = index(of: job), live(i) else { return nil }
+    return slots[i].cpuTime
   }
 
   @discardableResult

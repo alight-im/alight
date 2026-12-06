@@ -11,7 +11,7 @@ enum Section26PowerAndThermalManagementAudit {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "29105-30034")
@@ -31,6 +31,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "29107-29114")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15897, 15981, 15993 and 16127; read, not
@@ -45,6 +47,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "29116-29124")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15792, TH-004 and TH-005; read, not
@@ -64,6 +68,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "29126-29139")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15738, PW-128; read, not run),
@@ -78,6 +84,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "29141-29149")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15709; read, not run), §26.4.
@@ -89,6 +97,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "29152-29157")
 
         DocMarkdown(#"""
         Folded at 15604 (the change of 15594; read, not run), §26.1. The
@@ -107,6 +117,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "29159-29171")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15514, 15413, 15461 and 15462; read,
@@ -122,6 +134,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "29173-29182")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
@@ -140,6 +154,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "29184-29196")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13699; read, not run): the acceptance
@@ -149,6 +165,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "29198-29201")
 
         DocMarkdown(#"""
         Folded at 13693 (the change of 13680; read, not run): the thermal
@@ -160,6 +178,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "29203-29208")
 
         DocMarkdown(#"""
         Folded at 13659 (the changes of 13570 and 13650; read, not run): the power
@@ -176,6 +196,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "29210-29220")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13429, 13452 and 13492; read, not run):
@@ -191,6 +213,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "29222-29231")
 
         DocMarkdown(#"""
         §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
@@ -240,6 +264,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "29233-29276")
 
         DocMarkdown(#"""
         Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
@@ -282,6 +308,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "29277-29313")
 
         DocMarkdown(#"""
         §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
@@ -307,6 +335,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "29314-29333")
 
         DocMarkdown(#"""
         At 2516 the hosted machine suspends
@@ -326,6 +356,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "29334-29347")
 
         DocMarkdown(#"""
         At 5173 (PW-086 to PW-088; `ClockedSuspendTests` run here, 10 tests
@@ -350,6 +382,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "29348-29366")
 
         DocMarkdown(#"""
         At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
@@ -369,6 +403,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "29367-29380")
 
         DocMarkdown(#"""
         Gap: no suspend or wake on a reference device. No board implements
@@ -379,6 +415,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "29381-29385")
 
         DocMarkdown(#"""
         Gap: no thermal policy on a reference device. The emulated machines have
@@ -388,6 +426,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "29386-29389")
 
         DocMarkdown(#"""
         At 2620 (landed at 2606), §26.1 (suspend-to-idle: "CPUs in their
@@ -405,6 +445,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "29390-29401")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2719, each operation searched for its
@@ -413,6 +455,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "29402-29404")
 
         DocMarkdown(#"""
         §26.1, "Tarwin does not hibernate": present by absence.
@@ -434,6 +478,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "29405-29420")
 
         DocMarkdown(#"""
         §26.2, "network packets matching registered wake patterns": the
@@ -453,6 +499,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "29421-29434")
 
         DocMarkdown(#"""
         §26.4 rule 1, "Thermal zones come from firmware tables and from
@@ -479,6 +527,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "29435-29455")
 
         DocMarkdown(#"""
         §26.4 rule 2, "Processes see the thermal state ... through
@@ -496,6 +546,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "29456-29467")
 
         DocMarkdown(#"""
         §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
@@ -509,6 +561,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "29468-29475")
 
         DocMarkdown(#"""
         §26.5: "CPU energy from the energy model and its run time per
@@ -536,6 +590,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "29476-29497")
 
         DocMarkdown(#"""
         DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
@@ -546,6 +602,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "29498-29502")
 
         DocMarkdown(#"""
         At 2732 (PW-064 to PW-068), §26.1 and §26.4 rule 1 ("Thermal zones
@@ -575,6 +633,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "29503-29526")
 
         DocMarkdown(#"""
         §26.5 at 3717 (PW-072 to PW-079): the energy model is read from
@@ -599,6 +659,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "29528-29546")
 
         DocMarkdown(#"""
         §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
@@ -613,6 +675,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "29548-29556")
 
         DocMarkdown(#"""
         §26.5, §12.7 folded at 3028 (PW-072 to PW-075, the change of 2966;
@@ -629,6 +693,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "29557-29567")
 
         DocMarkdown(#"""
         Folded at 5609 (PW-091 to PW-094, the change of 5602; read, tests not
@@ -647,6 +713,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "29568-29580")
 
         DocMarkdown(#"""
         No source outside `tarwin-power` names `enterIdle`,
@@ -657,6 +725,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "29581-29585")
 
         DocMarkdown(#"""
         x64 (PW-094): a `_CST` state entered by reading a
@@ -669,6 +739,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "29586-29592")
 
         DocMarkdown(#"""
         The four decisions are in `tarwin-power/decisions.md` and not in
@@ -676,6 +748,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "29593-29594")
 
         DocMarkdown(#"""
         **Section re-read at 6370** (last at 2719), clause by clause, caller
@@ -685,6 +759,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "29595-29598")
 
         DocMarkdown(#"""
         **What changed since 2719.** `tarwin-power/Sources/TarwinPower` is
@@ -699,6 +775,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "29599-29607")
 
         DocMarkdown(#"""
         §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
@@ -722,6 +800,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "29608-29625")
 
         DocMarkdown(#"""
         §26.2 ("interrupts from devices DeviceKit marks wake-capable,
@@ -749,6 +829,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "29626-29647")
 
         DocMarkdown(#"""
         §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
@@ -762,6 +844,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "29648-29655")
 
         DocMarkdown(#"""
         §26.4 rule 1 ("Thermal zones come from firmware tables and from
@@ -794,6 +878,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "29656-29682")
 
         DocMarkdown(#"""
         §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
@@ -807,6 +893,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "29683-29690")
 
         DocMarkdown(#"""
         §26.4 rule 3 ("Skin-temperature targets apply to handheld
@@ -817,6 +905,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "29691-29695")
 
         DocMarkdown(#"""
         §26.5 ("CPU energy from the energy model and its run time per
@@ -829,6 +919,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "29696-29702")
 
         DocMarkdown(#"""
         Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
@@ -837,6 +929,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "29703-29705")
 
         DocMarkdown(#"""
         Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
@@ -847,6 +941,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "29706-29710")
 
         DocMarkdown(#"""
         A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
@@ -859,6 +955,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "29711-29717")
 
         DocMarkdown(#"""
         Both x64 ports admit a `_CST` state entered by a processor-control
@@ -870,6 +968,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "29718-29723")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `tarwin-power` constructs
@@ -886,6 +986,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "29724-29734")
 
         DocMarkdown(#"""
         Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
@@ -893,6 +995,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "29735-29736")
 
         DocMarkdown(#"""
         Folded at 7069 (AX-056, the change of 6763; read, the probe not run
@@ -903,6 +1007,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "29738-29742")
 
         DocMarkdown(#"""
         `x64HaltWait(clearBuffers:)`
@@ -918,6 +1024,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "29743-29752")
 
         DocMarkdown(#"""
         Two changes to the exception path, which bear on §18.4
@@ -932,6 +1040,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "29753-29761")
 
         DocMarkdown(#"""
         The probe is registered: `probe.x64.idle-wait`, suite `power`
@@ -939,6 +1049,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "29762-29763")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `tarwin-arch-x64` names
@@ -957,6 +1069,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "29764-29776")
 
         DocMarkdown(#"""
         Folded at 7266 (PW-101 to PW-104, the change of 7088; read,
@@ -967,6 +1081,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "29778-29782")
 
         DocMarkdown(#"""
         `EnergyRunBook`
@@ -982,6 +1098,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "29783-29792")
 
         DocMarkdown(#"""
         `EnergyAccountingMachine`
@@ -995,6 +1113,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "29793-29800")
 
         DocMarkdown(#"""
         `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
@@ -1002,6 +1122,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "29801-29802")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `tarwin-power` and its
@@ -1018,6 +1140,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "29803-29813")
 
         DocMarkdown(#"""
         Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
@@ -1025,6 +1149,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "29814-29815")
 
         DocMarkdown(#"""
         Folded at 8116 (AH-062, the change of 8109; read, tests run). §12.7
@@ -1048,6 +1174,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "29817-29834")
 
         DocMarkdown(#"""
         Folded at 9032 (PW-105 to PW-107, the change of 8887; read), §26.2
@@ -1067,6 +1195,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "29836-29849")
 
         DocMarkdown(#"""
         PW-107 changes the Power suite's cycle runner: a cycle whose own
@@ -1078,6 +1208,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "29850-29855")
 
         DocMarkdown(#"""
         Not in the specification, chosen by PW-105: who matches. A device
@@ -1087,6 +1219,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "29856-29859")
 
         DocMarkdown(#"""
         **Gap that stands.** No source outside `tarwin-power` and the
@@ -1099,6 +1233,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "29860-29866")
 
         DocMarkdown(#"""
         Folded at 9598 (AH-070, the change of 9531; read,
@@ -1115,6 +1251,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "29867-29877")
 
         DocMarkdown(#"""
         Read at 9598 (the change of 9491; not run): the Power suite's
@@ -1125,6 +1263,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "29878-29882")
 
         DocMarkdown(#"""
         Folded at 10423 (PW-108, the change of 10412; read and run). §26.2:
@@ -1146,6 +1286,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "29883-29898")
 
         DocMarkdown(#"""
         Folded at 11326 (PW-109 to PW-111, the change of 11297; read; test
@@ -1180,6 +1322,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "29900-29928")
 
         DocMarkdown(#"""
         Folded at 11326 (AH-076, the change of 11275; read, tests not run),
@@ -1203,6 +1347,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "29930-29947")
 
         DocMarkdown(#"""
         Folded at 11421 (TS-148, the change of 11404; read, tests not run),
@@ -1216,6 +1362,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "29949-29956")
 
         DocMarkdown(#"""
         Folded at 12609 (PD-122, the change of 12591; read, `TimeAlarmTests`
@@ -1233,6 +1381,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "29958-29969")
 
         DocMarkdown(#"""
         Folded at 12654 (the change of 12654; read, tests not run), §26 wake
@@ -1246,6 +1396,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "29971-29978")
 
         DocMarkdown(#"""
         Folded at 13136 (PW-117, the change of 13136; read, tests not run),
@@ -1270,6 +1422,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "29980-29998")
 
         DocMarkdown(#"""
         Folded at 13285 (LT-057, the change of 13285; read, tests not run) and
@@ -1294,6 +1448,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "30000-30018")
 
         DocMarkdown(#"""
         Folded at 15123 (PW-125, the change of 14616; read, tests not run),
@@ -1314,6 +1470,8 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "30020-30034")
 
     }
 }

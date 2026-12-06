@@ -53,7 +53,7 @@ private func freezeTestResources() -> ProcessResourceSummary {
 
 private func freezeTestPolicy(maxThreads: UInt32) -> JobPolicy {
   JobPolicy(
-    memoryLimit: .max, jetsamBand: 0, qosCeiling: .max,
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
     cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
     ioCeiling: .max, maximumProcesses: 64,
     maximumThreadsPerProcess: maxThreads, maximumHandlesPerProcess: 1_024,
@@ -291,6 +291,80 @@ private func startFreezeTestThread(
     #expect(tornDown == 2)
     #expect(!firstRegistered)
     #expect(!secondRegistered)
+  }
+}
+
+
+@Test func processSuspensionHoldsUserReturnBeforeFreezeRegistration() throws {
+  try withFreezeComposition(
+    threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
+  ) { lifecycle, jobs, freeze in
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
+    #expect(freeze.enterKernel(1, in: jobs))
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+    #expect(freeze.freeze(2, in: &jobs))
+
+    let held = lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true })
+    #expect(held == .heldByProcessSuspension)
+    #expect(freeze.location(of: 1) == .insideKernel)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) == nil)
+
+    #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+    let frozen = lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true })
+    #expect(frozen == .stoppedByFreeze)
+    #expect(freeze.location(of: 1) == .stoppedAtUserReturn)
+  }
+}
+
+@Test func processSuspensionDoesNotCaptureFreezeStopsOrBlockTerminalEvidence() throws {
+  try withFreezeComposition(
+    threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
+  ) { lifecycle, jobs, freeze in
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
+    #expect(freeze.enterKernel(1, in: jobs))
+    #expect(freeze.freeze(2, in: &jobs))
+    #expect(lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true }
+    ) == .stoppedByFreeze)
+
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+    #expect(freeze.thaw(2, in: &jobs, releaseStop: { _ in true }) == .complete(released: 1))
+    #expect(lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true }
+    ) == .heldByProcessSuspension)
+    #expect(freeze.location(of: 1) == .outsideKernel)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) == nil)
+
+    #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+    #expect(lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true }
+    ) == .resumed)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) != nil)
+  }
+
+  try withFreezeComposition(
+    threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
+  ) { lifecycle, jobs, freeze in
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
+    #expect(freeze.enterKernel(1, in: jobs))
+    #expect(jobs.kill(2) == .changed)
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+
+    let outcome = lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true })
+    #expect(outcome == .stoppedByTermination)
+    #expect(freeze.location(of: 1) == .stoppedAtTerminalUserReturn)
   }
 }
 

@@ -11,7 +11,7 @@ enum Section29UpdatesAndSoftRebootAudit {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 31493–32522. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 31493–32522. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "31493-32522")
@@ -31,6 +31,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "31495-31502")
 
         DocMarkdown(#"""
         Folded at 16161 (the change of 15982; read, not run), §29.2 and §29.3. UP-065
@@ -44,6 +46,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "31504-31511")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15779, UP-066; read, not run),
@@ -62,6 +66,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "31513-31525")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15610 and 15643; read, not run),
@@ -78,6 +84,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "31527-31537")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14874, UP-062; read, not run): the
@@ -99,6 +107,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "31539-31554")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13755, UP-058; read, not run), §29.2's
@@ -117,6 +127,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "31557-31569")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13625; read, not run): unsafe update
@@ -129,6 +141,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "31571-31577")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13406 and 13515; read, not run), §29.1.
@@ -146,6 +160,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "31579-31590")
 
         DocMarkdown(#"""
         Folded at 13072 (QE-022, the change of 13006; read, not run), §29.3's
@@ -162,6 +178,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "31592-31602")
 
         DocMarkdown(#"""
         Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -170,6 +188,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "31603-31605")
 
         DocMarkdown(#"""
         §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -179,6 +199,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "31606-31609")
 
         DocMarkdown(#"""
         §29.2: path choice from the manifest's change flags `UpdatePath.swift`
@@ -188,6 +210,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "31610-31613")
 
         DocMarkdown(#"""
         §29.3: the sequence of steps 1 to 3 and the boot information block for the
@@ -197,6 +221,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "31614-31617")
 
         DocMarkdown(#"""
         **Gaps:** every collaborator is a protocol declared in the package
@@ -230,6 +256,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "31618-31645")
 
         DocMarkdown(#"""
         At 2450: the PCR 11 and PCR 12 measurements of an update go through
@@ -243,6 +271,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "31646-31653")
 
         DocMarkdown(#"""
         Re-read at 2573. The path choice is as written
@@ -278,6 +308,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "31654-31683")
 
         DocMarkdown(#"""
         At 2594 (UP-028, landed at 2586), §29.1 with §6.3 and §6.5: a train's
@@ -309,6 +341,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "31684-31709")
 
         DocMarkdown(#"""
         At 2600 (UP-029, landed at 2598), §29.1 ("verifies them"):
@@ -324,6 +358,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "31710-31719")
 
         DocMarkdown(#"""
         At 2714 (AH-040, landed at 2712), §29.3 step 3 ("masks interrupts, parks
@@ -346,6 +382,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "31720-31736")
 
         DocMarkdown(#"""
         UP-034 closes that gap inside `tarwin-update`: target
@@ -370,6 +408,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "31737-31755")
 
         DocMarkdown(#"""
         §29.2 at 2869 (folded at 2904): `runningSystemCallTable`
@@ -397,6 +437,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "31757-31778")
 
         DocMarkdown(#"""
         §29.1 folded at 3028 (UP-035, the change of 2918; read, tests not
@@ -414,6 +456,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "31779-31790")
 
         DocMarkdown(#"""
         §29.1 with §6.5 rule 4 and §30.3, folded at 3525 (UP-036, the change
@@ -433,6 +477,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "31791-31804")
 
         DocMarkdown(#"""
         `EspTrainSource` is constructed only by the package's tests and its
@@ -441,6 +487,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "31805-31807")
 
         DocMarkdown(#"""
         It is still the only transport: nothing fetches a train over the
@@ -449,6 +497,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "31808-31810")
 
         DocMarkdown(#"""
         UP-036 states a limit the specification does not: a FAT file is
@@ -456,6 +506,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "31811-31812")
 
         DocMarkdown(#"""
         UP-036's rationale cites §30.3 as having recovery "fetch what it
@@ -467,6 +519,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "31813-31818")
 
         DocMarkdown(#"""
         This `repairSlot` and the one section 30 records at 3525
@@ -475,6 +529,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "31819-31821")
 
         DocMarkdown(#"""
         Folded at 4484 (UP-040, the change of 4433; read, tests not run),
@@ -501,6 +557,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "31822-31842")
 
         DocMarkdown(#"""
         **Re-read at 4842** (clause by clause, caller by caller; sources
@@ -592,6 +650,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "31844-31929")
 
         DocMarkdown(#"""
         Folded at 5495 (UP-041, the change of 5390; `DeviceQuiesceTests`
@@ -615,6 +675,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "31931-31948")
 
         DocMarkdown(#"""
         **Gap that stands (§29.3 step 3):** `SoftRebootDeviceKit` is
@@ -630,6 +692,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "31949-31958")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-041 and recorded here: a
@@ -650,12 +714,16 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "31959-31973")
 
         DocMarkdown(#"""
         Status stays Mechanism.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "31974-31974")
 
         DocMarkdown(#"""
         Folded at 5609 (UP-042, the change of 5535; read, tests not run),
@@ -676,6 +744,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "31975-31989")
 
         DocMarkdown(#"""
         Folded at 5751 (UP-043, the change of 5736; `TrainEditionTests` run
@@ -684,6 +754,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "31990-31992")
 
         DocMarkdown(#"""
         "asks for a train by the root of the snapshot the inactive slot
@@ -700,6 +772,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "31993-32003")
 
         DocMarkdown(#"""
         "takes the train's whole system image when no delta from that
@@ -715,6 +789,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "32004-32013")
 
         DocMarkdown(#"""
         "refuses a delta whose base the inactive slot does not hold before
@@ -725,6 +801,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "32014-32018")
 
         DocMarkdown(#"""
         **Gap:** the caller that reads the root and passes it does not
@@ -735,6 +813,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "32019-32023")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-043 and recorded here: (1) a
@@ -753,6 +833,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "32024-32036")
 
         DocMarkdown(#"""
         UP-043 is a row of `tarwin-update/decisions.md:50` and not of
@@ -761,6 +843,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "32037-32039")
 
         DocMarkdown(#"""
         Folded at 6370 (UP-044, the change of 6358; read, `ProcessStopTests`
@@ -779,6 +863,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "32040-32052")
 
         DocMarkdown(#"""
         `SoftRebootJobStop` is constructed only by the benchmark
@@ -791,6 +877,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "32053-32059")
 
         DocMarkdown(#"""
         `softReboot` returns `fullRebootRequired(.parking)`,
@@ -802,6 +890,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "32060-32065")
 
         DocMarkdown(#"""
         UP-043 is now a row of `docs/decisions.md` (`:1549` at 6370), as is
@@ -812,6 +902,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "32066-32070")
 
         DocMarkdown(#"""
         Folded at 7069 (UP-045, the change of 6867; read, the probe and
@@ -835,6 +927,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "32072-32089")
 
         DocMarkdown(#"""
         UP-045 decides what §29.3 leaves open (the section says how the
@@ -845,6 +939,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "32090-32094")
 
         DocMarkdown(#"""
         **Gap that stands.** Those are its only two callers. No module of
@@ -856,6 +952,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "32095-32100")
 
         DocMarkdown(#"""
         Folded at 7431 (UP-046, the change of 7425; read, tests run), §29.2
@@ -871,6 +969,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "32102-32111")
 
         DocMarkdown(#"""
         `mountMeasured` (`:162`) finds the volume whose anchor publishes
@@ -886,6 +986,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "32112-32121")
 
         DocMarkdown(#"""
         `restartServices` (`:205`) hands the snapshot table to a
@@ -897,6 +999,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "32122-32127")
 
         DocMarkdown(#"""
         Storage is seventeen caller-provided pages, nothing allocates, and
@@ -905,6 +1009,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "32128-32130")
 
         DocMarkdown(#"""
         Run here: `LiveSystemImagesTests` (9 tests passed): a train served
@@ -915,6 +1021,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "32131-32135")
 
         DocMarkdown(#"""
         UP-046 decides what §29.2 leaves open: where the new snapshot is
@@ -925,6 +1033,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "32136-32140")
 
         DocMarkdown(#"""
         **Gaps that stand.** `SystemServiceManager` has no conformer
@@ -944,6 +1054,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "32141-32154")
 
         DocMarkdown(#"""
         Folded at 7798 (UP-047, the change of 7770; read, tests run), §29.3
@@ -955,6 +1067,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "32156-32161")
 
         DocMarkdown(#"""
         `admitSoftRebootKernel`
@@ -971,6 +1085,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "32162-32172")
 
         DocMarkdown(#"""
         `placeSoftRebootKernel` (`:164`) draws the physical base from the
@@ -983,6 +1099,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "32173-32179")
 
         DocMarkdown(#"""
         `installedKernelCodeMatches` (`:207`) is the entered kernel's
@@ -994,6 +1112,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "32180-32185")
 
         DocMarkdown(#"""
         Nothing allocates, and the benchmark is in the same change
@@ -1002,6 +1122,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "32186-32188")
 
         DocMarkdown(#"""
         Run here: `SoftRebootKernelTests` (7 tests passed, one of them
@@ -1013,6 +1135,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "32189-32194")
 
         DocMarkdown(#"""
         **Specification corrected (TW-049).** §7.5 had the relative
@@ -1025,6 +1149,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "32195-32201")
 
         DocMarkdown(#"""
         **Gaps that stand.** The three functions have no caller outside
@@ -1047,6 +1173,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "32202-32218")
 
         DocMarkdown(#"""
         Folded at 8240 (UP-048, the change of 8166; read, tests run), §29.3
@@ -1059,6 +1187,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "32220-32226")
 
         DocMarkdown(#"""
         `softReboot` undoes step 3 in the reverse of its order before it
@@ -1074,6 +1204,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "32227-32236")
 
         DocMarkdown(#"""
         The outcome is `fullRebootRequired` when processes and devices
@@ -1083,6 +1215,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "32237-32240")
 
         DocMarkdown(#"""
         `SoftRebootDeviceKit.resumeDevices`
@@ -1100,6 +1234,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "32241-32252")
 
         DocMarkdown(#"""
         Run here: `SoftRebootTests` (11, among them
@@ -1115,6 +1251,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "32253-32262")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-048: all of the above.
@@ -1124,6 +1262,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "32263-32266")
 
         DocMarkdown(#"""
         **Standing.** No source outside `tarwin-update` matches
@@ -1138,6 +1278,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "32267-32275")
 
         DocMarkdown(#"""
         Folded at 9032 (UP-049, the change of 8698; read), §29.3 step 2
@@ -1150,6 +1292,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "32277-32283")
 
         DocMarkdown(#"""
         `SoftRebootPlatform` gained `admitKernelImage(bootSet:train:signed:)`
@@ -1166,6 +1310,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "32284-32294")
 
         DocMarkdown(#"""
         Both platforms that run admit and place:
@@ -1181,6 +1327,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "32295-32304")
 
         DocMarkdown(#"""
         Order, against §29.3: admission comes before step 2's "extends
@@ -1190,6 +1338,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "32305-32308")
 
         DocMarkdown(#"""
         **Gaps that stand.** `softReboot` is still called only by the
@@ -1201,6 +1351,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "32309-32314")
 
         DocMarkdown(#"""
         Folded at 9247 (UP-050, the change of 9078; read), §29.2 and §29.3
@@ -1223,6 +1375,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "32315-32331")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-050: applications are given
@@ -1237,6 +1391,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "32332-32340")
 
         DocMarkdown(#"""
         **Gaps that stand.** `TrainSwitchPlatform` is conformed to by
@@ -1251,6 +1407,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "32341-32349")
 
         DocMarkdown(#"""
         Folded at 9418 (UP-051, the change of 9338; read), §29.1 ("The
@@ -1271,6 +1429,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "32350-32364")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-051: the record, and that
@@ -1281,6 +1441,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "32365-32369")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the tests and the
@@ -1296,6 +1458,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "32370-32379")
 
         DocMarkdown(#"""
         Folded at 10344 (UP-052, the change of 10277; read, and
@@ -1324,6 +1488,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "32380-32402")
 
         DocMarkdown(#"""
         What it holds a train to before it writes, read at the lines:
@@ -1344,6 +1510,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "32403-32417")
 
         DocMarkdown(#"""
         Cost: one pass over each base and one over each edition's
@@ -1353,6 +1521,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "32418-32421")
 
         DocMarkdown(#"""
         **Finding, reproduced here: a publication over an earlier one
@@ -1400,6 +1570,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "32422-32463")
 
         DocMarkdown(#"""
         Not in the specification, chosen by UP-052 and by UP-036, UP-040
@@ -1412,6 +1584,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "32464-32470")
 
         DocMarkdown(#"""
         `firmwareChanged` and `tarbootChanged` are the operator's
@@ -1426,6 +1600,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "32471-32479")
 
         DocMarkdown(#"""
         **Gaps that stand.** `publishTrain` is called by its command, the
@@ -1442,6 +1618,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "89")
+            .docAttribute("audit-node-source-lines", "32480-32490")
 
         DocMarkdown(#"""
         Folded at 11219 (UP-053, the change of 11168; read, the 15
@@ -1469,6 +1647,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "90")
+            .docAttribute("audit-node-source-lines", "32492-32513")
 
         DocMarkdown(#"""
         Folded at 11387 (PN-061, the change of 11368; read, tests not run),
@@ -1482,6 +1662,8 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "91")
+            .docAttribute("audit-node-source-lines", "32515-32522")
 
     }
 }

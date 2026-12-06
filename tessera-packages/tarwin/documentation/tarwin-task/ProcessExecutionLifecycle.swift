@@ -19,6 +19,28 @@ enum ProcessExecutionLifecycleGuide {
         The composition validates the job width first, increments process membership, and then admits the execution slot. If execution admission refuses the identifier or machine state, the membership increment is rolled back inside the same serialized operation. A failed creation therefore consumes neither a visible process thread nor later admission width. This is rollback of unpublished creation state, not a death claim and not an observer-visible thread lifetime.
         """#)
 
+
+        DocText("Process suspension as one level").docHeading(1).tocID("process-suspension-as-one-level")
+
+        DocText(#"""
+        `Process.suspend` and `Process.resume` are process-wide control-flow state, not a batch edit of every thread. The lifecycle therefore keeps one exact Manage-authorized suspension bit. Setting it never scans the member list, rewrites per-thread execution state or rewinds a kernel operation already in flight; it vetoes machine-restore proof for user dispatch while the bit is set. Threads that reach a return-to-user boundary remain inside the kernel until resume, while voluntary exit, kill, crash, job termination and other kernel-owned death edges continue normally.
+        """#)
+
+        DocText(#"""
+        Starting a thread is a lifetime transition separate from dispatch authority. If the process is already suspended, `startThread` still performs the valid created-to-runnable transition but answers `startedButSuspended` rather than handing out restore evidence. Resume clears only the process-local veto and never erases independent scheduler blocking, job freeze, terminal job standing or kill state. When process suspension and job freeze meet at the same boundary, terminal job standing wins first because it is irreversible; otherwise the suspension hold happens before freeze registration, so thaw cannot release a stop that freeze never owned. If freeze stopped the thread first, thaw can release exactly that freeze stop while process suspension continues to hold dispatch independently.
+        """#)
+
+        DocText(#"""
+        The same owner exposes the process-information state. A never-started unsuspended process is created, a live unsuspended process that has started a member is running, and a live suspended process is suspended whether or not a member has started. Once any death claimant wins, transitional stopping and cleanup report running rather than suspended; the public terminated edge is the completion of the ordered close, memory-release, observer-notification and job-accounting commit, not merely the first death claim. This keeps the information value derived from execution and termination truth rather than a parallel copy that could diverge during races.
+        """#)
+
+
+        DocText("Process CPU accounting").docHeading(1).tocID("process-cpu-accounting")
+
+        DocText(#"""
+        Process CPU time is cumulative execution truth, not a scan of currently resident thread slots. Every scheduler charge first proves that the process-wide total cannot overflow, then enters the exact generationed thread registry. Only when that generation charge succeeds does the same serialized edge advance the process total. Time consumed by a condemned member while it reaches its safe point remains real process CPU time; the exact thread-end edge is the cut-off. Ended slots can later retire and be reused without subtracting or losing the process total, because the total is fixed process state rather than a sum reconstructed from mutable per-generation backing.
+        """#)
+
         DocText("Thread death and the last member").docHeading(1).tocID("thread-death-and-the-last-member")
 
         DocText(#"""
@@ -64,7 +86,7 @@ enum ProcessExecutionLifecycleGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Host tests prove the state machine's behavioral edges: admission rollback, job-width refusal, safe-point ownership, first-cause termination, no effects before quiescence, ordered effect commit and large-member sweeps. They do not by themselves wire the owner into tarwin-object handle lifetime, the native syscall providers, the scheduler or architecture trap entry. Those compositions consume this package boundary; the contract here is the exact execution ordering they must preserve.
+        Host tests prove the state machine's behavioral edges: admission rollback, job-width refusal, Manage-authorized process suspension and its interaction with freeze and terminal standing, process CPU preservation across retirement and overflow refusal, safe-point ownership, first-cause termination, no effects before quiescence, ordered effect commit and large-member sweeps. They do not by themselves wire the owner into tarwin-object handle lifetime, the native syscall providers, the scheduler or architecture trap entry. Those compositions consume this package boundary; the contract here is the exact execution ordering they must preserve.
         """#)
     }
 }

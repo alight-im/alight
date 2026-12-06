@@ -77,13 +77,15 @@ private func policy(
   cpuWindow: UInt64 = 1_000,
   entitlements: UInt64 = .max,
   kill: Bool = false,
+  denials: UInt32 = 0,
   realtimePpb: UInt64 = .max
 ) -> JobPolicy {
   JobPolicy(
     memoryLimit: memory, jetsamBand: 3, qosCeiling: 5, cpuLimitPpb: cpuPpb,
     cpuWindowNS: cpuWindow, ioCeiling: 5, maximumProcesses: processes,
     maximumThreadsPerProcess: 4, maximumHandlesPerProcess: 8,
-    entitlementCeiling: entitlements, killOnClose: kill, realtimeLimitPpb: realtimePpb)!
+    entitlementCeiling: entitlements, killOnClose: kill, denials: denials,
+    realtimeLimitPpb: realtimePpb)!
 }
 
 private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
@@ -577,7 +579,12 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     var tighteningFailures = 0
     measureKernelOperations {
       nextMemory -= 1
-      if table.tightenPolicy(of: deepest, to: policy(memory: nextMemory)) != .tightened {
+      if table.tightenPolicy(of: deepest, to: policy(memory: nextMemory)) != .tightened
+        || table.jobInformation(of: deepest) == nil
+        || table.inheritedDenials(in: deepest) == nil
+        || !table.chargeKernelMemory(in: deepest, bytes: 1)
+        || !table.unchargeKernelMemory(in: deepest, bytes: 1)
+      {
         tighteningFailures += 1
       }
     }
@@ -586,21 +593,146 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
-@Test func jobPolicyRejectsValuesAboveArchitecturalProcessThreadAndHandleLimits() {
+@Test func jobPolicyRejectsValuesOutsideArchitecturalPolicyDomains() {
   func make(
-    processes: UInt32 = 8, threads: UInt32 = 4, handles: UInt32 = 8
+    processes: UInt32 = 8, threads: UInt32 = 4, handles: UInt32 = 8,
+    jetsamBand: UInt32 = 3, qos: UInt8 = 5, io: UInt8 = 5, denials: UInt32 = 0
   ) -> JobPolicy? {
     JobPolicy(
-      memoryLimit: 1_000_000, jetsamBand: 3, qosCeiling: 5,
-      cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000, ioCeiling: 5,
+      memoryLimit: 1_000_000, jetsamBand: jetsamBand, qosCeiling: qos,
+      cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000, ioCeiling: io,
       maximumProcesses: processes, maximumThreadsPerProcess: threads,
       maximumHandlesPerProcess: handles, entitlementCeiling: .max,
-      killOnClose: false)
+      killOnClose: false, denials: denials)
   }
+  #expect(make(processes: 0) != nil)
   #expect(make(processes: 1_048_576, threads: 65_536, handles: 1_048_576) != nil)
   #expect(make(processes: 1_048_577) == nil)
   #expect(make(threads: 65_537) == nil)
   #expect(make(handles: 1_048_577) == nil)
+  #expect(make(jetsamBand: 7) == nil)
+  #expect(make(qos: 6) == nil)
+  #expect(make(denials: 8) == nil)
+}
+
+@Test func zeroProcessJobPolicyIsValidAndAdmitsNoProcess() throws {
+  try withJobTable { table in
+    #expect(table.createRoot(id: 1, policy: policy()))
+    #expect(table.createJob(parent: 1, id: 2, policy: policy(processes: 0)))
+    #expect(!table.addProcess(to: 2, initialFootprint: 0))
+    #expect(table.jobInformation(of: 2)?.processCount == 0)
+    #expect(table.jobInformation(of: 2)?.state == .active)
+  }
+}
+
+@Test func jobDenialsAreInheritedMonotonicAndGateProcessLaunch() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(denials: JobPolicy.denyNetwork))
+    let childCreated = table.createJob(
+      parent: 1, id: 2,
+      policy: policy(denials: JobPolicy.denyNetwork | JobPolicy.denyJIT))
+    let widowedDenialCreate = table.createJob(parent: 2, id: 3, policy: policy(denials: 0))
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(!widowedDenialCreate)
+    #expect(table.inheritedDenials(in: 2) == JobPolicy.denyNetwork | JobPolicy.denyJIT)
+
+    let removal = table.tightenPolicy(
+      of: 2, to: policy(denials: JobPolicy.denyNetwork))
+    let additive = table.tightenPolicy(
+      of: 2,
+      to: policy(denials: JobPolicy.denyNetwork | JobPolicy.denyJIT | JobPolicy.denyLaunch))
+    let admittedBeforeLaunchDenial = table.addProcess(to: 1, initialFootprint: 16)
+    let refusedByLaunchDenial = table.addProcess(to: 2, initialFootprint: 16)
+    #expect(removal == .loosened)
+    #expect(additive == .tightened)
+    #expect(admittedBeforeLaunchDenial)
+    #expect(!refusedByLaunchDenial)
+    #expect(!table.allowsProcessLaunch(in: 2))
+    #expect(table.denialFilteredEntitlements(
+      in: 2, requesting: 0x3f, networkMask: 0x30, dynamicCodeBit: 0x1) == 0x0e)
+  }
+}
+
+@Test func jobInformationUsesDirectCountsAndRecursiveResources() throws {
+  try withJobTable { table in
+    #expect(table.createRoot(id: 1, policy: policy()))
+    #expect(table.createJob(parent: 1, id: 2, policy: policy()))
+    #expect(table.createJob(parent: 2, id: 3, policy: policy()))
+    #expect(table.addProcess(to: 2, initialFootprint: 100))
+    #expect(table.addProcess(to: 3, initialFootprint: 200))
+    #expect(table.consumeCPU(in: 3, runtime: 30, now: 10))
+
+    let root = table.jobInformation(of: 1)
+    let child = table.jobInformation(of: 2)
+    let grandchild = table.jobInformation(of: 3)
+    #expect(root?.processCount == 0)
+    #expect(root?.childJobCount == 1)
+    #expect(root?.residentBytes == 300)
+    #expect(root?.cpuTime == 30)
+    #expect(child?.processCount == 1)
+    #expect(child?.childJobCount == 1)
+    #expect(child?.residentBytes == 300)
+    #expect(grandchild?.processCount == 1)
+    #expect(grandchild?.childJobCount == 0)
+    #expect(grandchild?.residentBytes == 200)
+    #expect(grandchild?.state == .active)
+
+    #expect(table.kill(3) == .changed)
+    #expect(table.jobInformation(of: 3)?.state == .killing)
+    #expect(table.removeProcess(from: 3, finalFootprint: 200))
+    #expect(table.jobInformation(of: 3)?.state == .dead)
+    #expect(table.jobInformation(of: 3)?.processCount == 0)
+    #expect(table.jobInformation(of: 2)?.residentBytes == 100)
+    #expect(table.jobInformation(of: 2)?.state == .active)
+  }
+}
+
+@Test func kernelMemorySharesJobCeilingAndSurvivesProcessTeardown() throws {
+  try withJobTable { table in
+    #expect(table.createRoot(id: 1, policy: policy(memory: 1_000)))
+    #expect(table.createJob(parent: 1, id: 2, policy: policy(memory: 1_000)))
+    #expect(table.addProcess(to: 2, initialFootprint: 100))
+
+    // Process footprint cannot satisfy a kernel-object debit: the two kinds
+    // share the ceiling but their ownership edges are distinct.
+    #expect(!table.unchargeKernelMemory(in: 2, bytes: 1))
+    #expect(table.chargeKernelMemory(in: 2, bytes: 850))
+    #expect(table.jobInformation(of: 2)?.residentBytes == 950)
+    #expect(table.jobInformation(of: 1)?.residentBytes == 950)
+    #expect(!table.chargeKernelMemory(in: 2, bytes: 100))
+    #expect(!table.shrinkFootprint(of: 2, by: 101))
+    #expect(!table.removeProcess(from: 2, finalFootprint: 101))
+
+    // Object memory is not process footprint. Process teardown removes only
+    // its own final footprint, while the object charge remains resident and
+    // keeps consuming job memory until its exact destruction edge.
+    #expect(table.removeProcess(from: 2, finalFootprint: 100))
+    #expect(table.jobInformation(of: 2)?.residentBytes == 850)
+    #expect(table.kill(2) == .changed)
+    #expect(table.jobInformation(of: 2)?.state == .dead)
+    #expect(!table.chargeKernelMemory(in: 2, bytes: 1))
+    #expect(!table.unchargeKernelMemory(in: 2, bytes: 851))
+    #expect(table.unchargeKernelMemory(in: 2, bytes: 850))
+    #expect(table.jobInformation(of: 2)?.residentBytes == 0)
+    #expect(table.jobInformation(of: 1)?.residentBytes == 0)
+  }
+}
+
+@Test func jobInformationChildCountTracksRemovalAndIndexedSlotReuse() throws {
+  try withJobTable { table in
+    #expect(table.createRoot(id: 1, policy: policy()))
+    #expect(table.createJob(parent: 1, id: 2, policy: policy()))
+    #expect(table.createJob(parent: 2, id: 3, policy: policy()))
+    #expect(table.jobInformation(of: 2)?.childJobCount == 1)
+    #expect(table.closeHandle(to: 3) == .closedWithoutKill)
+    #expect(table.removeJob(3))
+    #expect(table.jobInformation(of: 2)?.childJobCount == 0)
+    #expect(table.createJob(parent: 2, id: 4, policy: policy()))
+    #expect(table.jobInformation(of: 2)?.childJobCount == 1)
+    #expect(table.jobInformation(of: 4)?.parentJobId == 2)
+    #expect(table.jobInformation(of: 4)?.childJobCount == 0)
+  }
 }
 
 @Test func jobCpuLimitAppliesAcrossTheAncestorChain() throws {
@@ -621,6 +753,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(nextWindowCharge)
     #expect(childUsedAfterRollover == 250)
     #expect(rootUsedAfterRollover == 250)
+    #expect(table.cpuTime(of: 2) == 500)
+    #expect(table.cpuTime(of: 1) == 500)
   }
 
   try withJobTable { table in
@@ -632,6 +766,35 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(fullCharge)
     #expect(!beforeFirstWindowEnds)
     #expect(nextWindowCharge)
+    #expect(table.cpuTime(of: 1) == 1_000)
+  }
+}
+
+@Test func cumulativeJobCPUIsMonotonicAcrossWindowsAndOverflowFailsClosed() throws {
+  try withJobTable { table in
+    let created = table.createRoot(id: 1, policy: policy(cpuPpb: 1_000_000_000, cpuWindow: 1_000))
+    #expect(created)
+    #expect(table.cpuTime(of: 99) == nil)
+
+    let halfWord = UInt64.max / 2
+    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 10))
+    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 1_010))
+    #expect(table.cpuTime(of: 1) == UInt64.max - 1)
+    #expect(table.cpuUsedInCurrentWindow(of: 1, now: 1_010) == halfWord)
+
+    // After the second window rolls, the throttle accumulator has room again.
+    // The cumulative object-information account does not: two nanoseconds
+    // would wrap it, so the whole charge is refused and neither accumulator
+    // mutates.
+    #expect(!table.consumeCPU(in: 1, runtime: 2, now: 2_010))
+    #expect(table.cpuTime(of: 1) == UInt64.max - 1)
+    #expect(table.cpuUsedInCurrentWindow(of: 1, now: 2_010) == 0)
+
+    // A one-nanosecond charge is still exact, filling the word without wrap.
+    #expect(table.consumeCPU(in: 1, runtime: 1, now: 2_010))
+    #expect(table.cpuTime(of: 1) == UInt64.max)
+    #expect(!table.consumeCPU(in: 1, runtime: 1, now: 3_010))
+    #expect(table.cpuTime(of: 1) == UInt64.max)
   }
 }
 

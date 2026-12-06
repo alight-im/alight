@@ -59,7 +59,7 @@ private func lifecycleResources(job: UInt64 = 2) -> ProcessResourceSummary {
 
 private func lifecyclePolicy(maxThreads: UInt32) -> JobPolicy {
   JobPolicy(
-    memoryLimit: .max, jetsamBand: 0, qosCeiling: .max,
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
     cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
     ioCeiling: .max, maximumProcesses: 64,
     maximumThreadsPerProcess: maxThreads, maximumHandlesPerProcess: 1_024,
@@ -69,6 +69,7 @@ private func lifecyclePolicy(maxThreads: UInt32) -> JobPolicy {
 private func withLifecycle<T>(
   capacity: Int,
   mainQoS: UInt8 = 2,
+  initiallySuspended: Bool = false,
   _ body: (inout ProcessExecutionLifecycle) throws -> T
 ) throws -> T {
   var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: capacity)
@@ -80,7 +81,8 @@ private func withLifecycle<T>(
       mainThreadID: 1,
       mainThreadContract: lifecycleThread(id: 1),
       mainThreadRuntime: lifecycleRuntime(id: 1),
-      mainThreadQoS: mainQoS)
+      mainThreadQoS: mainQoS,
+      initiallySuspended: initiallySuspended)
     else { throw LifecycleTestFailure.construction }
     return try body(&lifecycle)
   }
@@ -177,6 +179,116 @@ private func start(
   }
 }
 
+
+@Test func processSuspensionIsManageAuthorizedAndGatesDispatchExactly() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    let launch = lifecycleLaunch(.aarch64)
+    #expect(lifecycle.visibleState == .created)
+    #expect(!lifecycle.isSuspended)
+    #expect(lifecycle.suspend(authorizedWithManage: false) == .unauthorized)
+    #expect(!lifecycle.isSuspended)
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .alreadySuspended)
+    #expect(lifecycle.visibleState == .suspended)
+
+    #expect(lifecycle.startThread(lifecycle.mainThread, process: launch) == .startedButSuspended)
+    #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .running)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: launch) == nil)
+    #expect(lifecycle.visibleState == .suspended)
+
+    #expect(lifecycle.resume(authorizedWithManage: false) == .unauthorized)
+    #expect(lifecycle.isSuspended)
+    #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+    #expect(lifecycle.resume(authorizedWithManage: true) == .alreadyResumed)
+    #expect(lifecycle.visibleState == .running)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: launch) != nil)
+
+    #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+    guard case .claimed = lifecycle.terminate(
+      .processExit, terminationCode: 19, resources: lifecycleResources())
+    else {
+      Issue.record("process exit was not accepted")
+      return
+    }
+    #expect(lifecycle.resume(authorizedWithManage: true) == .processTerminated)
+    #expect(lifecycle.visibleState == .running)
+    #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources())
+      == .ended(processEmpty: true, termination: nil))
+    #expect(lifecycle.commitTermination(
+      closeHandles: { _ in true }, releaseMemory: { _ in true },
+      notifyObservers: { _ in true }, updateJobAccounting: { _ in true }
+    ) == .complete)
+    #expect(lifecycle.visibleState == .terminated)
+  }
+}
+
+@Test func initiallySuspendedLaunchCannotDispatchUntilManageResume() throws {
+  try withLifecycle(capacity: 1, initiallySuspended: true) { lifecycle in
+    let launch = lifecycleLaunch(.aarch64)
+    #expect(lifecycle.isSuspended)
+    #expect(lifecycle.visibleState == .suspended)
+    #expect(lifecycle.startThread(lifecycle.mainThread, process: launch) == .startedButSuspended)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: launch) == nil)
+    #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+    #expect(lifecycle.visibleState == .running)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: launch) != nil)
+  }
+}
+
+@Test func processSuspensionScaleGateDoesNotEnumerateMembership() throws {
+  let threads = 1_024
+  do {
+    try withLifecycle(capacity: threads) { lifecycle in
+      withJobs(maximumThreads: UInt32(threads)) { jobs in
+        var admitted: [ThreadExecutionToken] = [lifecycle.mainThread]
+        admitted.reserveCapacity(threads)
+        for id in 2...UInt64(threads) {
+          guard case .admitted(let token) = lifecycle.admitThread(
+            id: id, contract: lifecycleThread(id: id), runtime: lifecycleRuntime(id: id), jobs: &jobs
+          ) else {
+            Issue.record("scale suspension admission failed")
+            return
+          }
+          admitted.append(token)
+        }
+
+        // The measured operation is only the process-level control edge. A
+        // regression that scans the fixed member population is therefore not
+        // hidden inside the equally large admission or verification work.
+        measureKernelOperations {
+          #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+          #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+        }
+
+        #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+        let launch = lifecycleLaunch(.aarch64)
+        var heldStarts = 0
+        for token in admitted {
+          if lifecycle.startThread(token, process: launch) == .startedButSuspended {
+            heldStarts += 1
+          }
+        }
+        #expect(heldStarts == threads)
+        #expect(lifecycle.visibleState == .suspended)
+        var charged = 0
+        for token in admitted {
+          if lifecycle.chargeThreadCPU(1, to: token) { charged += 1 }
+        }
+        #expect(charged == threads)
+        #expect(lifecycle.cpuTime == UInt64(threads))
+        #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+        var dispatchable = 0
+        for token in admitted where lifecycle.restoreContract(for: token, process: launch) != nil {
+          dispatchable += 1
+        }
+        #expect(dispatchable == threads)
+      }
+    }
+  } catch {
+    Issue.record("scale suspension lifecycle construction failed")
+  }
+}
+
 @Test func invalidMainThreadQoSFailsConstructionBeforePublication() {
   var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 1)
   let invalidRejected = storage.withUnsafeMutableBufferPointer { buffer in
@@ -216,6 +328,7 @@ private func start(
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .blocked)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 29)
+      #expect(lifecycle.cpuTime == 29)
 
       let claim = lifecycle.terminate(.processExit, terminationCode: 3, resources: lifecycleResources())
       guard case .claimed = claim else {
@@ -233,6 +346,7 @@ private func start(
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .running)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 30)
+      #expect(lifecycle.cpuTime == 30)
 
       #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources())
         == .ended(processEmpty: true, termination: nil))
@@ -244,6 +358,35 @@ private func start(
       #expect(!endedBlockAccepted)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .terminated)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 30)
+      #expect(lifecycle.cpuTime == 30)
+
+      let drain = lifecycle.drainEndedThreads(maximum: 1) { _ in true }
+      #expect(drain.retired == 1)
+      #expect(lifecycle.cpuTime == 30)
+    }
+  }
+}
+
+@Test func processCPUOverflowRefusesTheWholeAtomicCharge() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.chargeThreadCPU(.max, to: lifecycle.mainThread))
+      #expect(lifecycle.cpuTime == .max)
+      #expect(!lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread))
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == .max)
+      #expect(lifecycle.cpuTime == .max)
+
+      guard case .admitted(let second) = lifecycle.admitThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2), jobs: &jobs)
+      else {
+        Issue.record("second-thread admission failed")
+        return
+      }
+      #expect(start(&lifecycle, second))
+      #expect(!lifecycle.chargeThreadCPU(1, to: second))
+      #expect(lifecycle.threadSnapshot(of: second)?.cpuTime == 0)
+      #expect(lifecycle.cpuTime == .max)
     }
   }
 }

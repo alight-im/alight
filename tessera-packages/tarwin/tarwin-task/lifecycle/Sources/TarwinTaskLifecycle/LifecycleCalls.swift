@@ -3,8 +3,8 @@ import TarwinKernelCalls
 import TarwinObjectCalls
 import TarwinSyscall
 
-/// The process, job and thread syscall surface of Tarwin §11 as one
-/// allocation-free provider. The individual providers own wire validation and
+/// The process, job, thread and crash-reporter syscall surface of Tarwin §11
+/// as one allocation-free provider. The individual providers own wire validation and
 /// authority checks; this composition owns only exact ownership of every §11
 /// call number. Keeping the whole surface in one type prevents a kernel
 /// composition from accidentally routing half of creation, control or
@@ -14,14 +14,17 @@ import TarwinSyscall
 /// the calling process and task-space edges, the object context carries the
 /// caller's handle-table lookup used by `Thread.id`, and the launch context
 /// carries the kernel-owned asynchronous launch space of `Process.launch`.
+/// Crash-reporter registration is routed beside them because the reporter is
+/// process-lifecycle diagnostic state; it is deliberately not one of the
+/// exception-decision lanes owned by execution routing.
 /// Keeping them as separate generic inputs preserves those boundaries instead
 /// of falsely requiring one context type to implement all three. No context
 /// shares mutable wire state through this wrapper.
 public struct LifecycleCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
-    & ThreadExitContext & ThreadCreationContext & ThreadManagementContext & ThreadControlContext
-    & ThreadSpawnContext,
+    & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
+    & ThreadControlContext & ThreadSpawnContext,
   ObjectContext: ThreadObjectContext,
   LaunchContext: ProcessLaunchContext
 >: CallProvider {
@@ -34,6 +37,7 @@ public struct LifecycleCalls<
   private var threadCurrent: ThreadCurrentCalls<TaskContext>
   private var threadObject: ThreadCalls<ObjectContext>
   private var threadExit: ThreadExitCalls<TaskContext>
+  private var crashReporter: CrashReporterCalls<TaskContext>
   private var threadCreation: ThreadCreationCalls<TaskContext>
   private var threadManagement: ThreadManagementCalls<TaskContext>
   private var threadControl: ThreadControlCalls<TaskContext>
@@ -50,6 +54,7 @@ public struct LifecycleCalls<
     threadCurrent = ThreadCurrentCalls(context: task)
     threadObject = ThreadCalls(context: object)
     threadExit = ThreadExitCalls(context: task)
+    crashReporter = CrashReporterCalls(context: task)
     threadCreation = ThreadCreationCalls(context: task)
     threadManagement = ThreadManagementCalls(context: task)
     threadControl = ThreadControlCalls(context: task)
@@ -72,6 +77,7 @@ public struct LifecycleCalls<
     if threadManagement.argumentCount(for: number) != nil { found = 11; count += 1 }
     if threadControl.argumentCount(for: number) != nil { found = 12; count += 1 }
     if threadSpawn.argumentCount(for: number) != nil { found = 13; count += 1 }
+    if crashReporter.argumentCount(for: number) != nil { found = 14; count += 1 }
     return count == 1 ? found : 0
   }
 
@@ -90,6 +96,7 @@ public struct LifecycleCalls<
     case 11: return threadManagement.argumentCount(for: number)
     case 12: return threadControl.argumentCount(for: number)
     case 13: return threadSpawn.argumentCount(for: number)
+    case 14: return crashReporter.argumentCount(for: number)
     default: return nil
     }
   }
@@ -121,6 +128,7 @@ public struct LifecycleCalls<
     case 11: return unsafe threadManagement.copyUserWords(number: number, from: address, into: destination)
     case 12: return unsafe threadControl.copyUserWords(number: number, from: address, into: destination)
     case 13: return unsafe threadSpawn.copyUserWords(number: number, from: address, into: destination)
+    case 14: return unsafe crashReporter.copyUserWords(number: number, from: address, into: destination)
     default: return false
     }
   }
@@ -142,6 +150,7 @@ public struct LifecycleCalls<
     case 11: return unsafe threadManagement.invoke(number: number, words: words)
     case 12: return unsafe threadControl.invoke(number: number, words: words)
     case 13: return unsafe threadSpawn.invoke(number: number, words: words)
+    case 14: return unsafe crashReporter.invoke(number: number, words: words)
     default: return CallResult(status: syscallStatus(10, 1))
     }
   }

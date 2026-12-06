@@ -17,9 +17,40 @@ public enum ProcessExecutionAdmissionOutcome: Equatable, Sendable {
 /// execution slot itself is still suspended while teardown is pending.
 public enum ProcessExecutionStartOutcome: Equatable, Sendable {
   case started(MachineContextRestoreContract)
+  /// The thread did make its created-to-runnable transition, but the process
+  /// suspension level was already set, so no machine-restore proof is handed
+  /// out for immediate dispatch. Once resume clears the level the scheduler
+  /// reacquires proof through `restoreContract` at the dispatch boundary.
+  case startedButSuspended
   case processTerminated
   case invalidToken
   case badState
+}
+
+/// Result of changing the process-wide suspension level. The Manage-right
+/// check is explicit input because this package owns execution truth rather
+/// than handle rights; the object/syscall boundary must prove that right
+/// before requesting the transition. Repeating the current level is exact
+/// success but not a new edge.
+public enum ProcessSuspensionControlOutcome: Equatable, Sendable {
+  case suspended
+  case resumed
+  case alreadySuspended
+  case alreadyResumed
+  case unauthorized
+  case processTerminated
+}
+
+/// The process state exposed to execution information owners. The raw values
+/// match LibTessera `ProcessInfo.state`. A process that has a death claimant
+/// but whose ordered termination effects have not all committed is still
+/// transitional execution and therefore reports running; only completion of
+/// observer and job-accounting publication is the terminated public edge.
+public enum ProcessExecutionVisibleState: UInt8, Equatable, Sendable {
+  case created = 0
+  case running = 1
+  case suspended = 2
+  case terminated = 3
 }
 
 /// End of one thread execution slot. `termination` is present only when this
@@ -102,6 +133,26 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// after termination cannot treat the dead process as a handler owner.
   public private(set) var processExceptionChannel: UInt64 = 0
 
+  /// Process-wide suspension level. This is control-flow evidence only: it
+  /// prevents new user dispatch while it is set, but it neither ends threads
+  /// nor rewinds kernel work already in flight. The level is deliberately one
+  /// process-owned bit rather than per-thread copies, so suspension and resume
+  /// are constant-time however many threads the process holds.
+  public private(set) var isSuspended: Bool
+
+  /// Whether any member has crossed the created-to-runnable edge. Process
+  /// information uses this to distinguish a never-started created process
+  /// from one that has run even if its current thread population is blocked
+  /// or being torn down.
+  private var startedUserThread = false
+
+  /// Cumulative CPU nanoseconds consumed by every generation of this process,
+  /// including generations that have ended or already retired. This process
+  /// total is advanced only by the same successful edge that charges a thread
+  /// generation, so object information cannot diverge from scheduler evidence
+  /// or lose time when fixed thread backing is reused.
+  private var processCPUTime: UInt64 = 0
+
   /// Immutable process/job membership used by policy admission. Job-tree
   /// object lifetime and ancestor accounting remain in `JobTable`; this value
   /// is only the exact job identity whose per-process width limits thread
@@ -120,7 +171,10 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// initialization fails before a process object can be published.
   /// `mainThreadQoS` is part of that validation because the first thread's
   /// user-visible policy must be exact before publication, not patched in
-  /// through a later mutable edge.
+  /// through a later mutable edge. `initiallySuspended` is launch control
+  /// state, not a thread phase: the main thread remains a valid suspended
+  /// execution member, but no user-dispatch restore proof is issued until a
+  /// later Manage-authorized process resume.
   @unsafe public init?(
     threadStorage: UnsafeMutableBufferPointer<ThreadExecutionSlot>,
     process: UInt64,
@@ -128,7 +182,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     mainThreadID: UInt64,
     mainThreadContract: ThreadCreateContract,
     mainThreadRuntime: ThreadRuntimeState,
-    mainThreadQoS: UInt8 = 2
+    mainThreadQoS: UInt8 = 2,
+    initiallySuspended: Bool = false
   ) {
     guard process != 0, job != 0 else { return nil }
     var registry = ProcessThreadRegistry(storage: threadStorage)
@@ -140,6 +195,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threads = consume registry
     self.termination = termination
     self.job = job
+    isSuspended = initiallySuspended
     mainThread = token
   }
 
@@ -161,10 +217,66 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// this value.
   public var terminationEffects: ProcessTerminationEffects? { termination.termination }
 
+  /// The exact execution truth behind LibTessera `ProcessInfo.state` at this
+  /// package boundary. Suspension is visible only while the process is still
+  /// otherwise live: after a death claimant wins, transitional stopping and
+  /// cleanup report running, and only the completed ordered effect sequence
+  /// reports terminated. Object cleanup can use this value directly when its
+  /// own effect-commit edge is the same one committed here.
+  public var visibleState: ProcessExecutionVisibleState {
+    if termination.isTerminated {
+      return termination.terminationEffectsCommitted ? .terminated : .running
+    }
+    if isSuspended { return .suspended }
+    return startedUserThread ? .running : .created
+  }
+
+  /// Change the process suspension level. Suspend does not scan or mutate
+  /// member threads: running members that are already inside the kernel may
+  /// finish that kernel work, but no member may be restored to user execution
+  /// while the level is set. Resume merely clears that veto; it does not
+  /// override a job freeze, terminal job standing, a scheduler block, a kill
+  /// safe point or process death. Authorization input is deliberately part of
+  /// the transition so an unprivileged caller cannot even repeat-probe the
+  /// control edge through this owner.
+  @discardableResult
+  public mutating func setSuspended(
+    _ suspended: Bool, authorizedWithManage: Bool
+  ) -> ProcessSuspensionControlOutcome {
+    guard authorizedWithManage else { return .unauthorized }
+    guard !termination.isTerminated else { return .processTerminated }
+    guard isSuspended != suspended else {
+      return suspended ? .alreadySuspended : .alreadyResumed
+    }
+    isSuspended = suspended
+    return suspended ? .suspended : .resumed
+  }
+
+  /// Suspend user dispatch process-wide with Manage authority.
+  @discardableResult
+  public mutating func suspend(authorizedWithManage: Bool) -> ProcessSuspensionControlOutcome {
+    setSuspended(true, authorizedWithManage: authorizedWithManage)
+  }
+
+  /// Clear the process-wide user-dispatch veto with Manage authority. Other
+  /// independent holds remain owned by job freeze, terminal job state,
+  /// scheduler blocking and termination.
+  @discardableResult
+  public mutating func resume(authorizedWithManage: Bool) -> ProcessSuspensionControlOutcome {
+    setSuspended(false, authorizedWithManage: authorizedWithManage)
+  }
+
   /// Thread membership counted by process termination. This is exact positive
   /// evidence for tests and diagnostics; mutation remains internal to the
   /// composition so the count cannot diverge from the execution registry.
   public var liveThreadCount: UInt32 { termination.liveThreadCount }
+
+  /// Cumulative process CPU nanoseconds for LibTessera `ProcessInfo`. The
+  /// total is monotonic across thread exit, machine-resource teardown and
+  /// generationed slot reuse. It includes CPU consumed by condemned members
+  /// while they reach their required safe points because that is real CPU
+  /// consumption before execution ends.
+  public var cpuTime: UInt64 { processCPUTime }
 
   /// Admit a suspended additional thread. The operation is atomic across
   /// three owners represented here: the job policy ceiling is validated, the
@@ -214,19 +326,29 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   ) -> ProcessExecutionStartOutcome {
     guard !termination.isTerminated else { return .processTerminated }
     switch threads.start(token, process: process) {
-    case .started(let restore): return .started(restore)
+    case .started(let restore):
+      startedUserThread = true
+      // Starting is the lifetime transition, not permission to bypass the
+      // process suspension veto. When the veto is already set the scheduler
+      // must reacquire restore evidence after resume rather than treating
+      // this first-start proof as dispatch authority.
+      return isSuspended ? .startedButSuspended : .started(restore)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
     }
   }
 
-  /// Machine-restore evidence for dispatching an exact live thread. The
-  /// composition delegates this read-only proof because it cannot change
-  /// execution ownership by itself.
+  /// Machine-restore evidence for dispatching an exact live thread. Process
+  /// suspension is a dynamic veto on this proof: while it is set no member,
+  /// including one that was started before the suspend edge, may be restored
+  /// to user execution. Terminal job standing, job freeze, blocking and kill
+  /// state remain independent vetoes in their own owners; clearing process
+  /// suspension never erases them.
   public func restoreContract(
     for token: ThreadExecutionToken, process: ProcessLaunchContract
   ) -> MachineContextRestoreContract? {
-    threads.restoreContract(for: token, process: process)
+    guard !isSuspended else { return nil }
+    return threads.restoreContract(for: token, process: process)
   }
 
   /// Diagnostic snapshot of one exact generationed execution token.
@@ -299,7 +421,15 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// impossible.
   @discardableResult
   public mutating func chargeThreadCPU(_ nanoseconds: UInt64, to token: ThreadExecutionToken) -> Bool {
-    threads.chargeCPU(nanoseconds, to: token)
+    // Validate the process-wide overflow edge before touching the thread
+    // generation. The registry then either accepts the complete charge or
+    // leaves its own counter unchanged, making the two totals one atomic
+    // accounting edge rather than independently repairable copies.
+    guard nanoseconds <= UInt64.max - processCPUTime,
+      threads.chargeCPU(nanoseconds, to: token)
+    else { return false }
+    processCPUTime += nanoseconds
+    return true
   }
 
   /// Debit one ended thread from process membership when the process itself

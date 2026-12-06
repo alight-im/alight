@@ -11,7 +11,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 25973–26797. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 25973–26797. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "25973-26797")
@@ -36,6 +36,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "25975-25987")
 
         DocMarkdown(#"""
         Folded at 16204 (the change of 16170; read, not run), §22.1. Device-local
@@ -48,6 +50,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "25989-25995")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 16153 and 16161; read, not run), §22 with
@@ -61,6 +65,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "25997-26004")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15791, GP-085; read, not run), §22.1
@@ -80,6 +86,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "26006-26019")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15757; read, not run), §22.9 and
@@ -97,6 +105,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "26021-26032")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15376; read, not run), §22.4 and
@@ -110,6 +120,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "26035-26042")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15271, GP-082; read, not run), §22.8
@@ -128,6 +140,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "26044-26056")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15134; read, not run), §22.8 to
@@ -145,6 +159,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "26059-26070")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14927, GP-080; read, not run): the host
@@ -162,6 +178,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "26072-26083")
 
         DocMarkdown(#"""
         Folded at 14593 (the change of 14588, GP-079; the focused device-interface
@@ -183,6 +201,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "26086-26101")
 
         DocMarkdown(#"""
         Folded at 13808 (the changes of 13753 and 13803, GP-076; tests run here),
@@ -205,6 +225,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "26103-26119")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13607, GP-074/GP-075; read, not run),
@@ -223,6 +245,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "26121-26133")
 
         DocMarkdown(#"""
         Folded at 13072 (the changes of 13004 and 13065, GP-071; read, not
@@ -243,6 +267,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "26135-26149")
 
         DocMarkdown(#"""
         §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -251,6 +277,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "26150-26152")
 
         DocMarkdown(#"""
         §22.4: fence waits carry the waiter's priority into a per-timeline heap
@@ -265,6 +293,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "26153-26161")
 
         DocMarkdown(#"""
         §22.1 with §13.9 and Appendix A.2: `AddressReservation.swift` (GP-048)
@@ -276,6 +306,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "26162-26167")
 
         DocMarkdown(#"""
         §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
@@ -289,6 +321,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "26168-26175")
 
         DocMarkdown(#"""
         Narrowed by GP-049: `tarwin-gpu/gpu-kernel` (`TarwinGPUKernel`) joins
@@ -309,6 +343,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "26176-26190")
 
         DocMarkdown(#"""
         Narrowed by GP-053: `tarwin-gpu/gpu-donation` (`TarwinGPUDonation`,
@@ -328,6 +364,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "26191-26204")
 
         DocMarkdown(#"""
         Narrowed by GP-055: `tarwin-gpu/gpu-memory` (`TarwinGPUMemory`,
@@ -347,6 +385,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "26205-26218")
 
         DocMarkdown(#"""
         Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
@@ -360,6 +400,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "26219-26226")
 
         DocMarkdown(#"""
         Evidence on a target: `conformance/check-gpu-guest.sh` boots the
@@ -394,6 +436,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "26227-26255")
 
         DocMarkdown(#"""
         §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
@@ -408,6 +452,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "26256-26264")
 
         DocMarkdown(#"""
         §22.3 over the native call context (GP-052):
@@ -433,6 +479,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "26265-26284")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2707. Who calls what: outside its own
@@ -447,6 +495,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "26286-26294")
 
         DocMarkdown(#"""
         §22.1 rule 1 ("which the driver maps into client processes (for
@@ -474,6 +524,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "26295-26316")
 
         DocMarkdown(#"""
         §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
@@ -492,6 +544,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "26317-26329")
 
         DocMarkdown(#"""
         §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
@@ -517,6 +571,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "26330-26349")
 
         DocMarkdown(#"""
         §22.4 ("presentation deadlines ... are passed to the driver as
@@ -527,6 +583,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "26350-26354")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 6045 (read;
@@ -537,6 +595,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "26356-26360")
 
         DocMarkdown(#"""
         Who calls what now. `TarwinGPU` is imported, outside its own
@@ -559,6 +619,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "26361-26377")
 
         DocMarkdown(#"""
         The three calls of this section (`Fence.signal` 65802, `Fence.wait`
@@ -577,6 +639,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "26378-26390")
 
         DocMarkdown(#"""
         §22.1 rule 1 ("allocate system memory for GPUs as Memory objects
@@ -594,6 +658,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "26391-26402")
 
         DocMarkdown(#"""
         §22.1 rule 2 ("charged to that process's footprint (section
@@ -628,6 +694,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "26403-26431")
 
         DocMarkdown(#"""
         §22.1 rule 3 ("for shared virtual addressing they use the
@@ -652,6 +720,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "26432-26450")
 
         DocMarkdown(#"""
         §22.2 ("Ember's shared events are fences"): Ember's client-side
@@ -678,6 +748,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "26451-26471")
 
         DocMarkdown(#"""
         §22.3: `MmioRange.grantDoorbell` has two native contexts, as
@@ -705,6 +777,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "26472-26493")
 
         DocMarkdown(#"""
         §22.4: unchanged. `FenceDonation` (GP-053) and `PresentationQueue`
@@ -713,6 +787,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "26494-26496")
 
         DocMarkdown(#"""
         **Corrected at 9368 (TW-050): the GPU driver contract is KMetal's,
@@ -731,6 +807,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "26497-26509")
 
         DocMarkdown(#"""
         The kernel side (`tarwin-gpu`, its `gpu-kernel` providers,
@@ -739,6 +817,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "26510-26512")
 
         DocMarkdown(#"""
         Above it, the only user of §22 on main is still Ember: the
@@ -748,6 +828,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "26513-26516")
 
         DocMarkdown(#"""
         **Gap.** KMetal does not use §22. Its one hardware family has a
@@ -765,6 +847,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "26517-26528")
 
         DocMarkdown(#"""
         The entitlement names `tessera.ember.*` are unchanged in the text
@@ -772,11 +856,15 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "26529-26530")
 
         DocMarkdown(#"""
         The status stays Partial.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "26531-26531")
 
         DocMarkdown(#"""
         Read at 9418: the sentences above on GP-061 (written by the change
@@ -790,6 +878,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "26532-26539")
 
         DocMarkdown(#"""
         Folded at 9598 (FZ-030, the change of 9525; read, not run), §22.1 with §13.9 and
@@ -805,6 +895,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "26540-26549")
 
         DocMarkdown(#"""
         Folded at 9959 (GP-062; read; `TarwinKMetalTests` run here, 20
@@ -834,6 +926,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "26551-26574")
 
         DocMarkdown(#"""
         **What this does and does not change of the gap of 9368.** The
@@ -853,6 +947,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "26575-26588")
 
         DocMarkdown(#"""
         **Finding, the GPU package's owner's: the row misstates the
@@ -869,6 +965,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "26589-26599")
 
         DocMarkdown(#"""
         **Finding, the same owner's: the rules are cited from a document
@@ -891,6 +989,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "26600-26616")
 
         DocMarkdown(#"""
         The names GP-062 leaves alone are as it says: the entitlement
@@ -903,6 +1003,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "26617-26623")
 
         DocMarkdown(#"""
         Folded at 11219 (GP-063 to GP-065, the change of 11197; read,
@@ -933,6 +1035,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "26624-26648")
 
         DocMarkdown(#"""
         Folded at 11264 (GP-066, the change of 11234; read, not run),
@@ -950,6 +1054,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "26650-26661")
 
         DocMarkdown(#"""
         Folded at 12061 (the specification's own change of 11887 with the
@@ -960,6 +1066,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "26663-26667")
 
         DocMarkdown(#"""
         §22.5 rule 4 and §22.11 rule 2 (no compiler in a driver; no
@@ -972,6 +1080,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "26668-26674")
 
         DocMarkdown(#"""
         §22.8 rules 3 to 5 (the ring geometry, the position discipline,
@@ -996,6 +1106,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "26675-26693")
 
         DocMarkdown(#"""
         §22.9 rules 4 and 5 (the deadline is one value; a compositor
@@ -1007,6 +1119,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "26694-26699")
 
         DocMarkdown(#"""
         §22.11 rule 1 (explicit video sessions): `VideoSession.swift:18`-`:36`
@@ -1015,6 +1129,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "26700-26702")
 
         DocMarkdown(#"""
         §22.10: recovery scope, quarantine and fresh epochs are
@@ -1026,6 +1142,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "26703-26708")
 
         DocMarkdown(#"""
         **Gaps that stand:** §22.5 rules 1 to 3 are duties of a hardware
@@ -1041,6 +1159,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "26709-26718")
 
         DocMarkdown(#"""
         Folded at 12129 (the change of 12051; read, tests not run), §22.12
@@ -1062,6 +1182,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "26720-26735")
 
         DocMarkdown(#"""
         Folded at 12750 (GP-070, the change of 12722; read, tests not run),
@@ -1079,6 +1201,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "26737-26748")
 
         DocMarkdown(#"""
         Folded at 13131 (GP-072, the change of 13131; read, tests not run),
@@ -1106,6 +1230,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "26750-26771")
 
         DocMarkdown(#"""
         Folded at 13481 (GP-073 and the changes of 13330, 13355, 13394, 13455
@@ -1136,6 +1262,8 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "26773-26797")
 
     }
 }

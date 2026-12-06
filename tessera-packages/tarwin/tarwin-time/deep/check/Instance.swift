@@ -335,10 +335,19 @@ public func checkDeepTimekeepingInstance(
     if tsc.programDeadline(max(seen, 1)) { seen += 256 }
     tsc.cancelDeadline()
   #elseif arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
-    if var sstc = DeepRvSstcDeadlineHardware(hartHz: 10_000_000, clockFrequency: 10_000_000) {
-      seen &+= sstc.readCounter() & 1
-      if sstc.programDeadline(seen) { seen += 256 }
-      sstc.cancelDeadline()
+    var probeCompare = UInt64(0)
+    if case .success(let capability) = proveRvSstcCapability(
+      hart: 0, currentHart: { 0 },
+      readCompare: { probeCompare },
+      writeCompare: { value in probeCompare = value; return true })
+    {
+      if var sstc = DeepRvSstcDeadlineHardware(
+        capability: capability, hartHz: 10_000_000, clockFrequency: 10_000_000)
+      {
+        seen &+= sstc.readCounter() & 1
+        if sstc.programDeadline(seen) { seen += 256 }
+        sstc.cancelDeadline()
+      }
     }
   #endif
   if center.count == 0 { seen += 1_024 }

@@ -11,7 +11,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 27343–28311. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 27343–28311. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "27343-28311")
@@ -34,6 +34,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "27345-27355")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15948, 16119, 16144 and 16161; read, not
@@ -48,6 +50,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "27357-27365")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15731; read, not run), §24.2 and
@@ -68,6 +72,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "27367-27381")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15681; read, not run). The tvgpu
@@ -79,6 +85,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "27384-27389")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15571; read, not run), §24.2. The tvmm
@@ -88,6 +96,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "27391-27394")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15554; read, not run), §24.2. tvmm's
@@ -97,6 +107,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "27396-27399")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15447 and 15516; read, not run),
@@ -110,6 +122,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "27401-27408")
 
         DocMarkdown(#"""
         Folded at 15432 (the changes of 15369 and 15397; read, not run),
@@ -126,6 +140,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "27410-27420")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15301, VM-077; read, not run), §24.1
@@ -140,6 +156,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "27422-27430")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15243; read, not run), §24.3. The
@@ -158,6 +176,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "27433-27445")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15149; read, not run), §24.3.
@@ -176,6 +196,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "27448-27460")
 
         DocMarkdown(#"""
         VM-076 (`tvmm` authenticated-envelope host tests run, 6 passed), §24.4
@@ -196,6 +218,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "27463-27477")
 
         DocMarkdown(#"""
         VM-075 (`tvmm` migration-source host tests run, 5 passed), §24.4 live
@@ -220,6 +244,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "27478-27496")
 
         DocMarkdown(#"""
         Folded at 14475 (VM-074; `tvmm` migration-state host tests run, 7
@@ -241,6 +267,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "27497-27512")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13441, VM-071; read, not run): tvmm's rv64
@@ -255,6 +283,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "27513-27521")
 
         DocMarkdown(#"""
         Folded at 13072 (VM-069 with VM-066, the change of 13040; read, not
@@ -273,6 +303,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "27523-27535")
 
         DocMarkdown(#"""
         §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
@@ -281,6 +313,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "27536-27538")
 
         DocMarkdown(#"""
         §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
@@ -290,6 +324,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "27539-27542")
 
         DocMarkdown(#"""
         §24.2 direct boot on x64: `tvmm/Sources/TVMM/X64BootEnvironment.swift`
@@ -299,6 +335,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "27543-27546")
 
         DocMarkdown(#"""
         §24.1 "over the hypervisor API": `tvmm/Sources/TVMM/HypervisorCalls.swift`
@@ -311,6 +349,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "27547-27553")
 
         DocMarkdown(#"""
         On a Linux x86-64 host `tvmm run` boots Linux x86-64 guests through the
@@ -323,6 +363,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "27554-27560")
 
         DocMarkdown(#"""
         §24.2 "Tessera guests boot directly with the Tarwin boot protocol", on the same
@@ -341,6 +383,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "27561-27573")
 
         DocMarkdown(#"""
         §24.3 virtio-net, "NAT by default", narrowed (VM-048): the machine has
@@ -378,6 +422,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "27574-27605")
 
         DocMarkdown(#"""
         Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
@@ -392,6 +438,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "27606-27614")
 
         DocMarkdown(#"""
         **Gaps, read at 2456.** §24.4 "Snapshots of complete machine state to
@@ -446,6 +494,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "27615-27663")
 
         DocMarkdown(#"""
         Gaps: on macOS the `tvmm` executable still runs on Apple's Virtualization
@@ -462,6 +512,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "27664-27674")
 
         DocMarkdown(#"""
         Re-read at 3028, clause by clause, caller by caller (no source of
@@ -477,6 +529,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "27675-27684")
 
         DocMarkdown(#"""
         What that machine holds (`HostMachine.swift:7` to `:17`, `:158` to
@@ -488,6 +542,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "27685-27690")
 
         DocMarkdown(#"""
         **Gaps, §24.3.** The device models of every other row are
@@ -504,6 +560,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "27691-27701")
 
         DocMarkdown(#"""
         **§24.3 virtio-rng, closed for the KVM-hosted machine** (VM-050):
@@ -516,6 +574,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "27702-27708")
 
         DocMarkdown(#"""
         **Gap, §24.3 virtio-blk** ("Multi-queue, discard, write-zeroes;
@@ -531,6 +591,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "27709-27718")
 
         DocMarkdown(#"""
         **§24.2 CPUs** ("Up to the host's count; topology and features
@@ -547,6 +609,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "27719-27729")
 
         DocMarkdown(#"""
         **§24.2 Memory, closed for the KVM-hosted machine** ("ballooning
@@ -564,6 +628,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "27730-27741")
 
         DocMarkdown(#"""
         **§24.3 virtio-vsock, closed for stream sockets on the KVM-hosted
@@ -592,6 +658,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "27742-27764")
 
         DocMarkdown(#"""
         **§24.2 Memory, RAM past the device window on the KVM-hosted
@@ -614,6 +682,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "27765-27781")
 
         DocMarkdown(#"""
         **Gap, §24.2 Firmware.** "a virtual TPM": `VirtualTPM` is named only
@@ -629,6 +699,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "27782-27791")
 
         DocMarkdown(#"""
         **Gap, §24.2, aarch64 and rv64.** `HostMachine.run` creates an x64
@@ -641,6 +713,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "27792-27798")
 
         DocMarkdown(#"""
         **Gaps, §24.4.** "restore" and "Snapshots": as recorded at 2648,
@@ -664,6 +738,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "27799-27816")
 
         DocMarkdown(#"""
         **Gap, §24.5.** `AgentChannel`, `AndroidBridge`
@@ -677,6 +753,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "27817-27824")
 
         DocMarkdown(#"""
         §24.1 "over the hypervisor API": `VmxMonitorGate`
@@ -690,6 +768,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "27825-27832")
 
         DocMarkdown(#"""
         Not rerun in this round: the Tessera guest test
@@ -701,6 +781,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "27833-27838")
 
         DocMarkdown(#"""
         Cause of that halt, read at 8030 (not rerun: `build-kernel.sh x64`
@@ -720,6 +802,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "27839-27852")
 
         DocMarkdown(#"""
         Folded at 6511 (FZ-025, the change of 6381; read, not run), §24.2
@@ -730,6 +814,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "27853-27857")
 
         DocMarkdown(#"""
         `frame-longer-than-asked`: `segment(of:maximumBytes:)`
@@ -743,6 +829,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "27858-27865")
 
         DocMarkdown(#"""
         `frame-from-guest-address`: `refuse` (`NatStream.swift:131`)
@@ -751,6 +839,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "27866-27868")
 
         DocMarkdown(#"""
         Neither changes the status of the section.
@@ -770,6 +860,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         Linux guest.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "27869-27883")
 
         DocMarkdown(#"""
         Folded at 7266 (FZ-026, the change of 7133; read, not run), §24.4
@@ -789,6 +881,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "27885-27898")
 
         DocMarkdown(#"""
         Re-read at 7358, clause by clause, caller by caller (last at 3028;
@@ -799,6 +893,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "27900-27904")
 
         DocMarkdown(#"""
         **§24.4 "Snapshots" and "restore"**: the sentence of the 3028
@@ -821,6 +917,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "27905-27921")
 
         DocMarkdown(#"""
         **§24.3 Display**: `MetalPresentation.swift` is no longer named by
@@ -830,6 +928,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "27922-27925")
 
         DocMarkdown(#"""
         **§24.2 Firmware**: the refusal of a run without `--kernel` is now
@@ -842,6 +942,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "27926-27932")
 
         DocMarkdown(#"""
         §24.2 "Tessera guests boot directly with the Tarwin boot
@@ -855,6 +957,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "27933-27940")
 
         DocMarkdown(#"""
         §24.2 Bus ("One PCIe host bridge with MSI and MSI-X; all devices
@@ -868,6 +972,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "27941-27948")
 
         DocMarkdown(#"""
         The machine of `HostMachine.run` (`HostMachine.swift:219`) is as
@@ -889,6 +995,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "27949-27964")
 
         DocMarkdown(#"""
         Not run here: every test of `tvmm` (they need Linux guest images
@@ -896,6 +1004,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "27965-27966")
 
         DocMarkdown(#"""
         Folded at 7724 (FZ-027, the change of 7582; read, not run), §24.3
@@ -908,6 +1018,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "27968-27974")
 
         DocMarkdown(#"""
         **Gap, `advertised-write-size-refused`:** INIT answers
@@ -920,6 +1032,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "27975-27981")
 
         DocMarkdown(#"""
         **Gap, `advertised-read-size-refused`:** INIT advertises
@@ -929,6 +1043,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "27982-27985")
 
         DocMarkdown(#"""
         A Linux guest writes and reads in units of `max_write` and
@@ -940,6 +1056,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "27986-27991")
 
         DocMarkdown(#"""
         At 9111 (VM-058), §24.3 "virtio-fs | Host folders the user granted
@@ -961,6 +1079,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "27993-28008")
 
         DocMarkdown(#"""
         The two gaps of the entry of 7724 just above are closed in the
@@ -972,6 +1092,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "28009-28014")
 
         DocMarkdown(#"""
         Found by the guest test: the transport refused an INIT whose
@@ -984,6 +1106,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "28015-28021")
 
         DocMarkdown(#"""
         **Gap, DAX windows:** the device model has the window
@@ -992,6 +1116,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "28022-28024")
 
         DocMarkdown(#"""
         **Gap, snapshots:** a machine with a folder is not snapshotted (the
@@ -999,6 +1125,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "28025-28026")
 
         DocMarkdown(#"""
         **Gap, "the picker":** the folder comes from `tvmm run`'s argument;
@@ -1008,11 +1136,15 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "28027-28030")
 
         DocMarkdown(#"""
         The section stays Partial.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "28031-28031")
 
         DocMarkdown(#"""
         At 10340 (VM-062), §24.3 "virtio-input | Keyboard, pointer, absolute
@@ -1043,6 +1175,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "28033-28057")
 
         DocMarkdown(#"""
         **Not verified:** MosaicDisplay as the router. No display server
@@ -1054,6 +1188,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "28058-28063")
 
         DocMarkdown(#"""
         **Not verified:** a Tessera guest. Nothing in the kernel image
@@ -1061,6 +1197,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "28064-28065")
 
         DocMarkdown(#"""
         **Limit:** the socket is the Linux-hosted form; on Tarwin
@@ -1069,6 +1207,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "28066-28068")
 
         DocMarkdown(#"""
         **Limit:** an update the reader thread holds while its device is
@@ -1076,6 +1216,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "28069-28070")
 
         DocMarkdown(#"""
         **Gap that stands:** `VirtioSound`, `VirtioIOMMU`, `VirtioGPU`,
@@ -1084,6 +1226,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "28071-28073")
 
         DocMarkdown(#"""
         At 10051 (VM-061), §24.2 "Firmware | Tessera guests boot directly
@@ -1113,6 +1257,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "28075-28098")
 
         DocMarkdown(#"""
         **Fixed on the way:** `VirtualTPMFIFO` kept a fully read response
@@ -1123,6 +1269,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "28099-28103")
 
         DocMarkdown(#"""
         **Limit:** no TCG event log is published (§6.4 rule 3 asks for one
@@ -1132,6 +1280,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "28104-28107")
 
         DocMarkdown(#"""
         **Not verified:** a Tessera guest reading the PCRs. The kernel
@@ -1140,6 +1290,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "28108-28110")
 
         DocMarkdown(#"""
         **Gap that stands:** "other guests boot UEFI firmware built through
@@ -1148,6 +1300,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "28111-28113")
 
         DocMarkdown(#"""
         At 9552 (VM-060), §24.3 "virtio-fs | Host folders the user granted
@@ -1179,6 +1333,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "28115-28140")
 
         DocMarkdown(#"""
         **Limit:** a guest that touches a mapped page beyond the host
@@ -1188,6 +1344,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "28141-28144")
 
         DocMarkdown(#"""
         **Limit:** the VMX monitor gate cannot show files; a machine on it
@@ -1197,6 +1355,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "28145-28148")
 
         DocMarkdown(#"""
         **Not verified:** a Tessera guest with a folder is handed the
@@ -1204,6 +1364,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "28149-28150")
 
         DocMarkdown(#"""
         For the fuzz harness: its `tvmm-fs` target constructs the BAR-0
@@ -1211,11 +1373,15 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "28151-28152")
 
         DocMarkdown(#"""
         The snapshot and picker gaps above stand; the section stays Partial.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "28153-28153")
 
         DocMarkdown(#"""
         At 7912. The entry VM-055 wrote in "§24.2 Memory" above (the change
@@ -1233,6 +1399,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "28155-28166")
 
         DocMarkdown(#"""
         Folded at 9032 (FZ-028, the change of 8758; read), §24.3 (virtio
@@ -1250,6 +1418,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "28168-28179")
 
         DocMarkdown(#"""
         Folded at 9247 (the change of 9111; read, not run). Tests only: the
@@ -1261,6 +1431,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "28180-28185")
 
         DocMarkdown(#"""
         Read at 9418: the entry above headed "At 9111 (VM-058)" (written by
@@ -1273,6 +1445,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "28186-28192")
 
         DocMarkdown(#"""
         Folded at 9418 (FZ-029, the change of 9320; read, not run), §24.3
@@ -1286,6 +1460,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "28193-28200")
 
         DocMarkdown(#"""
         **Finding the target lists as known** (`conformance/fuzz/README.md:87`,
@@ -1300,6 +1476,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "89")
+            .docAttribute("audit-node-source-lines", "28201-28209")
 
         DocMarkdown(#"""
         Folded at 9598 (VM-059, the change of 9537; read, three `tvmm`
@@ -1318,6 +1496,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "90")
+            .docAttribute("audit-node-source-lines", "28210-28222")
 
         DocMarkdown(#"""
         **Finding, the fuzz harness's owner's to fix:** the `tvmm-iommu`
@@ -1329,6 +1509,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "91")
+            .docAttribute("audit-node-source-lines", "28223-28228")
 
         DocMarkdown(#"""
         Folded at 11219 (the change of 11187; read; `TvmmTpmFuzzTests` run
@@ -1363,6 +1545,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "92")
+            .docAttribute("audit-node-source-lines", "28230-28258")
 
         DocMarkdown(#"""
         At 11422 (VM-064), §24.2's virtual TPM command core closes the
@@ -1388,6 +1572,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "93")
+            .docAttribute("audit-node-source-lines", "28260-28279")
 
         DocMarkdown(#"""
         Folded at 12129 (VM-067, the change of 12031; read, tests not run),
@@ -1406,6 +1592,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "94")
+            .docAttribute("audit-node-source-lines", "28281-28293")
 
         DocMarkdown(#"""
         Folded at 13177 (VM-070, the change of 13177; read, tests not run),
@@ -1428,6 +1616,8 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "95")
+            .docAttribute("audit-node-source-lines", "28295-28311")
 
     }
 }

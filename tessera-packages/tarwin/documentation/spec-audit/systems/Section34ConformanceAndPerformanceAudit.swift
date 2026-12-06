@@ -11,7 +11,7 @@ enum Section34ConformanceAndPerformanceAudit {
             .docAttribute("audit-status", "gap")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35657. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35657. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "34491-35657")
@@ -36,6 +36,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "34493-34505")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16162, 16168, 16169, 16173, 16187, 16189,
@@ -52,6 +54,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "34507-34517")
 
         DocMarkdown(#"""
         Folded at 16161 (the conformance changes of the interval; read, not run),
@@ -69,6 +73,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "34519-34530")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15879, FZ-046 and FZ-047; read, not
@@ -85,6 +91,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "34532-34542")
 
         DocMarkdown(#"""
         Folded at 15783 (the changes of 15727, 15744, 15747, 15750, 15756,
@@ -107,6 +115,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "34544-34560")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15639, 15673, 15677, 15692, 15695
@@ -122,6 +132,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "34563-34572")
 
         DocMarkdown(#"""
         Folded at 15604 (the changes of 15582, 15587 and 15594; read, not
@@ -140,6 +152,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "34574-34586")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15561; read, not run). Every subsystem
@@ -151,6 +165,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "34588-34593")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15461, 15462, 15463, 15481, 15501,
@@ -172,6 +188,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "34595-34610")
 
         DocMarkdown(#"""
         Folded at 15432 (the changes of 15332, 15333, 15345 and 15402; read,
@@ -188,6 +206,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "34612-34622")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15302; read, not run). Hosted
@@ -202,6 +222,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "34624-34632")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15265; read, not run). Massive-scale
@@ -215,6 +237,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "34635-34642")
 
         DocMarkdown(#"""
         Folded at 15225 (the changes of 15130, 15180, 15183 and 15199; read,
@@ -243,6 +267,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "34645-34667")
 
         DocMarkdown(#"""
         Folded at 14964 (the change of 14949; read, not run): the acceptance
@@ -256,6 +282,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "34669-34676")
 
         DocMarkdown(#"""
         Folded at 14905 (the changes of 14797, 14801, 14804 and 14822; read,
@@ -280,6 +308,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "34678-34696")
 
         DocMarkdown(#"""
         Folded at 14593 (the changes of 14571 and 14572, SE-067 and AR-072;
@@ -296,6 +326,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "34699-34709")
 
         DocMarkdown(#"""
         Folded at 14570 (the change of 14526, LD-154; read, not run): the
@@ -315,6 +347,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "34711-34724")
 
         DocMarkdown(#"""
         Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
@@ -332,6 +366,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "34726-34737")
 
         DocMarkdown(#"""
         Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
@@ -347,6 +383,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "34739-34748")
 
         DocMarkdown(#"""
         Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
@@ -363,6 +401,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "34750-34760")
 
         DocMarkdown(#"""
         Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
@@ -378,6 +418,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "34762-34771")
 
         DocMarkdown(#"""
         Folded at 13659 (the changes of 13586, 13610, 13618 and 13624; read, not
@@ -393,6 +435,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "34773-34782")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13401, 13450, 13467, 13503, 13507,
@@ -410,6 +454,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "34784-34795")
 
         DocMarkdown(#"""
         Folded at 13072 (the changes of 12998, 13006, 13023 and 13072; read,
@@ -428,6 +474,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "34797-34809")
 
         DocMarkdown(#"""
         The collection and checking harness exists (`conformance/`, see its
@@ -435,6 +483,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "34810-34811")
 
         DocMarkdown(#"""
         §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
@@ -522,6 +572,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "34812-34893")
 
         DocMarkdown(#"""
         At 2651, the end-to-end boot record: `conformance/e2e/run.sh --record`
@@ -540,6 +592,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "34895-34907")
 
         DocMarkdown(#"""
         At 2750 (the change of 2737, authored on 2630). The ring fuzzer holds
@@ -560,6 +614,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "34909-34923")
 
         DocMarkdown(#"""
         §34 fuzzing at 2892 (FZ-016, FZ-017, folded at 2904): the fuzzer has a
@@ -574,6 +630,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "34925-34933")
 
         DocMarkdown(#"""
         At 3525, the end-to-end boot record after the change of 3100 (read,
@@ -590,6 +648,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "34934-34944")
 
         DocMarkdown(#"""
         §34 fuzzing at 3633 (FZ-018, FZ-019, the change of 3610; tests
@@ -611,6 +671,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "34946-34961")
 
         DocMarkdown(#"""
         §34 fuzzing at 4111 (FZ-020, the change of 3859; read, not run): the
@@ -623,6 +685,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "34962-34968")
 
         DocMarkdown(#"""
         §34 fuzzing at 4400 (FZ-021, the change of 4349; read, not run): the
@@ -642,6 +706,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "34970-34983")
 
         DocMarkdown(#"""
         Folded at 4484 (AC-038 and AC-039, the change of 4482; read, not
@@ -661,6 +727,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "34984-34997")
 
         DocMarkdown(#"""
         At 4943, the end-to-end boot record after the change of 4862 (read,
@@ -702,6 +770,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "34999-35034")
 
         DocMarkdown(#"""
         At 4943: section 38 of the specification has 44 rows after TW-044
@@ -714,6 +784,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "35035-35041")
 
         DocMarkdown(#"""
         Folded at 5259 (AC-040, the change of 5216; read, not run: the check
@@ -790,6 +862,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "35043-35113")
 
         DocMarkdown(#"""
         §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
@@ -809,6 +883,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "35115-35128")
 
         DocMarkdown(#"""
         §34.1 at 5719 (the changes of 5684 and 5664; read, not run). The
@@ -826,6 +902,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "35130-35141")
 
         DocMarkdown(#"""
         Folded at 6370 (the change of 6210; read, not run), §34.1. The
@@ -844,6 +922,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "35142-35154")
 
         DocMarkdown(#"""
         Folded at 6700 (the changes of 6529 and 6642; 6529 read, not run),
@@ -851,6 +931,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "35156-35157")
 
         DocMarkdown(#"""
         `conformance/e2e/run.sh` now works from its own directory
@@ -868,6 +950,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "35158-35169")
 
         DocMarkdown(#"""
         The host-suite registry has the same 261 entries; the entry of
@@ -880,6 +964,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "35170-35176")
 
         DocMarkdown(#"""
         Folded at 7069 (the changes of 6763, 7025 and 7059; read, the e2e
@@ -887,6 +973,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "35178-35179")
 
         DocMarkdown(#"""
         The host-suite registry
@@ -902,6 +990,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "35180-35189")
 
         DocMarkdown(#"""
         `conformance/e2e` (7025): the harness now reads a fifth stage word
@@ -921,6 +1011,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "35190-35203")
 
         DocMarkdown(#"""
         **Gap, made visible by the record (§6.1, §19.1):** the linked
@@ -931,6 +1023,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "35204-35208")
 
         DocMarkdown(#"""
         The record still says x64 and rv64 do not compose (the stack-depth
@@ -942,12 +1036,16 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "35209-35214")
 
         DocMarkdown(#"""
         Folded at 7266 (the changes of 7133 and 7244; read, not run), §34.1.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "35216-35216")
 
         DocMarkdown(#"""
         The fuzzer gained the harness `tvmm-migration` (FZ-026;
@@ -961,6 +1059,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "35217-35224")
 
         DocMarkdown(#"""
         The `pci-config` finding (`access-outside-configuration-space`) is
@@ -974,6 +1074,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "35225-35232")
 
         DocMarkdown(#"""
         The host-suite registry still has 262 entries, 96 of them
@@ -983,6 +1085,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "35233-35236")
 
         DocMarkdown(#"""
         **Update at 7724 (the changes of 7582 and 7714; read, not
@@ -990,6 +1094,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "35238-35239")
 
         DocMarkdown(#"""
         The fuzz harness gains the target `tvmm-fs` (FZ-027), under
@@ -1000,6 +1106,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "35240-35244")
 
         DocMarkdown(#"""
         The host-suite registry has 269 entries, 98 of them scripts
@@ -1016,6 +1124,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "35245-35255")
 
         DocMarkdown(#"""
         At 7798 the registry still has 269 entries (no change of 7725
@@ -1027,6 +1137,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "35256-35261")
 
         DocMarkdown(#"""
         At 7912 the registry still has 269 entries. The conformance
@@ -1039,6 +1151,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "35262-35268")
 
         DocMarkdown(#"""
         At 8116 the registry still has 269 entries (no change of 7913
@@ -1060,12 +1174,16 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "35269-35284")
 
         DocMarkdown(#"""
         Folded at 9032 (the changes of 8808 and 8848; read, not run).
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "35286-35286")
 
         DocMarkdown(#"""
         8808: `conformance/e2e/boundaries.tsv` has 25 rows. The row
@@ -1081,6 +1199,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "35287-35296")
 
         DocMarkdown(#"""
         8848 (IP-081), §34.2 "IPC round trip (against futex, pipe and
@@ -1099,6 +1219,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "35297-35309")
 
         DocMarkdown(#"""
         The entries the changes of 8597 (GP-058, the doorbell case on
@@ -1117,6 +1239,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "35310-35322")
 
         DocMarkdown(#"""
         Folded at 9418 (AC-044, the change of 9295; IP-083, 9414; the
@@ -1130,6 +1254,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "35323-35330")
 
         DocMarkdown(#"""
         Folded at 9598 (FZ-030, the change of 9525; HV-031 and VM-059,
@@ -1140,6 +1266,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "35331-35335")
 
         DocMarkdown(#"""
         **Finding, the fuzz harness's owner's to fix: the harness fails
@@ -1164,6 +1292,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "35336-35354")
 
         DocMarkdown(#"""
         **Not established here, `tvmm`'s owner's or the harness's:** the
@@ -1188,6 +1318,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "35355-35373")
 
         DocMarkdown(#"""
         **Stale text:** the "Open findings" table of
@@ -1197,12 +1329,16 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "35374-35377")
 
         DocMarkdown(#"""
         No row of §34.1 or §34.2 changes status.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "35378-35378")
 
         DocMarkdown(#"""
         Folded at 9959 (DV-116 and GP-062; read, none of the guest runs
@@ -1210,6 +1346,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "35380-35381")
 
         DocMarkdown(#"""
         Devices row ("driver restart under load with fault injection"):
@@ -1225,6 +1363,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "35382-35391")
 
         DocMarkdown(#"""
         GPU row: the case and script names are unchanged
@@ -1234,6 +1374,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "35392-35395")
 
         DocMarkdown(#"""
         The host-suite registry has 275 entries, 101 of them scripts
@@ -1259,12 +1401,16 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "35396-35415")
 
         DocMarkdown(#"""
         No row of §34.1 or §34.2 changes status.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "35416-35416")
 
         DocMarkdown(#"""
         At 10241 (the changes of 10211 and 10233):
@@ -1281,6 +1427,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "35418-35428")
 
         DocMarkdown(#"""
         At 10557 (the changes of 10444 and 10471): the x64 and rv64
@@ -1296,6 +1444,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "35430-35439")
 
         DocMarkdown(#"""
         At 11219 (the changes of 11157, 11187, 11189 and 11199; read;
@@ -1320,6 +1470,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "35441-35459")
 
         DocMarkdown(#"""
         At 11264 (DV-119, the change of 11232; read, not run): the
@@ -1339,6 +1491,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "35461-35474")
 
         DocMarkdown(#"""
         Folded at 11387 (QE-014 and the e2e change of 11354; read, the suite
@@ -1360,6 +1514,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "35476-35491")
 
         DocMarkdown(#"""
         Folded at 12129 (the changes of 12020, 12043, 12071 and 12088; read,
@@ -1379,6 +1535,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "35493-35506")
 
         DocMarkdown(#"""
         Folded at 12537 (the changes of 12460, 12483, 12512 and 12530; registry
@@ -1407,6 +1565,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "35508-35530")
 
         DocMarkdown(#"""
         Folded at 12584 (the changes of 12541, 12564, 12576 and 12581; registry
@@ -1430,6 +1590,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "35532-35549")
 
         DocMarkdown(#"""
         Folded at 12750 (the changes of 12660, 12663, 12702, 12731, 12747
@@ -1450,6 +1612,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "35551-35565")
 
         DocMarkdown(#"""
         Folded at 13079 (the changes of 13078 and 13079; files read, neither
@@ -1469,6 +1633,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "35567-35580")
 
         DocMarkdown(#"""
         Folded at 13119 (the changes of 13114, 13117, 13118 and 13119; files
@@ -1485,6 +1651,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "35582-35592")
 
         DocMarkdown(#"""
         Folded at 13138, 13139, 13162 and 13173 (harness and test evidence;
@@ -1505,6 +1673,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "35594-35608")
 
         DocMarkdown(#"""
         Folded at 13206, 13284 and 13306 (all read, none run), end-to-end
@@ -1520,6 +1690,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "35610-35619")
 
         DocMarkdown(#"""
         Run here for the change of 13267: `nice -n 10 sh
@@ -1538,6 +1710,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "35620-35632")
 
         DocMarkdown(#"""
         Folded at 15123 (the conformance changes of 14611, 14672, 14745,
@@ -1567,6 +1741,8 @@ enum Section34ConformanceAndPerformanceAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "35634-35657")
 
     }
 }

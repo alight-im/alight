@@ -46,6 +46,10 @@ enum ExceptionDeliveryLifecycleGuide {
         When every lane is absent or unavailable, the composition first offers the process-registered reporter write, then records the system crash report, and only then claims process death. A reporter or record sink that cannot accept the report does not keep the process alive: that evidence is diagnostic, not a termination veto. The `.crashed` claim then sweeps active members exactly like every other external process death claim, except that the faulting thread itself is already known to be at a safe point. Independent running members still owe their architecture or scheduler safe points, so termination effects remain blocked until they are quiescent.
         """#)
 
+        DocText(#"""
+        Reporter registration is deliberately separate from the decision lanes. `Crash.setReporter` is part of the lifecycle syscall surface and is routed by `LifecycleCalls` to the crash-reporter provider exactly once; the provider proves the channel handle, Write right and `tessera.debug.crash` entitlement before registration. A reporter never resumes or terminates a thread, so it is not stored as a lane and cannot outvote the lane order above. Its registration ends with the process, while the unhandled-fault composition consumes it only as the first diagnostic write before crash death.
+        """#)
+
         DocText("Capture composition").docHeading(1).tocID("capture-composition")
 
         DocText(#"""
@@ -55,7 +59,7 @@ enum ExceptionDeliveryLifecycleGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Host tests cover lane order, lane erasure, handler-directed termination, last-thread process death, reporter, crash-record and death-claim ordering, trap safe-point evidence, malformed capture evidence, buffered/streamed job-chain parity and a 1,024-deep job ancestry routed without scratch storage. They do not themselves implement IPC channel delivery, crash-report serialization, architecture trap entry or object-rights validation. Those owners consume this boundary; the execution lifecycle supplies the exact ordering and identity rules they must preserve.
+        Host tests cover lane order, lane erasure, handler-directed termination, last-thread process death, lifecycle routing of reporter registration, reporter, crash-record and death-claim ordering, trap safe-point evidence, malformed capture evidence, buffered/streamed job-chain parity and a 1,024-deep job ancestry routed without scratch storage. They do not themselves implement IPC channel delivery, crash-report serialization, architecture trap entry or object-rights validation. Those owners consume this boundary; the execution lifecycle supplies the exact ordering and identity rules they must preserve.
         """#)
     }
 }

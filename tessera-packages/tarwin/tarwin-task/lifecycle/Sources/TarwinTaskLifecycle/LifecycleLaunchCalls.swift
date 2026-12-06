@@ -21,8 +21,8 @@ import TarwinSyscall
 public struct LifecycleLaunchCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
-    & ThreadExitContext & ThreadCreationContext & ThreadManagementContext & ThreadControlContext
-    & ThreadSpawnContext,
+    & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
+    & ThreadControlContext & ThreadSpawnContext,
   ObjectContext: ThreadObjectContext,
   M: LaunchCallMachine
 >: CallProvider {

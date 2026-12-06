@@ -9,6 +9,7 @@ import XCTest
 private final class LifecycleTaskContext {
   var yields = 0
   var exitedCodes: [Int64] = []
+  var crashReporters: [UInt64] = []
 }
 
 extension LifecycleTaskContext: CurrentProcessContext {
@@ -53,6 +54,13 @@ extension LifecycleTaskContext: CurrentThreadContext {
 
 extension LifecycleTaskContext: ThreadExitContext {
   func exitCurrentThread(code: Int64) { exitedCodes.append(code) }
+}
+
+extension LifecycleTaskContext: CrashReporterContext {
+  func registerCrashReporter(named: UInt64) -> CrashReporterLookup {
+    crashReporters.append(named)
+    return .registered
+  }
 }
 
 extension LifecycleTaskContext: ThreadCreationContext {
@@ -143,6 +151,38 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertEqual(launch.preflights.first?.port, 22)
   }
 
+
+  func testEveryLifecycleCallNumberHasExactlyOneRoutedProvider() {
+    let (calls, _, _) = makeCalls()
+    let numbers: [UInt64] = [
+      TarwinCall.crashSetReporter,
+      TarwinCall.jobCreate, TarwinCall.jobKill, TarwinCall.jobSetPolicy,
+      TarwinCall.jobFreeze, TarwinCall.jobThaw,
+      TarwinCall.processCurrent, TarwinCall.processExit, TarwinCall.processKill,
+      TarwinCall.processLaunch, TarwinCall.processResume, TarwinCall.processSuspend,
+      TarwinCall.processCreate, TarwinCall.processStart,
+      TarwinCall.threadCurrent, TarwinCall.threadExit, TarwinCall.threadId,
+      TarwinCall.threadKill, TarwinCall.threadSetQos, TarwinCall.threadSetRealtime,
+      TarwinCall.threadSetTlsBase, TarwinCall.threadSleep, TarwinCall.threadSpawn,
+      TarwinCall.threadTlsBase, TarwinCall.threadYield,
+      TarwinCall.threadCreate, TarwinCall.threadStart,
+    ]
+    for number in numbers {
+      XCTAssertNotNil(calls.argumentCount(for: number), "unrouted lifecycle call \(number)")
+    }
+  }
+
+  func testCrashReporterIsPartOfTheLifecycleSurface() {
+    var (calls, task, _) = makeCalls()
+    var words: [UInt64] = [77]
+    let result = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.crashSetReporter, words: buffer)
+    }
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(task.crashReporters, [77])
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.crashSetReporter), 1)
+  }
+
   func testUnownedNumberFailsClosedWithoutTouchingContexts() {
     var (calls, task, launch) = makeCalls()
     var words: [UInt64] = [1, 2, 3, 4]
@@ -153,5 +193,6 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertEqual(task.yields, 0)
     XCTAssertEqual(launch.launches, 0)
     XCTAssertTrue(launch.preflights.isEmpty)
+    XCTAssertTrue(task.crashReporters.isEmpty)
   }
 }

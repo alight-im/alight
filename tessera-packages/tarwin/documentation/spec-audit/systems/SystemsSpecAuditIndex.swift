@@ -21,7 +21,7 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata, the fidelity note carries exact source-span metadata and an `audit-source-sha256` digest, and every ledger bullet carries zero-based `audit-list-level` metadata beside its one-based typed DocKit list level. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata, the fidelity note carries exact source-span metadata and an `audit-source-sha256` digest, every ledger bullet carries zero-based `audit-list-level` metadata beside its one-based typed DocKit list level, and every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
         DocText("Reading the ledger").docHeading(1).tocID("reading-the-ledger")
@@ -31,7 +31,7 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        Within each page every source bullet starts a `DocMarkdown` payload node in source scan order. Top-level audit entries have zero-based audit level `0` and typed DocKit list level `1`; first-level and second-level nested rows use audit levels `1` and `2` with typed list levels `2` and `3`. When a parent bullet resumes after nested rows, that resumed continuation block is a separate unlisted markdown node carrying `audit-continuation-level` metadata, so its parent relationship remains structural evidence without being misread as a new list item or normalised away as whitespace. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
+        Within each page every source bullet starts a `DocMarkdown` payload node in source scan order. Top-level audit entries have zero-based audit level `0` and typed DocKit list level `1`; first-level and second-level nested rows use audit levels `1` and `2` with typed list levels `2` and `3`. When a parent bullet resumes after nested rows, that resumed continuation block is a separate unlisted markdown node carrying `audit-continuation-level` metadata, so its parent relationship remains structural evidence without being misread as a new list item or normalised away as whitespace. Every one-based `audit-node-index` follows that source scan order and every `audit-node-source-lines` span points back to the bounding rolling-ledger lines, including continuation blocks. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

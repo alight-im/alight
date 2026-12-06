@@ -11,7 +11,7 @@ enum Section23HypervisorAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 26799–27341. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 26799–27341. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "26799-27341")
@@ -31,6 +31,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "26801-26808")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15824, HV-034; read, not run), §23.6.
@@ -53,6 +55,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "26810-26826")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15640; read, not run), §23.
@@ -64,6 +68,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "26828-26833")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13717, HV-033; `SVMExitFuzzTests` run
@@ -80,6 +86,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "26835-26845")
 
         DocMarkdown(#"""
         Folded at 13693 (the change of 13686, FZ-040; read, not run): the
@@ -95,6 +103,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "26847-26856")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13401, FZ-039; read, not run): the
@@ -111,6 +121,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "26858-26868")
 
         DocMarkdown(#"""
         §23.1: creation is refused without the entitlement or the resource
@@ -120,12 +132,16 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "26870-26873")
 
         DocMarkdown(#"""
         §23.3 `dirtyLog`: bitmap `DirtyLog.swift`, ring `DirtyRing.swift`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "26874-26874")
 
         DocMarkdown(#"""
         §23.6, read at 2456 ("on hardware with FEAT_NV2, VMCS shadowing or
@@ -150,6 +166,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "26875-26893")
 
         DocMarkdown(#"""
         §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
@@ -161,6 +179,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "26894-26899")
 
         DocMarkdown(#"""
         §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
@@ -196,6 +216,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "26900-26929")
 
         DocMarkdown(#"""
         **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
@@ -212,6 +234,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "26930-26940")
 
         DocMarkdown(#"""
         At 2620 (HV-026, VM-043, landed at 2605), §23.2 and §23.3 on x64:
@@ -236,6 +260,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "26941-26959")
 
         DocMarkdown(#"""
         HV-028, §23.3 `getRegisters`/`setRegisters` on x64: sets 4 (extended
@@ -257,6 +283,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "26960-26975")
 
         DocMarkdown(#"""
         Read at 2973, clause by clause, caller by caller. The kernel profile
@@ -271,6 +299,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "26976-26984")
 
         DocMarkdown(#"""
         §23.3, the calls. `VirtualMachineCalls`
@@ -290,6 +320,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "26985-26998")
 
         DocMarkdown(#"""
         §23.1 ("Creating virtual machines requires the entitlement
@@ -303,6 +335,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "26999-27006")
 
         DocMarkdown(#"""
         §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
@@ -319,6 +353,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "27007-27017")
 
         DocMarkdown(#"""
         §23.2 ("One guest CPU, run by the thread that created it"):
@@ -332,6 +368,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "27018-27025")
 
         DocMarkdown(#"""
         §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
@@ -353,6 +391,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "27026-27041")
 
         DocMarkdown(#"""
         §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
@@ -362,6 +402,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "27042-27045")
 
         DocMarkdown(#"""
         §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
@@ -377,6 +419,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "27046-27055")
 
         DocMarkdown(#"""
         §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
@@ -389,6 +433,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "27056-27062")
 
         DocMarkdown(#"""
         §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
@@ -399,6 +445,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "27063-27067")
 
         DocMarkdown(#"""
         §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
@@ -427,6 +475,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "27068-27090")
 
         DocMarkdown(#"""
         §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
@@ -443,6 +493,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "27091-27101")
 
         DocMarkdown(#"""
         §23.4 with §5.1 and §18.2 at 4354 (AH-047, folded at 4400; read,
@@ -464,6 +516,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "27103-27118")
 
         DocMarkdown(#"""
         Folded at 5259 (the change of 5206; read, tests not run; it records
@@ -488,6 +542,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "27120-27138")
 
         DocMarkdown(#"""
         Folded at 6370 (AH-055 and AH-056, the change of 6289; read,
@@ -515,6 +571,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "27139-27160")
 
         DocMarkdown(#"""
         Re-read at 6700, clause by clause, caller by caller (last re-read at
@@ -526,6 +584,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "27162-27167")
 
         DocMarkdown(#"""
         Closed since 2973, a correction of the entries above: the
@@ -539,6 +599,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "27168-27175")
 
         DocMarkdown(#"""
         Closed in part, the first of the **Gaps** above ("nothing in
@@ -558,6 +620,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "27176-27189")
 
         DocMarkdown(#"""
         §23.3, the calls. **Gap, stands.** The conformers of
@@ -578,6 +642,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "27190-27204")
 
         DocMarkdown(#"""
         §23.3 ("CPU feature set"), new since 2973: on x64 the create
@@ -592,6 +658,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "27205-27213")
 
         DocMarkdown(#"""
         §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
@@ -606,6 +674,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "27214-27222")
 
         DocMarkdown(#"""
         §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
@@ -621,6 +691,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "27223-27232")
 
         DocMarkdown(#"""
         §23.3, the exits. Stands: `.reset` is produced by nothing
@@ -635,6 +707,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "27233-27241")
 
         DocMarkdown(#"""
         §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
@@ -651,6 +725,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "27242-27252")
 
         DocMarkdown(#"""
         §23.7. **Gap, stands:** `HypervisorPresence`, `ParavirtualClock`,
@@ -662,6 +738,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "27253-27258")
 
         DocMarkdown(#"""
         §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
@@ -673,6 +751,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "27259-27264")
 
         DocMarkdown(#"""
         §33 rule 5. **Gap, stands:** tvmm still reaches the calls through
@@ -683,6 +763,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "27265-27269")
 
         DocMarkdown(#"""
         §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
@@ -714,6 +796,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "27270-27295")
 
         DocMarkdown(#"""
         **Gap, new (§8.1 rule 2):** `TarwinHV` does not compile with
@@ -724,6 +808,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "27296-27300")
 
         DocMarkdown(#"""
         Folded at 9598 (HV-031, the change of 9537; read,
@@ -742,6 +828,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "27301-27313")
 
         DocMarkdown(#"""
         **Finding, the fuzz harness's owner's to fix:** the harness still
@@ -750,6 +838,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "27314-27316")
 
         DocMarkdown(#"""
         Folded at 12129 (the change of 12102; read, tests not run), §23.4's
@@ -766,6 +856,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "27318-27328")
 
         DocMarkdown(#"""
         Folded at 13119 (HV-032, the change of 13117; read, tests not run),
@@ -783,6 +875,8 @@ enum Section23HypervisorAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "27330-27341")
 
     }
 }

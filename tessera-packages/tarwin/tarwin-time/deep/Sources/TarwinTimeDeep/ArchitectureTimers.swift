@@ -210,17 +210,23 @@ extension DeepCompareTimerHardware {
   /// The Sstc `stimecmp` comparator of one rv64 hart. Construction binds
   /// the firmware-advertised hart frequency to the calibrated clock's
   /// frequency once, so a mismatched hart cannot later receive compare words
-  /// computed for another counter rate. Firmware admission, STCE/STIP
+  /// computed for another counter rate. Construction additionally carries
+  /// the exact comparator probe of `RvSstcCapabilityProof`; STCE/STIP
   /// delegation and interrupt masking remain platform work.
   public struct DeepRvSstcDeadlineHardware: DeepCompareTimerHardware {
+    /// Exact per-hart register evidence that the live comparator exists.
+    public let capability: RvSstcCapabilityProof
     public let hartHz: UInt32
 
     @_semantics("tarwin.context.any")
     public var compareRule: DeepArchitecturalCompareRule { .exactWord }
 
     @_semantics("tarwin.context.any")
-    public init?(hartHz: UInt32?, clockFrequency: UInt64) {
+    public init?(
+      capability: RvSstcCapabilityProof, hartHz: UInt32?, clockFrequency: UInt64
+    ) {
       guard let hartHz, hartHz != 0, UInt64(hartHz) == clockFrequency else { return nil }
+      self.capability = capability
       self.hartHz = hartHz
     }
 

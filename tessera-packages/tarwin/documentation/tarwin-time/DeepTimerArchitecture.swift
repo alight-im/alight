@@ -49,6 +49,10 @@ enum TarwinDeepTimerArchitecture {
         On aarch64 the physical and virtual timer adapters are not interchangeable evidence. The VHE host composition uses the physical comparator; a virtual-comparator adapter exists only with an `ArmVirtualCounterProof` proving that CPU's offset register is zero. That construction rule is the boundary at which the specification's `CNTVCT_EL0` source becomes correct: below it the port owns privileged register access, above it the lane can treat counter words as one machine epoch.
         """#)
 
+        DocText(#"""
+        On rv64 the Sstc adapter likewise carries `RvSstcCapabilityProof`. Firmware's extension advertisement is admission input, not proof of the live per-hart CSR. During clock-epoch boot, with timer interrupts masked and no deadline dependent on the comparator, composition writes the bitwise complement of the initial `stimecmp` word, requires exact readback, restores the original word and requires exact readback again. The complement exercises every bit of the rv64 register. A deep adapter cannot otherwise exist, so a hart without usable Sstc reaches refusal before any deadline is programmed.
+        """#)
+
         DocText("System-sleep evidence").docHeading(1).tocID("system-sleep")
 
         DocText(#"""

@@ -73,7 +73,7 @@ final class ArmVirtualCounterTests: XCTestCase {
         cpu: 2, currentCPU: { 2 },
         readOffset: {
           readsAfterWrite += 1
-          return readsAfterWrite == 1 ? 8 : nil
+          return readsAfterWrite == 1 ? UInt64(8) : nil
         },
         writeZeroOffset: { true }),
       .failure(.zeroingUnproven(nil)))

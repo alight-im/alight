@@ -34,7 +34,7 @@ enum TarwinTimeArchitecture {
         """#)
 
         DocText(#"""
-        On aarch64 the virtual counter is architectural only when its per-CPU offset is exactly zero. Counter samples cannot prove that equality because virtual and physical reads are sequential; the privileged offset register is the evidence. Boot composition therefore proves or establishes zero through the architecture-supplied register operations before a virtual-counter deadline adapter may exist. A failed write or readback selects another clocksource or refuses CPU admission; it never manufactures a virtual epoch.
+        On aarch64 the virtual counter is architectural only when its per-CPU offset is exactly zero. Counter samples cannot prove that equality because virtual and physical reads are sequential; the privileged offset register is the evidence. Boot composition therefore proves or establishes zero through the architecture-supplied register operations before a virtual-counter deadline adapter may exist. A failed write or readback selects another clocksource or refuses CPU admission; it never manufactures a virtual epoch. rv64 applies the same evidence discipline to Sstc: firmware admission input must be corroborated on the owning hart by exact `stimecmp` write/readback before the comparator adapter exists.
         """#)
 
         DocText("Publication and the time page").docHeading(1).tocID("time-page")
