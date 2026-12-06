@@ -40,6 +40,16 @@ enum TarwinMemoryManagementGuide {
         Reclamation and backing mutation are bounded revocation protocols. The director enumerates only the consumers in the required scope, invalidates a bounded batch, removes each relation and unpublished consumer count in one serialized completion, and permits mutation only when the exact count reaches zero. Read-only consumers do not block a write-authority revocation they do not hold; all consumers block storage reuse. Refusal rewinds the retry cursor to the refused relation rather than silently dropping it.
         """#)
 
+        DocText("Memory-health evacuation").docHeading(1).tocID("memory-health")
+
+        DocText(#"""
+        Correctable memory errors are backing-mutation events, not allocator hints. When the platform health monitor decides that an occupied ordinary frame must be retired, the memory object layer first proves the frame's exact reverse ownership list and refuses pinned DMA memory, inconsistent ownership and nontransparent physical positions. The composition then revokes every processor translation and invalidates every device translation for each object entry sharing the frame. Only after that proof does evacuation allocate one ordinary replacement frame, copy the page and its memory tags, preserve dirty state, access age and frozen-reclaim priority, and retarget exactly the entries that owned the source. Copy-on-write sharing therefore remains sharing: every owner names the replacement together rather than receiving an accidental private copy.
+        """#)
+
+        DocText(#"""
+        Retirement is deliberately not release. The source frame never re-enters a buddy list, large-page reservation or contiguous reserve. If it lay inside a partially populated transparent-large-page reservation, exactly that reservation is first dismantled into ordinary free frames so reservation accounting never develops a hidden unusable hole. The source is then erased, removed from resident-age membership and recorded as permanently health-retired: total ordinary memory supply decreases by one even though no object references the frame. Failure ordering is fail-closed: revocation refusal, pins, corruption evidence or replacement-frame exhaustion leave backing ownership unchanged, while translations already revoked are simply faulted back if the access remains valid.
+        """#)
+
         DocText("Compression, swap and reclaim").docHeading(1).tocID("reclaim")
 
         DocText(#"""

@@ -203,6 +203,20 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64?
 
+  /// Apply any performance request pending on this processor and report the
+  /// certified control-point frequency whose accepted write this call newly
+  /// observed, or nil when no frequency boundary was crossed. The scheduler
+  /// invokes this on the owning CPU itself at the start of its serialized
+  /// passes, including the catch-up after a reschedule interrupt and the
+  /// first pass after idle. This is where coordinated frequency hardware
+  /// performs the per-CPU write/observation split of section 26.5: only the
+  /// owning CPU may close its own old-rate energy interval. The hook is
+  /// bounded, allocation-free and non-sleeping, and must not re-enter the
+  /// scheduler. Implementations without coordinated pending frequency
+  /// requests use the default no-boundary answer.
+  @_semantics("tarwin.context.any")
+  static func applyPendingFrequency(on cpu: Int) -> UInt64?
+
   /// The scheduler's record in a thread, or nil for a thread that does not
   /// exist. The record stays where it is while the run queues hold the
   /// thread.
@@ -357,6 +371,9 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func applyPendingFrequency(on cpu: Int) -> UInt64? { nil }
 
   @_semantics("tarwin.context.any")
   public static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }

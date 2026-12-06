@@ -1089,6 +1089,39 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return step ?? nil
   }
 
+  /// Evacuate one ordinary resident object-space frame slot (not a physical
+  /// address; the platform memory owner performs that conversion) for
+  /// memory-health retirement (section 13.14). The memory object layer copies
+  /// bytes, tags and backing metadata exactly once; this composition supplies the required proof that
+  /// neither a processor nor a device can still translate the old frame by
+  /// applying the same all-consumer, object-sharer revocation protocol used
+  /// before compression or purge. CPU table removal and device/IOMMU
+  /// invalidation both have to succeed before ownership moves.
+  ///
+  /// Nil means the composition owns no backing or the caller cannot sleep.
+  /// `.revocationRefused`, `.pinned` and `.noMemory` leave object ownership
+  /// unchanged; translations already revoked are restored only by later
+  /// faults. `.moved` means the source slot has been permanently withdrawn in
+  /// the object frame pool, so the platform health monitor may retire the
+  /// physical page without racing reuse.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func evacuateResidentFrameForRetirement<T: KernelAddressTranslations>(
+    _ frame: Int, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> ResidentFrameEvacuation? {
+    let result: ResidentFrameEvacuation?? = serialized {
+      unsafe composition.pointee.objects.evacuateResidentFrameForRetirement(frame) {
+        object, pages in
+        revokeTranslations(
+          .all, of: object, pageRange: pages, translations: translations,
+          invalidateDevice: invalidateDevice)
+      }
+    }
+    return result ?? nil
+  }
+
   /// The object and page behind `address` in the address space `map`
   /// names: what a driver pins before a device reads or writes a user
   /// buffer. nil when no mapping covers the address, `map` names no live

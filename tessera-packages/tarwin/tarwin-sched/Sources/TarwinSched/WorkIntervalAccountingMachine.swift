@@ -131,6 +131,11 @@ public struct WorkIntervalAccountingMachine<
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    machine.frequencyWriteAccepted(cpu: cpu, hz: hz)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.endCPUAccounting(executing: executing, charging: charging)
     guard executing != 0, charging != 0 else {

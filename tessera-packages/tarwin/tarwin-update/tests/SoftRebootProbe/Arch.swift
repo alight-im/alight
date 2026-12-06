@@ -220,6 +220,12 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: probe_evidence(1), cr4: probe_evidence(3), efer: probe_evidence(4),
         rflags: probe_evidence(5))
+      // DR7 and DR0 through DR3 are the replaced kernel's hardware-breakpoint
+      // enables and address residue; DR6 is transient architectural status
+      // rather than an enable and is deliberately outside the predicate.
+      && SoftRebootTrampolineEntryControl.x64DebugControlNeutral(
+        dr0: probe_evidence(22), dr1: probe_evidence(23), dr2: probe_evidence(24),
+        dr3: probe_evidence(25), dr7: probe_evidence(26))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

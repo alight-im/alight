@@ -147,4 +147,9 @@ public struct KernelFloatingPointMachine<
 
   @_semantics("tarwin.context.any")
   public mutating func frequencyChanged() { machine.frequencyChanged() }
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    machine.frequencyWriteAccepted(cpu: cpu, hz: hz)
+  }
 }

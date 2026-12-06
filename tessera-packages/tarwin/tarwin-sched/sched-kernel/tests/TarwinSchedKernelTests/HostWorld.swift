@@ -32,6 +32,11 @@ struct HostMachine: SchedulerMachine {
     guard let context = Thread.current.threadDictionary["context"] as? HostContext else { return }
     context.world.noteSchedulerMeasure(measure)
   }
+
+  mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    guard let context = Thread.current.threadDictionary["context"] as? HostContext else { return }
+    context.world.noteFrequencyWrite(cpu: cpu, hz: hz)
+  }
 }
 
 /// The target meter's clock in the host world. The world's scheduler threads
@@ -100,6 +105,8 @@ final class HostWorld: @unchecked Sendable {
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var idleEvents: [(cpu: Int, prepared: Bool)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
+  private var pendingFrequencyWrites: [UInt64?]
+  private var frequencyWrites: [(cpu: Int, hz: UInt64)] = []
   private var ceiling = UInt64.max
   private var intervalDemand = UInt32(0)
   private var intervalExits: [UInt64] = []
@@ -191,6 +198,38 @@ final class HostWorld: @unchecked Sendable {
     requests.append((cluster, hz))
     power.unlock()
   }
+
+  /// The exact accepted-frequency evidence this world's machines received,
+  /// in processor order of arrival.
+  var exactFrequencyWrites: [(cpu: Int, hz: UInt64)] {
+    power.lock()
+    defer { power.unlock() }
+    return frequencyWrites
+  }
+
+  /// Install a pending coordinated-frequency write as the platform hardware
+  /// would. The owning processor's next scheduler pass applies and observes
+  /// it; none is consumed before then.
+  func setPendingFrequencyWrite(on cpu: Int, hz: UInt64) {
+    power.lock()
+    pendingFrequencyWrites[cpu] = hz
+    power.unlock()
+  }
+
+  func takePendingFrequencyWrite(on cpu: Int) -> UInt64? {
+    power.lock()
+    defer { power.unlock() }
+    guard cpu >= 0, cpu < pendingFrequencyWrites.count else { return nil }
+    let pending = pendingFrequencyWrites[cpu]
+    pendingFrequencyWrites[cpu] = nil
+    return pending
+  }
+
+  func noteFrequencyWrite(cpu: Int, hz: UInt64) {
+    power.lock()
+    frequencyWrites.append((cpu, hz))
+    power.unlock()
+  }
   var thermalCeilingHz: UInt64 {
     get {
       power.lock()
@@ -250,6 +289,7 @@ final class HostWorld: @unchecked Sendable {
     }
     targetMeters = meters
     processors = (0..<cpus).map { _ in HostProcessor() }
+    pendingFrequencyWrites = [UInt64?](repeating: nil, count: cpus)
     records = .allocate(capacity: threadLimit + 1)
     unsafe records.initialize(repeating: KernelSchedulerThread(), count: threadLimit + 1)
     clocks = .allocate(capacity: 1)
@@ -554,6 +594,10 @@ enum HostPlatform: KernelSchedulerPlatform {
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
     HostContext.current.world.noteRequest(cluster: cluster, hz: hz)
     return now
+  }
+
+  static func applyPendingFrequency(on cpu: Int) -> UInt64? {
+    HostContext.current.world.takePendingFrequencyWrite(on: cpu)
   }
 
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {

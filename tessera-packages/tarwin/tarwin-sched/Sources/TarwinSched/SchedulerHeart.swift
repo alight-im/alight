@@ -117,6 +117,17 @@ public protocol SchedulerMachine: ~Copyable {
   /// without energy accounting do nothing.
   @_semantics("tarwin.context.any")
   mutating func frequencyChanged()
+  /// A performance-request write was accepted for `cpu` at the certified
+  /// control-point frequency `hz`. This is the exact form of
+  /// `frequencyChanged`: the frequency comes from the hardware-write
+  /// evidence rather than from a later re-read, so coordinated clusters can
+  /// attribute the boundary even when several requests crossed before this
+  /// CPU observed them. Implementations that compose exact section 26.5
+  /// accounting forward both arguments unchanged; machines without energy
+  /// accounting do nothing. The default preserves the older machine
+  /// boundary by reporting only that a trusted frequency boundary exists.
+  @_semantics("tarwin.context.any")
+  mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64)
 }
 
 extension SchedulerMachine where Self: ~Copyable {
@@ -145,6 +156,11 @@ extension SchedulerMachine where Self: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public mutating func frequencyChanged() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    frequencyChanged()
+  }
 
   @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
@@ -256,6 +272,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func frequencyChanged() {
     machine.frequencyChanged()
+  }
+
+  /// Tell this CPU's machine the exact certified frequency of an accepted
+  /// hardware write. The caller holds the same serialization and invokes
+  /// this on the CPU itself; machines that do not model the exact form use
+  /// their ordinary frequency-boundary hook.
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    machine.frequencyWriteAccepted(cpu: cpu, hz: hz)
   }
 
   @_semantics("tarwin.context.any")

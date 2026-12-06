@@ -115,6 +115,28 @@ public enum SoftRebootTrampolineEntryControl {
         | (1 << 20) | (1 << 17) | (1 << 14) | (1 << 13) | (1 << 11) | (1 << 7)) == 0
   }
 
+  /// x64: whether inherited hardware-debug control state is neutral.
+  ///
+  /// DR7 is the architectural local/global enable and condition control of
+  /// all four debug slots, and DR0 through DR3 are their addresses. Every
+  /// address word and every architecturally writable DR7 control bit must be
+  /// zero at the entered kernel's first instruction. DR7 bit 10 is excluded
+  /// because the architecture reserves it as read-as-one on implementations
+  /// which enforce that fixed value; it is not an enable or condition the
+  /// replaced kernel chose. The trampoline clears DR7 first so no inherited
+  /// breakpoint or watchpoint can fire while its address is being removed.
+  /// DR6 is deliberately not part of the proof: it is transient exception
+  /// status rather than an enable or address, and its architectural reset
+  /// state contains set bits, so exact zero would be the wrong contract. The
+  /// debug registers exist on every x64 processor admitted to long mode, so
+  /// neither the copied trampoline nor this predicate has an optional-feature
+  /// dimension.
+  public static func x64DebugControlNeutral(
+    dr0: UInt64, dr1: UInt64, dr2: UInt64, dr3: UInt64, dr7: UInt64
+  ) -> Bool {
+    dr0 == 0 && dr1 == 0 && dr2 == 0 && dr3 == 0 && (dr7 & ~UInt64(1 << 10)) == 0
+  }
+
   /// rv64: whether the inherited control state is neutral.
   ///
   /// `senvcfg.SSE` (bit 3) and `senvcfg.LPE` (bit 2) respectively enable

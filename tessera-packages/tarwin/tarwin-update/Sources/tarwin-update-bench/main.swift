@@ -111,6 +111,27 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 hardware-debug neutrality is a fixed five-register sample. It is
+// validated independently of the larger control-register proof because the
+// entered kernel must establish it before trusting even its first execution
+// under a debugger-capable machine.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline debug residue, \(samples) samples",
+    units: samples * 5, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64DebugControlNeutral(
+        dr0: 0, dr1: 0, dr2: 0, dr3: 0, dr7: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // rv64 hypervisor-entry neutrality is likewise a fixed ten-register sample:
 // hstatus plus hgatp and the eight control registers the entered kernel can
 // observe before installing its hypervisor composition.

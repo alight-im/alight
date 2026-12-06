@@ -8,9 +8,10 @@ import TarwinObject
 /// offer it resolves the exact handler object to the pair that object is an
 /// end of, invokes `body` exactly once with that pair's lock held across
 /// it, and supplies a kernel-private handle table only because
-/// `ChannelPair.send` shares its entry point with handle-carrying writes. Exception offers carry no handles, so that table
-/// is never inspected or mutated; making it private per wait slot keeps the
-/// transport independent of every process table lock. `body` also receives
+/// `ChannelPair.send` shares its entry point with handle-carrying writes.
+/// Exception offers carry no handles, so that table is never inspected or
+/// mutated; making it private per wait slot keeps the transport independent
+/// of every process table lock. `body` also receives
 /// the composition's signal-publication closure. Nil means the live object
 /// is not in the composition's channel space.
 ///
@@ -33,9 +34,9 @@ public protocol ExceptionChannelMachine: ExceptionMachine {
 /// channel pair. `handler` must be one of `pair`'s two end objects. The bytes
 /// are written from the opposite end so the debugger reads them on the exact
 /// endpoint its handle names. False is also the answer for a malformed
-/// exception, insufficient scratch, definite queue backpressure or a closed peer. Backpressure consumes nothing and is
-/// deliberately not retried here: `ExceptionMachine.offerException` defines
-/// that outcome as a lane that cannot take the message, so the router moves
+/// exception, insufficient scratch, definite queue backpressure or a closed
+/// peer. Backpressure consumes nothing and is deliberately not retried here:
+/// `ExceptionMachine.offerException` defines that outcome as a lane that cannot take the message, so the router moves
 /// on rather than letting a full debugger channel wedge the faulting thread.
 ///
 /// The write is kernel authority but has an empty handle list. It therefore
