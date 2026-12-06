@@ -96,7 +96,7 @@ public struct BlockRequest {
       payload: BlockPayload(list: get(r, 10), vectors: r.words[12], zone: zone))
   }
 }
-public struct BlockCompletion {
+public struct BlockCompletion: Equatable {
   public let id: UInt64, epoch: UInt64, queue: UInt32, status: BlockStatus
   public init(id: UInt64, epoch: UInt64, queue: UInt32, status: BlockStatus) {
     self.id = id

@@ -171,18 +171,29 @@ public final class HostedBlockDriver: @unchecked Sendable {
     _ record: borrowing RingRecord, epoch: UInt64, queue: UInt32, map: Map
   ) -> BlockCompletion? {
     guard let request = BlockRequest(record: record, epoch: epoch, queue: queue) else { return nil }
-    let unsupported = BlockCompletion(
-      id: request.id, epoch: request.epoch, queue: request.queue, status: .unsupported)
+    return BlockCompletion(
+      id: request.id, epoch: request.epoch, queue: request.queue,
+      status: serveValidRequest(request, map: map))
+  }
+
+  /// Serve one already decoded, epoch/queue-authenticated wire request and
+  /// return only its media status. This is the backend boundary used by
+  /// `BlockDriverRingPair`: the ring owner constructs completion identity
+  /// from the request, while this operation owns exactly one snapshot of the
+  /// vector list and all media effects. Unsupported shape, unreadable vector
+  /// memory or invalid grants are ordinary `.unsupported` media status, never
+  /// a silently dropped request.
+  public func serveValidRequest(_ request: BlockRequest, map: Map) -> BlockStatus {
     // Bound the vector count by registration before allocating or copying the
-    // list snapshot; the complete validation in `serve` then rechecks shape.
-    guard limits.supports(request) else { return unsupported }
+    // list snapshot; the complete validation in `run` then rechecks shape.
+    guard limits.supports(request) else { return .unsupported }
     switch request.op {
     case .read, .write, .fua, .atomic:
-      guard let vectors = snapshotVectors(of: request, map: map) else { return unsupported }
-      return vectors.withUnsafeBufferPointer { serve(request, vectors: $0, map: map) }
+      guard let vectors = snapshotVectors(of: request, map: map) else { return .unsupported }
+      return vectors.withUnsafeBufferPointer { run(request, $0, map) }
     default:
-      return serve(
-        request, vectors: UnsafeBufferPointer<BlockDmaVector>(start: nil, count: 0), map: map)
+      return run(
+        request, UnsafeBufferPointer<BlockDmaVector>(start: nil, count: 0), map)
     }
   }
 

@@ -71,10 +71,12 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinLaunchKernel tarwin-syscall/launch/Sources/TarwinLaunchKernel
     compile_module TarwinTaskLifecycle tarwin-task/lifecycle/Sources/TarwinTaskLifecycle
     compile_module TarwinBlockWire tarwin-block/Sources/TarwinBlockWire
+    compile_module TarwinBlockDriver tarwin-block/Sources/TarwinBlockDriver \
+        -enable-experimental-feature SuppressedAssociatedTypes
     compile_module TarwinBlock tarwin-block/Sources/TarwinBlock
     compile_module TarwinBlockQos tarwin-block/qos/Sources/TarwinBlockQos
     compile_module TarwinBlockQosKernel tarwin-block/qos/kernel/Sources/TarwinBlockQosKernel
     compile_module TarwinBlockQosLifecycle tarwin-block/qos/lifecycle-consumer/Sources/TarwinBlockQosLifecycle
     compile_module TarwinBlockKernel tarwin-block/kernel-ports/Sources/TarwinBlockKernel
-    echo "Compiled TarwinBlockKernel, TarwinBlockQosKernel and TarwinBlockQosLifecycle: $target"
+    echo "Compiled TarwinBlockDriver, TarwinBlockKernel, TarwinBlockQosKernel and TarwinBlockQosLifecycle: $target"
 done

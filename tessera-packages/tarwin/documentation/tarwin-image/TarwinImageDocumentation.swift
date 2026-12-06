@@ -38,6 +38,10 @@ enum TarwinImageDocumentation {
         """#)
 
         DocText(#"""
+        Device-tree overlay staging (`tarwin/image/device-tree-overlay-staging`) — how authenticated `dtoverlays/` members are exposed as verified archive extents, merged through tarboot's own primitives and reserved as canonical handoff backing in a sparse emulator image.
+        """#)
+
+        DocText(#"""
         Artifact verification pipeline (`tarwin/image/verification`) — how link, sign, compose, boot-set signing, verification and staging compose, what each command proves, and the limits of unsigned bring-up evidence.
         """#)
 

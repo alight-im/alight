@@ -53,6 +53,10 @@ enum ArtifactVerificationGuide {
         """#)
 
         DocText(#"""
+        Device-tree overlays are part of that inventory proof. Verification carries their authenticated payload extents in canonical application order, and boot-set report mode publishes those extents as stable key/value evidence. Automation can therefore compare exactly what a boot chain will merge without opening or reinterpreting the archive through a second, unauthenticated path scan.
+        """#)
+
+        DocText(#"""
         A detached TSG1 envelope is verified over the archive digest. The envelope can add chain and time evidence, but it cannot make archive bytes optional or substitute signer identity for member structure. The verification report distinguishes archive validation, signature proof and authentication rejection so callers do not accidentally treat unrelated failure causes as interchangeable.
         """#)
 
@@ -69,7 +73,7 @@ enum ArtifactVerificationGuide {
         DocText("Staged boot evidence").docHeading(1).tocID("staged-boot-evidence")
 
         DocText(#"""
-        `tarwin-image-stage` is host-side emulator evidence, not a claim of physical firmware boot. It derives a synthetic but structurally explicit memory map, chooses exact kernel placement, emits kernel bytes, boot-set bytes, boot-information block and memory-map bytes, then re-reads the emitted handoff through TarwinBoot's deep ownership admission. The result is useful precisely because the bytes fed to the emulator are the bytes admitted by the proof.
+        `tarwin-image-stage` is host-side emulator evidence, not a claim of physical firmware boot. It derives a synthetic but structurally explicit memory map, chooses exact kernel placement, emits kernel bytes, boot-set bytes, boot-information block and memory-map bytes, then re-reads the emitted handoff through TarwinBoot's deep ownership admission. On device-tree platforms it canonicalizes the platform tree and merges the verified overlay extents through tarboot's own overlay operation before sizing that handoff. The result is useful precisely because the bytes fed to the emulator are the bytes admitted by the proof.
         """#)
 
         DocText(#"""

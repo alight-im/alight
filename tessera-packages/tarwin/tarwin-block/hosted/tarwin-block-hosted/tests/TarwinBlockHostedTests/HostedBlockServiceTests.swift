@@ -397,4 +397,38 @@ final class HostedBlockServiceTests: XCTestCase {
       "ring pump cost grew from \(first) to \(last) ns per batch over \(iterations) operations")
     XCTAssertLessThan(perOperation, 200_000, "ring pump is not constant-time bounded work")
   }
+
+  func testOwnedRingServiceUsesCanonicalDriverRingAndPublishesExactCompletion() throws {
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { ringMemory.deallocate() }
+    guard let mapping = IoRingMapping(initializing: ringMemory, count: 64, stride: 64),
+      var kernelRequests = mapping.endpoint(completion: false, producer: true),
+      var kernelReplies = mapping.endpoint(completion: true, producer: false)
+    else { return XCTFail("ring mapping rejected") }
+
+    let device = try HostedBlockDevice.create(path: dir + "/owned-service.img", blocks: 16)
+    let driver = HostedBlockDriver(device: device)
+    guard var service = HostedBlockRingService(driver: driver, queue: 2, epoch: 9, mapping: mapping)
+    else { return XCTFail("driver ring pair rejected") }
+
+    let request = BlockRequest(
+      id: 91, epoch: 9, lba: 0, blocks: 0, queue: 2, op: .flush,
+      qos: .standard, payload: BlockPayload())!
+    guard case .transferred = kernelRequests.push(request.record())
+    else { return XCTFail("request ring rejected the first request") }
+    let step = service.pump(map: { _, _, _ in nil })
+    guard case .completed(let completion, _) = step else {
+      return XCTFail("owned ring service did not complete the flush: \(step)")
+    }
+    XCTAssertEqual(completion, BlockCompletion(id: 91, epoch: 9, queue: 2, status: .ok))
+
+    var raw = RingRecord()
+    guard case .transferred = kernelReplies.pop(into: &raw),
+      let wireCompletion = BlockCompletion(record: raw)
+    else { return XCTFail("completion missing from the wire ring") }
+    XCTAssertEqual(wireCompletion, completion)
+    guard case .idle = service.pump(map: { _, _, _ in nil })
+    else { return XCTFail("empty owned ring service was not idle") }
+  }
+
 }

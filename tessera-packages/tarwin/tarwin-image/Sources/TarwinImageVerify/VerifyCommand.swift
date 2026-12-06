@@ -478,6 +478,14 @@ public func runTarwinImageVerify(
     lines.append("system-root=\(hex(verification.systemRootHash))")
     lines.append("drivers=\(verification.driverCount)")
     lines.append("device-tree-overlays=\(verification.deviceTreeOverlayCount)")
+    // Overlay extents are machine evidence in the same application order the
+    // boot chain must use. They let release automation compare the verified
+    // members a staged or target boot will merge without reinterpreting TIRA.
+    for (index, extent) in verification.deviceTreeOverlayExtents.enumerated() {
+      lines.append(
+        "device-tree-overlay.\(index)=0x\(String(extent.lowerBound, radix: 16))"
+          + ":0x\(String(extent.upperBound, radix: 16))")
+    }
     func imageLines(_ name: String, _ image: ImageVerification) {
       lines.append("\(name)-signed=\(image.signed ? "yes" : "no")")
       lines.append("\(name)-build-id=\(hex(image.buildID))")

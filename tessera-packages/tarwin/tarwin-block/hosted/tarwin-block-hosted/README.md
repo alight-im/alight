@@ -75,6 +75,15 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   completion is retained and retried before another request is popped, so
   backpressure neither drops nor duplicates a terminal reply. Wake obligations
   for the request producer and completion consumer are returned separately.
+- `HostedBlockRingService`: the same hosted media backend bound to the
+  canonical `BlockDriverRingPair` of `TarwinBlockDriver` rather than to
+  endpoints injected one pump at a time. Endpoint roles, epoch/queue identity,
+  malformed-record containment and exactly-once completion retention are
+  properties of the object, so new production wiring should prefer it;
+  `HostedBlockService` remains for endpoint-injection tests and custom
+  compositions. Its `drain` serves a caller-bounded batch per scheduling turn
+  and returns the canonical ring accounting, while `pump` preserves the
+  legacy single-step wake shape.
 
 `HostedLoopbackTests` wires the real pieces together the way a booted
 composition does: the in-kernel `BlockQueue` scheduler is constructed from
