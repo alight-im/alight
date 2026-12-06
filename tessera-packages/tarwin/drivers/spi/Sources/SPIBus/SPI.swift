@@ -70,6 +70,31 @@ public struct SPITarget: Equatable, Hashable, Sendable {
   public var frameMask: UInt16 { UInt16((1 << UInt32(frameBits)) - 1) }
 }
 
+/// Validation common to every controller implementation. It is separate
+/// from target validation because a composing controller must prove the
+/// whole transaction shape before it touches chip-select hardware.
+public enum SPITransactionValidation {
+  /// Validates the transaction's frame count and outgoing values against
+  /// `target` without touching hardware. The success value is the exact
+  /// number of frames that must be clocked and answered.
+  public static func validate(
+    target: SPITarget, outgoing: [UInt16], additionalReadFrames: Int
+  ) -> Result<Int, DriverError> {
+    guard additionalReadFrames >= 0 else {
+      return .failure(.invalidRequest("negative read frame count"))
+    }
+    let total = outgoing.count + additionalReadFrames
+    guard total > 0 else { return .failure(.invalidRequest("empty SPI transaction")) }
+    guard total <= SPILimits.framesPerTransfer else {
+      return .failure(.invalidRequest("SPI transaction is too long"))
+    }
+    guard outgoing.allSatisfy({ $0 & ~target.frameMask == 0 }) else {
+      return .failure(.invalidRequest("outgoing frame does not fit the target width"))
+    }
+    return .success(total)
+  }
+}
+
 /// A bus as its controller's driver offers it. Implementations serialize
 /// transactions and never interleave two chip-select assertions.
 public protocol SPIController: Sendable {
@@ -90,6 +115,17 @@ public protocol SPIController: Sendable {
   func transfer(
     to target: SPITarget, outgoing: [UInt16], additionalReadFrames: Int
   ) -> Result<[UInt16], DriverError>
+}
+
+/// A controller that can validate a target without a hardware effect.
+/// Composed chip-select layers need this separate preflight: once they
+/// assert a GPIO line it is too late to learn that the upstream controller
+/// cannot serve the target's clock, width, mode or physical select.
+public protocol SPIPreflightController: SPIController {
+  /// Returns whether `target` is representable by this controller. The
+  /// operation reads no device-visible state, writes no register and does
+  /// not change chip select; it is pure validation of the target evidence.
+  func validateTarget(_ target: SPITarget) -> Result<Void, DriverError>
 }
 
 /// One device on an SPI bus as its driver uses it: the same transaction

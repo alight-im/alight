@@ -587,6 +587,53 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// evidence of either the handoff block or the log.
   case measuredBootSecurityStateMismatch(
     handoffDeveloperMode: Bool, measuredDeveloperMode: Bool)
+  /// The composition's one writable measured-boot log continuation has
+  /// already been issued. The continuation owns append authority for the
+  /// machine's one measurement chain; a second owner could fork the log even
+  /// if both began from the same verified prefix.
+  case measuredBootLogContinuationAlreadyAdmitted
+  /// The verified handed log changed after admission, before its exact prefix
+  /// could be copied into continuation memory. Structural well-formedness is
+  /// not enough here because a well-formed substituted log is still not the
+  /// evidence the live PCRs were verified against.
+  case measuredBootLogMutated
+  /// The continuation buffer's pointer arithmetic is not representable, so
+  /// the composition cannot prove what its writes would overlap.
+  case invalidMeasuredBootLogContinuationMemory
+  /// The continuation buffer cannot hold the verified prefix plus the
+  /// smallest one-byte-label runtime event. Such a boot could never perform
+  /// the runtime measurements §6.4 requires, so this is exact caller evidence
+  /// before any byte is copied.
+  case measuredBootLogContinuationCapacityTooSmall(required: Int, provided: Int)
+  /// The continuation memory overlaps the immutable boot-information block.
+  case measuredBootLogContinuationOverlapsBootBlock
+  /// The continuation memory overlaps the immutable memory-map bytes.
+  case measuredBootLogContinuationOverlapsMap
+  /// The continuation memory overlaps the immutable handed event log it is
+  /// meant to copy. Copying through an alias could turn source mutation into
+  /// fabricated append evidence.
+  case measuredBootLogContinuationOverlapsEventLog
+  /// The continuation memory overlaps the immutable measured boot-set bytes.
+  case measuredBootLogContinuationOverlapsBootSet
+  /// The continuation memory overlaps the admitted usable-memory inventory
+  /// artifact.
+  case measuredBootLogContinuationOverlapsMemoryInventory
+  /// The continuation memory overlaps an admitted processor-inventory artifact.
+  case measuredBootLogContinuationOverlapsProcessorInventory
+  /// The continuation memory overlaps admitted startup-controller mutable state.
+  case measuredBootLogContinuationOverlapsStartupState
+  /// The continuation memory overlaps admitted capability-reduction mutable state.
+  case measuredBootLogContinuationOverlapsCapabilityState
+  /// Memory-inventory scratch overlaps the writable measured-boot continuation.
+  case memoryInventoryScratchOverlapsMeasurementContinuation
+  /// Processor-inventory output overlaps the writable measured-boot continuation.
+  case processorInventoryScratchOverlapsMeasurementContinuation
+  /// Processor-publication output overlaps the writable measured-boot continuation.
+  case processorPublicationScratchOverlapsMeasurementContinuation
+  /// Startup-controller mutable state overlaps the writable measured-boot continuation.
+  case startupStateOverlapsMeasurementContinuation
+  /// Capability-reduction mutable state overlaps the writable measured-boot continuation.
+  case capabilityStateOverlapsMeasurementContinuation
   /// Runtime boot-success confirmation was requested before early boot had
   /// established the kernel heap. Section 6.5 allows `tessera.init` to mark
   /// the slot successful only after system services are up; those services
@@ -916,9 +963,25 @@ public struct EarlyBootComposition {
   /// unrepresentable extent carries no overlap the composition can name,
   /// exactly as the other pinned-artifact proofs treat nil arithmetic.
   private var measuredLogMemory: Range<UInt>?
+  /// The exact pinned bytes of the verified handed log. They remain immutable
+  /// handoff evidence; continuation admission reads them once more through
+  /// this pinned extent and proves their fingerprint before copying.
+  private var measuredLogBytes: UnsafeRawBufferPointer?
+  /// SHA-256 over exactly the verified handed log bytes. Continuation
+  /// admission compares the copy against this fingerprint so mutation after
+  /// verification cannot become a second well-formed measurement history.
+  private var measuredLogFingerprint: InlineArray<32, UInt8>?
   /// The virtual-memory extent of the pinned boot-set bytes of the admitted
   /// measured-boot evidence, retained for the same overlap proof.
   private var measuredBootSetMemory: Range<UInt>?
+  /// The writable continuation memory whose ownership has been transferred to
+  /// the machine's one `BootMeasurementLog`. Later boot write transitions must
+  /// not overlap it, and no second continuation may be issued.
+  private var measurementContinuationMemory: Range<UInt>?
+  /// Whether the composition's one continuation artifact has been issued.
+  public var measuredBootLogContinuationAdmitted: Bool {
+    measurementContinuationMemory != nil
+  }
 
   public init() {}
 
@@ -1794,10 +1857,108 @@ public struct EarlyBootComposition {
       // verified it. Before this admission the composition cannot know
       // where the caller pinned the log, so the proof begins here.
       measuredLogMemory = compositionBufferExtent(log.baseAddress, byteCount: log.count)
+      measuredLogBytes = log
+      measuredLogFingerprint = bootMeasurementSHA256(log)
       measuredBootSetMemory = compositionBufferExtent(bootSet.baseAddress, byteCount: bootSet.count)
       measuredBootEvidence = evidence
       return .success(evidence)
     }
+  }
+
+  /// Issue the machine's one writable continuation of the verified measured
+  /// boot log.
+  ///
+  /// The handoff names only the used extent of the immutable firmware log,
+  /// not append capacity. This method copies that exact verified prefix into
+  /// caller-pinned memory with spare capacity, proves the copy against the
+  /// fingerprint of the bytes live-PCR verification used, validates the copied
+  /// structure once and replays PCRs 10 through 12 once in the same pass. The
+  /// returned noncopyable object is then the only append owner: its runtime
+  /// measurements use tracked chain state rather than reparsing or replaying
+  /// the whole log for every early process, system snapshot or soft reboot.
+  ///
+  /// Continuation memory is write evidence before it is measurement evidence,
+  /// so every overlap refusal is made before the first copy byte. A refusal
+  /// consumes nothing and leaves the admission available to corrected memory;
+  /// only a successful copy and replay consumes the machine's one artifact.
+  @unsafe public mutating func admitMeasuredBootLogContinuation(
+    into continuation: UnsafeMutableRawBufferPointer
+  ) -> Result<BootMeasurementLog, EarlyBootCompositionFailure> {
+    guard measuredBootEvidence != nil else { return .failure(.measuredBootNotAdmitted) }
+    guard measurementContinuationMemory == nil else {
+      return .failure(.measuredBootLogContinuationAlreadyAdmitted)
+    }
+    guard let source = measuredLogBytes, let admittedFingerprint = measuredLogFingerprint,
+      let currentFingerprint = bootMeasurementSHA256(source),
+      compositionSameMemoryMapFingerprint(admittedFingerprint, currentFingerprint),
+      let format = EventLogFormat(source)
+    else { return .failure(.measuredBootLogMutated) }
+
+    let minimumEventBytes = 12 + format.digestListBytes + 1
+    let (requiredBytes, requiredOverflow) = source.count.addingReportingOverflow(minimumEventBytes)
+    guard !requiredOverflow, continuation.count >= requiredBytes else {
+      return .failure(
+        .measuredBootLogContinuationCapacityTooSmall(
+          required: requiredOverflow ? Int.max : requiredBytes,
+          provided: continuation.count))
+    }
+    guard let continuationBase = continuation.baseAddress,
+      let continuationMemory = compositionBufferExtent(
+        UnsafeRawPointer(continuationBase), byteCount: continuation.count)
+    else { return .failure(.invalidMeasuredBootLogContinuationMemory) }
+
+    if let bootBlockMemory, continuationMemory.overlaps(bootBlockMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsBootBlock)
+    }
+    if let bootMapMemory, continuationMemory.overlaps(bootMapMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsMap)
+    }
+    if let measuredLogMemory, continuationMemory.overlaps(measuredLogMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsEventLog)
+    }
+    if let measuredBootSetMemory, continuationMemory.overlaps(measuredBootSetMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsBootSet)
+    }
+    if let regions = usableMemoryRegions,
+      let inventoryMemory = compositionElementExtent(
+        UnsafeRawPointer(regions.baseAddress), count: regions.count,
+        stride: MemoryLayout<PhysicalRegion>.stride),
+      continuationMemory.overlaps(inventoryMemory)
+    {
+      return .failure(.measuredBootLogContinuationOverlapsMemoryInventory)
+    }
+    if processorInventoryArtifactsOverlap(continuationMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsProcessorInventory)
+    }
+    if let startupMemory = admittedStartupControllerIdentity?.stateMemory,
+      continuationMemory.overlaps(startupMemory)
+    {
+      return .failure(.measuredBootLogContinuationOverlapsStartupState)
+    }
+    if let capabilityMemory = admittedCapabilityReductionIdentity?.stateMemory,
+      continuationMemory.overlaps(capabilityMemory)
+    {
+      return .failure(.measuredBootLogContinuationOverlapsCapabilityState)
+    }
+
+    for index in 0..<source.count { continuation[index] = source[index] }
+    let copiedPrefix = UnsafeRawBufferPointer(start: continuationBase, count: source.count)
+    guard let copiedFingerprint = bootMeasurementSHA256(copiedPrefix),
+      compositionSameMemoryMapFingerprint(admittedFingerprint, copiedFingerprint),
+      let copiedFormat = EventLogFormat(copiedPrefix),
+      copiedFormat.banks == format.banks,
+      copiedFormat.digestListBytes == format.digestListBytes,
+      copiedFormat.firstEvent == format.firstEvent,
+      let chains = replayRuntimeMeasurementPCRs(copiedPrefix, format: copiedFormat)
+    else { return .failure(.measuredBootLogMutated) }
+
+    measurementContinuationMemory = continuationMemory
+    return .success(
+      BootMeasurementLog(
+        base: continuationBase, capacityBytes: continuation.count,
+        usedBytes: source.count, banks: copiedFormat.banks,
+        digestListBytes: copiedFormat.digestListBytes,
+        pcr10: chains.pcr10, pcr11: chains.pcr11, pcr12: chains.pcr12))
   }
 
   /// Whether the pinned map bytes are a well-formed descriptor stream whose
@@ -1904,6 +2065,9 @@ public struct EarlyBootComposition {
     if let measuredBootSetMemory, scratchMemory.overlaps(measuredBootSetMemory) {
       return .failure(.memoryInventoryScratchOverlapsBootSet)
     }
+    if let measurementContinuationMemory, scratchMemory.overlaps(measurementContinuationMemory) {
+      return .failure(.memoryInventoryScratchOverlapsMeasurementContinuation)
+    }
 
     var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
     var usable: UInt64 = 0
@@ -1995,6 +2159,9 @@ public struct EarlyBootComposition {
     if let measuredBootSetMemory, scratchMemory.overlaps(measuredBootSetMemory) {
       return .processorInventoryScratchOverlapsBootSet
     }
+    if let measurementContinuationMemory, scratchMemory.overlaps(measurementContinuationMemory) {
+      return .processorInventoryScratchOverlapsMeasurementContinuation
+    }
     return nil
   }
 
@@ -2038,6 +2205,9 @@ public struct EarlyBootComposition {
     }
     if let measuredBootSetMemory, publicationMemory.overlaps(measuredBootSetMemory) {
       return .processorPublicationScratchOverlapsBootSet
+    }
+    if let measurementContinuationMemory, publicationMemory.overlaps(measurementContinuationMemory) {
+      return .processorPublicationScratchOverlapsMeasurementContinuation
     }
     return nil
   }
@@ -2485,6 +2655,9 @@ public struct EarlyBootComposition {
     if let measuredBootSetMemory, stateMemory.overlaps(measuredBootSetMemory) {
       return .startupStateOverlapsBootSet
     }
+    if let measurementContinuationMemory, stateMemory.overlaps(measurementContinuationMemory) {
+      return .startupStateOverlapsMeasurementContinuation
+    }
     if let capabilityMemory = admittedCapabilityReductionIdentity?.stateMemory,
       stateMemory.overlaps(capabilityMemory)
     {
@@ -2529,6 +2702,9 @@ public struct EarlyBootComposition {
     }
     if let measuredBootSetMemory, stateMemory.overlaps(measuredBootSetMemory) {
       return .capabilityStateOverlapsBootSet
+    }
+    if let measurementContinuationMemory, stateMemory.overlaps(measurementContinuationMemory) {
+      return .capabilityStateOverlapsMeasurementContinuation
     }
     if let startupMemory = admittedStartupControllerIdentity?.stateMemory,
       stateMemory.overlaps(startupMemory)

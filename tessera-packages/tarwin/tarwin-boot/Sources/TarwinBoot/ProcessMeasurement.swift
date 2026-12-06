@@ -106,15 +106,18 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
   return true
 }
 
-/// Measure but do not authorize or enter a process. The caller must supply
-/// the exact immutable authorized image bounded by platform policy, a disjoint private event log with
-/// exclusive spare capacity, and serialized TPM access. Never retry after
-/// failure. The original log prefix and published end remain unchanged.
+/// Measure one process into a log whose complete prefix and digest-bank
+/// format have already been validated by its owner. This is the composition
+/// continuation's operation: ownership of the continuation memory makes a
+/// second parse of immutable prefix bytes unnecessary, so appending one
+/// measurement does not become linear in boot history. The ownership and
+/// terminal-failure rules are exactly those of `measureEarlyProcess`.
 @available(macOS 26, *)
-@unsafe public func measureEarlyProcess<P: TpmPort>(
+@unsafe func measureEarlyProcessInValidatedLog<P: TpmPort>(
   _ image: UnsafeRawBufferPointer, expected: borrowing PCR10Expectation, port: inout P,
   state: inout MeasurementLog,
-  log: UnsafeMutableRawBufferPointer, label: StaticString
+  log: UnsafeMutableRawBufferPointer, label: StaticString,
+  banks: UInt32, digestListBytes: Int
 ) -> Bool {
   guard !state.stopped else { return false }
   state.stopped = true
@@ -123,15 +126,8 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
     state.used <= UInt64(log.count), (1...64).contains(label.utf8CodeUnitCount)
   else { return false }
   let start = Int(state.used)
-  let prefix = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(log)[..<start])
-  guard let fmt = EventLogFormat(prefix) else { return false }
-  var pos = fmt.firstEvent
-  while pos < start {
-    guard let event = fmt.event(prefix, at: pos) else { return false }
-    pos = event.payload.upperBound
-  }
   // Reserve the exact Event2 size before any TPM command.
-  let listBytes = fmt.digestListBytes
+  let listBytes = digestListBytes
   let recordSize = 12 + listBytes + label.utf8CodeUnitCount
   guard recordSize <= log.count - start, matchesBootPCR(&port, index: 10, expected: expected.before)
   else { return false }
@@ -174,7 +170,7 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
       }
       le(10, start)
       le(13, start + 4)
-      le(UInt32(fmt.banks.nonzeroBitCount), start + 8)
+      le(UInt32(banks.nonzeroBitCount), start + 8)
       var idx: UInt64 = 18
       var out = start + 12
       var seen: UInt32 = 0
@@ -186,7 +182,7 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
           UInt64(b.size) <= end - idx - 2
         else { return false }
         seen |= b.mask
-        if b.mask & fmt.banks != 0 {
+        if b.mask & banks != 0 {
           log[out] = UInt8(truncatingIfNeeded: id)
           log[out + 1] = UInt8(id >> 8)
           for i in 0..<b.size {
@@ -200,7 +196,7 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
         }
         idx += UInt64(b.size + 2)
       }
-      guard idx == end, seen & fmt.banks == fmt.banks,
+      guard idx == end, seen & banks == banks,
         matchesBootPCR(&port, index: 10, expected: expected.after)
       else { return false }
       le(UInt32(label.utf8CodeUnitCount), out)
@@ -212,4 +208,39 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
     guard validResponse(port, received: received) else { return false }
   }
   return false
+}
+
+/// Measure but do not authorize or enter a process. The caller must supply
+/// the exact immutable authorized image bounded by platform policy, a disjoint private event log with
+/// exclusive spare capacity, and serialized TPM access. Never retry after
+/// failure. The original log prefix and published end remain unchanged.
+///
+/// This compatibility form validates the complete mutable prefix on every
+/// call because the caller, not a composition artifact, owns the log memory.
+/// Production early-boot measurement uses `BootMeasurementLog`, whose
+/// ownership makes the one admission-time parse sufficient.
+@available(macOS 26, *)
+@unsafe public func measureEarlyProcess<P: TpmPort>(
+  _ image: UnsafeRawBufferPointer, expected: borrowing PCR10Expectation, port: inout P,
+  state: inout MeasurementLog,
+  log: UnsafeMutableRawBufferPointer, label: StaticString
+) -> Bool {
+  guard !state.stopped, state.used <= UInt64(log.count) else { return false }
+  let start = Int(state.used)
+  let prefix = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(log)[..<start])
+  guard let format = EventLogFormat(prefix) else {
+    state.stopped = true
+    return false
+  }
+  var pos = format.firstEvent
+  while pos < start {
+    guard let event = format.event(prefix, at: pos) else {
+      state.stopped = true
+      return false
+    }
+    pos = event.payload.upperBound
+  }
+  return measureEarlyProcessInValidatedLog(
+    image, expected: expected, port: &port, state: &state, log: log,
+    label: label, banks: format.banks, digestListBytes: format.digestListBytes)
 }

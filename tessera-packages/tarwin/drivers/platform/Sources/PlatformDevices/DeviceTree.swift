@@ -47,6 +47,11 @@ private struct RawNode {
   var powerDomainCells: UInt32?
   var interconnectCells: UInt32?
   var gpioCells: UInt32?
+  /// Raw `gpio-ranges` and `gpio-ranges-group-names` values. They are kept
+  /// apart from consumer reference properties because the GPIO controller,
+  /// not a consumer, owns this mapping evidence.
+  var gpioRangeProperty: [UInt8]?
+  var gpioRangeGroupNamesProperty: [UInt8]?
   /// The raw values of the properties that name power-plane services,
   /// pin-control states and lines. They are decoded only after the whole
   /// tree has been read, because what one entry means depends on the
@@ -265,6 +270,8 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "#power-domain-cells": nodes[current].powerDomainCells = cell()
       case "#interconnect-cells": nodes[current].interconnectCells = cell()
       case "#gpio-cells": nodes[current].gpioCells = cell()
+      case "gpio-ranges": nodes[current].gpioRangeProperty = value
+      case "gpio-ranges-group-names": nodes[current].gpioRangeGroupNamesProperty = value
       default:
         // At most `dependencies` entries of a phandle plus eight cells. The
         // property count is bounded too: a tree may not use a thousand
@@ -347,6 +354,94 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
   }
   func name(_ names: [String], _ position: Int) -> String? {
     position < names.count ? names[position] : nil
+  }
+
+  // A GPIO controller's `gpio-ranges` is mapping evidence owned by that
+  // controller. Decode it only after phandles are known. A malformed property
+  // is not partially usable ownership evidence: the controller is marked so
+  // acquisition fails closed rather than treating missing rows as direct wiring.
+  func gpioRangeStrings(_ value: [UInt8]) -> [String]? {
+    guard value.last == 0 else { return nil }
+    var out: [String] = []
+    for part in value.split(separator: 0, omittingEmptySubsequences: false).dropLast() {
+      if part.isEmpty {
+        out.append("")
+      } else if let text = firmwareText(part) {
+        out.append(text)
+      } else {
+        return nil
+      }
+      guard out.count <= PlatformLimits.dependencies else { return nil }
+    }
+    return out
+  }
+  var gpioRangesByNode: [Int: (ranges: [PlatformGpioRange], malformed: Bool)] = [:]
+  for (index, node) in nodes.enumerated() where node.gpioController {
+    guard let rawRanges = node.gpioRangeProperty else {
+      if node.gpioRangeGroupNamesProperty != nil { gpioRangesByNode[index] = ([], true) }
+      continue
+    }
+    var malformed = false
+    var words: [UInt32] = []
+    if let decoded = cells(rawRanges), !decoded.isEmpty, decoded.count % 4 == 0,
+      decoded.count / 4 <= PlatformLimits.dependencies
+    {
+      words = decoded
+    } else {
+      malformed = true
+    }
+    var names: [String]?
+    if !malformed, let rawNames = node.gpioRangeGroupNamesProperty {
+      if let decodedNames = gpioRangeStrings(rawNames), decodedNames.count == words.count / 4 {
+        names = decodedNames
+      } else {
+        malformed = true
+      }
+    }
+    var ranges: [PlatformGpioRange] = []
+    if !malformed {
+      for position in 0..<words.count / 4 {
+        let at = position * 4
+        let handle = words[at]
+        let gpioOffset = words[at + 1]
+        let pinOffset = words[at + 2]
+        let count = words[at + 3]
+        guard let target = nodeByHandle[handle] else {
+          malformed = true
+          break
+        }
+        if count == 0 {
+          guard pinOffset == 0, let group = names?[position], !group.isEmpty else {
+            malformed = true
+            break
+          }
+          ranges.append(
+            PlatformGpioRange(
+              pinControllerHandle: handle, pinControllerPath: nodes[target].path,
+              gpioOffset: gpioOffset, pinOffset: 0, count: 0, groupName: group))
+        } else {
+          // An empty string is the placeholder for a numerical range in a
+          // mixed group-name list; a real name on a numerical row is not
+          // alternative evidence to choose between.
+          if names?[position].isEmpty == false {
+            malformed = true
+            break
+          }
+          guard UInt64(gpioOffset) + UInt64(count) <= 0x1_0000_0000,
+            UInt64(pinOffset) + UInt64(count) <= 0x1_0000_0000
+          else {
+            malformed = true
+            break
+          }
+          ranges.append(
+            PlatformGpioRange(
+              pinControllerHandle: handle, pinControllerPath: nodes[target].path,
+              gpioOffset: gpioOffset, pinOffset: pinOffset, count: count))
+        }
+      }
+    }
+    if malformed { ranges = [] }
+    gpioRangesByNode[index] = (ranges, malformed)
   }
 
   // Interrupt nexus nodes (DTSpec 0.4 section 2.4.3). A map entry has a
@@ -717,6 +812,52 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       }
     }
 
+    // A SPI controller's `cs-gpios` is not a consumer dependency of the
+    // controller in the power-plane sense: it is chip-select wiring evidence
+    // whose entry position is the logical chip-select number. Decode it
+    // separately and fail closed on any truncation, unsupported GPIO width,
+    // unknown flag or duplicated line; the generic dependency pass above is
+    // intentionally not authority for this meaning.
+    var spiChipSelects: [PlatformSPIChipSelectGPIO] = []
+    var malformedSPIChipSelects = false
+    if node.isSPIBus, let rawSelects = node.referenceProperties["cs-gpios"] {
+      if let words = cells(rawSelects), !words.isEmpty {
+        var at = 0
+        var seenLines: Set<String> = []
+        while at < words.count, !malformedSPIChipSelects {
+          guard spiChipSelects.count <= Int(UInt16.max) else {
+            malformedSPIChipSelects = true
+            break
+          }
+          let handle = words[at]
+          at += 1
+          guard let target = gpioTargets[handle], at + target.cells <= words.count else {
+            malformedSPIChipSelects = true
+            break
+          }
+          let specifier = Array(words[at..<at + target.cells])
+          at += target.cells
+          guard target.cells == 2, specifier[1] & ~UInt32(1) == 0 else {
+            malformedSPIChipSelects = true
+            break
+          }
+          let controllerPath = nodes[target.index].path
+          let pin = specifier[0]
+          guard seenLines.insert("\(controllerPath)#\(pin)").inserted else {
+            malformedSPIChipSelects = true
+            break
+          }
+          spiChipSelects.append(
+            PlatformSPIChipSelectGPIO(
+              position: UInt16(spiChipSelects.count), gpioControllerPath: controllerPath,
+              pin: pin, activeLow: specifier[1] & 1 != 0))
+        }
+        if at != words.count { malformedSPIChipSelects = true }
+      } else {
+        malformedSPIChipSelects = true
+      }
+    }
+
     var properties: [String: PropertyValue] = [
       "dt.path": .string(node.path),
       "dt.compatible": node.compatible.count == 1
@@ -734,6 +875,12 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       parentPath: ancestor.map { nodes[$0].path }, path: node.path, resources: resources,
       identities: node.compatible)
     described.dependencies = dependencies
+    if let gpioRanges = gpioRangesByNode[index] {
+      described.gpioRanges = gpioRanges.ranges
+      described.hasMalformedGPIORanges = gpioRanges.malformed
+    }
+    described.spiChipSelectGPIOs = malformedSPIChipSelects ? [] : spiChipSelects
+    described.hasMalformedSPIChipSelectGPIOs = malformedSPIChipSelects
     if node.compatible.contains(PlatformHIDOverI2C.deviceTreeCompatible),
       let register = node.hidDescriptor, register <= 0xffff
     {

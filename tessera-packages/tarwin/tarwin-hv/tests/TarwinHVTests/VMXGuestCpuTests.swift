@@ -17,6 +17,8 @@ private final class Replay {
   var blocking: [UInt64] = []
   var hostEcx1: UInt32 = 1 << 5 | 1 << 26 | 1 << 0
   var failEntry = false
+  var vpidInvalidations: [VMXVpidInvalidationKind] = []
+  var failVpidInvalidation = false
 
   func stop(_ reason: UInt64, qualification: UInt64 = 0, length: UInt64 = 2) {
     fields[0x4402] = reason
@@ -65,6 +67,13 @@ private struct Processor: VMXProcessor {
   func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer? { nil }
   func isDevice(physical: UInt64, width: UInt64) -> Bool { physical >= 0xd000_0000 }
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool { false }
+  mutating func invalidateVPID(
+    _ kind: VMXVpidInvalidationKind, vpid: UInt16, linearAddress: UInt64
+  ) -> Bool {
+    guard !replay.failVpidInvalidation else { return false }
+    replay.vpidInvalidations.append(kind)
+    return true
+  }
 }
 
 private final class Guest {
@@ -76,7 +85,7 @@ private final class Guest {
   let storage: UnsafeMutablePointer<UInt64>
   let bitmaps: UnsafeMutableRawPointer
 
-  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil) throws {
+  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil, vpid: Bool = false) throws {
     processor = Processor(replay: replay)
     let all: UInt64 = 0xffff_ffff_0000_0000
     let controls = try #require(
@@ -97,7 +106,7 @@ private final class Guest {
         index: index, cpuCount: cpuCount, physicalBits: 40,
         cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18, eptPointer: 0x8000 | 0x1e,
         msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
-        hostTscHz: hostTscHz)
+        hostTscHz: hostTscHz, vpid: vpid)
       var cpu = try #require(
         VMXGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -787,4 +796,83 @@ private func longModeGuest() throws -> Guest {
     #expect(guest.replay.entries.last?.event == 1 << 31 | 3 << 8 | 13)
     #expect(guest.cpus[0].pc == pc)
   }
+}
+
+@Test func vmxVpidRunInstallsControlAndLeasesAStableIdentifier() throws {
+  let guest = try Guest(vpid: true)
+  var pool = try #require(VMXVpidPool(owner: 0))
+  let outcome = guest.cpus[0].run(
+    &guest.processor, bus: &guest.bus, slice: 1_000, vpidPool: &pool
+  ) { guest.effects.append($0) }
+  guard case .preempted = outcome else {
+    Issue.record("the first VPID run did not enter and reach the slice boundary")
+    return
+  }
+  #expect((guest.replay.fields[0x401e] ?? 0) >> 5 & 1 == 1)
+  let vpid = UInt16(truncatingIfNeeded: guest.replay.fields[0x0000] ?? 0)
+  #expect(vpid != 0)
+  #expect(guest.cpus[0].vpidIdentifier == vpid)
+  let generation = guest.cpus[0].vpidGeneration
+  _ = guest.cpus[0].run(
+    &guest.processor, bus: &guest.bus, slice: 1_000, vpidPool: &pool
+  ) { guest.effects.append($0) }
+  #expect(guest.cpus[0].vpidIdentifier == vpid)
+  #expect(guest.cpus[0].vpidGeneration == generation)
+  #expect(guest.cpus[0].vpidOwner == 0)
+  #expect(guest.replay.vpidInvalidations.isEmpty)
+
+  // Another CPU's pool may choose the same numeric identifier, but it is a
+  // different lease. Migration must therefore replace the ownership evidence
+  // rather than treating number+generation as a machine-wide token.
+  var foreign = try #require(VMXVpidPool(owner: 1))
+  _ = guest.cpus[0].run(
+    &guest.processor, bus: &guest.bus, slice: 1_000, vpidPool: &foreign
+  ) { guest.effects.append($0) }
+  #expect(guest.cpus[0].vpidOwner == 1)
+  _ = guest.cpus[0].run(
+    &guest.processor, bus: &guest.bus, slice: 1_000, vpidPool: &pool
+  ) { guest.effects.append($0) }
+  #expect(guest.cpus[0].vpidOwner == 0)
+  #expect(!guest.cpus[0].failed)
+}
+
+@Test func vmxVpidMachineRefusesTheNoPoolEntryPath() throws {
+  let guest = try Guest(vpid: true)
+  let outcome = guest.run()
+  guard case .failed = outcome else {
+    Issue.record("a VPID machine entered without its per-CPU allocator")
+    return
+  }
+  #expect(guest.replay.entries.isEmpty)
+  #expect(guest.cpus[0].failed)
+}
+
+@Test func vmxVpidPoolWrapInvalidatesBeforeIdentifierReuse() throws {
+  var pool = try #require(VMXVpidPool(limit: 2, owner: 0))
+  let first = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
+  #expect(first.vpid == 1 && first.generation == 1 && !first.flushedWrap)
+  // An arrival whose assignment is absent or foreign exhausts the tiny pool.
+  // The reuse is gated by all-context invalidation and then moves generation.
+  var invalidations = 0
+  let second = try #require(
+    pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) {
+      invalidations += 1
+      return true
+    })
+  #expect(second.vpid == 1 && second.generation == 2 && second.flushedWrap)
+  #expect(invalidations == 1)
+  // A same-generation lease is stable; a lease from the old generation is not.
+  #expect(pool.assign(current: 1, currentGeneration: 2, currentOwner: 0) { false } == second)
+  let replacement = try #require(pool.assign(current: 1, currentGeneration: 1, currentOwner: 0) { true })
+  #expect(replacement.generation == 3 && replacement.vpid != 0)
+}
+
+@Test func vmxVpidPoolFailedWrapInvalidationConsumesNoIdentifier() throws {
+  var pool = try #require(VMXVpidPool(limit: 2, owner: 0))
+  _ = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
+  #expect(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { false } == nil)
+  let generation = pool.generation
+  let retried = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
+  #expect(pool.generation == generation + 1)
+  #expect(retried.flushedWrap)
 }

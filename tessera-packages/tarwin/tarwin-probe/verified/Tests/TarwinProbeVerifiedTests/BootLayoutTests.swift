@@ -39,6 +39,7 @@ private func installBootLayout(
   verifier: UnsafeMutablePointer<BootVerifier>,
   backingStore: UnsafeMutablePointer<BootStore>,
   dispatcher: UnsafeMutablePointer<ProbeDispatcher>,
+  instructionMeters: UnsafeMutablePointer<ProbeInstructionMeters>,
   policy: ProbeKernelPolicy
 ) -> BootObjects? {
   guard let trainRegion = layout.trainStorage(in: storage) else { return nil }
@@ -50,6 +51,7 @@ private func installBootLayout(
     verifierAt: verifier,
     backingStoreAt: backingStore,
     dispatcherAt: dispatcher,
+    instructionMetersAt: instructionMeters,
     objects: UnsafePointer(fixture.objects), koids: UnsafePointer(fixture.koids),
     resources: UnsafePointer(fixture.resources), policy: policy,
     trust: { directory in
@@ -65,6 +67,7 @@ private final class BootObjectAllocations {
   let verifier = UnsafeMutablePointer<BootVerifier>.allocate(capacity: 1)
   let backingStore = UnsafeMutablePointer<BootStore>.allocate(capacity: 1)
   let dispatcher = UnsafeMutablePointer<ProbeDispatcher>.allocate(capacity: 1)
+  let instructionMeters = UnsafeMutablePointer<ProbeInstructionMeters>.allocate(capacity: 1)
 
   deinit {
     hookDirectory.deallocate()
@@ -73,9 +76,11 @@ private final class BootObjectAllocations {
     verifier.deallocate()
     backingStore.deallocate()
     dispatcher.deallocate()
+    instructionMeters.deallocate()
   }
 
   func deinitializeInstalled() {
+    instructionMeters.deinitialize(count: 1)
     dispatcher.deinitialize(count: 1)
     backingStore.deinitialize(count: 1)
     verifier.deinitialize(count: 1)
@@ -87,10 +92,10 @@ private final class BootObjectAllocations {
 
 @Test func verifiedBootLayoutDerivesSlotCapacityAndPlacesEveryBackingRegion() throws {
   let layout = try #require(BootLayout(
-    probeSlots: 2, maximumImageBytes: 8192, hookPointCapacity: 3, cpus: 2,
+    probeSlots: 2, maximumImageBytes: 8192, hookPointCapacity: 7, cpus: 2,
     revocationCapacity: 64, deviceSerialBytes: 4))
   #expect(layout.probeSlots == 2)
-  #expect(layout.hookPointCapacity == 3)
+  #expect(layout.hookPointCapacity == 7)
   #expect(layout.cpus == 2)
   #expect(layout.imageSlotBytes % 4096 == 0)
   #expect(UInt64(layout.imageSlotBytes) >= 8192 + ProbeDeviceSignatureLayout.bytes)
@@ -99,7 +104,8 @@ private final class BootObjectAllocations {
   #expect(layout.verificationOffset >= layout.probeLayout.totalBytes)
   #expect(layout.backingOffset >= layout.verificationOffset + layout.verificationLayout.totalBytes)
   #expect(layout.dispatcherOffset >= layout.backingOffset + layout.backingLayout.totalBytes)
-  #expect(layout.trainOffset >= layout.dispatcherOffset + layout.dispatcherLayout.totalBytes)
+  #expect(layout.meterOffset >= layout.dispatcherOffset + layout.dispatcherLayout.totalBytes)
+  #expect(layout.trainOffset >= layout.meterOffset + layout.meterLayout.totalBytes)
   #expect(layout.totalBytes >= layout.trainOffset + layout.trainLayout.totalBytes)
 
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 4096)
@@ -113,13 +119,18 @@ private final class BootObjectAllocations {
   #expect(layout.verificationStorage(in: storage)?.count == layout.verificationLayout.totalBytes)
   #expect(layout.backingStorage(in: storage)?.count == layout.backingLayout.totalBytes)
   #expect(layout.dispatcherStorage(in: storage)?.count == layout.dispatcherLayout.totalBytes)
+  #expect(layout.meterStorage(in: storage)?.count == layout.meterLayout.totalBytes)
   #expect(layout.trainStorage(in: storage)?.count == layout.trainLayout.totalBytes)
 
   #expect(BootLayout(
-    probeSlots: 0, maximumImageBytes: 8192, hookPointCapacity: 1, cpus: 1,
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 5, cpus: 1,
+    revocationCapacity: 64, deviceSerialBytes: 4) == nil)
+
+  #expect(BootLayout(
+    probeSlots: 0, maximumImageBytes: 8192, hookPointCapacity: 6, cpus: 1,
     revocationCapacity: 64, deviceSerialBytes: 4) == nil)
   #expect(BootLayout(
-    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 1, cpus: 1,
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 6, cpus: 1,
     revocationCapacity: 64, deviceSerialBytes: 21) == nil)
 }
 
@@ -127,7 +138,7 @@ private final class BootObjectAllocations {
   let kernel = try #require(ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: 8192))
   let trainWire = layoutTrainWire()
   let layout = try #require(BootLayout(
-    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 2, cpus: 2,
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 7, cpus: 2,
     revocationCapacity: trainWire.count, deviceSerialBytes: 1))
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 4096)
   defer { storage.deallocate() }
@@ -135,14 +146,22 @@ private final class BootObjectAllocations {
 
   // An object location inside backing storage is a composition error even
   // though it is naturally aligned. The whole install refuses before any of
-  // the six objects is initialized.
+  // the seven objects is initialized.
   let insideHook = storage.baseAddress!.assumingMemoryBound(to: ProbeHookDirectory.self)
   #expect(installBootLayout(
     layout, storage: storage, fixture: kernel,
     hookDirectory: insideHook, probeSpace: objects.probeSpace,
     revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
     backingStore: objects.backingStore, dispatcher: objects.dispatcher,
-    policy: kernel.policy) == nil)
+    instructionMeters: objects.instructionMeters, policy: kernel.policy) == nil)
+  let insideMeters = storage.baseAddress!.advanced(by: layout.meterOffset)
+    .assumingMemoryBound(to: ProbeInstructionMeters.self)
+  #expect(installBootLayout(
+    layout, storage: storage, fixture: kernel,
+    hookDirectory: objects.hookDirectory, probeSpace: objects.probeSpace,
+    revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
+    backingStore: objects.backingStore, dispatcher: objects.dispatcher,
+    instructionMeters: insideMeters, policy: kernel.policy) == nil)
 
   let wrongPolicy = ProbeKernelPolicy(
     architecture: kernel.policy.architecture, hardening: kernel.policy.hardening,
@@ -152,14 +171,14 @@ private final class BootObjectAllocations {
     hookDirectory: objects.hookDirectory, probeSpace: objects.probeSpace,
     revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
     backingStore: objects.backingStore, dispatcher: objects.dispatcher,
-    policy: wrongPolicy) == nil)
+    instructionMeters: objects.instructionMeters, policy: wrongPolicy) == nil)
 
   let installed = try #require(installBootLayout(
     layout, storage: storage, fixture: kernel,
     hookDirectory: objects.hookDirectory, probeSpace: objects.probeSpace,
     revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
     backingStore: objects.backingStore, dispatcher: objects.dispatcher,
-    policy: kernel.policy))
+    instructionMeters: objects.instructionMeters, policy: kernel.policy))
   defer { objects.deinitializeInstalled() }
   #expect(installed.probeSpace == objects.probeSpace)
   #expect(installed.integration() != nil)
@@ -178,7 +197,7 @@ private final class BootObjectAllocations {
     #expect(layout.trainLayout.installDeviceSerial(in: trainRegion, serial: serial))
   }
 
-  let image = try #require(canonicalProbeImage())
+  let image = try #require(canonicalProbeImage(hookIdentifier: installed.canonicalHooks.audit))
   let signed = try #require(keys.signedWire(image: image))
   let beforeTrain = signed.withUnsafeBytes {
     admitVerifiedProbeAttachWire(
@@ -201,8 +220,15 @@ private final class BootObjectAllocations {
     return
   }
   #expect(verifiedProbeImageMatchesAttachment(
-    admitted, hook: .audit, hookIdentifier: 5, mapCount: 0))
+    admitted, hook: .audit, hookIdentifier: installed.canonicalHooks.audit, mapCount: 0))
   #expect(objects.dispatcher.pointee.cpus == 2)
-  #expect(objects.hookDirectory.pointee.register(.tracepoint) == 1)
-  #expect(objects.hookDirectory.pointee.point(1) != nil)
+  #expect(objects.hookDirectory.pointee.hook(installed.canonicalHooks.audit) == .audit)
+  #expect(ProbeCanonicalHookSet.adopt(from: objects.hookDirectory.pointee) == installed.canonicalHooks)
+  #expect(!objects.instructionMeters.pointee.armed(cpus: 2))
+  #expect(installed.armInstructionMeters({ _ in true }) == .armed(newlyArmed: 2))
+  #expect(objects.instructionMeters.pointee.armed(cpus: 2))
+  let additionalTracepoint = objects.hookDirectory.pointee.register(.tracepoint)
+  #expect(additionalTracepoint == installed.canonicalHooks.audit + 1)
+  #expect(ProbeCanonicalHookSet.adopt(from: objects.hookDirectory.pointee) == installed.canonicalHooks)
+  #expect(objects.hookDirectory.pointee.point(installed.canonicalHooks.audit) != nil)
 }

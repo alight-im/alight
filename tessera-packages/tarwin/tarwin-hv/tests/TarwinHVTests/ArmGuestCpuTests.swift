@@ -1,3 +1,4 @@
+import KCore
 import Testing
 
 @testable import TarwinHV
@@ -29,6 +30,7 @@ private struct ReplayArmProcessor: ArmProcessor {
   var recordAddress: UInt64 = 0
   var entries = 0
   var forcedResults: [ArmEntryResult] = []
+  var vmidInvalidations = 0
 
   mutating func read(_ field: UInt32) -> UInt64 { fields[field] ?? 0 }
 
@@ -69,6 +71,10 @@ private struct ReplayArmProcessor: ArmProcessor {
   }
 
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool { false }
+
+  mutating func invalidateVMIDTranslations() {
+    vmidInvalidations += 1
+  }
 }
 
 private func oneCpuGic() -> VGicv3 {
@@ -112,7 +118,7 @@ private final class ArmFixture {
   var processor: ReplayArmProcessor
   var gic: VGicv3
 
-  init(traps: [ArmTrap], deviceBase: UInt64 = .max, stealRecord: UInt64 = 0) {
+  init(traps: [ArmTrap], deviceBase: UInt64 = .max, stealRecord: UInt64 = 0, vmid: Bool = false) {
     registers = UnsafeMutablePointer<UInt64>.allocate(capacity: ArmGuestCpu.registerWords)
     sp = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
     record = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 64)
@@ -122,7 +128,7 @@ private final class ArmFixture {
     let configuration = ArmGuestConfiguration(
       index: 0, cpuCount: 1, physicalBits: 40, listRegisterCount: 4,
       counterHz: 24_000_000, counterOffset: 0, clockOrigin: 0,
-      stealTimeRecord: stealRecord)
+      stealTimeRecord: stealRecord, vmid: vmid)
     cpu = ArmGuestCpu(configuration: configuration, registers: registers, spEL1: sp)!
     processor = ReplayArmProcessor(
       traps: traps, deviceBase: deviceBase, record: record, recordAddress: stealRecord)
@@ -137,10 +143,10 @@ private final class ArmFixture {
 }
 
 private func armMachine(
-  traps: [ArmTrap], deviceBase: UInt64 = .max, stealRecord: UInt64 = 0,
+  traps: [ArmTrap], deviceBase: UInt64 = .max, stealRecord: UInt64 = 0, vmid: Bool = false,
   body: (ArmFixture) -> Void
 ) {
-  body(ArmFixture(traps: traps, deviceBase: deviceBase, stealRecord: stealRecord))
+  body(ArmFixture(traps: traps, deviceBase: deviceBase, stealRecord: stealRecord, vmid: vmid))
 }
 
 @Test func armHypercallsKernelHandledThenWaitUsesExactCompletionShape() {
@@ -365,5 +371,62 @@ private func armMachine(
     #expect(fixture.processor.entries == 513)
     #expect(fixture.cpu.pc == 2_048)
     #expect(fixture.cpu.completion.owed)
+  }
+}
+
+@Test func armVmidRunLeasesMachineContextAndPreservesItAcrossMigration() throws {
+  let machine = try #require(VmidMachine(cpus: 2, wideVMIDs: false, leases: 1))
+  armMachine(traps: [], vmid: true) { fixture in
+    fixture.processor.forcedResults = [.hostInterrupt, .hostInterrupt, .hostInterrupt]
+    let first = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vmidLease: machine.leases[0], allocator: machine.allocator.pointee, cpu: 0, pause: {}
+    ) { _ in }
+    guard case .preempted = first else {
+      Issue.record("the first VMID run did not enter and reach a host interrupt")
+      return
+    }
+    let vmid = fixture.processor.fields[ArmEL2Field.vmid] ?? 0
+    #expect(vmid != 0)
+    #expect(fixture.processor.vmidInvalidations == 0)
+
+    _ = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vmidLease: machine.leases[0], allocator: machine.allocator.pointee, cpu: 1, pause: {}
+    ) { _ in }
+    #expect(fixture.processor.fields[ArmEL2Field.vmid] == vmid)
+    #expect(machine.leases[0].assigned()?.vmid == UInt16(truncatingIfNeeded: vmid))
+    #expect(fixture.processor.entries == 2)
+  }
+}
+
+@Test func armVmidMachineRefusesEntryWithoutAllocatorAndFlushesGenerationWrap() throws {
+  armMachine(traps: [], vmid: true) { fixture in
+    let outcome = fixture.cpu.run(&fixture.processor, controller: &fixture.gic, slice: 100) { _ in }
+    guard case .failed = outcome else {
+      Issue.record("a VMID machine entered without generation evidence")
+      return
+    }
+    #expect(fixture.processor.entries == 0 && fixture.cpu.failed)
+  }
+
+  let machine = try #require(VmidMachine(cpus: 1, wideVMIDs: false, leases: 256))
+  _ = machine.assign(0, on: 0)
+  for lease in 1..<255 { _ = machine.assign(lease, on: 0) }
+  _ = machine.assign(0, on: 0)
+  armMachine(traps: [], vmid: true) { fixture in
+    fixture.processor.forcedResults = [.hostInterrupt]
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vmidLease: machine.leases[255], allocator: machine.allocator.pointee, cpu: 0, pause: {}
+    ) { _ in }
+    guard case .preempted = outcome else {
+      Issue.record("the generation-wrap VMID run did not enter")
+      return
+    }
+    #expect(machine.allocator.pointee.currentGeneration() == 2)
+    #expect(fixture.processor.vmidInvalidations == 1)
+    #expect((fixture.processor.fields[ArmEL2Field.vmid] ?? 0) != 0)
+    #expect(fixture.processor.entries == 1)
   }
 }

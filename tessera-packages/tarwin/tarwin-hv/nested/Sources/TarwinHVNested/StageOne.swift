@@ -8,7 +8,7 @@
 /// - bit 17: aarch64 dirty-bit management, x64 CR0.WP, rv64 SUM
 /// - bit 18: aarch64 WXN, x64 NXE, rv64 Zicfiss shadow-stack memory
 /// - bit 19: aarch64 FEAT_LPA2 output addresses, x64 SMEP, rv64 Svnapot
-/// - bit 20: x64 SMAP, rv64 Svpbmt, otherwise reserved-zero
+/// - bit 20: aarch64 FEAT_BTI guarded pages, x64 SMAP, rv64 Svpbmt
 /// - bit 21: x64 CR4.PKE user protection keys, rv64 Svrsw60t59b
 /// - bits 21...28: aarch64 translation-granule shift (12 or 14)
 ///
@@ -41,6 +41,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       if configuration.dirtyBitManagement { value |= 1 << 17 }
       if configuration.writeExecuteNever { value |= 1 << 18 }
       if configuration.largePhysicalAddresses { value |= 1 << 19 }
+      if configuration.guardedPages { value |= 1 << 20 }
       value |= UInt64(configuration.granuleShift) << 21
       return value
     case .x64(let configuration, _):
@@ -102,17 +103,18 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     let flag = { (bit: UInt64) in packedConfiguration & (1 << bit) != 0 }
     switch mode {
     case 1:
-      // Bit 19 is aarch64's FEAT_LPA2 evidence. Bit 20 remains reserved and
-      // the granule shift alone owns bits 21...28; silently ignoring either
-      // reserved bit would admit malformed control that no architectural
-      // configuration encodes.
-      let armNamedBits = (UInt64(1) << 20) - 1 | UInt64(0xff) << 21
+      // Bit 19 is aarch64's FEAT_LPA2 evidence and bit 20 its FEAT_BTI
+      // guarded-page evidence. The granule shift alone owns bits 21...28;
+      // silently ignoring either remaining reserved bit would admit malformed
+      // control that no architectural configuration encodes.
+      let armNamedBits = (UInt64(1) << 21) - 1 | UInt64(0xff) << 21
       guard packedConfiguration & ~armNamedBits == 0 else { return nil }
       let configuration = ArmStageOneConfiguration(
         virtualBits: first, physicalBits: physical,
         granuleShift: UInt8(truncatingIfNeeded: packedConfiguration >> 21),
         accessFlagUpdate: flag(16), dirtyBitManagement: flag(17),
-        writeExecuteNever: flag(18), largePhysicalAddresses: flag(19))
+        writeExecuteNever: flag(18), largePhysicalAddresses: flag(19),
+        guardedPages: flag(20))
       guard configuration.valid,
         rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
       else { return nil }

@@ -444,35 +444,85 @@ struct PinctrlSinglePins: Sendable {
 
   mutating func select(state: Int, replacing: Int?) throws(DriverError) {
     let wanted = try index(state)
-    let leaving = try replacing.map { old throws(DriverError) in try index(old) }
-    if let leaving, !states[leaving].selected {
-      throw .invalidRequest("state \(leaving) to replace is not selected")
-    }
+    // The singular family operation has always been idempotent when its one
+    // state is already selected. Keep that meaning while the batched
+    // operation validates that a caller's replacement evidence is complete.
     guard !states[wanted].selected else { return }
-    for setting in states[wanted].settings {
-      if let holder = holders[setting.pin], holder != leaving {
-        counters.refusedSelections += 1
-        if holder == Self.gpioHolder {
-          throw .invalidRequest("pin \(setting.pin) is held for GPIO")
+    try select(states: [state], replacing: replacing.map { [$0] } ?? [])
+  }
+
+  /// Selects a simultaneous set of states as one ownership transition.
+  /// Conflicting ownership is decided for the union of their pins before any
+  /// register is read or written. The target states themselves may not share
+  /// a pin: the family has one owner per pin, so such firmware cannot be
+  /// represented by composing two independent selections.
+  mutating func select(states wantedList: [Int], replacing leavingList: [Int]) throws(DriverError) {
+    var wanted: [Int] = []
+    var wantedSet = Set<Int>()
+    for state in wantedList {
+      let index = try index(state)
+      guard wantedSet.insert(index).inserted else {
+        throw .invalidRequest("pin-control state \(index) is repeated")
+      }
+      wanted.append(index)
+    }
+    var leaving: [Int] = []
+    var leavingSet = Set<Int>()
+    for state in leavingList {
+      let index = try index(state)
+      guard leavingSet.insert(index).inserted else {
+        throw .invalidRequest("pin-control state \(index) to replace is repeated")
+      }
+      leaving.append(index)
+    }
+    guard wantedSet != leavingSet else { return }
+    for state in leaving where !states[state].selected {
+      throw .invalidRequest("state \(state) to replace is not selected")
+    }
+    for state in wanted where states[state].selected && !leavingSet.contains(state) {
+      throw .invalidRequest("state \(state) is selected outside the replacement set")
+    }
+
+    var targetByPin: [Int: Int] = [:]
+    targetByPin.reserveCapacity(wanted.reduce(0) { $0 + states[$1].pins.count })
+    for state in wanted {
+      for pin in states[state].pins {
+        guard targetByPin[pin] == nil else {
+          throw .invalidRequest("two target pin-control states use pin \(pin)")
         }
-        throw .invalidRequest("pin \(setting.pin) is held by state \(holder)")
+        targetByPin[pin] = state
       }
     }
-    let encoding = states[wanted].encoding
-    let configuration = states[wanted].configuration
-    for setting in states[wanted].settings {
-      var value = try read(setting.register) & ~setting.mask | setting.value
-      value = try Self.configured(value, configuration, encoding)
-      try write(setting.register, value)
+    for pin in targetByPin.keys {
+      if let holder = holders[pin], !leavingSet.contains(holder) {
+        counters.refusedSelections += 1
+        if holder == Self.gpioHolder {
+          throw .invalidRequest("pin \(pin) is held for GPIO")
+        }
+        throw .invalidRequest("pin \(pin) is held by state \(holder)")
+      }
     }
-    for pin in states[wanted].pins { holders[pin] = wanted }
-    states[wanted].selected = true
-    counters.selections += 1
-    if let leaving {
-      // The pins only the old state had are let go.
-      states[leaving].selected = false
+
+    for state in wanted where !states[state].selected {
+      let encoding = states[state].encoding
+      let configuration = states[state].configuration
+      for setting in states[state].settings {
+        var value = try read(setting.register) & ~setting.mask | setting.value
+        value = try Self.configured(value, configuration, encoding)
+        try write(setting.register, value)
+      }
+    }
+    for state in wanted where !states[state].selected {
+      for pin in states[state].pins { holders[pin] = state }
+      states[state].selected = true
+      counters.selections += 1
+    }
+    for state in leaving where !wantedSet.contains(state) {
+      // The pins only the old position had are let go. Pins a kept target
+      // state also owns have already changed owner above and are not parked.
+      states[state].selected = false
       counters.releases += 1
-      for setting in states[leaving].settings where holders[setting.pin] == leaving {
+      for setting in states[state].settings where holders[setting.pin] == state {
         holders[setting.pin] = nil
         try park(setting)
       }

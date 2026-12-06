@@ -1,6 +1,7 @@
 import GPIOBus
 import PlatformGPIO
 @testable import PlatformDevices
+import PlatformServices
 import TarwinDeviceKit
 import XCTest
 
@@ -25,9 +26,11 @@ private struct TestGPIOController: GPIOController {
 }
 
 private final class RecordingGPIOController: GPIOController, @unchecked Sendable {
-  let lineCount = 32
+  let lineCount: Int
   var configured: [Int] = []
   var written: [(line: Int, high: Bool)] = []
+
+  init(lineCount: Int = 32) { self.lineCount = lineCount }
 
   func configure(line: Int, _ direction: GPIODirection) -> Result<Void, DriverError> {
     configured.append(line)
@@ -44,6 +47,32 @@ private final class RecordingGPIOController: GPIOController, @unchecked Sendable
     .failure(.unsupported("test controller"))
   }
   func releaseInterrupt(line: Int) -> Result<Void, DriverError> { .success(()) }
+}
+
+private final class RecordingPinGPIOController: PinGPIOController, @unchecked Sendable {
+  var requested: [Int] = []
+  var released: [Int] = []
+  var held: Set<Int> = []
+  var requestError: DriverError?
+  var releaseError: DriverError?
+
+  func requestGPIO(pin: Int) -> Result<Void, DriverError> {
+    if let requestError { return .failure(requestError) }
+    guard held.insert(pin).inserted else {
+      return .failure(.invalidRequest("pin already held"))
+    }
+    requested.append(pin)
+    return .success(())
+  }
+
+  func releaseGPIO(pin: Int) -> Result<Void, DriverError> {
+    if let releaseError { return .failure(releaseError) }
+    guard held.remove(pin) != nil else {
+      return .failure(.invalidRequest("pin is not held"))
+    }
+    released.append(pin)
+    return .success(())
+  }
 }
 
 /// The registry-composed view of GPIO lines: device-tree interrupt cells
@@ -262,6 +291,39 @@ final class PlatformGPIORegistryTests: XCTestCase {
       resources: I2CDescriptionTests.gpio("\\_SB.GONE", pins: [1], flags: 0, connection: 1))
     let missingConsumer = try XCTUnwrap(missingIDs["\\_SB_.DEV0"])
     XCTAssertEqual(missing.lines(of: missingConsumer), .failure(.unknownController("\\_SB_.GONE")))
+  }
+
+  func testNumericalGPIORangeResolvesPinMuxAndScopedLineOwnsThePin() throws {
+    var gpio = controller("gpio@0", phandle: 5)
+    gpio.properties.append(("gpio-ranges", TreeNode.cells([9, 4, 12, 3])))
+    let pins = TreeNode(
+      name: "pins@0",
+      properties: [
+        ("compatible", TreeNode.strings(["pinctrl-single"])),
+        ("phandle", TreeNode.cells([9])),
+      ])
+    let (_, registry, ids) = try inventoryAndRegistry(children: [gpio, pins])
+    let gpioNode = try XCTUnwrap(ids["/gpio@0"])
+
+    let mux = try registry.pinMux(forLine: 5, on: gpioNode).get()
+    XCTAssertEqual(mux.pinControllerPath, "/pins@0")
+    XCTAssertEqual(mux.pin, 13)
+    XCTAssertEqual(registry.pinMux(forLine: 7, on: gpioNode), .failure(.noPinMux(line: 7)))
+
+    let gpioController = RecordingGPIOController()
+    let pinController = RecordingPinGPIOController()
+    let line = try registry.scopedLine(
+      for: mux, controller: gpioController, pinController: pinController
+    ).get()
+    XCTAssertEqual(pinController.requested, [13])
+    XCTAssertEqual(line.line, 5)
+    try line.write(high: true).get()
+    XCTAssertEqual(gpioController.written.map(\.line), [5])
+    try line.releasePinMux().get()
+    XCTAssertEqual(pinController.released, [13])
+    guard case .failure(.invalidRequest) = line.write(high: false) else {
+      return XCTFail("a line remained usable after its pin mux lease")
+    }
   }
 
   func testUnknownFirmwareControllerAndMissingPinAreRefused() throws {

@@ -39,8 +39,18 @@ enum PinControlGPIO {
     The pin-to-range relation is inverted once when the controller starts. A request is then an indexed lookup plus one read and one write of the pin's register or bit field; it never scans states or range history. The scale tests compare that exact register-access cost on small and sixty-thousand-pin controllers. Behavioral tests cover firmware-order overlap, duplicate requests, state conflicts, atomic write-nothing refusal, bit-per-mux packing, parking and invalid range diagnostics.
     """#)
 
+    DocText("Positions and manager leases").docHeading(1).tocID("positions-leases")
+
     DocText(#"""
-    The remaining composition gap is explicit: the DeviceKit manager runtime does not yet consume standard `gpio-ranges`, request the pin before issuing a scoped GPIO line and release it when the consumer assignment ends. The implemented surface is therefore the hardware driver's exact mux/ownership primitive, not proof of end-to-end manager integration or physical-pin behavior.
+    A device tree `pinctrl-N` property is a position, not one state. It may name several state nodes below the same pin controller, and those states are simultaneous. The pin-control family therefore exposes batched ownership: the target list and complete replacement list are validated together, overlapping target states and unselected replacement states are refused before the first hardware-visible write or platform command, and pins shared by the old and new positions never pass through an unowned or parked interval.
+    """#)
+
+    DocText(#"""
+    The platform registry composes that primitive into a consumer lease. It resolves every firmware phandle through the controller implementation before the lease exists, preserves positions which have no state on this controller as explicit release evidence, and selects either a numbered position or an exact `pinctrl-names` entry. A missing or ambiguous name is never resolved by guessing from order. Closing the lease releases the complete selected position and remains open when hardware reports failure; dropping an unclosed lease performs only a best-effort release because destruction cannot report that failure.
+    """#)
+
+    DocText(#"""
+    The platform registry now exposes the standard `gpio-ranges` composition primitive: a scoped GPIO line can first acquire the package pin named by firmware's range mapping, and malformed range evidence fails closed instead of treating the GPIO line number as physical-pin evidence. DeviceKit runtime adoption of that primitive, physical-board behavior and vendor-specific pin-control interrupt wake masks remain outside this page's behavioral evidence; none is implied by the generic ownership contract.
     """#)
   }
 }

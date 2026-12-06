@@ -27,6 +27,10 @@ public enum ArmEL2Field {
   /// One bit per list register in the architecture's empty-LR status. Bit
   /// zero is list register zero. A set bit means the register may be written.
   public static let emptyListRegisters: UInt32 = 10
+  /// The VMID portion of VTTBR_EL2 installed for the next entry. The stage-two
+  /// root portion remains machine composition; this field is the exact
+  /// translation-context identity leased through `ArmVmidAllocator`.
+  public static let vmid: UInt32 = 11
 
   /// The virtual list-register bank. Valid indices are zero through fifteen;
   /// a machine with fewer list registers never names the upper ones because
@@ -79,6 +83,13 @@ public protocol ArmProcessor {
   /// A stage-two violation on mapped memory the kernel can satisfy itself
   /// (a write-tracked page). True when the access may simply be retried.
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool
+  /// Drop every guest-translation cache line on this logical CPU that could
+  /// survive VMID reuse, with the architecture-required barriers complete
+  /// before returning. This operation has no failure result: a machine whose
+  /// EL2 port cannot perform the architectural invalidation must not configure
+  /// VMIDs, because kcore's allocator consumes the flush obligation when it is
+  /// reported and a false failure cannot be rolled back safely.
+  mutating func invalidateVMIDTranslations()
 }
 
 /// Immutable machine facts of one aarch64 virtual CPU.
@@ -104,11 +115,16 @@ public struct ArmGuestConfiguration: Sendable {
   public var stealTimeRecord: UInt64
   /// The instruction-set groups the machine was created with.
   public var features: ArmGuestFeatures
+  /// True when stage-two translations are tagged with VMIDs. Entry is then
+  /// possible only through the allocator-taking `run` overload; the older
+  /// overload fails closed rather than inventing a machine-wide translation
+  /// context or reusing one without generation evidence.
+  public var vmid: Bool
 
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, listRegisterCount: Int,
     counterHz: UInt64, counterOffset: UInt64, clockOrigin: UInt64,
-    stealTimeRecord: UInt64 = 0, features: ArmGuestFeatures = .all
+    stealTimeRecord: UInt64 = 0, features: ArmGuestFeatures = .all, vmid: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -119,6 +135,7 @@ public struct ArmGuestConfiguration: Sendable {
     self.clockOrigin = clockOrigin
     self.stealTimeRecord = stealTimeRecord
     self.features = features
+    self.vmid = vmid
   }
 }
 
@@ -493,7 +510,39 @@ public struct ArmGuestCpu {
   /// Run the guest until an exit is owed to the VMM, the host needs the CPU,
   /// or `slice` physical-counter ticks have passed. The caller armed the run
   /// (`VirtualCpuState.begin`) and passes the machine's serialized vGIC.
+  ///
+  /// On a VMID machine this no-allocator form cannot prove which translation
+  /// context hardware will install, so it fails closed before entry.
   public mutating func run<P: ArmProcessor>(
+    _ p: inout P, controller: inout VGicv3, slice: UInt64,
+    effect: (ArmGuestEffect) -> Void
+  ) -> ArmRunOutcome {
+    guard !configuration.vmid else {
+      failed = true
+      return .failed
+    }
+    return runAssigned(&p, controller: &controller, slice: slice, effect: effect)
+  }
+
+  /// Run after leasing the machine-wide VMID on the logical CPU executing
+  /// this call. `lease` belongs to the whole virtual machine, not this vCPU:
+  /// migration within a live allocator generation intentionally preserves the
+  /// identifier. When the allocator reports a new-generation local obligation,
+  /// the processor invalidation completes before the VMID field is written and
+  /// before any entry.
+  public mutating func run<P: ArmProcessor>(
+    _ p: inout P, controller: inout VGicv3, slice: UInt64,
+    vmidLease: borrowing ArmVmidLease, allocator: borrowing ArmVmidAllocator,
+    cpu: Int, pause: () -> Void,
+    effect: (ArmGuestEffect) -> Void
+  ) -> ArmRunOutcome {
+    let assignment = allocator.assign(vmidLease, cpu: cpu, pause: pause)
+    if assignment.flushLocal { p.invalidateVMIDTranslations() }
+    p.write(ArmEL2Field.vmid, UInt64(assignment.vmid))
+    return runAssigned(&p, controller: &controller, slice: slice, effect: effect)
+  }
+
+  private mutating func runAssigned<P: ArmProcessor>(
     _ p: inout P, controller: inout VGicv3, slice: UInt64,
     effect: (ArmGuestEffect) -> Void
   ) -> ArmRunOutcome {

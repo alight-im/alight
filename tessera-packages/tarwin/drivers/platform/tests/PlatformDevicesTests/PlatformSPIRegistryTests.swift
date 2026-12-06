@@ -215,3 +215,127 @@ final class PlatformSPIRegistryTests: XCTestCase {
     XCTAssertEqual(treeRegistry.devices(of: flash), .failure(.unknownController("/spi@0")))
   }
 }
+
+/// Device-tree `cs-gpios` decoding as exact chip-select wiring evidence:
+/// entry order is the logical select number, polarity is not re-inverted,
+/// malformed bytes make every answer fail closed.
+final class PlatformSPIGPIOChipSelectTests: XCTestCase {
+  private func stable(_ path: [UInt8]) -> StableNodeID? {
+    var high: UInt64 = 0xcbf2_9ce4_8422_2325
+    var low: UInt64 = 0x9e37_79b9_7f4a_7c15
+    for byte in path {
+      high = (high ^ UInt64(byte)) &* 0x100_0000_01b3
+      low = (low &+ UInt64(byte)) &* 0xff51_afd7_ed55_8ccd
+      low ^= low >> 29
+    }
+    return StableNodeID(high: high, low: low)
+  }
+
+  private func board(
+    csGPIOs: [UInt32], gpioCells: UInt32 = 2, gpioCompatible: Bool = true
+  ) -> TreeNode {
+    var gpioProperties: [(String, [UInt8])] = [
+      ("phandle", TreeNode.cells([5])), ("gpio-controller", []),
+      ("#gpio-cells", TreeNode.cells([gpioCells])),
+    ]
+    if gpioCompatible {
+      gpioProperties.insert(("compatible", TreeNode.strings(["acme,gpio"])), at: 0)
+    }
+    return TreeNode(
+      name: "", properties: [("compatible", TreeNode.strings(["acme,board"]))],
+      children: [
+        TreeNode(name: "gpio@0", properties: gpioProperties),
+        TreeNode(
+          name: "spi@0",
+          properties: [
+            ("compatible", TreeNode.strings(["acme,spi"])),
+            ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([0])),
+            ("cs-gpios", TreeNode.cells(csGPIOs)),
+          ]),
+      ])
+  }
+
+  private func inventoryAndRegistry(
+    _ board: TreeNode
+  ) throws -> (PlatformInventory, PlatformSPIRegistry, [String: UInt64]) {
+    let inventory = try platformInventory(.deviceTree(board.flattened())).get()
+    let records = try inventory.nodes.enumerated().map { index, node in
+      PlatformRegistryRecord(
+        id: UInt64(index + 1), stable: try XCTUnwrap(stable(node.busPath)), wiredInterrupts: 0)
+    }
+    let binding = inventory.bind(records, stableIdentity: stable)
+    XCTAssertTrue(binding.contradicted.isEmpty)
+    var ids: [String: UInt64] = [:]
+    for (id, node) in binding.nodes { ids[node.path] = id }
+    return (inventory, PlatformSPIRegistry(binding: binding), ids)
+  }
+
+  func testValidSelectsKeepFirmwarePositionPolarityPinAndControllerIdentity() throws {
+    let (inventory, registry, ids) = try inventoryAndRegistry(
+      board(csGPIOs: [5, 4, 1, 5, 7, 0]))
+    let spiPath = "/spi@0"
+    let spiNode = try XCTUnwrap(inventory.nodes.first { $0.path == spiPath })
+    XCTAssertEqual(
+      spiNode.spiChipSelectGPIOs,
+      [
+        PlatformSPIChipSelectGPIO(position: 0, gpioControllerPath: "/gpio@0", pin: 4, activeLow: true),
+        PlatformSPIChipSelectGPIO(position: 1, gpioControllerPath: "/gpio@0", pin: 7, activeLow: false),
+      ])
+    XCTAssertFalse(spiNode.hasMalformedSPIChipSelectGPIOs)
+    let assignments = try registry.chipSelectAssignments(of: try XCTUnwrap(ids[spiPath])).get()
+    XCTAssertEqual(assignments.count, 2)
+    XCTAssertEqual(assignments[0].chipSelect, 0)
+    XCTAssertEqual(assignments[0].pin, 4)
+    XCTAssertTrue(assignments[0].activeLow)
+    XCTAssertEqual(assignments[1].chipSelect, 1)
+    XCTAssertEqual(assignments[1].pin, 7)
+    XCTAssertFalse(assignments[1].activeLow)
+    XCTAssertEqual(assignments[0].gpioControllerNode, try XCTUnwrap(ids["/gpio@0"]))
+  }
+
+  func testMalformedWidthsFlagsTruncationAndDuplicatesFailClosed() throws {
+    let malformed: [[UInt32]] = [
+      [5, 4, 2],              // unsupported GPIO flag bits
+      [5, 4, 1, 5],           // trailing truncated handle
+      [5, 4, 1, 5, 4, 0],     // same line asserted for two positions
+      [5, 4],                 // two-cell target reference is incomplete
+    ]
+    for evidence in malformed {
+      let (inventory, registry, ids) = try inventoryAndRegistry(board(csGPIOs: evidence))
+      let spiNode = try XCTUnwrap(inventory.nodes.first { $0.path == "/spi@0" })
+      XCTAssertTrue(spiNode.hasMalformedSPIChipSelectGPIOs)
+      XCTAssertTrue(spiNode.spiChipSelectGPIOs.isEmpty)
+      XCTAssertEqual(
+        registry.chipSelectAssignments(of: try XCTUnwrap(ids["/spi@0"])),
+        .failure(.malformedEvidence))
+    }
+
+    let (wideInventory, _, _) = try inventoryAndRegistry(
+      board(csGPIOs: [5, 4, 1, 0], gpioCells: 3))
+    let wide = try XCTUnwrap(wideInventory.nodes.first { $0.path == "/spi@0" })
+    XCTAssertTrue(wide.hasMalformedSPIChipSelectGPIOs)
+  }
+
+  func testUnknownAndUnregisteredGPIOControllersAreRefusedExplicitly() throws {
+    let missing = TreeNode(
+      name: "", properties: [("compatible", TreeNode.strings(["acme,board"]))],
+      children: [
+        TreeNode(
+          name: "spi@0",
+          properties: [
+            ("compatible", TreeNode.strings(["acme,spi"])),
+            ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([0])),
+            ("cs-gpios", TreeNode.cells([5, 4, 1])),
+          ])
+      ])
+    let (inventory, _, _) = try inventoryAndRegistry(missing)
+    let malformed = try XCTUnwrap(inventory.nodes.first { $0.path == "/spi@0" })
+    XCTAssertTrue(malformed.hasMalformedSPIChipSelectGPIOs)
+
+    let (_, registry, ids) = try inventoryAndRegistry(
+      board(csGPIOs: [5, 4, 1], gpioCompatible: false))
+    XCTAssertEqual(
+      registry.chipSelectAssignments(of: try XCTUnwrap(ids["/spi@0"])),
+      .failure(.unknownGPIOController("/gpio@0")))
+  }
+}

@@ -1,4 +1,22 @@
+import TarwinMM
+
 public enum ExtentPhase { case empty, mapped, detached, invalidated, quarantinedMapped }
+
+/// Progress of one asynchronous backing-extent retirement.
+public enum GuestExtentRetireProgress: Equatable, Sendable {
+  /// Detach and every required CPU invalidation completed; the pin has been released.
+  case complete
+  /// A shootdown ticket is in flight. Poll `retireAsync` again; the backing remains quarantined.
+  case pending
+  /// The shared shootdown coordinator is busy with another interval.
+  case busy
+  /// The extent or shootdown arguments are malformed.
+  case invalid
+  /// Architecture detachment/invalidation failed or completion evidence was lost.
+  /// The backing remains quarantined; only a retry whose evidence is exact may continue.
+  case failed
+}
+
 public struct GuestExtent {
   public internal(set) var phase: ExtentPhase = .empty
   public internal(set) var start: UInt64 = 0
@@ -6,6 +24,10 @@ public struct GuestExtent {
   public internal(set) var pin: UInt64 = 0
   public private(set) var guestPermissions: UInt64 = 0
   public private(set) var writeTrapped = false
+  /// Odd tarwin-mm shootdown ticket whose completion this extent awaits, or
+  /// zero when no asynchronous shootdown is in flight. Tickets are odd and
+  /// nonzero by coordinator construction.
+  public private(set) var shootdownTicket: UInt64 = 0
 
   public init() {}
 
@@ -54,6 +76,69 @@ public struct GuestExtent {
     phase = .mapped
     writeTrapped = enabled
     return true
+  }
+
+  /// Asynchronous retirement over tarwin-mm's ticketed all-CPU shootdown.
+  /// `detach` runs only for a still-published mapping; `begin` and
+  /// `completion` are the exact residency-targeted operations of the machine's
+  /// `MemoryTranslationRevocation` composition. A pending ticket is stored in
+  /// the extent itself, so a later poll cannot accidentally retire against a
+  /// different shootdown or re-detach the interval. Backing is unpinned only
+  /// after the coordinator reports completion of that same ticket.
+  ///
+  /// The caller holds the VM address-space writer lock and keeps every walker
+  /// stopped or serialized exactly as for `retire`. CPU-residency narrowing is
+  /// inside the supplied closures; this lifecycle never treats IPI delivery as
+  /// invalidation completion.
+  public mutating func retireAsync(
+    detach: (UInt64, UInt64) -> Bool,
+    begin: (UInt64, UInt64) -> TranslationShootdownStart,
+    completion: () -> TranslationShootdownCompletion,
+    unpin: (UInt64) -> Void
+  ) -> GuestExtentRetireProgress {
+    if phase == .empty { return .invalid }
+    if phase == .mapped || phase == .quarantinedMapped {
+      guard detach(start, size) else { return .failed }
+      phase = .detached
+    }
+    if phase == .detached {
+      if shootdownTicket == 0 {
+        switch begin(start, size) {
+        case .complete:
+          phase = .invalidated
+        case .pending(let ticket):
+          shootdownTicket = ticket
+          return .pending
+        case .busy:
+          return .busy
+        case .invalid:
+          return .invalid
+        case .failed:
+          return .failed
+        }
+      } else {
+        switch completion() {
+        case .complete(let ticket) where ticket == shootdownTicket:
+          shootdownTicket = 0
+          phase = .invalidated
+        case .pending(let ticket) where ticket == shootdownTicket:
+          return .pending
+        case .idle, .complete, .pending:
+          // Losing or mismatched completion evidence can never authorize
+          // reuse. Keep the ticket so the pin remains quarantined instead of
+          // beginning a second shootdown against unknown hardware state.
+          return .failed
+        }
+      }
+    }
+    guard phase == .invalidated else { return .failed }
+    unpin(pin)
+    pin = 0
+    size = 0
+    guestPermissions = 0
+    writeTrapped = false
+    phase = .empty
+    return .complete
   }
 
   // Failed shootdown leaves the interval quarantined; a retry never re-detaches.

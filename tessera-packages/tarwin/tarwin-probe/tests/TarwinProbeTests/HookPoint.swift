@@ -473,3 +473,42 @@ private func withDirectory<R>(capacity: UInt64, _ body: (inout ProbeHookDirector
     #expect(closed && !runs(named))
   }
 }
+
+@Test func canonicalKernelHooksRegisterBeforeAdditionalPointsAndCanBeAdopted() {
+  withDirectory(capacity: 7) { directory in
+    let hooks = ProbeCanonicalHookSet.register(into: &directory)
+    #expect(hooks != nil)
+    guard let hooks else { return }
+    #expect(directory.hook(hooks.scheduler) == .scheduler)
+    #expect(directory.hook(hooks.systemCallEntry) == .sysEnter)
+    #expect(directory.hook(hooks.systemCallExit) == .sysExit)
+    #expect(directory.hook(hooks.block) == .block)
+    #expect(directory.hook(hooks.file) == .fileEvent)
+    #expect(directory.hook(hooks.audit) == .audit)
+
+    let additional = directory.register(.tracepoint)
+    #expect(additional != nil)
+    #expect(ProbeCanonicalHookSet.adopt(from: directory) == hooks)
+    #expect(directory.count == ProbeCanonicalHookSet.count + 1)
+  }
+}
+
+@Test func canonicalKernelHooksRefuseShortOrPrepopulatedDirectories() {
+  withDirectory(capacity: ProbeCanonicalHookSet.count - 1) { directory in
+    #expect(ProbeCanonicalHookSet.register(into: &directory) == nil)
+    #expect(directory.count == 0)
+  }
+  withDirectory(capacity: ProbeCanonicalHookSet.count) { directory in
+    #expect(directory.register(.tracepoint) != nil)
+    #expect(ProbeCanonicalHookSet.register(into: &directory) == nil)
+    #expect(ProbeCanonicalHookSet.adopt(from: directory) == nil)
+  }
+  withDirectory(capacity: ProbeCanonicalHookSet.count) { directory in
+    #expect(directory.register(.scheduler) != nil)
+    #expect(directory.register(.tracepoint) != nil)
+    while directory.count < ProbeCanonicalHookSet.count {
+      #expect(directory.register(.audit) != nil)
+    }
+    #expect(ProbeCanonicalHookSet.adopt(from: directory) == nil)
+  }
+}

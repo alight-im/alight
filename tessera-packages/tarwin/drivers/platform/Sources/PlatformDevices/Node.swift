@@ -112,6 +112,43 @@ public enum PlatformSource: Equatable, Sendable {
   case deviceTree, acpi
 }
 
+/// One device-tree `gpio-ranges` entry on a GPIO controller. The range maps
+/// GPIO controller lines `gpioOffset` upward onto pin-controller pins
+/// `pinOffset` upward in the pin controller's own numbering. Both ends use
+/// firmware's exact numbers: a GPIO line is not itself package-pin evidence.
+///
+/// A nil `groupName` is a numerical range. A non-nil name is the standard
+/// named-pin-group form; its pins are implementation-defined and have to be
+/// resolved by the pin controller before ownership can be exact.
+public struct PlatformGpioRange: Equatable, Sendable {
+  /// The phandle of the pin-controller node the entry names.
+  public let pinControllerHandle: UInt32
+  /// The firmware path of that pin-controller node.
+  public let pinControllerPath: String
+  /// First GPIO controller line in the range.
+  public let gpioOffset: UInt32
+  /// First pin-controller pin in a numerical range. Zero for a named group,
+  /// as the binding requires.
+  public let pinOffset: UInt32
+  /// Number of lines and pins in a numerical range. Zero for a named group,
+  /// whose implementation-defined pin list decides the extent.
+  public let count: UInt32
+  /// The pin-group name of the named form, nil for a numerical range.
+  public let groupName: String?
+
+  public init(
+    pinControllerHandle: UInt32, pinControllerPath: String, gpioOffset: UInt32,
+    pinOffset: UInt32, count: UInt32, groupName: String? = nil
+  ) {
+    self.pinControllerHandle = pinControllerHandle
+    self.pinControllerPath = pinControllerPath
+    self.gpioOffset = gpioOffset
+    self.pinOffset = pinOffset
+    self.count = count
+    self.groupName = groupName
+  }
+}
+
 /// One pin-control state node firmware points at (`pinctrl-0` and the
 /// others). `handle` is the phandle the `PinControl` family resolves to a
 /// state number on its controller; `path` is where the state is described.
@@ -187,6 +224,26 @@ public enum PlatformDependency: Equatable, Sendable {
   }
 }
 
+/// One `cs-gpios` entry of a device-tree SPI controller. `position` is the
+/// entry's position in firmware order and therefore the logical SPI chip
+/// select it serves. The GPIO specifier is exact only in the common two-cell
+/// form of pin plus flags; currently the composition understands the standard
+/// active-low flag and refuses every other flag or width rather than guessing
+/// electrical behavior.
+public struct PlatformSPIChipSelectGPIO: Equatable, Sendable {
+  public let position: UInt16
+  public let gpioControllerPath: String
+  public let pin: UInt32
+  public let activeLow: Bool
+
+  public init(position: UInt16, gpioControllerPath: String, pin: UInt32, activeLow: Bool) {
+    self.position = position
+    self.gpioControllerPath = gpioControllerPath
+    self.pin = pin
+    self.activeLow = activeLow
+  }
+}
+
 public struct PlatformNode: Equatable, Sendable {
   public let source: PlatformSource
   /// The node as it is published to the DeviceKit manager.
@@ -213,6 +270,23 @@ public struct PlatformNode: Equatable, Sendable {
   /// Empty on ACPI: ACPI power resources are firmware-managed and evaluated
   /// rather than named by a controller-and-cells reference.
   public var dependencies: [PlatformDependency] = []
+  /// Valid `gpio-ranges` entries of a device-tree GPIO controller. Empty on
+  /// ACPI, on other devices and when malformed range evidence forced
+  /// `hasMalformedGPIORanges`; an empty list with the flag clear means the
+  /// controller's lines need no pin muxing.
+  public var gpioRanges: [PlatformGpioRange] = []
+  /// Whether the controller had `gpio-ranges` evidence this inventory could
+  /// not decode exactly. Pinmux acquisition must fail closed on such a
+  /// controller rather than treating the missing mapping as direct wiring.
+  public var hasMalformedGPIORanges = false
+  /// Valid `cs-gpios` entries of a device-tree SPI controller, in firmware
+  /// order. Empty means no GPIO chip-select evidence; it never means that
+  /// malformed evidence may be ignored.
+  public var spiChipSelectGPIOs: [PlatformSPIChipSelectGPIO] = []
+  /// Whether this SPI controller had `cs-gpios` evidence that was truncated,
+  /// referenced an unknown or wrongly shaped GPIO specifier, duplicated a
+  /// line or used flags this inventory cannot represent exactly.
+  public var hasMalformedSPIChipSelectGPIOs = false
 
   /// The property sets a match dictionary is tried against, most specific
   /// first. A node's `dt.compatible` (or `acpi.cid`) is a list, and a match

@@ -9,7 +9,7 @@ let package = Package(
     .library(name: "TarwinHVCalls", targets: ["TarwinHVCalls"]),
   ],
   dependencies: [
-    .package(path: "../kcore"),
+    .package(path: "../kcore"), .package(path: "../tarwin-mm"),
     .package(path: "../tarwin-syscall"), .package(path: "../tarwin-object"),
     .package(name: "TarwinHVNested", path: "nested"),
     // Tests only: tvmm's system-call binding is checked against this
@@ -21,6 +21,7 @@ let package = Package(
       name: "TarwinHV",
       dependencies: [
         .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinHVNested", package: "TarwinHVNested"),
       ]),
@@ -43,6 +44,8 @@ let package = Package(
       name: "TarwinHVTests",
       dependencies: [
         "TarwinHV", .product(name: "TarwinHVNested", package: "TarwinHVNested"),
+        .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
       ], path: "tests/TarwinHVTests"),
   ]
 )

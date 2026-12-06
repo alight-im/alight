@@ -51,6 +51,47 @@ import Testing
   #expect(armHypercallExit(esr: hvc | (1 << 32)) == nil)
 }
 
+@Test func armPsciPowerCallsBecomeLifecycleExitsWithoutHypercallMetadata() {
+  let esr: UInt64 = (0x16 << 26) | (1 << 25)
+  func decode(_ x0: UInt64) -> ExitRecord? {
+    armSystemExit(
+      esr: esr, interruptPending: false, allow: { _, _ in true },
+      readGPR: { $0 == 0 ? x0 : 0 })
+  }
+  let off = decode(0x8400_0008)
+  #expect(off?.reason == .shutdown && off?.hypercall == nil && off?.registerIndex == 0)
+  #expect(decode(0x8400_0009)?.reason == .reset)
+  #expect(decode(0x8400_0012)?.reason == .reset)
+  let cpuOn = decode(0x8400_0003)
+  #expect(cpuOn?.reason == .hypercall && cpuOn?.hypercall?.kind == .hvc)
+}
+
+@Test func rvSbiPowerCallsBecomeLifecycleExitsWithoutHypercallMetadata() {
+  func decode(extensionID: UInt64, function: UInt64 = 0, resetType: UInt64 = 0) -> ExitRecord? {
+    rvSystemExit(
+      cause: 10, hstatus: 0, pc: 0, stval: 0, interruptPending: false,
+      fetch: { _ in nil }, allow: { _, _ in true },
+      readGPR: {
+        switch $0 {
+        case 17: return extensionID
+        case 16: return function
+        case 10: return resetType
+        default: return 0
+        }
+      })
+  }
+  let legacy = decode(extensionID: 8)
+  #expect(legacy?.reason == .shutdown && legacy?.hypercall == nil)
+  #expect(decode(extensionID: 0x5352_5354, resetType: 0)?.reason == .shutdown)
+  #expect(decode(extensionID: 0x5352_5354, resetType: 1)?.reason == .reset)
+  #expect(decode(extensionID: 0x5352_5354, resetType: 2)?.reason == .reset)
+  let reserved = decode(extensionID: 0x5352_5354, resetType: 3)
+  #expect(reserved?.reason == .hypercall && reserved?.hypercall?.kind == .sbiEcall)
+  #expect(decode(extensionID: 0x5352_5354, function: 1, resetType: 1)?.reason == .hypercall)
+  let reservedFunction = decode(extensionID: 0x5352_5354, function: 2, resetType: 1)
+  #expect(reservedFunction?.reason == .hypercall)
+}
+
 @Test func rvVirtualCSRReadsDoNotDelegateRMWOrWaitWhilePending() {
   func decode(_ inst: UInt64, _ status: UInt64 = 0x180, _ pending: Bool = false) -> ExitRecord? {
     rvSystemExit(

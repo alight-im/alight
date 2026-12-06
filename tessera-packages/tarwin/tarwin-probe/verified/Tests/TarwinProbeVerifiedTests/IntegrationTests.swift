@@ -236,3 +236,59 @@ private func withIntegrationVerifier<R>(
     }
   }
 }
+
+@Test func integrationRequiresMetersForExactlyThePolicyCPUs() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let imageSlotBytes = 8192
+  guard let fixture = ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: imageSlotBytes)
+  else {
+    Issue.record("probe-space fixture refused")
+    return
+  }
+  let dispatcherLayout = try #require(ProbeDispatcherStorageLayout(cpus: 2))
+  let dispatcherBacking = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: dispatcherLayout.totalBytes, alignment: 4096)
+  defer { dispatcherBacking.deallocate() }
+  let dispatcherObject = UnsafeMutablePointer<ProbeDispatcher>.allocate(capacity: 1)
+  defer { dispatcherObject.deallocate() }
+  let dispatcher = try #require(
+    dispatcherLayout.install(storage: dispatcherBacking, dispatcherAt: dispatcherObject))
+  defer { dispatcherObject.deinitialize(count: 1) }
+
+  let meterLayout = try #require(ProbeInstructionMeterStorageLayout(cpus: 2))
+  let meterBacking = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: meterLayout.totalBytes, alignment: 4096)
+  defer { meterBacking.deallocate() }
+  let meterObject = UnsafeMutablePointer<ProbeInstructionMeters>.allocate(capacity: 1)
+  defer { meterObject.deallocate() }
+  let meters = try #require(meterLayout.install(storage: meterBacking, metersAt: meterObject))
+  defer { meterObject.deinitialize(count: 1) }
+
+  let smallMeterLayout = try #require(ProbeInstructionMeterStorageLayout(cpus: 1))
+  let smallMeterBacking = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: smallMeterLayout.totalBytes, alignment: 4096)
+  defer { smallMeterBacking.deallocate() }
+  let smallMeterObject = UnsafeMutablePointer<ProbeInstructionMeters>.allocate(capacity: 1)
+  defer { smallMeterObject.deallocate() }
+  let smallMeters = try #require(
+    smallMeterLayout.install(storage: smallMeterBacking, metersAt: smallMeterObject))
+  defer { smallMeterObject.deinitialize(count: 1) }
+
+  withIntegrationVerifier(keys) { verifier in
+    var backingStore = CapacityBacking()
+    withUnsafePointer(to: &backingStore) { backing in
+      typealias Integration = VerifiedProbeKernelIntegration<
+        ProbeMemoryVerificationTrust, CapacityBacking>
+      let exact = Integration(
+        probes: UnsafePointer(fixture.probes), verifier: verifier,
+        backing: backing, dispatcher: UnsafePointer(dispatcher),
+        instructionMeters: UnsafePointer(meters))
+      let mismatched = Integration(
+        probes: UnsafePointer(fixture.probes), verifier: verifier,
+        backing: backing, dispatcher: UnsafePointer(dispatcher),
+        instructionMeters: UnsafePointer(smallMeters))
+      #expect(exact != nil)
+      #expect(mismatched == nil)
+    }
+  }
+}

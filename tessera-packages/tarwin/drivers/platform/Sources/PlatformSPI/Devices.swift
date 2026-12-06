@@ -6,7 +6,9 @@
 // assigned, never to a target the consumer chooses for itself.
 
 import PlatformDevices
+import GPIOBus
 import SPIBus
+import SPIGPIO
 
 /// One SPI device connection as firmware assigns it to a consumer, with
 /// the registry node of the controller whose bus it is on.
@@ -170,5 +172,70 @@ public struct PlatformSPIRegistry: Sendable {
     for device: PlatformSPIDevice, controller implementation: any SPIController
   ) -> SPIScopedDevice {
     SPIScopedDevice(controller: implementation, target: device.target)
+  }
+}
+
+/// One GPIO-backed chip-select line of an SPI controller after registry
+/// resolution. The GPIO controller node is firmware evidence joined to the
+/// kernel registry; `pin` and `activeLow` are the exact two-cell GPIO
+/// electrical facts, and `chipSelect` is the entry's `cs-gpios` position.
+public struct PlatformSPIChipSelectAssignment: Equatable, Sendable {
+  public let spiControllerNode: UInt64
+  public let gpioControllerNode: UInt64
+  public let gpioControllerPath: String
+  public let chipSelect: UInt16
+  public let pin: UInt32
+  public let activeLow: Bool
+}
+
+public enum PlatformSPIChipSelectRefusal: Error, Equatable, Sendable {
+  /// The registry node presented as the SPI controller is not bound.
+  case controllerNotInRegistry(UInt64)
+  /// Firmware's `cs-gpios` bytes were not exact evidence this composition
+  /// may use; nothing may fall back to native or guessed chip selects.
+  case malformedEvidence
+  /// An entry names a GPIO controller absent from the registry binding.
+  case unknownGPIOController(String)
+}
+
+extension PlatformSPIRegistry {
+  /// Resolves the GPIO chip-select wiring evidence of one SPI controller.
+  /// The answer is indexed by `cs-gpios` position, never scanned per device:
+  /// a consumer's target chip-select number names the assignment directly.
+  public func chipSelectAssignments(
+    of spiControllerNode: UInt64
+  ) -> Result<[PlatformSPIChipSelectAssignment], PlatformSPIChipSelectRefusal> {
+    guard let controller = nodes[spiControllerNode], controllerNodes.contains(spiControllerNode)
+    else { return .failure(.controllerNotInRegistry(spiControllerNode)) }
+    guard !controller.hasMalformedSPIChipSelectGPIOs else { return .failure(.malformedEvidence) }
+    var assignments: [PlatformSPIChipSelectAssignment] = []
+    assignments.reserveCapacity(controller.spiChipSelectGPIOs.count)
+    for evidence in controller.spiChipSelectGPIOs {
+      guard let gpioNode = controllersByPath[evidence.gpioControllerPath] else {
+        return .failure(.unknownGPIOController(evidence.gpioControllerPath))
+      }
+      assignments.append(
+        PlatformSPIChipSelectAssignment(
+          spiControllerNode: spiControllerNode, gpioControllerNode: gpioNode,
+          gpioControllerPath: evidence.gpioControllerPath, chipSelect: evidence.position,
+          pin: evidence.pin, activeLow: evidence.activeLow))
+    }
+    return .success(assignments)
+  }
+}
+
+extension PlatformSPIChipSelectAssignment {
+  /// Converts exact assignment evidence to the runtime select-line record
+  /// `SPIGPIO` consumes. `endpoint` is the ownership boundary supplied by
+  /// the manager/composer: it must return a scoped endpoint for this GPIO
+  /// controller node and pin, with any required pinmux lease already acquired.
+  /// This conversion itself performs no hardware access and does not invent
+  /// missing endpoint ownership.
+  public func selectLine(
+    endpoint: (UInt64, UInt32) -> Result<any GPIOLineEndpoint, DriverError>
+  ) -> Result<SPIGPIOSelectLine, DriverError> {
+    endpoint(gpioControllerNode, pin).map {
+      SPIGPIOSelectLine(chipSelect: chipSelect, activeLow: activeLow, line: $0)
+    }
   }
 }
