@@ -233,11 +233,10 @@ private func validSoCBootLayout(
 /// authentication, measurement, entropy draw or write. `afterAdmission` is the
 /// same mandatory post-admission anti-rollback composition point as in
 /// `prepareMeasuredKernelBoot`; it runs before measurement and a false result
-/// leaves the raw payload without a boot. `cuts` is caller-owned
-/// scratch shared by
-/// placement and map composition. Its capacity must satisfy both
-/// `chooseSoCPhysicalPlacement` and `writeSoCMemoryMap` for the supplied
-/// inventories. Entropy words are never reused after `.drawAgain`; at most
+/// leaves the raw payload without a boot. `cuts` is caller-owned scratch for
+/// `writeSoCMemoryMap` over the supplied inventories. Placement itself is a
+/// constant-memory two-pass sweep and uses no scratch. Entropy words are
+/// never reused after `.drawAgain`; at most
 /// eight physical draws are consumed.
 @unsafe public func prepareMeasuredKernelBootOnSoC(
   platform: PlatformAdmission,
@@ -382,8 +381,7 @@ private func validSoCBootLayout(
           pageSize: layout.pageSize,
           bytes: geometry.bytes,
           alignment: geometry.alignment,
-          randomWord: physicalWord,
-          cuts: cuts)
+          randomWord: physicalWord)
         {
         case .placement(let physical)?:
           guard geometry.bytes <= UInt64(Int.max),

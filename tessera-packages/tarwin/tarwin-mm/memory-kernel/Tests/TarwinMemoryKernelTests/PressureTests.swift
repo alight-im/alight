@@ -3,6 +3,7 @@ import KCore
 import TarwinCallKernel
 import TarwinMM
 import TarwinMMReclaim
+import TarwinMMVirt
 import XCTest
 
 @testable import TarwinMemoryKernel
@@ -548,10 +549,21 @@ final class PressureTests: XCTestCase {
     }
     let sparse = PressureTestBytes(data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
     var references: [CompressedPage] = []
-    // Store tiny valid blocks wherever the max-free allocator places them,
-    // then use the public compaction primitive to gather them in shard 1.
-    // That leaves exactly one sparse low-utilization victim shard and empty
-    // target shards without reaching into compressed-pool internals.
+    // Evacuation deliberately targets occupied shards: moving into an empty
+    // shard would only exchange which shard is empty and reclaim nothing.
+    // Keep one tiny sentinel in shard 0 while gathering the victim blocks in
+    // shard 1, so the fixture exercises real compaction rather than asking
+    // for an impossible target set.
+    guard let sentinel = unsafe providers.compressedPool.pointee.store(
+      sparse, tagged: false, table: &providers.matchTable.pointee)
+    else {
+      XCTFail("sparse sentinel")
+      return []
+    }
+    if unsafe providers.compressedPool.pointee.storageShard(of: sentinel) != 0 {
+      XCTAssertTrue(
+        unsafe providers.compressedPool.pointee.moveCompressedBlock(sentinel, toShard: 0))
+    }
     for _ in 0..<occupants {
       guard let reference = unsafe providers.compressedPool.pointee.store(
         sparse, tagged: false, table: &providers.matchTable.pointee)
@@ -747,6 +759,137 @@ final class PressureTests: XCTestCase {
     XCTAssertNil(outcome.value)
   }
 
+  /// Fixed production-director storage whose lifetime can cross the detached
+  /// faulting thread used by these pressure tests. The director itself is
+  /// noncopyable, so the fixture pins it and every index record by address;
+  /// all access remains serialized by the memory owner under test.
+  private final class DirectedFixture: @unchecked Sendable {
+    let director: UnsafeMutablePointer<VirtFaultDirector>
+    private let shareRecords: UnsafeMutablePointer<VirtShareRecord>
+    private let shareState: UnsafeMutablePointer<VirtShareIndexState>
+    private let handoffRecords: UnsafeMutablePointer<VirtHandoffRecord>
+    private let handoffState: UnsafeMutablePointer<VirtHandoffIndexState>
+    private let transactionRecords: UnsafeMutablePointer<VirtFaultTransactionRecord>
+    private let transactionState: UnsafeMutablePointer<VirtFaultTransactionIndexState>
+    private let shareCount: Int
+    private let handoffCount: Int
+    private let transactionCount: Int
+
+    init(shares: Int = 16, handoffs: Int = 16, transactions: Int = 4) {
+      shareCount = shares
+      handoffCount = handoffs
+      transactionCount = transactions
+      shareRecords = .allocate(capacity: shares)
+      shareRecords.initialize(repeating: VirtShareRecord(), count: shares)
+      shareState = .allocate(capacity: 1)
+      shareState.initialize(to: VirtShareIndexState())
+      handoffRecords = .allocate(capacity: handoffs)
+      handoffRecords.initialize(repeating: VirtHandoffRecord(), count: handoffs)
+      handoffState = .allocate(capacity: 1)
+      handoffState.initialize(to: VirtHandoffIndexState())
+      transactionRecords = .allocate(capacity: transactions)
+      transactionRecords.initialize(repeating: VirtFaultTransactionRecord(), count: transactions)
+      transactionState = .allocate(capacity: 1)
+      transactionState.initialize(to: VirtFaultTransactionIndexState())
+      director = .allocate(capacity: 1)
+      director.initialize(
+        to: VirtFaultDirector(
+          transactions: UnsafeMutableBufferPointer(
+            start: transactionRecords, count: transactions),
+          transactionState: transactionState,
+          shares: VirtShareIndex(
+            records: UnsafeMutableBufferPointer(start: shareRecords, count: shares),
+            state: shareState),
+          handoffs: VirtHandoffLedger(
+            records: UnsafeMutableBufferPointer(start: handoffRecords, count: handoffs),
+            state: handoffState)))
+    }
+
+    deinit {
+      director.deinitialize(count: 1)
+      director.deallocate()
+      transactionState.deallocate()
+      transactionRecords.deallocate()
+      handoffState.deallocate()
+      handoffRecords.deallocate()
+      shareState.deallocate()
+      shareRecords.deallocate()
+    }
+  }
+
+  /// Run a directed fault that needs a frame on another thread while this one
+  /// is the pressure thread.
+  private func directedFaultWaiting(
+    _ pressure: Pressure, process: UnsafeMutablePointer<ProcessCallState>, address: UInt64,
+    director: UnsafePointer<VirtFaultDirector>
+  ) -> (disposition: PageFaultDisposition?, finished: Bool, waits: Int) {
+    let done = DispatchSemaphore(value: 0)
+    let result = FaultResult()
+    let host = pressure.host
+    let initialWaits = host.sleepers.waits
+    let map = process.pointee.initialMap ?? 0
+    Thread.detachNewThread {
+      result.value = host.memory.pointee.directedPageFaultWaitingForMemory(
+        PageFault(address: address, access: .write, origin: .user, cause: .translation),
+        in: map, translations: host.translations,
+        director: director.pointee,
+        pressure: UnsafePointer(pressure.pointer), host: host.machine(cpu: 2)
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      }
+      done.signal()
+    }
+    for _ in 0..<2000 {
+      if host.sleepers.waits > initialWaits { _ = pressure.step() }
+      if done.wait(timeout: .now() + .milliseconds(2)) == .success {
+        return (result.value, true, host.sleepers.waits - initialWaits)
+      }
+    }
+    return (nil, false, host.sleepers.waits - initialWaits)
+  }
+
+  /// Run a directed device request that needs a frame on another thread while
+  /// this one is the pressure thread. The publication counter observes whether
+  /// the device operation was invoked before backing memory existed.
+  private func directedDeviceFaultWaiting(
+    _ pressure: Pressure, request: DevicePageRequest,
+    director: UnsafePointer<VirtFaultDirector>
+  ) -> (resolution: ObjectFaultResolution?, answered: Bool, finished: Bool, waits: Int, publications: Int) {
+    let done = DispatchSemaphore(value: 0)
+    let result = DeviceFaultResult()
+    let publications = Counter()
+    let host = pressure.host
+    let initialWaits = host.sleepers.waits
+    Thread.detachNewThread {
+      result.value = host.memory.pointee.directedDeviceFaultWaitingForMemory(
+        request, translations: host.translations,
+        director: director.pointee,
+        publishDevice: { publication, publishSharedTable in
+          publications.add()
+          guard publishSharedTable() else { return nil }
+          return DirectedDevicePublicationProof(
+            consumer: publication.consumer, pageBase: publication.pageBase,
+            permission: publication.permission)
+        },
+        pressure: UnsafePointer(pressure.pointer), host: host.machine(cpu: 2)
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      }
+      result.answered = true
+      done.signal()
+    }
+    for _ in 0..<2000 {
+      if host.sleepers.waits > initialWaits { _ = pressure.step() }
+      if done.wait(timeout: .now() + .milliseconds(2)) == .success {
+        return (
+          result.value, result.answered, true, host.sleepers.waits - initialWaits,
+          publications.count
+        )
+      }
+    }
+    return (nil, false, false, host.sleepers.waits - initialWaits, publications.count)
+  }
+
   /// Run a fault that needs a frame on another thread while this one is the
   /// pressure thread.
   private func faultWaiting(
@@ -798,6 +941,66 @@ final class PressureTests: XCTestCase {
     XCTAssertNotNil(host.translation(client.process, base))
 
     // Reclamation compressed the owner's pages rather than destroying them.
+    XCTAssertEqual(owner.read(full, offset: 0, count: 1), [1])
+  }
+
+  func testADirectedPageFaultThatNeedsAFrameWaitsForReclamationAndRetries() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host)
+    var owner = Client(host)
+    var client = Client(host, cpu: 1)
+    let fixture = DirectedFixture()
+
+    let full = owner.create(pages: 8).first
+    for page in 0..<8 {
+      XCTAssertEqual(owner.write(full, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    XCTAssertEqual(pressure.freePages, 0)
+
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    let outcome = directedFaultWaiting(
+      pressure, process: client.process, address: base,
+      director: UnsafePointer(fixture.director))
+    XCTAssertTrue(outcome.finished, "the directed faulting thread never stopped waiting")
+    XCTAssertEqual(outcome.disposition, .resume)
+    XCTAssertGreaterThan(outcome.waits, 0)
+    XCTAssertNotNil(host.translation(client.process, base))
+    XCTAssertEqual(owner.read(full, offset: 0, count: 1), [1])
+  }
+
+  func testADirectedDeviceFaultThatNeedsAFrameWaitsBeforeItsSinglePublication() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host)
+    var owner = Client(host)
+    var client = Client(host, cpu: 1)
+    let fixture = DirectedFixture()
+
+    let full = owner.create(pages: 8).first
+    for page in 0..<8 {
+      XCTAssertEqual(owner.write(full, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    XCTAssertEqual(pressure.freePages, 0)
+
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map) != nil,
+      let epoch = host.memory.pointee.devicePageTableEpoch(device: 9, pasid: 4, process: map)
+    else { return XCTFail("bind") }
+    let outcome = directedDeviceFaultWaiting(
+      pressure,
+      request: DevicePageRequest(
+        kind: .pageRequestInterface, device: 9, pasid: 4, process: map,
+        address: base, write: true, execute: false, pageTableEpoch: epoch),
+      director: UnsafePointer(fixture.director))
+
+    XCTAssertTrue(outcome.finished, "the directed device fault never stopped waiting")
+    XCTAssertTrue(outcome.answered)
+    XCTAssertEqual(outcome.resolution?.permission, .mapWritable)
+    XCTAssertGreaterThan(outcome.waits, 0)
+    XCTAssertEqual(outcome.publications, 1)
+    XCTAssertNotNil(host.translation(client.process, base))
     XCTAssertEqual(owner.read(full, offset: 0, count: 1), [1])
   }
 
@@ -902,6 +1105,11 @@ private final class Result: @unchecked Sendable {
 
 private final class FaultResult: @unchecked Sendable {
   var value: PageFaultDisposition? = nil
+}
+
+private final class DeviceFaultResult: @unchecked Sendable {
+  var value: ObjectFaultResolution? = nil
+  var answered = false
 }
 
 private final class Counter: @unchecked Sendable {

@@ -350,7 +350,6 @@ private func placeFixtureOnSoC(
   let imageBytes: UInt64 = 0x3000
   let virtualLength = imageBytes + (slots - 1) * p
   var wordIndex = 0
-  var cuts = [UInt64](repeating: 0, count: 16)
   var exactRefusal: SoCMeasuredKernelPlacementRefusal?
   let result: SoCMeasuredKernelPlacement? = archive.data.withUnsafeBytes { archiveBytes in
     guard let measured = measureAdmittedBootSet(admission, archive: archiveBytes, measure: { _, _ in true })
@@ -358,24 +357,21 @@ private func placeFixtureOnSoC(
     return banks.withUnsafeBufferPointer { bankBuffer in
       reservations.withUnsafeBufferPointer { reservationBuffer in
         pinned.withUnsafeBufferPointer { pinnedBuffer in
-          cuts.withUnsafeMutableBufferPointer { cutBuffer in
-            placeMeasuredKernelOnSoCAdmission(
-              measured: measured,
-              archive: archiveBytes,
-              machine: ElfMachine.x64,
-              positions: KernelPositions(
-                region: virtualStart..<(virtualStart + virtualLength), spacing: p)!,
-              memoryBanks: bankBuffer,
-              reservations: reservationBuffer,
-              pinned: pinnedBuffer,
-              pageSize: p,
-              cuts: cutBuffer,
-              entropyWord: {
-                defer { wordIndex += 1 }
-                return wordIndex < words.count ? words[wordIndex] : nil
-              },
-              refusal: &exactRefusal)
-          }
+          placeMeasuredKernelOnSoCAdmission(
+            measured: measured,
+            archive: archiveBytes,
+            machine: ElfMachine.x64,
+            positions: KernelPositions(
+              region: virtualStart..<(virtualStart + virtualLength), spacing: p)!,
+            memoryBanks: bankBuffer,
+            reservations: reservationBuffer,
+            pinned: pinnedBuffer,
+            pageSize: p,
+            entropyWord: {
+              defer { wordIndex += 1 }
+              return wordIndex < words.count ? words[wordIndex] : nil
+            },
+            refusal: &exactRefusal)
         }
       }
     }

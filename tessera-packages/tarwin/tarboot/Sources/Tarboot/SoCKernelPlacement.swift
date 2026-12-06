@@ -74,7 +74,6 @@ public enum SoCMeasuredKernelPlacementRefusal: Equatable, Sendable {
   reservations: UnsafeBufferPointer<SoCMemorySpan>,
   pinned: UnsafeBufferPointer<SoCMemorySpan>,
   pageSize: UInt64,
-  cuts: UnsafeMutableBufferPointer<UInt64>,
   entropyWord: () -> UInt64?,
   refusal: inout SoCMeasuredKernelPlacementRefusal?
 ) -> SoCMeasuredKernelPlacement? {
@@ -104,8 +103,7 @@ public enum SoCMeasuredKernelPlacementRefusal: Equatable, Sendable {
       pageSize: pageSize,
       bytes: geometry.bytes,
       alignment: geometry.alignment,
-      randomWord: physicalWord,
-      cuts: cuts)
+      randomWord: physicalWord)
     {
     case .placement(let physical)?:
       return SoCMeasuredKernelPlacement(
@@ -130,12 +128,11 @@ public enum SoCMeasuredKernelPlacementRefusal: Equatable, Sendable {
   reservations: UnsafeBufferPointer<SoCMemorySpan>,
   pinned: UnsafeBufferPointer<SoCMemorySpan>,
   pageSize: UInt64,
-  cuts: UnsafeMutableBufferPointer<UInt64>,
   entropyWord: () -> UInt64?
 ) -> SoCMeasuredKernelPlacement? {
   var refusal: SoCMeasuredKernelPlacementRefusal?
   return placeMeasuredKernelOnSoCAdmission(
     measured: measured, archive: archive, machine: machine, positions: positions,
     memoryBanks: memoryBanks, reservations: reservations, pinned: pinned,
-    pageSize: pageSize, cuts: cuts, entropyWord: entropyWord, refusal: &refusal)
+    pageSize: pageSize, entropyWord: entropyWord, refusal: &refusal)
 }

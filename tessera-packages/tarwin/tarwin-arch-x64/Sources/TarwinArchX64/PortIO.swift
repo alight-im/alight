@@ -6,9 +6,9 @@
 ///
 /// A port access is one IN or OUT of the width named. Which ports exist and
 /// who may touch them is the caller's knowledge: the kernel reaches a port
-/// only for a register that firmware tables describe, and user code never
-/// does (the task state segment the kernel installs has no I/O permission
-/// bitmap and IOPL stays 0).
+/// only for a register that firmware tables describe. User-mode port access is
+/// never an IOPL bypass; where composition grants it, the exact complete TSS
+/// permission bitmap of `IOPermissions.swift` is the only mechanism.
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_port_in8") private func portIn8(_ port: UInt64) -> UInt64

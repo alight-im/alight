@@ -8,7 +8,7 @@ import DocKit
 enum TarwinMemoryCompressedBackingGuide {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        Compression in Tarwin is a change of backing representation, never a change of logical memory. A compressed anonymous or copy-on-write page still belongs to the same object entry, still carries the same memory-tag obligation and still has exactly one ownership transition before a fault, read, pin or teardown may consume it. The compressed pool is therefore not a cache of bytes beside the memory object. It is backing storage whose identity, generation, checksum and capacity are part of the memory owner's serialized state.
+        Compression in Tarwin is a change of backing representation, never a change of logical memory. A compressed anonymous or copy-on-write page still belongs to the same object entry, still carries the same memory-tag obligation and still has exactly one ownership transition before a fault, read, pin or teardown may consume it. The compressed pool is therefore not a cache of bytes beside the memory object. It is backing storage whose identity, generation, codec and capacity are part of the memory owner's serialized state.
         """#)
 
         DocText("Two standard formats with different jobs").docHeading(1).tocID("formats")
@@ -18,7 +18,7 @@ enum TarwinMemoryCompressedBackingGuide {
         """#)
 
         DocText(#"""
-        Background maintenance recompresses long-unused LZ4 blocks into zstd level-1 frames. zstd is used there because density matters more than the extra CPU time of entropy coding, and because the work is explicitly maintenance rather than the synchronous reclaim edge. The frame format remains standard zstd: host parity evidence decodes emitted frames with the reference library, while damaged input is either refused or decoded only inside the authenticated logical size. Recompression preserves the compressed-page identity even when its byte position or representation changes.
+        Background maintenance recompresses long-unused LZ4 blocks into zstd level-1 frames. zstd is used there because density matters more than the extra CPU time of entropy coding, and because the work is explicitly maintenance rather than the synchronous reclaim edge. The frame format remains standard zstd: host parity evidence on macOS and Linux decodes emitted frames with the reference library, while damaged input is either refused or decoded only inside the fixed logical size. The fault-side decoder is not limited to the encoder's own byte choices within that format: raw, run-length and Huffman literals are accepted, and sequence tables may be predefined, single-symbol, transmitted or repeated from an earlier block of the same frame. Accuracy logs above the kernel tables' fixed width, dictionaries and content checksums remain outside the published kernel subset and are refused rather than guessed. Recompression preserves the compressed-page identity even when its byte position or representation changes.
         """#)
 
         DocText("Identity outlives byte position").docHeading(1).tocID("identity")
@@ -34,13 +34,13 @@ enum TarwinMemoryCompressedBackingGuide {
         DocText("Tags are data, not metadata hints").docHeading(1).tocID("tags")
 
         DocText(#"""
-        On systems using memory tagging, allocation tags are part of the logical content that must survive compression and swap. The compressed representation therefore covers the page and its tag bytes as one authenticated logical unit. A restoration that reconstructs page bytes but loses tag state is not a successful backing completion; it is backing failure evidence. This rule prevents a compressed round trip from silently weakening the same memory-safety contract the resident page had before reclamation.
+        On systems using memory tagging, allocation tags are part of the logical content that must survive compression and swap. The compressed representation therefore covers the page and its tag bytes as one logical unit. A restoration that reconstructs page bytes but loses tag state is not a successful backing completion; it is backing failure evidence. This rule prevents a compressed round trip from silently weakening the same memory-safety contract the resident page had before reclamation.
         """#)
 
-        DocText("Checksums, capacity and failure").docHeading(1).tocID("validation")
+        DocText("Validation, capacity and failure").docHeading(1).tocID("validation")
 
         DocText(#"""
-        Compressed-pool checksums authenticate the bytes the pool stores, while format validation bounds how those bytes may be interpreted. These are complementary checks. A checksum proves that the bytes are the bytes the kernel stored; format validation proves that interpreting them as LZ4 or zstd cannot walk outside the input, exceed the authenticated logical output or accept a representation outside the named codec. Output-capacity failure publishes nothing. A partially written scratch frame is discarded rather than becoming backing evidence.
+        Compressed-pool storage is wired kernel memory, so it has no attacker-facing authentication rung of its own; slot, serial, generation and codec metadata are the ownership evidence. Format validation bounds how those bytes may be interpreted: interpreting them as LZ4 or zstd cannot walk outside the input, exceed the fixed logical output or accept a representation outside the named codec. Output-capacity failure publishes nothing. A partially written scratch frame is discarded rather than becoming backing evidence. Swap adds authentication only at the point bytes leave kernel memory for storage.
         """#)
 
         DocText(#"""

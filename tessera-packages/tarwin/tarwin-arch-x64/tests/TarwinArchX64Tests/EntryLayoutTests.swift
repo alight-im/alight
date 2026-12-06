@@ -359,6 +359,27 @@ import Testing
       la57: true))
 }
 
+
+@Test func gdtPublishesOnlyCompleteIOPermissionTSSShapes() {
+  let base: UInt64 = 0xffff_8000_0010_0000
+  let gdt = UnsafeMutableRawBufferPointer.allocate(byteCount: X64GDTLayout.byteCount, alignment: 8)
+  defer { gdt.deallocate() }
+
+  // The two composable shapes are the architectural contract: no bitmap, or
+  // the whole 8,192-bit map plus terminator. Limits between them would give
+  // wide IN/OUT instructions partial-map edge behavior Tarwin does not expose.
+  #expect(!x64WriteGDT(into: gdt, tssBase: base, tssLimit: 104))
+  #expect(!x64WriteGDT(into: gdt, tssBase: base, tssLimit: 8_295))
+  #expect(x64WriteGDT(into: gdt, tssBase: base, tssLimit: X64IOPermissionLayout.tssLimitWithBitmap))
+  let low = gdt.load(fromByteOffset: X64GDTLayout.tssIndex * 8, as: UInt64.self)
+  #expect(low & 0xffff == UInt64(X64IOPermissionLayout.tssLimitWithBitmap & 0xffff))
+  #expect((low >> 32) & 0xf == UInt64((X64IOPermissionLayout.tssLimitWithBitmap >> 16) & 0xf))
+
+  #expect(x64WriteGDT(into: gdt, tssBase: base, tssLimit: X64IOPermissionLayout.tssLimitWithoutBitmap))
+  let bitmaplessLow = gdt.load(fromByteOffset: X64GDTLayout.tssIndex * 8, as: UInt64.self)
+  #expect(bitmaplessLow & 0xffff == UInt64(X64IOPermissionLayout.tssLimitWithoutBitmap))
+}
+
 @Test func syscallMsrEncodingsAreArchitectural() {
   #expect(X64EFER.tarwinMandatory & X64EFER.sce != 0)
   #expect(X64EFER.tarwinMandatory & X64EFER.nxe != 0)

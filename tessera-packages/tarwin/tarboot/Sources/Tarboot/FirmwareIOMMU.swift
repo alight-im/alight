@@ -7,6 +7,35 @@ import KCore
 // device it or MCFG names behind a remapping unit? Anything malformed,
 // truncated or partial is "no".
 
+
+/// Mark the intersection of the half-open ID range `start..<end` with the
+/// 16-bit PCI requester space. The fixed space makes exact unordered coverage
+/// constant-memory: 1,024 words, never an allocation or a quadratic rescan.
+private func markRequesterIDs(
+  start: UInt64, end: UInt64, into covered: inout InlineArray<1024, UInt64>
+) {
+  guard start < end, start < 0x1_0000 else { return }
+  let clippedEnd = min(end, 0x1_0000)
+  var word = Int(start >> 6)
+  let lastWord = Int((clippedEnd - 1) >> 6)
+  while word <= lastWord {
+    let wordBase = UInt64(word) << 6
+    let first = max(start, wordBase)
+    let last = min(clippedEnd - 1, wordBase + 63)
+    let shift = first - wordBase
+    let bits = last - first + 1
+    let mask = bits == 64 ? UInt64.max : ((UInt64(1) << bits) - 1) << shift
+    covered[word] = covered[word] | mask
+    word += 1
+  }
+}
+
+private func requesterIDIsCovered(
+  _ id: UInt64, within covered: borrowing InlineArray<1024, UInt64>
+) -> Bool {
+  covered[Int(id >> 6)] & (UInt64(1) << (id & 63)) != 0
+}
+
 private func acpiTable<S: ByteSource>(_ table: S, signature: UInt32, minimum: UInt64) -> UInt64? {
   guard table.byteCount() >= 36, little(table, at: 0, bytes: 4) == UInt64(signature) else {
     return nil
@@ -155,18 +184,54 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
       guard mappings > 0, first >= 16, first <= size, (size - first) / 20 >= mappings else {
         return false
       }
-      var next: UInt64 = 0  // lowest requester ID not yet covered
+      // Coverage is a property of the requester-ID set, not of the order in
+      // which firmware chose to serialize mappings. Keep the common ordered
+      // table streaming, but do not reject an unordered table whose mappings
+      // cover the same contiguous space.
+      var ordered = true
+      var previousBase: UInt64 = 0
       for index in 0..<mappings {
         let map = at + first + index * 20
         guard isSMMU(little(iort, at: map + 12, bytes: 4)) else { return false }
         if type == 2 {
           let base = little(iort, at: map, bytes: 4)
-          let last = base + little(iort, at: map + 4, bytes: 4)
-          guard little(iort, at: map + 16, bytes: 4) & 1 == 0, base <= next else { return false }
-          if last + 1 > next { next = last + 1 }
+          // Despite its name, IORT's Number of IDs is the number of IDs in
+          // the range minus one: the range is input base through base+count
+          // inclusive. A whole PCI requester space is therefore base zero,
+          // count 0xffff, exactly as firmware publishes it.
+          guard little(iort, at: map + 16, bytes: 4) & 1 == 0 else { return false }
+          if index != 0, base < previousBase { ordered = false }
+          previousBase = base
         }
       }
-      if type == 2 { guard next > 0xffff else { return false } }
+      if type == 2 {
+        if ordered {
+          var next: UInt64 = 0  // lowest requester ID not yet covered
+          for index in 0..<mappings {
+            let map = at + first + index * 20
+            let base = little(iort, at: map, bytes: 4)
+            let last = base + little(iort, at: map + 4, bytes: 4)
+            guard base <= next else { return false }
+            if last + 1 > next { next = last + 1 }
+          }
+          guard next > 0xffff else { return false }
+        } else {
+          // The PCI requester space is fixed at 65,536 IDs, so unordered
+          // coverage can be evaluated exactly in a constant 8-KiB bit map.
+          // This remains linear in the mapping records firmware publishes:
+          // ordering mistakes never turn table size into quadratic sweeps.
+          var covered = InlineArray<1024, UInt64>(repeating: 0)
+          for index in 0..<mappings {
+            let map = at + first + index * 20
+            let base = little(iort, at: map, bytes: 4)
+            let last = base + little(iort, at: map + 4, bytes: 4)
+            markRequesterIDs(start: base, end: last + 1, into: &covered)
+          }
+          for word in 0..<1024 {
+            guard covered[word] == UInt64.max else { return false }
+          }
+        }
+      }
     }
     at += size
   }
@@ -218,32 +283,45 @@ public func rimtCoversAllDevices<R: ByteSource, M: ByteSource>(rimt: R, mcfg: M)
     } && found
   }
   /// The node's ID mappings all reach IOMMU nodes; for a root complex they
-  /// also leave no requester ID of `segment` out.
+  /// also leave no requester ID of `segment` out. Coverage is a set property:
+  /// the serialization order of mapping records is not evidence.
   func mapped(_ at: UInt64, size: UInt64, array: UInt64, segment: UInt64?) -> Bool {
     let offset = little(rimt, at: at + array, bytes: 2)
     let mappings = little(rimt, at: at + array + 2, bytes: 2)
     guard mappings > 0, offset >= array + 4, offset <= size, (size - offset) / 20 >= mappings
     else { return false }
-    var next: UInt64 = 0  // lowest requester ID not yet accounted for
-    var known: UInt64 = 0  // the IOMMU node the last mapping was checked against
+    var known: UInt64?  // the IOMMU node the last mapping was checked against
+    guard let segment else {
+      for index in 0..<mappings {
+        let map = at + offset + index * 20
+        let ids = little(rimt, at: map + 4, bytes: 4)
+        let target = little(rimt, at: map + 12, bytes: 4)
+        guard ids > 0, known == target || isIOMMU(target) else { return false }
+        known = target
+      }
+      return true
+    }
+
+    var covered = InlineArray<1024, UInt64>(repeating: 0)
     for index in 0..<mappings {
       let map = at + offset + index * 20
       let base = little(rimt, at: map, bytes: 4)
       let ids = little(rimt, at: map + 4, bytes: 4)
       let target = little(rimt, at: map + 12, bytes: 4)
-      guard ids > 0, target == known || isIOMMU(target) else { return false }
+      guard ids > 0, known == target || isIOMMU(target) else { return false }
       known = target
-      guard let segment else { continue }
-      while next < base {
-        guard next <= 0xffff, isIOMMUFunction(next, segment: segment) else { return false }
-        next += 1
-      }
-      if base + ids > next { next = base + ids }
+      markRequesterIDs(start: base, end: base + ids, into: &covered)
     }
-    guard let segment else { return true }
-    while next <= 0xffff {
-      guard isIOMMUFunction(next, segment: segment) else { return false }
-      next += 1
+
+    // Whole words pass without inspecting their bits. Only a word containing
+    // a hole is walked, and every uncovered ID must be the requester of an
+    // IOMMU PCIe function: that function is not DMA the IOMMU translates.
+    for word in 0..<1024 where covered[word] != UInt64.max {
+      for bit in 0..<64 {
+        let id = UInt64(word * 64 + bit)
+        guard !requesterIDIsCovered(id, within: covered) else { continue }
+        guard isIOMMUFunction(id, segment: segment) else { return false }
+      }
     }
     return true
   }

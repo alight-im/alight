@@ -22,6 +22,20 @@ enum LibTesseraStartupRuntimeGuide {
         `handle(tag:)` returns a borrowing copy of the handle value, but the handle itself is owned by the process like every other installed handle. Closing it remains the caller's explicit operation. There are no hidden duplicate counts in LibTessera and no implicit close when the parsed message storage goes away; parsing never owns the message bytes or the table entries.
         """#)
 
+        DocText("Runtime startup composition").docHeading(1).tocID("runtime-startup-composition")
+
+        DocText(#"""
+        `runtimeStartup` is the allocation-free composition that a process runtime performs immediately after the architecture entry stub captures the bootstrap-channel argument. It reads the sole bootstrap message into caller-owned storage, validates the exact TSRT record, builds the direct `StartupTable`, copies the optional launch Memory and required entitlement Memory into caller-owned memory, and exposes both through strict borrowing views. The composition does not allocate, does not install hidden global state and does not take ownership of the caller's buffers; lifetimes remain explicit at the one point in process startup where no general allocator or runtime service may yet exist.
+        """#)
+
+        DocText(#"""
+        `StartupTable` is authority decoding, not a display convenience. Duplicate startup tags are malformed because the table is a mapping and one entry would otherwise shadow another; zero handle values are malformed because handle zero is never a valid object name. Tags zero through 31 occupy direct fixed slots. A newer tag outside that range remains visible by scanning the original message rather than making an older runtime reject an otherwise valid startup, while duplicates are rejected for every tag value because they have no coherent meaning in any version.
+        """#)
+
+        DocText(#"""
+        The composition exposes the System channel when it is present, but does not use its absence as a local policy refusal: early boot and kernel-test processes can exist before the operating-system service behind that channel. It rejects Presence in a process the launcher did not mark as main because Presence has no duplicate or transfer rights, so a child cannot legitimately possess a second startup copy. Presence is not demanded of every main process because a non-interactive service can be a main process without belonging to an interactive application session.
+        """#)
+
         DocText("Launch information").docHeading(1).tocID("launch-information")
 
         DocText(#"""

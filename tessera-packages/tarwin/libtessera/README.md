@@ -31,13 +31,13 @@ the A.3 argument block), enters once, and decodes the result.
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
-| `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
+| `Processes.swift`, `Startup.swift`, `RuntimeStartup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, the allocation-free `runtimeStartup` composition and strict direct `StartupTable`, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
 | `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067); canonical producers for every defined event, including handle-carrying grant and entitlement events, fixed PowerInfo and RealtimeDetails records and raw network summaries |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files and caller-owned canonical wire storage for namespace ring records; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
 | `Grants.swift` | Grants, picker, authorization, settings; `GrantRecord` and its strict borrowing vector walk (LT-062) |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
-| `Streams.swift` | Devices and streams; `SensorKind`, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061), and caller-owned canonical wire storage for stream ring records |
+| `Streams.swift` | Devices and streams; `SensorKind`, typed canonical packed stream-format views, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061), and caller-owned canonical wire storage for stream ring records |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
 | `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the train-private device calls for slots, register ranges, DMA buffers, interrupt completion, fences and the DeviceRoot registry; fixed DeviceRoot node and event records range-check every scalar before narrowing it while reserved filler remains ignored for version-1 compatibility |
@@ -70,6 +70,10 @@ resizes, locks, maps, protects, queries, reserves and unmaps memory through
 the memory manager's object space, address space and call handlers
 (`TarwinMM`), then composes `processArguments` and the entitlement-set
 reader over the generic `Object.info` memory size and `Memory.read`.
+`RuntimeStartupTests` proves the whole startup composition over a scripted
+bootstrap channel: direct table lookup, duplicate-tag and zero-handle
+refusal, future-tag visibility, copying and decoding the launch and
+entitlement Memory objects, and rejection of Presence authority in a child.
 `NetworkKernelTests` creates, binds, listens, connects, accepts
 and sets options on endpoints through the kernel's endpoint calls and its
 network worker on a loopback interface (`TarwinNet`), and transfers a
@@ -318,10 +322,10 @@ registered library range (section 10.1). Its first handle is the bootstrap
 channel: the kernel half builds the channel, publishes launch and
 entitlement Memory objects through the memory composition, moves the
 executable node and both Memory objects into one kernel-authority startup
-write before the process runs, and the process reads the strict
-`StartupMessage`, decodes its two arguments with `processArguments` and its
-sorted entitlement set with `entitlementSet`, both over generic
-`Object.info` and `Memory.read`. It then reads handle information,
+write before the process runs, and the process performs the strict
+`runtimeStartup` composition: bootstrap message to direct startup table,
+launch Memory to two decoded arguments and entitlement Memory to a sorted
+binary-search set, over generic `Object.info` and `Memory.read`. It then reads handle information,
 duplicates, replaces and closes handles, reads `System.info`, and writes
 log records (seven words, so through the argument block). It reads
 Monotonic and Boottime two thousand times through the time page (section
@@ -437,7 +441,8 @@ record from its shared page, a generation check and a random draw, serving a
 call and a server loop round (reply and next receive in one call), TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
-from one handle to 2048, a ring submission of a file read, a timer and
+from one handle to 2048, endpoint u32 option set/get marshalling and a
+picker-present record marshal, a ring submission of a file read, a timer and
 an endpoint `sendTo`, the device end of a stream, with a ring of
 two slots and of thirty-two, the time service's three clock calls, a PowerInfo baseline publication, a performance session read and start, a
 sample record of 2 and of 256 addresses, a probe attachment with no maps

@@ -113,6 +113,20 @@ private func iort(_ nodes: [[UInt8]]) -> Table {
   #expect(iortCoversAllDevices(
     iort: iort([its, smmu, root([(0, 0xff, 72, false), (0x100, 0xfeff, 72, false)]),
       iortNode(type: 1, body: 44, maps: [(0, 0, 72, true)])])))
+  // Serialization order is not part of coverage: the same two contiguous
+  // ranges in reverse order still cover every requester exactly once as a
+  // set. Overlapping ordered ranges are evidence too when their union is the
+  // whole space.
+  #expect(iortCoversAllDevices(
+    iort: iort([its, smmu, root([(0x100, 0xfeff, 72, false), (0, 0xff, 72, false)])])))
+  #expect(iortCoversAllDevices(
+    iort: iort([its, smmu, root([(0, 0x8000, 72, false), (0x8000, 0x7fff, 72, false)])])))
+  // IORT's Number of IDs is inclusive-end form (the number of IDs minus
+  // one). One short at the top of the requester space leaves requester
+  // 0xffff outside translation even though every lower ID is contiguously
+  // covered; zero still covers requester zero, but never the whole space.
+  #expect(!iortCoversAllDevices(iort: iort([its, smmu, root([(0, 0xfffe, 72, false)])])))
+  #expect(!iortCoversAllDevices(iort: iort([its, smmu, root([(0, 0, 72, false)])])))
   // An SMMUv1/v2 node is not the mandatory SMMUv3 even when its mappings
   // cover the whole requester space. Move the root mapping to node type 3 at
   // the same offset: coverage must fail as a generation shortfall, not pass
@@ -181,6 +195,12 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
     rimt: rimt([unit, root([(0, 0x100, 48), (0x100, 0xff00, 48)]),
       rimtPlatform(id: 2, maps: [(0, 1, 48)])]),
     mcfg: mcfg([0])))
+  // As with IORT, serialization order is not coverage. Reverse order and
+  // overlaps describe the same requester set and must not become holes.
+  #expect(rimtCoversAllDevices(
+    rimt: rimt([unit, root([(0x100, 0xff00, 48), (0, 0x100, 48)])]), mcfg: mcfg([0])))
+  #expect(rimtCoversAllDevices(
+    rimt: rimt([unit, root([(0, 0x9000, 48), (0x8000, 0x8000, 48)])]), mcfg: mcfg([0])))
   // An IOMMU that is a PCIe function is the one requester ID its own
   // mappings may leave out, and only in its own segment.
   let onBus = rimtIOMMU(id: 0, function: (0, 0x0008))
@@ -196,6 +216,7 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
   #expect(!rimtCoversAllDevices(
     rimt: rimt([unit, root([(0, 0x100, 48), (0x200, 0xfe00, 48)])]), mcfg: mcfg([0])))
   #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 88)])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 0)])]), mcfg: mcfg([0])))
   #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 50)])]), mcfg: mcfg([0])))
   #expect(!rimtCoversAllDevices(
     rimt: rimt([unit, whole, rimtPlatform(id: 2, maps: [])]), mcfg: mcfg([0])))
@@ -215,14 +236,15 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
 
 @Test func iortCoverageBenchmark() {
   // 64 PCI root complexes, each split into sixteen contiguous requester
-  // ranges behind one SMMUv3. Unlike VT-d or RIMT this table evaluates no
-  // per-segment remapping-unit search, so the pass should stay linear in the
-  // evidence firmware publishes.
+  // ranges behind one SMMUv3 and serialized in reverse order so the exact
+  // unordered-coverage path is the measured one. Unlike VT-d or RIMT this
+  // table evaluates no per-segment remapping-unit search, so the pass should
+  // stay linear in the evidence firmware publishes.
   let smmu = iortNode(type: 4, body: 52, maps: [])
   let roots = (0..<64).map { _ in
     iortNode(
       type: 2, body: 20,
-      maps: (0..<16).map { (UInt32($0) * 0x1000, 0xfff, 48, false) })
+      maps: (0..<16).map { (UInt32(15 - $0) * 0x1000, 0xfff, 48, false) })
   }
   let large = iort([smmu] + roots)
   let clock = ContinuousClock()
