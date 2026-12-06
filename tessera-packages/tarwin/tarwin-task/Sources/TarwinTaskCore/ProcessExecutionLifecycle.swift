@@ -6,6 +6,7 @@ public enum ProcessExecutionAdmissionOutcome: Equatable, Sendable {
   case processTerminated
   case jobLimitExceeded
   case invalidThread
+  case invalidQoS
   case inconsistentMachineState
   case duplicateIdentifier
   case capacityExhausted
@@ -117,18 +118,23 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// used elsewhere. Creation is atomic at this boundary: either the main
   /// thread is valid execution state and the process has one live member, or
   /// initialization fails before a process object can be published.
+  /// `mainThreadQoS` is part of that validation because the first thread's
+  /// user-visible policy must be exact before publication, not patched in
+  /// through a later mutable edge.
   @unsafe public init?(
     threadStorage: UnsafeMutableBufferPointer<ThreadExecutionSlot>,
     process: UInt64,
     job: UInt64,
     mainThreadID: UInt64,
     mainThreadContract: ThreadCreateContract,
-    mainThreadRuntime: ThreadRuntimeState
+    mainThreadRuntime: ThreadRuntimeState,
+    mainThreadQoS: UInt8 = 2
   ) {
     guard process != 0, job != 0 else { return nil }
     var registry = ProcessThreadRegistry(storage: threadStorage)
     guard case .admitted(let token) = registry.admit(
-      id: mainThreadID, contract: mainThreadContract, runtime: mainThreadRuntime),
+      id: mainThreadID, contract: mainThreadContract, runtime: mainThreadRuntime,
+      qos: mainThreadQoS),
       let termination = ProcessTerminationContract(process: process, initialThreads: 1)
     else { return nil }
     threads = consume registry
@@ -170,7 +176,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     id: UInt64,
     contract: ThreadCreateContract,
     runtime: ThreadRuntimeState,
-    jobs: inout JobTable
+    jobs: inout JobTable,
+    qos: UInt8 = 2
   ) -> ProcessExecutionAdmissionOutcome {
     guard termination.canCreateThread else { return .processTerminated }
     let activeWidth = activeThreadCount >= Int(UInt32.max) ? UInt32.max : UInt32(activeThreadCount)
@@ -178,12 +185,15 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return .jobLimitExceeded
     }
     guard termination.threadCreated() else { return .processTerminated }
-    switch threads.admit(id: id, contract: contract, runtime: runtime) {
+    switch threads.admit(id: id, contract: contract, runtime: runtime, qos: qos) {
     case .admitted(let token):
       return .admitted(token)
     case .invalidThread:
       _ = termination.threadCreationRolledBack()
       return .invalidThread
+    case .invalidQoS:
+      _ = termination.threadCreationRolledBack()
+      return .invalidQoS
     case .inconsistentMachineState:
       _ = termination.threadCreationRolledBack()
       return .inconsistentMachineState
@@ -261,6 +271,35 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     _ unit: ExtendedVectorUnit, of token: ThreadExecutionToken
   ) -> ExtendedFirstUse? {
     threads.firstUse(unit, of: token)
+  }
+
+  /// Mark one exact generation blocked or unblocked at a scheduler wait/wake
+  /// boundary. Process death does not erase this evidence while a condemned
+  /// thread is still executing toward its safe point: the state remains real
+  /// execution truth until the generation ends, after which the registry
+  /// itself refuses every further transition.
+  @discardableResult
+  public mutating func setThreadBlocked(_ blocked: Bool, of token: ThreadExecutionToken) -> Bool {
+    threads.setBlocked(blocked, of: token)
+  }
+
+  /// Replace one exact generation's requested QoS while that thread can still
+  /// execute. Ceiling and entitlement decisions remain with the job/object
+  /// owners that call this composition; the execution registry is the exact
+  /// stopping/end boundary.
+  @discardableResult
+  public mutating func setThreadRequestedQoS(_ qos: UInt8, of token: ThreadExecutionToken) -> Bool {
+    threads.setRequestedQoS(qos, of: token)
+  }
+
+  /// Charge scheduler-measured CPU nanoseconds to one exact generation. A
+  /// process-death claim does not erase CPU genuinely consumed while a
+  /// condemned thread reaches its safe point; the exact end edge, rather than
+  /// the earlier process claim, is the boundary after which charging must be
+  /// impossible.
+  @discardableResult
+  public mutating func chargeThreadCPU(_ nanoseconds: UInt64, to token: ThreadExecutionToken) -> Bool {
+    threads.chargeCPU(nanoseconds, to: token)
   }
 
   /// Debit one ended thread from process membership when the process itself

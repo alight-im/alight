@@ -34,6 +34,24 @@ enum ThreadExecutionRegistryGuide {
         `requestStopAll` is the process-wide condemnation sweep. It walks the intrusive active chain once, so its cost is proportional to the member threads it must condemn rather than registry capacity or unrelated processes. Suspended members end immediately, running members enter stopping and members already stopping retain their first claimant. The sweep cannot be constant-time because process termination genuinely owes one stop edge per live member; what must remain impossible is scanning empty slots or unrelated process populations.
         """#)
 
+        DocText("Thread information truth").docHeading(1).tocID("thread-information-truth")
+
+        DocText(#"""
+        LibTessera `ThreadInfo` has only four execution states: created, running, blocked and terminated. The registry derives that value from the same generationed state that controls dispatch rather than maintaining a parallel object-information copy. A suspended-not-started thread is created. A thread running user code or committed to a kernel boundary is running. Scheduler wait/wake evidence can mark it blocked and later runnable again. Internal kill stopping is deliberately not a fifth user state: until the safe point completes, information keeps reporting whether that still-live execution was runnable or blocked, and the end edge alone publishes terminated.
+        """#)
+
+        DocText(#"""
+        QoS is exact execution-generation state. Admission carries the class selected at creation, including the main thread's class at process construction, and refuses a value outside LibTessera's zero-through-five classes. `setRequestedQoS` is only the mutation edge: job ceilings, realtime entitlement and thermal lowering remain the responsibility of the job, object and scheduler-policy owners that call it. A thread already stopping cannot receive a new execution policy because kill authority has already ended its future scheduling domain; an ended generation can never accept one.
+        """#)
+
+        DocText(#"""
+        CPU time is cumulative evidence owned per generation. `chargeCPU` accepts nonzero scheduler-measured nanoseconds for unblocked running or stopping generations, applies the whole charge atomically and refuses overflow rather than publishing a wrapped value. A created or currently blocked thread cannot simultaneously be consuming execution CPU, while an ended or retired generation cannot accrue more. The scheduler must therefore charge a running boundary before publishing the block edge, and before it presents voluntary exit, exception termination or safe-point completion; this is the same causal ordering that keeps machine context and teardown exact.
+        """#)
+
+        DocText(#"""
+        Blocking state is also causal evidence. A thread that the registry believes is blocked cannot simultaneously take a synchronous fault-first-use trap or make a voluntary `Thread.exit` call, so those edges are refused until wake evidence makes it runnable. Kill authority remains valid for a blocked thread: the architecture or scheduler still owes the ordinary safe-point completion, but user-visible information continues to report blocked while that completion is pending. A process-death claim does not close the execution-truth domain early: a condemned thread can still wake or consume CPU while reaching its safe point. The exact thread-end edge is the boundary after which blocked state, QoS and CPU mutation become impossible, even while machine resources await teardown.
+        """#)
+
         DocText("Scale and fixed storage").docHeading(1).tocID("scale-and-fixed-storage")
 
         DocText(#"""
@@ -51,7 +69,7 @@ enum ThreadExecutionRegistryGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        The package tests are host behavioral and scale evidence over the state machine: exact admission and duplicate refusal, ISA-mismatch refusal before start, machine-restore publication, kill/exit race ownership, process-wide condemnation, bounded teardown rotation, generationed reuse and the full 65,536-thread creator-selected population. They do not by themselves prove dispatch on a booted kernel, architectural trap delivery or integration with tarwin-object handles. Those integration edges remain owned by the syscall, scheduler and architecture compositions that consume this contract.
+        The package tests are host behavioral and scale evidence over the state machine: exact admission and duplicate refusal, ISA-mismatch refusal before start, machine-restore publication, kill/exit race ownership, process-wide condemnation, bounded teardown rotation, generationed reuse, thread-information state/QoS/CPU transitions across 4,096 live threads and the full 65,536-thread creator-selected population. They do not by themselves prove dispatch on a booted kernel, architectural trap delivery or integration with tarwin-object handles. Those integration edges remain owned by the syscall, scheduler and architecture compositions that consume this contract.
         """#)
     }
 }

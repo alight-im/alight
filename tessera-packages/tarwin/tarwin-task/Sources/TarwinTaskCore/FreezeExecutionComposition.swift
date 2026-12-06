@@ -6,6 +6,7 @@ public enum FreezeExecutionAdmissionOutcome: Equatable, Sendable {
   case processTerminated
   case jobLimitExceeded
   case invalidThread
+  case invalidQoS
   case inconsistentMachineState
   case duplicateIdentifier
   case executionCapacityExhausted
@@ -56,13 +57,14 @@ extension ProcessExecutionLifecycle {
     contract: ThreadCreateContract,
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
-    freeze: inout JobFreezeController
+    freeze: inout JobFreezeController,
+    qos: UInt8 = 2
   ) -> FreezeExecutionAdmissionOutcome {
     guard id != 0 else { return .invalidThread }
     guard !freeze.containsThread(id) else { return .inconsistentFreezeState }
     guard freeze.hasFreeSlot else { return .freezeCapacityExhausted }
     guard freeze.addThread(id, to: job, in: jobs) else { return .inconsistentFreezeState }
-    switch admitThread(id: id, contract: contract, runtime: runtime, jobs: &jobs) {
+    switch admitThread(id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos) {
     case .admitted(let token):
       return .admitted(token)
     case .processTerminated:
@@ -74,6 +76,9 @@ extension ProcessExecutionLifecycle {
     case .invalidThread:
       _ = freeze.removeThread(id)
       return .invalidThread
+    case .invalidQoS:
+      _ = freeze.removeThread(id)
+      return .invalidQoS
     case .inconsistentMachineState:
       _ = freeze.removeThread(id)
       return .inconsistentMachineState
