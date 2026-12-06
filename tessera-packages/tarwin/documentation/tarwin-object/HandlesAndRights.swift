@@ -49,5 +49,11 @@ enum HandlesAndRights {
         DocText(#"""
         The resolution fast path is read-only and epoch-protected: a lookup pins the object inside the caller's read epoch and the pin is dropped after the operation is admitted or refused. Type checking precedes rights checking so that a handle naming the wrong kind of object is always a type error even when the caller also lacks rights, keeping error evidence deterministic and preventing rights probing across types.
         """#)
+
+        DocText("Boot-resource distribution").docHeading(1).tocID("boot-resources")
+
+        DocText(#"""
+        The ten privileged Resource objects are created by the kernel at boot, but creation alone is not capability distribution. A separate atomic handoff preflights the complete fixed population and tessera.init's table capacity, then installs one full Transfer+Inspect capability for every resource in the fixed kind order. tessera.init receives Transfer because its specified role is to pass each resource to the one service that needs it; Transfer is removed only when that service-bound move is installed, never from init's own bootstrap capability. If the population shape or table preflight fails, no handle is installed; if fixed-storage corruption makes a late installation fail, precisely the handles already installed are closed again. Applications never receive these capabilities directly.
+        """#)
     }
 }

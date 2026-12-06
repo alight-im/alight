@@ -17,7 +17,7 @@ enum ACPIThermalEvidence {
     DocText("Relative temperatures").docHeading(1).tocID("relative-temperatures")
 
     DocText(#"""
-    `_RTV` is evaluated before any temperature interface. When it is zero or absent, `_TMP` and the trip points are absolute tenths of a kelvin. When it is nonzero, ACPI defines those interfaces as offsets below the zone's critical cooling zero point. `_CRT` supplies that reference; without it a relative zone has no meaningful scale and is not partly trusted. Positive offsets lower the temperature and negative offsets represent temperatures above critical. The public reading remains absolute millidegrees Celsius, while `relativeTemperatures` preserves the evidence's provenance for audit and policy consumers.
+    `_RTV` is evaluated before any temperature interface. When it is zero or absent, `_TMP` and the trip points are absolute tenths of a kelvin. When it is nonzero, ACPI defines those interfaces as offsets below the zone's critical cooling zero point. `_CRT` supplies that reference; without it a relative zone has no meaningful scale and is not partly trusted. Offsets are unsigned tenths of a degree below that point: zero means exactly critical and ACPI gives the interface no above-critical representation. The public reading remains absolute millidegrees Celsius, while `relativeTemperatures` preserves the evidence's provenance for audit and policy consumers.
     """#)
 
     DocText(#"""

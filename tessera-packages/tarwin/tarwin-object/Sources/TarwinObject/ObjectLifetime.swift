@@ -19,6 +19,20 @@ public struct ObjectDestructionEvidence: Equatable, Sendable {
   }
 }
 
+/// Exact close-edge evidence of one object. Both counts are over operations
+/// still live when the object half of the close lane began: synchronous or
+/// otherwise registered operations first, then asynchronous signal waits. The
+/// counts are evidence, never an error; a close often has nothing to cancel.
+public struct ObjectHandleCloseEvidence: Equatable, Sendable {
+  public let operationsCancelled: Int
+  public let observersCancelled: Int
+  @_semantics("tarwin.context.any")
+  public init(operationsCancelled: Int, observersCancelled: Int) {
+    self.operationsCancelled = operationsCancelled
+    self.observersCancelled = observersCancelled
+  }
+}
+
 /// The lifetime composition edges of one kernel object, joining the header's
 /// signal word with the object-owned observer list and in-flight operation
 /// registry. Tarwin §9.1 makes the object the owner of its signal state, its
@@ -83,8 +97,32 @@ public enum ObjectLifetime {
   ) -> SignalObserverArm {
     guard TarwinObjectSignals.waitMaskValid(kind: header.kind, signals: signals)
     else { return .invalid }
-    return observers.arm(
+    return unsafe observers.arm(
       signals: signals, mode: mode, port: port, key: key,
+      currentSignals: header.signals, post: post)
+  }
+
+  /// Arm one userspace asynchronous wait with the exact process/handle
+  /// capability that admitted it, evaluated against the signal word current
+  /// under the object lock. This is the correct `Object.waitAsync` edge:
+  /// capability invalidation can later select precisely this wait, while a
+  /// duplicate capability remains live.
+  // Invariant: A port address is an opaque token here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
+  public static func armOwnedObserver(
+    header: borrowing ObjectHeader,
+    observers: borrowing SignalObserverSet,
+    signals: UInt32, mode: SignalWaitMode,
+    port: UnsafeRawPointer?, key: UInt64,
+    handleOwner: UInt64, handle: UInt64,
+    post: (SignalPosting) -> Void
+  ) -> SignalObserverArm {
+    guard TarwinObjectSignals.waitMaskValid(kind: header.kind, signals: signals)
+    else { return .invalid }
+    return unsafe observers.armOwned(
+      signals: signals, mode: mode, port: port, key: key,
+      handleOwner: handleOwner, handle: handle,
       currentSignals: header.signals, post: post)
   }
 
@@ -178,6 +216,66 @@ public enum ObjectLifetime {
     operations.cancelHandle(owner: owner, handle: handle) { completion in
       cancelled += 1
       postCompletion(completion)
+    }
+    return cancelled
+  }
+
+  /// The complete object half of close revocation for one exact
+  /// process/handle pair. The caller has already invalidated the handle in
+  /// the table edge and routed to this object; beneath this object lock the
+  /// edge cancels registered operations in registration order first and then
+  /// drains owned asynchronous waits in arming order. The order mirrors the
+  /// terminal destruction edge: registered operation cancellation is the
+  /// object's direct answer to admitted work, while observer draining is the
+  /// signal-wait half of the same close. Keeping both in one edge prevents a
+  /// composition from cancelling one registry and forgetting the other.
+  // Invariant: Port addresses are opaque tokens here: stored, compared with
+  // nil and handed back to the caller's callbacks, never followed.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func closeHandleOperationsAndObservers(
+    operations: borrowing ObjectOperationCancellationSet,
+    observers: borrowing SignalObserverSet,
+    owner: UInt64, handle: UInt64,
+    postCompletion: (ObjectOperationCompletion) -> Void,
+    postObserverEnd: (SignalObserverEnd) -> Void
+  ) -> ObjectHandleCloseEvidence {
+    var operationsCancelled = 0
+    operations.cancelHandle(owner: owner, handle: handle) { completion in
+      operationsCancelled += 1
+      postCompletion(completion)
+    }
+    var observersCancelled = 0
+    _ = observers.cancelHandle(owner: owner, handle: handle) { end in
+      observersCancelled += 1
+      postObserverEnd(end)
+    }
+    return ObjectHandleCloseEvidence(
+      operationsCancelled: operationsCancelled,
+      observersCancelled: observersCancelled)
+  }
+
+  /// Cancel every still-armed asynchronous wait admitted through exactly one
+  /// process/handle pair. This is the observer half of the same close lane as
+  /// `closeHandle(operations:...)`: the revoking table edge selects the object
+  /// and invalidates the capability before either registry is scanned, while
+  /// this edge runs beneath the object lock and reports the drained observer
+  /// ends so the composition can publish Cancelled or transfer in-flight
+  /// completion ownership exactly once. Replacement and transfer must not use
+  /// this close-only lane for rights they did not withdraw.
+  // Invariant: Port addresses are opaque tokens here: stored, compared with
+  // nil and handed back to the caller's callback, never followed.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func closeHandleObservers(
+    observers: borrowing SignalObserverSet,
+    owner: UInt64, handle: UInt64,
+    postObserverEnd: (SignalObserverEnd) -> Void
+  ) -> Int {
+    var cancelled = 0
+    _ = observers.cancelHandle(owner: owner, handle: handle) { end in
+      cancelled += 1
+      postObserverEnd(end)
     }
     return cancelled
   }

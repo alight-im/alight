@@ -42,9 +42,20 @@ public struct VirtFaultTransactionRecord {
   /// owner is publishing. It is not a live relation until backing admission
   /// and publication both succeed.
   fileprivate var reservedShare: VirtShareHandle? = nil
+  /// Shared-virtual-addressing device faults write the process page table the
+  /// processor itself can subsequently use. That table entry is a CPU consumer
+  /// independent of the device's PRI/ATS response or ATC lifetime, so its
+  /// reverse-index capacity is reserved separately even though one joint
+  /// publication operation makes both relations visible.
+  fileprivate var reservedCompanionShare: VirtShareHandle? = nil
   /// Backing-ledger capacity and lease ownership proved before publication.
   /// It does not count a consumer; the count moves only in finishPublication.
   fileprivate var admissionHandoff: VirtHandoffHandle? = nil
+  /// The backing-ledger admission of the shared-table CPU companion described
+  /// at `reservedCompanionShare`. Device relations never represent the CPU's
+  /// independent lifetime: unbinding or invalidating a PASID cannot withdraw
+  /// authority already present in the process's own page tables.
+  fileprivate var companionAdmissionHandoff: VirtHandoffHandle? = nil
   /// Intrusive in-flight-fault chain of this transaction's consumer. The
   /// bucket-head word is fixed index storage rather than transaction payload,
   /// exactly as in the share index, so it survives release and reuse of the
@@ -237,6 +248,9 @@ public struct VirtFaultDirector: ~Copyable {
     if let admission = transactions[slot].admissionHandoff {
       _ = handoffs.withdrawAdmission(admission)
     }
+    if let admission = transactions[slot].companionAdmissionHandoff {
+      _ = handoffs.withdrawAdmission(admission)
+    }
     let generation = transactions[slot].generation
     let consumerHead = transactions[slot].consumerBucketHead
     transactions[slot] = VirtFaultTransactionRecord()
@@ -261,6 +275,21 @@ public struct VirtFaultDirector: ~Copyable {
     switch operation {
     case .none, .pagerRead, .pagerWriteUpgrade: return true
     case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn: return false
+    }
+  }
+
+  /// The independent CPU relation created when an SVA device publication
+  /// writes a process page table. `VirtConsumer` intentionally keeps CPU and
+  /// device consumers distinct: a PASID retirement or ATC invalidation is not
+  /// evidence that the processor's own table entry and possible cached copy
+  /// are gone. CPU faults have no companion because their only consumer is
+  /// already the CPU relation.
+  private func sharedTableCompanion(of consumer: VirtConsumer) -> VirtConsumer? {
+    switch consumer.kind {
+    case .cpu:
+      return nil
+    case .devicePageRequest, .deviceTranslatedAccess:
+      return .cpu(addressSpace: consumer.addressSpace)
     }
   }
 
@@ -308,6 +337,7 @@ public struct VirtFaultDirector: ~Copyable {
       // admission for its own backing. Admissions never block transfers, so
       // taking it first costs the mutation nothing.
       var admission: VirtHandoffHandle? = nil
+      var companionAdmission: VirtHandoffHandle? = nil
       if operationPublishesClassifiedBacking(plan.operation) {
         guard let opened = handoffs.openForPublication(
           plan.backing.identity, kind: plan.backing.kind, lease: plan.backing.lease)
@@ -315,6 +345,15 @@ public struct VirtFaultDirector: ~Copyable {
           return .terminal(handoffAdmissionFailure(plan.backing.identity))
         }
         admission = opened
+        if sharedTableCompanion(of: request.consumer) != nil {
+          guard let companionOpened = handoffs.openForPublication(
+            plan.backing.identity, kind: plan.backing.kind, lease: plan.backing.lease)
+          else {
+            _ = handoffs.withdrawAdmission(opened)
+            return .terminal(handoffAdmissionFailure(plan.backing.identity))
+          }
+          companionAdmission = companionOpened
+        }
       }
 
       if let mutation {
@@ -326,9 +365,11 @@ public struct VirtFaultDirector: ~Copyable {
           break
         case .conflict:
           if let admission { _ = handoffs.withdrawAdmission(admission) }
+          if let companionAdmission { _ = handoffs.withdrawAdmission(companionAdmission) }
           return .terminal(.retry)
         case .invalid:
           if let admission { _ = handoffs.withdrawAdmission(admission) }
+          if let companionAdmission { _ = handoffs.withdrawAdmission(companionAdmission) }
           return .terminal(transferFailure(plan.backing.identity))
         }
       }
@@ -340,6 +381,9 @@ public struct VirtFaultDirector: ~Copyable {
       else {
         if let admission {
           _ = handoffs.withdrawAdmission(admission)
+        }
+        if let companionAdmission {
+          _ = handoffs.withdrawAdmission(companionAdmission)
         }
         if let mutation {
           _ = handoffs.cancelTransfer(plan.backing.identity, mutation: mutation)
@@ -358,6 +402,7 @@ public struct VirtFaultDirector: ~Copyable {
       transactions[slot].mappingEpoch = plan.mappingEpoch
       transactions[slot].mutation = mutation
       transactions[slot].admissionHandoff = admission
+      transactions[slot].companionAdmissionHandoff = companionAdmission
       transactions[slot].state = plan.revocation == .none ? .awaitingBacking : .awaitingRevocation
       transactionState.pointee.activeCount += 1
       linkConsumer(slot)
@@ -604,10 +649,14 @@ public struct VirtFaultDirector: ~Copyable {
     // already stale and publication will refuse it, which is the proof this
     // admission exists to provide.
     var admission = transactions[slot].admissionHandoff
-    if let existing = admission, finalIdentity != old.identity {
-      _ = handoffs.withdrawAdmission(existing)
+    var companionAdmission = transactions[slot].companionAdmissionHandoff
+    if finalIdentity != old.identity {
+      if let existing = admission { _ = handoffs.withdrawAdmission(existing) }
+      if let existing = companionAdmission { _ = handoffs.withdrawAdmission(existing) }
       transactions[slot].admissionHandoff = nil
+      transactions[slot].companionAdmissionHandoff = nil
       admission = nil
+      companionAdmission = nil
     }
     if admission == nil {
       guard let opened = handoffs.openForPublication(
@@ -619,6 +668,17 @@ public struct VirtFaultDirector: ~Copyable {
       }
       admission = opened
       transactions[slot].admissionHandoff = admission
+      if sharedTableCompanion(of: request.consumer) != nil {
+        guard let companionOpened = handoffs.openForPublication(
+          finalBacking.identity, kind: finalBacking.kind, lease: finalBacking.lease)
+        else {
+          let failure = handoffAdmissionFailure(finalBacking.identity)
+          releaseTransaction(slot)
+          return VirtBackingAdvance(step: .terminal(failure), handoff: handoff)
+        }
+        companionAdmission = companionOpened
+        transactions[slot].companionAdmissionHandoff = companionAdmission
+      }
     }
     let publication = transactions[slot].publication
     let write = publication.permission == .writable
@@ -638,9 +698,28 @@ public struct VirtFaultDirector: ~Copyable {
       }
       reservation = reserved
     }
+    var companionReservation: VirtShareHandle? = nil
+    if let companion = sharedTableCompanion(of: request.consumer),
+      shares.lookup(
+        finalBacking.identity, consumer: companion, virtualAddress: request.pageBase) == nil
+    {
+      guard shares.canInsert(
+        finalBacking.identity, consumer: companion, virtualAddress: request.pageBase),
+        let reservedCompanion = shares.reservePublication(
+          finalBacking.identity, consumer: companion,
+          virtualAddress: request.pageBase, write: write, execute: execute)
+      else {
+        if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+        releaseTransaction(slot)
+        return VirtBackingAdvance(step: .terminal(.configurationExhausted), handoff: handoff)
+      }
+      companionReservation = reservedCompanion
+    }
     transactions[slot].backing = finalBacking
     transactions[slot].reservedShare = reservation
+    transactions[slot].reservedCompanionShare = companionReservation
     transactions[slot].admissionHandoff = admission
+    transactions[slot].companionAdmissionHandoff = companionAdmission
     transactions[slot].state = .awaitingPublication
     return VirtBackingAdvance(
       step: .publish(finalBacking.identity, transactions[slot].publication), handoff: handoff)
@@ -649,6 +728,84 @@ public struct VirtFaultDirector: ~Copyable {
   private func handoffAdmissionFailure(_ identity: VirtBackingIdentity) -> VirtFaultTerminal {
     if handoffs.snapshot(of: identity) == nil { return .configurationExhausted }
     return .retry
+  }
+
+  private enum VirtPublicationLinkResult {
+    case linkedNewConsumer
+    case linkedExistingConsumer
+    case retry
+    case tablesRefused
+  }
+
+  /// Link one exactly proved publication relation. The operation is shared
+  /// by the faulting consumer and the CPU companion of an SVA device
+  /// publication; both consume the same backing and therefore use identical
+  /// authority bits, but their lifetimes and invalidation mechanisms remain
+  /// separate relations as MM-238 requires.
+  private func linkPublication(
+    backing: VirtBackingSnapshot,
+    consumer: VirtConsumer,
+    pageBase: UInt64,
+    write: Bool,
+    execute: Bool,
+    reservation: VirtShareHandle?,
+    admission: VirtHandoffHandle?
+  ) -> VirtPublicationLinkResult {
+    func cancelReservation() {
+      if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+    }
+    let existing = shares.lookup(
+      backing.identity, consumer: consumer, virtualAddress: pageBase)
+    guard let handoffHandle = admission else {
+      cancelReservation()
+      return .tablesRefused
+    }
+
+    if let existing {
+      // Repeat publication is idempotent, but read-to-write and
+      // read-to-execute upgrades move exactly their scoped authority counts.
+      if write && !existing.writePublished {
+        guard !existing.executePublished,
+          shares.setPermissions(existing.handle, write: true, execute: execute)
+        else {
+          cancelReservation()
+          return .tablesRefused
+        }
+        guard handoffs.markWritePublished(handoffHandle) else {
+          _ = shares.setPermissions(
+            existing.handle, write: existing.writePublished, execute: existing.executePublished)
+          cancelReservation()
+          return .tablesRefused
+        }
+      } else if execute != existing.executePublished {
+        guard execute, !existing.executePublished,
+          shares.setPermissions(existing.handle, write: existing.writePublished, execute: true)
+        else {
+          cancelReservation()
+          return .tablesRefused
+        }
+        guard handoffs.markExecutePublished(handoffHandle) else {
+          _ = shares.setPermissions(
+            existing.handle, write: existing.writePublished, execute: existing.executePublished)
+          cancelReservation()
+          return .tablesRefused
+        }
+      }
+      cancelReservation()
+      return .linkedExistingConsumer
+    }
+
+    guard let reservation else { return .tablesRefused }
+    guard handoffs.publish(handoffHandle, write: write, execute: execute) else {
+      _ = shares.cancelPublicationReservation(reservation)
+      return .retry
+    }
+    guard shares.commitPublication(reservation) else {
+      _ = handoffs.unpublish(handoffHandle, write: write, execute: execute)
+      _ = shares.cancelPublicationReservation(reservation)
+      return .tablesRefused
+    }
+    return .linkedNewConsumer
   }
 
   /// Finish after the translation owner reports publication. Reverse-index
@@ -681,8 +838,10 @@ public struct VirtFaultDirector: ~Copyable {
     let backing = transactions[slot].backing
     let publication = transactions[slot].publication
     let reservation = transactions[slot].reservedShare
+    let companionReservation = transactions[slot].reservedCompanionShare
     if !published {
       if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+      if let companionReservation { _ = shares.cancelPublicationReservation(companionReservation) }
       releaseTransaction(slot)
       return .terminal(.retry)
     }
@@ -690,100 +849,49 @@ public struct VirtFaultDirector: ~Copyable {
       publishedPermission == publication.permission
     else {
       if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+      if let companionReservation { _ = shares.cancelPublicationReservation(companionReservation) }
       releaseTransaction(slot)
       return .terminal(.tablesRefused)
     }
 
     let write = publication.permission == .writable
     let execute = publication.permission == .executable
-    let existing = shares.lookup(
-      backing.identity, consumer: request.consumer, virtualAddress: request.pageBase)
-    guard let handoffHandle = transactions[slot].admissionHandoff else {
-      if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+    let primary = linkPublication(
+      backing: backing, consumer: request.consumer, pageBase: request.pageBase,
+      write: write, execute: execute,
+      reservation: reservation, admission: transactions[slot].admissionHandoff)
+    switch primary {
+    case .linkedNewConsumer:
+      transactions[slot].admissionHandoff = nil
+    case .linkedExistingConsumer:
+      break
+    case .retry:
+      if let companionReservation { _ = shares.cancelPublicationReservation(companionReservation) }
+      releaseTransaction(slot)
+      return .terminal(.retry)
+    case .tablesRefused:
+      if let companionReservation { _ = shares.cancelPublicationReservation(companionReservation) }
       releaseTransaction(slot)
       return .terminal(.tablesRefused)
     }
 
-    if let existing {
-      // A repeat publication of the same relation is idempotent. A read-only
-      // relation upgraded to writable is not: the write-consumer count that
-      // gates later backing transfers must move with the translation bits.
-      if write && !existing.writePublished {
-        // Read-to-write upgrade is the only repeatable in-place transition
-        // this machine may account for. A previously executable relation
-        // belongs to an older protection epoch and must have been revoked by
-        // the protection change; folding it into a write count here would
-        // conceal a missing revocation.
-        guard !existing.executePublished,
-          shares.setPermissions(existing.handle, write: true, execute: execute)
-        else {
-          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
-          releaseTransaction(slot)
-          return .terminal(.tablesRefused)
-        }
-        guard handoffs.markWritePublished(handoffHandle) else {
-          _ = shares.setPermissions(
-            existing.handle, write: existing.writePublished, execute: existing.executePublished)
-          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
-          releaseTransaction(slot)
-          return .terminal(.tablesRefused)
-        }
-      } else if execute != existing.executePublished {
-        // The only repeatable in-place execute transition is the upgrade of a
-        // read-only relation on a read-execute mapping: the read fault of a
-        // code page publishes read-only, and a later execute of the same page
-        // re-faults because the translation lacked the execute bit. The
-        // reverse cannot be a fault outcome — an executable translation never
-        // faults for read — so a downgrade here means a protection change's
-        // revocation was skipped, which is an integration failure rather than
-        // a state this machine may silently recount.
-        guard execute, !existing.executePublished,
-          shares.setPermissions(existing.handle, write: existing.writePublished, execute: true)
-        else {
-          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
-          releaseTransaction(slot)
-          return .terminal(.tablesRefused)
-        }
-        guard handoffs.markExecutePublished(handoffHandle) else {
-          _ = shares.setPermissions(
-            existing.handle, write: existing.writePublished, execute: existing.executePublished)
-          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
-          releaseTransaction(slot)
-          return .terminal(.tablesRefused)
-        }
-      }
-      if let reservation {
-        // The exact live relation already existed, so the capacity reserved
-        // for this transaction was not needed after all. It never represented
-        // a second consumer.
-        _ = shares.cancelPublicationReservation(reservation)
-      }
-    } else {
-      guard let reservation else {
-        releaseTransaction(slot)
-        return .terminal(.tablesRefused)
-      }
-      guard handoffs.publish(handoffHandle, write: write, execute: execute) else {
-        // Publication is refused when the admission's backing epoch closed
-        // or entered a transfer while the fault was in flight. That is a lost
-        // race, never a configuration failure: the access retries as a fresh
-        // fault and classifies whatever backing the object carries now. The
-        // stale admission itself is withdrawn with the transaction release.
-        _ = shares.cancelPublicationReservation(reservation)
-        releaseTransaction(slot)
-        return .terminal(.retry)
-      }
-      // The admission is consumed by the conversion into a consumer; the
-      // transaction must not withdraw it when it releases.
-      transactions[slot].admissionHandoff = nil
-      guard shares.commitPublication(reservation) else {
-        // This is unreachable when the serialized caller uses the handle pair
-        // returned by one reservation. If a malformed integration reaches it,
-        // reverse both sides of admission rather than leaving them split. The
-        // publish conversion already consumed the admission, so unpublishing
-        // the consumer leaves nothing further to withdraw.
-        _ = handoffs.unpublish(handoffHandle, write: write, execute: execute)
-        _ = shares.cancelPublicationReservation(reservation)
+    if let companion = sharedTableCompanion(of: request.consumer) {
+      let linkedCompanion = linkPublication(
+        backing: backing, consumer: companion, pageBase: request.pageBase,
+        write: write, execute: execute,
+        reservation: companionReservation,
+        admission: transactions[slot].companionAdmissionHandoff)
+      switch linkedCompanion {
+      case .linkedNewConsumer:
+        transactions[slot].companionAdmissionHandoff = nil
+      case .linkedExistingConsumer:
+        break
+      case .retry, .tablesRefused:
+        // Correct serialized integration cannot reach this after capacity
+        // was reserved and the joint publication proof was accepted. If a
+        // malformed integration does, the transaction still fails closed
+        // rather than silently pretending the companion's independent CPU
+        // lifetime is the device relation.
         releaseTransaction(slot)
         return .terminal(.tablesRefused)
       }
@@ -792,7 +900,6 @@ public struct VirtFaultDirector: ~Copyable {
     releaseTransaction(slot)
     return .completed
   }
-
 
   /// Cancel every in-flight fault of one consumer that has not already entered
   /// its publication critical section. An operation not yet marked started is

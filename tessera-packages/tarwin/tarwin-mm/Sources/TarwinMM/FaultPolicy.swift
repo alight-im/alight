@@ -164,6 +164,12 @@ public enum ObjectFaultPermission: UInt8, Equatable, Sendable {
   case exception = 0
   case mapReadOnly = 1
   case mapWritable = 2
+  /// Execute publication of a read-execute mapping. The object-level CPU
+  /// fault driver historically needed only read/write because the processor
+  /// fault entry already decoded execution; SVA answers must carry the exact
+  /// device permission explicitly because PRI/ATS requests carry read, write
+  /// and execute bits independently.
+  case mapExecutable = 3
 }
 
 /// Translation the architecture layer may publish after the object-level
@@ -188,6 +194,8 @@ public struct ObjectFaultResolution: Equatable, Sendable {
     permission: .mapReadOnly, cachePolicy: .writeBack)
   public static let mapWritable = ObjectFaultResolution(
     permission: .mapWritable, cachePolicy: .writeBack)
+  public static let mapExecutable = ObjectFaultResolution(
+    permission: .mapExecutable, cachePolicy: .writeBack)
 
   public func withCachePolicy(_ policy: MemoryCachePolicy) -> ObjectFaultResolution {
     ObjectFaultResolution(permission: permission, cachePolicy: policy)

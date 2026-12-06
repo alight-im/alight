@@ -174,7 +174,7 @@ extension UserAddressSpace {
   // Invariant: the pointer names a record its supplier keeps allocated and
   // initialized for as long as this value is used (the supplier's contract);
   // it is reached only for the duration of this call.
-  private borrowing func largePageForFault(
+  public borrowing func largePageForFault(
     space: borrowing MemoryObjectSpace, info: MappingInfo, address: UInt64,
     probes: UnsafeMutablePointer<PageFaultProbeCount>?
   ) -> LargePagePromotionProof? {
@@ -208,7 +208,7 @@ extension UserAddressSpace {
   /// transparent kind of this architecture, no larger than a reservation
   /// may be, whose aligned extent around the address lies inside the
   /// mapping. Nil when the mapping holds no such extent.
-  borrowing func largePagePlacement(info: MappingInfo, address: UInt64) -> LargePagePlacement? {
+  public borrowing func largePagePlacement(info: MappingInfo, address: UInt64) -> LargePagePlacement? {
     var best: LargePagePlacement? = nil
     var rank = 0
     while let kind = transparentLargePageKind(architecture, rank: rank) {

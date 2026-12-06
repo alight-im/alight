@@ -46,7 +46,7 @@ private struct DiagnosticNameBuffer: ~Copyable {
   func store(_ bytes: UnsafeRawBufferPointer) {
     var words: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
       (0, 0, 0, 0, 0, 0, 0, 0)
-    withUnsafeMutableBytes(of: &words) { raw in
+    unsafe withUnsafeMutableBytes(of: &words) { raw in
       for i in 0..<64 { unsafe raw[i] = i < bytes.count ? bytes[i] : 0 }
     }
     word0.store(words.0, ordering: .releasing)
@@ -229,7 +229,7 @@ public struct ObjectHeader: ~Copyable, Sendable {
       guard namePublished.load(ordering: .acquiring) == publication else { continue }
       let length = (publication >> 1) & 0x7f
       let count = min(dest.count, Int(length))
-      withUnsafeBytes(of: words) { raw in
+      unsafe withUnsafeBytes(of: words) { raw in
         for i in 0..<count { unsafe dest[i] = raw[i] }
       }
       return length

@@ -28,7 +28,8 @@ and fan speeds.
     full re-read. Temperatures are millidegrees Celsius, converted as the
     kernel converts them. `_RTV` is honoured before any of them is read:
     a relative zone's critical trip point is the absolute zero reference
-    and every other temperature is its signed offset below that reference.
+    and every other temperature is its unsigned offset below that
+    reference; ACPI gives the interface no above-critical representation.
   - `ThermalTrips.cooling(at:)` is what a temperature asks of each cooling
     device the zone names (`CoolingRequest`): nothing below the coolest
     trip point that lists the device, the hottest one reached otherwise,

@@ -16,6 +16,7 @@ private final class LifetimeFixture {
   let operationStorage: UnsafeMutableBufferPointer<ObjectOperation>
   let operationState: UnsafeMutablePointer<ObjectOperationState>
   let buckets: UnsafeMutableBufferPointer<ObjectOperationHandleBucket>
+  let observerBuckets: UnsafeMutableBufferPointer<SignalObserverHandleBucket>
   let observers: SignalObserverSet
   let operations: ObjectOperationCancellationSet
   let port: UnsafeMutablePointer<UInt64>
@@ -37,9 +38,12 @@ private final class LifetimeFixture {
     operationState = UnsafeMutablePointer<ObjectOperationState>.allocate(capacity: 1)
     operationState.initialize(to: ObjectOperationState())
     buckets = UnsafeMutableBufferPointer<ObjectOperationHandleBucket>.allocate(capacity: 8)
+    observerBuckets = UnsafeMutableBufferPointer<SignalObserverHandleBucket>.allocate(capacity: 8)
+    observerBuckets.initialize(repeating: SignalObserverHandleBucket())
     port = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
     port.initialize(to: 0x1F7E)
-    guard let observers = SignalObserverSet(observers: observerStorage, state: observerState),
+    guard let observers = SignalObserverSet(
+      observers: observerStorage, state: observerState, handleBuckets: observerBuckets),
       let operations = ObjectOperationCancellationSet(
         operations: operationStorage, state: operationState, handleBuckets: buckets)
     else { return nil }
@@ -75,6 +79,8 @@ private final class LifetimeFixture {
     operationState.deallocate()
     buckets.deinitialize()
     buckets.deallocate()
+    observerBuckets.deinitialize()
+    observerBuckets.deallocate()
     port.deinitialize(count: 1)
     port.deallocate()
   }
@@ -247,6 +253,49 @@ final class ObjectLifetimeTests: XCTestCase {
       .completion(operation: 4, key: 40, cancelled: true),
     ])
     XCTAssertEqual(fixture.operations.armedCount(), 2)
+  }
+
+  func testCloseHandleCompositionCancelsOperationsThenOwnedObserversExactly() {
+    guard let fixture = LifetimeFixture(observerCapacity: 4, operationCapacity: 4)
+    else { return XCTFail("fixture creation failed") }
+    for operation in [UInt64(1), 2] {
+      guard case .armed = fixture.operations.begin(
+        operation: operation, handleOwner: 77, handle: 7,
+        key: operation * 10, argument: 0, port: fixture.rawPort)
+      else { return XCTFail("operation did not register") }
+    }
+    for key in [UInt64(100), 101] {
+      guard case .armed(_, delivered: false) = ObjectLifetime.armOwnedObserver(
+        header: fixture.header.pointee, observers: fixture.observers,
+        signals: TarwinSignal.readable, mode: .once,
+        port: fixture.rawPort, key: key,
+        handleOwner: 77, handle: 7, post: { _ in })
+      else { return XCTFail("owned observer did not arm") }
+    }
+    guard case .armed(_, delivered: false) = ObjectLifetime.armOwnedObserver(
+      header: fixture.header.pointee, observers: fixture.observers,
+      signals: TarwinSignal.readable, mode: .once,
+      port: fixture.rawPort, key: 102,
+      handleOwner: 77, handle: 8, post: { _ in })
+    else { return XCTFail("duplicate-handle observer did not arm") }
+
+    var events: [TerminalEvent] = []
+    let evidence = ObjectLifetime.closeHandleOperationsAndObservers(
+      operations: fixture.operations, observers: fixture.observers,
+      owner: 77, handle: 7,
+      postCompletion: { events.append(.completion(
+        operation: $0.operation, key: $0.key, cancelled: $0.cancelled)) },
+      postObserverEnd: { events.append(.observerEnd(
+        key: $0.key, completionInFlight: $0.completionInFlight)) })
+    XCTAssertEqual(evidence, ObjectHandleCloseEvidence(
+      operationsCancelled: 2, observersCancelled: 2))
+    XCTAssertEqual(events, [
+      .completion(operation: 1, key: 10, cancelled: true),
+      .completion(operation: 2, key: 20, cancelled: true),
+      .observerEnd(key: 100, completionInFlight: false),
+      .observerEnd(key: 101, completionInFlight: false),
+    ])
+    XCTAssertEqual(fixture.observers.armedCount(), 1)
   }
 
   func testObserverArmingRejectsBitsOutsideTheExactKindsSignalVocabulary() {

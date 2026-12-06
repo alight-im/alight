@@ -97,10 +97,9 @@ extension KernelMemorySpace {
   /// compression, swap and teardown, so no mutation can interpose between
   /// the snapshot and publication in this synchronous integration.
   ///
-  /// Device PRI/ATS publication is deliberately not approximated here. This
-  /// entry services the CPU consumer named by `map`; device faults still use
-  /// `serviceDeviceFault` until the IOMMU owns a publication operation that
-  /// can prove the device translation it wrote.
+  /// Device PRI/ATS requests use `directedDeviceFault`, whose IOMMU-owned
+  /// joint publication operation carries the device-specific proof. This
+  /// entry remains the CPU consumer path named by `map`.
   @_semantics("tarwin.context.sleepable")
   public func directedPageFault<Translations: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: Translations,
@@ -154,7 +153,7 @@ extension KernelMemorySpace {
 
       while true {
         switch step {
-        case .revokeTranslations(_, _):
+        case .revokeTranslations(_, let scope):
           var drained = true
           while true {
             guard let report = director.executeTranslationRevocationBatch(transaction, invalidate: { entry in
@@ -163,18 +162,24 @@ extension KernelMemorySpace {
                 guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
                 let size = UInt64(unsafe composition.pointee.objects.pageSize)
                 let done: Bool
-                if entry.writePublished, entry.executePublished {
-                  done = translations.revokeWriteOrExecute(
-                    slot: slot, base: entry.virtualAddress, size: size)
-                } else if entry.writePublished {
-                  done = translations.revokeWrite(
-                    slot: slot, base: entry.virtualAddress, size: size)
-                } else if entry.executePublished {
-                  done = translations.revokeExecute(
-                    slot: slot, base: entry.virtualAddress, size: size)
-                } else {
+                switch scope {
+                case .allConsumers:
                   done = translations.remove(
                     slot: slot, base: entry.virtualAddress, size: size)
+                case .writableConsumers:
+                  done = translations.revokeWrite(
+                    slot: slot, base: entry.virtualAddress, size: size)
+                case .executeConsumers:
+                  done = translations.revokeExecute(
+                    slot: slot, base: entry.virtualAddress, size: size)
+                case .writableOrExecuteConsumers:
+                  done = translations.revokeWriteOrExecute(
+                    slot: slot, base: entry.virtualAddress, size: size)
+                case .none:
+                  // The director never emits a revocation step for `.none`;
+                  // treating it as removal would destroy authority the plan
+                  // never asked to revoke.
+                  done = false
                 }
                 syncTranslationTableMemory(slot: slot, translations: translations)
                 return done
@@ -205,13 +210,26 @@ extension KernelMemorySpace {
           guard let object = reacquireObject(forBacking: identity) else {
             return fault.origin == .user ? .exception(failure) : .copyFault(failure)
           }
+          // Allocate the replacement frame inside the transparent extent
+          // before promotion is even considered. Without this placement the
+          // first backing mutation can populate a fragment outside the
+          // aligned extent and make the exact promotion proof impossible
+          // until reclaim or copy work happens to rebuild contiguity.
+          let placement: LargePagePlacement?
+          if let info = spaces[faultSlot].lookup(
+            fault.address, write: fault.access == .write, execute: fault.access == .execute)
+          {
+            placement = spaces[faultSlot].largePagePlacement(info: info, address: fault.address)
+          } else {
+            placement = nil
+          }
           let advance: VirtBackingAdvance?
           if operation == .decompress || operation == .swapIn {
             advance = unsafe performVirtBackingRestoration(
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,
               expectedIdentity: identity, operation: operation,
-              mappingEpoch: mappingEpoch)
+              mappingEpoch: mappingEpoch, placement: placement)
           } else {
             advance = unsafe performVirtBackingOperation(
               director: director, transaction: transaction,
@@ -219,7 +237,7 @@ extension KernelMemorySpace {
               expectedIdentity: identity, operation: operation,
               writable: fault.access == .write,
               tagged: tagged,
-              mappingEpoch: mappingEpoch,
+              mappingEpoch: mappingEpoch, placement: placement,
               fileReadAhead: fileReadAhead)
           }
           guard let advance else {
@@ -258,3 +276,207 @@ extension KernelMemorySpace {
       ?? (fault.origin == .user ? .exception(failure) : .copyFault(failure))
   }
 }
+
+private func deviceFaultAccess(_ request: DevicePageRequest) -> VirtFaultAccess? {
+  if request.write { return request.execute ? nil : .write }
+  return request.execute ? .execute : .read
+}
+
+private func deviceTerminalResolution(_ terminal: VirtFaultTerminal) -> ObjectFaultResolution {
+  .exception
+}
+
+extension KernelMemorySpace {
+  /// Service one PRI or ATS request through the section 13.5 director and
+  /// the exact joint publication operation supplied by the device/IOMMU
+  /// owner. The request is authenticated against the live binding epoch
+  /// before any mapping or backing state is examined; a stale epoch is an
+  /// exception, never a service using a rebound PASID.
+  ///
+  /// `publishDevice` is not a notification hook. It is the device owner's
+  /// atomic publication operation: it may prepare its response, invoke the
+  /// supplied shared-table publication closure exactly once, complete the
+  /// PRI/ATS response or ATS grant, and only then return proof naming the
+  /// same consumer, page and permission. Returning nil before the shared
+  /// table closure runs publishes nothing. Once the table closure has run,
+  /// the operation is contractually committed; malformed or absent proof is
+  /// an integration failure and the director fails closed rather than
+  /// inventing a translation.
+  ///
+  /// The director separately reverse-indexes the device relation and the
+  /// CPU companion relation created because the process page table itself
+  /// was written. Device unbinding can therefore drop the PASID/ATC lifetime
+  /// without pretending the processor's own translation lifetime ended too.
+  @_semantics("tarwin.context.sleepable")
+  public func directedDeviceFault<Translations: KernelAddressTranslations>(
+    _ request: DevicePageRequest, translations: Translations,
+    director: borrowing VirtFaultDirector,
+    publishDevice: @escaping (DirectedDevicePublication, () -> Bool)
+      -> DirectedDevicePublicationProof?,
+    fileReadAhead: FileReadAheadContext? = nil,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> DeviceFaultServiceAttempt? {
+    serialized {
+      guard let access = deviceFaultAccess(request),
+        let faultSlot = slot(ofAddressSpace: request.process),
+        unsafe composition.pointee.backingProviders != nil
+      else { return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false) }
+      let bindingTable = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      guard request.pageTableEpoch != 0,
+        bindingTable.pageTableEpoch(
+          device: request.device, pasid: request.pasid, process: request.process)
+          == request.pageTableEpoch
+      else { return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false) }
+
+      let consumer: VirtConsumer = request.kind == .pageRequestInterface
+        ? .devicePageRequest(
+          device: request.device, pasid: request.pasid, addressSpace: request.process)
+        : .deviceTranslatedAccess(
+          device: request.device, pasid: request.pasid, addressSpace: request.process)
+      let lookup = unsafe virtMemoryFaultLookup(
+        at: request.address, in: spaces[faultSlot], objects: composition.pointee.objects)
+      let virtRequest = VirtFaultRequest(
+        consumer: consumer, address: request.address, access: access,
+        origin: .device, cause: .translation, userBits: userBits,
+        pageSize: UInt64(unsafe composition.pointee.objects.pageSize),
+        architecture: architecture,
+        deviceBinding: VirtDeviceBindingSnapshot(
+          consumer: consumer, pageTableEpoch: request.pageTableEpoch))
+      let transaction: VirtFaultTransactionHandle
+      var step: VirtFaultStep
+      switch director.begin(virtRequest, lookup: lookup) {
+      case .terminal(let terminal):
+        return DeviceFaultServiceAttempt(
+          resolution: deviceTerminalResolution(terminal),
+          waitForMemory: terminal == .waitForMemory)
+      case .transaction(let handle, let first):
+        transaction = handle
+        step = first
+      }
+
+      let mappingEpoch: UInt64
+      let tagged: Bool
+      if case .mapping(let snapshot) = lookup {
+        mappingEpoch = snapshot.mappingEpoch
+        tagged = snapshot.backing.tagged
+      } else {
+        mappingEpoch = 0
+        tagged = false
+      }
+      var finalPermission: VirtPublicationPermission? = nil
+
+      while true {
+        switch step {
+        case .revokeTranslations(_, let scope):
+          var drained = true
+          while true {
+            guard let report = director.executeTranslationRevocationBatch(transaction, invalidate: { entry in
+              switch entry.consumer.kind {
+              case .cpu:
+                guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
+                let size = UInt64(unsafe composition.pointee.objects.pageSize)
+                let done: Bool
+                switch scope {
+                case .allConsumers:
+                  done = translations.remove(slot: slot, base: entry.virtualAddress, size: size)
+                case .writableConsumers:
+                  done = translations.revokeWrite(slot: slot, base: entry.virtualAddress, size: size)
+                case .executeConsumers:
+                  done = translations.revokeExecute(slot: slot, base: entry.virtualAddress, size: size)
+                case .writableOrExecuteConsumers:
+                  done = translations.revokeWriteOrExecute(slot: slot, base: entry.virtualAddress, size: size)
+                case .none:
+                  done = false
+                }
+                syncTranslationTableMemory(slot: slot, translations: translations)
+                return done
+              case .devicePageRequest, .deviceTranslatedAccess:
+                return invalidateDevice(
+                  entry.consumer.device, entry.consumer.pasid,
+                  entry.virtualAddress, UInt64(unsafe composition.pointee.objects.pageSize))
+              }
+            })
+            else {
+              drained = false
+              break
+            }
+            if report.failed != 0 {
+              drained = false
+              break
+            }
+            if report.exhaustedTargets { break }
+            if report.targetCount == 0 && !translationRevocationBatchWorkRemains(report) { break }
+          }
+          step = director.finishRevocation(transaction, complete: drained)
+
+        case .restoreBacking(let operation, let identity):
+          guard let object = reacquireObject(forBacking: identity) else {
+            return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
+          }
+          let placement: LargePagePlacement?
+          if let info = spaces[faultSlot].lookup(
+            request.address, write: request.write, execute: request.execute)
+          {
+            placement = spaces[faultSlot].largePagePlacement(info: info, address: request.address)
+          } else {
+            placement = nil
+          }
+          let advance: VirtBackingAdvance?
+          if operation == .decompress || operation == .swapIn {
+            advance = unsafe performVirtBackingRestoration(
+              director: director, transaction: transaction,
+              composition: composition.pointee, object: object, page: identity.page,
+              expectedIdentity: identity, operation: operation,
+              mappingEpoch: mappingEpoch, placement: placement)
+          } else {
+            advance = unsafe performVirtBackingOperation(
+              director: director, transaction: transaction,
+              composition: composition.pointee, object: object, page: identity.page,
+              expectedIdentity: identity, operation: operation,
+              writable: request.write,
+              tagged: tagged,
+              mappingEpoch: mappingEpoch, placement: placement,
+              fileReadAhead: fileReadAhead)
+          }
+          guard let advance else {
+            return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
+          }
+          if let lease = advance.handoff?.lease,
+            let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage
+          {
+            unpin(lease.token, lease.dirty)
+          }
+          step = advance.step
+
+        case .publish(let backing, let publication):
+          guard let finished = settleDirectedPublication(
+            transaction: transaction, backing: backing, publication: publication,
+            pageBase: virtRequest.pageBase, consumer: virtRequest.consumer,
+            translations: translations, director: director,
+            publishDevice: publishDevice)
+          else {
+            return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
+          }
+          finalPermission = publication.permission
+          step = finished
+          syncTranslationTableMemory(slot: faultSlot, translations: translations)
+
+        case .terminal(let terminal):
+          return DeviceFaultServiceAttempt(
+            resolution: deviceTerminalResolution(terminal),
+            waitForMemory: terminal == .waitForMemory)
+        case .completed:
+          let resolution: ObjectFaultResolution
+          switch finalPermission {
+          case .writable: resolution = .mapWritable
+          case .executable: resolution = .mapExecutable
+          case .readOnly, nil: resolution = .mapReadOnly
+          }
+          return DeviceFaultServiceAttempt(resolution: resolution, waitForMemory: false)
+        }
+      }
+    }
+  }
+}
+
