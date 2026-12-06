@@ -8,13 +8,13 @@ enum DecisionEX075AWorkerManagedMptcpSessionBinds244A47DE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A worker-managed MPTCP session binds its initial local address to ID zero and reuses one stable ID for each additional local source address in active JOINs, passive JOIN replies and ADD_ADDR. Conflicting explicit advertisements and exhausted ID space are rejected; IDs stay reserved after REMOVE_ADDR. Both active and passive JOINs draw single-use nonces from the same session stream.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 sections 3.2 and 3.4.1 require an address ID to identify one source address and make the initial ID zero. A listener-wide fixed ID or a fresh ID per subflow breaks address correlation, while reusing a withdrawn ID before removal is fully reconciled can misidentify an existing path.
         """#)
 

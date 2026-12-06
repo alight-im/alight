@@ -8,13 +8,13 @@ enum DecisionAH050HostedusercopyHasTheBulkMembersOfF1FA133D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `HostedUserCopy` has the bulk members of `UserCopyPrimitive` (`loadUserBytes(from:into:)`, `storeUserBytes(_:to:)`; section 10.3: "through the architecture copy routines"), one pass a page at a time. A refused `storeUserBytes` has written the pages before the one it stopped at; `copyOut` remains the store that checks every page first and writes nothing when refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The boundary allows a failed bulk store to have written a prefix, and the hardware ports' copy routines do; a hosted store that wrote nothing would let a kernel path that relies on it pass on the host and fail on hardware. Without the members the hosted port took the boundary's word-at-a-time fallback, about 160 times the cost for a page (`testBulkUserCopyDoesNotGrowWithMappedPages`).
         """#)
 

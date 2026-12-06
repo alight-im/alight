@@ -8,13 +8,13 @@ enum DecisionLT009TheTimePageAndThePower865F343C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The time page and the power page are read through small readers (`TimePage`, `PowerPage`) that take the mapped page and, for time, an injected hardware counter; a read that cannot be made consistent (writer in progress after the bounded retries of PW-003, an out-of-range field) answers nothing and the caller falls back to the system call.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §10.4 and §17 require these reads to need no system call; the counter instruction differs per instruction set and belongs to the entry layer. A torn or out-of-range record must never reach an application.
         """#)
 

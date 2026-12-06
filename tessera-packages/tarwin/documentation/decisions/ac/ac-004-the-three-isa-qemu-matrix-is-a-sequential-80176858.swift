@@ -8,13 +8,13 @@ enum DecisionAC004TheThreeIsaQemuMatrixIs80176858 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The three-ISA QEMU matrix is a sequential development harness whose rows are explicitly namespaced `development.*`: stage-two translation, allocator, boot-CPU scheduler, console, and IRQ/timer diagnostics. A row passes only when its freestanding emulator diagnostic exits cleanly; missing QEMU/toolchain support is reported as not verified. `SWIFT_TOOLCHAIN` is authoritative when set: an incomplete named toolchain blocks the run rather than falling back to another compiler. These rows are never encoded as physical or W0/W1 acceptance evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin needs continuous three-architecture emulator execution long before signed init and reference hardware exist, but the specification does not make those debug diagnostics equivalent to the section 34 suites. A separate namespace preserves real execution evidence without weakening acceptance authority or hiding missing coverage. Making an explicit toolchain authoritative prevents an operator error from silently producing evidence with a different compiler than requested.
         """#)
 

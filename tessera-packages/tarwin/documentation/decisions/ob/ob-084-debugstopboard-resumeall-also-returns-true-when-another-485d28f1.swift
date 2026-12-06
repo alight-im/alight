@@ -8,13 +8,13 @@ enum DecisionOB084DebugstopboardResumeallAlsoReturnsTrueWhen485D28F1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DebugStopBoard.resumeAll` also returns, true, when another processor has begun a new stop before every processor of the old one was seen to leave.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A processor that leaves a stop at a breakpoint stops the machine again at once, and processors are held for it while the resumer still counts held processors: on the rv64 and aarch64 machines the count never read zero and the resume gave up. The resumer is one of the processors the new stop waits for.
         """#)
 

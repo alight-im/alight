@@ -8,13 +8,13 @@ enum DecisionDV042TheDriverApiCatalogIsAn9BFD6A95 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Driver API catalog is an explicit closed, versioned set. The initial 26.11 catalog contains the 47 family spellings named by DeviceKit.md sections 10 through 15 and 18.4; `Camera` is the service-facing family, while `CameraSensor` and `ImageSignalProcessor` remain distinct hardware-driver families. Manifest validation rejects empty or uncataloged `offers`/`uses` names for the package's target version; versions before 26.11 have no catalog, and later versions inherit all earlier families until a future catalog revision adds one.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md allows new families only by Driver API version and says devices of a class with no family cannot be supported, but does not give one machine-checkable catalog. Explicit introduction versions are the smallest representation that lets the twelve-month compatibility window distinguish an unknown spelling from a family introduced after an older target. Keeping all three camera spellings avoids collapsing the hardware families named in section 12.5 into the service authority name in section 18.4.
         """#)
 

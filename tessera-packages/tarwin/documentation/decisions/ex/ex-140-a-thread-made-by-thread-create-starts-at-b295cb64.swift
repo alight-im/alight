@@ -8,13 +8,13 @@ enum DecisionEX140AThreadMadeByThreadCreateB295CB64 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A thread made by `Thread.create` starts at its creator's QoS, lowered to the job's ceiling and never the realtime class.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The call carries no QoS. Inheriting matches what a program expects of a helper thread; a deadline reservation is admitted per thread (section 12.3), so it cannot be inherited.
         """#)
 

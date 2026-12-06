@@ -8,13 +8,13 @@ enum DecisionOB036TarwinD0002CarriesItsCauseInCD101E46 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TARWIN-D0002` carries its cause in the detail word as a `DriverRestartCause`: driver process terminated, DeviceKit watchdog declared it hung, or DMA fault. A driver-restart report without one of these cannot be constructed or parsed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 35 says driver restart is reported with cause. Section 19.6 names the first two triggers and `TARWIN-D0003` the third, so the cause set is closed and a causeless restart is refused at the reporting boundary.
         """#)
 

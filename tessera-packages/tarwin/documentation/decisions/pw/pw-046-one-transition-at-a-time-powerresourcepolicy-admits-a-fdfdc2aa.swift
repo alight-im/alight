@@ -8,13 +8,13 @@ enum DecisionPW046OneTransitionAtATimePowerresourcepolicyFDFDC2AA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One transition at a time: `PowerResourcePolicy` admits a sleep only while running, runs `suspend` only for the token it admitted, and refuses a shutdown or restart while a sleep is admitted or recovering, and the reverse. A refused or rolled-back transition returns to running.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.1 and §9.4 name sleep, reboot and shutdown as operations of one resource and do not say what happens when two are asked for at once. `SystemSleep` and `SystemShutdown` each walk the same devices; interleaving them would suspend a device twice or resume one the other transition powered off.
         """#)
 

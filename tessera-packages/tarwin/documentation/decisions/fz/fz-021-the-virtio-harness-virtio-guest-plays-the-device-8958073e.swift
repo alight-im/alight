@@ -8,19 +8,19 @@ enum DecisionFZ021TheVirtioHarnessVirtioGuestPlays8958073E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The virtio harness (`virtio-guest`) plays the device against `VirtioGuest` and judges every result with its own account of virtio 1.2: a ring model that knows which descriptors the device holds and how many bytes it may write, a register model per transport, and its own readers of the PCI capability list, the block, net and input configuration and the net header. Where the text gives a driver a choice the harness accepts either answer and never calls it a defect: a capability with a reserved BAR, an unaligned capability pointer, a structure too short to hold its fields, a list holding any structure outside its BAR, and a device that drops a status bit after acknowledging it may each be skipped or refused. Refusing a buffer when as many are outstanding as the ring has entries, and dropping a pending byte-stream result on `stop`, are taken as the package's contract. A lying device is scripted by the ordinal of the register read it answers falsely, so one input replays one conversation
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 22.2 and 25.2 put a device outside the trusted computing base. A check that compared the drivers with a second run of themselves would pass every shared mistake; a model that treats each permitted choice as mandatory would report conforming drivers as broken, and findings would stop being read
         """#)
 
         DocText("Evidence references").docHeading(1).tocID("evidence-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `conformance/fuzz/Sources/VirtioFuzz/`
         """#)
 

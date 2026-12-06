@@ -8,13 +8,13 @@ enum DecisionGP006EmberUserModeQueueValidationIs92DC54AE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember user-mode queue validation is a composition proof, not a parser of writable ring bytes. Geometry is registered out of band as 64…65,536 power-of-two 64- or 128-byte slots; submission and completion rings are validated separately against their exact bidirectional control-memory DMA access, charged allocation or CPU-visible aperture record, queue offset, context, process, device, live slot epoch and designated doorbell. Initial ring bytes are zeroed before publication; validation proof carries no ownership and no command authority.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md section 29.4 now defines the user-mode queue contract, while Tarwin.md section 22 requires charging, DMA isolation and doorbell restriction without defining how the pieces are bound. Separating composition validation from transport bytes preserves the rule that shared memory is evidence only after copying, while fixed geometry and exact object identities keep validation allocation-free and independent of unrelated objects or history; its doorbell lookup is logarithmic in designated pages.
         """#)
 

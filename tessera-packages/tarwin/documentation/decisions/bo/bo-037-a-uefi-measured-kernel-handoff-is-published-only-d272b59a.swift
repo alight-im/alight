@@ -8,13 +8,13 @@ enum DecisionBO037AUefiMeasuredKernelHandoffIsD272B59A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A UEFI measured-kernel handoff is published only when TBIB carries both a nonzero RSDP physical address and a nonzero UEFI system-table physical address. The raw-SoC composition does not use that UEFI-only handoff path and may validly leave both fields zero. Table authentication and memory-map retention remain separate proofs; these nonzero fields are the composition invariant, not evidence by themselves.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §5.2 makes ACPI mandatory on UEFI systems and §6.6/Appendix A.1 carry the firmware tables through boot. Allowing the UEFI composition to omit either field would produce a kernel without the platform firmware evidence it is specified to receive, while imposing the same invariant on raw payloads would contradict the device-tree-only boot chain.
         """#)
 

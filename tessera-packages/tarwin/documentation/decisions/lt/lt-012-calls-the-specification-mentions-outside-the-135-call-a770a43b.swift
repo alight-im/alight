@@ -8,13 +8,13 @@ enum DecisionLT012CallsTheSpecificationMentionsOutsideTheA770A43B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Calls the specification mentions outside the 135-call index (process termination watch, kernel log text, debugger attach) and GPU fence or DeviceKit private-bank calls are not part of this surface.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §31 gives LibTessera no fence type and the private banks belong to drivers and services (EX-002, EX-005); the others are delivered through objects and channels this surface already exposes (`Object.waitAsync`, the Debug service).
         """#)
 

@@ -8,19 +8,19 @@ enum DecisionIM024ThePanicPathSTimeIs11ED65BD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic path's time is the architecture's counter scaled by its stated frequency: CNTFRQ_EL0 on aarch64, CPUID leaf 15h or 16h on x64, the device tree's `/cpus` `timebase-frequency` on rv64. Where the machine states none the time is zero.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic sequence needs monotonic nanoseconds with interrupts masked and no timer subsystem; a frequency the machine does not state cannot be invented. Calibration belongs to the time composition.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A fixed assumed frequency (rejected: wrong on every other machine).
         """#)
 

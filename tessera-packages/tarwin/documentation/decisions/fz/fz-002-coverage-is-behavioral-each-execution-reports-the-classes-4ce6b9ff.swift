@@ -8,13 +8,13 @@ enum DecisionFZ002CoverageIsBehavioralEachExecutionReports4CE6B9FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Coverage is behavioral: each execution reports the classes it reached (verdict, refusal reason, structural shape) and an input joins the corpus only when it reaches a class no earlier input reached. Compiler edge instrumentation is not used.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The harness must run unchanged on the hosted build and on the three kernel targets, where sanitizer coverage runtimes are unavailable; class coverage also bounds the corpus by the vocabulary, so a continuous run's memory and per-execution cost do not grow with its length.
         """#)
 

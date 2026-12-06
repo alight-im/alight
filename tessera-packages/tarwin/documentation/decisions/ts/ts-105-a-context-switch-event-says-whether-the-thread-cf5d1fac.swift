@@ -8,13 +8,13 @@ enum DecisionTS105AContextSwitchEventSaysWhetherCF5D1FAC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A context-switch event says whether the thread it takes off the CPU is still runnable on that queue (`fromRunnable`): true after preemption or a yield, false when the thread blocked, was suspended, removed or exported, and false for idle. Together with the wake-up event and the switch that names the thread as `to`, these are the three transitions steal-time accounting for a virtual CPU's thread needs: descheduled while runnable or not, became runnable, scheduled. The scheduler reads the outgoing thread's state after the queue change has committed, by one identity lookup.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §23.7 requires steal-time accounting but does not say where the scheduler reports it. Steal time is the time a virtual CPU wanted to run and could not, so the accounting must tell a preempted thread from a blocked one, which the event did not say. Putting the fact on the existing event keeps one hook site (TS-100) and lets `tarwin-sched` stay independent of `tarwin-hv`; reading the committed state avoids threading a flag through every switch path, and the lookup is the constant-time hash probe every scheduler operation already uses.
         """#)
 

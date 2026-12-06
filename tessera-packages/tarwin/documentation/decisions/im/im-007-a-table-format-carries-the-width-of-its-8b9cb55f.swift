@@ -8,13 +8,13 @@ enum DecisionIM007ATableFormatCarriesTheWidth8B9CB55F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A table format carries the width of its root index separately (aarch64's 47-bit kernel half under a 16 KiB granule resolves one bit at the root), a pool can be adopted at another address of the same pages without zeroing (`KernelBootTables(encoding:adopting:physical:usedPages:)`) so the stage running at the virtual base continues the tables the physical stage began, `clearRoot` drops a range rather than a whole root, and an image with an empty protection class maps the remaining classes. `KernelStartupLayout` computes all four bases before it stores any property.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §7.5 and §13.14 do not say how the first tables are continued across the change of address. The stored properties are immutable because the mutable form, assigned in a loop over the ranges, came out of the Embedded x64 optimizer with all four bases zero; the direct map then coincided with physical addresses.
         """#)
 

@@ -69,6 +69,8 @@ TarwinMM tarwin-mm/Sources/TarwinMM
 TarwinFsWire trfs/Sources/TarwinFsWire
 TRFS trfs/Sources/TRFS
 TarwinBoot tarwin-boot/Sources/TarwinBoot
+TarwinSecurity tarwin-security/Sources/TarwinSecurity
+TarwinAttest tarwin-security/attest/Sources/TarwinAttest
 TarwinTrace tarwin-trace/Sources/TarwinTrace
 TarwinUpdateDigest tarwin-update/Sources/TarwinUpdateDigest
 TarwinUpdateVersion tarwin-update/Sources/TarwinUpdateVersion

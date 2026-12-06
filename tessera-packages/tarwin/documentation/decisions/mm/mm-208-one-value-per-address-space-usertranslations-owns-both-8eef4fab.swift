@@ -8,13 +8,13 @@ enum DecisionMM208OneValuePerAddressSpaceUsertranslations8EEF4FAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One value per address space, `UserTranslations`, owns both its `UserPageTable` and its record of large translations, and the tables are the authority: after any edit of a range, a recorded large translation the tables no longer hold whole is dropped from the record; an extent is merged only when the record has a slot for it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.2 requires a large page to be split before an operation on part of it. With two owners the record and the tables could disagree, and an unrecorded large translation could never be found again to be split.
         """#)
 

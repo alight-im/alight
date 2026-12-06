@@ -8,13 +8,13 @@ enum DecisionSE007AdmitADeviceToADriver1178961F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Admit a device to a driver only with interrupt remapping active and, when the device is DMA-capable, with its own IOMMU coverage established. Non-DMA devices do not need DMA translation but are never exempt from interrupt remapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 5.2 makes IOMMU coverage mandatory for every DMA-capable device and TW-011 makes interrupt remapping mandatory, while neither creates a DMA translation requirement for a device that cannot perform DMA. This is the narrow per-device grant boundary; enumeration evidence remains the device package's responsibility.
         """#)
 

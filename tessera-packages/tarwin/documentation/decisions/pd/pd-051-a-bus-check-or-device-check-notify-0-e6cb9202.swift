@@ -8,13 +8,13 @@ enum DecisionPD051ABusCheckOrDeviceCheckE6CB9202 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A bus check or device check (`Notify` 0, 1 or 4) on a device that was in the inventory and still is after the platform has looked again is also reported as `PlatformChange.notified(path:value:)`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PD-034 turned those values into inventory changes only. Firmware uses a device check on a battery bay when a battery is inserted or removed: the bay's node stays (`_STA` keeps bit 0), so there was no inventory change and the battery's driver was never told.
         """#)
 

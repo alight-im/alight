@@ -8,13 +8,13 @@ enum DecisionGP051TheFenceSignalTraceEventSection43FCA95B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The fence-signal trace event (section 28.2) leaves the fence pool through `FenceMachine.signaled(fence:value:)` (`tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`), which `KernelFences` calls once for each `Fence.signal` that advanced a timeline, with the fence's KOID and the value, after the fence's lock is released and still inside `critical` on the signalling CPU. A signal that advanced nothing (a value at or behind the timeline, a revoked fence, a handle without `Signal`, a handle that is no fence) and every `Fence.wait` report nothing. In the native kernel the adapter passes it to `FenceCallMachine.fenceSignaled(fence:value:)` (`tarwin-gpu/gpu-kernel`), which the composition answers with `KernelObserver.fenceSignal(cpu:fence:status:)` of `tarwin-trace/observe` (OB-060). The requirement has no default, so a composition cannot leave the event out by omission.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.2 lists fence signals among the kernel trace events. The call provider knows only the handle name, and the trace adapter of OB-060 needs the fence's KOID and the outcome, which exist only inside the pool; `tarwin-trace/observe` depends on tarwin-gpu, so the pool cannot call the observer and reports through its machine instead. Reporting outside the fence's lock keeps a trace ring write out of the section that wakes waiters; staying inside `critical` keeps the record on the ring of the CPU that signalled.
         """#)
 

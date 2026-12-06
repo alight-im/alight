@@ -8,13 +8,13 @@ enum DecisionTA024ALifecycleWorkerRoundReportsRemainingDB28B410 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A lifecycle worker round reports remaining work as the exact end-of-round state of every drain chain, reread through the constant-time chain-head predicates after memory settle, rather than the moment each drain finished. `runUntilIdle` exits early only when that end-of-round state is empty in every chain.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each drain computes its own `remaining` when it finishes, but a round is causal: a footprint violation that still cannot enter job accounting terminates its process in the violation drain, and the termination edge links the death publication only after that round's termination drain has already taken its flag. Trusting the drain-time flags let `runUntilIdle` report idle with a dead process's termination publication still chained, so its scheduler/I/O projection removal (TA-004) never ran and the record could not finish recycling. Rereading the chains rather than reordering the drains preserves TA-004's requirement that death publication follow the standing work of its round; the four predicate reads are constant-time and independent of population. Test: `LifecycleWorkerTests.testFootprintTerminationPublicationDrainsBeforeIdle`.
         """#)
 

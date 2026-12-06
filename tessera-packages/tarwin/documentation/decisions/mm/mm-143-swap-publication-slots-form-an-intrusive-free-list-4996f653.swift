@@ -8,13 +8,13 @@ enum DecisionMM143SwapPublicationSlotsFormAnIntrusive4996F653 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap publication slots form an intrusive free list in their fixed ledger metadata. Publication pops the free-list head and final-reference retirement pushes the retired record back onto it; nonce allocation remains monotonic and independent of slot reuse.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.7 requires bounded encrypted swap publication while Tarwin's performance rule forbids publication cost proportional to unrelated active swap slots. §8.2 forbids implicit allocation, so the free list must live in caller-owned slot metadata. Reusing a slot is safe because the per-boot XChaCha nonce, not the slot number, is the cryptographic uniqueness boundary.
         """#)
 

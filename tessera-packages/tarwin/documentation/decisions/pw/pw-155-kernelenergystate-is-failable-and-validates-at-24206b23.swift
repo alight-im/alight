@@ -8,13 +8,13 @@ enum DecisionPW155KernelenergystateIsFailableAndValidatesAt24206B23 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelEnergyState` is failable and validates at construction that the pinned koid attribution table has exactly the account capacity of its pinned `EnergyLedger`. `EnergyLedger.accountCapacity` is the shared-space evidence for that check. A valid account slot can therefore never index outside attribution storage, and an oversized table cannot hide a composition that paired unrelated fixed capacities.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The ledger already refuses account slots outside its own table, but attribution was a parallel composition-owned table indexed by the same slot before writing the process koid. A short table would corrupt unrelated kernel memory before wire-facing behaviour ran, while a long one would silently accept a mismatched capacity pair. Construction-time validation is exact because fixed-capacity agreement cannot change later; scanning every open would be needless and trusting pinning alone would not prove memory safety.
         """#)
 

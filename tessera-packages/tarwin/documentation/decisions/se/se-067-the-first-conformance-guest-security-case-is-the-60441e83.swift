@@ -8,13 +8,13 @@ enum DecisionSE067TheFirstConformanceGuestSecurityCase60441E83 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The first conformance-guest Security case is the capability-only access predicate, run as data-independent kernel admission logic on each machine. Its capture uses the strict `tarwin-security-health` form and records completion separately from the individual observations.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires the Security suite on target, but the hardware attack cases need the separate paged probe machine; the capability-only rule of section 25.1/25.9 is architecture-independent and can be judged in the existing guest without simulating handles. Keeping the case to the real predicate avoids a transcript-only proof while making clear that it is not evidence of user-page or control-flow enforcement. Conformance guest `security.capability-only`.
         """#)
 

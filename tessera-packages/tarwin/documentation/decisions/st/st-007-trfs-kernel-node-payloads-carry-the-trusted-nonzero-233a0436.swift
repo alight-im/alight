@@ -8,13 +8,13 @@ enum DecisionST007TrfsKernelNodePayloadsCarryThe233A0436 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS kernel Node payloads carry the trusted nonzero volume identity, mount incarnation, volume-local object ID and rights mask. Object IDs are their own creation generation because v1 allocates each inode ID once and never reuses it; lookup, enumeration and mutation reauthenticate that object in the current mount rather than trusting a path. The object/handle layer must treat the payload as kernel-private and never serialize it as user authority.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §20.4 makes Nodes capabilities but TRFS v1 does not define their in-kernel payload. Volume plus mount identity prevents stale or cross-volume object numbers from becoming authority, while v1's allocation-index IDs are the only object-generation evidence present in the format. Keeping serialization out of the payload preserves capability-only authority without duplicating the handle table owned by tarwin-object.
         """#)
 

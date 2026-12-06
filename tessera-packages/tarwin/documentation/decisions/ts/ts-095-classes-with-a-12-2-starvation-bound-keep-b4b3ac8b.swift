@@ -8,13 +8,13 @@ enum DecisionTS095ClassesWithA122StarvationB4B3AC8B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Classes with a §12.2 starvation bound keep a binary heap of their runnable threads ordered by (ready time, virtual deadline, thread id). The starvation grant and the timer that enforces the bound read the root. Among threads of one class that became ready at the same instant the grant goes to the earliest virtual deadline, then the lowest thread id; across classes the higher class still wins.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The longest waiter is found without visiting the class. The tie previously followed in-class dispatch order, which depends on eligibility at the instant of the grant; a starvation grant exists precisely for threads dispatch order has passed over, so the stable key is the fairer and cheaper tie-break.
         """#)
 

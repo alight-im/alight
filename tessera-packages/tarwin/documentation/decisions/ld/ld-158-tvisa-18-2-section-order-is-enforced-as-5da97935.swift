@@ -8,13 +8,13 @@ enum DecisionLD158Tvisa182SectionOrderIs5DA97935 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA 18.2 section order is enforced as a partial order over exactly the sections TVISA names. `.tirimport` and `.tirfeat` occupy the `.data.rel.ro` position because TVISA describes that position as including them; their relative order inside that position is fixed by their own wire contracts, not by the ELF section list. ELF structural sections TVISA does not order (`.tirload`, `.tirinit`, `.dynsym`, `.dynstr` and `.note.tessera`) are authenticated and individually constrained, but do not reset or participate in the TVISA relative-order check.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin sections 7.1 and TVISA 18.2 leave the order of structural sections unstated; constraining only what TVISA orders rejects layout violations without inventing requirements. Implemented in `tarwin-loader`.
         """#)
 

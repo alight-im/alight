@@ -8,13 +8,13 @@ enum DecisionTS086ThePortableSchedulerOwnsKernelfloatingpointNestingDA43AC83 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The portable scheduler owns `@KernelFloatingPoint` nesting and preemption deferral. Each CPU lane has at most eight active frames, a fixed implementation bound covering nested kernel uses plus bounded interrupt levels. Entry claims the zero-based frame before the architecture's interrupt-excluded copy; exit releases it only after the restore, so an interrupting bracket always uses a distinct frame and strict LIFO order preserves interrupted kernel state. While depth is nonzero, wake- and timer-driven dispatch is deferred before EEVDF selection changes accounting ownership, and the outermost exit first restores depth-zero user state and then rescans. Operations that themselves block, retire or donate a thread fail closed inside the bracket rather than switching with kernel registers live.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.10 requires the bracket to be safe under nesting and interrupted kernel execution and requires user state restoration before user execution, but does not choose a nesting representation or preemption boundary. One save frame cannot represent both the outer user state and kernel state interrupted at another nesting level; fixed per-CPU LIFO frames are the smallest exact representation. Deferring selection rather than switching inside the bracket prevents kernel registers from entering an eagerly saved user frame, while deferring before selection preserves exact CPU accounting for the machine thread still executing. Eight is a bounded resource policy, not a semantic limit visible to correct callers: exhaustive depth is reported and floating-point execution is forbidden.
         """#)
 

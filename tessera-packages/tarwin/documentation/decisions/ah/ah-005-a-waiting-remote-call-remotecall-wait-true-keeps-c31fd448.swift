@@ -8,13 +8,13 @@ enum DecisionAH005AWaitingRemoteCallRemotecallWaitC31FD448 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A waiting remote call (`remoteCall(wait: true)`) keeps running remote calls and non-maskable interrupts sent to the waiting CPU. Offline and stopped CPUs are skipped; a CPU going offline or being stopped first runs the calls already queued on it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Two CPUs calling each other with interrupts masked would otherwise deadlock, and a CPU waiting on a call could not be stopped. A skipped CPU executes nothing the call could affect, and hosted translation caches are flushed when a CPU comes online or resumes from a stop.
         """#)
 

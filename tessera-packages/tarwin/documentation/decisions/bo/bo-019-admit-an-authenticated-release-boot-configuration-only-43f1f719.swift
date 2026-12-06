@@ -8,13 +8,13 @@ enum DecisionBO019AdmitAnAuthenticatedReleaseBootConfiguration43F1F719 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Admit an authenticated release boot configuration only when its slot exactly names the protected selection: the selected normal A/B slot or recovery. Equality with the monotonic security floor is admissible, every lower version is rollback, and a missing floor or uncertain protected selection admits no boot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §§6.3 and 6.5 put a slot and security version in the boot set but do not define their composition with protected slot selection. Exact equality prevents bytes signed for one boot path from authorizing another, while fail-closed treatment of absent floor or persistence evidence preserves anti-rollback authority.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPD020TheHostSideTrustsNothingFrom5A6CBEA7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The host side trusts nothing from the ring's client: every offset and length is checked against the region before the bus is touched, output data and packet lengths are read once, and a client that breaks ring discipline has its session ended and its queued transfers cancelled. A session has at most 64 requests on the bus; when the client leaves no room for a completion the host keeps it, stops reading that session's requests and publishes in order once there is room, so memory held for a session is bounded and no completion is dropped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19 puts drivers in separate processes with no trust between them, and A.4 says a hostile peer may modify any shared word at any time. Without the limit and the backpressure a client that never reads could grow the host without bound.
         """#)
 

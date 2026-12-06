@@ -8,13 +8,13 @@ enum DecisionRC003AgingEpochsRunInUnitsOfACD6B3EE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Aging epochs run in units of pressure-thread passes, not time: every pass at or below critical, every second pass under warning, every fourth otherwise (`epochStride`, `AgingClock`). The clock carries its phase across stride changes so a machine hovering at a watermark boundary ages steadily instead of alternating halvings.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Halving ages is what makes cold pages findable; under no pressure nothing needs finding. The pressure thread already runs faster as pressure rises, so a time-based cadence would double-count the urgency.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPN014LockupDetectionUsesTwoPerCpuDC5DFBA4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lockup detection uses two per-CPU heartbeats, each on the CPU's own cache line: the scheduler stamps one at every scheduling decision, the timer interrupt stamps the other. The soft check runs from the CPU's own timer interrupt. The hard check runs from NMI or pseudo-NMI context on the CPU itself and, from each CPU's timer interrupt, against the next monitored CPU (found by a bitmap search).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.2 item 2. A CPU that takes no interrupts cannot check itself from an interrupt; on hardware without a self-NMI source the neighbour is the only observer, and its panic delivers the NMI that captures the stalled CPU. Heartbeats are one relaxed store, and no check scans CPUs.
         """#)
 

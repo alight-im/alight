@@ -8,19 +8,19 @@ enum DecisionNET041TheNeighborCacheIsNeighborcacheIn4E5F2BB5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The neighbor cache is `NeighborCache`, in words the owner supplies (`storageWords(limit:)`), over the inline values `LinkAddress` (48 bits) and `NetAddress`; `NeighborLink` writes ARP and neighbor-discovery frames into the caller's `PacketWriter`. Nothing scans the cache: a neighbor is found through a keyed `FlowTable` (key from the owner's entropy; `NdRuntime(cacheKey:)`), every pending deadline (retransmission in INCOMPLETE and PROBE, expiry in REACHABLE, first probe in DELAY) is one arming in a `TimerHeap`, and STALE neighbors wait on a list in the order they went stale. A service pass is `startService(now:)` then `serviceNext(into:)` once per due probe. A lookup that would solicit, or a service step, given a writer with less room than `NeighborLink.frameBytes` changes nothing. Three behaviors differ from the array form it replaces: a service pass emits due probes in deadline order, not insertion order; a full cache gives up a resolution or probe round whose deadline passed only while it is the earliest deadline or behind expired REACHABLE ones (a due DELAY ahead of it is left for the service pass), then the neighbor stale longest rather than the stale one inserted first; a copy of the owning form `NeighborTable` (in `LegacyArrayForms.swift` with `NeighborInterface`, until the Ethernet link converts) names the same cache.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NET-036: no allocation. The array form searched every entry on each egress lookup, each deadline query and each service pass, so a 4096-neighbor link paid a scan per packet; on-link senders choose the addresses resolved, hence the keyed index (NET-038's argument). RFC 4861 orders neither retransmissions among neighbors nor garbage collection; deadline order and longest-stale-first are what the heap and the list give without a scan, and the neighbor idle longest is the better one to lose.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         21.1, 8.2
         """#)
 

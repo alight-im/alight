@@ -8,13 +8,13 @@ enum DecisionEX022PowerWireShapesPowerReadTakes3D9EDEE1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Power wire shapes: `Power.read` takes one output pointer (64 bytes, 8-aligned); `WakeLock.acquire` takes six words — kind, reason pointer and length (capped at 64 like other audit strings), timeout, port, key; `Power.scheduleWake` takes deadline, tolerance, port, key. The kernel validates port and entitlement before copying the audit reason out of user memory, so authority precedes user-memory access; the wake-lock handle arrives in the completion, never synchronously.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec names the parameters but not the register layout or the reason cap, and WakeLock says only that result0 carries the handle.
         """#)
 

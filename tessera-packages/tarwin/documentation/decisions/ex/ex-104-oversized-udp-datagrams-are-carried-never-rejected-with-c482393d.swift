@@ -8,13 +8,13 @@ enum DecisionEX104OversizedUdpDatagramsAreCarriedNeverC482393D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Oversized UDP datagrams are carried, never rejected: with interface segmentation offload they emit as one merged frame for hardware re-segmentation, and without it they expand in software into per-segment wire packets. The merged frame is not valid wire traffic — it exceeds the link MTU by design — and the TX ring entry carries the segmentation bit with the per-segment payload size.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.4 names segmentation as a hardware offload and LibTessera §15 fixes no EMSGSIZE-style datagram limit below the 65507-byte protocol bound. UDP semantics therefore require carrying any datagram up to that bound; the link MTU is a wire constraint the segmentation expansion exists to satisfy, not a send-time rejection. Segment layout follows the hardware train contract — interior segments exactly fill the segment size, only the final may be short — so software expansion and hardware re-segmentation produce identical wire packets.
         """#)
 

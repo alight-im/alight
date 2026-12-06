@@ -8,13 +8,13 @@ enum DecisionOB119TheRemoteStubReportsVcontsupportedAndE2901B5C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The remote stub reports `vContSupported+` and implements the bounded all-stop subset of `vCont`: `vCont?` reports `c` and `s`; `vCont;c` and its all-thread form resume the machine; `vCont;s:<thread>` selects that processor for the step directly, with thread zero naming the composition's choice. Action lists, all-thread stepping and per-thread continue actions are unsupported rather than approximated.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LLDB's modern continue path uses `vCont` when the stub advertises it. Before this milestone the stub answered only the legacy `c` and `s` packets, so a debugger either probed a capability the implementation did not have or fell back away from the packet shape it uses for threaded targets. The subset is exact rather than a compatibility façade: a kernel debug stop is all-stop, so one continue is the whole machine and a step may name at most one processor. Accepting action lists or `c:<thread>` would imply independent processor control the transport deliberately does not provide.
         """#)
 

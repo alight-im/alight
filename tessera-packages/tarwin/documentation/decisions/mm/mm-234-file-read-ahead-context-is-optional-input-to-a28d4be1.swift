@@ -8,13 +8,13 @@ enum DecisionMM234FileReadAheadContextIsOptionalA28D4BE1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         File read-ahead context is optional input to the kernel memory space's fault entry, not state the memory manager guesses. `KernelMemorySpace.pageFault` forwards the trap layer's `FileReadAheadContext` unchanged into the composition; absent context means no speculative file read-ahead. The composition remains the only owner of access-pattern tracking and sizing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 13.5 sizes file read-ahead by access pattern and QoS but does not say where QoS enters the native kernel composition. The faulting thread's QoS is call/scheduler state, while the memory composition owns file access state; an optional boundary argument keeps that ownership split exact and leaves non-file faults with no policy input. `TranslationTests` now exercises the native fault entry with a context present, and the file-object tests cover the sizing behavior itself.
         """#)
 

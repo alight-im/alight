@@ -8,13 +8,13 @@ enum DecisionPN004AFaultTakenInKernelModeF4D6C00B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A fault taken in kernel mode resumes only when the faulting program counter is a registered copy-routine access in the image's fixup table; every other kernel fault panics.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §18.3: "Kernel faults are either expected faults in copy routines or panics."
         """#)
 

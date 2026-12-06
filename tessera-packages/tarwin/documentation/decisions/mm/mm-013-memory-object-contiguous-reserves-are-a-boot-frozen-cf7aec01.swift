@@ -8,13 +8,13 @@ enum DecisionMM013MemoryObjectContiguousReservesAreACF7AEC01 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory-object contiguous reserves are a boot-frozen page bitmap borrowed by the object space. Ordinary demand pages never consume marked pages; contiguous objects allocate only runs of marked free pages.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14.4 requires reserved regions sized at boot but not their kernel representation. A caller-owned bitmap supports multiple disjoint regions without implicit allocation and keeps the reserve boundary explicit rather than depending on allocation order.
         """#)
 

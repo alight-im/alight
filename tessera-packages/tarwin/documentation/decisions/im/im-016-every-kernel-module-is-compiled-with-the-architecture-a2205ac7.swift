@@ -8,13 +8,13 @@ enum DecisionIM016EveryKernelModuleIsCompiledWithA2205AC7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every kernel module is compiled with the architecture's forward-edge landing pads: x64 `-fcf-protection=branch` with switch jump tables disabled (the entry enables IBT without NOTRACK, and a jump-table dispatch is a NOTRACK jump; the build refuses an image containing one), aarch64 `-mbranch-protection=bti` with every executable kernel leaf a guarded page (GP), rv64 `-fcf-protection=branch` for Zicfilp with the handoff enabling supervisor landing pads (menvcfg.LPE; QEMU's M-mode staging prologue sets it). `tarwin-image-link --landing-pads required` refuses an image in which a relocated pointer into the code does not name a landing pad (`endbr64`; `bti c`/`j`/`jc`, `paciasp`, `pacibsp`; `lpad` of any label), excepting only the offsets listed by `--not-branched`: the vector table or trap entry, which the processor enters by exception, and the code boundary symbol.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.14 requires kernel code mapped read-execute with BTI or IBT landing pads but leaves how the composition obtains them open. Proving the pads at link time turns a missing pad from a control-protection fault on the first hardware that enforces it into a build failure; address-taken code is exactly the set of relocated code pointers in a position-independent image.
         """#)
 

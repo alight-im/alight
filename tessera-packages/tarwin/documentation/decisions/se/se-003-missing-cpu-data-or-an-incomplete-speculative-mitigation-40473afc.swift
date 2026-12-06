@@ -8,13 +8,13 @@ enum DecisionSE003MissingCpuDataOrAnIncomplete40473AFC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Missing CPU data or an incomplete speculative mitigation makes the CPU unsupported. User-index masking is always active; vulnerable sibling pairs run only threads of one job or one side idle.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.8 permits no optional hardening when the threat depends on the attacker sharing a core.
         """#)
 

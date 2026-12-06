@@ -8,13 +8,13 @@ enum DecisionNET128TheMultipathPipeSWireOrderB1CD7F59 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The multipath pipe's wire-order control and address-echo queues are fixed owner-supplied memory. `MpControlQueue` stores typed control events directly in owner words, with addresses, removal identifier sets and reset/fail/fast-close/priority facts bit-packed rather than held in a growing enum array; `MpAddressEchoQueue` stores bounded ADD_ADDR echo bodies, deduplicates an identical obligation without moving it and drops the first echo only after a subflow accepts that write. Before consuming peer control evidence the pipe conservatively reserves the control and echo slots that evidence can require; without room the evidence remains in the subflow rings, data acknowledgment is synchronized and input returns. Fast-close and infinite fallback end multipath address operation and clear echo obligations.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Control bytes already accepted from the peer are wire evidence, not disposable host input. Draining them before proving destination capacity made fixed-memory conversion lossy or reordering exactly where backpressure had to be represented. Typed fixed FIFOs preserve wire order without unbounded growth; admission-before-destructive-input makes a full pipe composition backpressure rather than silent loss, while echo removal only after acceptance keeps egress refusal retryable. Tests: `MpControl` behavior and allocation-free compilation for the three kernel targets.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX142TheNativeKernelAnswersThreadYieldA6E78AFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The native kernel answers `Thread.yield`, `Thread.sleep`, `Thread.tlsBase` and `Thread.setTlsBase`: `KernelTaskContext` conforms to `ThreadControlContext` over a `ThreadControlMachine`, a refinement of `CallMachine` with the scheduler's `yield()` and the calling thread's saved thread-pointer register. `Thread.sleep` queues the thread in the address wait table with `AddressQueue.armSleep` and parks it like any wait.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Only the hosted kernel implemented these calls. A refinement keeps every existing `CallMachine` conformer compiling; sleeping through the wait table gives the sleep the same deadline and cancellation paths as `Sync.wait`, with no second timer mechanism.
         """#)
 

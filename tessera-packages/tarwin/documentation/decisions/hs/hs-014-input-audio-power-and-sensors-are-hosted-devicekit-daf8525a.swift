@@ -8,13 +8,13 @@ enum DecisionHS014InputAudioPowerAndSensorsAreDAF8525A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Input, audio, power and sensors are hosted DeviceKit drivers fed by Tessera.app: `NSEvent` to HID, Core Audio to device streams, IOPowerSources to the power service.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

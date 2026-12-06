@@ -8,13 +8,13 @@ enum DecisionHV027X64apicbusAllocatesNothingItIsAE430DD06 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `X64ApicBus` allocates nothing: it is a view over one block of storage the machine object supplies at creation (`storageBytes(cpus:)`, `storageAlignment`; one APIC with its startup state per vCPU, then the CPU indices in identifier order) and keeps until every vCPU has stopped. A copy of the bus names the same machine. Creation sorts the indices in place by heap sort and refuses equal neighbours, more than 512 CPUs (the §23.3 vCPU bound), short storage and misaligned storage.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel profile compiles every module with `-no-allocations`, and the bus's Swift arrays were the only thing that kept `TarwinHV` and `TarwinHVCalls` out of the linked kernel on all three architectures. A fixed 512-entry inline table would put about a hundred kilobytes in every value that holds a bus, on a kernel stack whenever one is moved; caller-owned storage costs what the machine has CPUs and follows `GuestRadixTables`, whose arena is the caller's too. Sorting in place keeps creation at n log n for any numbering and makes the duplicate check a pass over neighbours instead of a comparison of every pair.
         """#)
 

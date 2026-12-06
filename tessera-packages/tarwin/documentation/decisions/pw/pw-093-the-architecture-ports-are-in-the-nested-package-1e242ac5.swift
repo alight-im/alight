@@ -8,13 +8,13 @@ enum DecisionPW093TheArchitecturePortsAreInThe1E242AC5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The architecture ports are in the nested package `tarwin-power/power-ports` (`TarwinPowerPorts`): `ArmIdlePort` (WFI, PSCI `CPU_SUSPEND`), `RvIdlePort` (WFI, SBI `hart_suspend`) and `X64IdlePort` (MONITOR/MWAIT). What each admits and how it reads the architecture's answer are free functions compiled hosted as well. A firmware error or a malformed firmware answer is `rejected`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinPower does not depend on the architecture packages and they do not depend on it. The folder is not named `ports` because SwiftPM names a local package by its folder and two other packages already have a `ports`.
         """#)
 

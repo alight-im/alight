@@ -8,13 +8,13 @@ enum DecisionPD017SetinterfaceChangesTheControllerBeforeThe77534D95 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `setInterface` changes the controller before the device: one Configure Endpoint command drops the endpoints of the setting being left and adds the new setting's, so the controller admits the new bandwidth or nothing changes; then SET_INTERFACE is sent, and if the device refuses, the controller is put back. Transfers queued on the endpoints being left complete as `cancelled`. Every interface starts in alternate setting 0 and a hub's interface cannot be changed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §10.2 names alternate settings without an order of operations. Telling the device first could leave it streaming to endpoints the controller refused to schedule; one command makes the controller's side atomic (xHCI §4.6.6).
         """#)
 

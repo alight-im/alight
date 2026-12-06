@@ -8,13 +8,13 @@ enum DecisionNET107AStreamSUntransmittedPayloadIs7DCFAE73 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A stream's untransmitted payload is `TcpOutputSlab`: one `TcpOutputRing` over byte storage fixed at creation at the endpoint-standard initial send budget and range-record storage fixed at `TcpConnectionLayout.referenceRecords`. `setSendBufferLimit` may shrink and regrow occupancy inside that byte memory but never past it; a referenced write with no free range record is refused before anything commits and the zero-copy send path copies instead. Withdrawing a source whose ranges cannot be adopted inside the byte ring is refused rather than truncated, so the caller resets the connection exactly as it already did for unreadable memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NET-106 fixed reference-hold capacity but did not fix the output memory those references describe. The send budget is admission policy, not proof that memory exists; fixed ring storage makes the budget exact without hidden allocation, refusal before commit preserves sequence-space atomicity, and copying when every record is occupied preserves progress because the memory is the sender's own either way. Tests: `TcpOutputSlabTests`.
         """#)
 

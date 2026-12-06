@@ -8,13 +8,13 @@ enum DecisionEX079ValidPeerAddAddrAdvertisementsQueue97E48C61 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Valid peer ADD_ADDR advertisements queue an identical echo without an HMAC, retrying on any live subflow after egress rejection; echoes and invalid proofs never elicit an echo. Multipath control ACKs use TCP SND.NXT and carry negotiated timestamps, omitting optional timestamp alignment NOPs when needed to fit an IPv6 advertisement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.4.1 requires an echo for reliability. An ACK sent at SND.UNA can fall behind the peer's receive window after unacknowledged data arrives, and a peer using PAWS discards a control ACK without its negotiated timestamp.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAA023The67ControlFlowIntegrityA0CE3E52 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The §6.7 control-flow-integrity enablement in the aarch64 entry shim sets SCTLR_EL2 EnIA, EnIB, EnDA, EnDB and BT after installing keys, and leaves BT0 clear. FEAT_BTI and a nonzero pointer-authentication encoding are probed fail-closed in the shim because aarch64.base makes both mandatory; exact encoding validation remains composition admission. Every exported entry primitive carries a `bti c` landing pad, and the kernel image is compiled with branch protection so guarded kernel text never depends on how a call site is constructed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.7 lists BTI and PAC keys among per-CPU security features but does not assign control-register state or pad policy. Enabling every key class is uniform and cheaper than tracking which classes composition uses; BT0 is excluded because EL0 forward-edge policy belongs to process composition, not the host entry. Pads at every exported function are hint-space instructions when enforcement is off, so the uniform rule has no cost and removes a cross-language coupling.
         """#)
 

@@ -8,7 +8,7 @@ enum DecisionPD098DevicekitMdSection15NamesThe389E4094 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 15 names the `Printer` family and its owner (the print service) but not its interface. It is defined beside its first driver (`drivers/usb-printer`, target `PrinterDevice`), as PD-062 did for `Serial`. One endpoint is one channel, which is one IPP over USB interface; the channels of one printer share the parent device node and the same `PrinterIdentity`, and `description.channel` tells them apart. The stream carries bytes inline in 64-byte records (56 bytes each) with `drain` as the only tagged request; the HTTP and IPP inside are the print service's.
         """#)
 

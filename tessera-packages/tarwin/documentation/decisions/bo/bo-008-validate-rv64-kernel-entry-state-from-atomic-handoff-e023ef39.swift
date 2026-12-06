@@ -8,13 +8,13 @@ enum DecisionBO008ValidateRv64KernelEntryStateFromE023EF39 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate RV64 kernel-entry state from atomic handoff evidence: entry is supervisor or hypervisor-extended supervisor, `satp` is zero for bare translation, `sstatus.SIE` is clear, `a0` equals the independently established boot hart ID, `a1` equals the aligned TBIB physical address, and the TBIB physical address is 4,096-aligned. Other-hart stopping remains the separate inventory/evidence check.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.6 names these exact RV64 entry registers. Privilege, register and boot-hart identity cannot be derived from memory contents, so the boot path must supply atomic entry evidence; validation nevertheless fails closed rather than treating later mutable state as proof.
         """#)
 

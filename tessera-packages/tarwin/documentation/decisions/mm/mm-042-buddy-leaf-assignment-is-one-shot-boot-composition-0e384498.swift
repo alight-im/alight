@@ -8,13 +8,13 @@ enum DecisionMM042BuddyLeafAssignmentIsOneShot0E384498 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Buddy-leaf assignment is one-shot boot composition: an unassigned leaf backs neither ordinary nor contiguous allocation, and its CPU ownership plus ordinary/reserve use can never be reclassified after assignment.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 requires per-CPU page lists and contiguous allocations from boot-reserved regions. Mutable classification lets already distributed ordinary pages become a DMA reserve, or reserve pages enter the ordinary supply; fail-closed one-shot assignment is the fixed-at-boot reading.
         """#)
 

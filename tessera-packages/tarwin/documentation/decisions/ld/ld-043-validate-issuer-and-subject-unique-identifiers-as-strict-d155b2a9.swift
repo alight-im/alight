@@ -8,13 +8,13 @@ enum DecisionLD043ValidateIssuerAndSubjectUniqueIdentifiersD155B2A9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate issuer and subject unique identifiers as strict DER BIT STRING contents whenever they appear in an X.509 certificate: the contents must be nonempty, the unused-bit count at most seven, an empty bit string must have zero unused bits, and all padding bits in the final content byte must be zero. Unique identifiers remain unused as identity or trust evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains use DER-encoded X.509 certificates; accepting malformed unique identifiers would weaken the strict structural evidence boundary and let noncanonical signed certificate bytes through. Validating the bit-string contents does not assign them identity semantics the certificate profile does not use.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS185PublishedClockRefreshGenerationsAreExplicitlyF6697006 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Published clock-refresh generations are explicitly abandonable. `DeepClockRefreshRendezvous.abandon` first preserves completion when every captured target has already acknowledged; otherwise it retires the active ticket, withdraws exactly that ticket from every captured mailbox while the generation reservation is still held, reports the pre-withdrawal unacknowledged count, and only then admits a repair generation. Cancelled requests use the following even value, never a servable ticket, and acknowledgment performs a post-publication request recheck so a cancellation or retry racing the target service can never be reported as accepted completion evidence for the wrong generation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-182 made failed unpublished starts retryable, but once a generation had been published there was no way to recover when a captured target CPU was removed, stopped accepting refresh delivery or never completed its service: every later clock transition returned `busy` forever even though the clock publication itself could not be rewound. Machine ownership needs a bounded recovery operation that does not pretend the lost refresh completed. The cancellation and acknowledgment ordering is conservative in the correct direction: uncertainty is explicit, stale target work cannot satisfy a repair, and a generation whose evidence had in fact already converged is still completed rather than discarded. Tests: `DeepClockRefreshRendezvousTests` abandonment cancellation/repair and acknowledged-completion cases; embedded instantiation: `checkDeepClockRefreshRendezvousInstance`.
         """#)
 

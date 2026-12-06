@@ -8,13 +8,13 @@ enum DecisionVM016VirtioVsockPciCarriesStreamAnd2AB41A42 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         virtio-vsock PCI carries stream and negotiated seqpacket packets only between one immutable guest CID and its grant-scoped host socket switch. The PCI device validates connection-independent wire invariants and the transport-reset event; endpoint connection state, credit and routing stay in the switch. RX, TX and event handoff are atomic under backpressure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The virtio contract separates packet transport from endpoint policy. Binding the switch and CID prevents source spoofing without duplicating per-connection state in the device model.
         """#)
 

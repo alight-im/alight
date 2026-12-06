@@ -8,13 +8,13 @@ enum DecisionJT007OccupiedJobTreeRegistrySlotsThemselves15C80AE3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Occupied job-tree registry slots themselves consume the owning job's memory ceiling. Creating a child job atomically charges the architecture-sized memory of its occupied `JobNode` slot to the owner parent named by the child object's header, rolls that charge back if fixed registry capacity is exhausted before admission, and releases it only inside `remove`, the job object's destruction edge. Attaching a process likewise charges its occupied `JobMember` slot to the containing job and reverses that charge in the same detach walk that removes population and footprint, so process termination releases membership storage exactly once even in a killed subtree. The kernel-owned root job slot is never charged to a user job.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.13 counts kernel memory charged to the job on whose behalf it is allocated, and JT-006 made that ceiling exact but left the primitive without a supplier. Although the slabs are caller-pinned, an occupied slot is fixed kernel registry storage held for exactly one object; treating it as free would let jobs populate kernel object registries without memory ownership, while charging a free slot would tax a job for capacity it does not own. Charging occupation rather than physical slab reservation preserves fixed-pool allocation behavior and exact object-lifetime reversal. Tests: `JobTreeTests.testOccupiedRegistrySlotsAreChargedToTheirOwnersAndReleasedExactly`, `testMemberRegistrySlotAdmissionConsumesTheContainingJobsCeiling`.
         """#)
 

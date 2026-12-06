@@ -8,13 +8,13 @@ enum DecisionTA018TheHostedTaskGateAndTls1834D867 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted task gate and TLS veneers save and restore x17 in their register frames. Only x0 through x3 are reply outputs; x16 is the call-number input, and every other general-purpose register, x17 included, is user state preserved across the native gate bridge.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted gate protocol's veneer contract replaces only x0 through x3. x17 is an intra-procedure-call scratch register rather than a callee-saved Darwin register, so the C bridge and its Mach/library calls may overwrite it even though x19 through x29 survive by the native ABI. Omitting it from the otherwise complete frame made a gate or TLS access corrupt live user state; the spare frame word at offset 136 preserves it without changing the protocol-visible first nine words. Test: `spawnedTaskTrapsWaitsInKernelAndReadsTLSAfterReply`.
         """#)
 

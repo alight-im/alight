@@ -8,13 +8,13 @@ enum DecisionPW079AcpiperformancestatesRefusesTheWholeReadRatherA877A5B1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `acpiPerformanceStates` refuses the whole read rather than reading in part: `processors` as PW-067; `evaluation` for an object whose method fails; `malformedTable` for a `_PSS` that is empty, has a state that is not six 32-bit integers, a zero frequency or one frequency twice, a `_PSS` without a `_PCT` of two register descriptors, a `_PSD` that is not one five-entry revision 0 package with a defined coordination type and a nonzero count, domains whose processors disagree, and a `_CPC` of an unknown revision, a wrong entry count, an entry that is neither a 32-bit integer nor a register descriptor, a missing required entry or levels out of order; `capacity` when the pinned tables are too small; `invalidTable` when `CPUEnergyModelSet` would not take the result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The same fail-closed rule as PW-067 and PW-074: a table read in part would have the ledger charge some frequencies and not others, or form a cluster from half a domain. Two states of one frequency cannot both be the power of that frequency, and choosing one would be a guess. Measured on 256 and 4,096 processors: the read is proportional to the namespace plus the processors.
         """#)
 

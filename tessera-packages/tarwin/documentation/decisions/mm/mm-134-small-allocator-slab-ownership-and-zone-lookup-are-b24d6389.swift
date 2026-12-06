@@ -8,13 +8,13 @@ enum DecisionMM134SmallAllocatorSlabOwnershipAndZoneB24D6389 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Small-allocator slab ownership and zone lookup are indexed in the fixed slab metadata. Provisioned extents are appended in increasing non-overlapping address order, so pointer ownership uses binary search; type/size lookup uses an insert-only AVL tree whose links live in the slab records, with one representative per exact type/size key and a same-key chain for duplicate zones. Neither lookup scans unrelated slab metadata.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14.2 requires type-isolated zones and §14.4 makes allocation and free hot entry points, while Tarwin's performance rule forbids costs proportional to unrelated provisioned zones. §8.2 forbids implicit kernel allocation, so the index must live in fixed arena/slab metadata rather than a dynamically allocated side table.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX035EndpointKeepaliveU32ValuesUseSocket9D88A691 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Endpoint KeepAlive u32 values use socket units: KeepAlive is a boolean enable, KeepAliveIdle and KeepAliveInterval are seconds, and KeepAliveCount is a probe count. Disabling KeepAlive does not erase the numeric parameters; the composed defaults are 60 seconds idle, 10 seconds interval and 3 probes. TcpUserTimeout is milliseconds in the u32 wire value and nanoseconds inside the worker.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §15.3 fixes only the u32 shape, not units, defaults or whether disable clears parameters. Socket convention supplies the units; preserving parameters is the least destructive reading and lets enable/disable act as a boolean control.
         """#)
 

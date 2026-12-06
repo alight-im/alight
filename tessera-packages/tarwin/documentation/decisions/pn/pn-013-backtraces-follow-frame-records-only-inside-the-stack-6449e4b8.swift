@@ -8,13 +8,13 @@ enum DecisionPN013BacktracesFollowFrameRecordsOnlyInside6449E4B8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Backtraces follow frame records only inside the stack bounds they are given, require every caller's frame to lie above its callee's, may cross once from an interrupt stack to the stack it interrupted, strip pointer-authentication bits from return addresses, and stop at the capture slot's frame capacity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The stack being walked belongs to a kernel that has just violated an invariant. A walker that trusts it can fault inside the panic path or loop; these rules make it terminate without reading outside the stacks.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX190RandomFillHasOneKernelProvider425B15BA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Random.fill` has one kernel provider, `tarwin-security/random`'s seed-form `RandomCalls` (one user word naming a 32-byte seed buffer, with the reseed epoch in the result words). The legacy arbitrary-length provider is removed from `TarwinKernelCalls`; a composition must not be offered two incompatible decoders for one train number.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §10.4 and §31 put bulk random output in per-thread generators and enter the kernel only to seed one; LT-005 fixes the one-word seed ABI. The two-word arbitrary-length provider contradicted that ABI, so a router composing both providers would hide the call as a duplicate and composing the wrong one would misread every LibTessera call.
         """#)
 

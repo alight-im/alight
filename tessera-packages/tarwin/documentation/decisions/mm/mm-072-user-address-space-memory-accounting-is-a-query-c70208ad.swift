@@ -8,13 +8,13 @@ enum DecisionMM072UserAddressSpaceMemoryAccountingIsC70208AD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User address-space memory accounting is a query-time aggregation, never incremental state: mappedBytes sums active mapping extents excluding guard pages, and reservations count in neither total because they own no object bytes; residentBytes sums the object space's committed classification over each mapping window, so a process total is exactly the sum of the MappingInfo.committed values its own mappings report.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.13 makes resident memory process-visible through footprint and LibTessera ProcessInfo, but backing state transitions (fault, commit, decommit, compression, swap, discard) happen per object entry, not per mapping. Recomputing from the mapping records and the object space at query time is the only composition that cannot silently desynchronize from per-mapping truth; incremental per-space counters would need a hook on every backing transition of every aliased object.
         """#)
 

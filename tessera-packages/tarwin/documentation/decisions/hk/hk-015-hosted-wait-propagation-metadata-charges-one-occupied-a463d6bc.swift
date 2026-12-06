@@ -8,13 +8,13 @@ enum DecisionHK015HostedWaitPropagationMetadataChargesOneA463D6BC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted wait-propagation metadata charges one occupied `WaitPropagationSlot` stride for each active donation edge to the live process executing the waiting thread. The donation target may belong to another process but neither allocates nor controls the waiter-side edge slot. Wake, timeout, cancellation and process termination remove the edge and therefore the charge; inactive global edge capacity remains kernel slack.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes kernel memory in process footprint and §15.2 requires priority propagation while a thread remains blocked, but does not assign the fixed graph storage to a process. The slot exists because the waiter entered the blocked operation and disappears when that same wait ends, so waiting-process ownership is the narrowest lifetime-exact rule. Charging the donation target would confuse scheduling ownership with memory ownership and could charge a process unable to end the wait.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionGP068TvgpudoorbellstoreDriversTvgpuSourcesTvgpuguest2DE0A3EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TvGpuDoorbellStore` (`drivers/tvgpu/Sources/TvGpuGuest/DoorbellStore.swift`) is the move-only client-side doorbell object: it performs exactly one release-ordered aligned 32-bit zero store at offset zero of the granted page. The value zero is arbitrary because MosaicDisplay ignores the stored value; release order is not, since the edge must not become visible before the command slot whose publication it reports. The object never reads the page, because every conforming load faults, and it validates only pointer alignment. The driver service owns the mapping's lifetime, page size, device epoch and uncached/NX enforcement and destroys the value before unmapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MosaicDisplay defines the device-model effect of the trapped store but does not name the client-side object or its ordering relative to ring publication. A concrete hook removes the otherwise implicit requirement that every family backend write its own platform store, while making the ordering requirement explicit.
         """#)
 

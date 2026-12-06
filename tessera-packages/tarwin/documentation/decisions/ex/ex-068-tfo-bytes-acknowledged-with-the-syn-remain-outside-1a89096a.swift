@@ -8,13 +8,13 @@ enum DecisionEX068TfoBytesAcknowledgedWithTheSyn1A89096A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TFO bytes acknowledged with the SYN remain outside MPTCP data sequence space. Session adoption transfers the unread prefix and prior application counters, shifts the subflow mapping bases past accepted TFO bytes, and registers any unacknowledged SYN suffix as the first mapped flight before scheduling further data.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 Appendix B excludes accepted TFO data from DSS and requires an unaccepted suffix to be mapped on retransmission. Preserving both the prefix and existing send flight across automatic adoption prevents loss, duplication and misnumbered mappings.
         """#)
 

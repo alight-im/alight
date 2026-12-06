@@ -8,13 +8,13 @@ enum DecisionBO020AuthenticateAFullBootSetInC0A76B18 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Authenticate a full boot set in one scan of the immutable archive: required-role spellings and policy-named boot drivers are uncompressed, nonempty members; `system.trfs.root` is exactly one nonzero 32-byte hash; and member digests are checked in deterministic order (kernel, `boot.json`, init, DeviceKit manager, LibTessera, system root, drivers in load order, then device-tree overlays in application order) before any payload is interpreted. Members tarboot authenticates for consumption do not use the archive container's zstd option.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.3 fixes the inventory but not how compression, member authentication ordering or repeated archive scans compose in the no-allocation loader. Uncompressed members are the bytes tarboot consumes and the bytes BLAKE3 digests authorize, avoiding a second decompression attack surface in the boot profile; one scan and a fixed digest order keep malformed-input cost linear and make partial-cryptography states impossible to reinterpret.
         """#)
 

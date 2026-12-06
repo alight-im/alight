@@ -8,13 +8,13 @@ enum DecisionFZ003ARunIsAPureFunction49162C5E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A run is a pure function of its seed (SplitMix64, no clock, no address-dependent state); one execution in sixteen is evaluated twice and a differing verdict is reported as `nondeterministic`. Counterexamples are printed as hexadecimal and replayed with `tarwin-fuzz --target T --replay HEX`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A malformed input that is refused on one run and accepted on another is itself a kernel defect, and a counterexample that cannot be replayed cannot be fixed.
         """#)
 

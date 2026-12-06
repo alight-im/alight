@@ -8,13 +8,13 @@ enum DecisionBO023OnUefiTheNormalBootSet3EA9F3EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On UEFI the normal boot-set objects are absolute same-volume paths `\EFI\TARWIN\BOOT-A.TIR` and `\EFI\TARWIN\BOOT-B.TIR`. Protected selection chooses exactly one object before it is read; persistence uncertainty has no path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §§6.2 and 6.5 require separate A/B boot sets but do not name their ESP objects. Fixed exact paths let the installer, tarboot and update service agree without a search order or mutable boot-menu input, while keeping the authenticated slot byte in the boot configuration as the security check that the selected object belongs to the chosen path.
         """#)
 

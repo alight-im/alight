@@ -8,13 +8,13 @@ enum DecisionMM181TransparentLargePagePromotionNeverUsesE7079345 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Transparent large-page promotion never uses aarch64's 64 GiB block kind; that form is direct-map-only evidence, while anonymous and file-cache promotion is limited to the 2 MiB contiguous form and 32 MiB block form.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.2 qualifies the 64 GiB aarch64 block as “for the direct map”. Treating it as an ordinary transparent candidate would let a sufficiently aligned user or file-cache mapping occupy a translation shape the architecture reserves for kernel physical-memory coverage, conflating two different ownership and split/merge domains.
         """#)
 

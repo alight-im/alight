@@ -8,13 +8,13 @@ enum DecisionPW034WakeLockTimeoutsAreAPer5928F78F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wake-lock timeouts are a per-kind policy fixed at composition: a scope (system or one subsystem), a default applied to a zero timeout and a maximum applied to every timeout, each with zero meaning none. A policy whose Cpu kind has no default is refused, and a maximum requires a default no larger than it. The deadline is the Boot time of the call plus the granted timeout, saturating at the end of Boot time.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §18.2 says the timeout caps the lock, zero means the system default and Cpu is never unlimited, without giving values. The values are the power service's to choose; making an unlimited Cpu policy unrepresentable keeps the rule from depending on that choice.
         """#)
 

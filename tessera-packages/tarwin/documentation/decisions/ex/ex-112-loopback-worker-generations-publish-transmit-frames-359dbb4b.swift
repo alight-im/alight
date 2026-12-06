@@ -8,13 +8,13 @@ enum DecisionEX112LoopbackWorkerGenerationsPublishTransmitFrames359DBB4B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Loopback worker generations publish transmit frames directly into the pump reinjection queue instead of a bridge or driver queue, and the loop pass drains that queue until empty inside the same pass. The endpoint-visible request-response microbenchmark is a host measurement harness only; the §21.6 ≤ 8 µs assertion remains reserved for the native reference-device performance gate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.4 defines loopback as a driverless interface whose transmit path loops into input, and §21.6 gives a latency target that a cross-pass hop cannot meet. Making reinjection the composed transmit publication is the narrow consequence of those rules. Host debug timings are machine and build dependent, so they can diagnose regressions but cannot accept or reject the reference-device target.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionGP082ATesseraTvgpuLaneWhoseFirst54A2C962 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A `tessera.tvgpu` lane whose first ringed command precedes any surface registration is bound to a terminal pre-surface service lane rather than a guessed target or a suspended queue. `TvGpuDeviceLaneBinding.openPreSurfaceServiceLane` admits only canonical fresh-lane ring evidence: no consumed command, at least one published command inside capacity, and no receipt history. `TvGpuPreSurfaceServiceLane` then copies at most that oldest command, validates only the wire identity needed for exact ownership, publishes or retains a phase-3 failure receipt for the named frame, and never executes it or consumes another command. Malformed wire bytes, the wrong lane epoch, ring-position corruption and doorbell misuse are transport corruption; doorbell access faults remain access-local.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MosaicDisplay.md Device interface 1 requires a lane whose negotiation has no surface registered before its first command to fail that command as inadmissible rather than present to a guessed target, but does not choose the host composition or how much wire data may be interpreted without a trusted grant. The narrow terminal lane uses shared bytes only after the required private copy and only as frame identity, never as geometry, authority or execution evidence; stopping after one exact failure prevents later registrations from silently becoming the destination of work issued before they existed. `TvGpuDeviceLaneBindingTests` covers exact failure without execution, wrong-epoch and malformed-byte corruption, doorbell violation ownership, first-command-only consumption, reset ownership and ring reopening rules.
         """#)
 

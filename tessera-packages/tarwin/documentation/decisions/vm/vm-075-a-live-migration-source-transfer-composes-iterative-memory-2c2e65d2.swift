@@ -8,13 +8,13 @@ enum DecisionVM075ALiveMigrationSourceTransferComposes2C2E65D2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A live-migration source transfer composes iterative memory precopy, terminal stop-and-copy and stopped-state emission as one Checkpoint-owned operation. `MigrationSourceTransfer` holds only sequence and frontier positions: the initial image resumes at its contiguous accepted-page frontier, dirty passes remain under the embedder's convergence policy, memory finish is emitted once after the final dirty copy, state resumes at the VM-074 object frontier, and Checkpoint evidence changes only after the corresponding frame is accepted. A transport failure leaves the operation retryable without asking an already stopped machine to stop again; abandonment remains possible only until commit. Authentication, the host-to-host channel and destination installation remain outside this type.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.4 requires live migration but does not define how the memory and stopped-state streams relate to machine ownership. Composing them ad hoc could finish memory before the final dirty copy, mark an owner saved before the transport accepted it, stop an already stopped machine again on retry, or commit without durable evidence. A small source-side state machine makes those orderings and retransmission positions local and testable while preserving the separation between wire format, authenticated transport and machine backend.
         """#)
 

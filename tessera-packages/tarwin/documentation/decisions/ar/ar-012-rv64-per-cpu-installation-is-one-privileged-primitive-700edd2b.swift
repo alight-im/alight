@@ -8,13 +8,13 @@ enum DecisionAR012Rv64PerCpuInstallationIsOne700EDD2B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 per-CPU installation is one privileged primitive that moves the block address into `tp` and clears `sscratch`; the port exports no standalone kernel-mode write to `sscratch`. User transition assembly itself publishes the same base in `sscratch` immediately before SRET.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.4 and AR-002 make `tp=per-CPU base, sscratch=0` the kernel-mode invariant. A primitive that wrote only `sscratch` inverted that invariant while kernel text could trap, so the next kernel trap would be misclassified as a user entry. Making the transition indivisible removes the incorrect state rather than documenting that callers must avoid it.
         """#)
 

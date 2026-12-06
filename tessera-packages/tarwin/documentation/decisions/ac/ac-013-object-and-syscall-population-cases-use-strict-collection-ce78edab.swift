@@ -8,13 +8,13 @@ enum DecisionAC013ObjectAndSyscallPopulationCasesUseCE78EDAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object and syscall population cases use strict collection-bound coverage prefixes whose exact header and outcome contracts are sealed in the definitions archive. Object evidence has exactly one row for every controller-defined type, generic right and signal with outcomes `defined-pass`/`reserved-rejected`, `enforced` and `observed`. Valid-index evidence has exactly one `valid-executed` row per train-numbered call, and invalid-index evidence exactly one `invalid-rejected` row per call, each carrying the generated symbol. Every machine-readable health terminator is an exact LF-terminated line; suffix bytes or a missing newline make the capture unverifiable. A complete explicit wrong outcome fails, while missing, duplicate, extra or malformed structure is not verified.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires every object type/right/signal and every system call with valid and invalid arguments, but does not define how an adapter accounts for that population. Exact rows close the gap between a suite-wide prose pass and the normative population, while the strict terminator prevents trailing transcript bytes from being hidden inside a supposedly machine-checked prefix.
         """#)
 

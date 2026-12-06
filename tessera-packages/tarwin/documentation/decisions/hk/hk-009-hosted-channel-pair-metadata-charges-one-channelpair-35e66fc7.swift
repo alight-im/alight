@@ -8,13 +8,13 @@ enum DecisionHK009HostedChannelPairMetadataChargesOne35E66FC7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted channel-pair metadata charges one `ChannelPair` allocation stride separately from endpoint object headers and queue backing storage. Ownership is the union of live endpoint reachability families: the stride is private only when every live endpoint resolves to the same single process; cross-process endpoints or an endpoint grant queued in IPC make it external, while a dead endpoint contributes no owner and cannot capture the pair record.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes object kernel memory in process footprint but does not divide channel payload state from handles or IPC buffers. The pair record is neither a movable endpoint header nor receive-queue storage: it is the fixed shared state that makes the two endpoints one channel. Union-of-live-endpoint ownership is the narrowest rule tied to actual reclamation authority, because a surviving sole endpoint owner can still use and close the pair while shared or in-transit endpoints cannot honestly be charged to one process.
         """#)
 

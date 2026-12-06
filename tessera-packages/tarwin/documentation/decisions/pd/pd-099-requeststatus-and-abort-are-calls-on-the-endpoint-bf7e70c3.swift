@@ -8,7 +8,7 @@ enum DecisionPD099RequeststatusAndAbortAreCallsOnBF7E70C3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `requestStatus()` and `abort()` are calls on the endpoint, not records on the stream: a record waits behind the bytes a stuck printer is not taking, and these two exist for exactly that case. Their answers (`portStatus`, `restarted`) are events on the stream, so they are ordered with the bytes. Both are refused while the channel is suspended.
         """#)
 

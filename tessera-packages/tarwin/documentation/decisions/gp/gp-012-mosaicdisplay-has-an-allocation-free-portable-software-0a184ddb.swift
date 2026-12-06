@@ -8,13 +8,13 @@ enum DecisionGP012MosaicdisplayHasAnAllocationFreePortable0A184DDB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MosaicDisplay has an allocation-free portable software provider beside the hosted Metal provider. It executes profile-1 clear and complete-image blit synchronously into caller-owned linear BGRA8 backing after validating the copied command, authenticated client, exact dimensions and disjoint source/target backing; completion still passes through the distinct rendered/compositor-copy/released states. Its opaque compositor validates the whole bounded transaction (at most 256 layers), including compositor ownership, exact backing size, output aliasing and duplicate surfaces before touching output bytes, then clears black and copies layers back-to-front with signed clipping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The profile requires the named operations and ownership phases but does not require hardware acceleration. A synchronous software provider gives every architecture an executable reference for byte-for-byte comparison against accelerated backends without introducing shader execution or allocation into the paravirtual path; keeping the completion phases separate prevents synchronicity from collapsing GPU completion into compositor release.
         """#)
 

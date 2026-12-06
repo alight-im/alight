@@ -8,13 +8,13 @@ enum DecisionRC006ANewCompressedPageStoresInto5E4ECD89 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A new compressed page stores into the active segment with the least free space that still fits it — best-fit, ties toward the lowest index — so small pages pack into nearly-full segments, whole segments stay available for large pages, and the hot end of the pool stays compact. The scan is over the directory's records, tens of segments at every machine size, never memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.6 does not say how pages are placed in the pool. First-fit would fragment large-page capacity into small-page holes; worst-fit would keep every segment half-empty and defeat compaction.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM193TheAarch64DirectMap132F7873138 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The aarch64 direct map (§13.2): `kernelDirectMapBlockLength(.aarch64)` is 32 MiB, and 64 GiB only with `aarch64LPA2: true`; `validKernelDirectMapBlocks` takes the same flag and, with it, accepts 64 GiB blocks and 32 MiB blocks side by side, each aligned to its own length. Claiming the feature for x64 or rv64 validates nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The 16 KiB granule has no 64 GiB block without FEAT_LPA2, which is what the spec says and what the architecture package maps (AA-043); the package required 64 GiB blocks unconditionally. With the feature, memory that fills no 64 GiB block still needs the smaller block, since the direct map never falls back to base pages.
         """#)
 

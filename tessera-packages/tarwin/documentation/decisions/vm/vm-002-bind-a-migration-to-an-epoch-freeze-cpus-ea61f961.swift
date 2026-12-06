@@ -8,13 +8,13 @@ enum DecisionVM002BindAMigrationToAnEpochEA61F961 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Bind a migration to an epoch; freeze CPUs/input/DMA before final capture and fence the source before durable ownership changes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A lost commit acknowledgement must not create two live machines.
         """#)
 

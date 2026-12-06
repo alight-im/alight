@@ -8,13 +8,13 @@ enum DecisionAC014TheHypervisorBareMetalCpuBoundD54FC429 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hypervisor `bare-metal` CPU-bound comparator is the same nonvirtualized Linux workload running directly on the reference machine and therefore carries the inventory's Linux build identifier. Only rows whose system is `tarwin` carry the Tarwin build identifier; Linux, io_uring, ext4, btrfs, KVM and bare-metal comparator rows all carry the Linux build identifier.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.8 compares guest CPU-bound performance with bare metal but does not specify the bare-metal software environment. Using the same Linux workload inside the guest and directly on metal isolates virtualization overhead rather than confusing the gate with a different userland or kernel ABI; binding its rows to the immutable Linux build keeps that comparison auditable.
         """#)
 

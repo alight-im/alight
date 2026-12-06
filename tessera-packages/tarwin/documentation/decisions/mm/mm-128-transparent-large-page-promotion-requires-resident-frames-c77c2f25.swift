@@ -8,13 +8,13 @@ enum DecisionMM128TransparentLargePagePromotionRequiresResidentC77C2F25 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Transparent large-page promotion requires resident frames to form an extent that is both consecutive and aligned to the large-page size; a consecutive but misaligned run keeps base-page translations. Copy-on-write frames remain eligible because they are resident now.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.2 requires transparent use of the architecture large-page sizes, and every listed large translation covers a naturally aligned physical extent. Consecutiveness alone can describe frames crossing that boundary, which no single large translation can represent; failing closed preserves correct base translations without changing memory contents.
         """#)
 

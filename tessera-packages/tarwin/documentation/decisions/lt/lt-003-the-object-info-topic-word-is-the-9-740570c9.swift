@@ -8,13 +8,13 @@ enum DecisionLT003TheObjectInfoTopicWordIs740570C9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `Object.info` topic word is the §9.2 object-type number of the object the record describes (Memory, Thread, Process, Job, Node, File, Endpoint, Stream).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera names topics by object ("topic Memory") and gives no numbers; the type number is already a stable part of the interface and needs no second table. Per EX-008 the owning object implementation produces the record.
         """#)
 

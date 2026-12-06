@@ -8,13 +8,13 @@ enum DecisionTS020WorkintervalExecutionIsNormalizedAsActualC0506183 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         WorkInterval execution is normalized as actual time multiplied by actual capacity divided by reference capacity. Capacity may exceed the reference; faster CPUs therefore charge proportionally more reference-CPU work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.4 requires history-guided core and frequency selection but not a normalization rule. Charging only elapsed nanoseconds would undercount work done on faster cores and choose too little capacity for later intervals.
         """#)
 

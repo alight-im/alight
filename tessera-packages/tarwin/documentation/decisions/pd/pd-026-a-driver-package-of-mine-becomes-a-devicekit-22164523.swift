@@ -8,13 +8,13 @@ enum DecisionPD026ADriverPackageOfMineBecomes22164523 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A driver package of mine becomes a DeviceKit driver by one `Driver` conformer that takes, at construction, a package-defined slot-grant protocol (for the clocks `ClockSlot`: the slot's register range, its port block, its interrupt) plus the port and key its interrupt is bound to. `start` resolves `DriverContext.slot()` through that protocol and registers the family on its own node. The package publishes its `DriverManifestEntry` (match dictionaries, families, power capabilities), not a whole `DriverPackageManifest`. Interrupt notifications are handed to the conformer by the process's port loop (`interruptDelivered()`), which acknowledges the device before completing the interrupt.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 8.2 gives a driver its slot as an opaque handle and section 9 turns it into registers and interrupts, but the call that resolves a `DeviceSlotHandle` is the driver runtime's (libtessera), which does not exist yet; a protocol at that seam makes joining them a linking exercise. The package-kind, module-profile and reproducibility facts of a package manifest belong to the build pipeline, not to driver source.
         """#)
 

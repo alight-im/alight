@@ -8,13 +8,13 @@ enum DecisionST025WhenBothTrfsAnchorsAreChecksum9B25173A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When both TRFS anchors are checksum-valid and individually well formed, the higher-generation anchor's first-unused sector must be at least the lower-generation anchor's. A backward high-water mark makes the whole mount malformed rather than an older recoverable generation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS commits are append-only and branches keep the current high-water mark, but the mount rules describe each anchor's shape without stating this cross-anchor inequality. Enforcing it is the smallest demand-time check that prevents a later anchor from authorizing reuse of sectors committed in the earlier snapshot; when one anchor is blank or torn there is no trusted lower mark to compare.
         """#)
 

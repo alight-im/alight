@@ -8,13 +8,13 @@ enum DecisionST016ANamespaceLookupWithFollowlinksFalse1E3F1D28 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A namespace lookup with `followLinks: false` returns a terminal symbolic link's own Node; only an interior link remains NotDirectory because the path is attempting descent through it. Following remains the default and keeps the ST-008 Traverse requirement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS requires rename, unlink and `readLink` to act on the link rather than its target, but the resolver previously had no way to name an existing link after remount without expanding it. Terminal-no-follow is the standard capability-preserving interpretation: it grants authority only to the link object already named inside the starting Node, never to the target, so it cannot escape or widen the namespace capability.
         """#)
 

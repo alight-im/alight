@@ -137,8 +137,13 @@ private func bootSetAuthenticationInputFailure(
 /// `--execute` includes authentication and then applies production execution
 /// admission using independently supplied train, CPU-feature, vector-scale,
 /// entitlement-policy and installation facts; no fact is read from the host or
-/// inferred from image bytes. Boot-set mode remains a separate archive/member
-/// boundary and rejects process-execution inputs.
+/// inferred from image bytes. `--execute-shared` applies the same independent
+/// machine facts while deliberately leaving the process vector-scale question
+/// deferred, proving the judge-once admission shape section 7.2 gives a
+/// kernel. Boot-set mode remains a separate archive/member boundary. It rejects
+/// one-image execution policy, while `--machine-admission` supplies the
+/// narrower independent train, baseline, CPU-feature and fixed vector-scale
+/// evidence needed to prove section 6.3's device-target requirement.
 public func runTarwinImageVerify(
   arguments: [String]
 ) throws(TarwinImageVerifyFailure) -> String {
@@ -153,23 +158,27 @@ public func runTarwinImageVerify(
     throw commandFailure(
       "usage: tarwin-image-verify <aarch64|x64|rv64>"
         + " [--role <kernel|system-executable|system-framework|driver>]"
-        + " [--authenticate|--execute --enrolled-root <class>=<der>..."
+        + " [--authenticate|--execute|--execute-shared --enrolled-root <class>=<der>..."
         + " --revocations <trv1> --at <unix-time>]"
-        + " [--execute --current-train <y.m.w> --architecture-baseline <yes|no>"
-        + " --trusted-features <file> --process-vscale <none|n>"
+        + " [--execute|--execute-shared --current-train <y.m.w> --architecture-baseline <yes|no>"
+        + " --trusted-features <file> [--process-vscale <none|n>]"
         + " --entitlement-policy <file> --installation <certified|standard>"
         + " --device-key <this-device|other-device> --developer-mode <yes|no>]"
         + " [--finalization-evidence <tvisa-blake3-256>:<finalizer-build-blake3-256>] <image>"
         + " or tarwin-image-verify <aarch64|x64|rv64> --boot-set"
         + " --driver <path> [--driver <path>...]"
         + " [--signature <tsg1> --enrolled-root <class>=<der>..."
-        + " --revocations <trv1> --at <unix-time>] <archive>")
+        + " --revocations <trv1> --at <unix-time>]"
+        + " [--machine-admission --current-train <y.m.w> --architecture-baseline <yes|no>"
+        + " --trusted-features <file> --process-vscale <none|n>] <archive>")
   }
   var role = ImageRole.kernel
   var roleGiven = false
   var bootSetMode = false
+  var machineAdmission = false
   var authenticateImage = false
   var executeImage = false
+  var executeSharedImage = false
   var currentTrainText: String?
   var architectureBaselineText: String?
   var trustedFeaturesPath: String?
@@ -197,10 +206,14 @@ public func runTarwinImageVerify(
       roleGiven = true
     case "--boot-set":
       bootSetMode = true
+    case "--machine-admission":
+      machineAdmission = true
     case "--authenticate":
       authenticateImage = true
     case "--execute":
       executeImage = true
+    case "--execute-shared":
+      executeSharedImage = true
     case "--current-train":
       index += 1
       guard index < arguments.count, !arguments[index].isEmpty, currentTrainText == nil else {
@@ -303,10 +316,57 @@ public func runTarwinImageVerify(
     guard finalizationEvidenceText == nil else {
       throw commandFailure("--finalization-evidence is for one image, not --boot-set")
     }
-    guard !executeImage, currentTrainText == nil, architectureBaselineText == nil,
-      trustedFeaturesPath == nil, processVScaleText == nil, entitlementPolicyPath == nil,
-      installationText == nil, deviceKeyText == nil, developerModeText == nil
-    else { throw commandFailure("execution-admission options are for one image, not --boot-set") }
+    guard !executeImage, !executeSharedImage else {
+      throw commandFailure("--execute and --execute-shared are for one image, not --boot-set")
+    }
+    let bootSetMachineEvidence: BootSetMachineEvidence?
+    if machineAdmission {
+      guard let currentTrainText else {
+        throw commandFailure("--machine-admission needs --current-train")
+      }
+      let trainParts = currentTrainText.split(separator: ".").map(String.init)
+      guard trainParts.count == 3, let year = UInt8(trainParts[0]),
+        let month = UInt8(trainParts[1]), let week = UInt8(trainParts[2]),
+        let train = LoaderTrainVersion(year: year, month: month, week: week)
+      else { throw commandFailure("--current-train needs a valid <year>.<month>.<week> train") }
+      guard let architectureBaselineText else {
+        throw commandFailure("--machine-admission needs --architecture-baseline")
+      }
+      guard architectureBaselineText == "yes" || architectureBaselineText == "no" else {
+        throw commandFailure("--architecture-baseline needs yes or no")
+      }
+      guard let trustedFeaturesPath else {
+        throw commandFailure("--machine-admission needs --trusted-features")
+      }
+      guard let processVScaleText else {
+        throw commandFailure("--machine-admission needs --process-vscale")
+      }
+      guard entitlementPolicyPath == nil, installationText == nil, deviceKeyText == nil,
+        developerModeText == nil
+      else {
+        throw commandFailure("entitlement and installation inputs are for one-image execution, not --machine-admission")
+      }
+      let processVScale: UInt8?
+      if processVScaleText == "none" {
+        processVScale = nil
+      } else {
+        guard let scale = UInt8(processVScaleText), scale != 0 else {
+          throw commandFailure("--process-vscale needs none or a nonzero decimal scale")
+        }
+        processVScale = scale
+      }
+      bootSetMachineEvidence = BootSetMachineEvidence(
+        currentTrain: train,
+        architectureBaselineSupported: architectureBaselineText == "yes",
+        trustedFeatures: try readFile(trustedFeaturesPath),
+        processVScale: processVScale)
+    } else {
+      guard currentTrainText == nil, architectureBaselineText == nil,
+        trustedFeaturesPath == nil, processVScaleText == nil, entitlementPolicyPath == nil,
+        installationText == nil, deviceKeyText == nil, developerModeText == nil
+      else { throw commandFailure("execution and machine inputs need --machine-admission, --execute or --execute-shared") }
+      bootSetMachineEvidence = nil
+    }
     guard !driverNames.isEmpty else {
       throw commandFailure("--boot-set needs at least one --driver")
     }
@@ -370,7 +430,8 @@ public func runTarwinImageVerify(
       verification = try verifyBootSetArtifact(
         archive, architecture: architecture, driverNames: driverNames,
         authenticatedSigner: authenticatedSigner,
-        nonKernelImageAuthentication: nonKernelImageAuthentication)
+        nonKernelImageAuthentication: nonKernelImageAuthentication,
+        machineEvidence: bootSetMachineEvidence)
     } catch let rejection {
       if archive.failed { throw commandFailure("cannot read \(positional[0])") }
       switch rejection {
@@ -388,6 +449,8 @@ public func runTarwinImageVerify(
           "boot-set configuration requests debug-only kernel options without the debug-image flag")
       case .finalizedNativeImage(let member):
         throw commandFailure("boot-set member \(member) is finalized, not unfinalized native code")
+      case .machineAdmission(let member, let failure):
+        throw commandFailure("boot-set member \(member) is not admitted for this machine: \(failure)")
       }
     }
     guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
@@ -405,6 +468,7 @@ public func runTarwinImageVerify(
     } else {
       lines.append("archive-signature=external-policy-required")
     }
+    lines.append("machine-admission=\(verification.machineAdmitted ? "target-admitted" : "not-requested")")
     lines.append("archive-bytes=\(verification.archiveBytes)")
     lines.append("archive-blake3-256=\(hex(verification.archiveBLAKE3Digest))")
     lines.append("slot=\(verification.slot)")
@@ -445,10 +509,14 @@ public func runTarwinImageVerify(
   }
 
   let artifact = try readFile(positional[0])
+  guard !machineAdmission else { throw commandFailure("--machine-admission is for --boot-set") }
   guard driverNames.isEmpty else { throw commandFailure("--driver is for --boot-set") }
   guard signaturePath == nil else { throw commandFailure("--signature is for --boot-set") }
-  guard !(authenticateImage && executeImage) else {
-    throw commandFailure("--execute includes authentication; do not combine it with --authenticate")
+  guard !(executeImage && executeSharedImage) else {
+    throw commandFailure("do not combine --execute with --execute-shared")
+  }
+  guard !(authenticateImage && (executeImage || executeSharedImage)) else {
+    throw commandFailure("execution admission includes authentication; do not combine it with --authenticate")
   }
   let finalizationEvidence: LoaderFinalizationEvidence?
   if let finalizationEvidenceText {
@@ -463,8 +531,8 @@ public func runTarwinImageVerify(
   var imageEnrolledRoots: [NativeImageEnrolledRoot] = []
   var imageAuthenticationTime: Int64?
   var imageRevocationBytes: [UInt8]?
-  if authenticateImage || executeImage {
-    let mode = executeImage ? "--execute" : "--authenticate"
+  if authenticateImage || executeImage || executeSharedImage {
+    let mode = executeImage ? "--execute" : executeSharedImage ? "--execute-shared" : "--authenticate"
     guard let revocationsPath else { throw commandFailure("\(mode) needs --revocations") }
     guard let authenticationTimeText, let authenticationTime = Int64(authenticationTimeText)
     else { throw commandFailure("\(mode) needs --at as a decimal trusted Unix time") }
@@ -492,30 +560,46 @@ public func runTarwinImageVerify(
   var executionInput: (
     train: LoaderTrainVersion, baseline: Bool, features: [UInt8], vscale: UInt8?,
     entitlements: [UInt8], context: LoaderSignerContext)?
-  if executeImage {
-    guard let currentTrainText else { throw commandFailure("--execute needs --current-train") }
+  if executeImage || executeSharedImage {
+    let executionMode = executeImage ? "--execute" : "--execute-shared"
+    guard let currentTrainText else {
+      throw commandFailure("\(executionMode) needs --current-train")
+    }
     let trainParts = currentTrainText.split(separator: ".").map(String.init)
     guard trainParts.count == 3, let year = UInt8(trainParts[0]),
       let month = UInt8(trainParts[1]), let week = UInt8(trainParts[2]),
       let train = LoaderTrainVersion(year: year, month: month, week: week)
     else { throw commandFailure("--current-train needs a valid <year>.<month>.<week> train") }
     guard let architectureBaselineText else {
-      throw commandFailure("--execute needs --architecture-baseline")
+      throw commandFailure("\(executionMode) needs --architecture-baseline")
     }
-    guard let trustedFeaturesPath else { throw commandFailure("--execute needs --trusted-features") }
-    guard let processVScaleText else { throw commandFailure("--execute needs --process-vscale") }
-    guard let entitlementPolicyPath else { throw commandFailure("--execute needs --entitlement-policy") }
-    guard let installationText else { throw commandFailure("--execute needs --installation") }
-    guard let deviceKeyText else { throw commandFailure("--execute needs --device-key") }
-    guard let developerModeText else { throw commandFailure("--execute needs --developer-mode") }
+    guard let trustedFeaturesPath else {
+      throw commandFailure("\(executionMode) needs --trusted-features")
+    }
+    guard let entitlementPolicyPath else {
+      throw commandFailure("\(executionMode) needs --entitlement-policy")
+    }
+    guard let installationText else { throw commandFailure("\(executionMode) needs --installation") }
+    guard let deviceKeyText else { throw commandFailure("\(executionMode) needs --device-key") }
+    guard let developerModeText else { throw commandFailure("\(executionMode) needs --developer-mode") }
     let processVScale: UInt8?
-    if processVScaleText == "none" {
-      processVScale = nil
-    } else {
-      guard let scale = UInt8(processVScaleText), scale != 0 else {
-        throw commandFailure("--process-vscale needs none or a nonzero decimal scale")
+    if executeImage {
+      guard let processVScaleText else {
+        throw commandFailure("--execute needs --process-vscale")
       }
-      processVScale = scale
+      if processVScaleText == "none" {
+        processVScale = nil
+      } else {
+        guard let scale = UInt8(processVScaleText), scale != 0 else {
+          throw commandFailure("--process-vscale needs none or a nonzero decimal scale")
+        }
+        processVScale = scale
+      }
+    } else {
+      guard processVScaleText == nil else {
+        throw commandFailure("--execute-shared defers the process vector scale; omit --process-vscale")
+      }
+      processVScale = nil
     }
     executionInput = (
       train: train,
@@ -531,38 +615,63 @@ public func runTarwinImageVerify(
     guard currentTrainText == nil, architectureBaselineText == nil, trustedFeaturesPath == nil,
       processVScaleText == nil, entitlementPolicyPath == nil, installationText == nil,
       deviceKeyText == nil, developerModeText == nil
-    else { throw commandFailure("execution-admission inputs need --execute") }
+    else { throw commandFailure("execution-admission inputs need --execute or --execute-shared") }
     executionInput = nil
   }
 
   let verification: ImageVerification
   var authenticatedImageSigner: LoaderSignerClass?
   var admittedEntitlementMask: UInt64?
-  if executeImage {
+  if executeImage || executeSharedImage {
     guard let imageRevocationBytes, let imageAuthenticationTime, let executionInput else {
       throw commandFailure("internal execution-admission input missing")
     }
-    let outcome: NativeImageExecutionAdmissionOutcome
-    do {
-      outcome = try admitNativeImageForExecution(
-        image: artifact, architecture: architecture, role: role,
-        revocations: imageRevocationBytes, at: imageAuthenticationTime,
-        enrolledRoots: imageEnrolledRoots,
-        currentTrain: executionInput.train,
-        architectureBaselineSupported: executionInput.baseline,
-        trustedFeatures: executionInput.features, processVScale: executionInput.vscale,
-        authorizedEntitlements: executionInput.entitlements,
-        signerContext: executionInput.context,
-        finalizationEvidence: finalizationEvidence)
-    } catch let rejection {
-      throw commandFailure("native image execution admission input is invalid: \(rejection)")
-    }
-    switch outcome {
-    case .admitted(let admission):
-      verification = admission.artifact
-      admittedEntitlementMask = admission.entitlements.mask
-    case .refused(let refusal):
-      throw commandFailure("native image execution admission refused: \(refusal)")
+    if executeImage {
+      let outcome: NativeImageExecutionAdmissionOutcome
+      do {
+        outcome = try admitNativeImageForExecution(
+          image: artifact, architecture: architecture, role: role,
+          revocations: imageRevocationBytes, at: imageAuthenticationTime,
+          enrolledRoots: imageEnrolledRoots,
+          currentTrain: executionInput.train,
+          architectureBaselineSupported: executionInput.baseline,
+          trustedFeatures: executionInput.features, processVScale: executionInput.vscale,
+          authorizedEntitlements: executionInput.entitlements,
+          signerContext: executionInput.context,
+          finalizationEvidence: finalizationEvidence)
+      } catch let rejection {
+        throw commandFailure("native image execution admission input is invalid: \(rejection)")
+      }
+      switch outcome {
+      case .admitted(let admission):
+        verification = admission.artifact
+        admittedEntitlementMask = admission.entitlements.mask
+      case .refused(let refusal):
+        throw commandFailure("native image execution admission refused: \(refusal)")
+      }
+    } else {
+      let outcome: NativeImageSharedAdmissionOutcome
+      do {
+        outcome = try admitNativeImageForSharedExecution(
+          image: artifact, architecture: architecture, role: role,
+          revocations: imageRevocationBytes, at: imageAuthenticationTime,
+          enrolledRoots: imageEnrolledRoots,
+          currentTrain: executionInput.train,
+          architectureBaselineSupported: executionInput.baseline,
+          trustedFeatures: executionInput.features,
+          authorizedEntitlements: executionInput.entitlements,
+          signerContext: executionInput.context,
+          finalizationEvidence: finalizationEvidence)
+      } catch let rejection {
+        throw commandFailure("native image execution admission input is invalid: \(rejection)")
+      }
+      switch outcome {
+      case .admitted(let admission):
+        verification = admission.artifact
+        admittedEntitlementMask = admission.entitlements.mask
+      case .refused(let refusal):
+        throw commandFailure("native image shared execution admission refused: \(refusal)")
+      }
     }
   } else if authenticateImage {
     guard let imageRevocationBytes, let imageAuthenticationTime else {
@@ -610,10 +719,11 @@ public func runTarwinImageVerify(
     lines.append("image-signature=native-image-authenticated")
     lines.append("image-signer=\(signerName(authenticatedImageSigner))")
   }
-  if executeImage {
+  if executeImage || executeSharedImage {
     if let admittedEntitlementMask {
-      lines.append("execution-admission=admitted")
+      lines.append("execution-admission=\(executeImage ? "admitted" : "shared-admitted")")
       lines.append("execution-entitlement-mask=0x\(String(admittedEntitlementMask, radix: 16))")
+      if executeSharedImage { lines.append("execution-process-scale=deferred") }
     }
   }
   lines.append("build-id=\(hex(verification.buildID))")

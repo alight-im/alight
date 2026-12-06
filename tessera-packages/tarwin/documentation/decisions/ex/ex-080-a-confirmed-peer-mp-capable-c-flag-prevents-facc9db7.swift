@@ -8,13 +8,13 @@ enum DecisionEX080AConfirmedPeerMpCapableCFACC9DB7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A confirmed peer MP_CAPABLE C flag prevents active joins to the peer's initial observed source address and port for the life of the session, including after the initial subflow detaches; joins to other address/port pairs remain eligible.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.1 prohibits further subflows toward that source tuple, not toward all addresses or ports.
         """#)
 

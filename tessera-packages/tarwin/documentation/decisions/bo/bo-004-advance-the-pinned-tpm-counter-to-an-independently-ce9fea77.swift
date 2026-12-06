@@ -8,13 +8,13 @@ enum DecisionBO004AdvanceThePinnedTpmCounterToCE9FEA77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Advance the pinned TPM counter to an independently confirmed boot set's security version using authorized, bounded single increments and a fresh pinned-name readback after each. Treat a missing acknowledgement or readback as an uncertain irreversible write and require a fresh read and authorization before retrying.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.5 requires advancement after confirmation; a TPM NV counter cannot be set directly, and a lost response cannot prove an increment did not occur.
         """#)
 

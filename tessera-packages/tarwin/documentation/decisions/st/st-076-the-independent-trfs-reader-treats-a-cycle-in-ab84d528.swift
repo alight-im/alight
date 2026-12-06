@@ -8,13 +8,13 @@ enum DecisionST076TheIndependentTrfsReaderTreatsAAB84D528 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The independent TRFS reader treats a cycle in the live directory parent edges as damage. Each directory may still be unlinked-but-open and therefore have no parent edge, but every edge that exists is followed; because a directory has at most one live parent entry, a valid chain forms a forest and a repeated directory cannot be reached.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS.md makes the namespace move operation reject directory cycles and gives every directory at most one parent through its single live name. A cyclic image is unreachable from the root and could only have been written by skipping that check, while merely lacking a parent edge is the specified state of an unlinked open directory.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIM055X64SAcpiMultiprocessorWakeupMailbox561AB061 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64's ACPI multiprocessor-wakeup mailbox is admitted only in the exact ACPI 6.6 shape: type 0x10 length 24, mailbox version 1, zero reserved word, and a nonzero 4 KiB-aligned mailbox page wholly inside the validated byte source; malformed type-0x10 evidence makes the mechanism absent rather than letting a later entry be guessed at. The parser carries the reset vector as evidence but boot-time processor start does not use it: the mailbox is needed once for each secondary processor.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.7 requires starting the processors firmware describes. ACPI defines the mailbox shape and says the reset vector only matters when a processor must be returned to mailbox polling; strict shape validation keeps ambiguous firmware fail-closed without preventing the ordinary one-shot boot start.
         """#)
 

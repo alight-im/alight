@@ -8,13 +8,13 @@ enum DecisionEX008DiagnosticNamesLiveInTheObjectE6F2D196 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Diagnostic names live in the object header as a fixed 64-byte seqlocked snapshot; type-specific `Object.info` production is supplied by the owning object implementation behind the generic syscall provider.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The ABI requires thread-safe names on every object and versioned per-type topics, but does not prescribe kernel storage or dispatch shape. Fixed caller-free storage avoids allocation; the boundary keeps Node/Endpoint/etc. formats with their owners.
         """#)
 

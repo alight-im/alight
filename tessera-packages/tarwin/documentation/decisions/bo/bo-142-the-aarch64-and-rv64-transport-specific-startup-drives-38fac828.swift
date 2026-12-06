@@ -8,13 +8,13 @@ enum DecisionBO142TheAarch64AndRv64TransportSpecific38FAC828 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The aarch64 and rv64 transport-specific startup drives bind the secondary kernel entry point to the admitted usable-memory inventory before any doorbell. An entry inside any usable region is exact pre-machine `startupEntryInUsableMemory` evidence naming the entry and inventory index. Containment is half-open, so an entry at the exact end of a usable region is outside the inventory and manufactures no refusal. Positive containment in kernel image memory remains caller evidence because the boot-information block carries the kernel base without its extent. The x64 drives carry no such refusal because BO-139 requires their architectural entry, the copied trampoline page, inside exactly one usable region.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         CPU_ON and `hart_start` release the secondary directly at the entry in kernel memory, while allocator-usable memory can never be that kernel image: memory the boot allocator may hand out and overwrite cannot hold code for a processor not yet started. Refusing only the provable negative case closes the allocator-memory doorbell without inventing an extent proof the handoff does not carry. The refusal shares the drives' validation order after transport and mechanism evidence and before consumption, is pre-machine and consumes nothing, so a corrected entry still reaches the one drive attempt. Tests: `EarlyBootCompositionTests` PSCI and SBI usable-memory entry cases.
         """#)
 

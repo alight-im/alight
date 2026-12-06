@@ -8,13 +8,13 @@ enum DecisionLD008ApplyTlsRecordsUsingASeparately5C510546 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Apply TLS records using a separately established signed TP-relative offset for the image's TLS block plus each validated symbol offset, rejecting signed overflow before any slot is written. The applier does not establish the process TLS layout.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.3 identifies symbol offsets within the template but delegates the process layout to TVISA section 19.2; separating layout authority from checked slot arithmetic avoids inventing an ABI layout.
         """#)
 

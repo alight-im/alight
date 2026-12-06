@@ -8,13 +8,13 @@ enum DecisionEX199AProcessCarriesTheAddressRange0512BDDE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A process carries the address range of LibTessera's executable code from its image to its trap entry through the call layer itself: `ProcessImage.systemCallRange` is what the machine's loader recorded (`ImageLoadRegistration.systemCallRange`), `Process.create` stores it in the process's `ProcessCallState` beside the identity, written once before any handle names the process, and the composition's trap entry passes it to `dispatchCall` as `libraryCode` on every system-call trap of a thread of the process. A process whose image recorded no range keeps nil, which the trap entry treats as an empty range, so no system-call instruction of such a process passes the origin check.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §10.1 makes the range per process — "the loader records the address range of LibTessera's code in each process" — and ends any process whose system-call instruction is outside it. The dispatcher already enforces a supplied range, but the image had no field for it, so a composition would have had to keep its own side table from `prepareProcess` to the trap entry, duplicating what the process record already is. Storing it with the process keeps the range exact across thread migration and process lookup, costs two words of pinned state per process and nothing per system call beyond the comparison the dispatcher already makes.
         """#)
 

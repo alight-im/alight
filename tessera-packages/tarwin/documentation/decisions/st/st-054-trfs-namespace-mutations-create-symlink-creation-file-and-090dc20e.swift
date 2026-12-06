@@ -8,13 +8,13 @@ enum DecisionST054TrfsNamespaceMutationsCreateSymlinkCreation090DC20E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS namespace mutations (create, symlink creation, file and directory move, unlink) take names and link targets as borrowed bytes in `TrfsVolume` and `TrfsNamespace`; the `[UInt8]` forms forward to them. The bytes are borrowed for the call and must be disjoint from the volume scratch page.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.2 forbids implicit kernel allocation, and the array-only signatures could not be called without building an array. Lookup and resolution already had borrowed-byte forms; the mutations now match them. `trfs/tests/CpuAesGuest/Volume.swift` calls them with `-no-allocations` on all three targets and runs them on aarch64 and rv64.
         """#)
 

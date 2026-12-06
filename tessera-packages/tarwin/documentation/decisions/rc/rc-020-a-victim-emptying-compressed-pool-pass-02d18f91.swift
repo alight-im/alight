@@ -8,13 +8,13 @@ enum DecisionRC020AVictimEmptyingCompressedPoolPass02D18F91 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A victim-emptying compressed-pool pass (`executeCompactionPass`) attempts at most 32 blocks, chooses candidates only from the victim byte shard's occupant list, and records attempted identities in fixed inline storage so a refusal is never retried within that pass. Moving a block preserves its compressed identity; the pass therefore reports bytes moved but has no owner-retargeting list. `compactionWorkRemains` is true when the budget ended the scan or any candidate refused the chosen target.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.6 requires compaction of fragmented compressed segments but does not define how a bounded pass walks a victim without rescanning or allocation. The byte-shard occupant index added in RC-019 is already exact victim evidence; fixed attempt recording makes the pass proportional to the compactor quantum rather than victim history and preserves refusal evidence for target selection. Tests: `compactionPassEmitsBoundedVictimMovesWithoutIdentityRetargeting`.
         """#)
 

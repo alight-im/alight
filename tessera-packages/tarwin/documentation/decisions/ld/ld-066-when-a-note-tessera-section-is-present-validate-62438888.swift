@@ -8,13 +8,13 @@ enum DecisionLD066WhenANoteTesseraSectionIs62438888 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When a `.note.tessera` section is present, validate it as the non-loaded ELF representation of the Tessera note bytes: SHT_NOTE, no flags, zero image address, nonempty, and exactly the file extent of one PT_NOTE program header. Absence remains valid because Tarwin defines the notes as PT_NOTE data rather than requiring a section header.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.1 places the Tessera notes in PT_NOTE and IMAGE-WIRE places them in non-loaded file pages. Admitting an allocated, substituted or partial `.note.tessera` section would let the section table claim note bytes that differ from the bytes the loader actually parses. Requiring exact correspondence is the narrowest reading; requiring the optional section itself would reject otherwise conforming images.
         """#)
 

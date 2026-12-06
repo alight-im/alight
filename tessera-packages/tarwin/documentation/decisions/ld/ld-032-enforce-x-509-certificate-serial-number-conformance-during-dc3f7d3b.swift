@@ -8,13 +8,13 @@ enum DecisionLD032EnforceX509CertificateSerialNumberDC3F7D3B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Enforce X.509 certificate serial-number conformance during strict certificate parsing: the DER INTEGER content is positive, minimally encoded, and no longer than 20 octets. Zero, negative, redundant-leading-zero and overlong serial numbers reject before any certificate-signature evidence is produced.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         X.509/RFC 5280 certificate syntax makes the serial number a positive INTEGER and limits conforming CA serial values to 20 octets. Accepting malformed serials would admit certificates outside the signed-certificate profile even when every later cryptographic check succeeds.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD055RejectAnExplicitlyEncodedFalseBasicconstraints385D3541 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject an explicitly encoded false BasicConstraints `cA` BOOLEAN while retaining X.509’s absent-default false semantics.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains are DER X.509 certificates. `cA` is `DEFAULT FALSE`, and DER does not encode a defaulted value; accepting the explicit false form admits bytes outside DER even when the resulting semantic value is unchanged.
         """#)
 

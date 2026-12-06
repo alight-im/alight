@@ -8,13 +8,13 @@ enum DecisionVM023TvmmImplementsABoundedMeasuredBoot9FBB1A22 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tvmm implements a bounded measured-boot TPM profile rather than a mutable general-purpose TPM emulator: a SHA-256 PCR bank, TPM-controlled host entropy, capability discovery, preprovisioned ordinary/counter NV indexes, password sessions and the locality-zero TIS FIFO. Runtime NV define/undefine is outside the profile; unsupported commands fail with `TPM_RC_COMMAND_CODE`, and VM composition supplies platform/NV authorizations plus entropy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.2 requires a virtual TPM for direct-Tarwin and UEFI guests but does not state which TPM command surface a Tessera VM may invent. Persisting only explicitly composed NV indexes keeps snapshot and migration ownership exact instead of allowing a guest to create durable host state invisible to the VM image. Failing unsupported commands preserves the architectural boundary without approximating cryptographic objects or policy semantics tvmm does not implement.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPD007TheCmosDriverWritesTheIndexA4204DDC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The CMOS driver writes the index port with bit 7 clear (NMI enabled) on every access, waits out update-in-progress with a bounded poll, accepts a reading only when two consecutive snapshots agree, and reports a cleared VRT bit or out-of-range fields as a hardware error instead of a time. Without an ACPI century register a two-digit year means 2000-2099.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec is silent. Masking NMI from a user-space driver would hide machine checks; a torn or invalid reading returned as time would corrupt the system clock; no Tarwin target predates 2000.
         """#)
 

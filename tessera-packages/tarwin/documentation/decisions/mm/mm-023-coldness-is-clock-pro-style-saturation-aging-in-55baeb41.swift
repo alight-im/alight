@@ -8,13 +8,13 @@ enum DecisionMM023ColdnessIsClockProStyleSaturation55BAEB41 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Coldness is clock-pro-style saturation aging in the page metadata slot: accesses set age 255, aging scans halve it, and compression candidates are exclusively owned unpinned anonymous/clone frames at or below the caller's cold threshold.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.6 compresses cold pages without prescribing an algorithm. Saturating-halving aging is allocation-free, bounded per frame and needs no epoch storage outside the existing fixed metadata; pinning and sharing are hard exclusions because compressed blocks in this model are private.
         """#)
 

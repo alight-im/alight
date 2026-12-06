@@ -8,13 +8,13 @@ enum DecisionTS042IdleTimerCompositionConvertsABoot0EEAF1A2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle timer composition converts a Boot-clock wake plan to the scheduler comparator domain using the current Monotonic/Boot sample, programs the earlier of the scheduler event and timer slack horizon, and treats an unavailable conversion as dominant. While unavailable, idle-duration prediction is zero so no deep idle state can silently discard the wake source.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.7 and 17.2 require tickless deadline programming but do not define the cross-clock conversion or failure behavior. Using the current clock sample avoids a second timebase estimate; failing closed preserves every wake source without inventing a platform policy.
         """#)
 

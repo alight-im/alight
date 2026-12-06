@@ -8,13 +8,13 @@ enum DecisionIP019ActiveservicecallsEmbedsTransactionEndpointAndServer5B5543B6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ActiveServiceCalls` embeds transaction, endpoint and server-thread hash chains plus a free list in its fixed slots. Reservations are linked by exact Service/transaction before the direct switch, runtime cancellation chains are added only when a donation is installed, and clearing unlinks every chain before slot reuse. Deadline expiry remains a bounded slab scan because the owner's timer wheel, not the hot reply path, asks for due victims.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP-008 fixes exactly-once ownership but not lookup representation. Section 16.4 makes reply part of a submicrosecond round trip and the repository performance rule forbids costs that grow with unrelated calls; the embedded-chain shape already proven for service waiters gives constant-time reservation, reply, peer-close and server-exit lookup without allocation or a side table.
         """#)
 

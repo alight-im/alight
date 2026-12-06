@@ -8,13 +8,13 @@ enum DecisionIP012ServiceObjectsAreMintedAndIndexedB33AFB00 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Service objects are minted and indexed by fixed `ServiceBindingTable` storage: one zero-right private object per channel endpoint, created lazily by composition when the endpoint first needs Service.receive or the Channel.call fast path. The table owns the sole kernel reference; lookup is by the boot-unique endpoint koid and exact pair/end, independent services may occupy opposite ends of a duplex channel, and unbinding is allowed only after waiters and active donations are withdrawn at channel-pair teardown.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 requires a Service object bound to the server end but does not specify creation or lifetime. Lazy private binding avoids a new user capability or public syscall; fixed storage preserves bounded kernel memory, and sole-reference destruction after cancellation keeps borrowed ServiceEnd witnesses from outliving the transport binding.
         """#)
 

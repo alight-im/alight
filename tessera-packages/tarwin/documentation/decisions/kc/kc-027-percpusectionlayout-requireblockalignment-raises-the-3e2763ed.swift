@@ -8,13 +8,13 @@ enum DecisionKC027PercpusectionlayoutRequireblockalignmentRaisesThe3E2763ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PerCPUSectionLayout.requireBlockAlignment(_:)` raises the alignment of every CPU's block to a power of two the architecture states; it refuses zero and values that are not powers of two, and never lowers the alignment the placed variables need. `blockStride`, `validBlockBase` and `blockBase(forCPU:firstBlock:)` all follow it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.4 puts per-CPU variables in a block addressed from the per-CPU base, but the base register can have rules of its own that no variable's type expresses: aarch64 entry code loads stack tops through it and the block must sit at an address the entry can form. Stating the requirement in the layout keeps one source for the stride and the base check instead of a second rounding in each architecture.
         """#)
 

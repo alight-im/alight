@@ -8,13 +8,13 @@ enum DecisionPW023BatteryUsageReportingSamplesEveryOpenE6CE8D00 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Battery usage reporting samples every open energy account at one Boot-time instant through an intrusive open-account list. Each row carries the process account slot supplied by the kernel composition plus its generationed account token; rows whose accounting cannot be settled are counted as unavailable rather than exported as zero energy. Closing after final export unlinks the account, so reporting cost follows live processes rather than fixed capacity or recycled history.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.5 requires the power service to expose per-process energy for battery usage reporting, but does not specify how the service enumerates kernel accounts. A scan of fixed capacity would violate the kernel's scaling rule and per-account-only sampling cannot produce a consistent system report; the live-account index gives bounded proportional work while the unavailable count prevents incomplete input from being misrepresented as low usage.
         """#)
 

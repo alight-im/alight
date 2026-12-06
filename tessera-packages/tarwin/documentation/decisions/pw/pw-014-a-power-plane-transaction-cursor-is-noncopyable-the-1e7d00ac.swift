@@ -8,13 +8,13 @@ enum DecisionPW014APowerPlaneTransactionCursorIs1E7D00AC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A power-plane transaction cursor is noncopyable. The validated order itself is shareable immutable input, but ownership of how much of that order is currently suspended is unique to one sleep or shutdown controller.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.3 requires exact reverse-order recovery but does not specify cursor ownership. A copied cursor could resume the same device twice or leave another copy believing it was still suspended; making the transaction noncopyable turns that split authority into a compile-time impossibility without changing the fixed-storage interface.
         """#)
 

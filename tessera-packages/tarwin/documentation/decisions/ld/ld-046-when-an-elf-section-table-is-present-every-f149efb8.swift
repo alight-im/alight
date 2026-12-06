@@ -8,13 +8,13 @@ enum DecisionLD046WhenAnElfSectionTableIsF149EFB8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When an ELF section table is present, every nonzero section other than the structural string-table section must use one exact Tessera native-image, `.note.tessera`, `.dynsym` or `.dynstr` name and must not duplicate that name.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.1 limits native-image sections to the TVISA §18.2 inventory, with Tarwin `.tirload`, the ELF representation of required Tessera notes and the native dynamic symbol table of TVISA §6.3 as structural additions; accepting arbitrary sections lets unsigned or malformed metadata ride inside an otherwise admitted image outside the specified format.
         """#)
 

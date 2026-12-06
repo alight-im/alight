@@ -8,13 +8,13 @@ enum DecisionMM115MemoryUnmapMemoryProtectAndMemory94C9C9E3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.unmap`, `Memory.protect` and `Memory.decommit` invoke the context's translation-revocation boundary after full validation and before metadata or backing mutation. The boundary must synchronously remove or replace the affected published translations and finish the TLB shootdown; failure returns OutOfMemory before any visible state changes. Protect may revoke translations outright because later faults republish them under the new metadata. The default no-op boundary is valid only for compositions that never publish guest translations, such as the hosted harness.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Metadata removal alone does not invalidate translations already cached by CPUs or devices, while object backing cannot safely be reused until invalidation completes. Tarwin §18.3 makes the exact instructions architecture-specific, so the memory call surface orders the operation and the context composes `MemoryTranslationRevocation` with its page-table implementation.
         """#)
 

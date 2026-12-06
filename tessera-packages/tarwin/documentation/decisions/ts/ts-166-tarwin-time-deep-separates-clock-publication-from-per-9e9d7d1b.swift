@@ -8,13 +8,13 @@ enum DecisionTS166TarwinTimeDeepSeparatesClockPublication9E9D7D1B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-time/deep` separates clock publication from per-CPU lane propagation but composes them in one serialized transition. UTC steps, slews and leap smears are first published through the pinned time page and only then refresh the calling CPU lane from the time page owner's kernel snapshot; remote CPUs run the same refresh under their own lane serialization because only the owning CPU may program its architectural comparator. Suspend publishes the stopped clock and disarms the lane comparator without republishing source-clock deadlines, while resume publishes the independent sleep interval, forgets the old counter epoch and then republishes/reprograms in the new epoch. UTC deadlines remain UTC in their owners; only their currently projected Boot windows enter the deadline center.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 requires process-readable Monotonic/Boot/UTC and administrative UTC correction, while section 17.2 requires deadlines on the per-CPU comparator. It does not state the ordering across a clock transition. Publishing before reprogramming prevents timers from being derived from a clock user processes cannot yet observe; reading the page owner's snapshot rather than a second cached copy prevents user time and timer conversion diverging. Suspend cannot resample a stopped clock, and retaining source-domain deadlines is exactly the Boot-minus-Monotonic rebase TS-165 requires. Tests: `DeepClockTransitionTests`; benchmark: `testLaneRefreshBenchmark`.
         """#)
 

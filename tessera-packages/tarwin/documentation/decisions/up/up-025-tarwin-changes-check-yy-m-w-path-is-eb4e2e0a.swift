@@ -8,13 +8,13 @@ enum DecisionUP025TarwinChangesCheckYyMWEB4E2E0A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-changes-check <YY.M.W> [path]` is the build step for §33.6: it runs `checkChangeLog` on `TARWIN-CHANGES.md` (by default the log beside the kernel packages, found relative to the tool's source) for the train being built and exits nonzero naming the missing entry or heading.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §33.6 requires every train to state nine things; a validator that no build runs enforces nothing. The train is an argument because the build, not the log, knows which train it is producing.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX010ThreadCurrentReturnsOneCachedProcessA08F22D3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Thread.current` returns one cached process-local borrowed name per attached calling thread. User close and replace cannot invalidate that name while the process table lives; they fail as though no mutable handle exists, while process teardown still drains it with the table.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera section 7.3 explicitly makes the self-thread handle never-closed but publishes no distinct close error. Reusing the existing InvalidHandle failure avoids inventing an error or a second handle namespace while preserving generation safety.
         """#)
 

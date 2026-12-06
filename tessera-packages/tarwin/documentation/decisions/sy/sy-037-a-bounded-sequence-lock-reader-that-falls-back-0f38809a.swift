@@ -8,13 +8,13 @@ enum DecisionSY037ABoundedSequenceLockReaderThat0F38809A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A bounded sequence-lock reader that falls back to writer exclusion in a lock shared with interrupt context enters that exclusion through `withReaderExclusionInterrupts` (or `readInterrupts`), whose caller-supplied mask runs before the writer gate is taken and whose matching restore runs after it is released. The sequence fast path never masks because it takes no gate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A lower-priority fallback reader holding the writer gate unmasked could be interrupted on the same CPU by a writer or fallback reader that then spun forever on the lock its victim already held. Masking only the fallback preserves the lock-free fast path while giving the terminal copy the same interrupt discipline as the writer forms. Tests: `BoundedSeqLockTests` interrupt reader-exclusion and read cases.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAA014HostAarch64DeadlinesUseTheEl22B5520ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Host aarch64 deadlines use the EL2 physical timer CNTHP and the physical counter CNTPCT; the older virtual-counter accessor remains only for composition code that has proved the virtual offset. FEAT_RNG entropy uses RNDR for a raw word and RNDRRS when a reseeding read is required, and both are callable only after machine-wide RNG admission.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 5.1 and 5.2 make the generic timer and a hardware entropy source mandatory, while Tarwin runs its host kernel at EL2 under VHE. CNTHP is the architected EL2 physical timer; programming an EL1 timer would conflate host ownership with lower-level or guest state. The specification does not assign entropy-register roles, so separating raw and reseeding forms preserves the hardware distinction without weakening feature gating.
         """#)
 

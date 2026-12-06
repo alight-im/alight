@@ -8,13 +8,13 @@ enum DecisionMM226InTheHostedPressureComposition15C9235E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         In the hosted pressure composition, `HostedPressureAddressSpace` separates the bytes its `HostedAddressSpace` itself holds from `additionalFootprint`, the kernel memory the composition charges to the same process. Victim selection, footprint-limit enforcement and the recorded jetsam event use their sum; reclamation candidates still come only from the address space.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.13 makes kernel memory charged to the process part of the footprint section 13.10 compares, while the hosted task object cannot know the kernel's handle, port, channel and metadata accounting. Carrying the charged remainder explicitly lets the composition supply its exact accounting without letting reclamation treat memory it cannot release as a reclaimable page.
         """#)
 

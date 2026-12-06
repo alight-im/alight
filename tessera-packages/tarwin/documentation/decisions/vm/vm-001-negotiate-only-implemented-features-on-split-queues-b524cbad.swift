@@ -8,13 +8,13 @@ enum DecisionVM001NegotiateOnlyImplementedFeaturesOnSplitB524CBAD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Negotiate only implemented features on split queues. Snapshot descriptor metadata, pin guest-object spans, bound private I/O buffers and publish used entries after completion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Unsupported packed/indirect descriptors cannot be interpreted as host addresses.
         """#)
 

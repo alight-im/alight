@@ -8,13 +8,13 @@ enum DecisionHK012HostedTimerMetadataChargesOneOccupiedA0786FB2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted timer metadata charges one occupied fixed `TimerSlot` stride for each live registered timer object to the sole live process family able to reach the timer handle. Cross-process sharing, no live family, or a timer grant queued in IPC makes the slot external. Arming into a destination port does not transfer ownership, and unused slots in the global timer table remain kernel slack rather than object payload.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes object kernel memory in process footprint but does not say how fixed global object tables are divided. The occupied slot is the exact per-timer kernel record: it is reserved while the object lives and freed by final destruction, even if the timer is armed into a port owned elsewhere. Charging unused global capacity to whichever process created the last timer would be creator ownership and would repeat the failure HK-004 removed, so only occupied object payload enters process footprint.
         """#)
 

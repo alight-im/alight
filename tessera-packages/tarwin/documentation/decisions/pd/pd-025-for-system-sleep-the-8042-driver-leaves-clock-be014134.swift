@@ -8,13 +8,13 @@ enum DecisionPD025ForSystemSleepThe8042DriverBE014134 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         For system sleep the 8042 driver leaves clock and interrupt on for the ports named as wake sources and switches the others off; devices keep their settings. On resume it holds both ports off, keeps the bytes sent while waking for delivery, and compares the controller's configuration with what it wrote: a difference means the controller was reset and everything is brought up again; otherwise each device is asked whether it kept its settings and only one that did not is reset. `PS2HIDDriver.resumed` releases all keys held before the sleep.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 16.4 leaves wake-capable devices armed without saying how a legacy controller does it. The key that wakes the system must not be lost, and a key released during sleep must not stay held.
         """#)
 

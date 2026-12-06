@@ -119,7 +119,7 @@ private func twoGpuClients(
 /// have exactly the lifetime of the callback. That shape mirrors driver
 /// composition: neither registry nor table is a global scanner.
 private func withSharingFixture(
-  capacity: Int = 256,
+  capacity: Int = 256, protectedMemory: Bool = false,
   _ body: (
     inout ProcessExecution, inout ProcessExecution, inout JobTree,
     GpuContextProof, GpuContextProof, borrowing KMetalContext, borrowing KMetalContext,
@@ -131,7 +131,14 @@ private func withSharingFixture(
   ) -> Void
 ) {
   let render = kmetalBit(0)
-  twoGpuClients(entitlements: render, executableEntitlements: render) {
+  let operationEntitlements = protectedMemory ? render | kmetalBit(4) : render
+  let operations = protectedMemory
+    ? GpuOperationClass.render | GpuOperationClass.protected : GpuOperationClass.render
+  let kmetalOperations = protectedMemory
+    ? KMetalOperation.render | KMetalOperation.protected : KMetalOperation.render
+  twoGpuClients(
+    entitlements: operationEntitlements, executableEntitlements: operationEntitlements
+  ) {
     source, recipient, driver, tree in
     guard case .installed(let manage) = driver.install(source.header, rights: 0x200) else {
       return XCTFail("process handle rejected")
@@ -179,22 +186,22 @@ private func withSharingFixture(
                         guard var contexts = GpuContextRegistry(slots: contextSlots),
                           let adapter = GpuAdapterFacts(
                             adapter: 44, device: 55, slotEpoch: 77,
-                            supportedOperations: GpuOperationClass.render,
+                            supportedOperations: operations,
                             capabilities: 0, replacing: false),
                           let sourceContext = contexts.create(
                             client: source, tree: tree, adapter: adapter,
-                            operations: GpuOperationClass.render),
+                            operations: operations),
                           let recipientContext = contexts.create(
                             client: recipient, tree: tree, adapter: adapter,
-                            operations: GpuOperationClass.render),
+                            operations: operations),
                           let sourceKMetal = KMetalContext(
                             process: source.member.id, adapter: sourceContext.adapter,
                             id: sourceContext.context, epoch: sourceContext.slotEpoch,
-                            operations: KMetalOperation.render),
+                            operations: kmetalOperations),
                           let recipientKMetal = KMetalContext(
                             process: recipient.member.id, adapter: recipientContext.adapter,
                             id: recipientContext.context, epoch: recipientContext.slotEpoch,
-                            operations: KMetalOperation.render),
+                            operations: kmetalOperations),
                           var resources = GpuResourceRegistry(slots: resourceSlots),
                           var shares = GpuShareRegistry(
                             exportSlots: exportSlots, importSlots: importSlots),
@@ -214,7 +221,8 @@ private func withSharingFixture(
                             adapter: 44, epoch: 77, capacities: KMetalMemoryCapacities()),
                           let memoryCharge = KMetalMemoryChargeProof(
                             allocation: allocation.id, process: source.member.id, adapter: 44,
-                            epoch: 77, charge: 900, bytes: allocation.bytes, backing: .system),
+                            epoch: 77, charge: 900, bytes: allocation.bytes, backing: .system,
+                            protected: protectedMemory),
                           let memoryAllocation = memory.admit(memoryCharge)
                         else { return XCTFail("valid fixture rejected") }
                         body(
@@ -261,12 +269,13 @@ final class TarwinKMetalSharingTests: XCTestCase {
     context: GpuContextProof, kmetal: borrowing KMetalContext,
     allocation: borrowing GpuAllocation, resources: inout GpuResourceRegistry,
     buffers: inout KMetalBufferTable, space: inout KMetalAddressAllocator,
-    bytes: UInt64 = 0x4000
+    bytes: UInt64 = 0x4000,
+    usage: UInt64 = GpuResourceUsage.rendering | GpuResourceUsage.sharing,
+    operations: UInt64 = GpuOperationClass.render
   ) -> (proof: GpuResourceProof, object: KMetalBuffer)? {
     guard let proof = resources.createBuffer(
       context: context, allocation: allocation, offset: 0, bytes: bytes,
-      usage: GpuResourceUsage.rendering | GpuResourceUsage.sharing,
-      operations: GpuOperationClass.render, client: source, tree: tree),
+      usage: usage, operations: operations, client: source, tree: tree),
       let object = buffers.create(
         context: kmetal, space: &space, binding: proof.resource,
         bytes: bytes, access: KMetalBufferAccess.deviceRead)
@@ -475,6 +484,64 @@ final class TarwinKMetalSharingTests: XCTestCase {
       XCTAssertTrue(
         KMetalObjectSharing.retireExportedTexture(export, shares: &shares, memory: &memory))
       XCTAssertEqual(shares.importCount, 0)
+    }
+  }
+
+  func testProtectedSharingCannotStripProtectedMemoryInTransit() {
+    withSharingFixture(protectedMemory: true) {
+      source, recipient, tree, sourceContext, recipientContext,
+      sourceKMetal, recipientKMetal, allocation, resources, shares, memory, memoryAllocation,
+      sourceBuffers, recipientBuffers, sourceSpace, recipientSpace, _, _ in
+      let protectedUsage = GpuResourceUsage.rendering | GpuResourceUsage.sharing
+        | GpuResourceUsage.protected
+      let protectedOperations = GpuOperationClass.render | GpuOperationClass.protected
+      guard let made = makeSourceBuffer(
+        source: source, tree: tree, context: sourceContext, kmetal: sourceKMetal,
+        allocation: allocation, resources: &resources, buffers: &sourceBuffers,
+        space: &sourceSpace, usage: protectedUsage, operations: protectedOperations)
+      else { return XCTFail() }
+
+      XCTAssertNil(
+        KMetalObjectSharing.exportBuffer(
+          made.object, proof: made.proof, allocation: allocation,
+          kernelContext: sourceContext, context: sourceKMetal,
+          buffers: sourceBuffers, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
+          usage: GpuResourceUsage.rendering),
+        "protected memory became unprotected by export narrowing")
+      XCTAssertEqual(memory.snapshot().aliasCount, 0)
+
+      guard let export = KMetalObjectSharing.exportBuffer(
+        made.object, proof: made.proof, allocation: allocation,
+        kernelContext: sourceContext, context: sourceKMetal,
+        buffers: sourceBuffers, shares: &shares,
+        memoryAllocation: memoryAllocation, memory: &memory,
+        usage: GpuResourceUsage.rendering | GpuResourceUsage.protected),
+        let imported = KMetalObjectSharing.importBuffer(
+          export, kernelContext: recipientContext, context: recipientKMetal,
+          allocation: allocation,
+          usage: GpuResourceUsage.rendering | GpuResourceUsage.protected,
+          operations: protectedOperations,
+          access: KMetalBufferAccess.deviceRead,
+          client: recipient, tree: tree,
+          shares: &shares, memoryAllocation: memoryAllocation, memory: &memory,
+          buffers: &recipientBuffers, space: &recipientSpace,
+          installTranslation: { _, _ in true })
+      else { return XCTFail("protected exact export/import refused") }
+      XCTAssertEqual(memory.snapshot().sharedBytes, allocation.bytes)
+      XCTAssertEqual(memory.snapshot().aliasCount, 2)
+
+      XCTAssertEqual(
+        recipientBuffers.close(
+          imported.object, space: &recipientSpace,
+          drained: { true }, invalidated: { true }), .released)
+      XCTAssertTrue(
+        KMetalObjectSharing.retireImportedBuffer(
+          imported, buffers: recipientBuffers, shares: &shares, memory: &memory,
+          referencesDrained: { true }))
+      XCTAssertTrue(
+        KMetalObjectSharing.retireExportedBuffer(export, shares: &shares, memory: &memory))
+      XCTAssertEqual(memory.snapshot().aliasCount, 0)
     }
   }
 

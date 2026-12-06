@@ -8,13 +8,13 @@ enum DecisionGP041TheEmberClientGivesEachPresentation8A006CCC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Ember client gives each presentation queue one shared event; every submitted frame reserves the next point, which is reached only by that frame's `rendered` receipt or by its failure. A failed point advances the value and is recorded as failed. A completion that does not match the frame in flight, in serial or in phase order, loses the queue; a lost queue keeps its outstanding frame and source texture until the caller supplies drain evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md sections 11, 12 and 21 require advance only on exact completion, no indeterminate waiter and drain before reuse, but do not define the client-side point assignment or what a client does with an out-of-order completion.
         """#)
 

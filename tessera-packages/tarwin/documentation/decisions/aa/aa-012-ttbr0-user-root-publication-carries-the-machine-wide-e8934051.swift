@@ -8,13 +8,13 @@ enum DecisionAA012Ttbr0UserRootPublicationCarriesTheE8934051 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TTBR0 user-root publication carries the machine-wide translation-context ASID in bits [63:48], validated against the 8- or 16-bit hardware width, with CnP clear. ASID-aware switch entries retain translations; the old untagged switch symbols remain only as a compatibility boundary and invalidate local lower-half translations before publication because every process would otherwise share ASID zero.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.3 requires translation-context IDs so address-space switches do not flush the TLB. ASID allocation and release invalidation are scheduler-owned because only the scheduler knows process lifetime and cross-core residency; the architecture package validates encoding and chooses the correct switch primitive. CnP requires separate machine-wide proof and is therefore not silently enabled.
         """#)
 

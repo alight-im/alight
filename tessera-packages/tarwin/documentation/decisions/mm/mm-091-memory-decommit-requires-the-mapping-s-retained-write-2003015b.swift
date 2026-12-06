@@ -8,13 +8,13 @@ enum DecisionMM091MemoryDecommitRequiresTheMappingS2003015B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.decommit` requires the mapping's retained Write authority before changing its backing, regardless of the current page protection. Private mappings retain authority over their own copy even when the source handle has no Write right.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Decommit makes the backing read as zero, so allowing it through a read-only shared grant would modify an object without Write authority. Private copies do not modify the source object.
         """#)
 

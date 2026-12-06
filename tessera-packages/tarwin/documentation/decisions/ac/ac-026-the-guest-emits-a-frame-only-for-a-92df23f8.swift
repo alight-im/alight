@@ -8,13 +8,13 @@ enum DecisionAC026TheGuestEmitsAFrameOnly92DF23F8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The guest emits a frame only for a planned case it implements, in plan order, and ends `incomplete` whenever a planned key got no frame; an unexpected trap inside a case ends that case as `fail` with the trap registers as its capture.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Safest first: a key without a case must be NOT VERIFIED, never a synthesized pass or a blanket fail that hides which obligation is unmet.
         """#)
 

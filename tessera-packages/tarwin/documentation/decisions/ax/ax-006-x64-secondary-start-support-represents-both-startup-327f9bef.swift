@@ -8,13 +8,13 @@ enum DecisionAX006X64SecondaryStartSupportRepresentsBoth327F9BEF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 secondary-start support represents both startup mechanisms named by Tarwin rather than selecting one globally: the classic sequence is directed INIT assert, directed INIT deassert, then the same SIPI command issued twice by composition with architectural delays; the ACPI path is the exact 4-KiB multiprocessor wakeup mailbox layout with command written after APIC ID and wakeup vector. Trampoline installation, timing, release ordering and the online handshake remain boot composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.7 permits INIT-SIPI-SIPI or the ACPI mailbox but does not define their shared representation. Encoding both exact mechanisms lets platform discovery choose without duplicating bit-level logic, while keeping firmware timing and publication outside the serializer avoids hiding a blocking or non-cancellable firmware wait in an architectural primitive.
         """#)
 

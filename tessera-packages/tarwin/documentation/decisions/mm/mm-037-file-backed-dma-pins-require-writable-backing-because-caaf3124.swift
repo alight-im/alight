@@ -8,13 +8,13 @@ enum DecisionMM037FileBackedDmaPinsRequireWritableCAAF3124 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         File-backed DMA pins require writable backing because DMA may write. A shared file page pins its pager writable lease and remains conservatively dirty after the first pin; a private file mapping copy-on-writes into anonymous memory before pinning. File-lease pin counts are per object entry, block clone and lifecycle release while nonzero, and are not transferred by cloning.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 includes pin among memory-object operations, but a read cache lease cannot be DMA backing without violating writer exclusion or losing dirty writeback. Writable restoration is the conservative composition that follows the pager lease rules; conservative dirtying is necessary because device writes are invisible to the kernel copy paths.
         """#)
 

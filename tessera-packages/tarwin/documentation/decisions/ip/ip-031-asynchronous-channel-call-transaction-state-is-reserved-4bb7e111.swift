@@ -8,13 +8,13 @@ enum DecisionIP031AsynchronousChannelCallTransactionStateIs4BB7E111 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Asynchronous Channel.call transaction state is reserved before the request can be observed, then paired with a completion operation whose attachment is a generation-checked fixed-slot token. Response matching, deadline expiry, operation cancellation and peer close each consume the transaction exactly once before provider-owned user-memory copying begins.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 requires many outstanding calls and exactly-once completion, but does not specify how transaction ownership is composed with completion-port cancellation. Reserving before visibility closes the direct-switch race in which a server can reply before the submit path returns; carrying only the caller process and response addresses in the table preserves the rule that the kernel never queues a copy of the response while keeping lookup and cancellation independent of unrelated outstanding calls.
         """#)
 

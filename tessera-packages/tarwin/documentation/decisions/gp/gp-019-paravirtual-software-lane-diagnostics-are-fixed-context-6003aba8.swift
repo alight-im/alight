@@ -8,13 +8,13 @@ enum DecisionGP019ParavirtualSoftwareLaneDiagnosticsAreFixed6003ABA8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Paravirtual software-lane diagnostics are fixed, context-isolated state. A fault report carries the narrowest lane scope plus adapter, context where known, queue where known, kind, address class and recovery possibility, with no command bytes, pixel bytes, host pointers or memory contents. The lane state machine has fixed space for the initial command/transport fault and a second transport fault while publishing that failure. Counters are saturating submissions, published completions, faults, a current memory-pressure gauge, resets, power transitions and aggregate/maximum presentation latency; the trusted driver boundary may expose them to a client only after evaluating that client's live performance-entitlement query, and they are destroyed with the lane context rather than reset for reuse by another client.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md sections 6, 17 and 29.6 require observability, honest fault scope and counter isolation without specifying a wire schema or portable representation. A context-bound lane can attribute these counters exactly, so no adapter-wide counter is allowed to masquerade as context evidence. Fixed two-report storage matches the lane's terminal state machine without allocation or unbounded history; aggregate plus maximum latency answers performance evidence without retaining per-frame client data.
         """#)
 

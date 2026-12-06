@@ -8,13 +8,13 @@ enum DecisionMM067ContiguousMemoryObjectsResizeInPlaceD65745D2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Contiguous memory objects resize in place. Shrinking releases exactly the removed tail back to the contiguous reserve; growth preserves the existing physical base and succeeds only when the adjacent reserve frames needed for the larger run are free. A zero-page contiguous object has no base to preserve, so later growth allocates a fresh contiguous run.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.3 lists resize as a memory-object operation and does not exempt contiguous objects, but a DMA object cannot silently move because its physical base is externally meaningful. In-place growth is the natural composition: it preserves every published address while making fragmentation failure explicit as OutOfMemory.
         """#)
 

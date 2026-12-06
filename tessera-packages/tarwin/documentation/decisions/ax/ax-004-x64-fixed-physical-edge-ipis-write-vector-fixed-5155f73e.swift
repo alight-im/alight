@@ -8,13 +8,13 @@ enum DecisionAX004X64FixedPhysicalEdgeIpisWrite5155F73E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 fixed physical edge IPIs write vector, fixed delivery mode and the full x2APIC destination in one 64-bit interrupt-command MSR with the level bit clear. Tarwin uses explicit per-CPU destinations for stop/reschedule operations rather than broadcast shorthand, and SIPI encoding treats its vector field as a nonzero startup-frame number rather than an IDT vector.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin requires x2APIC but does not define the CPU-control command shape. The x2APIC command is one architectural MSR, fixed edge delivery has no INIT assert semantics, and explicit destinations make CPU stopping evidence exact rather than depending on broadcast completion.
         """#)
 

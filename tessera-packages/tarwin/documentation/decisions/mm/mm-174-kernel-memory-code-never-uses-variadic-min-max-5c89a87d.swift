@@ -8,13 +8,13 @@ enum DecisionMM174KernelMemoryCodeNeverUsesVariadic5C89A87D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel memory code never uses variadic `min`/`max` or generic Sequence predicates such as `contains(where:)`/`allSatisfy`; it writes the same bounded scalar comparisons and scans explicitly.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Embedded Swift's no-allocation profile diagnoses allocation inside the witness-table implementations those conveniences require, even when a particular call never copies a sequence. Explicit scans have exactly the same bounded behavior and make the absence of hidden array storage local and auditable.
         """#)
 

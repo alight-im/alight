@@ -8,13 +8,13 @@ enum DecisionDV146ResetContainmentEscalatesFunctionLevelBusE1B1B0CD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reset containment escalates function-level → bus → platform only after a definite failure of the current mechanism. An uncertain reset answer retries the same mechanism because the device may already be inside that reset; a device with no available reset mechanism cannot be offered for transparent restart.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19.6 requires function-level reset where available, otherwise bus or platform reset, but does not define escalation or uncertainty. Retrying an uncertain operation is the idempotent interpretation of a lost answer, while escalating past it could put the device through two overlapping resets. Refusing transparent restart with no reset mechanism follows section 1.3's no-compromise rule rather than silently weakening failure containment.
         """#)
 

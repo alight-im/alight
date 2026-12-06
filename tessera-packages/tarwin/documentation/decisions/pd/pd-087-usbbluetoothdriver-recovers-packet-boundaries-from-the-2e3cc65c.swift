@@ -8,13 +8,13 @@ enum DecisionPD087UsbbluetoothdriverRecoversPacketBoundariesFromThe2E3CC65C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `UsbBluetoothDriver` recovers packet boundaries from the headers (event: 2 + length byte; data: 4 + 16-bit length), never from where a transfer ended, so several packets in one transfer and one packet over several are both read. It keeps one transfer of one packet's size on the interrupt endpoint, since an event that fills its last packet is followed by nothing that would end a longer transfer, and several transfers of a whole number of packets on bulk IN. A receive transfer that ended a packet stays off the bus until the service has taken that packet, so a service that does not read stops the controller rather than lose anything. When a receive transfer fails (other than by being cancelled) the bytes of the unfinished packet are discarded and counted: where the next packet begins is no longer known from them. One command is on the default endpoint at a time and one data packet is one bulk OUT transfer, with no zero-length packet after it (`UsbDevice` ring transfers have none).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Bluetooth Core Vol 4 Part B leaves the host to reassemble by the HCI length fields and says nothing about backpressure or about resynchronising after a transfer error.
         """#)
 

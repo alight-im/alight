@@ -8,13 +8,13 @@ enum DecisionMM100DecommittingAPrivateFilePageRecordsB94B129C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Decommitting a private file page records an anonymous zero hole, including for shared windows and compressed or swapped copies. Pagerless decommit of a shared file page fails instead of merely releasing its lease.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Decommit promises zero contents afterward; an ordinary file hole would reload the original bytes, while dropping a shared cache lease alone leaves the file unchanged. A shared-file implementation still needs a pager-backed zero-and-release operation.
         """#)
 

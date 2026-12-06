@@ -8,13 +8,13 @@ enum DecisionAR021Rv64SatpActivationIsExactlyTheBAB5460A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 SATP activation is exactly the architectural CSR write. ASID-aware switches do not execute a hidden whole-context SFENCE.VMA; the memory composition invokes the explicit invalidation primitive only when it reuses an ASID, changes translation mode or lacks uniqueness evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.3 requires ASIDs to avoid flushes on switches. A universal fence after every SATP write erased that architecture-specific benefit while duplicating invalidation policy the composition already owns. Keeping the primitive exact mirrors the x64 explicit PCID/no-flush boundary and leaves correctness evidence where ASID lifetime is known.
         """#)
 

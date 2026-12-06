@@ -8,13 +8,13 @@ enum DecisionNET092AnInterfaceTransmitBridgeSOutstandingB4ECEF75 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An interface transmit bridge's outstanding pin identities are `TxPinTable` (`tarwin-net/Sources/TarwinNet/TxPins.swift`, compiled by `check-kernel-profile.sh`) in words the owner supplies: one keyed index from the bridge-owned queue token to whether the token is copy-pool memory or caller-referenced memory, its pool slot or caller pin, flow, offload request and scatter-vector count, plus a keyed reverse index from caller pin to bridge token. Its capacity is the transmit queue's packet capacity. The release owner or closure of a referenced pin remains composition state outside the table.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Queue tokens and caller pins are different namespaces and may be numerically equal, while a caller pin may be outstanding only once. Exact keyed indexes make dispatch, completion and duplicate-pin validation independent of unrelated queued packets; carrying the offload request for both pin kinds keeps zero-copy Ethernet transmission from silently falling back to software behavior. `TxPinTableTests` covers namespace independence, deletion probe integrity, capacity refusal and access cost at 16 and 4096 pins.
         """#)
 

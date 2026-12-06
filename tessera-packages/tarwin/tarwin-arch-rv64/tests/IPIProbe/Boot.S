@@ -179,6 +179,7 @@ address_of probe_wake_word_address, probe_wake_word
 address_of probe_queue_address, probe_queue
 address_of probe_calls_address, probe_calls
 address_of probe_boot_block_address, probe_boot_block
+address_of probe_native_slots_address, probe_native_slots
 address_of probe_secondary_start_address, probe_secondary_start
 address_of probe_secondary_entry_address, tarwin_rv64_secondary_entry
 
@@ -267,4 +268,6 @@ probe_wake_word: .zero 64
 probe_queue: .zero 64
 probe_calls: .zero 512
 probe_boot_block: .zero 64
+.balign 8
+probe_native_slots: .zero 16
 probe_words: .zero 128

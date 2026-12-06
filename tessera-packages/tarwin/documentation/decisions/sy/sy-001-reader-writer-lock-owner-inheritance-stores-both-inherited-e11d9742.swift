@@ -8,13 +8,13 @@ enum DecisionSY001ReaderWriterLockOwnerInheritanceStoresE11D9742 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reader-writer-lock owner inheritance stores both inherited precedence and the inheriting waiter's scheduling context. Cancelling or timing out a waiter recomputes inheritance from the remaining waiters; the scheduler obtains owner snapshots through the lock rather than estimating state externally.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires priority inheritance but not its revocation representation. Inheritance is temporary by nature: if a cancelled waiter's boost survives, an unrelated owner can remain elevated indefinitely. Snapshots preserve the fixed-storage, no-allocation boundary while letting the scheduler apply the recomputation.
         """#)
 

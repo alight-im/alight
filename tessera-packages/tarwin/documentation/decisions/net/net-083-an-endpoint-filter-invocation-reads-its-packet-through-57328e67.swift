@@ -8,13 +8,13 @@ enum DecisionNET083AnEndpointFilterInvocationReadsIts57328E67 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An endpoint-filter invocation reads its packet through `PacketBytes`, the same bounded view the packet-filter seam uses (`tarwin-net/Sources/TarwinNet/EndpointFilter.swift`). The context is valid only for the synchronous handler call and exposes bounded big-endian reads plus scalar endpoint, protocol and flow facts; a handler keeps scalars, never the view. The hosted worker's attachment table and the array-taking delivery closure move to `EndpointFilterWorker.swift` until that owner is converted.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.3 requires a packet delivered to an endpoint to be visible to a verified probe, while NET-036 requires kernel fast paths not to allocate or copy merely because a probe ran. A view preserves exactly the demuxed packet without giving mutable packet memory to the probe or paying a copy per hit. Making the lifetime synchronous follows the packet-filter contract: hook execution is already serialized inside the network worker, and probe state belongs to the probe, not to borrowed wire memory. `EndpointFilterTests` covers reads, ordering, silent drops, detach and per-endpoint isolation through the worker.
         """#)
 

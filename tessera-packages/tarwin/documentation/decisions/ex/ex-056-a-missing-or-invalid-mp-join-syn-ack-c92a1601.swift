@@ -8,13 +8,13 @@ enum DecisionEX056AMissingOrInvalidMpJoinC92A1601 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A missing or invalid MP_JOIN SYN/ACK proof blocks active-subflow writes and schedules a TCP RST with permanent MP_TCPRST reason 1. Refused publication retains the reset and arms an immediate retry; local teardown follows successful publication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.2 requires closing the subflow on a missing MP_JOIN or invalid HMAC and recommends an MPTCP-specific reason. Input has no transmit callback, so the pump must retain the wire obligation across backpressure.
         """#)
 

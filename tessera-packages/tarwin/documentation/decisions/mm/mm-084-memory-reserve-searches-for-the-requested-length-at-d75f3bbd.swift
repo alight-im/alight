@@ -8,13 +8,13 @@ enum DecisionMM084MemoryReserveSearchesForTheRequestedD75F3BBD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.reserve` searches for the requested length at aligned candidate addresses, including exact-size gaps, rather than demanding a larger alignment-padded free span. Guarded first-fit aligns the mapping base and checks both guard extents.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.3 requires an aligned reservation of the requested length, not extra free space. Aligning each candidate after a collision preserves valid narrow gaps without weakening guard or overflow checks.
         """#)
 

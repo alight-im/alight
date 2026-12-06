@@ -8,13 +8,13 @@ enum DecisionLD050ValidateEveryTld1RuntimeTableIdentifier61C2FB1D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate every TLD1 runtime-table identifier during structural admission: the `u16` value must be assigned in TVISA 26.11.1, including the strict binary128 forms and excluding reserved identifiers and the reserved `t = 3` mathematics slots. Development identifiers remain part of the recognized identifier space, while their resolution policy and target ABI/tag evidence remain caller-owned.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §12.2 assigns runtime-entry identifiers and reserves every unlisted value; Tarwin §7.3 defines the runtime table as records for used entry identifiers. Admitting a reserved identifier as structurally valid would let malformed signed loader records reach runtime resolution instead of rejecting the image at its exact wire boundary.
         """#)
 

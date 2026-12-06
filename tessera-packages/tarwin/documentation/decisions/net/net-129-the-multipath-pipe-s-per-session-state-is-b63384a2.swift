@@ -8,13 +8,13 @@ enum DecisionNET129TheMultipathPipeSPerSessionB63384A2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The multipath pipe's per-session state is fixed owner memory. `MpPipe` freezes the growing creation/test `MpSession` into `MpPipeSession` over `MpSessionTable` words: keys, role, checksum decision, nonce draws, withdrawal history and the subflow/target/observed/advertised records are fixed at pipe creation, with four records for every subflow the integrity registry can admit. `MpPipeSessionStore` is the intermediate hosted owner; capacity exhaustion is exact refusal evidence rather than lazy growth, while array-shaped queries remain only a hosted reading surface over the same words.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NET-122 through NET-128 converted the pipe's data and control planes, but a growing session object still let wire-driven joins and address history allocate behind the fixed-memory contract. Freezing at session birth preserves the wire state exactly while making every later admission memory geometry; a session that cannot fit never becomes a pipe. Tests: `MpSessionTable` behavior, pipe integration and allocation-free compilation for the three kernel targets.
         """#)
 

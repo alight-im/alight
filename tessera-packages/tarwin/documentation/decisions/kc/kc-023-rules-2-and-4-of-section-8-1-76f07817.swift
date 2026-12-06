@@ -8,13 +8,13 @@ enum DecisionKC023Rules2And4OfSection76F07817 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Rules 2 and 4 of section 8.1 are also checked on the machine code: `check-kernel-profile.sh` of kcore and of `tarwin-arch-aarch64` compiles the package as a kernel object (Embedded, `-Osize -no-allocations -Xcc -mgeneral-regs-only`), disassembles it and fails if any instruction names a `v`, `q`, `d`, `s`, `h`, `b` or `z` register, or if the object has an `.eh_frame` or `.gcc_except_table` section.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The type check on SIL cannot see what the code generator does: with every register available it zeroes and copies integer buffers through NEON registers, which would corrupt the vector state of the interrupted thread, since the kernel saves that state lazily (section 12.10). Checking the instructions is the only direct evidence that "no other kernel code can touch floating-point or vector state".
         """#)
 

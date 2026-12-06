@@ -8,13 +8,13 @@ enum DecisionPN005EachCpuCapturesItsOwnRegistersCE73312F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each CPU captures its own registers and backtrace into its own slot of a pinned capture area and publishes the slot with one compare-and-exchange. The panicking CPU seals every unpublished slot before reading any, so a late answer cannot change the record. A slot is written at most once.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A stopped CPU's registers can only be read by that CPU, and the panic path may take no lock. The seal makes the record's contents a fixed snapshot without waiting forever.
         """#)
 

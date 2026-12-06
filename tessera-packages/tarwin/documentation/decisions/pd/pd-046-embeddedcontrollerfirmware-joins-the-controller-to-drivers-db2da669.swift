@@ -8,13 +8,13 @@ enum DecisionPD046EmbeddedcontrollerfirmwareJoinsTheControllerToDriversDB2DA669 
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `EmbeddedControllerFirmware` joins the controller to `drivers/platform`: `ECRegionHost` wraps the machine's `AMLHost` and serves address space 3 from the endpoint attached for the device the region is declared under (the longest attached path that is an ancestor of the region), refusing regions with no attached controller; `connectEmbeddedController` runs `_REG(3, 1)` after attachment and `_REG(3, 0)` before detachment; `serveEmbeddedController` runs `_Qxx` (two upper-case hexadecimal digits) for each event taken and skips events with no method. The `ECDT` is parsed (`ECBootResources`) but the controller is not used before its driver starts.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The namespace is loaded before any driver runs, so the host must accept controllers afterwards. ACPI requires firmware not to touch the region before `_REG` except with an `ECDT`; refusing early access fails closed where serving it from the enumerator would put a second owner on the controller's ports. An event with no method is legal (controllers raise events firmware of a given model ignores).
         """#)
 

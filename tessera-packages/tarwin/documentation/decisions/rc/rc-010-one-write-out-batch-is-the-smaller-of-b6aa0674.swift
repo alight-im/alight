@@ -8,13 +8,13 @@ enum DecisionRC010OneWriteOutBatchIsTheB6AA0674 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One write-out batch is the smaller of the pages the pass owes and the free slots there are, capped at one segment's frames (`swapBatchSize`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.7 speaks of the pool's coldest segments as the unit of write-out; larger batches would hold the memory lock through multiple segments' worth of encryption while faults wait.
         """#)
 

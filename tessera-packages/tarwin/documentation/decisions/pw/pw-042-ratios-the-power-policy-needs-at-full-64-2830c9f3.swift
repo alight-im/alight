@@ -8,13 +8,13 @@ enum DecisionPW042RatiosThePowerPolicyNeedsAt2830C9F3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ratios the power policy needs at full 64-bit range (`thermalThrottlePercent`, the throttle policy's parts-per-billion caps) go through `scaledShare(_:of:scale:)`: one native division when the product fits a word, otherwise restoring long division over the 64 low bits. It is never lowered to a compiler-runtime 128-bit division.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `dividingFullWidth` lowers to `__udivti3`, which a freestanding kernel image does not have: the conformance guest failed to link as soon as it used the thermal governor. A bounded 64-step loop keeps the result exact for any frequency or window.
         """#)
 

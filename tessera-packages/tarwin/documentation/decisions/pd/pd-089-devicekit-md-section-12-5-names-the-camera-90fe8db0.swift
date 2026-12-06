@@ -8,7 +8,7 @@ enum DecisionPD089DevicekitMdSection125Names90FE8DB0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 12.5 names the `Camera` family and no package holds it; it is defined beside its first driver, in `drivers/usb-video` as target `CameraDevice`, like `Audio` and `Bluetooth` (PD-079, PD-085). A camera is described by its modes (pixel format, size, frame intervals in 100 ns units), its controls with range, step and initial value, and whether it has a button. Its stream is an A.4 ring pair of records (configure, start, stop, close, set a control; replies, control changes, the button, unasked stops) and a frame buffer shared with the client: a round of at least two slots that only the driver writes, each holding one whole frame with its number (from one at each start) and the monotonic time it arrived, read under a per-slot sequence so a client never sees a frame half written. A client that falls behind loses the oldest frames; the driver never waits for it. A buffer that holds fewer than two of the format's frames is refused at configure.
         """#)
 

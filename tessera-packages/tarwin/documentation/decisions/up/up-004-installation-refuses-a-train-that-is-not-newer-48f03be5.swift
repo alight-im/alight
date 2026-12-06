@@ -8,13 +8,13 @@ enum DecisionUP004InstallationRefusesATrainThatIs48F03BE5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Installation refuses a train that is not newer than the running one, refuses while a previously armed slot has not booted, and always targets the slot the system is not running from. The slot is armed (TarwinBoot `armProtectedSlotUpdate`) only after the snapshot is published and the boot set reads back with the signed digest.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Safest reading of §29.1 with §6.5: the running slot is the fallback at every instant, and rewriting an armed slot could leave the next boot pointing at a half-written train.
         """#)
 

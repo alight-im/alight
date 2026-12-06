@@ -8,13 +8,13 @@ enum DecisionAR005Rv64AddressSpaceConstructionExposesBothC7D4BB31 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 address-space construction exposes both Sv48 and Sv57 SATP encoders behind validation. Sv48 is the mandatory baseline; Sv57 is accepted only as an explicitly selected optional mode with the same nonzero, 4-KiB-aligned, representable physical root requirements. Physical addresses are bounded by the architectural 56-bit PPN encoding, not by the 44-bit maximum PPN field.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin makes Sv48 mandatory and names Sv57 as optional in its translation-size table. Keeping Sv57 available as an opt-in mode preserves future hardware support without weakening uniformity validation. SATP's PPN field is bits 0...43, but that field stores the root page number after a 12-bit shift, so limiting the unshifted physical address below `1 << 44` would wrongly reject architecturally valid memory above 16 TiB.
         """#)
 

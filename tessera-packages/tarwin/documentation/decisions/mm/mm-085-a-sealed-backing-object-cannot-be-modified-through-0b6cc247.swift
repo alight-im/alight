@@ -8,13 +8,13 @@ enum DecisionMM085ASealedBackingObjectCannotBe0B6CC247 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A sealed backing object cannot be modified through a Shared slice: copies, writable mappings and faults, commit/decommit, and DMA pins check the resolved backing as well as the view. Sealing refuses currently pinned pages, and volatile reclaim skips sealed objects. Previously installed writable translations still require revocation and TLB invalidation by the sealing composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.3 says sealing forbids further writes by anyone. Shared slices are live aliases, so checking only the slice's own seal would permit mutation of its sealed parent; already-published hardware permissions cannot be revoked by object metadata alone.
         """#)
 

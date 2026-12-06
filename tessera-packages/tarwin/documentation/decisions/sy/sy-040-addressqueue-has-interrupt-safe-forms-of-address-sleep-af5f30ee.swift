@@ -8,13 +8,13 @@ enum DecisionSY040AddressqueueHasInterruptSafeFormsOfAF5F30EE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `AddressQueue` has interrupt-safe forms of address, sleep and object admission, timeout/cancellation completion, physical and object wake publication, and requeue. Each form masks before taking bucket gates and restores the exact caller token only after every acquired gate is released. Requeue uses one mask across the ordered source/target pair; admission keeps its pinned-word or object-level samples, clock sample, insertion or private retraction and scheduler block publication inside the same masked section.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 15.2's wait table is shared by scheduler sleeping, synchronous object waiting, timeout timers, cancellation and interrupt-driven publication. The old contract required every caller to prevent same-CPU interrupt re-entry around paths whose internal bucket critical sections it did not control; missing that discipline deadlocks an interrupted gate holder, while masking only the spin itself would move the word/clock/ready edges outside the atomic publication edge. The unmasked forms remain for callers with outer interrupt exclusion and preserve their exact semantics; the interrupt forms close the same-CPU window without changing FIFO order, object snapshots, width validation or exactly-once completion. Tests: `AddressQueueInterruptTests`.
         """#)
 

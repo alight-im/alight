@@ -8,13 +8,13 @@ enum DecisionTS162DeepticklesscpuIsThePortableOneShotBA1CDD52 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DeepTicklessCPU` is the portable one-shot comparator state machine of section 17.2 rule 3: counter sample first, clock sample second, center root third, under the same per-CPU serialization as publication and interrupt entry. It arms only absolute counter compares, never starts a periodic tick, treats an already closed window as a bounded drain-now outcome, reprograms only when the exact compare changes, and reports hardware refusal without claiming the new program. A firing interrupt or hardware-loss transition clears only local program state; deadlines survive in the center. ProcessCpu checkpoint conversion follows TS-056 and TS-058 in `deepCPUAccountingCheckpointPlan`: remaining consumed CPU nanoseconds divide by the active consumer count rounded up, zero consumers publish no architectural wake, and overflow is unavailable evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification names the three architectural comparators and forbids periodic ticks but does not define reprogramming, refusal or CPU-time conversion state. Keeping those transitions in one small state machine prevents each port from inventing different partial behavior. Exact-change reprogramming avoids spurious timer writes on the hot scheduler path, drain-now avoids an interrupt storm around a batch, and preserving uncertainty separately from the concrete comparator deadline keeps both timely wake-ups and deep-idle safety.
         """#)
 

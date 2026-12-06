@@ -8,13 +8,13 @@ enum DecisionMM006FreedSmallObjectsEnterPerCpu8235E12D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Freed small objects enter per-CPU caches only after the owning zone's quarantine release; caches never steal across CPUs and flush whole lines back to their owning type/size zone.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14 requires both per-CPU caches and non-MTE quarantine. This ordering prevents immediate type-confused reuse.
         """#)
 

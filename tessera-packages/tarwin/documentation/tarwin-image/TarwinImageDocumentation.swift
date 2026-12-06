@@ -26,7 +26,15 @@ enum TarwinImageDocumentation {
         """#)
 
         DocText(#"""
+        Kernel image memory model (`tarwin/image/kernel-memory-model`) — the 2^18-position virtual lattice, the four-class protection map, the separately randomized startup ranges and the kernel's first translation tables, all re-proven at entry rather than trusted from the handoff.
+        """#)
+
+        DocText(#"""
         Boot options and the kernel handoff (`tarwin/image/boot-options`) — the train 26.11.1 command-option assignment, debug-only effects, exact kernel placement geometry, memory-map ownership and the kernel-side depth validation of the Appendix A.1 handoff.
+        """#)
+
+        DocText(#"""
+        Boot-set composition and signing (`tarwin/image/composition`) — the producer boundary from linked native images to one canonical TIRA archive: streaming file-backed composition, atomic installation, reproducible canonical bytes, the whole-archive artifact identity and the keyless two-step detached TSG1 envelope.
         """#)
 
         DocText(#"""

@@ -8,13 +8,13 @@ enum DecisionBO002PersistSlotChoiceAndAttemptDecrementACAA54AE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Persist slot choice and attempt decrement before boot. Use recovery on exhausted attempts or malformed protected state; never advance the security floor from an unconfirmed candidate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Preserve rollback and recovery semantics across power loss.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS103EveryFunctionOfTarwinTimeIs489E9139 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every function of `tarwin-time` is `@AnyContext`: clock reads, timer arming, cancellation and expiry, CPU-time accounting and time-page publication never sleep and take no sleeping lock, because the timer interrupt and the scheduler's switch path call them. The package is compiled with strict memory safety; the four types that hold caller-pinned storage (`OneShotTimers`, `ProcessCPUTime`, `TimePageWriter`, `TimePageReader`) are `@safe`, and each function that touches the storage states its invariant once, above the function. `tests/check-kernel-profile.sh` compiles the package for Embedded aarch64, x86-64 and RISC-V, so each architecture's timer veneer is checked, runs `tarwin-kernel-check` on each, refuses unwind tables in each object and refuses floating-point or vector registers in the aarch64 object.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §8.1 rule 3 makes Sleepable the default, which would forbid every interrupt-path caller, so the context has to be declared; §17 has no operation that waits. A function-level invariant comment is the scope decision KC-022 allows, and the accesses of one function share one argument (the index was checked, or came from the queue's own heap or free list). The machine-code register check follows KC-023, which defines it for aarch64 only.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionFZ007ThePacketHarnessRecomputesInternetChecksums2E9319F4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The packet harness recomputes Internet checksums, header lengths and fragment fields with its own arithmetic and may repair the checksums of a mutated packet before delivery, so mutations reach the parsers behind the checksum; reassembly is checked by splitting a payload itself, delivering the pieces in an input-chosen order with repeats, and comparing the result byte for byte.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec names the packet paths that must refuse malformed traffic but not how a fuzzer gets past a checksum; a harness that never repairs checksums only ever tests the checksum.
         """#)
 

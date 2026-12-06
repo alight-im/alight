@@ -8,13 +8,13 @@ enum DecisionAH003HostedInterruptPriorityIsTwoBandsDD7AC140 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted interrupt priority is two bands, ordinary and non-maskable. A non-maskable line and the stop request are delivered while ordinary interrupts are masked and do not nest in each other; within a band the lowest vector goes first (IPIs, then the deadline comparator, then device lines).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Mirrors the pseudo-NMI band section 18.1 requires for watchdog and profiling without inventing priorities the kernel does not define.
         """#)
 

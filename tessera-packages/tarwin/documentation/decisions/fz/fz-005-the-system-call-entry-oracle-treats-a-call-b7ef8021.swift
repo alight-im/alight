@@ -8,13 +8,13 @@ enum DecisionFZ005TheSystemCallEntryOracleTreatsB7EF8021 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The system-call entry oracle treats a call number outside the assigned table, an argument block outside the user range, misaligned, or unreadable, and an arity beyond the entry's scratch as refusals that must return a nonzero status without running any handler and without touching non-result registers; it does not fix which status code each returns.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §10.2 and §10.3 fix that the handler does not run and that the caller sees an error; the codes belong to LibTessera's per-train error table.
         """#)
 

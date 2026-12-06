@@ -8,13 +8,13 @@ enum DecisionTS091DeadlineClassValidationImposesOnlyThe9D41DB6F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Deadline-class validation imposes only the physical execution bounds budget ≤ deadline and budget ≤ period; it does not impose the constrained-deadline shortcut deadline ≤ period. A relative deadline that crosses later releases remains valid EDF ordering evidence, while utilization admission is still exactly budget/period.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 names budget, period and relative deadline independently and caps only budget consumption per period. Rejecting deadline > period would add a constrained-deadline model the specification never states; budget > period is instead impossible under the explicit per-period bound, and budget > deadline cannot meet the declared deadline even within one period.
         """#)
 

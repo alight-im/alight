@@ -8,13 +8,13 @@ enum DecisionHK024HostedNetworkProtocolMemoryBeyondTheA67C0A8E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted network protocol memory beyond the endpoint binding record is not charged in this sweep, and the boundary is exact rather than a gap. Stream and listener shells are fixed-size `TcpConnection` and `TcpListener` records, but they live inside class boxes whose instance size is runtime container detail; datagram mailboxes, listener boxes and connection-table slots are class instances with no exact record stride; pending-accept, draining, session, reassembly and traffic-buffer memory is either container implementation detail or dynamic in size. Charging any of it exactly requires the network lane to hold protocol records in exact fixed-layout storage or expose a byte-exact dynamic audit.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes kernel memory in process footprint, but every charge in HK-004 through HK-023 is an exact record stride whose occupancy a live process controls end to end. Class-boxed protocol storage has no compile-time exact stride, and charging container approximations or struct content while the dominant traffic-driven buffers escape would repeat the creator-owner style of false accounting the sweep exists to remove, now as size rather than ownership error. The honest settlement mirrors HK-021: the memory lane does not invent foreign storage layout, and this category stays open for a network-lane exactness pass rather than closing falsely.
         """#)
 

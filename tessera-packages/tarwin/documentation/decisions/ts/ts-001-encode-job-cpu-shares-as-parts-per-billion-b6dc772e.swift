@@ -8,13 +8,13 @@ enum DecisionTS001EncodeJobCpuSharesAsPartsB6DC772E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Encode job CPU shares as parts per billion over fixed windows anchored at the first charge in the window. Lower numeric jetsam bands are reclaimed earlier, lower numeric I/O values are lower priority, and QoS ordering uses the `tarwin-sched` class numbers. Child jobs must be within every ceiling at creation, while accounting still walks every ancestor.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.1 names the ceilings but not their encoding, ordering, window shape or creation-time composition; fixed windows and strict narrowing fail closed.
         """#)
 

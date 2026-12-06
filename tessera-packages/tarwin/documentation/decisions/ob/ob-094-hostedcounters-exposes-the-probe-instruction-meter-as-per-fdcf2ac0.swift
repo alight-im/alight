@@ -8,13 +8,13 @@ enum DecisionOB094HostedcountersExposesTheProbeInstructionMeterFDCF2AC0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `HostedCounters` exposes the probe instruction meter as per-CPU composition operations: `armInstructionMeter`, `hasInstructionMeter` and `readInstructionMeter` run through the same current-CPU, interrupt-masked counter ownership path as session operations. Arming remains an explicit boot action of the composing kernel; a false answer means that CPU's unit could not reserve the counter and probes must not be attached.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         OB-093 made the meter a counter of each CPU's unit but left the hosted composition without a way to claim or read it. Routing meter access through `HostedCounters`' existing ownership discipline preserves the invariant that only the executing CPU mutates its widening state and keeps the operation available to the hosted kernel without giving the probe machinery a second, divergent counter path.
         """#)
 

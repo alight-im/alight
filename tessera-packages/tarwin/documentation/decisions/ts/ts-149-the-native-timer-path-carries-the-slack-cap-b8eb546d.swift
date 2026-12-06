@@ -8,13 +8,13 @@ enum DecisionTS149TheNativeTimerPathCarriesTheB8EB546D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The native timer path carries the slack cap of TS-148: `TimerCallMachine` gains `callerSchedulingClass` (default nil, no cap), which the kernel answers from the thread the call is running on, and `KernelTimerContext` forwards it to `TimerCalls`, so a timer armed through `Timer.set` or `Timer.setPeriodic` on the native call context is capped by the calling thread's class exactly as on the hosted boundary. Timers armed through a port's submission ring keep the stated slack, as TS-148 already decided: the ring turn runs after the submitting thread left.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-148 put the cap in `TimerCalls` behind a `TimerCaller` requirement; without a machine hook the one native conformer could only ever answer the default, so the cap would have been a behavior of the tests and the hosted kernel alone. The machine, not the context, owns the answer because the class belongs to the running thread, which the call context does not name; reading it at each arming keeps a reclassification effective at the next call, as `wakeEntitled` already does for the entitlement.
         """#)
 

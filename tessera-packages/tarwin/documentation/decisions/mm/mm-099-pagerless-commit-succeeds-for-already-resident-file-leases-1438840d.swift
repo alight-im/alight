@@ -8,13 +8,13 @@ enum DecisionMM099PagerlessCommitSucceedsForAlreadyResident1438840D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Pagerless commit succeeds for already-resident file leases and private file copies, but fails if any requested file page needs restoration.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A live pager lease or private frame already provides physical backing; rejecting it as out of memory is incorrect, while manufacturing anonymous backing for a file hole would lose file contents.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW036ATrappingPowerReadCopiesThe39E50488 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A trapping `Power.read` copies the 64-byte record from the kernel's mapping of the power page under the same sequence rule as a mapping reader (PW-003) and fails when nothing has been published yet.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The system-call table carries `Power.read` for callers that cannot map the page; serving it from the page itself keeps one source for both readers.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSE015Ed25519VerificationIsStrictRfc8032779117E2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ed25519 verification is strict RFC 8032 with canonical decoding: field encodings must be below p, scalar s must be below L, and the zero-x-plus-sign-one encoding rejects. Because verification inputs (key, signature, message) are all public, the implementation is not constant-time; because Tarwin never verifies a secret-dependent Ed25519 value in the kernel, no secret-dependent timing channel exists. Verification cost is fixed per image, never per page and never growing with train history.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 requires hybrid Ed25519 and ML-DSA-65 verification but does not pick a decoding discipline. RFC 8032 strict decoding is the narrowest reading that rejects non-canonical forgeries without inventing acceptance; small-order rejection beyond the RFC is unnecessary because a small-order public key cannot forge a signature for a message an attacker does not already control under the hybrid bind, and the ML-DSA-65 half must also verify.
         """#)
 

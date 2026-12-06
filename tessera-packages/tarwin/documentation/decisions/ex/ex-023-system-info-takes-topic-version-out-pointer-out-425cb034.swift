@@ -8,13 +8,13 @@ enum DecisionEX023SystemInfoTakesTopicVersionOut425CB034 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `System.info` takes (topic, version, out pointer, out length). Only version 1 of every topic is served; any other version is InvalidArgument, since unserved versions can never produce meaningful bytes. An undersized buffer writes nothing and fails with BufferTooSmall (7) carrying the required size in detail — a partial struct is meaningless to versioned readers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec fixes the structs and the versioning rule but not the rejection behaviour for unserved versions or short buffers; the short-buffer rule mirrors Object.info.
         """#)
 

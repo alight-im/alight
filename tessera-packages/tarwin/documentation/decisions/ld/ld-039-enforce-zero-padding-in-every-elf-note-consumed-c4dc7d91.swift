@@ -8,13 +8,13 @@ enum DecisionLD039EnforceZeroPaddingInEveryElfC4DC7D91 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Enforce zero padding in every ELF note consumed by the Tessera wire profile: both owner/name padding and descriptor padding must be zero, whether the note belongs to `Tessera` or another owner. Padding remains excluded from the descriptor extent and never becomes note evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE requires standard ELF note framing with zero padding. Accepting nonzero padding would let signed file bytes violate the exact wire shape while still producing the same structural notes, weakening canonical image evidence.
         """#)
 

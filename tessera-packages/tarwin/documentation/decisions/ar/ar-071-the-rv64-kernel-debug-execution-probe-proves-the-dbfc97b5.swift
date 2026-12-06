@@ -8,13 +8,13 @@ enum DecisionAR071TheRv64KernelDebugExecutionProbeDBFC97B5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The rv64 kernel-debug execution probe proves the architecture register and classification boundary, not debugger packet policy: both architectural environment-break encodings execute through the production trap-entry object, the composition dispatcher decodes the bytes at the stopped kernel-half `sepc` with `rv64KernelDebugTrap`, resumes by the exact two- or four-byte instruction length through `setDebuggerProgramCounter`, and returns a recognizable value written with `setDebuggerRegister`. Instruction bytes are loaded one byte at a time because a compressed break is only two-byte aligned. The probe runs in the canonical kernel half so user/cause/canonical-half refusal remains host-modeled rather than silently bypassed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 requires kernel debugging but does not define how rv64 break-instruction evidence is separated from the GDB-stub composition. RISC-V trigger CSRs are machine-mode, so supervisor execution evidence cannot prove hit bits; proving the two architectural instruction encodings, exact resumption and frame mutation is the largest supervisor-owned boundary that does not fabricate machine state. Packet framing, stopping every hart and release-image exclusion remain composition responsibilities. Test evidence: `tarwin-arch-rv64/tests/KernelDebugProbe/run.sh` passes on QEMU.
         """#)
 

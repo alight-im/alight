@@ -8,13 +8,13 @@ enum DecisionTS060EevdfLagIsFrozenExactlyWhen8C55FE99 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         EEVDF lag is frozen exactly when a thread leaves the runnable set and is carried unchanged through sleep, class migration and CPU migration until its next wake. Blocking closes the in-flight request at its consumed virtual-service position; the wake starts a fresh request at the current class clock plus or minus that frozen lag. A newly created or never-runnable thread starts at the current class clock with zero lag.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 requires EEVDF but does not define sleeper lag. Freezing is the narrowest reading of lag as service already owed or over-consumed: clamping positive lag at wake erases earned fairness, while leaving the absolute virtual start untouched manufactures additional lag as other threads advance the class clock during sleep. Closing the request prevents a blocked thread from resuming stale slice state without also discarding negative lag and enabling a sleep reset exploit.
         """#)
 

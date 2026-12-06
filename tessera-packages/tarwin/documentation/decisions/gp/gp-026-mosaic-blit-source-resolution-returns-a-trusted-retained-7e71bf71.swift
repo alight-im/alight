@@ -8,13 +8,13 @@ enum DecisionGP026MosaicBlitSourceResolutionReturnsA7E71BF71 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Mosaic blit source resolution returns a trusted retained-source proof, never bare pixels or a texture alone. The proof names the wire-local image, client, authenticated context and live device epoch; portable software and hosted Metal execution each re-check all four facts against the destination grant before checking exact BGRA8 dimensions/format and disjoint backing. The resolver remains responsible for liveness, read retention and view/backing-alias facts that portable execution cannot inspect. A mismatched proof is definite non-submission before any destination byte is written.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MosaicDisplay requires a blit source to be a separately retained readable image in the same context with disjoint backing, exact size and format, but does not define the registry boundary at which those facts compose. A closure returning only memory or a texture forced each backend either to trust an invisible resolver completely or to treat the numerical source ID as authority. The narrow proof carries only identities already trusted at grant setup, preserves the backend-specific backing checks and adds no allocation or lookup cost to the execution path.
         """#)
 

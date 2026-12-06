@@ -8,13 +8,13 @@ enum DecisionLD061ValidateBothCertificateValidityTimeContents171CBAB2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate both certificate validity time contents during strict X.509 parsing, not only when a caller supplies an evaluation time: each must use the DER seconds-and-Z UTCTime or GeneralizedTime form selected by its tag, with valid calendar fields. The parsed Unix-time comparison remains a separate chain-validation input.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains use DER-encoded X.509 certificates. Accepting malformed time contents whenever no instant is supplied admits signed certificate bytes outside DER even though strict parsing already fixes the surrounding Validity structure.
         """#)
 

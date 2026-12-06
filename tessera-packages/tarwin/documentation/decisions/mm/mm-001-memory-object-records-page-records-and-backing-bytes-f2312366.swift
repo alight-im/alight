@@ -8,13 +8,13 @@ enum DecisionMM001MemoryObjectRecordsPageRecordsAndF2312366 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory-object records, page records and backing bytes are bounded caller-owned storage. Clones are refused for physical and physically contiguous objects because copy-on-write cannot preserve their backing identity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object metadata must never become payload-carrying or heap-allocated behind a caller's back.
         """#)
 

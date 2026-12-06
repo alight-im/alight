@@ -8,13 +8,13 @@ enum DecisionAR014Rv64ExactVmaInvalidationAcceptsOnlyA24C8429 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 exact VMA invalidation accepts only page-aligned addresses canonical for the selected translation mode, with Sv48 as the default and Sv57 explicit. rs1=0 is the architectural all-addresses form: rs2=0 invalidates every ASID and a nonzero rs2 invalidates that one ASID.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SFENCE.VMA/SINVAL.VMA name virtual addresses; a non-canonical operand cannot name a translation Tarwin published and its behavior must not depend on implementation treatment. Mode-carrying validation matches AR-009's structural Sv48/Sv57 split while preserving the architectural broadcast and whole-ASID forms.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM094VolatileReclaimKeepsAFileCache3AADFABD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Volatile reclaim keeps a file-cache lease while any shared view holds a DMA pin on that lease. Lease-pinned checks test for any pin without summing independent counters.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A shared view's pin owns the same pager frame as its backing object; releasing the lease before the last unpin could let the pager reuse a DMA-visible frame. A boolean scan also avoids overflow when several views hold pins.
         """#)
 

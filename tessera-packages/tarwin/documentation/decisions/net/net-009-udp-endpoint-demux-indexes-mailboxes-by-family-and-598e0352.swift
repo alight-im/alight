@@ -8,13 +8,13 @@ enum DecisionNET009UdpEndpointDemuxIndexesMailboxesBy598E0352 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         UDP endpoint demux indexes mailboxes by family and destination port, validates and checksums one inbound datagram once at the pump boundary, and scans only the per-key registration-order candidate list. ICMP error demux uses the quoted original packet's family for that lookup and treats an all-zero local binding as the same wildcard input semantics as ordinary UDP receive.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 21 requires kernel fast-path transport and multicast replication, while the workspace performance rule forbids input whose cost grows with unrelated endpoints. Family+port is the coarsest key that never changes matching semantics: endpoints differing in either fact certainly ignore the packet, while overlapping same-key bindings still need registration-order scanning for unicast first-match and multicast replication. Validating once avoids multiplying checksum cost by replication fanout. The quoted packet, not the ICMP carrier, determines which endpoint family an error concerns, and all-zero is already the package's family unspecified bind rather than a wire source or exact destination.
         """#)
 

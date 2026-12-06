@@ -8,13 +8,13 @@ enum DecisionHK003HostedFootprintLimitEnforcementHappensWhenF9833DD6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted footprint-limit enforcement happens when exact hosted-space footprint is synchronized into job accounting. A failed increase above the effective non-system-critical limit produces a `FootprintLimit` jetsam event and termination through the same kernel handler as pressure jetsam. A failed increase below that limit is not jetsam evidence: it means parent-job accounting cannot represent memory that already exists, so the hosted kernel fails closed instead of silently losing the charge. Equality to the limit is allowed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.10.4 makes exceeding an application footprint limit a termination event, while §13.13 makes exact charged footprint the jetsam input. Dropping a failed `resizeFootprint` result either ignored mandatory termination or made job usage permanently false; preflight quota denial remains a syscall failure because the excess never comes into existence.
         """#)
 

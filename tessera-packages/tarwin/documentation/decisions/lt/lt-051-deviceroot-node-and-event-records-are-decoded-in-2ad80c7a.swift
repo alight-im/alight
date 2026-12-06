@@ -8,13 +8,13 @@ enum DecisionLT051DevicerootNodeAndEventRecordsAre2AD80C7A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceRoot node and event records are decoded in place from fixed stack scratch, and a node's apertures are `DeviceRootApertures`: a count plus inline storage for the wire's sixteen possible entries. The public reader indexes them like a bounded collection; there is no Swift array anywhere in the device bank's record path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel's record format already bounds a node to sixteen MMIO apertures, while LibTessera is required to build as Embedded Swift with allocation forbidden. A Swift array is therefore not an implementation detail but a violation of the library profile. Fixed inline storage costs no more than the record itself, keeps malformed kernel state (`BadState`) distinct from user input, and gives callers exact count/index behavior without hiding an allocation.
         """#)
 

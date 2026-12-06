@@ -8,13 +8,13 @@ enum DecisionQE014OnX64RunShBootsTheA8F9DF4B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On x64 `run.sh` boots the staged kernel and its probe variants through KVM on the host processor when the machine is itself x64, offers KVM and `BOOT_X64_CPU` is unset; the variable remains the operator's override.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         QEMU's emulated x64 processors lack the speculation controls section 5.1 mandates, so a boot under them stops at the kernel's processor admission even when the kernel is correct. KVM is the machine's own x64 processor under QEMU, the closest emulation of the hardware the section requires; making it the harness default keeps the x64 boundary about the implementation rather than about a processor QEMU invented.
         """#)
 

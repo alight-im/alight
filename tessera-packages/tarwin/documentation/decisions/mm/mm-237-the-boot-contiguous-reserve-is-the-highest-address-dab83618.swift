@@ -8,13 +8,13 @@ enum DecisionMM237TheBootContiguousReserveIsTheDAB83618 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The boot contiguous reserve is the highest-address suffix of buddy leaves: one leaf in sixteen of the machine, rounded down but never below one when at least two leaves exist. A one-leaf machine reserves nothing because surrendering its only leaf would leave ordinary allocation empty; contiguous allocation there simply fails as resource exhaustion. The suffix keeps the reserved class physically contiguous wherever the memory map itself is contiguous, while holes remain harmless because multi-leaf allocation proves exact adjacency.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §14.4 requires reserved regions sized at boot but gives no size or placement. A small proportional share scales with memory without a platform-specific table, and the highest-address suffix avoids interleaving reserve ownership through the ordinary per-CPU shares. Using whole leaves preserves one-shot immutable class assignment; exact adjacency validation in MM-236 means fragmented firmware maps degrade to smaller contiguous allocations rather than falsely joining disjoint memory.
         """#)
 

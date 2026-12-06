@@ -8,13 +8,13 @@ enum DecisionUP013TheSoftRebootBootInformationBlockE80C5011 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The soft-reboot boot information block carries the running train as producer, passes firmware tables and the framebuffer through from the block this kernel received, and replaces the memory map, boot set location, entropy seed, event log extent, kernel bases and options. The panic record is zero, the slot is the target, and security state keeps bits 0–3 and sets bit 4. An all-zero seed or the seed this kernel was booted with is rejected. The block must pass TarwinBoot's `validBootInfo` and `bootBlockFits` before the jump.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         "Equivalent to `tarboot`'s" (§29.3 step 3) with Appendix A.1's soft-reboot bit; a reused seed would repeat KASLR and early randomness across kernels, and a stale panic record would be reported as a new crash.
         """#)
 

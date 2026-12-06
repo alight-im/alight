@@ -8,19 +8,19 @@ enum DecisionIM029DeviceRegistersTheBootstrapNeedsTheBFF87F00 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Device registers the bootstrap needs (the interrupt controller on aarch64) are mapped writable, non-executable, with device attributes, downward from the end of the randomized allocator range with an unmapped page between mappings, and are never unmapped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §7.6 gives device registers no region of their own before DeviceKit owns them; the allocator range is the randomized range for kernel mappings that are not image, stacks, per-CPU or direct map, and its top is far from where the allocator grows.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reaching registers through the direct map (rejected: the direct map covers memory, and would need cacheable attributes changed for one page).
         """#)
 

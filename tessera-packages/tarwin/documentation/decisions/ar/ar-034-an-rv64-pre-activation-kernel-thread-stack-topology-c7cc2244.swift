@@ -8,13 +8,13 @@ enum DecisionAR034AnRv64PreActivationKernelThreadC7CC2244 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An rv64 pre-activation kernel thread stack topology proof requires exactly six contiguously backed writable non-executable PBMT=PMA 4 KiB data pages, one unmapped guard page immediately below them, and a separate nonempty page-aligned Zicfiss supervisor shadow-stack run of at most 1 MiB whose contiguous backing is disjoint in both address spaces and whose every leaf uses the dedicated write-only shadow encoding. The first supervisor SSP is the final qword of the shadow run, matching the one-entry initial continuation encoding.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.3 fixes the rv64 kernel stack size and requires guard and shadow storage but does not define how composition proves their page-table shape before activation. Exact leaf comparison prevents ordinary writable memory or a user shadow leaf from being mistaken for supervisor control-flow state. The 1 MiB implementation bound mirrors the existing shadow-stack resource bound and gives the memory owner a fixed envelope without weakening the architectural minimum.
         """#)
 

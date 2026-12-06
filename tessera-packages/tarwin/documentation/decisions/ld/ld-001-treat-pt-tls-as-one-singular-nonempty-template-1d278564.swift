@@ -8,13 +8,13 @@ enum DecisionLD001TreatPtTlsAsOneSingular1D278564 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Treat `PT_TLS` as one singular, nonempty template with file bytes no larger than memory bytes and a nonzero power-of-two alignment. TLS records require it, and each symbol offset must lie inside its memory extent.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.1 names the singular block and the wire format defines offsets within it; an absent, duplicated or empty block cannot contain those symbols.
         """#)
 

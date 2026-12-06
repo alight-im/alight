@@ -8,13 +8,13 @@ enum DecisionTS013WakeCpuAndOperatingPointSelection1B2B7D77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wake-CPU and operating-point selection first obey ISA, isolation and class core rules. Among legal CPUs, meeting demand outranks energy and efficiency-core preference; when none meet it, greatest capacity is the fallback before the ordinary energy/load ordering.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.6 requires demand-aware lowest-energy placement but does not rank demand against the Utility efficiency preference or define the no-capable-CPU case. This ordering never violates hard placement rules and avoids leaving a runnable thread without a CPU.
         """#)
 

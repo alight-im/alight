@@ -8,13 +8,13 @@ enum DecisionIP066KernelservicecontextTarwinIpcKernelIsTheDFD153E4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelServiceContext` (`tarwin-ipc/kernel`) is the kernel's context for blocking `Channel.call`, `Service.receive` and `Service.reply` over `KernelServiceSpace`, and also the context a kernel with synchronous calls gives the channel create/write/receive and handle providers: its settling passes `KernelServiceSpace.endpointClosed` as the `closed:` callback, so closing an end by any call tears down the services bound to it (§16.5). `KernelChannelContext` alone remains for a kernel without services. The context never locks a second process's table (IP-065).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The two contexts settle the same closed channels; if the channel context settled first the service teardown would be lost. One context that settles everything makes that impossible to compose wrongly.
         """#)
 

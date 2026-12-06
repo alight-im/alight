@@ -8,13 +8,13 @@ enum DecisionAA073GicdTyper2DecodesGicv41Vpe0E15B380 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         GICD_TYPER2 decodes GICv4.1 vPE identifier width exactly: VIL bit 7 clear means the architectural sixteen-bit width, while VIL set makes VID bits [4:0] the width minus one without a shift. A limited width above sixteen is malformed discovery evidence, not a larger identifier space, and is refused. `ArmGICv41DirectInjectionCapabilities` admits direct injection only when one ITS reports virtual LPIs and VMAPP, the AND-reduced redistributor evidence reports virtual LPIs and RVPEID on every CPU, and the width is valid; GITS_TYPER.VMOVP is reported separately because its absence selects the architecture's multi-ITS list movement serialization rather than removing direct injection.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 5.1 and 18.1 make GICv4.1 a used-when-present interrupt-controller capability, but do not say how its implementation width is discovered. Treating Linux's unmasked VID arithmetic as authoritative would let reserved width encodings describe impossible identifiers beyond the architecture's sixteen-bit command field; failing closed is the only safe reading. Requiring machine-wide redistributor evidence follows the specification's rule that a feature is present only when every core has it.
         """#)
 

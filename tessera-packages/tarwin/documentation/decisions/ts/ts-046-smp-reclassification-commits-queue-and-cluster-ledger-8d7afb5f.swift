@@ -8,13 +8,13 @@ enum DecisionTS046SmpReclassificationCommitsQueueAndCluster8D7AFB5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SMP reclassification commits queue and cluster-ledger accounting before redispatching, and realtime revocation uses the same queue-repay-then-ledger-release order as teardown. The mutation outcome carries the resulting machine transition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 requires higher-class runnable work to run before lower-class work, while section 12.3 does not define live reclassification ordering. Redispatch only after exact accounting prevents both an unaccounted realtime switch and a demoted thread continuing past its replacement budget; queue-first revocation prevents a ledger release while queue state still owns the reservation.
         """#)
 

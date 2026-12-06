@@ -8,13 +8,13 @@ enum DecisionMM173MemorycompositionIsNoncopyableFixedCompositionValue74AF83D8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MemoryComposition is noncopyable fixed-composition value state rather than a class. Call contexts expose it through a settable class-bound property, implemented with `_read`/`_modify` where the composition lives in pinned storage, so every operation mutates the one serialized instance in place.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13 makes memory composition kernel-owned fixed state and §8.2 forbids implicit allocation. A class instance is itself an allocation in the Embedded kernel profile, while copying binding/object ownership would duplicate authority. Noncopyable placement preserves identity without requiring the syscall-context implementation itself to become value state in this package boundary.
         """#)
 

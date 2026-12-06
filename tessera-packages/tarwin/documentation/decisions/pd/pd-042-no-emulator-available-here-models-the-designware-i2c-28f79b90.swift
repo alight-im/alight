@@ -8,13 +8,13 @@ enum DecisionPD042NoEmulatorAvailableHereModelsThe28F79B90 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No emulator available here models the DesignWare I2C controller, so the evidence for `drivers/i2c-designware` is `DesignWareI2CSimulation`, a register-level model written from the controller's documented behavior, which also records as findings what real hardware would not tolerate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The same position as PD-038 for I2C HID devices: a model with an oracle is the strongest evidence that can run here; the README says nothing has run against hardware.
         """#)
 

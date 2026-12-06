@@ -8,13 +8,13 @@ enum DecisionSY033LockorderdepthAudithelddepthsIsTheLiveDepth55D6AD27 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `LockOrderDepth.auditHeldDepths` is the live-depth half of lock-order depth validation, but only at a stopped debug checkpoint: it scans every context's current held depth in caller storage, reports the first deepest context, the number of full stacks and the total held count, and never scans the class matrix. It is not a concurrent sampler because `LockOrderValidator` deliberately keeps held stacks as unowned per-context storage.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires debug lock-order validation, but graph depth alone cannot say whether any context is about to hit the acquisition stack's `.depthExceeded` edge. A panic or joined-test checkpoint is the one moment the validator's lock-free per-context stacks can be read without introducing a lock or a data race; making that boundary explicit is safer than pretending the diagnostic is a hot-path concurrent snapshot.
         """#)
 

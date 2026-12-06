@@ -8,13 +8,13 @@ enum DecisionPW053ADeviceSWakeSourceAn4473E0C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A device's wake source (an interrupt or a network pattern) is registered through `registerDeviceSource`, which accepts it only for a device the registry holds and marks wake-capable. Timers are not device sources and keep the existing path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.2: "interrupts from devices DeviceKit marks wake-capable". The registry's `wakeCapable` is where DeviceKit's mark reaches the kernel.
         """#)
 

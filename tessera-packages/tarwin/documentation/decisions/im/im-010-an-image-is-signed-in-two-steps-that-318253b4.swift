@@ -8,13 +8,13 @@ enum DecisionIM010AnImageIsSignedInTwo318253B4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An image is signed in two steps that never see a private key (`TarwinImageLink/ImageSignature.swift`, tool `tarwin-image-sign`): `message` appends note 2 (the hybrid `TSG1` envelope holding the signer's chain document and zeroed signature fields) to the unloaded note stream, recomputes the build identifier and writes the exact transcript the loader verifies; `attach` repeats that deterministically and writes the two signatures made over the message elsewhere (Ed25519 64 bytes, ML-DSA-65 3309 bytes). The chain document is opaque bytes supplied by the caller. Both steps check the result with `TarwinLoader`'s inspector.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.3 fixes what is signed, not how a producer gets the signature in. Signing keys live in HSMs or in a development identity's key files, so the producer must be able to hand out a message and take signatures back; `sign-fixture sign-image` covers only its relocation-free W0 fixture and cannot sign what `tarwin-image-link` emits. Computing the message with the loader's own transcript function, and testing it against tarboot's verifier, keeps producer and verifiers from drifting.
         """#)
 

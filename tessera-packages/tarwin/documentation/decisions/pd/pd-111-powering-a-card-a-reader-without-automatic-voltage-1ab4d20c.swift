@@ -8,7 +8,7 @@ enum DecisionPD111PoweringACardAReaderWithout1AB4D20C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Powering a card. A reader without automatic voltage selection is given its lowest voltage first (1.8 V, 3 V, 5 V) and the next when the card stays mute, so no card sees more than it needs. The driver does no PPS: on a reader that neither configures nor negotiates parameters it sends SetParameters for the protocol in force after the reset (TA2's in specific mode, else the first offered) at the default speed (TA1 only when specific mode says so); on any other reader it asks GetParameters for what the reader chose. On TPDU readers without automatic IFSD a T=1 card is told the reader's field size with S(IFS request) before the first command; a card that does not answer it after `retryLimit` tries is left without power.
         """#)
 

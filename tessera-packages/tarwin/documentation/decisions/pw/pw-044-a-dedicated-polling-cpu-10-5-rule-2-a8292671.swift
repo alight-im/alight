@@ -8,13 +8,13 @@ enum DecisionPW044ADedicatedPollingCpu105A8292671 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A dedicated polling CPU (§10.5 rule 2) is an allowance: one process per CPU and one CPU per process, recorded in one caller-pinned slot per CPU with a hash chain by process, so allowing, withdrawing, a process exit, a CPU going offline and the question `allowsDedicatedPolling(process:cpu:)` are constant-time. The allowance is given only when the caller states the process is a system service; an allowance for a different CPU or a taken CPU is refused, never moved. Tarwin-ipc asks the question through `DedicatedPollingPolicy`, a view over the pinned policy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §10.5 says "system services only, through the `Power` resource's policy" and nothing about how many CPUs or processes. `RingPollDirectory` (IP-017) already holds one process per CPU, and a second CPU for one process would let a service take every CPU of a cluster out of idle. Whether a process is a system service is a fact of its image profile, which the composition knows and this package does not.
         """#)
 

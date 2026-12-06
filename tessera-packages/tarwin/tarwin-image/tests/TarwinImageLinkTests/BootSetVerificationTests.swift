@@ -12,7 +12,8 @@ private let verificationBootConfiguration =
 let bootDriverPath = "drivers/nvme"
 
 func bootSetImage(
-  _ role: ImageRole, metadataSections: [(name: String, content: [UInt8])] = []
+  _ role: ImageRole, metadataSections: [(name: String, content: [UInt8])] = [],
+  metadataMutation: (inout KernelImageMetadata) -> Void = { _ in }
 ) throws -> [UInt8] {
   var link = StaticLink(architecture: .aarch64)
   link.relocatedSlots = 64
@@ -21,6 +22,7 @@ func bootSetImage(
     .aarch64, buildTrain: bootSetTrain, tirVersion: bootSetTrain,
     expiryTrain: bootSetTrain)!
   metadata.role = role
+  metadataMutation(&metadata)
   return try linkKernelImage(link.bytes(), architecture: .aarch64, metadata: metadata).bytes
 }
 
@@ -37,6 +39,72 @@ private struct VerificationArchiveBytes: ByteSource {
   let bytes: UnsafeRawBufferPointer
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+private func verificationBaselineFeatures() throws -> [UInt8] {
+  var features = [UInt8](
+    repeating: 0, count: baselineCPUFeatureSetByteCount(KernelImageArchitecture.aarch64.machine))
+  let written = features.withUnsafeMutableBytes {
+    writeBaselineCPUFeatureSet(KernelImageArchitecture.aarch64.machine, into: $0)
+  }
+  try #require(written == features.count)
+  return features
+}
+
+private func verificationMachineEvidence(
+  currentTrain: LoaderTrainVersion? = nil, processVScale: UInt8? = nil,
+  architectureBaselineSupported: Bool = true
+) throws -> BootSetMachineEvidence {
+  let train: LoaderTrainVersion
+  if let currentTrain {
+    train = currentTrain
+  } else {
+    train = try #require(LoaderTrainVersion(year: 26, month: 11, week: 1))
+  }
+  return BootSetMachineEvidence(
+    currentTrain: train,
+    architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: try verificationBaselineFeatures(),
+    processVScale: processVScale ?? bootVectorScale(machine: KernelImageArchitecture.aarch64.machine))
+}
+
+private func authenticateVerificationBootSet(_ bytes: [UInt8]) -> AuthenticatedBootSet? {
+  bytes.withUnsafeBytes { raw in
+    let archive = VerificationArchiveBytes(bytes: raw)
+    let name = Array(bootDriverPath.utf8)
+    return name.withUnsafeBytes { driver in
+      [driver].withUnsafeBufferPointer { drivers in
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        var digestScratch = BootBlake3Scratch()
+        return scratch.withUnsafeMutableBytes { scratchBytes in
+          switch authenticateBootSetWithBlake3(
+            archive: archive, driverNames: drivers, scratch: scratchBytes,
+            digestScratch: &digestScratch,
+            allowedKernelOptions: { UInt64.max },
+            flagBit: { _ in 0 },
+            archiveSignature: { _ in true })
+          {
+          case .authenticated(let bootSet):
+            return bootSet
+          case .refused:
+            return nil
+          }
+        }
+      }
+    }
+  }
+}
+
+private func tarbootNativeAdmission(
+  _ bootSet: AuthenticatedBootSet, archiveBytes: [UInt8], evidence: BootSetMachineEvidence
+) -> BootSetNativeImageAdmission {
+  archiveBytes.withUnsafeBytes { archive in
+    evidence.trustedFeatures.withUnsafeBytes { trusted in
+      admitBootSetNativeImages(
+        bootSet, in: archive, machine: KernelImageArchitecture.aarch64.machine,
+        trustedFeatures: trusted, processVScale: evidence.processVScale)
+    }
+  }
 }
 
 private final class BulkCountingArchiveBytes: BulkByteSource {
@@ -68,24 +136,40 @@ func kernelOffset(in archive: [UInt8]) -> Int? {
   return Int(member.offset)
 }
 
+func signVerificationImage(_ bytes: [UInt8], role: ImageRole) throws -> [UInt8] {
+  let prepared = try prepareImageSignature(
+    bytes, architecture: .aarch64, role: role, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
+  return try completeImageSignature(
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+}
+
 func verificationBootSet(
   driver: [UInt8]? = nil, configuration: String = verificationBootConfiguration,
   kernel kernelOverride: [UInt8]? = nil,
   initProcess initOverride: [UInt8]? = nil,
   deviceKitManager deviceKitOverride: [UInt8]? = nil,
-  libTessera libTesseraOverride: [UInt8]? = nil
+  libTessera libTesseraOverride: [UInt8]? = nil,
+  signed: Bool = false
 ) throws -> (archive: [UInt8], kernel: [UInt8]) {
-  let kernel = try kernelOverride ?? bootSetImage(.kernel)
+  func member(_ override: [UInt8]?, _ role: ImageRole) throws -> [UInt8] {
+    let unsigned = try override ?? bootSetImage(role)
+    return signed ? try signVerificationImage(unsigned, role: role) : unsigned
+  }
+  let kernel = try member(kernelOverride, .kernel)
+  let initImage = try member(initOverride, .systemExecutable)
+  let deviceKitImage = try member(deviceKitOverride, .systemExecutable)
+  let libTesseraImage = try member(libTesseraOverride, .systemFramework)
+  let driverImage = try member(driver, .driver)
   let archive = try packCompleteBootSetArchive(
     [
       BootSetMember(path: "kernel", bytes: kernel),
       BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
-      BootSetMember(path: "tessera.init", bytes: initOverride ?? bootSetImage(.systemExecutable)),
-      BootSetMember(
-        path: "devicekit.manager", bytes: deviceKitOverride ?? bootSetImage(.systemExecutable)),
-      BootSetMember(path: "LibTessera", bytes: libTesseraOverride ?? bootSetImage(.systemFramework)),
+      BootSetMember(path: "tessera.init", bytes: initImage),
+      BootSetMember(path: "devicekit.manager", bytes: deviceKitImage),
+      BootSetMember(path: "LibTessera", bytes: libTesseraImage),
       BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
-      BootSetMember(path: bootDriverPath, bytes: driver ?? bootSetImage(.driver)),
+      BootSetMember(path: bootDriverPath, bytes: driverImage),
     ], driverNames: [bootDriverPath])
   return (archive, kernel)
 }
@@ -234,5 +318,162 @@ func verificationBootSet(
       archive, architecture: .aarch64, driverNames: [bootDriverPath],
       authenticatedSigner: .userPlatform)
     #expect(verified.flags == 1 && verified.kernelOptions == 0x13)
+  }
+
+  /// Independent machine evidence extends the artifact proof in the same
+  /// direction tarboot takes it: every early native image agrees with the
+  /// production admission primitive, and the kernel additionally passes its
+  /// exact-train target evidence. Verification records that this stronger
+  /// machine question was asked rather than silently treating architecture
+  /// matching as device admission.
+  @Test func machineAdmissionAdmitsTheSameNativeImagesAsTarboot() throws {
+    let fixture = try verificationBootSet(signed: true)
+    let evidence = try verificationMachineEvidence()
+    let verified = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+      machineEvidence: evidence)
+    let bootSet = try #require(authenticateVerificationBootSet(fixture.archive))
+    #expect(
+      verified.machineAdmitted
+        && tarbootNativeAdmission(bootSet, archiveBytes: fixture.archive, evidence: evidence)
+          == .admitted)
+  }
+
+  /// Machine admission is production boot evidence rather than a loose CPU
+  /// compatibility check. An unsigned bring-up archive can still pass ordinary
+  /// artifact verification, but tarboot's signed-native structural boundary is
+  /// explicit when independent machine admission is requested.
+  @Test func unsignedBringUpImagesAreNotMachineAdmissionEvidence() throws {
+    let fixture = try verificationBootSet()
+    let evidence = try verificationMachineEvidence()
+    #expect(
+      throws: BootSetVerificationRejection.machineAdmission(
+        member: "tessera.init",
+        failure: .nativeImage(.structuralInspection(.initProcess, .missingSignature))))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        machineEvidence: evidence)
+    }
+  }
+
+  /// CPU-feature refusal is parity evidence, not merely a verifier opinion:
+  /// the driver that explicitly requires a feature absent from the trusted
+  /// complete-machine intersection is the first failure in both this package
+  /// and tarboot's production boot-set admission, with the same role payload.
+  @Test func unsupportedDriverFeatureMatchesTarbootAdmissionRefusal() throws {
+    let driver = try bootSetImage(.driver) { metadata in
+      metadata.target = "aarch64.v86"
+      metadata.features = [
+        "aes", "bf16", "bti", "crc", "dotprod", "fcma", "fhm", "flagm", "flagm2",
+        "fp16", "frintts", "i8mm", "jscvt", "lse", "lse2", "pauth", "pmull", "rcpc",
+        "rcpc2", "rdm", "sb", "sha1", "sha2", "sha3", "sha512", "ssbs",
+      ]
+    }
+    let fixture = try verificationBootSet(driver: driver, signed: true)
+    let evidence = try verificationMachineEvidence()
+    #expect(
+      throws: BootSetVerificationRejection.machineAdmission(
+        member: bootDriverPath,
+        failure: .nativeImage(.unsupportedCPUFeature(.bootDriver(0)))))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        machineEvidence: evidence)
+    }
+    let bootSet = try #require(authenticateVerificationBootSet(fixture.archive))
+    #expect(
+      tarbootNativeAdmission(bootSet, archiveBytes: fixture.archive, evidence: evidence)
+        == .refused(.unsupportedCPUFeature(.bootDriver(0))))
+  }
+
+  /// A kernel is not reusable native code across TIR trains. The artifact
+  /// may remain structurally valid, but machine admission refuses it when
+  /// the independently supplied current train is not the train note's exact
+  /// kernel TIR version.
+  @Test func kernelFromAnotherTrainIsRefusedByMachineAdmission() throws {
+    let fixture = try verificationBootSet(signed: true)
+    let laterTrain = try #require(LoaderTrainVersion(year: 26, month: 11, week: 2))
+    let evidence = try verificationMachineEvidence(currentTrain: laterTrain)
+    #expect(
+      throws: BootSetVerificationRejection.machineAdmission(
+        member: "kernel", failure: .kernel(.builtForAnotherTrain)))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        machineEvidence: evidence)
+    }
+  }
+
+  /// Architecture baseline support is independent machine evidence, not a
+  /// feature-name merge. A negative answer reaches the kernel after every
+  /// early image has passed and refuses the exact measured-installation cause.
+  @Test func unsupportedArchitectureBaselineRefusesTheKernel() throws {
+    let fixture = try verificationBootSet(signed: true)
+    let evidence = try verificationMachineEvidence(architectureBaselineSupported: false)
+    #expect(
+      throws: BootSetVerificationRejection.machineAdmission(
+        member: "kernel", failure: .kernel(.architectureBaselineUnsupported)))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        machineEvidence: evidence)
+    }
+  }
+
+  /// Fixed scalable-vector width is process-state evidence. When tarboot is
+  /// being modelled at the wrong width, the first executable in deterministic
+  /// boot order fails rather than the verifier comparing target text loosely
+  /// or deferring the question to launch.
+  @Test func incompatibleBootProcessVectorScaleRefusesTheFirstEarlyImage() throws {
+    let fixture = try verificationBootSet(signed: true)
+    let evidence = try verificationMachineEvidence(processVScale: 2)
+    #expect(
+      throws: BootSetVerificationRejection.machineAdmission(
+        member: "tessera.init",
+        failure: .nativeImage(.incompatibleProcessVScale(.initProcess))))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        machineEvidence: evidence)
+    }
+  }
+
+  /// At the bounded maximum of sixteen boot drivers, machine admission adds
+  /// no further archive-wide or member-extent copies. It reuses the exact
+  /// member bytes already copied for image verification, so scaling by driver
+  /// count remains the same bounded streaming pass shape as artifact proof.
+  @Test func maximumDriverScaleMachineAdmissionAddsNoFurtherExtentCopies() throws {
+    let driverNames = (0..<16).map { "drivers/d\($0)" }
+    let driver = try signVerificationImage(try bootSetImage(.driver), role: .driver)
+    var members = [
+      BootSetMember(
+        path: "kernel", bytes: try signVerificationImage(try bootSetImage(.kernel), role: .kernel)),
+      BootSetMember(path: "boot.json", bytes: Array(verificationBootConfiguration.utf8)),
+      BootSetMember(
+        path: "tessera.init",
+        bytes: try signVerificationImage(try bootSetImage(.systemExecutable), role: .systemExecutable)),
+      BootSetMember(
+        path: "devicekit.manager",
+        bytes: try signVerificationImage(try bootSetImage(.systemExecutable), role: .systemExecutable)),
+      BootSetMember(
+        path: "LibTessera",
+        bytes: try signVerificationImage(try bootSetImage(.systemFramework), role: .systemFramework)),
+      BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
+    ]
+    for name in driverNames {
+      members.append(BootSetMember(path: name, bytes: driver))
+    }
+    let archive = try packCompleteBootSetArchive(members, driverNames: driverNames)
+    let unadmittedSource = BulkCountingArchiveBytes(bytes: archive)
+    let unadmitted = try verifyBootSetArtifact(
+      unadmittedSource, architecture: .aarch64, driverNames: driverNames)
+    let admittedSource = BulkCountingArchiveBytes(bytes: archive)
+    let admitted = try verifyBootSetArtifact(
+      admittedSource, architecture: .aarch64, driverNames: driverNames,
+      machineEvidence: verificationMachineEvidence())
+    #expect(
+      unadmitted.driverCount == 16 && admitted.machineAdmitted
+        && admittedSource.extentCopies == unadmittedSource.extentCopies)
   }
 }

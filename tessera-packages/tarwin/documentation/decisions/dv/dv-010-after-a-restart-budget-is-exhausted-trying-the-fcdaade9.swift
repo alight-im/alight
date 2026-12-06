@@ -8,13 +8,13 @@ enum DecisionDV010AfterARestartBudgetIsExhaustedFCDAADE9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         After a restart budget is exhausted, trying the next matching driver is a new matching round for the same node and uses the otherwise forbidden `Failed` to `Matching` edge. The restart budget and restart ordinal reset only when the candidate changes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.5.4 explicitly requires trying the next driver after exhaustion, while the §8.3 table has no edge for that transition. Treating it as a new matching round is the smallest reconciliation and does not create a general recovery path for the same failed driver.
         """#)
 

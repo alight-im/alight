@@ -8,13 +8,13 @@ enum DecisionTS067DuringIdlePullMigrationACandidate9D863FF9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         During idle-pull migration, a candidate whose demand fits the idle CPU is preferred over an earlier dispatcher candidate whose demand does not, but demand never becomes a hard migration rejection: when no legal candidate fits, the first otherwise legal candidate in dispatcher order migrates.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.6 makes demand-aware lowest-energy placement a preference with a greatest-capacity fallback, while section 12.8 says idle CPUs pull movable work without defining how per-thread demand ranks candidate selection. Treating demand as hard would strand all work behind oversized threads; ignoring it entirely would migrate a thread the destination cannot provision even when another movable thread fits exactly.
         """#)
 

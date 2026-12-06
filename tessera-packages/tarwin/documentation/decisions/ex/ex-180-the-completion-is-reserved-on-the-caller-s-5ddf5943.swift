@@ -8,13 +8,13 @@ enum DecisionEX180TheCompletionIsReservedOnThe5DDF5943 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The completion is reserved on the caller's port as the last fallible step of the call, under the caller's table lock, after every startup handle is proved movable and before any moves (`moveForLaunch`'s `admit`). A port that cannot take the reservation fails the call with `OutOfMemory` and nothing moves. Each launch is its own completion source (its request id with bit 63 set), so a port delivers launches in the order the Launcher answers them, not the order they were submitted. A process may have at most `KernelLaunchSpace.perProcess` unanswered launches (`QuotaExceeded` beyond); an empty pool is `OutOfMemory`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A port has no way to give back a reservation without a completion, so nothing may fail after it. A port orders the completions of one source, and launches are independent: one slow launch must not hold back the answers of later ones. The bound keeps one process from using up the pool.
         """#)
 

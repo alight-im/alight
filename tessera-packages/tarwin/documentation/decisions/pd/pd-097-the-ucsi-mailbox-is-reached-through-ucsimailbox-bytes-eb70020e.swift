@@ -8,7 +8,7 @@ enum DecisionPD097TheUcsiMailboxIsReachedThroughEB70020E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The UCSI mailbox is reached through `UCSIMailbox` (bytes at an offset, plus the two actions of the ACPI `_DSM` with UUID 6f8398c2-7ca4-11e4-ad36-631042b5008f: function 1 after a command was written, function 2 before the mailbox is read), so the controller logic does not depend on ACPI. `ACPIUCSIMailbox` (`UsbTypeCFirmware`) evaluates the `_DSM` on the platform's AML interpreter with revision 1 and refuses a device whose function 0 does not report functions 1 and 2; the mailbox memory is the first memory range of the device's `_CRS`, mapped by the driver process (`UCSIMailboxMemory`).
         """#)
 

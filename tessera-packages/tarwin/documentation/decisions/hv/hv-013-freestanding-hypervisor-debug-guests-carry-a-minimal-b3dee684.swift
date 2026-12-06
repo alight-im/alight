@@ -8,13 +8,13 @@ enum DecisionHV013FreestandingHypervisorDebugGuestsCarryAB3DEE684 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Freestanding hypervisor debug guests carry a minimal target-independent compiler runtime for the 128-bit unsigned division primitives emitted by Swift's `dividingFullWidth` implementation. The runtime is bitwise long division in test-harness support code, exports only `__udivti3` and `__umodti3`, and is linked only into diagnostic guests; kernel policy, virtualization logic and device models remain Embedded Swift. The harness discovers the host Swift toolchain from `SWIFT_TOOLCHAIN` or `PATH` and selects QEMU's pre-7.0 `x-h` or ratified `h` RISC-V hypervisor property from the emulator version, with `RV64_QEMU_CPU` as an explicit override.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 36 permits privileged low-level machine support but does not specify how freestanding Embedded Swift obtains compiler integer-runtime primitives, and the workspace rule forbids machine-specific toolchain paths. Leaving division undefined makes otherwise correct kernel code depend on a host SDK layout; a tiny exact runtime is the narrowest diagnostic-guest support boundary. QEMU renamed the experimental hypervisor property when the RISC-V H extension was ratified, so version-dependent selection is host discovery rather than a semantic fallback.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW048ThePowerServiceSCpuPolicyB7E39C30 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The power service's CPU policy is a per-cluster frequency ceiling on `ClusterGovernor` (`setPolicyCeiling`, zero for none). The programmed maximum is the lower of the ceiling and the thermal band's limit, it is programmed at once without waiting for a temperature sample, and an actuator that refuses it denies dispatch exactly as for a band change.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §9.4 lists "CPU … power policy" among what the Power resource grants and §26.3 leaves DVFS selection to the scheduler under limits. A ceiling composes with §26.4 by construction: policy can only lower what thermal allows, never raise it.
         """#)
 

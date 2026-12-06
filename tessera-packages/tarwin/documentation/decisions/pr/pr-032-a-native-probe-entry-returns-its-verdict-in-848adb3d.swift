@@ -8,13 +8,13 @@ enum DecisionPR032ANativeProbeEntryReturnsIts848ADB3D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A native probe entry returns its verdict in one 64-bit word: kind in bits 0 to 7 (0 none, 1 pass, 2 drop, 3 redirect, 4 mark) and the endpoint or mark in bits 8 to 63. An operand on none, pass or drop, or any other kind, is not a verdict.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.3 gives filters a verdict but no machine representation. One register-sized return value needs no memory the probe could write outside its maps and rings, and strict decoding keeps a malformed word from being read as pass.
         """#)
 

@@ -8,7 +8,7 @@ enum DecisionPD117InputLinesOnBridgesFtdiTheE1785B8A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Input lines on bridges. FTDI: the two status bytes heading every packet are removed from the byte stream and compared with the last; DSR and carrier are levels, ring is reported on its rising edge, overrun, parity, framing and break are reported once per packet that carries them, after that packet's bytes. CH34x: the same from its interrupt endpoint's status packet. CP210x: `reportsSignals` is false, since the chip reports its lines only when polled and the driver does not poll. (DeviceKit.md 11.2)
         """#)
 

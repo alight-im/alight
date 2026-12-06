@@ -8,13 +8,13 @@ enum DecisionEX002GenerateTrainExtensionsSeparatelyFrom0x10000AE144A06 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Generate train extensions separately from 0x10000; domain code references generated names.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep public ordinals stable within this train and avoid conflicting local allocations.
         """#)
 

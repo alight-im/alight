@@ -8,13 +8,13 @@ enum DecisionPD018AControlRequestThatStallsOr07FB2A36 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A control request that stalls or fails halts the default endpoint only for itself: when other control requests are queued behind it the driver resets the endpoint at once and resumes at the next queued request, which runs normally. Other endpoints keep PD-010's rule.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         With control requests submitted through the ring, several class drivers (one per interface) share the default endpoint; cancelling one driver's requests because another's was refused would make a stall, which USB 2.0 §8.5.3.4 defines as the answer to one request, into a fault for bystanders.
         """#)
 

@@ -8,7 +8,7 @@ enum DecisionPD118DeviceTreePowerReferencesInTheEDF8EDD6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Device-tree power references in the platform inventory. A `PlatformDependency` names its controller by firmware path and carries exactly the cells after the phandle (`clocks`, `resets`, `power-domains`, `interconnects`, `gpios` and `<purpose>-gpios`); the controller's `#...-cells` property decides how many cells each entry has and unknown or ambiguous phandles end the list after the entries already whole. A `<supply>-supply` is the regulator node's path and phandle, since that property has no cells. `pinctrl-N` carries each state node's phandle and firmware path in order. Entries of the firmware name lists are informational only. `powerControlName` hex-encodes the firmware resource identity into one injective spelling for `PowerControl` (DV-035); a supply prefix is the consumer's use and is not part of the regulator's spelling, so two supplies of one regulator share its resource. Power domains, interconnects, GPIO lines and pin-control states have no such name because `PowerControl` has no operation for them, but remain dependencies because they are firmware evidence a device driver needs before it touches its registers. (Tarwin.md 19.2; DeviceKit.md 9.2, 14.3)
         """#)
 

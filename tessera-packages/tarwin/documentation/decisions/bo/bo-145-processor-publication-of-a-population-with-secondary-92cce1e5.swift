@@ -8,13 +8,13 @@ enum DecisionBO145ProcessorPublicationOfAPopulationWith92CCE1E5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Processor publication of a population with secondary processors requires the composition's own secondary-startup drive. `publishProcessorPopulation` refuses with exact pre-write `secondaryStartupNotDriven` evidence when the drive attempt was never consumed, after the corruption and substitution proofs and before any publication write. Consumption rather than completion is the artifact: a consumed drive whose secondaries never entered reaches the controller's own all-or-nothing refusal, while a boot-processor-only machine has no secondaries to drive and publishes without it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         BO-140 and BO-141 closed transport-specific issue-closure substitution, but the controller's all-or-nothing state still proved only what its scratch recorded, not how those transitions were driven. A raw drive outside the composition could write kernel-entered states without the composition's mechanism, trampoline or entry-point proofs. The check is pre-write and consumes nothing, so the caller can still drive the one startup attempt and publish afterwards. Tests: `EarlyBootCompositionTests` missing-drive, consumed-failure and transport-surface publication cases.
         """#)
 

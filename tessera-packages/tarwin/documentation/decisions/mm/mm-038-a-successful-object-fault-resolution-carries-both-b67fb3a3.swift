@@ -8,13 +8,13 @@ enum DecisionMM038ASuccessfulObjectFaultResolutionCarriesB67FB3A3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A successful object fault resolution carries both translation permission and the object's current cache policy. An exception carries no translation and therefore uses the default write-back value only as inert data. The memory manager supplies the attribute at publication; invalidating or rewriting an already published translation remains architecture-layer work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 makes cache policy an object operation, but §13.4 leaves page-table writes and TLB invalidation to the architecture layer. Carrying the live policy with the fault result is the narrow composition boundary: it prevents mapping-time snapshots from going stale without giving the object manager ownership of CPU page tables.
         """#)
 

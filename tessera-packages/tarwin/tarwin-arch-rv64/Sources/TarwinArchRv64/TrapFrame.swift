@@ -13,8 +13,13 @@ public enum Rv64TrapLayout {
   public static let f0 = 296
   public static let floatingPointBytes = 256
   public static let userSSP = 552
-  public static let size = 560
-  public static let allocationSize = 560
+  /// Kernel-entry shadow-stack pointer as delivery found it, before the
+  /// dispatcher's first call consumed shadow state. Zero in a user frame.
+  public static let kernelSSP = 560
+  public static let size = 568
+  /// Frame storage is rounded up so every embedded frame remains 16-byte
+  /// aligned when another frame or kernel object follows it.
+  public static let allocationSize = 576
   public static let alignment = 16
   public static let sstatusSPP: UInt64 = 1 << 8
   public static let sstatusSUM: UInt64 = 1 << 18
@@ -74,6 +79,16 @@ public struct Rv64TrapFrame: ~Copyable {
   @_semantics("tarwin.context.any")
   public var userShadowStackPointer: UInt64? {
     isUser ? loadWord(Rv64TrapLayout.userSSP) : nil
+  }
+
+  /// The kernel shadow-stack pointer as trap delivery found it, before the
+  /// first dispatcher call pushed return edges of its own. nil for a user
+  /// entry, whose architectural evidence is `userShadowStackPointer` instead.
+  /// This is exact interrupted-context evidence for §28.3, never a shadow
+  /// stack to restore over the live one during an ordinary kernel return.
+  @_semantics("tarwin.context.any")
+  public var kernelShadowStackPointer: UInt64? {
+    isUser ? nil : loadWord(Rv64TrapLayout.kernelSSP)
   }
 
   /// Whether the captured user SSP has the shape a Zicfiss user return can

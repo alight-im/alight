@@ -8,13 +8,13 @@ enum DecisionUP008LiveActivationMountsTheNewSnapshot7E2282FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Live activation mounts the new snapshot by TRFS's system mount, which finds the snapshot, extends PCR 11 with its root and only then mounts it; the snapshot is then made current and services restart. A snapshot that is not found is refused with nothing measured. Any failure after the measurement may have happened reports "reboot required" rather than rolling back. At most 16 system snapshots are tracked at once; when every entry is pinned by running applications a further activation is refused and the train takes effect at the next boot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS measures a system root before mount and §6.4.3 requires the log to describe the running software; a PCR cannot be un-extended, and a reboot into the already armed slot always restores agreement. A fixed table keeps bind, release and activate constant-time without allocation.
         """#)
 

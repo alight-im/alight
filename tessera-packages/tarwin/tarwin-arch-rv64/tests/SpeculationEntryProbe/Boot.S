@@ -332,7 +332,7 @@ deltas: .zero 232                   /* TOTAL_CALLS - 1 qwords */
 .section .bss
 .balign 16
 percpu: .zero 96
-user_frame: .zero 560
+user_frame: .zero 576
 .balign 16
     .zero 16384
 probe_stack_top:

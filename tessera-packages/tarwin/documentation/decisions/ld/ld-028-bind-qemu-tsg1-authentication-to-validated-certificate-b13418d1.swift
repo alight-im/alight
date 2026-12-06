@@ -8,13 +8,13 @@ enum DecisionLD028BindQemuTsg1AuthenticationToValidatedB13418D1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Bind QEMU TSG1 authentication to validated certificate chains and pinned leaf keys: every boot-set, kernel, user-image and debug-SDK envelope must pass full chain structure, algorithm compatibility and certificate-signature verification before its hybrid payload signatures are admitted; both leaf public keys must exactly equal the independently enrolled raw keys, and chain validation uses explicit caller-pinned scratch disjoint from immutable inputs. RSA/ECDSA chain algorithms remain fail-closed in QEMU until primitives exist.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR section 29.4 makes certificate-chain verification part of signature verification rather than an optional informational check. Binding the validated leaf keys to the enrollment prevents a valid but untrusted chain from authorizing a boot artifact, while caller-pinned scratch preserves the loader's no-allocation boundary.
         """#)
 

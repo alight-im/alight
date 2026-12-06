@@ -8,13 +8,13 @@ enum DecisionLT004GrantPickerAuthorizationAndSettingsCalls6E0D7157 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Grant, Picker, Authorization and Settings calls send a GrantId as two words (low, high) and InteractionToken / PickerOptions by pointer, otherwise following LT-002.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel's Presence boundary (`TarwinKernelCalls.PresenceCalls`) reads exactly these layouts, and `PresenceKernelTests` drives every call through it. A 128-bit identifier cannot be one word, and passing the two halves avoids a user-memory copy on the hot release path; the larger records follow the rule for every other record.
         """#)
 

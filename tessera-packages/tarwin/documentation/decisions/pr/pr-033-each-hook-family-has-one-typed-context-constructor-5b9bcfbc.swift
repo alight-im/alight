@@ -8,13 +8,13 @@ enum DecisionPR033EachHookFamilyHasOneTyped5B9BCFBC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each hook family has one typed context constructor that fills the PR-011 lanes and zeroes the rest; tracepoint and function contexts refuse more words than their lanes hold. Scheduler events are context switch, wake-up and migration; block and file events are request and completion; packet direction is ingress or egress; audit events are handle creation, entitlement check and process creation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.3 names the contexts and hook points; one constructor per family keeps every calling package from choosing its own lane order, and zeroed lanes keep a probe from reading a previous hit's words.
         """#)
 

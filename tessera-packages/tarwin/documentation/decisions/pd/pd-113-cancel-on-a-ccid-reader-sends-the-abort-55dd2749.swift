@@ -8,7 +8,7 @@ enum DecisionPD113CancelOnACcidReaderSends55DD2749 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `cancel` on a CCID reader sends the ABORT class request and then the bulk Abort message with the same sequence number, takes the card's power (IccPowerOff) and ends the exchange with `cancelled`: what the card did with the command is unknown, so its state is not trusted. A reader that stalls ABORT is waited for until the command's own answer, and the exchange still ends `cancelled` without power. Suspend is refused while any slot has an operation; resume asks every slot again. Not written: character-level readers, PIN pad (Secure), Escape, Mechanical, clock and data rate commands.
         """#)
 

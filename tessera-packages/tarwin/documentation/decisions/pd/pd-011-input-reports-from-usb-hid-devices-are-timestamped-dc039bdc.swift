@@ -8,13 +8,13 @@ enum DecisionPD011InputReportsFromUsbHidDevicesDC039BDC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Input reports from USB HID devices are timestamped with the xHCI microframe counter (125 µs units, extended past its 14-bit wrap by the driver) read when the completion is taken.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §13.2 asks for "hardware or interrupt-time timestamps" and §10.2 for "completion timestamps from the controller's frame counter"; xHCI transfer events carry no time, so the counter at interrupt service is the closest hardware time.
         """#)
 

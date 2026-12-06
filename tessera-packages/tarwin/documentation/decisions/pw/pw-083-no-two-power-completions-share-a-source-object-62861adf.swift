@@ -8,13 +8,13 @@ enum DecisionPW083NoTwoPowerCompletionsShareA62861ADF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No two power completions share a source object: a wake lock's completion names the new WakeLock object's koid, and each wake-alarm slot has a koid of its own, issued when the space is made. `KernelPowerSpace.ownsWake(source:operation:)` tells the kernel which cancelled operations to route to `cancelWake`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A port delivers the completions of one source in the order they were reserved. With one source for the whole Power resource a wake due in an hour held back every wake lock handle and every sooner wake on the same port; a test found exactly that.
         """#)
 

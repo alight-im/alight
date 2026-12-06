@@ -8,13 +8,13 @@ enum DecisionMM149JetsamEventSerialsAreAppendOnlyAA2AA3F8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Jetsam event serials are append-only and contiguous from one, so event lookup indexes the fixed ledger directly by serial and verifies the stored serial as an invariant check. Events are never compacted or rewritten; capacity exhaustion remains an explicit recording failure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.10 requires a jetsam event for every termination, while Tarwin's performance rule forbids diagnostic lookup cost proportional to accumulated termination history. §8.2 forbids implicit allocation, so the direct index uses the existing caller-owned event slots rather than a side table. Contiguity is already guaranteed by monotonic serial assignment, making this an exact representation rather than a lossy cache.
         """#)
 

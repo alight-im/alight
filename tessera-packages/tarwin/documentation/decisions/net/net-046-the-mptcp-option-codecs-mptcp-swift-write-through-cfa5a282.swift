@@ -8,19 +8,19 @@ enum DecisionNET046TheMptcpOptionCodecsMptcpSwiftCFA5A282 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The MPTCP option codecs (`Mptcp.swift`) write through a `PacketWriter` and read a `PacketBytes` view; the HMAC an option carries is an inline value (`MpTruncatedMac`: the leftmost 64 or 160 bits for MP_JOIN, the rightmost 64 for ADD_ADDR), an advertised address is a `NetAddress`, and REMOVE_ADDR holds at most 37 identifiers inline. Token, IDSN and the HMACs are computed with the module's own SHA-256 rather than an injected hash. The array forms the unconverted MPTCP session code still calls live in `LegacyArrayForms.swift`; their constructors return nil for an HMAC over 20 octets, an address that is neither IPv4 nor IPv6, or more identifiers than one option holds.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel-profile conversion (NET-036). A TCP option is at most 40 octets, of which REMOVE_ADDR's kind, length and subtype take three, so 37 identifiers is everything the wire can carry and the bound refuses nothing valid. The injected hash was the same function at every call site. `MptcpKernelFormsTests` holds both forms to the same octets and keys.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         21.1
         """#)
 

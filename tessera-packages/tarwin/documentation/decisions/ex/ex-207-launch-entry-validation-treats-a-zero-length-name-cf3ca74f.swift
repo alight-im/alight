@@ -8,13 +8,13 @@ enum DecisionEX207LaunchEntryValidationTreatsAZeroCF3CA74F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Launch entry validation treats a zero-length name or startup-entry list as no user access and therefore valid at any address; nonzero spans must lie wholly inside the caller range before copying. Only startup tags 9...11 (standard input, output and error) and tags at or above 4096 may come from the parent. A startup-entry rights value of zero passes the handle unchanged; any nonzero mask intersects with the parent's rights and can only narrow them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera names the exact 16-byte entry, parent-suppliable tag ranges and rights narrowing behavior but not empty-span validation. Applying the kernel's existing user-buffer rule prevents a zero-length name from depending on an otherwise unused address. Tag validation happens on the copied bounded snapshot before handles move, so a user thread cannot change the validated authority after the fact.
         """#)
 

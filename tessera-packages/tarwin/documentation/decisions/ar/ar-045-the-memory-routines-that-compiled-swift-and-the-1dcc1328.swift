@@ -8,13 +8,13 @@ enum DecisionAR045TheMemoryRoutinesThatCompiledSwift1DCC1328 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The memory routines that compiled Swift and the Embedded Swift core library call (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) are assembly in `tarwin-arch-aarch64` (`Sources/TarwinArchAarch64Asm/Memory.S`, a file of its own so an image that already defines them can link `Entry.S` alone; empty on a hosted build). They are leaves using only x0 to x7, make every access wider than a byte at an aligned address, and `memcpy` is `memmove`. Source and destination that cannot both be aligned are copied byte by byte.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.2 links nothing but the core library, so the kernel must define what that library calls. Written in Swift, a fill or copy loop is recognised by the compiler and replaced with a call to the routine it is the body of (observed: `memset` calling `memset`), and Swift has no way to forbid that per function; assembly is the one form that cannot recurse, and the architecture package is the only place assembly may appear. Aligned accesses only because the boot path runs with the MMU off, where aarch64 treats memory as device memory and an unaligned access faults. An overlapping `memcpy` is undefined in C; making it a `memmove` costs two instructions and removes the undefined case (safest first).
         """#)
 

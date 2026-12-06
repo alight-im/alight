@@ -8,13 +8,13 @@ enum DecisionOB128TarwinDumpInspectIsTheHost263977ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-dump-inspect` is the host inspection of a committed kernel memory dump: `KernelDumpInspection` opens a copied dump image only when `readKernelDumpHeader` and `verifyKernelDump` validate it whole at the block size the committed header itself names, renders one canonical line-oriented report of the architecture, boot context and every exact physical extent, and copies or hex-renders memory only for a range lying whole inside one extent. An image whose header, table or any payload byte does not check produces no partial diagnosis.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §28.4 rule 3 makes the dump boot-failure and kernel-defect evidence, but the writers alone leave a host operator to reimplement the commit-last block format before reading one byte of the memory a dying kernel stored. One inspection over the canonical writer-side readers keeps the operator and the writers on one interpretation of the format, in the pattern of `tarwin-panic-inspect` for panic records. Confining extraction to a single extent is the exact rule: bytes the kernel did not store are not evidence, and memory across an extent boundary is not contiguous in the payload the operator reads. Tests: `TarwinDebugImageTests.DumpInspect`.
         """#)
 

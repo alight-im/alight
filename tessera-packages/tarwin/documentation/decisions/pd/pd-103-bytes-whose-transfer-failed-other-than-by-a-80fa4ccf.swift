@@ -8,7 +8,7 @@ enum DecisionPD103BytesWhoseTransferFailedOtherThan80FA4CCF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Bytes whose transfer failed other than by a cancel did not reach the printer: they are counted in `bytesDiscarded` and told to the client with a `lost(bytes:)` event, since an IPP exchange missing bytes cannot complete and the print service has to abort it. Transfers cancelled by suspend are sent again in order after resume.
         """#)
 

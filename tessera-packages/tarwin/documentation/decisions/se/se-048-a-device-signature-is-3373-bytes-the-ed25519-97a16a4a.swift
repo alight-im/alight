@@ -8,13 +8,13 @@ enum DecisionSE048ADeviceSignatureIs3373Bytes97A16A4A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A device signature is 3373 bytes: the Ed25519 signature (64) followed by the ML-DSA-65 signature (3309, empty context) over the same message, and the device's public signing identity is the Ed25519 key (32) followed by the ML-DSA-65 key (1952). `KernelKeyring.signAsDevice` makes it from a `signing` and a `postQuantumSigning` key and leaves zeros when either half cannot sign; `deviceSignatureValid` accepts it only when both halves verify. This is the signature `SealedCodeObject.seal` checks over the SE-043 transcript.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 makes all signatures hybrid and has the device key sign what the device finalizes, but the image envelope of section 7.1 note 2 carries certificate chains a device-local signature has no use for: the verifier is the same kernel that holds the key. A fixed concatenation needs no parser. Both halves sign the message itself, as the loader's hybrid check does, so neither can be stripped or replaced independently.
         """#)
 

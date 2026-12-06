@@ -8,13 +8,13 @@ enum DecisionSE013CanonicalEntitlementArraysAreIndexedOnce5E6FE106 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Canonical entitlement arrays are indexed once after RFC 8785 validation, with ordering and membership compared by decoded string bytes. Kernel entitlement masks map exactly the fixed section 25.4 names; `tessera.ember.*` denotes individually named entitlements queried exactly, never a wildcard grant, and both the signed image set and job ceiling must contain the queried name.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.4 names kernel-enforced entitlements and the Ember query boundary but does not define how note 3's canonical JSON becomes kernel authority. One shared canonical index prevents loader admission and runtime queries from diverging, exact fixed-name mapping avoids inventing grants, and binary-search membership keeps a query bounded as policy history grows.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS003ReleaseThreadsStoppedByJobFreeze4EF37340 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Release threads stopped by `Job.freeze` only when their whole job ancestry is thawed; apply the same user-entry gate to a not-yet-started first thread.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Nested freezes and first entry are not enumerated in section 11.1, and either thread state must never permit user execution while frozen.
         """#)
 

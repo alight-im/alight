@@ -8,13 +8,13 @@ enum DecisionQE011ForTarbootSUefiApplicationAA156AB4F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         For tarboot's UEFI application, a stage word published by the kernel after the application's admission line and no refusal is credited as the steps between (slot selection to kernel entry) having been taken. The harness reads the stage once the boot processor is seen above the machine's memory, or late in the time the boot is allowed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The application's console is firmware's and ends with boot services, so it cannot announce the installation as the raw payload does; only an entered kernel that admitted its handoff writes the word. Reading memory before the processor is in the kernel would scan the whole machine for nothing (QE-006).
         """#)
 

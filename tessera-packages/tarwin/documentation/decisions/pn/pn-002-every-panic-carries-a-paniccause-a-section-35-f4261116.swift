@@ -8,13 +8,13 @@ enum DecisionPN002EveryPanicCarriesAPaniccauseAF4261116 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every panic carries a `PanicCause`: a section 35 `TARWIN-P` code, a reason (what detected the violation), the CPU, the program counter, an address and two reason-specific words. It has a 56-byte canonical encoding (magic `TPNC`, revision, reason, code, CPU, CRC-32, Monotonic time, four 64-bit words), logged under category `panic` before the record takes the log tail. Decoding refuses any damaged byte and any reason paired with a code it cannot report.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.1 lists eight invariant violations but §35 has seven codes, and the record keeps only the code; the reason and operands are what make a panic diagnosable. A checksummed fixed layout can be parsed by the recovery kernel and by tools without trusting a damaged log.
         """#)
 

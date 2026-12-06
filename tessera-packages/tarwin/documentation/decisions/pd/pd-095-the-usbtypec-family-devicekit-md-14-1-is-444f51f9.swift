@@ -8,7 +8,7 @@ enum DecisionPD095TheUsbtypecFamilyDevicekitMd14444F51F9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `UsbTypeC` family (DeviceKit.md 14.1) is defined beside its first driver in `drivers/usb-typec`, as the other device families whose owner is a driver are (PD-079, PD-085, PD-089). It is one endpoint per port controller with ports numbered from zero. A port's reading (`UsbTypeCPort`) is held by the driver with a generation, like the power devices' (`Sampled`), and holds the port's capabilities, its alternate modes, the connection (roles, partner kind, power mode, source capabilities as decoded Power Delivery objects, the contract in millivolts and milliamperes, cable, partner modes and the mode in use) and the last request with its outcome. A request (role swap, entering or leaving an alternate mode, a reset) is queued and returns an identifier at once; its end is read from the port's reading, and a port carries one request at a time. The family carries no policy: which role or mode to ask for is the power service's decision (DeviceKit.md 14.1).
         """#)
 

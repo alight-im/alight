@@ -8,13 +8,13 @@ enum DecisionLD086ValidateThatCfiInstructionStreamsDecode7DB6F919 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate that CFI instruction streams decode: every CIE initial-instruction stream and every FDE instruction stream must consist of whole DWARF call-frame operations inside its record extent — primary advance/offset/restore forms, the defined extended operations (including operandless `DW_CFA_AARCH64_negate_ra_state` at 0x2d), length-delimited expression blocks treated as opaque, and no unknown opcodes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6.3 requires CFI exact at every instruction; a stream that does not decode as whole operations cannot be exact anywhere, so the image is not unwindable and must be rejected rather than reinterpreted.
         """#)
 

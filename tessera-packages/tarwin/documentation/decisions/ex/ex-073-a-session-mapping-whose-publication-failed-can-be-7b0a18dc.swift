@@ -8,13 +8,13 @@ enum DecisionEX073ASessionMappingWhosePublicationFailed7B0A18DC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A session mapping whose publication failed can be shortened to the current writable allowance before retry; its unsent tail returns to the scheduling queue and any DATA_FIN remains on the tail. The subflow's unissued mapping is shortened with it. Session data reserves sufficient MTU space for its DSS option and drops optional SACK blocks when needed to carry that option.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 binds a mapping once it is sent, not while egress rejects it. Reassigning only unpublished bytes preserves wire identity while making progress after window or PMTU decreases. TCP options consume packet space and must not make a mapped data segment exceed the path MTU or omit its DSS.
         """#)
 

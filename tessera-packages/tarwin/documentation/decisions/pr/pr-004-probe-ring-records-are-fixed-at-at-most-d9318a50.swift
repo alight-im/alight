@@ -8,13 +8,13 @@ enum DecisionPR004ProbeRingRecordsAreFixedAtD9318A50 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Probe ring records are fixed at at most 256 bytes and probe rings follow the system-wide ring rule of 64 through 65,536 power-of-two entries.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 32's ring-entry limit applies to rings to user space; the specification does not bound a probe record's size, so a small fixed maximum keeps one hook hit bounded and copyable without sleeping.
         """#)
 

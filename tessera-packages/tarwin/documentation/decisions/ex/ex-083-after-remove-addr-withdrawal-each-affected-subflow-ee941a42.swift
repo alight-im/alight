@@ -8,13 +8,13 @@ enum DecisionEX083AfterRemoveAddrWithdrawalEachAffectedEE941A42 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         After REMOVE_ADDR withdrawal, each affected subflow receives up to three validity-checked TCP probes with bounded backoff. If no acceptable peer segment arrives by the final probe deadline, the pipe sends an ordinary TCP RST before local cleanup, retrying publication without resetting state; valid peer activity before that publication cancels closure. This refines EX-081: isolated silence or invalid input never closes a path, but a completed unanswered probe exchange is the RFC 8684 no-keepalive-response case.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.4.2 requires keepalive-style validation and says receipt with no keepalive response should trigger RSTs before local state cleanup. Making the reset retryable preserves the required wire signal under egress backpressure without closing a path that later proves live.
         """#)
 

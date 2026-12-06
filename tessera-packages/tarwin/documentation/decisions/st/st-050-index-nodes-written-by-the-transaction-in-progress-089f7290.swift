@@ -8,13 +8,13 @@ enum DecisionST050IndexNodesWrittenByTheTransaction089F7290 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Index nodes written by the transaction in progress are rewritten in place; nodes reachable from a committed anchor are never written. Every transaction starts allocating at the anchor's first unused sector, so sectors written by a transaction that failed before its anchor are written over by the next one.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each record of a multi-record transaction updates the tree; rewriting the path's own uncommitted nodes keeps a transaction's cost at the nodes it touches, not that times its records. Nothing committed can reference an uncommitted sector, so reusing it cannot damage a snapshot, and without it a failed transaction on a nearly full volume would consume the space the retry needs.
         """#)
 

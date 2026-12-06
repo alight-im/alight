@@ -8,13 +8,13 @@ enum DecisionTS033IdlePullBalancingChoosesTheFirst625D2DD0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle-pull balancing chooses the first nonzero-load donor in cluster-then-system order and transfers one dispatcher-selected ready thread through the same exact snapshot discipline as wake migration. The idle destination must pass hard placement and import/ledger preflight before machine-frame ownership or queue state changes; the frame move precedes export, and failure before export leaves every queue and ledger unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 requires cluster-then-system pulls but does not define empty-cluster fallback or the transaction order. A zero-load CPU has no work to pull, while preflight-before-mutation preserves the exact migration invariant of TS-018 without inventing batch scanning semantics.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionST032TheBlockSchedulerImplementsThe20B884D0F8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The block scheduler implements the §20.2 one-in-flight latency target by admitting at most one Utility or Background request at a time to each hardware queue. That admission limit never applies to Default, UserInitiated, UserInteractive or Deadline work: in particular UserInitiated remains dispatchable while one low-class request is in flight, because otherwise it could not bypass queued Utility/Background work as required.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The target says a UserInteractive read waits behind at most one in-flight request "behind lower classes" but does not define whether Default is one of those classes. Treating the two classes explicitly named for bypass as the admission-limited classes preserves the interactive bound without reducing ordinary Default queue-depth throughput to serial I/O. A limit applied to UserInitiated would invert the explicit bypass rule rather than implement it.
         """#)
 

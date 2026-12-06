@@ -8,13 +8,13 @@ enum DecisionQE013RunShFirstSnapshotsTheTarwinB8370AC4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `run.sh` first snapshots the Tarwin packages, the Tessera build compositions and their path dependencies onto a local file system with `snapshot-tree.sh`, then executes the copy's own `run.sh`; the snapshot is updated in place between runs so object and tool builds remain reusable. A snapshot containing an unfetched all-zero Cairn placeholder stops without a verdict.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An end-to-end run takes hours, while a Cairn workspace can be synced or its mount can be restarted underneath it; either failure would mix or invent boundaries. The copy is the one state of the tree the run reports on, and detecting a placeholder keeps a sparse-workspace artifact from being recorded as a compile failure.
         """#)
 

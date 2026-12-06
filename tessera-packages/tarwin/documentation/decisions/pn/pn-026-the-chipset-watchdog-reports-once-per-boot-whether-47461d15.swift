@@ -8,13 +8,13 @@ enum DecisionPN026TheChipsetWatchdogReportsOncePer47461D15 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The chipset watchdog reports, once per boot, whether the previous boot ended in a watchdog reset, and clears the hardware's indication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A watchdog reset leaves no panic record (§28.4); this is the only evidence that the last boot stopped scheduling, and belongs in the diagnostics recovery exports.
         """#)
 

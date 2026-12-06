@@ -8,13 +8,13 @@ enum DecisionEX143KernelobjectspaceExpireMachineEndsASleepA20EFC29 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelObjectSpace.expire(_:machine:)` ends a sleep by its ticket with `TimedOut` in whichever wait table issued it, and `KernelObjectSpace.interrupt(slot:machine:)` ends the sleep a thread slot is in with `Cancelled`. The space records each slot's latest ticket when the wait is queued. `CallMachine.stop` marks the thread under the scheduler's lock and then interrupts its slot; `CallMachine.park` reads the mark before switching away and interrupts its own sleep.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.5 stops a killed or exiting thread at its return to user mode, which a thread asleep in `Sync.wait`, `Object.wait` or `Thread.sleep` never reached: nothing could wake it. Mark-then-interrupt on one side and queue-then-check on the other means one of the two always ends the sleep. A stale ticket ends nothing (SY-021), so a late timer or stop cannot touch the thread's next wait.
         """#)
 

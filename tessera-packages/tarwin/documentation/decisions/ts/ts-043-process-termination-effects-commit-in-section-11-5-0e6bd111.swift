@@ -8,13 +8,13 @@ enum DecisionTS043ProcessTerminationEffectsCommitInSection0E6BD111 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Process termination effects commit in section 11.5 order: close handles, release memory, notify observers with TERMINATED, then update job accounting. A refused effect stops the sequence before later effects; retrying resumes at the refused step, and completed steps are never repeated or skipped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.5 lists the mandated effects but not partial-failure behavior. Fail-stop resume is the safest fixed-storage kernel rule because destruction cannot be rolled back and skipping an effect would lose authority, memory, notification or accounting.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionOB016TheKernelLogRingHasAEC68E935 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel-log ring has a service-owned `KernelLogDrain` cursor. It validates the complete canonical slot after acquiring the producer head, treats output backpressure as no-progress, and releases the shared consumer tail only after the logger accepts the entry; impossible heads or malformed bytes never advance the tail.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.1 requires kernel entries to reach the logger service through a ring but does not define consumer failure ordering. Advancing before validation or delivery would silently discard evidence and let a torn or corrupted slot disappear; leaving the tail unchanged preserves backpressure and makes corruption visible instead of converting it into loss.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionOB040KernelblockoperationNamesEveryBlockLayerOperation98CF8FC1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelBlockOperation` names every block-layer operation: forced (FUA) write, zone management and atomic write join read, write, flush, discard and write-zeroes, with new operation numbers 6 to 8 in the block trace record.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         OB-032 fixed the block payload before the block layer's operation set (section 21.2) was implemented; tracing a FUA or atomic write as a plain write would hide the durability and atomicity a trace reader is looking for. The record layout and version are unchanged because the operation field already had room.
         """#)
 

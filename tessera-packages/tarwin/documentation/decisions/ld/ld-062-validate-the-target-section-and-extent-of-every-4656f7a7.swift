@@ -8,13 +8,13 @@ enum DecisionLD062ValidateTheTargetSectionAndExtent4656F7A7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the target section and extent of every dynamic export during section-inventory admission: the symbol target must be a SHT_PROGBITS section with exactly allocated-plus-executable flags, and the symbol value plus size must lie inside that section's memory extent. Type-tag validation remains part of binding because the expected tag is contract-dependent.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §6.3 makes every non-null dynamic symbol an exported RIDL function. Native export binding already requires this executable target shape for a queried symbol; admitting unqueried table entries without the same shape lets malformed export bytes ride in signed images outside the native dynamic-symbol representation.
         """#)
 

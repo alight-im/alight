@@ -8,13 +8,13 @@ enum DecisionAC029OnRv64TheAdapterAcceptsWhole527256F3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On rv64 the adapter accepts whole lines ahead of the transcript header, at most 64 KiB, and ignores them; on aarch64 and x64 the header must be the first byte.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         QEMU's rv64 machine enters the image through supervisor firmware that prints its banner on the first serial port. The bound keeps a guest from hiding a transcript behind output, and everything from the header on is parsed exactly as before.
         """#)
 

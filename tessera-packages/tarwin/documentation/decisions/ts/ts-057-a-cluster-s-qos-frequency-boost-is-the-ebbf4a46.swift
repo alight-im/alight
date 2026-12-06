@@ -8,13 +8,13 @@ enum DecisionTS057AClusterSQosFrequencyBoostEBBF4A46 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A cluster's QoS frequency boost is the maximum platform-supplied boost among scheduling contexts actually running on that cluster's CPUs, not a sum and not a resident-thread maximum. Ready, sleeping and suspended threads contribute zero until dispatched; donated synchronous IPC contributes the donor context's effective class because that is the context being scheduled and charged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 requires scaling frequency by the QoS boost of running threads but does not define numeric boosts or their aggregation. Concurrency is already measured in decayed utilization, so summing equal class boosts would overprovision merely parallel work; the maximum is the smallest urgent-class floor consistent with the requirement. Counting only running contexts avoids raising frequency for work that has not won dispatch, while donation must not lose the caller's urgency.
         """#)
 

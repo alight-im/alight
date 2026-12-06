@@ -8,13 +8,13 @@ enum DecisionPW049ThePowerPlaneOf263AB262F9F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The power plane of §26.3 is built from the kernel's device registry (`DevicePowerPlane`, product `TarwinPowerDevices`): every registered device is a node, a device depends on its parent, and DeviceKit's platform services may supply further dependencies by registry identifier. A plane belongs to one registry revision: it cannot be built while the registry is reconciling a hot-plug, and `isCurrent` says whether it still describes the machine. A supplied dependency on an absent device refuses the plane; a cycle refuses the controller built from it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.3 says "dependency order" and DeviceKit.md section 16.3 "power-plane order", and neither says what the dependencies are. The registry (§19.1) is the only device list the kernel holds, and a child cannot stay powered behind a parent that is off; power domains, regulators and clocks are not in the tree, so they are supplied. tarwin-power and tarwin-device are both layer 4 (§36.1), so the dependency is within the layer.
         """#)
 

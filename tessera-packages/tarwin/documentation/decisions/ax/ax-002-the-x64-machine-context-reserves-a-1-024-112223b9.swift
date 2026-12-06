@@ -8,13 +8,13 @@ enum DecisionAX002TheX64MachineContextReservesA112223B9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The x64 machine context reserves a 1,024-byte XSAVE area and eagerly saves/restores XSAVE features 0 through 2 using the standard (non-compacted) 64-bit XSAVE format. Other architectural extended state is outside the baseline context until the machine owner extends the XSAVE mask and area.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8 requires eager ordinary vector state but does not choose an XSAVE area representation. A fixed caller-pinned area is the architectural save format; the x64.v3 baseline covers x87, SSE and AVX while keeping unsupported-state corruption impossible.
         """#)
 

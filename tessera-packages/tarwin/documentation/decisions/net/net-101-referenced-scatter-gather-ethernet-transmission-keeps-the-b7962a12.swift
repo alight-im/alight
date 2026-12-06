@@ -8,13 +8,13 @@ enum DecisionNET101ReferencedScatterGatherEthernetTransmissionKeepsB7962A12 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Referenced scatter/gather Ethernet transmission keeps the contiguous IP/transport header the worker already emitted beside its DMA vectors (`NetWorker.referencedTransmitPacket`) and resolves it through `NetTxBridge.drainScatter(at:congested:link:…)`. The driver receives a `LinkScatterFrame`: contiguous Ethernet header, original vectors, flow and exact offload metadata. While neighbor resolution is unresolved the referenced packet stays in the fair queue; no payload bytes are copied or exposed to the bridge.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.2 requires referenced sends to stay zero-copy, while §21.1 requires neighbor resolution and Ethernet framing. The payload vectors alone do not contain CPU-readable addresses and an Ethernet header is not part of the IP packet train, so resolution needs the header fact the worker had when it emitted the packet. Retaining only that small header preserves zero-copy payload transmission, keeps unresolved packets fairly queued rather than dropping UDP, and gives ring composition one canonical shape instead of every driver reimplementing link scatter assembly. `NetTxBridgeTests` exercise direct multicast composition and ARP resolution followed by transmission.
         """#)
 

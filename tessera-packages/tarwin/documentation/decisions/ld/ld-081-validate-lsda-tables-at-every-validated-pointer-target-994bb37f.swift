@@ -8,13 +8,13 @@ enum DecisionLD081ValidateLsdaTablesAtEveryValidated994BB37F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate LSDA tables at every validated pointer target: call-site entries must decode inside `.tirlsda`, start offsets must be sorted and non-overlapping, and every entry's start and length must fit the function extent named by the FDE `address_range`; action entries must decode as paired SLEB128 fields and type-table entries as fixed 8-byte typeids, all inside the section.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.4 requires sorted, non-overlapping call sites whose offsets are relative to the function's entry; an entry outside the function extent cannot describe a call in that function, and undecodable tables make cleanup semantics unknowable. Filter-table entries carry no count in the header, so their extent is validated only through action references, which remains future work.
         """#)
 

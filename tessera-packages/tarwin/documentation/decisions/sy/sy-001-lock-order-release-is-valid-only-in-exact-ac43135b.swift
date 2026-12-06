@@ -8,13 +8,13 @@ enum DecisionSY001LockOrderReleaseIsValidOnlyAC43135B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lock-order release is valid only in exact reverse nesting order; adaptive mutex spinning is bounded at 64 iterations while the owner is running and zero otherwise.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 15 requires order validation and adaptive behavior without specifying either detail. Strict nesting exposes cycle-causing code earlier.
         """#)
 

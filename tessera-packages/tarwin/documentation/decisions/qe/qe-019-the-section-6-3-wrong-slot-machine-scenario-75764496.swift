@@ -8,13 +8,13 @@ enum DecisionQE019TheSection63WrongSlot75764496 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The section 6.3 wrong-slot machine scenario reuses the owner harness's valid signed slot-B set unchanged, once as slot A and once as slot B. The signature, rollback version, native-image admission, measurement and kernel are all valid for B, so refusal in A followed by successful entry from B isolates the slot binding itself; the raw payload prints the exact mismatch, while the UEFI chain's generic authenticated-set refusal is sufficient because the same artifact then boots in B.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.3 requires refusal of a boot set whose signed configuration names another slot, and section 6.5 makes that refusal a failed attempt of the selected slot, but tarboot's owner scenarios did not construct the case. Reusing one already valid artifact avoids a new signer or kernel and makes the later B boot the control that rules out an unrelated defect.
         """#)
 

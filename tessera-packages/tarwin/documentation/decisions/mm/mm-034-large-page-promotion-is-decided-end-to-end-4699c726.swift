@@ -8,13 +8,13 @@ enum DecisionMM034LargePagePromotionIsDecidedEnd4699C726 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Large-page promotion is decided end-to-end by composing mapping containment with object population: every base page in the extent must be resident or copy-on-write, while holes, compressed pages and swapped pages block promotion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.2 requires transparent large pages only when the mapping is aligned and fully populated, and §13.5 makes the fault surroundings decide; physical contiguity belongs to the allocator, so the memory manager supplies exactly the population and containment half of the predicate.
         """#)
 

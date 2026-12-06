@@ -8,13 +8,13 @@ enum DecisionAR025Rv64HfenceGvmaOperandValidationTreats77315D42 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 `HFENCE.GVMA` operand validation treats rs1=0 as the architectural all-guest-address form for whatever VMID rs2 selects, including one specific nonzero VMID; only zero-zero is the all-VMID broadcast.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hypervisor extension uses the same address/context operand discipline as `SFENCE.VMA`. Rejecting rs1=0 with a nonzero VMID made the exact per-guest invalidation inexpressible and would have forced retirement paths either to flush every VM or to enumerate pages, violating both isolation cost and the architectural contract.
         """#)
 

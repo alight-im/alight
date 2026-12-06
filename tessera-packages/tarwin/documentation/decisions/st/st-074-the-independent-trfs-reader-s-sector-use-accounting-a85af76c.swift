@@ -8,13 +8,13 @@ enum DecisionST074TheIndependentTrfsReaderSSectorA85AF76C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The independent TRFS reader's sector-use accounting is role based: cloned immutable file pages and index nodes shared by retained roots may be referenced again in the same role, while one sector authenticated in two different roles (metadata record, index node, link target or file page) is damage.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS copy-on-write and clone semantics require same-sector data sharing, so a blanket duplicate-reference refusal would reject valid images; cross-role reuse is the part that can only come from overwriting or type-confusing committed sectors.
         """#)
 

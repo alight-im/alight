@@ -8,13 +8,13 @@ enum DecisionHS009ImagesExecuteFromMapJitMemory39513988 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Images execute from `MAP_JIT` memory written once and sealed, after `tarwind` has verified the signature, train, CPU features and entitlements (Tarwin.md section 7.2). Tessera.app carries `com.apple.security.cs.allow-jit`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

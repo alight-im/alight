@@ -8,13 +8,13 @@ enum DecisionDV023ASharedModelDriverProcessIs0429C17C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A shared-model driver process is keyed only by logical driver identity (package and driver), not package version; update replacement is a lifecycle transition of that same logical driver. A node may not bind twice without unbind. When a shared process fails, its restart fan-out is exactly every currently bound node in ascending node-identifier order. A process is stopped when its last node leaves; shared nodes leaving earlier only detach.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.6 requires one shared process for every node a driver binds and says a crash restarts all its nodes, but does not define process identity, duplicate binding, fan-out order or empty-process lifetime. Logical-driver identity is the narrowest reading of “one process”; exact current membership and deterministic order make restart behavior reproducible, while stopping at empty membership avoids an unowned process retaining grants.
         """#)
 

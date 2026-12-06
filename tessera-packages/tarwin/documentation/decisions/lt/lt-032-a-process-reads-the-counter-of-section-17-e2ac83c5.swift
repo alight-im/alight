@@ -8,13 +8,13 @@ enum DecisionLT032AProcessReadsTheCounterOfE2AC83C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A process reads the counter of section 17.1 through `ArchitecturalCounter`, whose one instruction is the assembly routine `libtessera_tarwin_counter` in the target `LibTesseraCounter`: `isb` then `mrs x0, cntvct_el0` on aarch64, `lfence` then `rdtsc` on x64, `rdtime a0` on rv64. `TimePage(page:)` uses it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swift has no way to emit the instruction, and the time page's sequence check needs the read ordered after the loads before it (`tarwin-time`'s `TimePageReader`), which `isb` and `lfence` give; a CSR read is not reordered. Until now only tests conformed to `CounterSource`, so no process could read a clock from the page. The routine is linked into LibTessera's image like the generated gate.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSE051BootspeculationadmissionAdmitsAMachineForSectionA98815A2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `bootSpeculationAdmission` admits a machine for section 25.8 in one pass over every CPU's identity and the mitigation classes its bring-up reports active: no CPUs, a table of another train, a CPU of another architecture, a model without a row or a CPU short of its row refuses the whole machine. It returns the two things the scheduler owes the machine, the process predictor barrier and core scheduling, each required machine-wide as soon as one CPU's row requires it. A CPU with the same identity as the one before it reuses that row.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.8 says the kernel applies the mitigations each CPU needs, and section 5.1 makes one unsupported core an unsupported machine, but only the per-CPU check existed and nothing combined it across cores. Threads migrate, so tracking a barrier or sibling rule per core would need the scheduler to know each core's row at every switch; the union is never weaker and costs nothing on machines of one model. The reuse keeps admission of a many-core machine at one table search per run of equal cores.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS030ThermalRestrictionIsEnforcedAsCaller35113A0A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Thermal restriction is enforced as caller-supplied CPU-time caps for Background, Utility and UserInitiated in fixed windows, using each thread's effective class. A nil or one-full-CPU cap is unrestricted, zero fully restricts the class, installing a policy starts a fresh window, and UserInteractive/Deadline caps cannot be represented.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.1 and 26.4 require restriction and then capping but give neither the mechanism nor numeric thermal-state mapping. Per-CPU bandwidth windows directly bound heat even for a lone thread, effective-class enforcement protects donated interactive and realtime work as the spec requires, and the platform thermal composer owns the unspecified policy values.
         """#)
 

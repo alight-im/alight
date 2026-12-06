@@ -8,19 +8,19 @@ enum DecisionIM025ThePanicPathIsExercisedBy4AC68009 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic path is exercised by a build variant, not a runtime switch: `TARWIN_KERNEL_FAULT_PROBE=1` compiles the composition module alone with a conditional block that writes into the first thread's guard page after the bootstrap unless the panic-record region already holds a committed record, producing `tarwin-kernel-<arch>-probe.img`; `boot-check.sh <arch> <dir> - panic` passes when the boot after the reset publishes that record's cause. The released image contains no such code.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The fault, the exception entry, the capture, the record and the firmware reset have to be proven on the linked image, and a kernel that idles offers an observer no way to make it fault.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A boot option that provokes a fault (rejected: test behavior in the released kernel); injecting the fault through the emulator's debug interface (rejected: differs per emulator and architecture).
         """#)
 

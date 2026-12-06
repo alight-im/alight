@@ -8,13 +8,13 @@ enum DecisionMM138ContiguousReserveFreeExtentsAreIndexed6B1DD733 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Contiguous-reserve free extents are indexed as maximal runs in a length-then-address AVL whose nodes live in the fixed per-frame metadata at each run head. The run length is duplicated at both edge frames, so allocation lower-bounds the requested length, release merges both neighbours in constant time, and splitting updates only edge metadata. Allocation is best fit by length (lowest address only as a tie-break), not lowest-address first fit.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The contiguous reserve contract does not specify a placement policy, while Tarwin's performance rule forbids allocation or release cost proportional to unrelated holes or reserve frames. Best fit by length is the natural lower-bound query for this index and preserves every required contiguity and in-place growth guarantee without implicit allocation or a variable-size side table.
         """#)
 

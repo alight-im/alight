@@ -8,13 +8,13 @@ enum DecisionLT056TheFiveTrainPrivateWorkintervalCalls761A0A4B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The five train-private WorkInterval calls of EX-188 are exposed from `LibTesseraNative` as methods on `LibTessera` (`WorkIntervals.swift`): create, join, leave, begin and complete. They are thin typed marshals because every refusal, rights check, membership relation, epoch and scheduler notification belongs to the kernel's WorkInterval object owner; the library has no validation, cache or scheduler state of its own.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin.md section 12.4 and EX-188 define the object semantics and call arguments but not a user-side Swift shape. Thin methods are the smallest interface that preserves the kernel as the single authority and meets the no-allocation profile; begin's epoch is the only returned value besides create's handle. `ObjectKernelTests.workIntervalCallsReachTheKernelObjectOwner` runs all five methods through the production `WorkIntervalCalls` decoder and `KernelWorkIntervalSpace` on aarch64, x64 and rv64 argument passing, including duplicate membership, rights refusal, invalid deadlines, epoch mismatch, departure notification and destruction.
         """#)
 

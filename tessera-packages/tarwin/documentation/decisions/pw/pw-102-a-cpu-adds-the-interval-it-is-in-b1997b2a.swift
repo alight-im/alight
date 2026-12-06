@@ -8,13 +8,13 @@ enum DecisionPW102ACpuAddsTheIntervalItB1997B2A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU adds the interval it is in at its next boundary: a switch, a frequency change, or `settle`, called from the scheduler tick of a running CPU. A sample of a ledger over a run book holds what each CPU added up to its last boundary and does not extrapolate the interval in flight; once the process has left the CPUs the sample is exact to the femtojoule.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reading another CPU's open interval needs either a lock on its slot or a consistent multi-word read of it, both of which put cost back on the switch. Battery usage reporting is read at intervals far longer than a tick, and the final summary of a process, taken after its threads left the CPUs, lacks nothing.
         """#)
 

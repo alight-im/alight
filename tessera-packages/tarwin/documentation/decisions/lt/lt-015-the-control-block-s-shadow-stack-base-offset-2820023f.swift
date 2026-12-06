@@ -8,13 +8,13 @@ enum DecisionLT015TheControlBlockSShadowStack2820023F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The control block's shadow-stack base (offset 40) is zero when the thread starts.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel allocates the shadow stack inside `Thread.create` and returns only the handle (EX-122), so the creator cannot know the address; the thread's entry code records it from its own shadow-stack pointer.
         """#)
 

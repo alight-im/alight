@@ -8,13 +8,13 @@ enum DecisionBO059TarbootAdmitsTheSvecRequirementOfE70B2869 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tarboot admits the `svec` requirement of the kernel and of every early image against `bootVectorScale(machine:)`: the fixed vector scale of the architecture's baseline target (1 on aarch64, 2 on x64, none on rv64, whose baseline is vector-length agnostic). Both boot applications pass it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 6.3 and 7.5 make tarboot check that boot-set images are native for the device target, and a fixed-width image is admitted only at exactly its scale (LD-012), but no process exists at boot to supply one. The applications passed no scale, which refused every `aarch64.base` image, the only aarch64 target a W0 boot set can be built for; the first complete boot set run on QEMU exposed it. The baseline scale is the one every admitted CPU supports; a boot set built for a wider fixed target is refused until the kernel's process-scale selection (TVISA section 15.2) is something tarboot can be told about.
         """#)
 

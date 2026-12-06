@@ -8,13 +8,13 @@ enum DecisionPN033TheLinkedKernelSPanicEntriesBC177CAA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The linked kernel's panic entries are a second module, `TarwinPanicEntry`, over one installation that boot builds in pinned memory it provides (the panic state, the image kind, the stop budget and the per-CPU capture area). The entries reach the machine through link-time C symbols `tarwin_panic_platform_*` that the kernel composition defines; only C-representable values cross (the cause as its PN-002 encoding), and the record writer reads the capture area back through `withPanicState`. A panic raised before the installation exists masks interrupts, publishes its cause, resets through firmware and halts, with no capture and no record; a second CPU arriving meanwhile halts.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Callers of a panic (trap handlers, `__stack_chk_fail`, assertion sites) have no object to call it on, so the state has to be one global, and it cannot be allocated. Symbols keep the dependency direction of §36.1: this package depends only on `kcore`, and the platform is resolved by the linker. Before the capture area exists there is nowhere to record registers, but a reset through `tarboot` still counts the failed boot against the slot (PN-011).
         """#)
 

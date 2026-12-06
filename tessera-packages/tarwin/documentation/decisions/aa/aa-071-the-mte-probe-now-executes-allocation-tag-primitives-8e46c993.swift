@@ -8,13 +8,13 @@ enum DecisionAA071TheMteProbeNowExecutesAllocation8E46C993 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The MTE probe now executes allocation-tag primitives through real tagged-memory translations before the context-switch half. It runs EL2 as the EL2&0 host, identity-maps QEMU RAM with the mandatory 16 KiB granule and MAIR attribute 4 (`0xf0`, Normal Tagged), then proves LDG/STG, bulk zero-and-tag data erasure and tagging, and save/restore of the packed 512-byte tag image for every granule of a 16 KiB page. WXN is clear in this probe's identity map because the probe does not perform the production upper-half permission transition; this is harness-only and does not weaken any kernel mapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Allocation-tag instructions do not prove their behavior when the addressed memory is not translated as tagged memory, and hosted tests can otherwise check only Tarwin's packed-tag arithmetic. This probe executes the architectural instructions and memory-type contract on QEMU while still keeping policy out of the architecture primitive. The LDG/STG and packed-image round trip is the exact layout tarwin-mm later relies on for page-tag preservation; a byte-order, granule-count or instruction-selection mistake fails before any integration depends on it.
         """#)
 

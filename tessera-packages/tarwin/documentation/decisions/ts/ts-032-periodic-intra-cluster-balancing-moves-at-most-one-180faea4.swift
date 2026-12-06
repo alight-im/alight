@@ -8,13 +8,13 @@ enum DecisionTS032PeriodicIntraClusterBalancingMovesAt180FAEA4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Periodic intra-cluster balancing moves at most one dispatcher-selected ready thread per invocation, using the same exact migration snapshot, import/ledger preflight and rollback discipline as wake migration. Running threads are not machine-frame migrations, sleeping or suspended threads are not load, and frozen ready threads are skipped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 requires periodic balancing within clusters but does not define the quantum of work or which thread moves. One snapshot per period bounds lock hold time and avoids inventing batch migration semantics; reusing the dispatcher order migrates the thread that would run first rather than an arbitrary queue occupant.
         """#)
 

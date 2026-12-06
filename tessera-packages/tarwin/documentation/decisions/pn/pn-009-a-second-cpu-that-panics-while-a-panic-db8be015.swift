@@ -8,13 +8,13 @@ enum DecisionPN009ASecondCpuThatPanicsWhileDB8BE015 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A second CPU that panics while a panic is in progress captures itself, counts as stopped and halts; the record carries the first cause.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Two CPUs often fail from one corruption. The first failure is the root; one owner keeps the sequence single-threaded.
         """#)
 

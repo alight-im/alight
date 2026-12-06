@@ -8,13 +8,13 @@ enum DecisionNET033TheStreamsAListenerHasPromotedB4765796 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The streams a listener has promoted and nobody has accepted form the worker's accept queue: one arrival-ordered list threaded per listener (`AcceptQueue`), so accept, the listener's readable signal, revocation and close reach a listener's streams without visiting any other listener's. The backlog given to `listen` bounds that queue as well as the half-open records: a completing ACK that would exceed it is ignored and its half-open record kept, so the client's retransmission completes once an accept makes room. Destroying a listening endpoint resets every stream still in its queue (one RST each; a multipath stream's session and subflows end with it) and removes them; accepted streams are unaffected.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §21.2 names listen and accept but not the queue between them. Unbounded, a peer completing handshakes faster than the application accepts grows kernel memory without limit; holding the handshake instead of resetting lets a slow accepter recover (the behavior of Linux with `tcp_abort_on_overflow` off). A stream nobody can ever accept must not outlive its listener: its peer would otherwise send into a connection no endpoint names.
         """#)
 

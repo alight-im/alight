@@ -8,13 +8,13 @@ enum DecisionBO128KernelHeapEstablishmentRequiresTheBootBBA64EAC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel heap establishment requires the boot seed's exact-once ownership transfer, not merely boot-entropy admission. `EarlyBootComposition.establishHeap` refuses with exact `bootSeedNotTaken` evidence after `bootEntropyNotAdmitted` and before the IM-044 ordering transition while the composition still owns the seed; successful `takeBootEntropySeed` erases the composition copy, cannot repeat and makes consumption before heap establishment the required order.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The allocator-range base and length are caller-supplied evidence of a draw the boot composition did not perform. While the composition retains the seed there is no possible chain by which kernel randomness consumed that seed through the composition, so admission alone cannot authorise the draw; requiring the exact-once handout binds the heap layout to the randomness owner without retaining a second persistent copy of the machine secret. Tests: `EarlyBootCompositionTests`.
         """#)
 

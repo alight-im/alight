@@ -8,13 +8,13 @@ enum DecisionEX006ResourceHandlesCarryOnlyTransferInspect0008F76D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Resource handles carry only `Transfer | Inspect`; their authority is a boot-created singleton-kind registry sealed after resource creation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 9.4 states singleton intent and tessera.init transfer but not a right mask or registration representation. This is the least-privilege mask that still permits the required one-way transfer, and object-identity registration avoids authority from forgeable user integers.
         """#)
 

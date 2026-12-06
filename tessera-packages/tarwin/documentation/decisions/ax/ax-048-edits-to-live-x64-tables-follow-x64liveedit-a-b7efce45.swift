@@ -8,13 +8,13 @@ enum DecisionAX048EditsToLiveX64TablesFollowB7EFCE45 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Edits to live x64 tables follow `x64LiveEdit`: a not-present entry is stored directly (the CPU caches no not-present entry); a leaf whose frame, global bit, cache type and size are unchanged is stored and then invalidated; removing an entry is store then invalidate; any other change (another frame, leaf to table, table to anything) is break-before-make: store not-present, invalidate, store the new entry. Removing or replacing a table invalidates every 4 KiB page beneath it without the final-translation-only restriction so paging-structure caches go too. An invalidation of more than 512 pages becomes a flush of the address space, or of everything when the entry was global. `X64LiveEditSequence` yields the steps in order.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13 requires live table edits and section 18.3 names the invalidation instructions, but x64 has no architectural break-before-make rule to cite. Two CPUs holding different frames for one address, or a stale paging-structure cache entry pointing into a freed table, are the failures; these orders exclude both. 512 is one table's worth of entries, past which one flush costs less than the loop.
         """#)
 

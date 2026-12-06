@@ -8,13 +8,13 @@ enum DecisionMM142LargeObjectSlotsCarryIntrusiveExact4D6969E5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Large-object slots carry intrusive exact-match hash chains for reusable type/layout keys and active payload displacements, with bucket heads stored in the fixed slot records themselves. Never-used slots and non-MTE quarantine members are intrusive lists; quarantine batching and completion walk only members of that batch, and a slot joins the reuse index only when it becomes legally reusable.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.2/§14.4 require type-isolated individually guarded large allocations, while Tarwin's performance rule forbids allocation, ownership validation or quarantine work proportional to unrelated large objects. §8.2 forbids implicit allocation, so the index nodes and bucket storage must live in the fixed caller-owned metadata rather than a side table. Exact keys preserve type isolation; hash collisions are inspected but unrelated slots are never scanned wholesale.
         """#)
 

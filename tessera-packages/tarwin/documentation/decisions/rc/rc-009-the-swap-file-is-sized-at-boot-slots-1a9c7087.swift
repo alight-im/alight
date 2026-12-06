@@ -8,13 +8,13 @@ enum DecisionRC009TheSwapFileIsSizedAt1A9C7087 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The swap file is sized at boot: slots for one compressed frame per two pages of RAM initially, one per page as the ceiling; machines under 16 pages get one per page from the start (`swapFileSizing`). The file grows when free slots fall below one eighth of the total, doubling, never past the ceiling (`swapGrowthTarget`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compressed memory exists because RAM does not suffice, so a machine under real pressure needs slot space on the order of its memory. Compressed frames average well under half a page, so the pool of a machine wholly converted to cold memory fits the initial file; the ceiling admits the ratios where it does not. Growing below an eighth of slack means write-out never stalls mid-pass waiting for the TRFS pager to extend the file.
         """#)
 

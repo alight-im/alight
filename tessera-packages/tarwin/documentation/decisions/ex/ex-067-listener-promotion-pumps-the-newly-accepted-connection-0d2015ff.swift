@@ -8,13 +8,13 @@ enum DecisionEX067ListenerPromotionPumpsTheNewlyAccepted0D2015FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Listener promotion pumps the newly accepted connection after session adoption and accept notification. An ACK rejected by the egress queue retains its obligation and arms an immediate retry deadline; successful piggybacked output clears that retry.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The final handshake ACK can carry the first data mapping or MP_JOIN proof. Its Data ACK or join confirmation must not wait for an unrelated timer or a retransmission, and a full egress queue must not strand the response.
         """#)
 

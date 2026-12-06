@@ -8,13 +8,13 @@ enum DecisionMM114MemoryTranslationRevocationIsAPerA9B6377E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory translation revocation is a per-context composition object that validates exact page extents, targets only CPUs whose scheduler snapshot names the same ASID/PCID, and forwards one scoped base/size plus the shootdown ticket to architecture-supplied broadcast, local-invalidation and IPI closures. Whole-context revocation uses zero base and size and is required before the context identity is reused; backing reuse waits for shootdown completion rather than operation delivery.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §18.3 requires architecture broadcast invalidation where available and IPIs otherwise, while §13 backing release cannot be ordered behind mere metadata removal. The memory layer must not depend on one ISA or invent instruction encodings, so it centralizes extent validation, context matching and completion evidence while the architecture/platform layer retains exact instructions, barriers and delivery.
         """#)
 

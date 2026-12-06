@@ -8,13 +8,13 @@ enum DecisionPR006ProbeMetadataLivesInACanonical317CAEFF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Probe metadata lives in a canonical `.tarwin.probe` section of the signed native ELF image, not a second executable container. The section is exact little-endian binary `TPMF` version 1: hook, architecture, train (`year`, `month`, `week`), the composition's exact kernel-probe hardening/code-model word, verified worst-case cost and up to 64 fixed map entries. Architecture, train and hardening match the running kernel exactly; reserved bytes are zero and the section has no padding or trailing bytes. The compile-service verifier emits the section only after analysis, and attach rereads map entries from the immutable signed bytes rather than trusting user-supplied hook, cost or map scalars.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27 requires a signed native probe whose declared hook and maps match attachment but does not define where those declarations live. ELF remains the image container under TW-021, while one canonical bounded section makes the signed facts unambiguous and keeps parsing in the no-allocation kernel profile. Exact target/train/hardening equality follows the train-private kernel hook layouts and code model; immutable rereading prevents a writable manifest copy from diverging after authentication.
         """#)
 

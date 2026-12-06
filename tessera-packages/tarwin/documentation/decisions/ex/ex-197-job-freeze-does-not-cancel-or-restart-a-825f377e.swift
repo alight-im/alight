@@ -8,13 +8,13 @@ enum DecisionEX197JobFreezeDoesNotCancelOr825F377E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Job freeze does not cancel or restart a blocking system call: the thread remains parked in the kernel operation, and the freeze gate is applied only when that operation produces its real result and the thread next returns to user. Thread or process termination terminates the park without a user-visible result; explicit cancellation produces exactly `Cancelled` and a deadline exactly `Timeout` in the Kernel subsystem with zero detail.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.1 says freeze stops threads at the next return to user, not that it rewinds kernel operations. Inventing restart or cancellation would make an asynchronous completion possibly observe a call its owner never completed; termination cannot return a result because the thread never resumes.
         """#)
 

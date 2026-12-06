@@ -8,13 +8,13 @@ enum DecisionMM035FileMemoryObjectsAndFileBacked9DA6225C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         File memory objects and file-backed clones may be volatile. A pager lease is volatile reclaimable memory, but releasing it is not content loss because the file cache still owns the data; resident private copies, compressed blocks and swap slots are content loss. Volatile discard and composed reclamation fail closed when a lease exists without the pager unpin closure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.8 applies purgeable memory to objects without restricting file backing, while §13.3 makes file pages cache-owned. The lease release can only drop the memory object's reference, not the file's contents; private modifications have no file backing and therefore determine the survived result.
         """#)
 

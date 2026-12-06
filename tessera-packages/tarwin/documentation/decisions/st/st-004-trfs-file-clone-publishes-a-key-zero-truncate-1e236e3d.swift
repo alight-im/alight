@@ -8,13 +8,13 @@ enum DecisionST004TrfsFileClonePublishesAKey1E236E3D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS file clone publishes a key-zero truncate barrier for the destination, then shares the source's newest live immutable page references and publishes the source length in the same anchor. Mappings newer than earlier barriers survive; older destination mappings never bleed through holes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The v1 format has no per-page whiteout, while its copy-on-write references already provide block sharing. A leading barrier is the narrowest way to make destination contents exactly the source contents without copying data or weakening truncate-barrier ordering.
         """#)
 

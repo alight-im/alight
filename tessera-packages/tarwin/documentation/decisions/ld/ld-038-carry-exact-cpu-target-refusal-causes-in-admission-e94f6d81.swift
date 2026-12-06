@@ -8,13 +8,13 @@ enum DecisionLD038CarryExactCpuTargetRefusalCausesE94F6D81 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Carry exact CPU-target refusal causes in admission results: a required feature absent from independently trusted CPU evidence produces the `TVISA-RT-0004` unsupported-feature cause, and a fixed-width image whose nonzero vscale differs from the process scale produces the `TVISA-RT-0002` incompatible-process-scale cause. Malformed target notes or malformed trusted evidence remain generic invalid results because those runtime causes belong to otherwise conforming image admission. The Boolean target-feature and svec wrappers are preserved for structural composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.2 requires the loader to check CPU features with `TVISA-RT-0004` and the svec mode with `TVISA-RT-0002`. Boolean target admission loses those mandated causes or forces callers to reconstruct them after the fact; carrying them at the comparison boundary keeps malformed evidence distinct from the exact runtime refusal.
         """#)
 

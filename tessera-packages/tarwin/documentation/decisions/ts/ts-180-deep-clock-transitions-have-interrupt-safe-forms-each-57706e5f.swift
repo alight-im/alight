@@ -8,13 +8,13 @@ enum DecisionTS180DeepClockTransitionsHaveInterruptSafe57706E5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Deep clock transitions have interrupt-safe forms. Each `*Interrupts` form masks before the first counter or comparator-hardware access, keeps the mask across clock publication, lane publication refresh, comparator disarm or programming, and restores the exact caller token exactly once after the whole transition, including rejection. This covers direct lane refresh, UTC step, slew and leap-smear transitions, suspend and resume; the unmasked forms remain for callers already holding outer interrupt exclusion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A clock transition is itself a timer-lane mutation because it republishes deadline evidence and reprograms the owning CPU's comparator. Without a package-boundary masked form, a comparator interrupt on that CPU could drain, republish and reprogram the lane between the time-page publication and the transition's own lane repair, after which the transition would resume with stale center and comparator state. Suspend and resume have the same race around comparator disarm and counter-epoch replacement. Masking is the complete same-CPU exclusion for the per-CPU lane; remote CPUs still require their established remote-kick or transition serialization. Tests: `DeepClockTransitionTests` interrupt ordering, refusal and suspend/resume cases.
         """#)
 

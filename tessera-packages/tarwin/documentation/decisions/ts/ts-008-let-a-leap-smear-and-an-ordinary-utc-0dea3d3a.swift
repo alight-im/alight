@@ -8,13 +8,13 @@ enum DecisionTS008LetALeapSmearAndAn0DEA3D3A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Let a leap smear and an ordinary UTC slew share one 500 ppm credit schedule, with five of every 216 credits assigned to the leap during its 24-hour window.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 specifies both rates but not their combination; sharing the budget can only slow corrections, never exceed the limit.
         """#)
 

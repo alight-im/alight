@@ -8,13 +8,13 @@ enum DecisionAR066TheKernelBuildRunsTarwinArch10D3110F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel build runs `tarwin-arch-rv64/tests/check-image-general-registers.sh` on the linked rv64 image: an instruction naming an `f` or `v` register, `fcsr`, `frm`, `fflags`, `vstart`, `vxsat`, `vxrm` or `vcsr`, or a `vset*` instruction fails the build unless its function is listed in `Sources/TarwinArchRv64Asm/floating-point.symbols` (the trap entry and exit, the context switch and the floating-point save and restore), and a listed function the image defines that touches none fails too. An assembler-local label kept in the symbol table belongs to the function before it. `tests/check-kernel-profile.sh` proves both refusals on assembled fixtures. `sstatus.FS` and `sstatus.VS` are not counted: they hold no thread data.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.1 rule 2, as AA-061 and AX-058. Compiled rv64 kernel code is built for `rv64imac`, so it cannot name such a register, but the entry assembly is assembled with F and D and the link is where both meet.
         """#)
 

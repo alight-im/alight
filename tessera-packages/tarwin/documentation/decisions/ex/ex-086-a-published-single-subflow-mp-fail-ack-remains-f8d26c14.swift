@@ -8,13 +8,13 @@ enum DecisionEX086APublishedSingleSubflowMpFailF8D26C14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A published single-subflow MP_FAIL ACK remains live state and retransmits with doubling TCP-RTO backoff capped at 60 seconds until a valid inbound MP_FAIL or subflow teardown ends the exchange. Egress refusal returns it to immediate publication state rather than consuming a network retry. Any valid inbound MP_FAIL is sufficient proof because RFC 8684 requires the receiver of MP_FAIL to answer in the reverse direction and the fallback is connection-wide.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.7 requires the reverse-direction MP_FAIL response during single-subflow fallback but gives no standalone reliability mechanism for the pure-ACK signal. Retransmission preserves that required exchange across loss; backoff prevents a broken path from turning the serialized pump into a tight control loop.
         """#)
 

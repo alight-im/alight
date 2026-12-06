@@ -8,13 +8,13 @@ enum DecisionNET007ConnectiontableIndexesExactTcp4TuplesBAC89C1F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ConnectionTable` indexes exact TCP 4-tuples directly to fixed slots and keeps free slots on a bounded recycling stack. Input demux, insertion and removal are constant-time operations inside the caller-fixed connection capacity; slot generation continues to invalidate stale ids on reuse.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21 requires kernel fast-path transport while the workspace performance rule forbids packet input whose cost grows with unrelated connections. A tuple index is the ordinary demux structure; bounded slot storage preserves the kernel memory cap while making one packet's lookup independent of connection count.
         """#)
 

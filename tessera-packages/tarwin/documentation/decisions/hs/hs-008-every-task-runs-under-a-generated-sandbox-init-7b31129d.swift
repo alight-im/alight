@@ -8,13 +8,13 @@ enum DecisionHS008EveryTaskRunsUnderAGenerated7B31129D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every task runs under a generated `sandbox_init` profile: no file system, no network, no Mach lookups except `tarwind`'s service, no `fork`/`exec`. All authority arrives as handles from `tarwind`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

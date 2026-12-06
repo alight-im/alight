@@ -8,13 +8,13 @@ enum DecisionLT001The31SurfaceIsOneGeneric4FDA3082 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The §31 surface is one generic value, `LibTessera<Gate>`, with one typed method per call of the 135-call index; the gate is the only thing that traps. Calls of up to six words go straight into registers, longer ones through the A.3 argument block, on every instruction set.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §31 makes LibTessera the only code that issues system calls and §10.2 fixes one entry convention. A generic gate keeps the surface free of allocation and dynamic dispatch (safe in Embedded Swift) and lets the same code run against the hardware trap and against the kernel's dispatcher in tests.
         """#)
 

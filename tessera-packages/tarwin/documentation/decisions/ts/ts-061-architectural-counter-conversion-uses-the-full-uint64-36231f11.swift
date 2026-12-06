@@ -8,13 +8,13 @@ enum DecisionTS061ArchitecturalCounterConversionUsesTheFull36231F11 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Architectural-counter conversion uses the full UInt64 nanosecond clock domain. Conversion fails only when the exact nanosecond result or its composition with sleep/UTC state would overflow UInt64; no fixed uptime ceiling is imposed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 defines unbounded time since boot and consumed CPU time but not an artificial several-day representable limit. Splitting whole seconds from the fractional counter remainder preserves exact floor semantics at high frequencies without a widening division primitive, while fail-closed overflow keeps clocks from wrapping.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS171Section129TraceEvidenceIs8148AF61 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.9 trace evidence is checked by fixed per-CPU storage in `PreemptionTraceChecker`: each completion costs constant time, the pass verdict is incremental, ordering is independent per processor, and a budget excess, backwards clock, overlapping same-CPU execution, out-of-order completion or CPU outside the declared machine is corrupt/failing evidence rather than dropped evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.9 requires continuous-integration tracing of preemption-off windows but does not define how a complete run is judged. Rescanning a trace would make validation cost grow with run length; accepting malformed ordering would let a broken tracer hide a violation. Per-CPU ordering is the strongest portable rule because windows on different CPUs may overlap while one processor cannot execute two windows at once. An empty trace is not itself a violation because coverage is a property of the run, while corrupt evidence always fails closed. Tests: `PreemptionTraceCheckerTests`; benchmark: `testRecordingCostIsIndependentOfTraceAndMachineSize`.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX009ByteGranularUserBuffersNeedNoA3001D6D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Byte-granular user buffers need no alignment, and a zero-length buffer performs no access even at address zero.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.3 specifies fault-recoverable user copies but not buffer validation details. Since no byte is accessed for length zero, rejecting its address would add an unspecified failure; nonzero ranges still fail closed.
         """#)
 

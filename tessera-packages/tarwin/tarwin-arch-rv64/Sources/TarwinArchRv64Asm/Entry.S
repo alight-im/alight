@@ -73,9 +73,10 @@
 .equ TARWIN_RV64_FRAME_FCSR, 280
 .equ TARWIN_RV64_FRAME_FROM_USER, 288
 .equ TARWIN_RV64_FRAME_F0, 296
-.equ TARWIN_RV64_FRAME_SIZE, 560
-.equ TARWIN_RV64_FRAME_ALLOC, 560
 .equ TARWIN_RV64_FRAME_USER_SSP, 552
+.equ TARWIN_RV64_FRAME_KERNEL_SSP, 560
+.equ TARWIN_RV64_FRAME_SIZE, 568
+.equ TARWIN_RV64_FRAME_ALLOC, 576
 .equ TARWIN_RV64_FRAME_ALIGN, 16
 
 .equ TARWIN_RV64_PERCPU_EXCEPTION_TOP, 0
@@ -559,7 +560,11 @@ tarwin_rv64_trap_entry:
     sd sp, TARWIN_RV64_PERCPU_ENTRY_SP(tp)
     sd t4, TARWIN_RV64_PERCPU_ENTRY_T4(tp)
     sd t5, TARWIN_RV64_PERCPU_ENTRY_T5(tp)
-    sd zero, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
+    /* A kernel entry keeps the interrupted context's exact SSP before the
+       dispatcher's first call can push another return edge. The per-CPU
+       user-SSP scratch carries it only until the frame exists below. */
+    csrr t5, ssp
+    sd t5, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
     li t6, 0
 2:
     /* t6 is the user flag. Increment the nesting count atomically. */
@@ -627,7 +632,13 @@ tarwin_rv64_trap_entry:
     csrr t5, stval
     sd t5, TARWIN_RV64_FRAME_STVAL(sp)
     ld t5, TARWIN_RV64_PERCPU_ENTRY_USER_SSP(tp)
+    beqz t6, 90f
     sd t5, TARWIN_RV64_FRAME_USER_SSP(sp)
+    sd zero, TARWIN_RV64_FRAME_KERNEL_SSP(sp)
+    j 91f
+90: sd zero, TARWIN_RV64_FRAME_USER_SSP(sp)
+    sd t5, TARWIN_RV64_FRAME_KERNEL_SSP(sp)
+91:
     /* The frame above preserves the interrupted sstatus before the kernel
        touches it. Supervisor trap and switch code must be able to save the
        mandatory ordinary FP/vector state even if a malformed frame or a

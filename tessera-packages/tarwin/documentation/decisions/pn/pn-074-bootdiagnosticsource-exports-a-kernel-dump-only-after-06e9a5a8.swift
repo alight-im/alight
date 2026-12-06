@@ -8,13 +8,13 @@ enum DecisionPN074BootdiagnosticsourceExportsAKernelDumpOnly06E9A5A8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BootDiagnosticSource` exports a kernel dump only after `validateKernelDumpEvidence` proves the committed header, extent table and every payload byte whole, and exports exactly the committed image length rather than the byte count of the partition-like `DiagnosticBytes` source. Corrupt, torn or unreadable dumps are absent evidence and reads stop at the validated image end.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         OB-128 made host inspection exact, but recovery export still trusted `kernelDump.byteCount()` as artifact size: a partial dump, altered payload or trailing partition blocks could be archived as boot-failure evidence. Applying the format owner's streaming proof at the recovery boundary gives the exported artifact the same evidence rule as the panic record without requiring allocation in the recovery kernel.
         """#)
 

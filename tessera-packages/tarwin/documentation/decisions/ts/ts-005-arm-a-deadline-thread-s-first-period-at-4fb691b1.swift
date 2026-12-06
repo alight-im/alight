@@ -8,13 +8,13 @@ enum DecisionTS005ArmADeadlineThreadSFirst4FB691B1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Arm a deadline thread's first period at its first wake and advance later periods from that release anchor. Exhausted budget uses interactive precedence while keeping the deadline reservation accounting.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 does not name the first release event; periodic anchoring avoids drift and the demotion must not erase admission accounting.
         """#)
 

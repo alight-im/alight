@@ -8,19 +8,19 @@ enum DecisionIM030AStagedBootTarwinImageStage37606DC9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A staged boot (`tarwin-image-stage --device-tree`, used by `boot-check.sh` on aarch64 and rv64) hands the kernel the emulator's own device tree, taken with QEMU's `dumpdtb`, as a boot-information page range; the tool keeps the tree's stated size, not the file's.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The scheduler stage reads the counter rate and interrupt controller from firmware's description (§6.4); a staged boot has no firmware to supply it, and a tree written by hand would describe a machine that may not be the one running.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A fixed tree in the tool (rejected: constants standing in for the machine).
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPR015ProbeMapObjectCreationUsesOneD355BF8C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Probe-map object creation uses one canonical `ProbeMapBackingPlan` for copies, entry count and exact pinned byte extent. The plan is validated before allocation or clearing callbacks; array, per-CPU-array, hash-table and ring owners require exactly that extent.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.2 requires probe maps to be kernel objects with fixed capacities but does not define where their storage size is calculated. Recomputing it independently in object creation, attachment accounting and each backing owner can disagree or overflow at the 2^24-entry/4,096-CPU limits. A single division-first validated plan makes the fixed object extent exact while performing no storage side effect for an invalid shape, CPU count or quota.
         """#)
 

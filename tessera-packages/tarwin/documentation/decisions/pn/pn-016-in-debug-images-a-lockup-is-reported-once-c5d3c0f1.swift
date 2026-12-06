@@ -8,13 +8,13 @@ enum DecisionPN016InDebugImagesALockupIsC5D3C0F1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         In debug images a lockup is reported once per stall (with the same cause a release image would panic with) and the kernel keeps running.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.2: "Both panic in release images." Debug images run under debuggers and heavy instrumentation where long stalls are expected; resetting them would destroy the session being debugged.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP017ContinuousRingPollingIsAKernelE0060DC9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Continuous ring polling is a kernel-internal `PortObject.pollRing` turn over the live port object and ring-owner process, not a `Port.enter` call and not a handle-authorized operation. Composition invokes it only after the Power resource's policy has granted the owner a dedicated polling CPU. The turn uses an infinite deadline, never enrolls or parks a waiter, and reports `.wouldSleep` as ring idleness; a closed port, ownership mismatch and a missing ring remain InvalidHandle, AccessDenied and Unsupported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.5 requires continuous consumption for dedicated polling CPUs but does not define the boundary between that power/scheduler policy and IPC. Polling through the syscall path would wrongly require a user handle and could sleep; polling through the object reference preserves the ring owner's process authority for submitted handle operations while leaving admission to the Power-policy composer.
         """#)
 

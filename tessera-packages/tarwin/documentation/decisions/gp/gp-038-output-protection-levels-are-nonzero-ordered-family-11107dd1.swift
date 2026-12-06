@@ -8,13 +8,13 @@ enum DecisionGP038OutputProtectionLevelsAreNonzeroOrdered11107DD1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Output protection levels are nonzero ordered family-neutral integers per connector; any report weaker than the previous one advances a per-connector protection generation, and a protected presentation proof is valid only for the generation it was admitted under, even after the link renegotiates the same level. Link changes are read once and fold; a downgrade among folded changes is kept.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md section 24 requires downgrade to fail or blank protected presentation and to be reported, but does not say what happens to a frame admitted before a downgrade that is latched after a renegotiation. Failing it is the only answer that never shows content over a negotiation that was not the one checked.
         """#)
 

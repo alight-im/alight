@@ -8,13 +8,13 @@ enum DecisionTS052ExtendedVectorLazinessIsAPerD55F00CA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Extended-vector laziness is a per-thread use mask for SVE/SME/AMX: first use enables once, used units remain in the switch mask for the thread lifetime, and never-used units cost no save. The kernel-FP bracket itself remains architecture-owned, with SchedulerHeart forwarding only the live thread identity so nesting state cannot diverge.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §12.10 requires lazy extended-unit behavior but does not define a portable representation. A use mask is the smallest fact architecture implementations must preserve across switch and migration; putting nesting depth in the scheduler would duplicate the per-CPU architectural truth and break under interrupted or nested kernel execution.
         """#)
 

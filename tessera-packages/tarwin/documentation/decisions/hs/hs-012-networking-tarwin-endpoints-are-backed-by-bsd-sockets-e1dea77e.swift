@@ -8,13 +8,13 @@ enum DecisionHS012NetworkingTarwinEndpointsAreBackedByE1DEA77E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Networking: Tarwin endpoints are backed by BSD sockets opened by `tarwind`, one per endpoint. Packet filtering and per-app rules run in `tarwind` before the socket call. No vmnet.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

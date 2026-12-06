@@ -8,13 +8,13 @@ enum DecisionBO074AKernelChecksTheMeasuredBoot2C84E396 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A kernel checks the measured-boot event log it is handed against the boot set it is handed: `eventLogRecordsBootSet` accepts a log only when it walks to its end and holds exactly one "Tarwin boot set" event, on PCR 8 and extended, whose SHA-256 digest is that of the boot set bytes in memory, followed by exactly one "Tarwin boot configuration" event on PCR 9. The boot-test kernel of the QEMU boot runs fails the boot when it does not hold. The configuration digest is not compared, because the block does not carry the configuration bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.4 has tarboot measure the boot set into PCR 8 and its configuration into PCR 9, and section 6.6 hands the kernel the event log; nothing on a machine tied the two together, so a loader that measured other bytes than the ones it started would have passed every run. The check reads no TPM, so it shows the log is about this boot set, not that the registers match the log.
         """#)
 

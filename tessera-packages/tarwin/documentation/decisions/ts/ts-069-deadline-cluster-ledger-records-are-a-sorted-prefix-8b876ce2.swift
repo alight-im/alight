@@ -8,13 +8,13 @@ enum DecisionTS069DeadlineClusterLedgerRecordsAreA8B876CE2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Deadline-cluster ledger records are a sorted prefix in caller-owned storage. Platform cluster insertion uses binary search plus a one-time shift; admission, replacement, release and migration lookup are binary and never scan unrelated clusters.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 requires cluster admission accounting but does not specify its index. Scheduler operations run on wake, creation and migration paths, so Tarwin's performance rule forbids making each one proportional to the number of clusters in the machine. Shifting is confined to rare topology enumeration, while the hot operations reuse storage the platform already pins.
         """#)
 

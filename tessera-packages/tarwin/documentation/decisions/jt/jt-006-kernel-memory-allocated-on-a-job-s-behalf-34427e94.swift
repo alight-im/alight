@@ -8,13 +8,13 @@ enum DecisionJT006KernelMemoryAllocatedOnAJob34427E94 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel memory allocated on a job's behalf — the objects it owns and the fixed storage their handles and registries occupy — is charged through `JobTree.chargeKernelMemory` as a per-job counter aggregated over the ancestry exactly like process footprint, consuming the same memory ceiling. Charging is atomic over the whole ancestor chain in overflow-free comparison form, refused for zero sizes and in killed subtrees; uncharging is the exact destruction-edge reversal and never depends on job state, so a killed or emptied job's objects still release their charges. Job removal is refused while any charge or footprint stands, and JobInfo `residentBytes` reports footprint plus charged kernel memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §9.1 makes the header's owning job exist "for accounting" and §13.13 counts kernel memory in the footprint a job is limited on, but the tree accounted only process memory reported by the memory manager. Charging object memory to processes instead would tie kernel-object lifetime to the creating process even though objects outlive it through handles held elsewhere; charging the owning job matches object lifetime exactly. The shared-ceiling check inside `resizeFootprint` keeps the total exact rather than letting either consumer treat the limit as its own. Tests: `JobTreeTests.testKernelMemoryChargesConsumeTheSameCeilingAsFootprintAtomically`, `testKernelMemoryOutlivesKillAndGatesJobRemovalExactly`, `testKernelMemoryChargingIsExactAtTheIntegerEdgeAndInJobInfo`.
         """#)
 

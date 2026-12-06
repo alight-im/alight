@@ -8,13 +8,13 @@ enum DecisionMM068KernelEntitlementBit8IsTessera4F58E026 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel entitlement bit 8 is `tessera.driver`, matching the §25.4 authority index with bit zero as the first valid entitlement. `Memory.create(Contiguous)` and `Memory.setCachePolicy` require exactly that bit after executable/job intersection; any other nonzero entitlement mask is NotEntitled. The valid kernel mask is therefore bits 0...8 plus the upper Ember policy bits.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera names `tessera.driver` but no kernel bit assignment. The existing kernel entitlement authorities already occupy indexes 0 through 7, so index 8 is the next exact authority; testing any nonzero mask would let unrelated network or scheduling authority create DMA memory and change cache attributes.
         """#)
 

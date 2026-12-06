@@ -8,13 +8,13 @@ enum DecisionPD061TheUsbdeviceEndpointOnAUsbF1BBE982 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `UsbDevice` endpoint on a USB interface node reaches the whole function that interface leads, not the one interface: the range of an Interface Association Descriptor whose first interface it is, and the subordinate interfaces its CDC Union descriptor names (`usbFunctionInterfaces`, `drivers/usb/Sources/UsbHost/Functions.swift`), limited to interfaces the configuration has. An interface that another one leads still has its own node, with a scope of itself.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit 10.2 publishes one node per interface and says nothing of functions that span several. A communication function's driver binds to the control interface and its frames travel the data interface, so a scope of one interface left the generic network class driver (PD-057) unable to run from the node it matches.
         """#)
 

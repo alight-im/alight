@@ -8,13 +8,13 @@ enum DecisionAX020X64GateSyscallEntryAndTss66CC8E42 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 gate, SYSCALL-entry and TSS-stack validation carries the active paging mode: LA57 accepts the full canonical upper half beginning at `0xff00000000000000`, while the four-level default keeps the `0xffff800000000000` boundary. Low canonical and noncanonical holes remain invalid in both modes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.1 makes LA57 optional hardware support and defines the kernel range as the architecture's upper half. Encoding the four-level boundary in serializers made valid LA57 kernel addresses unusable and would have split security validation from the same mode-aware rule already used by page-table construction.
         """#)
 

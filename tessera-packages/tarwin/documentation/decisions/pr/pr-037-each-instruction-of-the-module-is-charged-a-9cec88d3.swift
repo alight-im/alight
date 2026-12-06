@@ -8,13 +8,13 @@ enum DecisionPR037EachInstructionOfTheModuleIs9CEC88D3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each instruction of the module is charged a fixed conservative number of native instructions (five per operand for materialisation and spills, plus a per-kind base; 64 per function entered; 48 for a bit-manipulation or overflow intrinsic), encoded as exact terms so the existing cost algebra adds them. The bound is checked against the back end's real output for a loop-free filter on each architecture, and the runtime instruction meter stays the enforcement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.2 budgets native instructions, but instruction selection differs per architecture and the verifier must not depend on a back end. An over-count only rejects probes near the limit; an under-count would let the meter, not the verifier, stop a probe.
         """#)
 

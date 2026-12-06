@@ -8,13 +8,13 @@ enum DecisionPR003DirectProbeLoadsAndStoresAreCAB5D49A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Direct probe loads and stores are accepted only in array and per-CPU-array maps, with an exclusive element-index bound and byte range proved by the compiler. Hash tables and rings are reachable only through their fixed helpers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Direct writes could corrupt open-addressing tombstones or ring cursors. Arrays have no invariant beyond bounds, so proven direct access preserves the fast path.
         """#)
 

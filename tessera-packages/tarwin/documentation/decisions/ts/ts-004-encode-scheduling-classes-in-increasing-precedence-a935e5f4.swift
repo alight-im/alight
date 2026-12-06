@@ -8,13 +8,13 @@ enum DecisionTS004EncodeSchedulingClassesInIncreasingPrecedenceA935E5F4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Encode scheduling classes in increasing precedence (`Background` through `Deadline`); relative priorities −16…15 map monotonically to EEVDF weights 1…32 with base weight 17. Bootstrap deadline admission treats its one CPU as a one-core cluster.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12 gives ordering and bounds but no numeric encoding; the bootstrap CPU has no SMP cluster map yet.
         """#)
 

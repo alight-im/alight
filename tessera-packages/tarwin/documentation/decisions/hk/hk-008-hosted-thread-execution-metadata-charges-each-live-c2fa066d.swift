@@ -8,13 +8,13 @@ enum DecisionHK008HostedThreadExecutionMetadataChargesEachC2FA066D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted thread execution metadata charges each live registered `ThreadExecution` allocation to the process executing that thread, not to the family of movable thread handles. Handles may move across processes or outlive termination for inspection, but they neither move machine execution nor keep that execution state owned by another process; when the executing process leaves the live process table the charge becomes external rather than transferring to observers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 requires kernel memory charged to processes but does not divide object payloads from handle metadata. Thread execution state is unlike memory objects or channel endpoints: its useful lifetime is controlled by the executing process even when observer handles cross process boundaries. Direct executing-process ownership is therefore the narrowest rule that charges memory whose death is actually tied to that process, while HK-006 handle reachability remains correct for the object header itself.
         """#)
 

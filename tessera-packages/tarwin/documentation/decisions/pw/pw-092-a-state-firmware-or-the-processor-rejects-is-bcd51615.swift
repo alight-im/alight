@@ -8,13 +8,13 @@ enum DecisionPW092AStateFirmwareOrTheProcessorBCD51615 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A state firmware or the processor rejects is withdrawn for that CPU (`IdleStateWithdrawals`, one atomic 64-bit mask per CPU, so at most 64 states per CPU) until `reinstate(cpu:)`; `withdrawUnenterable` does the same at boot for every state the port does not admit. A request for a withdrawn state enters the deepest state at or below it that is left, and `schedulerStates(cpu:capabilities:withdrawals:into:)` hands the governor the table with withdrawn states unselectable at their own indices. A refusal withdraws nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Firmware tables describe states firmware then turns down (a `power_state` in the other PSCI layout, an MWAIT hint CPUID does not report); asking again on every idle pass costs a firmware call each time for the same answer. Indices stay stable because residency and the scheduler's statistics are per index. A refusal is about the moment (interrupts on, a pending wake), not the state.
         """#)
 

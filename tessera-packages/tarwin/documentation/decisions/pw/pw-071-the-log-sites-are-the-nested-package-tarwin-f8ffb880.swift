@@ -8,13 +8,13 @@ enum DecisionPW071TheLogSitesAreTheNestedF8FFB880 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The log sites are the nested package `tarwin-power/log`, which depends on `tarwin-power` and `tarwin-trace` and so, by TW-024, sits at layer 5; no package of a lower layer may depend on it. `tarwin-power` itself names `tarwin-trace` in test targets only. `log/check-profile.sh` compiles it as allocation-free Embedded Swift for the three targets.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §36.1 puts `tarwin-power` at layer 4 and `tarwin-trace` at layer 5 and forbids a dependency on a higher layer; the kernel log type lives in `tarwin-trace`. The composition that links the kernel image is above every layer and gives the power paths their log.
         """#)
 

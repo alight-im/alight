@@ -8,13 +8,13 @@ enum DecisionOB071TheStubSSerialTransportIs3CA6103E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The stub's serial transport is `PolledSerial16550`: a 16550-compatible port found by its scratch register, interrupts off, 8N1 at the divisor the composition gives, FIFOs on, polled for a received byte and for room to send, with every wait bounded by the composition. Register access is the composition's (`DebugSerialRegisters`): port I/O, memory-mapped, or a PCI function's I/O BAR.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 names "a serial line"; with every processor stopped and interrupts off, only a polled driver can serve it. The 16550 is the serial port of the x64 platform, of QEMU's machines and of PCI serial cards; other UARTs are further conformances of the same protocol.
         """#)
 

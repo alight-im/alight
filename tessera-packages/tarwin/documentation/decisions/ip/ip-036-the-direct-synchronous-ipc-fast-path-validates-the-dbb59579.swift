@@ -8,13 +8,13 @@ enum DecisionIP036TheDirectSynchronousIpcFastPathDBB59579 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The direct synchronous IPC fast path validates the service wire transaction before donation or reply delivery: a request must be at least the 24-byte v1 header, carry the submitted nonzero transaction, and have RESPONSE/ERROR/EVENT clear; a reply must carry the same transaction, RESPONSE set and EVENT clear. ERROR remains valid on replies. Oversized but otherwise valid service messages still fall back to the channel path rather than being rejected as malformed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera section 10.2 defines the service wire header and transaction matching, while Tarwin section 16.4 defines the kernel fast path but not which layer enforces their relationship. Enforcing the transaction/routing bits at the direct-switch boundary prevents a malformed or cross-transaction message from occupying a donated scheduling context, while leaving size selection to the existing inline/channel split preserves large-service-message semantics.
         """#)
 

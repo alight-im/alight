@@ -8,13 +8,13 @@ enum DecisionLD040EnforceImageWireNotePlacementFor0CBFFD55 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Enforce IMAGE-WIRE note placement for notes 1 and 2: each complete note record must begin after the end of every PT_LOAD file extent rounded up to the target page size, placing it in non-loaded file pages. Note 1 is enforced before signing as well as in signed images; note 2 is enforced whenever present.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE requires notes 1 and 2 to be outside all page-rounded load file ranges so executable file pages and proof-tree bytes remain canonical. A note header or owner field inside a rounded load page violates the placement even when its descriptor starts later, so the complete note record is the validation unit.
         """#)
 

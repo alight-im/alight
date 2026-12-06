@@ -8,13 +8,13 @@ enum DecisionDV008ARegistryqueryMatchesANodeWhenD006E0A3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A `RegistryQuery` matches a node when the node offers every listed family (all-of), holds every listed property with an equal value, and is in one of the listed states (any-of); an empty list in any position is unconstrained.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §5.4 gives the query shape without set semantics. All-of families and properties is the only reading under which a query can name a device capability precisely, while any-of states matches the filtering use of a state list.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionBO016TarwinSBootTimeRecoveryKey8AF18D2A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin's boot-time recovery key combination is Ctrl-R. tarboot polls already queued UEFI console input without waiting, consuming at most eight strokes, treats Unicode control character 0x12 as that combination independent of the scan code, and never opens a shell or boot menu. Missing keyboard input is simply the absence of a recovery request.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.2 requires a key combination to select recovery but does not name one. UEFI simple input reports Ctrl-modified letters as control characters and does not expose reliable modifier state, while a blocking or unbounded keyboard wait would tax every normal boot. The eight-stroke bound covers the small firmware queues relevant at boot without letting malformed or continuously refilled input trap the loader in firmware.
         """#)
 

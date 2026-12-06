@@ -8,19 +8,19 @@ enum DecisionNET085APumpSLastRenderedTransport1C3793EC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A pump's last rendered transport state of each live connection is `TcpStateTable` (`tarwin-net/Sources/TarwinNet/TcpStates.swift`, compiled by `check-kernel-profile.sh`): the connection key admitted through the shared `WordMap` owns one value word holding the stable storage spelling of `TcpState`. Upsert has exactly the dictionary-store semantics the pump's transition index needs, removal is explicit when the connection leaves the connection table, storage is validated on formatting and attachment, and `move(into:)` carries every key and state into larger owner storage. `TcpState` itself moved out of `TcpConnection.swift` so the value and table compile in the kernel profile while the unconverted connection keeps its state machine. `TcpStateMap` in `LegacyArrayForms.swift` is the hosted owner sized exactly once to the pump's connection-table capacity: overflow is a connection-accounting bug, never growth. `tests/TarwinNetTests/TcpStateTable.swift` checks the table against a dictionary through churn, replacement, movement and storage validation, and measures snapshot cost among 64 and 131072 connections.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.2 renders endpoint state transitions to waiters and completions, while the kernel profile (AC-008, NET-036) allows no dictionary. `NetPump` keyed the snapshots in a Swift dictionary, so every transition comparison depended on hosted allocation and hashing outside the owner's memory. Exact connection-table capacity suffices because only live connections have snapshots and the connection table already bounds them.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep the dictionary (not expressible in the profile). Grow the hosted table independently of the connection table (a second failure policy and no meaning for a state without a connection). Scan all states for transitions (cost grows with unrelated connections). Store the enum by tag-and-payload layout rather than explicit words (an implementation detail rather than a stable owner-storage spelling).
         """#)
 

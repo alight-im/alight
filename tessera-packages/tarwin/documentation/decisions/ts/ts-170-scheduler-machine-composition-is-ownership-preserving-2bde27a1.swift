@@ -8,13 +8,13 @@ enum DecisionTS170SchedulerMachineCompositionIsOwnershipPreserving2BDE27A1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Scheduler machine composition is ownership-preserving: `SchedulerHeart`, the SMP topology/coordinator, every architecture-machine adapter and the lazy-vector adapter accept `SchedulerMachine & ~Copyable`, and adapters that own machine state are themselves noncopyable. A machine value is consumed at composition rather than copied.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.3, 12.5 and 12.10 give the architecture machine exact frame, budget, donation and floating-point state transitions but do not choose Swift ownership for the boundary. Copying a machine or an accounting adapter could duplicate the ownership of a live frame, CPU-time run or lazy-vector release even when the underlying type is a handle today. Noncopyable composition makes duplication unrepresentable while still admitting copyable test and hosted machines. Tests: the scheduler package's composition tests now compile against the noncopyable boundary; behavior is covered by `CPUAccountingMachineTests`, `SchedulerEventTests` and `WorkIntervalAccountingMachineTests`.
         """#)
 

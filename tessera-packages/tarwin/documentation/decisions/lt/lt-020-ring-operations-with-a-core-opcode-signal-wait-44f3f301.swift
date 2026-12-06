@@ -8,13 +8,13 @@ enum DecisionLT020RingOperationsWithACoreOpcode44F3F301 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ring operations with a core opcode (signal wait, timer, channel write, read and call) have typed methods that produce exactly that encoding; File and Endpoint I/O have typed methods over namespace one; any other asynchronous call is submitted by its train number through `SubmissionRing.submit(call:…)`, five operands in the record or four plus an A.3 block. The parameter block of a ring `Channel.call` is `ChannelCallBlock`, owned by the caller until the completion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP-011 fixes the record: a call with a core opcode has only that encoding, and every other asynchronous call is its number with its operands in order without the trailing port and key. One generic entry keeps the writer independent of which calls a kernel backend carries (an uncarried call completes `Unsupported`, IP-014), and typed methods exist where LibTessera already validates arguments before a trap, so the ring path refuses the same inputs.
         """#)
 

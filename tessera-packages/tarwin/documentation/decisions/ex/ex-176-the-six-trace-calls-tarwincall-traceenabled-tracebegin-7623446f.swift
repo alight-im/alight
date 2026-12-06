@@ -8,13 +8,13 @@ enum DecisionEX176TheSixTraceCallsTarwincallTraceenabled7623446F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The six `Trace` calls (`TarwinCall.traceEnabled`, `traceBegin`, `traceEnd`, `traceInstant`, `traceCounter`, `traceFlow`) run over the same context (`TraceCallContext`). They serve a thread that has no ring of its own (LT-037). An event is written, on the CPU the call runs on, to that CPU's ring in the region the trace service maps (`KernelDiagnosticsSpace.traceRegion`, layout in `UserTraceRingLayout`): 64 to 65,536 slots of 272 bytes, each the koid of the calling process and thread followed by the 256-byte user trace record of section 28.2, byte for byte what a thread's own ring holds (the tests read every kind back through tarwin-trace's `parseUserTraceRecord`). Unconsumed events are never overwritten: with the ring full, or with a tail the service cannot have reached, the event is counted in the ring's `lost` word. An event a record cannot hold (arguments beyond the room left after category and name, or no name where the record needs one) is counted as lost too, never truncated.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A per-thread ring names its thread by being its ring; a shared ring has to carry the attribution in the slot. The provider has no error path for an enabled event, so what cannot be recorded is counted where the service sees it.
         """#)
 

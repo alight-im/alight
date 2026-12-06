@@ -8,13 +8,13 @@ enum DecisionST053APositionalFileWriteAndA3B930E01 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A positional file write, and a scatter/gather write as one concatenated range, is one transaction: every page blob, mapping record and the length record are appended and published by one anchor (`TrfsVolume.writeRange`). A page the range covers in part is merged with the committed root's bytes of that page. A failure before the anchor publishes nothing of the range.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS.md requires a whole-page write or an EOF fragment to publish blob, mapping and length atomically and does not say how a write of several pages is grouped. One anchor per page costs two flushes per page and can leave a prefix of a write after a power cut; one transaction costs two flushes per write whatever its size (`testARangeWriteFlushesOnceHoweverManyPagesItHolds`) and a cut at every sector write leaves the old file or the whole write (`testAPowerCutAnywhereInARangeWriteLeavesTheOldFileOrTheWholeWrite`). Merging against the committed root is exact because a range names each page once.
         """#)
 

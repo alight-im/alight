@@ -8,13 +8,13 @@ enum DecisionSE002VerifyTheBlake3TreeProofFor6F02456C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Verify the BLAKE3 tree proof for the exact page on every code page-in. A mismatch invalidates the image permanently and terminates the process once; it is not retried or unloaded silently.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Caching an earlier verification cannot prove the page being faulted in, and a bad code page has no safe execution state.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP027SignalregistryEmbedsExactKoidHashChains84C46784 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `SignalRegistry` embeds exact-KOID hash chains, bucket heads and a free list in its fixed object-entry slots. Bucket metadata survives while the payload slot is free, first-use vending pops the free list, and every observer-list release unlinks before pushing the slot back. Object destruction and signal-change lookup therefore inspect only one exact-match chain rather than unrelated registry capacity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object.waitAsync evaluation is on the signal path for channels, events, ports and jobs. The prior registry scanned every object slot on lookup and first use, making completion posting slower as unrelated watched objects accumulated. Boot-unique KOIDs are kernel-controlled rather than attacker-controlled byte strings, so mixed exact-match chains are the smallest fixed-memory index consistent with the no-implicit-allocation rule; per-object observer slots remain unchanged.
         """#)
 

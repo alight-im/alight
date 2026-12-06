@@ -8,13 +8,13 @@ enum DecisionMM032DevicePageRequestsAreServicedThrough43C20F5C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Device page requests are serviced through one `serviceFault` composition on the shared virtual addressing table — binding validation, mapping permission and backing restoration — and the dead duplicate binding implementation in the kernel address space file is removed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.12 requires device faults to be serviced like CPU faults with the same permissions; a lookup-only path would publish device translations to unrestored backing, and two parallel binding implementations invite integrators to pick the wrong one.
         """#)
 

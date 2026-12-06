@@ -8,13 +8,13 @@ enum DecisionLD078ValidateThatFdeInitialLocationReaches7F64AD15 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate that FDE `initial_location` reaches executable code: with an absolute or pc-relative, non-indirect encoding, the decoded location must lie inside an executable PT_LOAD memory extent of the image. Other application bases pass structural validation only.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6.1 requires an unwind entry for every function; an entry whose location cannot name any executable byte of the image covers no function at all. The two forms whose runtime base is fixed by the format are validated; implementation-defined bases are not invented.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSY029ThreadParkingIsOneCoalescedToken9CA015AD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Thread parking is one coalesced token plus one edge wait queue per parked thread. `unpark` publishes the token before entering the wake critical section; admission consumes it inside the same queue gate, so whichever side of the gate comes first either observes the token or observes the sleeper. Timeout/cancellation that wins leaves a concurrently published token for the next park; one that loses consumes the wake token as notification. Duplicate unparks coalesce.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.2 gives wait/wake and Rust's surface maps `park` to it, but neither defines the unpark-before-park and unpark/timeout races. The token-then-gate ordering is the smallest rule that makes loss impossible without a fair lock or a retry loop, and retaining the token after a won timeout is the only interpretation in which a notification is not destroyed by a race it lost at the queue.
         """#)
 

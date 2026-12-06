@@ -8,13 +8,13 @@ enum DecisionVM006TvmmPciHotRemovalHidesTheC66BDA03 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tvmm PCI hot-removal hides the slot from ECAM and BAR decode as soon as removal begins, then quiesces bus mastering, resets the function and releases its backend pins. Cleanup is idempotent and retryable; a failure leaves the function invisible and the slot quarantined, never live again and never reusable, until cleanup completes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.4 requires device hot-plug but PCI removal can race guest access and in-flight DMA. Hiding first prevents new guest use; quarantine prevents backing pages or host resources from gaining a second owner when cleanup cannot be proven complete.
         """#)
 

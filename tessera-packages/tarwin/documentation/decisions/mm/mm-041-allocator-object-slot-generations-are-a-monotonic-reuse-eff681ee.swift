@@ -8,13 +8,13 @@ enum DecisionMM041AllocatorObjectSlotGenerationsAreAEFF681EE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Allocator object-slot generations are a monotonic reuse watermark: clearing metadata preserves the last generation, allocation increments it once, and `.max` retires the slot rather than wrapping. The final strong release validates exact live backing ownership before zeroing the strong count or running the destroy policy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.1 weak references must not resurrect a dead object, but fixed metadata slots are reused. Resetting generation on clear makes the first replacement object generation-identical to the dead one; backing validation before destruction is required for the same half-destruction reason as MM-040.
         """#)
 

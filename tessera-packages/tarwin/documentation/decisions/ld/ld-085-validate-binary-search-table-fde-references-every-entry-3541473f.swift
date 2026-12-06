@@ -8,13 +8,13 @@ enum DecisionLD085ValidateBinarySearchTableFdeReferences3541473F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate binary-search-table FDE references: every entry's second value, decoded under the table encoding with an absolute or pc-relative, non-indirect application, must land exactly on an FDE record start in `.eh_frame`. Other application bases pass structural validation only.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6.1 makes `.eh_frame_hdr` an index of the frame section: an entry pointing anywhere but an FDE start cannot name an unwind entry, so binary search would hand the unwinder meaningless bytes.
         """#)
 

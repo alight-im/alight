@@ -8,13 +8,13 @@ enum DecisionTS115TheX64SchedulingProbeTarwinSchedD76449DF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The x64 scheduling probe (`tarwin-sched/tests/X64SchedulingProbe`) runs the shared scenario on the local APIC in TSC-deadline mode, which QEMU offers only under hardware virtualization, so its time is the host's and not counted in instructions. Its clock is the time-stamp counter less the time KVM reports as stolen from the virtual CPU; the timer compare value adds that time back, and a timer interrupt that arrives before the probe's clock has reached the deadline, because time was stolen after the timer was armed, is armed again and is not delivered to the scenario. The probe does not run on a host that reports no stolen time (exit 77, as without KVM). When the host is itself a virtual machine, time the outer hypervisor takes is invisible to the guest; `run.sh` reads the host's own stolen time around each run and repeats a failed run, at most five in all, only if that counter moved. The counter's rate is the machine's report corroborated against the power-management timer, with the code the x64 deadline probe uses (`tarwin-time/tests/X64CounterRate.swift`). `tarwin-time/tools/X64Timer.swift kernel` prints only the kernel-facing veneer, because the architecture package's entry assembly already defines the `tarwin_local_*` routines.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The scenario bounds wake latency and release jitter at one millisecond and counts timer interrupts exactly. On a busy host a virtual CPU is off the processor for milliseconds at a time; measured against the raw counter, the probe passed one run in six on the eight-core machine the agents share, and what failed was the host, not the scheduler. Stolen time is what a guest is given to tell the two apart (section 23.7). Time taken above the host cannot be told apart by the guest at all, so there a failure is evidence only when the host lost none. The scheduler's decisions are held to the same checks deterministically on aarch64 and rv64; this probe adds the x64 machine boundary under `SchedulerHeart`: the TSC-deadline timer, the x2APIC interrupt path and the context switch.
         """#)
 

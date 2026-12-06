@@ -8,13 +8,13 @@ enum DecisionEX020ChannelSignalMutationsReportThroughA03E5564C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Channel signal mutations report through a notify closure threaded through `send`/`receive`/`close` under the pair lock, exactly like the event and process hooks. The channel providers take the closure from the `ChannelNamespace` boundary rather than inventing it, because the waiter registry is kernel assembly state. Preload and construction pass a no-op: neither end can have waiters before publication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Channels mutate READABLE/WRITABLE/PEER_CLOSED inside the pair lock and the spec makes Object.waitAsync the universal readiness mechanism, so without the hook channel waits could never fire; the closure shape follows the established observer-lock ordering rule.
         """#)
 

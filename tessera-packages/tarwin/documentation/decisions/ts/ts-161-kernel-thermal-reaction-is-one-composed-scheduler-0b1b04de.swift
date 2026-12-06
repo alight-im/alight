@@ -8,13 +8,13 @@ enum DecisionTS161KernelThermalReactionIsOneComposed0B1B04DE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel thermal reaction is one composed scheduler operation: it reads the platform's current thermal ceiling and runs the cluster frequency pass before installing runtime class caps, all inside the scheduler lock. A frequency-hardware refusal arms the ordinary cluster pass for retry but never suppresses the work restrictions; when the platform publishes no operating points, class caps alone enforce the reaction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 26.4 orders frequency limitation before work restriction but does not name the kernel composition boundary. One operation makes the ordering atomic with respect to scheduling, while the existing compact cluster chains keep the cost proportional to the affected cluster rather than the machine or resident-thread population.
         """#)
 

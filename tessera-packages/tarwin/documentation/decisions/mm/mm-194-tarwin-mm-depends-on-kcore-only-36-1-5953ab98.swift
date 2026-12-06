@@ -8,13 +8,13 @@ enum DecisionMM194TarwinMmDependsOnKcoreOnly5953AB98 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-mm` depends on `kcore` only (§36.1, layer 1). The Memory system calls (`MemoryCallContext`, `MemorySyncCalls`) are the nested package `tarwin-mm/calls`, product `TarwinMMCalls`, which depends on `tarwin-mm`, `tarwin-object` and `tarwin-syscall` and so, by TW-024, sits at layer 4, above `tarwin-syscall`; no package of a lower layer may depend on it. `MemoryComposition`, `MemoryFileBacking` and `MemoryCallConstants` stay in `TarwinMM` (`MemoryComposition.swift`): they name no object or call type. The five binding-reservation operations the calls use (`reserveBinding`, `attachReservedObject`, `cancelEmptyReservation`, `publishBinding`, `abandonBinding`) became public for that. `tarwin-mm/calls/check-embedded.sh` compiles `TarwinMM` with `kcore` alone before it, then `TarwinMMCalls`, as allocation-free Embedded Swift for the three targets. A composition that makes the calls imports `TarwinMMCalls` as well as `TarwinMM`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The call provider needs handles, object headers and the call numbers, which are layers 2 and 3, and it was a source file of the layer 1 package: the one dependency on a higher layer in the tree. Moving the provider out, instead of abstracting the object layer behind a protocol inside `tarwin-mm`, keeps one definition of each type and changes no behavior. The composition state stays below because the hosted memory package and the pagers use it without making a call.
         """#)
 

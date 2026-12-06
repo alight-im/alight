@@ -8,13 +8,13 @@ enum DecisionSE076Se074SSeparateHmacDrbg43066DCC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SE-074's separate HMAC-DRBG entropy pool and hosted platform seeding are withdrawn. Tarwin has exactly one kernel random generator: the ChaCha20 `KernelRandom` of `tarwin-security/random`, seeded from the protected 64-byte boot seed and fresh checked hardware entropy, reseeded continuously and tied to trusted virtual-machine generation evidence. Kernel users draw through `KernelRandom` or keyring callbacks; neither `TarwinSecurity` nor `TarwinSecurityService` exposes a second output-producing randomness state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 31 fixes the kernel random mechanism as a ChaCha20 generator seeded from the hardware source and boot seed, while SE-038 and the random package already supply its erasure, reseed, snapshot and user-seeding rules. Keeping the unreferenced SE-074 implementation produced a second machine-randomness contract, and its hosted path bypassed the hardware entropy instruction's bounded collection, continuous health test and generation evidence. Removing the dead implementation before it gains callers preserves one authoritative failure and erasure behaviour; canonical coverage remains `RandomTests`, `RandomCallTests`, `HostedRandomTests` and the hosted boot-entropy evidence.
         """#)
 

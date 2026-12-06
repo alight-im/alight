@@ -8,13 +8,13 @@ enum DecisionEX166KerneltaskcontextProveresourceKindNeedIsThe58115C0E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelTaskContext.proveResource(_:kind:need:)` is the one check a privileged provider makes of a Resource handle (section 9.4): one handle lookup in the read epoch for kind Resource with `need` (default `Inspect`), then the sealed registry's identity comparison; it answers `invalidHandle`, `wrongType`, `accessDenied` or the resource's koid, and holds nothing afterwards. `Process.create`'s `Launch` check and the `Clock` calls use it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The object's identity is the authority (HT rows of tarwin-object); one implementation keeps every resource check the same.
         """#)
 

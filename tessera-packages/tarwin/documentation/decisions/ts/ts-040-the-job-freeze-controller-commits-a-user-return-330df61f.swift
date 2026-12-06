@@ -8,13 +8,13 @@ enum DecisionTS040TheJobFreezeControllerCommitsA330DF61F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The job-freeze controller commits a user-return stop before notifying the scheduler veto, and on thaw releases the scheduler veto before clearing controller visibility. Failure to install or release the veto leaves the controller stopped so retry remains possible.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-031 requires the job-thaw composition alone to clear freeze visibility but does not define the cross-package transaction order. Commit-before-notify prevents user execution without a scheduler veto; release-before-clear prevents a thread from losing both the stop record and the veto while still frozen.
         """#)
 

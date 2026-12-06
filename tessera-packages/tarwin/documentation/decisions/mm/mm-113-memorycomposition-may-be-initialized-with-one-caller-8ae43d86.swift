@@ -8,13 +8,13 @@ enum DecisionMM113MemorycompositionMayBeInitializedWithOne8AE43D86 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MemoryComposition may be initialized with one caller-pinned backing-provider set covering the compressed pool, swap ledger/key and backing store, scratch, match table, and optional file pager. Clone, slice, resize, destroy, commit, read, write, decommit, fault resolution, DMA pin and pressure-reclaim composition operations all dispatch through that same set; absent providers retain fail-closed behavior rather than mixing ownership. The combined decommit path validates compressed and swap references before acquiring exclusive file leases, zeroing shared file pages, and releasing every backing reference exactly once.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Backing representations are substitutable for the same logical page, so operation-specific subsets can leak or double-retire compressed blocks and swap slots or choose a pager-only path that cannot understand private compressed copies. One composition-owned provider set keeps ownership centralized while leaving allocation and the backing store outside the allocator-free object space.
         """#)
 

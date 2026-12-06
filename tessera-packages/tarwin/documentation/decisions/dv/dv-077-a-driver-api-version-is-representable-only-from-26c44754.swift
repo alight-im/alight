@@ -8,13 +8,13 @@ enum DecisionDV077ADriverApiVersionIsRepresentable26C44754 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A Driver API version is representable only from the specification's first version 26.11 onward. The year field is the exact two-digit `YY` component, so constructor and text admission reject 26.1 through 26.10, every earlier year, impossible months and a year component that cannot be written in two digits; there is no compatibility interpretation of a pre-release Driver API version.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md §19.1 says the first Driver API version is 26.11 and §24.1 makes the manifest field exactly `YY.M`, but does not state whether earlier calendar months are representable values that merely have empty catalogs. Treating them as versions would let a package target API behavior that never existed and make the first-version boundary meaningless. The two-digit restriction is the manifest wire form; it is not a prediction about century rollover policy, which the specification does not define.
         """#)
 

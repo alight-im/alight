@@ -8,19 +8,19 @@ enum DecisionIM020TheComposedKernelDefinesTarwinPanicD6205301 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The composed kernel defines `tarwin-panic`'s `tarwin_panic_platform_*` symbols in `tessera/build/tarwin-kernel` (`Panic.swift`, `Arch*.swift`, `TarwinKernelAsm/Platform.S`). The exception dispatch of each architecture panics with the trap frame as context on every disposition it cannot resume, `__stack_chk_fail` enters `tarwin_stack_check_failed`, and a returning kernel thread is an assertion panic. The panic entries are installed in the memory stage, with their storage carved from the metadata extent (IM-017); a fault before that takes `tarwin-panic`'s early path, and a boot refusal still stops the processor.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 30.1 and 28.4 state what a panic does but not which component reaches the machine; `tarwin-panic` leaves that to the composition by link-time symbols. Installing after the memory stage is the first point where pinned storage sized by the processor count exists.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reserving the storage in the image (rejected: its size depends on the processor count); turning every boot refusal into a panic (rejected for now: a refusal before the tables are live cannot reach the panic entries, and one rule for all refusals is clearer than two).
         """#)
 

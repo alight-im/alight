@@ -8,13 +8,13 @@ enum DecisionOB019TheDebugStubAdvertisesQxferFeaturesEE9B4A49 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The debug stub advertises `qXfer:features:read` only when the verified architecture composition supplies the target XML, serves that exact XML in bounded escaped chunks, and handles Z/z breakpoint or watchpoint commands only as atomic composition callbacks while all CPUs are stopped. Unsupported or malformed operations receive the protocol's empty or error reply without changing machine state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 requires a GDB remote stub but leaves register-description discovery and breakpoint semantics unspecified. A generic stub cannot invent a register layout or know an architecture's breakpoint encoding; making both composition-supplied prevents mismatched XML, partial target descriptions or half-installed breakpoints while still speaking the LLDB-compatible protocol.
         """#)
 

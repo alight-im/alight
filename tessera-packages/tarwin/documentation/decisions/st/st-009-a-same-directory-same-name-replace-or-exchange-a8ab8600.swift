@@ -8,13 +8,13 @@ enum DecisionST009ASameDirectorySameNameReplaceA8AB8600 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A same-directory, same-name replace or exchange is an atomic no-op success because the namespace is already in the only possible final state; no-replace still fails because the destination is not absent. An exchange whose two distinct names resolve to one object is invalid. These operations do not publish a synthetic whiteout/entry pair.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS requires an absent destination for no-replace but does not define degenerate same-name replace/exchange. Their postconditions are already satisfied, so succeeding without an anchor write preserves atomicity and avoids a meaningless record pair; no-replace has a contrary normative requirement and cannot succeed. Distinct aliases of one object cannot exchange two inode IDs.
         """#)
 

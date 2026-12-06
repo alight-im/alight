@@ -8,13 +8,13 @@ enum DecisionOH001ObjectDiagnosticNamesUseTwoFixed11CB35FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object diagnostic names use two fixed 64-byte publication buffers selected by one atomic publication word that also carries the exact length and publication generation. A serialized writer fills only the inactive buffer, stores its payload completely, and then publishes the new buffer, size and generation in one atomic edge. A reader snapshots the active buffer, validates the unchanged generation before touching its destination, and retries only when another publication has already completed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object headers are AnyContext and object names are diagnostic evidence, so a reader must never wait behind a writer interrupted in the middle of a seqlock update. The old even/odd seqlock made an in-progress writer part of every reader's progress condition even though the reader needed only the last complete name. Double publication preserves exact whole-name snapshots and fixed storage while making reader progress independent of an interrupted writer; writer serialization remains only to keep concurrent set operations from mixing payload words. Tests: `LifetimeTests.testDiagnosticNameReturnsFullLengthAndTruncatesOnlyTheCopy`, `testConcurrentDiagnosticNameReadersObserveOnlyCompletePublications`.
         """#)
 

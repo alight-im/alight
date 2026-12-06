@@ -8,13 +8,13 @@ enum DecisionTS175TimerMigrationIsExactOwnershipTransfer55614FB4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Timer migration is exact ownership transfer, never cancel-and-rearm. A queue exports the earliest timer only after a same-domain, same-clock-binding, wake-compatible destination with a free generation has accepted that exact record, and import carries the original deadline, already-computed window end, periodic period, cookie and wake-source mark without recomputing slack. Deep lane migration is bounded by caller-provided output storage, emits old-key-to-new-key evidence for owner remapping, republishes both deadline centers, and leaves comparator programming in a mutation-and-replan form.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         CPU offline and scheduler migration must not change time semantics as a side effect of moving ownership. Cancel-and-rearm would lose coalescing width, periodic phase, wake marks and cancellation evidence, while destructive export before acceptance could drop timers on a full or incompatible destination. Bounded key-remap evidence lets fixed-capacity timer objects and scheduler run queues migrate without allocation or hidden scans, and serialized center/comparator repair preserves the established deep timer rule that mutation and reprogramming compose as one operation.
         """#)
 

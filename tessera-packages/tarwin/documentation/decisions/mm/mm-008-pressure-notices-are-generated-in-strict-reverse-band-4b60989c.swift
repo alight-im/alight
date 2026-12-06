@@ -8,13 +8,13 @@ enum DecisionMM008PressureNoticesAreGeneratedInStrict4B60989C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Pressure notices are generated in strict reverse band order (cached through foreground) with the Warning or Critical level carried by the notice; system-critical processes receive none. Jetsam evidence is a fixed caller-owned serial ledger that fails closed when full.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.10 requires lowest-band-first signalling and recorded jetsam events but no delivery or storage representation. Reverse band order is the literal priority order, and bounded caller-owned evidence follows the kernel's no-implicit-allocation rule.
         """#)
 

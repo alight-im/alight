@@ -8,13 +8,13 @@ enum DecisionVM067AVirtioSoundDeviceHasA03A49F0E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A virtio-sound device has a stopped-state record only while every PCM stream remains in its initial idle state. That record carries the four virtqueue positions and bus-master state. Once any stream-control transition has committed, tvmm does not snapshot the device: the host audio service owns the matching stream resource, and the device-local half cannot be carried truthfully without a host-audio state protocol. Event buffers and I/O heads already posted to the device remain represented by their virtqueues and are not host stream state by themselves.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §24.4 requires complete machine snapshots and §24.3 routes virtio-sound through the host audio service, but the specification does not define a snapshot protocol for that service. The exact conservative boundary is therefore the construction state in which the service can own no stream resource; carrying configured or started stream state without the service half would silently change the machine after restore.
         """#)
 

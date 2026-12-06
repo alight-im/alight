@@ -8,13 +8,13 @@ enum DecisionOB013SamplingBackendSelectionIsCentralizedIn0B841940 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sampling backend selection is centralized in `preferredPerformanceSampleBackend`: exactly one statistical extension (Arm SPE, Intel PEBS or AMD IBS) is mandatory when present, otherwise frame-pointer sampling is preferred and shadow-stack-only sampling is the fallback. Inconsistent discovery reporting multiple vendor extensions yields no valid backend.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.3 says the statistical extensions are used where present but does not define precedence or inconsistent hardware discovery. Centralizing selection prevents each call site from silently falling back to frame chains on extension hardware; treating contradictory vendor capabilities as invalid avoids serializing samples under the wrong architecture backend.
         """#)
 

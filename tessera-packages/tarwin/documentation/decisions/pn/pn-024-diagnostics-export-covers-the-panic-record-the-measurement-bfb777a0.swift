@@ -8,13 +8,13 @@ enum DecisionPN024DiagnosticsExportCoversThePanicRecordBFB777A0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Diagnostics export covers the panic record, the measurement log, slot state and the recovery log on every image, and the kernel dump on debug images only. User data is never exported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.3 with §28.4: recovery runs without the user's keys; only state readable without them is diagnostic.
         """#)
 

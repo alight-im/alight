@@ -8,13 +8,13 @@ enum DecisionTJ007TheSwiftqSocketLivesInTheE8EAF746 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The swiftq socket lives in the user runtime or state directory, never the temp directory
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tmp cleaners reap socket files because a socket's mtime does not change as it is used; a reaped socket file silently strands a healthy daemon behind a path no client can connect to. The runtime/state directory is stable, user-owned and not cleaned
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD036DeviceSignedNativeImageAdmissionRequires1B6290D3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Device-signed native-image admission requires note-6 finalization evidence to match independent hashes of the exact TVISA input and `libtirrt` build, in the note's two-BLAKE3-256 order. A well-formed note by itself is not validation evidence; device signatures without matching evidence or this-device provenance are refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.3 accepts device keys only for images finalized by the compile service on this device, and IMAGE-WIRE note 6 exists to bind a finalized image to its exact TVISA input and runtime build. Treating note presence as validation would accept arbitrary device-signed bytes carrying an unrelated finalization claim; the independent hashes and device provenance are necessarily caller-established evidence because they are not derivable from the image.
         """#)
 

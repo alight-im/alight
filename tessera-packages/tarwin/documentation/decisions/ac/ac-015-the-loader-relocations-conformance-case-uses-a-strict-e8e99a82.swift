@@ -8,13 +8,13 @@ enum DecisionAC015TheLoaderRelocationsConformanceCaseUsesE8E99A82 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `loader.relocations` conformance case uses a strict collection-bound `tarwin-loader-relocation-coverage` v1 prefix with exactly one row for each section 7.3 relocation kind. Each row requires a nonempty table. Relative relocations must be reported as `nonempty-relr-decoded-image-base-added`; authenticated relative relocations as `nonempty-type-tag-validated-image-base-added-storage-signed` on aarch64 and `nonempty-type-tag-validated-image-base-added` on x64 and rv64. The architecture-exact population is sealed in the definitions archive; malformed or incomplete structure is not verified and a complete wrong outcome fails.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires every relocation kind but does not define lab accounting. Section 7.3 has exactly two relocation tables, and an empty table cannot demonstrate its kind. The outcome vocabulary is the narrow observable semantics of section 7.2/7.3: RELR decoding plus image-base addition everywhere, type-tag validation everywhere, and storage-form process-key signing only where aarch64 requires it.
         """#)
 

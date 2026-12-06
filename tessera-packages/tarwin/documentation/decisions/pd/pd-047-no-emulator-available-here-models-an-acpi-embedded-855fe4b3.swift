@@ -8,13 +8,13 @@ enum DecisionPD047NoEmulatorAvailableHereModelsAn855FE4B3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No emulator available here models an ACPI embedded controller (QEMU's PC machines have none), so the evidence for `drivers/acpi-ec` is `EmbeddedControllerSimulation`, a register-level model written from the ACPI specification's description of the interface (chapter 12), with an oracle for what a real controller would not tolerate, and firmware compiled by ACPICA's `iasl` run on the platform's interpreter.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The same position as PD-038 and PD-042. The README says nothing has run against hardware.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP029PortoperationCarriesAnOpaqueFixedBackend110CC08E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PortOperation` carries an opaque fixed backend attachment chosen at reservation and preserved whenever the port reconstructs the token. `SignalObservers` stores its observer-slot index there and keeps a doubly linked observer FIFO, so rearm, cancellation and port-close callbacks index the slot directly while still requiring exact token and port equality before removal.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Signal callbacks occur on the packet-consumption, cancellation and close hot paths. Searching the object's observer FIFO made each callback cost more as unrelated waits accumulated. The attachment is only a lookup hint inside kernel-owned fixed storage: the immutable index/serial token remains authoritative, so slot reuse or a stale callback cannot remove a newer observer.
         """#)
 

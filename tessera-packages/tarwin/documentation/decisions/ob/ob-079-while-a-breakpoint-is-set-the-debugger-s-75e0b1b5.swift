@@ -8,13 +8,13 @@ enum DecisionOB079WhileABreakpointIsSetThe75E0B1B5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         While a breakpoint is set, the debugger's memory reads show the kernel's own bytes and its memory writes under a breakpoint change the saved bytes, not the break instruction (`readByte`, `writeByte`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A debugger that read its own break instructions would disassemble them as kernel code, and a write that removed one would silently disarm the breakpoint; GDB's and LLDB's stubs behave this way.
         """#)
 

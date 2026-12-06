@@ -8,13 +8,13 @@ enum DecisionEX014TimeRealtimedetailsTakesOneRegisterWordEBC1479B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Time.realtimeDetails` takes one register word: the user address of the 32-byte output, which must be 8-aligned, in range and writable. `Time.resolution` returns the clock resolution in result0. An unavailable clock is BadState (23), matching `Time.read`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RealtimeDetails is 32 bytes, too large for the two result registers, so it follows the object-info output-pointer pattern. Alignment and in-range validation precede any write.
         """#)
 

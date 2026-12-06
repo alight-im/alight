@@ -8,13 +8,13 @@ enum DecisionTS191CrossCpuDeepTimerLaneMutations2D9EB79C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cross-CPU deep-timer lane mutations use the `AndRemoteNeed` composite forms for one-shot and periodic arming, rearming, cancellation, wake-mark mutation, external-source publication and withdrawal. Each accepted mutation computes `DeepRemoteComparatorNeed` before the lane serialization is dropped; refusal returns no evidence. The publishing CPU kicks the owner only when the evidence requires it: no program plus a concrete future window, an earlier concrete window than the owner's program, an already closed window, conversion or clock failure, or unavailable deadline evidence. Cancellation or withdrawal that leaves an already earlier owner program does not kick because that wake is harmless and replans then.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-188 through TS-190 proved owner-local comparator binding, sleep repair and coalescing on the hosted machine, but the foreign-CPU half still depended on every caller remembering to sample `deepRemoteComparatorNeed` while the same lane serialization was held. Dropping that serialization first lets another mutation make the evidence describe a different center state, while forgetting the kick leaves the owner programmed for a later deadline. The composite forms make the ordering structural without letting the publishing CPU write architectural hardware it does not own. Tests: `DeepRemoteKickTests` mutation/evidence, refusal, cancellation and full-center benchmark cases; hosted machine evidence: `HostedDeepTimerMachineTests.testCrossCPUArmKickRepairsOwnerComparatorAndFiresExactly`.
         """#)
 

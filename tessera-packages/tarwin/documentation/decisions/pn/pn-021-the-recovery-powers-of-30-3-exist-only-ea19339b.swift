@@ -8,13 +8,13 @@ enum DecisionPN021TheRecoveryPowersOf303EA19339B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The recovery powers of §30.3 exist only in a session created by a kernel booted from the recovery boot set (boot information block slot 2).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A normal boot must not be able to erase the device or rewrite slots through these paths.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM145UserAddressSpaceReservationsCarryTheir30C46952 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User address-space reservations carry their own intrusive base-address AVL tree and free list in `UserAddressSpaceIndex`, separate from the mapping tree. Containment and overlap use predecessor/lower-bound proofs; release of a range trims edge nodes, removes covered nodes in ascending order and rekeys at most one partial tail. Dynamic placement skips only reservation extents that actually block the candidate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13 fixed-address reservations are part of every user mapping-placement decision, so scanning all reservation records would make unrelated reservation history a cost of mapping, placement and queries. The records are already non-overlapping ordered extents, making the same fixed AVL representation as mappings exact; caller-owned index storage preserves §8.2's no-implicit-allocation rule.
         """#)
 

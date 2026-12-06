@@ -8,13 +8,13 @@ enum DecisionPN072TheHostedPanicCompositionUsesThe2B44F66C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted panic composition uses the hosted platform's real persistent error store through `TarwinArchHostedTrace`'s `HostedPanicStores`, never a second test firmware model. Every `HostedKernel` boot constructs the kernel-ports composition, whose firmware store is present when the reset domain publishes a usable one; the panic mirror is the same ERST interpreter, device-register mapping, timing and non-volatile store a hosted production kernel uses. Collection in the tests is likewise performed by a newly booted machine on the same reset domain.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The earlier hosted panic fixture implemented its own ERST-like table and registers, so even a correct panic mirror proved only the trace package's interpreter against a parallel model rather than the platform the hosted kernel actually has. Removing the duplicate model makes the section 30 hosted evidence cover the real firmware store boundary end to end: panic mirror, loss of the reserved RAM, next-boot collection, foreign records, full stores and hung firmware.
         """#)
 

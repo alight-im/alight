@@ -8,13 +8,13 @@ enum DecisionGP040RecoveryIndicationIsResetWhenThe9A7B5200 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Recovery indication is `reset` when the driver reports exact reconstruction or the recovery stayed at context scope, and `deviceLost` otherwise; an escalated recovery indicates every context again, and engine or device recovery always ends in a strictly newer epoch that withdraws all contexts of the old one. A context recovery keeps the device epoch.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md sections 15 and 27 require explicit indication before a new epoch accepts work and transparency only when exact, but leave the per-scope epoch rule and the effect of escalation on already-indicated clients open.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAX025TheX64KernelfloatingpointBracketSRegister002B3E16 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The x64 `@KernelFloatingPoint` bracket's register copies use a private 64-byte-aligned standard XSAVE image independent of machine-context and trap-frame images. Save and restore operate only on the eager x87/SSE/AVX mask; optional XSAVE components such as AMX remain separate lazy per-thread state. The assembly primitive performs only alignment checking and the architectural copy: interrupt exclusion, nesting order, lane ownership and restoration before user visibility are scheduler composition obligations.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.10 requires ordinary kernel floating-point use to be bracketed and isolated, while x86 already represents the ordinary vector file in XSAVE form. A standalone image prevents kernel use from corrupting either switch state or the exact user trap frame. Restricting the mask to the eager baseline avoids silently initializing optional state whose cost model and ownership are deliberately lazy; this primitive therefore exposes composition boundaries instead of inventing scheduler policy.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP018CompletionportCancellationUsesTwoIntrusiveHashD32F2896 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `CompletionPort` cancellation uses two intrusive hash indexes embedded in the port slab: pending operations are chained by mixed completion key and by exact `(process, handle-name)` owner. Chains are insertion ordered, operations unlink exactly once when they finish or transition to cancellation, and bucket head/tail metadata survives slot recycling independently of the payload slot stored at the same index.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera cancellation is by key, while handle close/move cancellation is by owner; neither key nor owner is the operation's source object, so the existing per-object completion-order tails cannot find them. Scanning the slab would make cancellation cost rise with unrelated asynchronous work. Fixed intrusive chains preserve bounded memory and exact operation order without allocation.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAR062TheRv64SupervisorShadowStackLeafAFA4CF92 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The rv64 supervisor shadow-stack leaf (`rvSupervisorShadowStackPage`) has accessed and dirty set, like every other kernel leaf (`rvKernelPage`). It was V and W alone, which a hart that updates the bits itself (Svadu with menvcfg.ADUE) accepts and any other hart answers with a store page fault on the first `sspush`; the kernel has no handler that would set the bits on its own shadow stack. Found by `tests/FirmwareIdleProbe`, whose firmware leaves ADUE clear. The user leaf (`rvUserShadowStackPage`) stays without them: user memory is demand-accounted.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 5.2 does not say who sets A and D on kernel mappings; the port publishes kernel leaves complete, and the shadow leaf was the one exception.
         """#)
 

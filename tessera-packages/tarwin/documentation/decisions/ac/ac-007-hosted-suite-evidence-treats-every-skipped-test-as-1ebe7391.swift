@@ -8,13 +8,13 @@ enum DecisionAC007HostedSuiteEvidenceTreatsEverySkipped1EBE7391 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted suite evidence treats every skipped test as not verified, Metal entries require a runtime Metal device rather than merely a macOS SDK, the QEMU matrix discovers `nice` and `sh` through `PATH` and runs each emulator diagnostic under `nice -n 10`, the guest/storage/Metal convenience scripts wrap every emulator diagnostic the same way, the freestanding compile gate invokes every compiler through `nice -n 10`, and the hosted end-to-end check uses filtered `-j 2` SwiftPM invocations under the same priority cap. Hosted and emulator child processes run in their own POSIX process groups, so a timeout terminates shell, compiler, test and emulator descendants together rather than only the direct child. Missing a required tool or device is a not-verified infrastructure result or gate failure, never a pass or an unprioritized run.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A skipped assertion is no evidence for the normative behavior it names, so treating it as a pass would silently weaken section 34. Shared build machines require priority-capped emulator and compiler work; looking up tools through `PATH` preserves portability without hard-coding one machine layout. Process-group termination is required because a timed-out runner must not leave compiler, test or QEMU grandchildren consuming the machine.
         """#)
 

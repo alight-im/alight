@@ -8,13 +8,13 @@ enum DecisionPW009EnergyAccountSlotsCarryAnIntrusive105F833D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Energy account slots carry an intrusive doubly linked list of the CPUs currently charging that process plus counts of active CPU and driver-counter bindings. Sampling walks only the process's own CPU list and closing tests those counts directly.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.5 requires per-process energy accounting but not its indexing. Battery queries and process teardown must stay constant in the number of unrelated CPUs and driver counters as machine capacity grows; fixed inverse indexes preserve that bound without heap allocation or a second ownership table.
         """#)
 

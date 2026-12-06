@@ -8,13 +8,13 @@ enum DecisionTS019CoalescedTimerIrqDeliveryIsDrainedC810BB69 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Coalesced timer IRQ delivery is drained in bounded earliest-deadline batches. A short caller buffer leaves undelivered timers armed for the next batch rather than dropping or prematurely disarming them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.2 requires coalescing but not how one wakeup delivers several timers. Bounded batches preserve fixed-storage kernel behavior; leaving the remainder armed is the only fail-closed outcome when posting capacity runs out.
         """#)
 

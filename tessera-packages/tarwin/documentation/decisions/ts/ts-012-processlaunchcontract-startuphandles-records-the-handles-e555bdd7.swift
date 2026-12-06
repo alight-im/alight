@@ -8,13 +8,13 @@ enum DecisionTS012ProcesslaunchcontractStartuphandlesRecordsTheHandlesE555BDD7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ProcessLaunchContract.startupHandles` records the handles actually conferred by the bootstrap channel's Startup message. A missing or wrong bootstrap channel is invalid, while a missing Startup message confers zero startup handles; the 64-handle channel-message ceiling applies.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.4 states where startup authority travels and that missing authority confers nothing, but not how the launch contract reflects that outcome. Recording only conferred authority prevents the kernel contract from claiming handles the child never received.
         """#)
 

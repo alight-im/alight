@@ -8,13 +8,13 @@ enum DecisionAC019DevelopmentHarnessCatalogsAreFailClosed2A291C80 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Development-harness catalogs are fail-closed population catalogs: the three-ISA QEMU matrix plans the interrupt/timer row on aarch64, x64 and rv64 even while one architecture's freestanding harness is absent, and `tarwin-host-suites --all` includes the three-target freestanding compile gate as a script entry. An unavailable compiler, shell, emulator or harness is `not-verified`; a compile or diagnostic failure is `fail`; neither case is omitted merely to keep the development report green.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 8 and 34 require the kernel profile and per-architecture conformance evidence, but do not say how incomplete development diagnostics are represented while subsystems are still landing. Omitting a known-missing row would make the harness catalog depend on implementation progress and hide exactly the coverage it exists to measure. Keeping the row explicit preserves the distinction between missing evidence and a passed diagnostic without turning development output into acceptance evidence.
         """#)
 

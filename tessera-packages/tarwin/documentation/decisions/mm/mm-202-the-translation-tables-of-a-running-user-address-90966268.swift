@@ -8,13 +8,13 @@ enum DecisionMM202TheTranslationTablesOfARunning90966268 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The translation tables of a running user address space are `UserPageTable` in `TarwinMM`: it publishes the page a fault resolved, removes a range, revokes write over a range, merges a proved extent into one large page and splits it again, over a `TranslationFormat` (entry encodings) and a `TranslationTableMemory` (table pages, entry loads and stores, invalidation) it is given. It holds no entry encoding and touches no memory itself.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 13.2 to 13.5 name the outcome of a fault and of an unmap but nothing joined them to an architecture's tables. `TarwinMM` depends on `kcore` alone (MM-194), so the encodings are in `tarwin-mm/ports` and the stores are the composition's, which routes them through the gated writer of section 25.2.1.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDV040TheHostedSwiftVolatileMmioBackend40E7866E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted Swift volatile MMIO backend uses the toolchain's experimental `_Volatile.VolatileMappedRegister` for the single device-memory load/store and public `atomicMemoryFence` operations for ordering: acquire reads fence after the volatile load, release writes fence before the volatile store, and ordered accesses use a full fence on both edges. The backend validates natural alignment and range even when called without `Registers`, rejects impossible address extents, and performs native-endian accesses because all Tarwin target architectures are little-endian.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §9.2 requires exact ordered MMIO operations from the Swift device-access interface. `_Volatile` is the only Swift primitive that prevents elimination and preserves one exact-width access; pairing it with fences is conservative and semantically at least as strong as the declared edge. Backend-local validation is defense in depth against unsafe misuse, since the protocol itself cannot make an out-of-range raw address impossible.
         """#)
 

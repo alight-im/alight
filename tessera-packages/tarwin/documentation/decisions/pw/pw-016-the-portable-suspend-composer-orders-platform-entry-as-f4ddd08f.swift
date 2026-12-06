@@ -8,13 +8,13 @@ enum DecisionPW016ThePortableSuspendComposerOrdersPlatformF4DDD08F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The portable suspend composer orders platform entry as secondary-CPU park, memory-controller self-refresh preparation, then boot-CPU deepest idle; the return order is boot-CPU resume, memory-controller completion, secondary-CPU resume, then reverse-order device resume. The deepest-idle primitive owns the exact hardware instant at which memory enters self-refresh and must provide that evidence for the idle interval. Secondary-park and memory-preparation refusals are pre-effect refusals; memory completion and secondary-CPU resume after successful preparation are mandatory infallible platform operations at this boundary.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.1 requires deepest CPU idle and memory self-refresh but does not specify the SMP ordering or which hardware/firmware actor moves memory. Parking secondary CPUs before memory preparation prevents concurrent memory traffic from defeating self-refresh, while making preparation/completion the portable boundary avoids pretending the executing boot CPU can always perform the physical exit before it has memory access again. Restoring the memory controller before secondary CPUs or devices preserves the reverse dependency order and keeps every rollback pre-effect until the boot CPU actually parks.
         """#)
 

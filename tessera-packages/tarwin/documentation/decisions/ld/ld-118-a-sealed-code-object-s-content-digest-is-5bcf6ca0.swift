@@ -8,13 +8,13 @@ enum DecisionLD118ASealedCodeObjectSContent5BCF6CA0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A sealed Code object's content digest is the BLAKE3 root of its bytes (page count times page size), stored in `Measurement256` with word n holding root bytes 8n to 8n+7 little-endian. Page-in feeds 1 KiB chunk proofs to the same `PageIntegrity` check as image pages; an incomplete, misplaced or mismatching proof invalidates the whole object. The loader's Embedded gate now compiles the whole `TarwinSecurity` module instead of a hand-picked file list.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 requires every executable page to verify through the BLAKE3 tree but does not say which digest a compile-service seal carries. Using the image tree gives sealed and image pages one verification path. The file list had to grow with every security type the loader used; the complete module already passes the same no-allocation gate.
         """#)
 

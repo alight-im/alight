@@ -8,13 +8,13 @@ enum DecisionIP033TerminalAsynchronousChannelCallCompletionsUseEC09F0F3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Terminal asynchronous Channel.call completions use Kernel subsystem errors with result lanes zero; BufferTooSmall carries the required response byte capacity in detail. Deadline and peer-close drains repeatedly take the transaction table's indexed victims and finish each reserved operation immediately, while user cancellation completes only through CompletionPort's cancellation transition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 names Timeout and PeerClosed completion errors, and section 16.1 uses BufferTooSmall detail for required bytes, but does not restate the asynchronous-call terminal packet shape. The port already enforces exactly-once token ownership; routing cancellation through its cancellation state preserves Cancelled rather than letting a later backend timeout overwrite the user-visible race winner.
         """#)
 

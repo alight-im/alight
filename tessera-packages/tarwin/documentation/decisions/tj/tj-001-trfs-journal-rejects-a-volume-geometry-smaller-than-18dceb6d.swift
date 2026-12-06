@@ -8,13 +8,13 @@ enum DecisionTJ001TrfsJournalRejectsAVolumeGeometry18DCEB6D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `trfs/journal` rejects a volume geometry smaller than four 4096-byte sectors
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS.md fixes the two anchor sectors and the first allocatable sector at 2 but states no minimum volume size. Four sectors is the smallest geometry the journal accepts as a usable crash-consistency volume: both anchors exist and two sectors remain for the smallest multi-record namespace publication (such as inode and directory entry together). Smaller devices are refused rather than creating volumes that are effectively unwritable or too small for the publication pattern the format protects
         """#)
 

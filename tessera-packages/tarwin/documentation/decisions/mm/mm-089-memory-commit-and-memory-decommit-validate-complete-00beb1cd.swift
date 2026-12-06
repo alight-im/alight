@@ -8,13 +8,13 @@ enum DecisionMM089MemoryCommitAndMemoryDecommitValidate00BEB1CD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.commit` and `Memory.decommit` validate complete mapping coverage, NoCommit restrictions and backing-page seals before changing any covered object. A sealed page reports AccessDenied; a later resource failure can still leave earlier backing changes in place.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Preflight prevents an already-known hole or denial from silently changing earlier mappings, while the existing backing operations cannot guarantee rollback after a resource failure.
         """#)
 

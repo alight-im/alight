@@ -8,13 +8,13 @@ enum DecisionPW122KernelthermalspaceEvaluateandapplyNowMachineIsThe436013FA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelThermalSpace.evaluateAndApply(now:machine:)` is the kernel thermal poll's enforcement step. It stores the evaluation as the state in force and, before releasing the thermal lock, calls the machine requirement `powerApplyThermalState`; that requirement refreshes every cluster governor with the same evaluation under the composition's dispatch serialization. Actuator programming in that requirement is bounded and non-sleeping, and a refusal is the governor's existing fail-closed zero maximum rather than a separate thermal error.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.4 rule 1 says the kernel's thermal policy first caps cluster frequencies, but the space previously only stored an evaluation and no interface carried it to the governors. The machine owns where governors live and how they serialize with dispatch, exactly as for `Power.setFrequencyCeiling`, while the thermal space owns making one evaluation atomic with the stored answer. Holding the thermal lock across application prevents a sample or removal from reordering between observation and enforcement; the lock order is thermal outside cluster serialization, matching power-policy outside cluster serialization. Incomplete input already evaluates Critical and an actuator failure already denies new dispatch slices, so no new error channel is needed.
         """#)
 

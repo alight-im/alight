@@ -8,13 +8,13 @@ enum DecisionMM243ABackingOperationSLifecycleInside59F7F0EC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A backing operation's lifecycle inside TarwinMMVirt is split into "offered" and "started". `finishRevocation` (or `begin` when no revocation is needed) returns the backing step as an offer; the caller marks it started only when the storage operation is genuinely in flight. Cancellation before start withdraws the operation entirely and cancels its handoff transfer; cancellation after start lets the operation finish its backing handoff but never publishes. `finishBacking` refuses a transaction never marked started.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.5 does not define the race between teardown-driven cancellation and a backing operation that has been handed to the caller but not yet begun. Without the distinction, either cancellation would strand an operation that was never startable, or it would have to pretend an unstarted copy/decompression owed a completion. The offer/start handshake is the exact serialized boundary. Tests: `VirtFaultDirectorTests.testCancelBeforeBackingStartWithdrawsTheOperationCleanly` and `testCanceledFaultCompletesBackingHandoffButNeverPublishes`.
         """#)
 

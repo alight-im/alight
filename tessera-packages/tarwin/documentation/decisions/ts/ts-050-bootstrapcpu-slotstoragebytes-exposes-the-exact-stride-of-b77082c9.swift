@@ -8,13 +8,13 @@ enum DecisionTS050BootstrapcpuSlotstoragebytesExposesTheExactStrideB77082C9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BootstrapCPU.slotStorageBytes` exposes the exact stride of one fixed scheduler thread slot for footprint accounting. Occupancy lasts from scheduler create until remove regardless of sleep, suspension, migration or realtime revocation; free capacity in the fixed 64-slot queue remains kernel slack, and the slot type stays private to the scheduler lane.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         HK-021 deferred scheduler-slot charging to this lane and HK-022 fixes executing-process ownership; section 13.13 counts kernel memory in footprint but does not define the cross-module seam. A read-only stride preserves scheduler ownership of queue semantics while memory accounting charges exact occupied storage instead of inventing a size.
         """#)
 

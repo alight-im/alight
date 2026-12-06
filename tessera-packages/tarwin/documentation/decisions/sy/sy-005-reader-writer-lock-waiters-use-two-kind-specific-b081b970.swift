@@ -8,13 +8,13 @@ enum DecisionSY005ReaderWriterLockWaitersUseTwoB081B970 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reader-writer-lock waiters use two kind-specific intrusive FIFO chains through the same link fields, with inactive slots threaded on a free chain. Writer preference grants the writer-chain head before any reader; reader grants preserve reader-chain order. Cancellation and handoff unlink exactly one node, and a waiter slot whose serial reaches its terminal value is retired rather than reused. Inactive reader-owner slots are likewise threaded rather than searched.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires writer preference and priority inheritance but does not define queue representation. Slot-index order is not arrival order after cancellation makes an earlier slot reusable, so scanning slots can overtake an older writer; intrusive FIFO chains preserve bounded fixed storage while making the grant order explicit and keeping queue mutation independent of the capacity.
         """#)
 

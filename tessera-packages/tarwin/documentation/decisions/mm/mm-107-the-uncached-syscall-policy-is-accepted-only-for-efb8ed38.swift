@@ -8,13 +8,13 @@ enum DecisionMM107TheUncachedSyscallPolicyIsAcceptedEFB8ED38 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Uncached syscall policy is accepted only for device MMIO memory, including shared views of that backing; ordinary and contiguous RAM are rejected.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera restricts Uncached to device memory. DeviceShareable RAM and firmware-table RAM are not device MMIO.
         """#)
 

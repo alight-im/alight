@@ -8,13 +8,13 @@ enum DecisionSY003The32BitPiWaitWordA7776AA3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The 32-bit PI wait word stores the owner thread identifier in bits 0...30 and the waiters flag in bit 31. A nonzero owner passed to address-wait arming must equal the owner bits of the live word; owner zero remains an ordinary non-PI wait.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.2 specifies the word shape but not bit assignment. Putting the flag above the owner field is the natural read of owner-in-low-bits and lets ownership survive before the first waiter sets the flag. Binding the checked live word prevents a caller from donating another thread's priority to an arbitrary owner.
         """#)
 

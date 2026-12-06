@@ -8,13 +8,13 @@ enum DecisionSY035SequenceLockWriterPublicationUsesAC5D95D80 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sequence-lock writer publication uses a sequentially consistent odd-sequence store and a release even-sequence store; bounded retry backoff is architecture-neutral exponential invocation shaping with a caller cap, no jitter inside the primitive, and no pause after the final permitted loss. Zero backoff capacity clamps to one pause iteration.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires retrying readers but does not define memory-order minima or retry waiting. The odd edge must order in both directions because mutation after it must not precede publication, while the even edge is ordinary release publication of the finished mutation; using the weaker release store for both would leave the first edge short. Exponential backoff avoids a tight retry stream pulling on the sequence line, but jitter belongs to callers that know CPU/thread placement rather than to a deterministic kernel primitive.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionHS006PortRingsTarwinMdSection1006F7638E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Port rings (Tarwin.md section 10.5), the time page and all shared memory are macOS shared memory (`mach_make_memory_entry_64`) mapped into the task by the task host. Steady-state ring I/O makes no gate call, as on hardware.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

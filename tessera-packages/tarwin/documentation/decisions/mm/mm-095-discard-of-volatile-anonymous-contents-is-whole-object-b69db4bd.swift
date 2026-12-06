@@ -8,13 +8,13 @@ enum DecisionMM095DiscardOfVolatileAnonymousContentsIsB69DB4BD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Discard of volatile anonymous contents is whole-object: a pinned or sealed backed page defers the entire discard. The reclaim step tries other volatile objects if one cannot be discarded, before moving to compression or swap. File-cache lease reclamation retains its separate non-loss behavior.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.lock` reports a single survival result and specifies zero contents after loss. Partial anonymous discard would leave surviving data under a false result, and a blocked first candidate must not hide another reclaimable object from the pressure policy.
         """#)
 

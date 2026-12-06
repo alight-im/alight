@@ -8,13 +8,13 @@ enum DecisionPR036TheVerifierFrontEndProbefrontendJudges7BE3F805 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The verifier front end (`ProbeFrontend`) judges the module the Swift compiler prints (`-emit-ir`), not the source and not the machine code. Only code the entry reaches is judged. Control flow must be reducible; a loop is bounded only by a counter with one constant step tested, on every way round, against a limit that does not change in the loop, without wrapping; value ranges come from masks, remainders, minimums, loop counters and dominating comparisons. Memory may be read and written only inside constant-size stack slots of the entry block, read from private constants, and read from the context in whole lanes; a function's only pointer parameter is the context. Everything else (inline assembly, target intrinsics, integer-pointer conversion, indirect calls, allocation, reference counting, recursion, vectors, floating point, atomics, unresolved symbols) is refused with the function and line.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.2 requires static bounds and a restricted profile; the compiler's module is the last form in which types, loops and call targets are still explicit, and it is the same for all three architectures. Refusing whatever is not proven keeps the analysis small enough to audit.
         """#)
 

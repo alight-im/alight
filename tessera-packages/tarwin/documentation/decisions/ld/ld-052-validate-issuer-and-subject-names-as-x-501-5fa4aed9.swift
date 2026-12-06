@@ -8,13 +8,13 @@ enum DecisionLD052ValidateIssuerAndSubjectNamesAs5FA4AED9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate issuer and subject Names as X.501 distinguished-name structure during strict certificate parsing: every RDN is a nonempty SET of AttributeTypeAndValue SEQUENCEs, each attribute type is a minimally encoded OBJECT IDENTIFIER followed by exactly one value, and multivalued RDN components are in DER ascending encoded order. Name bytes remain identity evidence only through exact issuer/subject comparison.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains use DER-encoded X.509 certificates. Treating Names as opaque sequences would admit malformed or noncanonical signed certificate bytes even though strict certificate parsing already validates the surrounding TBSCertificate fields; validating structure does not assign any name attribute semantic authority.
         """#)
 

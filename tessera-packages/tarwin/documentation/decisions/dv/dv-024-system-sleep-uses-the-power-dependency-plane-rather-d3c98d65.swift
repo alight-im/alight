@@ -8,13 +8,13 @@ enum DecisionDV024SystemSleepUsesThePowerDependencyD3C98D65 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         System sleep uses the power dependency plane rather than the provider plane. The manager emits one deterministic topological order in which every dependent precedes each power provider it uses, and resumes in exactly reverse order. Wake events selected by the power service are armed immediately before that node suspends and disarmed immediately after that node resumes; wake entries for unknown or unregistered nodes are ignored.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §16.3 specifies power-plane order, reverse resume and leaving wake-capable devices armed, but does not define whether this is the provider or power graph, a deterministic order for unrelated nodes, or exactly when wake sources are armed and disarmed. The explicit power graph is the only graph named by the section; reverse-postorder topological ordering preserves every dependency while sorted identifiers make behavior reproducible, and adjacent arm/suspend plus resume/disarm is the narrowest interpretation of “leaving” a source armed for sleep without leaving wake enabled during normal running.
         """#)
 

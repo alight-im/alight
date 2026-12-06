@@ -8,13 +8,13 @@ enum DecisionLD047RejectAnRsaPssAlgorithmidentifierWhoseB244326B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject an RSA-PSS AlgorithmIdentifier whose parameters carry an explicit trailer field. The TIR profile fixes the field to the ASN.1 DEFAULT `trailerBC` value 1, so DER requires it to be absent; nondefault values were already outside the profile.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR §29.4 admits DER X.509 certificates and RSA-PSS only with trailer field 1. Accepting an explicit encoding of that default admits non-DER certificate bytes and multiple encodings of the same security parameters inside signed evidence.
         """#)
 

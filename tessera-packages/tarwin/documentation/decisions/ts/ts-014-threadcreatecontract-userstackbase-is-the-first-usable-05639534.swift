@@ -8,13 +8,13 @@ enum DecisionTS014ThreadcreatecontractUserstackbaseIsTheFirstUsable05639534 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ThreadCreateContract.userStackBase` is the first usable stack byte, not the bottom of the guard. The required below-guard occupies the immediately preceding `userGuardBytes`, so creation fails if that range would underflow the address space.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.3 requires a guard below the user stack but not how the contract represents the boundary. Rejecting underflow prevents a contract that claims a nonexistent guard.
         """#)
 

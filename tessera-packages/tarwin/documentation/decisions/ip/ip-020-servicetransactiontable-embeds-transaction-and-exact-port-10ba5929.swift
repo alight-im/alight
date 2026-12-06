@@ -8,13 +8,13 @@ enum DecisionIP020ServicetransactiontableEmbedsTransactionAndExactPort10BA5929 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ServiceTransactionTable` embeds transaction and exact port/key cancellation hash chains, a free list, and a binary deadline heap in its fixed slots. Response matching consumes the transaction chain entry before user-memory or completion work; cancellation chain order is unspecified because exactly-once completion ownership, not drain order, is the observable contract. The heap positions occupy the same fixed slot storage as array metadata, so deadline queries and expiry do not scan unrelated calls.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP-005 fixes the bounded matcher but not its lookup representation. Many Channel.calls may be outstanding on one endpoint, so hot open/match and timer-wheel queries cannot scan unrelated calls; embedded indexes keep the kernel allocation-free while preserving exact transaction attribution.
         """#)
 

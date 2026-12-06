@@ -8,13 +8,13 @@ enum DecisionOB068PolledufsReadsACommandSOutcome129125FE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PolledUfs` reads a command's outcome from the SCSI status of the response, and from the response code only when the status claims success: a response that reports a target failure with a status other than GOOD is that status (CHECK CONDITION for the unit attention after a reset, which bring-up retries), a target failure with status GOOD is a failure, and a transfer the device calls short or long is a failure whatever the status. The writers are run on a target by the conformance guest's `trace.debug-dump` case (`conformance/check-dump-guest.sh`): on the aarch64, x64 and rv64 QEMU machines the guest composes `PolledNvme`, `PolledVirtioBlock` and `PolledUfs` over the machine's own PCI devices (register access through the guest's volatile accessors, delays on the Boot clock, a work area between guard pages, bus address equal to physical address), dumps three ranges of memory filled from a seed, and the host test `guestDumpsOnQemuDevicesHoldTheMemoryTheGuestDumped` reads the disk images QEMU wrote, verifies each dump, compares every payload byte with the regenerated memory and requires every byte outside the dump to be untouched.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The UFS standard (JESD220) has a device set the response code to target failure whenever the command did not end GOOD; the first writer treated any target failure as fatal, so the unit attention every unit raises after the writer's own reset failed bring-up on QEMU's device (the model answered it with a success code, which no device does). The writers have no read path, by design (OB-064), so what reached the disk can only be judged from outside the machine. QEMU's UFS model answers no DME attribute read, so there the link stays in the low-speed mode a reset leaves and the dump is still written, as OB-067 has it.
         """#)
 

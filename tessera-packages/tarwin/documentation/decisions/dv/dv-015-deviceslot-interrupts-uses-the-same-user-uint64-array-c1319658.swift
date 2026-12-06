@@ -8,13 +8,13 @@ enum DecisionDV015DeviceslotInterruptsUsesTheSameUserC1319658 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DeviceSlot.interrupts` uses the same user `UInt64` array encoding as `mmioRanges`: capacity zero with output zero is the count query, `first` is the trusted enumeration total and `second` the number of handles written. Interrupt handles carry only Manage and Signal, are neither duplicable nor transferable, and the inventory count is re-checked against live enumeration on every call. `DeviceSlot.allocateVectors(slot, count, output, capacity)` allocates exactly `count` MSI/MSI-X vectors (1...2048, the architectural MSI-X maximum), requiring capacity at least `count`; success reports the allocated count in `first` and handles written in `second`. Platform allocation must be atomic for publication, routed toward the driver process's CPUs and interrupt-remapped before return, and is released without publication if validation, handle installation or the user copy fails.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19.2 names wired-interrupt handles and vector allocation, while §18.2 requires per-slot routing and mandatory interrupt remapping, but neither the private wire encoding, object rights, batching rollback nor malformed-platform-answer handling is fixed. Explicit totals and exact-count atomic publication prevent partial vector ownership; exact-epoch registry validation keeps stale slots and replacement handles from arming old vectors.
         """#)
 

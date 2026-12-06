@@ -8,13 +8,13 @@ enum DecisionMM184TheBuddyPageAllocatorIndexesCpu8443DA62 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The buddy page allocator indexes CPU fallback: caller-owned storage holds one bit per CPU for each of the 14 (use, order) list classes, set exactly while that CPU's list head is nonempty, under one summary word per class naming the nonzero bitmap words. A CPU whose own list cannot serve an order takes the next indexed CPU after it, cyclically, in two bit scans; an exhausted class refuses after consulting only the caller's list. Every list-head write goes through one function that updates the bitmap and summary with it. The per-CPU allocator caches accept the same 4,096-CPU limit as the buddy set.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 requires per-CPU page lists and per-CPU caches, and §32 sets 4,096 CPUs. Walking every CPU's list head on fallback made an allocation on an exhausted or lopsided machine cost up to 4,095 head probes, and the cache fronts refused more than 64 CPUs outright. Sixty-four words per class is the exact bitmap for the §32 limit, so one summary word suffices and no deeper hierarchy is needed. Starting after the requester rather than at CPU 0 keeps fallback from draining the lowest-numbered CPUs first; the spec does not define a fallback order.
         """#)
 

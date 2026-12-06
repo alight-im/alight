@@ -8,13 +8,13 @@ enum DecisionEX194BootResourceObjectsAreMadeBy6BE5CFD9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Boot Resource objects are made by `KernelResourceSpace` (`tarwin-syscall/providers`): one fixed pinned header in the slot of each of the ten kinds, registered with the object-layer directory before the boot phase seals it. Creation returns the creator's one kernel reference, which the boot composition installs in `tessera.init` and then drops; `KernelObjectSpace.bind(resources:)` routes final destruction back to the space, which unregisters the singleton. A resource header slot is never reused, even when boot fails to install the object. The space does not write the protected-rights record of section 25.2: the composition records the created object's koid and rights there as its separate protected-data step.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 9.4 makes the kernel the creator of the resources but the object layer has only a registry, not object storage or a destruction route. Fixed slots keep creation constant-cost and allocation-free; reusing one after destruction would make a second object carry authority a first object lost, while a boot that cannot install a resource is already unusable. Protected-memory rights remain the security package's independent hardening boundary, so object creation does not hide that store inside a layer that cannot know its memory port.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD154TheConformanceGuestCarriesASigned884DB47B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The conformance guest carries a signed native image of the machine it runs on. On aarch64 that image remains the interoperability boot set's initial process; on x64 and rv64 `probe-fixture` lays out and signs the image at guest-build time with the probe-only identity, and the host tool writes it only after the kernel loader itself admits it under its pinned root. The machine-dependent facts the cases supply — target features, fixed vector scale and the two other architectures — are compile-time fixture facts, not CPU probing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires the loader suite on target, but does not say how a conformance guest obtains signed images of every machine. Judging an aarch64 image on x64 and rv64 proves cross-machine parsing, not admission of the running machine's image. Building the image at fixture time keeps private key material fixed test data, preserves the signed-image invariant, and lets the same cases judge execution admission for the architecture they boot. Conformance guest `loader.*` cases.
         """#)
 

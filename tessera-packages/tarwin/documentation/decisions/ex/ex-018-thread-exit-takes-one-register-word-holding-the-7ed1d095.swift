@@ -8,13 +8,13 @@ enum DecisionEX018ThreadExitTakesOneRegisterWord7ED1D095 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Thread.exit` takes one register word holding the exit code as an Int64 bit pattern; being noreturn, its only error is the wire shape. `Crash.setReporter` requires Write on the donated channel end: the kernel writes reports into that end and the process reads them at the peer it retained.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Neither call states a wire shape or handle rights; the rights choice follows the channel direction semantics, since writes into an end are read at its peer.
         """#)
 

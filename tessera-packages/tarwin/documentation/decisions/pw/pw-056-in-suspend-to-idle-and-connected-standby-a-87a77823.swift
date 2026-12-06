@@ -8,13 +8,13 @@ enum DecisionPW056InSuspendToIdleAndConnected87A77823 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         In suspend-to-idle and connected standby a CPU is parked in the last state of its table that the machine can bring it back from (`suspendState`): a state that stops the local timer needs a timer outside the CPU, a state that loses context needs the architecture port's save and restore (`IdleCapabilities`). Latency and residency are not considered.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         "Deepest idle state" (§26.1) cannot mean a state the CPU does not return from. A suspended system has no QoS mix whose latency could rule a state out, and the wake time is not known in advance for an interrupt wake, so residency cannot either.
         """#)
 

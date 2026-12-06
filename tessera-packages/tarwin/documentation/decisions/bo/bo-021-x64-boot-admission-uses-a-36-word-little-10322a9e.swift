@@ -8,13 +8,13 @@ enum DecisionBO021X64BootAdmissionUsesA3610322A9E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 boot admission uses a 36-word little-endian scalar snapshot: CPUID rows 0, 80000000, 1, 7:0, 80000001, 80000007, D:0 and 8000000A as four zero-extended registers each, followed at words 32–33 by the complete IA32_VMX_PINBASED_CTLS and IA32_VMX_PROCBASED_CTLS2 values when CPUID reports VMX (zero otherwise); words 34–35 remain zero. The VMX capability MSRs' high halves are the allowed-one control bits. SVM evidence requires the covering extended leaf and both NPT and AVIC. A short or unsupported snapshot is no evidence, never a partial pass.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §5.1 names the mandatory x64 outcomes but not a boot-time evidence encoding. CPUID cannot prove VMX's EPT, unrestricted-guest or posted-interrupt controls, while the VMX MSRs fault on hardware without VMX, so the snapshot must capture the additional leaf and branch precisely on the VMX CPUID bit. Treating absent bytes as zero and requiring the complete conjunction keeps firmware or VMM aliasing fail-closed without changing the normative hardware requirement.
         """#)
 

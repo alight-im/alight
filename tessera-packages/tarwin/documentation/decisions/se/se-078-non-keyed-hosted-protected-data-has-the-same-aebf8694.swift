@@ -8,13 +8,13 @@ enum DecisionSE078NonKeyedHostedProtectedDataHasAEBF8694 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Non-keyed hosted protected data has the same optional page-table region as keyed protected data. `HostedProtectedData` sizes its allocation and `KernelProtectedData` composition from the caller's `pageTablePageCount`, exposes the region as `pageTablePages`, and leaves entry validation, whole-page clearing, per-CPU alias use and exact failure behavior in `KernelProtectedData`; zero remains the default so existing record-only compositions allocate no translation-table words.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.2.1 puts protected translation tables after the protected records, but the alias-protected hosted composition exposed only the three record tables while the keyed composition already carried the page-table region. Duplicating page-table validation in the hosted layer would fork the W^X and failure contract, so hosted composition parity forwards capacity and exposes the existing gate unchanged. Tests: `ProtectedDataTests.testAliasCompositionProtectsWholeTranslationTablePages`.
         """#)
 

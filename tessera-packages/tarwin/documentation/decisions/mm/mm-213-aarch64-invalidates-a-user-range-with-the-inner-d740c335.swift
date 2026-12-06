@@ -8,13 +8,13 @@ enum DecisionMM213Aarch64InvalidatesAUserRangeWithD740C335 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         aarch64 invalidates a user range with the inner-shareable ASID-tagged instructions (`ArmUserInvalidator`, `tarwin-mm/ports/Sources/TarwinMMPorts/UserInvalidationAarch64.swift`): the range forms where every CPU has them, one instruction per 16 KiB page otherwise, leaf-only unless table pages were unlinked. A range that needs more instructions than a live edit may issue, or that the architecture package refuses to plan, is invalidated as the whole ASID. If even that is refused the invalidator records that it is no longer intact and the address space must not run again.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.1 names the instruction forms but not when a range stops being worth naming page by page. The inner-shareable instructions reach every CPU by themselves, so the port needs no per-CPU state. Widening to the ASID removes more than was asked and never less, at the cost of refills; the bound is the architecture package's own (`armLiveEditMaximumInvalidations`).
         """#)
 

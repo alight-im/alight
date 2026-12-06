@@ -8,13 +8,13 @@ enum DecisionAC009ContinuousCoverageGuidedFuzzingIsEvidenced91ACA362 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Continuous coverage-guided fuzzing is evidenced as a current health capture from an always-on fuzzer of the exact architecture and build under test. The definitions name the mutated syscall/ring dimensions and require active-run identity, coverage and corpus totals, execution count and counterexample state. The pass evidence is a strict `tarwin-fuzz-health` v1 prefix bound to the fresh collection UUID, exact architecture and build, with exactly the listed mutation population enabled, positive decimal counters, zero counterexamples, exact failure vocabulary (`none` or nonrepeated definition-listed failures), `active` true and an explicit terminator before raw output; malformed, extra-population or missing structure is not verified, while explicit unhealth fails even if the result row says pass. A fixed seed corpus, one-off smoke run, host-only run or unresolved listed failure is not a pass. The controller deliberately sets no finite execution-count or duration threshold.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires continuous coverage-guided fuzzing but does not define when such a non-terminating activity passes a train gate. Binding a live health snapshot prevents a one-time fuzz run from masquerading as continuous coverage, while any numeric completion count would contradict the non-terminating requirement and invent a normative threshold the specification does not have.
         """#)
 

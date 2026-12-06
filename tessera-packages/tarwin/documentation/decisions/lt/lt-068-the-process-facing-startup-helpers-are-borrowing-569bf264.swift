@@ -8,13 +8,13 @@ enum DecisionLT068TheProcessFacingStartupHelpersAre569BF264 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The process-facing startup helpers are borrowing compositions, not allocating runtime conveniences: `startupMessage` is `Channel.read` plus the strict startup parser in the caller's byte and handle storage; `processArguments` discovers its optional launch Memory object's size through the generic `Object.info` record, reads exactly that many bytes into caller storage, and returns a strict `LaunchInfo`-backed `ProcessArguments` view; `entitlementSet` does the same for the entitlement Memory and caller-pinned offset storage. A missing LaunchInfo entry is the canonical empty launch record locally, while a missing Entitlements entry is `notFound`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera.md section 11.4 specifies only the process-arguments behavior and LaunchInfo's optional presence, and section 11.6 specifies the entitlement body's encoding; neither creates an allocation or a second size primitive. The kernel already has exact object typing and byte length in `Object.info`, so the composition adds no kernel mechanism and preserves section 10.8's no-allocation rule. Optional launch state is defined to mean the empty argument vector, whereas an entitlement set is the process's authority record and cannot be silently invented. Tests: `MemoryKernelTests.processArgumentsReadsTheStartupLaunchMemoryThroughTheKernel`, `MemoryKernelTests.entitlementSetReadsTheStartupMemoryThroughTheKernel`, `ChannelKernelTests.theKernelsStartupMessageIsReadFromTheBootstrapChannel`.
         """#)
 

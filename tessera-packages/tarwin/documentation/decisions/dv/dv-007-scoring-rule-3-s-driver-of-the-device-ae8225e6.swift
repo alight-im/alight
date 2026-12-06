@@ -8,13 +8,13 @@ enum DecisionDV007ScoringRule3SDriverOfAE8225E6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Scoring rule 3's 'driver of the device's vendor' is decided structurally: a candidate whose match dictionary constrains the device vendor property (`pci.vendor`, `usb.vendor` or `hid.vendor`) outranks one whose dictionary does not, within the same specificity and score.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §6.2 does not define how the manager knows a driver is 'of the device's vendor'; driver packages carry no vendor identity separate from their match dictionaries, so the dictionary's own vendor constraint is the only evidence available at match time.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAR018Rv64ScauseDecodingKeepsTheInterrupt929CADF1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 `scause` decoding keeps the interrupt bit in bit 63 and the complete unknown-code space representable. Page faults are exactly exception codes 12, 13 and 15; access faults are physical/device errors rather than demand paging; Zicfiss/Zicfilp failures remain software-check cause 18 whose typed meaning comes from `stval`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.4 requires user faults, expected kernel copy faults and panics to be distinguished exactly. RISC-V uses one cause register for synchronous exceptions and interrupts, so collapsing unknown or access-fault codes into page faults would misdispatch both memory resolution and control-flow-integrity violations.
         """#)
 

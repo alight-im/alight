@@ -8,13 +8,13 @@ enum DecisionTS082FrequencyGovernorUpdatesAreTransactionalAcross222EEE53 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Frequency-governor updates are transactional across utilization decay and operating-point selection: the candidate window is blended into a copy, frequency demand and the thermal-surviving point are computed from that copy, and both utilization history and the selected point commit only after a valid point exists. Measurement snapshots are observations and need not roll back after a later table failure, but governor state never partially advances.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 requires frequency selection from decayed utilization under thermal limits but does not define failure atomicity. Committing utilization before discovering that no operating point survives would erase genuine load history because of a transient or malformed table input, making subsequent frequency decisions depend on error handling rather than execution. Transactional commit is the narrow fail-closed rule; consumed measurement windows remain valid observations because they do not themselves alter the governor.
         """#)
 

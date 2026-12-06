@@ -8,13 +8,13 @@ enum DecisionVM005TvmmCpuHotPlugIsAB3C26BAC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tvmm CPU hot-plug is a serialized ownership protocol: backing is created before firmware publication; firmware visibility is withdrawn before backing destruction; cancellation is possible only while visibility remains committed. CPU zero is the bootstrap anchor and is not removable. A backing whose destruction is uncertain is quarantined and its index is never reused. Operations are bound to the machine epoch and indexed directly rather than scanning the topology.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.4 requires CPU hot-plug but does not define failure atomicity. Publishing firmware first would expose a CPU with no backing, while destroying backing before withdrawal would leave the guest executing on reclaimed state. The ordering makes every failure retryable in a safe state; quarantine is the only conservative response to uncertain ownership.
         """#)
 

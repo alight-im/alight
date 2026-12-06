@@ -8,13 +8,13 @@ enum DecisionTS021IdlePullDonorSelectionChoosesThe18B75460 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle-pull donor selection chooses the donor's first quiesced ready thread in ordinary dispatch order. Sleeping and suspended threads are not load, while running and donated threads require machine or IPC quiescing outside the run-queue snapshot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 says idle CPUs pull work but does not choose which thread migrates. Dispatch order migrates the thread whose latency is most at risk without inventing a second scheduler ordering.
         """#)
 

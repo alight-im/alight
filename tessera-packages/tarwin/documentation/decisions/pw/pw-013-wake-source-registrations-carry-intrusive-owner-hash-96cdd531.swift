@@ -8,13 +8,13 @@ enum DecisionPW013WakeSourceRegistrationsCarryIntrusiveOwner96CDD531 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wake-source registrations carry intrusive owner hash-bucket links in addition to the live-registration list. Process teardown follows the victim owner's bucket chain; arming and audit still follow live registrations, while interrupt/pattern activation remains generationed direct-index.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2 requires wake sources and process attribution but not teardown indexing. The owner bucket is the narrow fixed-storage inverse index that prevents one process exit from scanning every unrelated wake registration, while retaining direct activation in interrupt context.
         """#)
 

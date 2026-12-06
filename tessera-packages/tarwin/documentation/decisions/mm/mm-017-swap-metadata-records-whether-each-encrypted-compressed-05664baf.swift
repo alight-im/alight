@@ -8,13 +8,13 @@ enum DecisionMM017SwapMetadataRecordsWhetherEachEncrypted05664BAF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap metadata records whether each encrypted compressed frame includes the full packed per-granule tag area. It never stores a separate truncated allocation tag.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 13.6, 13.7 and 13.11 require tags to travel with compressed and swapped pages. The compressed frame already carries the complete tag area, so swap metadata needs only the authenticated tagged shape.
         """#)
 

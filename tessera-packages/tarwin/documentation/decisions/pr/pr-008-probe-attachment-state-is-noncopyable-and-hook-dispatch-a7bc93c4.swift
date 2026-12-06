@@ -8,13 +8,13 @@ enum DecisionPR008ProbeAttachmentStateIsNoncopyableAndA7BC93C4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Probe attachment state is noncopyable, and hook dispatch borrows it. Detach is the single ownership transition that unpublishes, drains and then releases the image and every map pin exactly once.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.4 does not define the representation of attachment state. A copyable state object could detach twice or keep a stale copy alive after drainage, double-releasing image and map pins or letting a hook observe detached state; move-only state makes the kernel composition prove single ownership at compile time.
         """#)
 

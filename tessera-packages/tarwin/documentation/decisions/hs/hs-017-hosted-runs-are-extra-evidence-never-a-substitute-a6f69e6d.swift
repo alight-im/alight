@@ -8,13 +8,13 @@ enum DecisionHS017HostedRunsAreExtraEvidenceNeverA6F69E6D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted runs are extra evidence, never a substitute for the aarch64, x64 and rv64 results Tarwin.md section 1.4 requires. `BackendInfo.kind` stays Native; a new flag `HOSTED` reports the hosted kernel.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

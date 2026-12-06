@@ -8,13 +8,13 @@ enum DecisionPW001ThermalBandsEscalateTheTarwin26889AB819 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Thermal bands escalate the Tarwin §26.4 policy as: Fair applies only the lower cluster frequency ceiling, Serious additionally restricts Background and Utility CPU time, and Critical additionally caps UserInitiated. UserInteractive and Deadline receive no scheduler quota at any band, though the hardware frequency ceiling applies to them. Default is not one of the classes §26.4 orders the power composer to cap.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec names the escalation order but not which thermal state begins each step. This mapping uses the four published states monotonically, applies cheaper frequency control before scheduler exclusion, and reserves the most disruptive cap for Critical while protecting interactive and real-time work as required.
         """#)
 

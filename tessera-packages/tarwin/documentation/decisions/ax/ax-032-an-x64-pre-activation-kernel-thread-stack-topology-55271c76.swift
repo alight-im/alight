@@ -8,13 +8,13 @@ enum DecisionAX032AnX64PreActivationKernelThread55271C76 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An x64 pre-activation kernel thread stack topology proof requires exactly six contiguously backed writable non-executable write-back 4 KiB data pages, one unmapped guard page immediately below them, and a separate nonempty page-aligned supervisor shadow-stack run of at most 1 MiB whose contiguous backing is disjoint in both address spaces and whose every leaf uses the dedicated CET shadow encoding. The first-token address is the penultimate qword of the shadow run, leaving the final qword for the thread-entry return continuation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.3 fixes the x64 kernel stack size and requires guard and shadow storage but does not define how composition proves their page-table shape before activation. Exact leaf comparison is stronger than checking present/writable bits because a shadow page represented as ordinary read-only data, or a stack page represented as executable or device memory, is not interchangeable even though some access bits match. The 1 MiB implementation bound mirrors the existing x64 kernel-stack allocation validator and gives the memory owner a fixed resource envelope without weakening the architectural minimum.
         """#)
 

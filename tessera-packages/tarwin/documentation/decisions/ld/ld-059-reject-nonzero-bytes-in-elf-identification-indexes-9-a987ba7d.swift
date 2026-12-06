@@ -8,13 +8,13 @@ enum DecisionLD059RejectNonzeroBytesInElfIdentificationA987BA7D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject nonzero bytes in ELF identification indexes 9 through 15, the ELF64 `EI_PAD` reserved padding. `EI_OSABI` and `EI_ABIVERSION` remain uninterpreted because the Tarwin wire contract does not assign them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE defines the native image as ELF64. ELF64 reserves the identification padding bytes and requires them to be zero; accepting nonzero padding admits bytes outside the ELF64 container while leaving every interpreted field unchanged.
         """#)
 

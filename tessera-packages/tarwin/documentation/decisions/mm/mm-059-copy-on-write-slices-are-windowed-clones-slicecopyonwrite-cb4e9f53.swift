@@ -8,13 +8,13 @@ enum DecisionMM059CopyOnWriteSlicesAreWindowedCB4E9F53 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Copy-on-write slices are windowed clones: sliceCopyOnWrite aliases the parent's page window under exactly the full-clone copy-on-write discipline, partial windows of file-backed objects are rejected because the pager faults holes at object-relative offsets with no base file offset in the record, and Shared-window slices stay Unsupported because they alias without copy-on-write, which the write path never silently performs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A windowed slice is a snapshot of a range, and the existing clone machinery already implements snapshot aliasing with exact retain/rollback discipline; extending it with offset/index arithmetic reuses that proof rather than building a second aliasing mechanism. Shared slices need per-entry write-through aliasing, a different mechanism that this record deliberately does not fake.
         """#)
 

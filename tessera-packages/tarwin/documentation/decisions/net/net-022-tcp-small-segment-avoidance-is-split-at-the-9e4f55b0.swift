@@ -8,13 +8,13 @@ enum DecisionNET022TcpSmallSegmentAvoidanceIsSplit9E4F55B0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TCP small-segment avoidance is split at the exact write boundary. Ordinary endpoint writes first enter kernel-owned output up to the SendBuffer budget; emission drains in whole effective-MSS flights while any payload is unacknowledged, with a small first flight allowed and NoDelay disabling the inhibition. MPTCP subflows keep one-shot exact sequence-span writes because DSS mappings bind those spans; their scheduler treats a Nagle refusal as retryable backpressure against the session-level send plane. TSO concatenation is likewise rounded to whole effective-MSS flights once payload is outstanding. The buffered backlog compacts geometrically as it drains so slice-prefix retention stays proportional to owned payload rather than to the whole historical write. Once bytes are accepted, an egress refusal is tracked separately from congestion or Nagle inhibition and is retried once per serialized network pass rather than completing acceptance into an untriggered buffer.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.1 mandates RFC 9293 TCP but does not reconcile the Nagle algorithm with asynchronous endpoint writes or MPTCP's exact DSS sequence-span mappings. Socket acceptance cannot depend on acknowledgment timing, so ordinary writes become kernel-owned before transmission; mapping-carrying subflows cannot arbitrarily resegment buffered bytes, so session buffering above exact subflow writes is the narrow boundary that preserves both invariants.
         """#)
 

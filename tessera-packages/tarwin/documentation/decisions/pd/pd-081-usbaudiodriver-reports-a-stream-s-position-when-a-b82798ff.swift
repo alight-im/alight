@@ -8,19 +8,19 @@ enum DecisionPD081UsbaudiodriverReportsAStreamSPositionB82798FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `UsbAudioDriver` reports a stream's position when a data transfer completes: the frames in it are added and the stamp is the completion's controller microframe carried to the monotonic clock by the least difference `now - microframe` seen over the last two windows of 256 completions. A transfer covers `transferMicroseconds` (1 ms by default) and never more than a period, and four are kept on the bus. Playback frames whose service interval the controller missed still advance the position: their time on the bus has passed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 10.2 gives completions stamped from the controller's frame counter and 13.1 wants monotonic stamps; a completion is taken no earlier than it happened, so the least difference is the nearest to the true one, and windows let the two clocks drift apart.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 10.2, 13.1
         """#)
 

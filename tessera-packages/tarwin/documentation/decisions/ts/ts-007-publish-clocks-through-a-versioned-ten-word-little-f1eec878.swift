@@ -8,13 +8,13 @@ enum DecisionTS007PublishClocksThroughAVersionedTenF1EEC878 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Publish clocks through a versioned ten-word little-endian time page with an odd/even sequence guard, and place the first user mapping at the top-aligned 64 GiB boundary of a 47-bit user address space.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 requires a syscall-free time page but does not define a kernel/user layout or address; atomic publication and bounded retries need an explicit format.
         """#)
 

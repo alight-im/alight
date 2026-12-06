@@ -8,13 +8,13 @@ enum DecisionHS001TheKernelStaysTheKernelObjectsD96EBBC0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel stays the kernel: objects, handles, rights, IPC, scheduling policy, the loader, code-signing checks, TRFS and the network stack run in `tarwind`, from the same Tarwin packages. Only layer 0 (section 36.1) is replaced, by `tarwin-arch-hosted`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

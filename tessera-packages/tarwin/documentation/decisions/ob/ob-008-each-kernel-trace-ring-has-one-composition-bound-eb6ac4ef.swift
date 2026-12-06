@@ -8,13 +8,13 @@ enum DecisionOB008EachKernelTraceRingHasOneEB6AC4EF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each kernel trace ring has one composition-bound `KernelTraceProducer` for exactly one physical CPU. The producer rejects writes made on another CPU, user-record kinds, and regressing Monotonic timestamps before reserving a slot; equal timestamps are valid. A full ring never overwrites an unconsumed record.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.2 requires per-CPU kernel rings and per-thread user rings but does not state the ownership boundary. Binding the producer CPU preserves the single-writer ring protocol under interrupts and migration, while rejecting wrong-ring and non-Monotonic input before reservation keeps malformed evidence from displacing valid trace records.
         """#)
 

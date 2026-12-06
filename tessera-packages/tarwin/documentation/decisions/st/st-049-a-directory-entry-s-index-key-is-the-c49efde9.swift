@@ -8,13 +8,13 @@ enum DecisionST049ADirectoryEntrySIndexKeyC49EFDE9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A directory entry's index key is the first 8 bytes of the name's SHA-256; a name whose key is taken by another name of the directory takes the next free key, and a removed name stays as a gap marker only while the following key is in use. Enumeration order is the key order and has no meaning. A directory's inode entry stores its parent and the key of its name there.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Names are up to 255 bytes and do not fit a fixed-size key; a hash keeps keys fixed-size and spreads a directory evenly, and probing with markers keeps lookup correct under collisions without a second structure (exercised by narrowing the key in tests). The stored parent makes the cycle check of a directory move and the walk of a recursive removal cost the depth and the subtree, not the history.
         """#)
 

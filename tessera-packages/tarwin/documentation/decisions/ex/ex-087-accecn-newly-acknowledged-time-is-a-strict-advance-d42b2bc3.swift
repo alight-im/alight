@@ -8,13 +8,13 @@ enum DecisionEX087AccecnNewlyAcknowledgedTimeIsAD42B2BC3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         AccECN newly-acknowledged time is a strict advance in the highest echoed send timestamp observed on acceptable ACKs. The active SYN/ACK's echo initializes that high-water mark. A cumulative-duplicate ACK with a newer echo is not superseded, so its ACE feedback is decoded with zero newly acknowledged bytes; the same or older echo remains ignored. This freshness decoding applies during loss recovery as well.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 9768 Appendix A defines timestamp comparison as the tie-break when an ACK acknowledges no new bytes, but leaves the exact accounting implementation-dependent. The echoed send timestamp is the only wire fact that measures newly covered forward-path time; using a monotonic high-water mark avoids reordered ACKs winding AccECN feedback backward.
         """#)
 

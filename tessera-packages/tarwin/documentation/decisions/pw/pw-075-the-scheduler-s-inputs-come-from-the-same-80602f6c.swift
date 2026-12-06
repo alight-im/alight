@@ -8,13 +8,13 @@ enum DecisionPW075TheSchedulerSInputsComeFrom80602F6C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The scheduler's inputs come from the same read: `DeviceTreeCPUOperatingPoints.firmwareCapacity` is `capacity-dmips-mhz` with the table's highest frequency, and `deviceTreeSchedulerPowerStates` turns a CPU's energy slice into `CPUFirmwarePowerState` values whose performance is the frequency in kilohertz. Each point also carries `clock-latency-ns`, `turbo-mode` and `opp-suspend`, and a table `opp-shared`, for the frequency hardware and the composition that forms clusters.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tarwin-sched's `buildCPUCapacityModels` and `buildCPUFrequencyModel` take decoded firmware values and had no decoder either. Within one CPU only ratios of performance matter, and the binding's capacity is proportional to frequency, so kilohertz is exact to one part in the smallest point and fits 32 bits up to 4.29 THz. Reading the tree once for both keeps the energy ledger and the governor on one table.
         """#)
 

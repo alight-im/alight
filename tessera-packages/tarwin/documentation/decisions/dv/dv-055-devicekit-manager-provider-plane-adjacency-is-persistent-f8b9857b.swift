@@ -8,13 +8,13 @@ enum DecisionDV055DevicekitManagerProviderPlaneAdjacencyIsF8B9857B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit manager provider-plane adjacency is persistent indexed state committed with node insertion and removal, not a temporary map rebuilt by scanning the registry for every removal. The node record remains authoritative for provider identity; the adjacency index is only a redundant exact representation of those immutable edges. Removal ordering still sorts only the subtree's sibling sets, making hot-unplug cost proportional to the affected subtree rather than unrelated devices.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.7 requires leaf-first provider-plane removal but does not define how removal order is computed. Because hot-plug removal is a latency-visible manager operation and the repository forbids costs that grow with unrelated registry population, the registry must maintain the same adjacency incrementally it would otherwise reconstruct. Keeping node records authoritative preserves one canonical representation while the redundant index is checked and maintained in the same mutation.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX187TheKernelCopiesTheInteractionTokenAC81C7CC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel copies the interaction token and the `PickerOptions` once and gives the service the copies. Options are refused `InvalidArgument` when `rights` is zero or has a bit outside the rights mask, `lifetime` is above 2, `flags` has a bit above bit 1, a reserved word is nonzero, or one of the three buffers is longer than 4,096 bytes or outside the caller's address range; a set `startLocation` must be a Node of the caller. The service receives the options with the two handle fields cleared.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validating one copy and forwarding another would let a second thread change the record in between. LibTessera 14.2 defines the fields and their ranges; it bounds none of the three texts, and 4,096 bytes is the bound EX-128 already gives a name.
         """#)
 

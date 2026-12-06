@@ -8,13 +8,13 @@ enum DecisionMM117TransparentLargePagePromotionRequiresEvery2B1DB9EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Transparent large-page promotion requires every base page in the extent to be resident in consecutive physical frame slots, including copy-on-write frames. File-cache leases, compressed blocks, swap slots and holes are not promotable even though leases count as committed memory for accounting.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.2 permits promotion only for contiguous physical memory. Logical population alone can describe frames scattered by decommit/recommit or opaque pager leases whose physical ordering the memory object space cannot prove; failing closed preserves ordinary base-page translations without changing contents.
         """#)
 

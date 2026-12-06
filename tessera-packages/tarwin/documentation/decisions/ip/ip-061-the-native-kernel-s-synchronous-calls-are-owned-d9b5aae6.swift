@@ -8,13 +8,13 @@ enum DecisionIP061TheNativeKernelSSynchronousCallsD9B5AAE6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The native kernel's synchronous calls are owned by `KernelServiceSpace` (`tarwin-ipc/kernel`), over the channels of `KernelChannelSpace`. One spin lock covers what is machine-wide (the bindings, the directory of parked receivers by (service, CPU), a second directory of the same shape for calls running on a donated scheduling context, the blocked callers and the per-CPU work chains); the parked receivers and the donations themselves are per-CPU tables touched only by their own CPU with preemption off, because each is a token of that CPU's scheduler state. Lock order: handle tables, a channel's lock, the scheduler's propagation lock, the service space's lock, then the channel space's gate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §16.4 does not say how Service state is shared between CPUs. A direct switch and its reply touch one CPU's state and take one uncontended lock for the directory entries a close needs; nothing takes a lock per CPU or scans.
         """#)
 

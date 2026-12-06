@@ -8,13 +8,13 @@ enum DecisionDV001For196RestartTeardownPreserve9DA6FD52 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         For §19.6 restart teardown, preserve outstanding data-path requests first, then quiesce interrupts, revoke MMIO, retire DMA and reset; resume in the order block replay, network queues, then one stream-overrun notification. Every teardown/resume primitive is idempotent and an uncertain result remains at that step for retry rather than rolling back or advancing optimistically. Removal performs best-effort fencing but always completes pending operations with `DeviceRemoved`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification fixes what must survive but not the exact serialization of the coordinator or the behavior of an uncertain hardware operation. This order never grants a replacement while old device access can remain active, and idempotent retry is the only safe meaning of an acknowledgement that may have been lost after the hardware acted.
         """#)
 

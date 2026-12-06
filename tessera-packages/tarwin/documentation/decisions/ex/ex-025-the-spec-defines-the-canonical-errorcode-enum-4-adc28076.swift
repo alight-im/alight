@@ -8,13 +8,13 @@ enum DecisionEX025TheSpecDefinesTheCanonicalErrorcodeADC28076 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec defines the canonical ErrorCode enum (§4): NotEntitled is 5 and QuotaExceeded is 32. Earlier rows and providers that mapped NotEntitled to AccessDenied (4) or quota exhaustion to TooManyHandles (33) are superseded; 33 remains correct only for handle-table exhaustion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The enum exists in the spec but was overlooked when the first providers were written; this row corrects EX-024 and the crash-reporter/power mappings.
         """#)
 

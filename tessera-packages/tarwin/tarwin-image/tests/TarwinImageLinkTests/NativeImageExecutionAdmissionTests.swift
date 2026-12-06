@@ -71,6 +71,25 @@ private func executionAdmissionRefusal(
   return nil
 }
 
+private func sharedExecutionAdmissionOutcome(
+  _ image: [UInt8], trustedFeatures: [UInt8],
+  currentTrain: LoaderTrainVersion, enrolledCertificate: [UInt8],
+  role: ImageRole = .kernel
+) throws -> NativeImageSharedAdmissionOutcome {
+  try admitNativeImageForSharedExecution(
+    image: image, architecture: .aarch64, role: role,
+    revocations: executionAdmissionRevocations(), at: testChainValidAt,
+    enrolledRoots: [
+      NativeImageEnrolledRoot(certificate: enrolledCertificate, signerClass: .tesseraRelease)
+    ],
+    currentTrain: currentTrain,
+    architectureBaselineSupported: true,
+    trustedFeatures: trustedFeatures,
+    authorizedEntitlements: Array("[]".utf8),
+    signerContext: LoaderSignerContext(
+      installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false))
+}
+
 @Suite struct NativeImageExecutionAdmissionTests {
   /// A validly signed kernel is execution evidence only when signature,
   /// train, CPU-feature, vector-scale, entitlement-policy and installation
@@ -145,5 +164,103 @@ private func executionAdmissionRefusal(
       enrolledCertificate: [1, 2, 3])
     #expect(executionAdmissionRefusal(outcome) == .signatureInvalid)
     #expect(executionAdmissionRefusal(outcome)?.runtimeReport?.number == 401)
+  }
+
+  /// Shared admission is the kernel's judge-once shape: train, CPU, signer,
+  /// entitlement and installation evidence are fixed once, while the scalable
+  /// vector question remains a cheap exact per-process decision.
+  @Test func sharedAdmissionSplitsMachineAndProcessScaleEvidence() throws {
+    let outcome = try sharedExecutionAdmissionOutcome(
+      executionAdmissionSignedKernel(),
+      trustedFeatures: executionAdmissionBaselineFeatures(),
+      currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+      enrolledCertificate: executionAdmissionRoot())
+    guard case .admitted(let admission) = outcome else {
+      Issue.record("valid signed kernel was not shared-admitted: \(String(describing: outcome))")
+      return
+    }
+    #expect(admission.artifact.signed && admission.entitlements.mask == 0)
+    #expect(admission.processScaleRefusal(1) == nil)
+    #expect(admission.processScaleRefusal(2) == .incompatibleProcessVScale)
+    #expect(admission.processScaleRefusal(2)?.runtimeReport?.number == 2)
+  }
+
+  /// The reusable shared answer must agree with one-shot execution admission
+  /// across a series of process scales. This parity guard keeps the hosted
+  /// judge-once surface from becoming a second policy implementation rather
+  /// than a decomposition of the loader's one execution-admission rule.
+  @Test func sharedAdmissionAgreesWithOneShotAdmissionAcrossProcessScales() throws {
+    let image = try executionAdmissionSignedKernel()
+    let features = try executionAdmissionBaselineFeatures()
+    let root = try executionAdmissionRoot()
+    let train = LoaderTrainVersion(year: 26, month: 11, week: 1)!
+    let sharedOutcome = try sharedExecutionAdmissionOutcome(
+      image, trustedFeatures: features, currentTrain: train, enrolledCertificate: root)
+    guard case .admitted(let shared) = sharedOutcome else {
+      Issue.record("valid signed kernel was not shared-admitted")
+      return
+    }
+    for scale in [UInt8(1), 2, 3, 255] {
+      let oneShot = try executionAdmissionOutcome(
+        image, trustedFeatures: features, processVScale: scale,
+        currentTrain: train, enrolledCertificate: root)
+      #expect(shared.processScaleRefusal(scale) == executionAdmissionRefusal(oneShot))
+    }
+    guard case .admitted(let processAdmission) = shared.admissionForProcessScale(1) else {
+      Issue.record("matching shared process scale did not compose into admission")
+      return
+    }
+    #expect(processAdmission.artifact.buildID == shared.artifact.buildID)
+    #expect(processAdmission.entitlements.mask == shared.entitlements.mask)
+    guard case .refused(let refusal) = shared.admissionForProcessScale(2) else {
+      Issue.record("mismatched shared process scale did not compose into refusal")
+      return
+    }
+    #expect(refusal == .incompatibleProcessVScale)
+  }
+
+  /// Shared admission retains the immutable byte snapshot it admitted. Later
+  /// mutation of the caller's array cannot change which target bytes the
+  /// per-process scale proof reads, because Swift copy-on-write value semantics
+  /// preserve the array inside the admission token.
+  @Test func sharedAdmissionScaleProofUsesTheAdmittedByteSnapshot() throws {
+    var image = try executionAdmissionSignedKernel()
+    let outcome = try sharedExecutionAdmissionOutcome(
+      image,
+      trustedFeatures: executionAdmissionBaselineFeatures(),
+      currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+      enrolledCertificate: executionAdmissionRoot())
+    guard case .admitted(let admission) = outcome else {
+      Issue.record("valid signed kernel was not shared-admitted")
+      return
+    }
+    image.withUnsafeMutableBytes { bytes in
+      bytes[bytes.count - 1] ^= 1
+    }
+    #expect(admission.processScaleRefusal(1) == nil)
+    #expect(admission.processScaleRefusal(2) == .incompatibleProcessVScale)
+  }
+
+  /// Once an image is shared-admitted, process-scale questions are the small
+  /// target-note check section 7.2 leaves process-local. They do not repeat
+  /// image authentication or grow with the number of processes asking.
+  @Test func sharedAdmissionProcessScaleChecksStayCheapAtProcessScale() throws {
+    let outcome = try sharedExecutionAdmissionOutcome(
+      executionAdmissionSignedKernel(),
+      trustedFeatures: executionAdmissionBaselineFeatures(),
+      currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+      enrolledCertificate: executionAdmissionRoot())
+    guard case .admitted(let admission) = outcome else {
+      Issue.record("valid signed kernel was not shared-admitted")
+      return
+    }
+    var refused = 0
+    let elapsed = ContinuousClock().measure {
+      for index in 0..<100_000 {
+        if admission.processScaleRefusal(UInt8(index % 3 + 1)) != nil { refused += 1 }
+      }
+    }
+    #expect(refused > 0)
+    print("shared native-image process-scale admission: 100000 checks in \(elapsed)")
   }
 }

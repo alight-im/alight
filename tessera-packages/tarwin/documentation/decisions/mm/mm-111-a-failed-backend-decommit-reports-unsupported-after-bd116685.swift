@@ -8,13 +8,13 @@ enum DecisionMM111AFailedBackendDecommitReportsUnsupportedBD116685 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A failed backend decommit reports Unsupported after argument, mapping, and authority validation, rather than InvalidArgument.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The composition's decommit boundary returns only success or failure; missing backing providers and other backend refusals do not make a valid address range malformed.
         """#)
 

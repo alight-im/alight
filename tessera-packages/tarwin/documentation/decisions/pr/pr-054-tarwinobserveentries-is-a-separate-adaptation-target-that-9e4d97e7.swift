@@ -8,13 +8,13 @@ enum DecisionPR054TarwinobserveentriesIsASeparateAdaptationTarget9E4D97E7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinObserveEntries` is a separate adaptation target that refines `KernelObserverPlatform` with the kernel's boot-time `ProbeDispatcher` and current-CPU answer, and supplies the single `enterProbe` forwarding implementation. `TarwinObserve` itself does not depend on the native-entry module.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PR-046 requires the architecture port to forward observation probe entry, current helper frame and trap recovery to the one dispatcher, but the observer must remain usable by kernels and tests that do not enter native probes. Keeping the adapter separate prevents every observability client from inheriting the architecture-owned `tarwin_probe_current_frame` link obligation while still making probe integration a linking exercise rather than per-kernel forwarding code.
         """#)
 

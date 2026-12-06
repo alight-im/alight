@@ -8,13 +8,13 @@ enum DecisionKC030KcoreExposesStandaloneSystemScopeMemory9DD1D796 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         kcore exposes standalone system-scope memory-ordering fences as `kernelMemoryFenceAcquire`, `kernelMemoryFenceRelease`, `kernelMemoryFenceAcqRel` and `kernelMemoryFenceSeqCst`. They lower directly to compiler atomic fences, are callable in any context, allocate nothing, and are explicitly not MMIO completion, cache-maintenance or TLB-synchronization barriers. `KernelSeqLock.readEnd` uses the public seq-cst fence rather than naming the compiler intrinsic itself.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.2 makes atomics part of the kernel standard library but does not state how multiword lock-free state machines order independent atomics. Operations with one atomic publication should use that operation's acquire or release ordering; a fence is needed where no single atomic access carries both directions, most importantly the load/load validation half of a seqlock. Keeping the primitive in kcore prevents architecture packages and lock implementations from bypassing the library boundary with raw compiler intrinsics, while the narrower documentation keeps it from being mistaken for the architected barriers device and translation maintenance still require. Tests: `KCoreTests` seqlock behavior and atomic publication coverage.
         """#)
 

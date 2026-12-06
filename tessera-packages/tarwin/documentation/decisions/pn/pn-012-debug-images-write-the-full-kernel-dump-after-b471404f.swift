@@ -8,13 +8,13 @@ enum DecisionPN012DebugImagesWriteTheFullKernelB471404F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Debug images write the full kernel dump after the panic record and before the reset; a failure in the dump does not prevent the reset. Release images never call the dump writer.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §28.4. The record is small and must be safe first; the dump is best effort.
         """#)
 

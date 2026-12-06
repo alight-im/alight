@@ -8,13 +8,13 @@ enum DecisionEX052LocallyInitiatedMpFastcloseUsesRfcE19A80EF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Locally initiated MP_FASTCLOSE uses RFC 8684 option R: the session immediately stops accepting data and each attached subflow owes a TCP RST carrying MP_FASTCLOSE with the peer's key. A publication refusal retains that subflow's obligation for a later service cycle; a successful publication resets and detaches it. The pump's fast-close result means the operation was accepted, not that every reset was already published.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.5 permits option R as an immediate connection teardown without the ACK variant's FASTCLOSE_WAIT retransmission state. Per-subflow pending obligations preserve the required signal when the bounded egress queue applies backpressure.
         """#)
 

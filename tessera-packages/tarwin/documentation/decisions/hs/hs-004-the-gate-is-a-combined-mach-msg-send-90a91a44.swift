@@ -8,13 +8,13 @@ enum DecisionHS004TheGateIsACombinedMach90A91A44 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The gate is a combined `mach_msg` send and receive on the task's kernel port, with a send-once reply right. Arguments and results use the register layout of Tarwin.md section 10.2 in the message body. A blocking call is answered when it completes; it holds no `tarwind` thread meanwhile.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

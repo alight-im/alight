@@ -8,13 +8,13 @@ enum DecisionTS194TarwintimeReadsX64Aarch64AndRv64D7C86655 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinTime` reads x64, aarch64 and rv64 steal-time records as `ParavirtualStealTime.read` with each format's exact sequence discipline: versioned consistent copies for x64 and SBI, one atomically stored count for Arm whose nonzero revision or attributes word is corruption rather than evidence. The sample carries both the lifetime stolen nanoseconds and the currently-preempted bit.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.7 requires steal-time accounting and the preempted bit is the evidence contended-lock waiters need before deciding spinning is pointless. The three formats differ in layout and sequence discipline, so one reader per format with exact parity is the only correct consumption; treating any of them as another either reads the wrong offsets or accepts torn state. Tests: `ParavirtualStealTimeTests` exact readback per format, mid-update and corruption refusal, concurrent-publisher consistency.
         """#)
 

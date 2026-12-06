@@ -8,13 +8,13 @@ enum DecisionLD089ValidatePersonalityRoutinePointersAP5FFF3AAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate personality-routine pointers: a `P` augmentation personality pointer decoded with an absolute or pc-relative, non-indirect encoding must lie inside an executable PT_LOAD memory extent of the image.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The personality routine is code the unwinder calls for every frame of the CIE's functions (TVISA §14.4); a pointer outside executable memory cannot name it, so no unwind through those frames could proceed.
         """#)
 

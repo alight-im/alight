@@ -8,13 +8,13 @@ enum DecisionLT011TesseraSystemEventsWhoseRecordLayoutA61AFEC8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tessera.system` events whose record layout LibTessera does not define (`networkChanged`'s NetworkSummary) are delivered as their raw body, and events with an unknown ordinal are reported as unknown rather than refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The summary's layout is not specified anywhere; inventing one would be wrong for every producer. Unknown events must not break an application built against an older library.
         """#)
 

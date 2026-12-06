@@ -8,13 +8,13 @@ enum DecisionHS007TarwindNeverAsksForAnotherTask9DAE3B1D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwind` never asks for another task's task port. The task host maps, protects, unmaps and starts threads in its own task on `tarwind`'s instruction, over the task's command port. `tarwind` trusts nothing the task host reports.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

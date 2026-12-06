@@ -8,13 +8,13 @@ enum DecisionEX154TheWaitOnAddressPriorityInheritanceA7386E99 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The wait-on-address priority-inheritance boundary passes an already sampled 32-bit word value into live-owner resolution, never the user-memory accessor. `Sync.wait32` resolves the owner bits of its equality-checked expected word; requeue alone samples the target word lazily at the locked queue decision and resolves that single sample.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 15.2 ties donation to the owner thread identifier in the wait word. Passing the accessor into owner resolution permits a second user-memory read before the queue lock's equality check, so a concurrent user write can make PI silently disappear or describe a word other than the one that admitted the waiter. Encoding the one-sample rule in the provider interface removes that race class rather than relying on each integrator to avoid it.
         """#)
 

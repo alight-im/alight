@@ -8,13 +8,13 @@ enum DecisionTA023LifecycleCheckEmbeddedShCompilesTarwintasklifecycle47D5FC1F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `lifecycle/check-embedded.sh` compiles `TarwinTaskLifecycle` and every kernel module it joins in dependency order as freestanding Embedded Swift with heap allocation disabled for aarch64, x64 and rv64, submitting every compiler invocation through the machine-wide Swift queue. The gate compiles the lifecycle target itself rather than relying on the host SwiftPM build or on the embedded gates of its dependencies.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lifecycle composition is kernel code, but it was the only layer in its dependency edge without target-package proof that the whole module could enter the kernel image. Its host build uses the ordinary Swift runtime and can hide allocation or host-only standard-library use in lifecycle-specific generic instantiation and module glue; dependency gates prove their own modules, never this one. Compiling the exact dependency chain catches that packaging regression where the lifecycle layer changes, while linking and boot evidence remain the kernel composition's responsibility.
         """#)
 

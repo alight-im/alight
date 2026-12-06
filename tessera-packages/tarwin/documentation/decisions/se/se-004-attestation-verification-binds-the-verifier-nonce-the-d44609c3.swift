@@ -8,13 +8,13 @@ enum DecisionSE004AttestationVerificationBindsTheVerifierNonceD44609C3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Attestation verification binds the verifier nonce, the complete measured-boot state, certified/standard root and measured developer/debug modes before accepting the quote or identity chain.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A valid signature over different platform state is not evidence for the installation being attested.
         """#)
 

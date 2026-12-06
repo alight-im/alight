@@ -8,13 +8,13 @@ enum DecisionEX144ThreadSettlsbaseAnswersInvalidargumentForA4FAD111F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Thread.setTlsBase` answers `InvalidArgument` for a value that is neither zero nor inside the user address range, and leaves the register unchanged. `ThreadControlContext.replaceTlsBase` carries the refusal; its default accepts every value.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         16-libtessera.md gives the call a `Result`. Writing a non-canonical address to the x64 FS base faults in the kernel, and no user thread pointer can lie outside the user range. The default keeps contexts that hold the value in memory unchanged.
         """#)
 

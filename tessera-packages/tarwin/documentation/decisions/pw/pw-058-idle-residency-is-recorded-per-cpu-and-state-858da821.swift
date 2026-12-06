@@ -8,13 +8,13 @@ enum DecisionPW058IdleResidencyIsRecordedPerCpu858DA821 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle residency is recorded per CPU and state (`IdleResidencyBook`): completed stays and their Boot-clock time. Only the CPU itself writes its row; any CPU may read, and each counter is exact though a read is not one instant across counters. A stay whose end is before its start on the clock counts as a stay of no time.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.5 has the power service report energy use and §34.2 compares idle power with Linux; without per-state residency a drain result cannot be explained. Atomic single-writer counters keep the idle path free of locks and independent of the number of CPUs.
         """#)
 

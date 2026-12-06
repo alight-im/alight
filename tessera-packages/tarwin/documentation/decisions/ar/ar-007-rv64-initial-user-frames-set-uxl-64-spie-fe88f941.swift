@@ -8,13 +8,13 @@ enum DecisionAR007Rv64InitialUserFramesSetUxlFE88F941 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 initial user frames set UXL=64, SPIE=1, SPP=0 and FS=Initial. The architecture-port `sstatus` constants use the privileged-architecture field positions: VS at bits 10:9, FS at bits 14:13 and XS at bits 16:15.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification requires complete initial architectural state but does not spell out the initial `sstatus` encoding. SPIE is required because SRET copies SPIE into SIE; FS=Initial matches the zero floating-point state the frame restores. Correcting the field positions prevents the port from accidentally labeling the FS field as a hypervisor VS field.
         """#)
 

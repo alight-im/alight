@@ -8,13 +8,13 @@ enum DecisionOB017PanicRecordValidationRequiresTheCanonical42B6A89A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Panic-record validation requires the canonical evidence order after the cause: repeating register/backtrace TLV pairs whose payloads name the same zero-based next CPU index, followed by exactly one log tail and one trace tail with no trailing bytes. A register payload must contain registers, a backtrace payload whole eight-byte PCs, and the CPU sequence must start at zero without gaps.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 requires registers of every CPU, backtraces and the log and trace tails. Merely requiring all four TLV kind bits somewhere in a checksummed record accepted partial, reordered or cross-CPU-mismatched evidence as complete. Because capture enumerates CPUs densely from zero, sequence validation proves exactly one pair for each captured CPU without allocation or a platform-count query.
         """#)
 

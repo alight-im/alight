@@ -8,13 +8,13 @@ enum DecisionFZ008TheHypervisorHarnessReadsSection23E6193BF1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hypervisor harness reads section 23.3 with these rights: map, unmap, assignDevice, VirtualCpu.create and run need manage; injectInterrupt and requestExit need signal; dirtyLog needs read. It drives the calls through a recording object layer holding one VirtualMachine and one VirtualCpu handle and requires that an operation runs only on the object its handle names, with that right, after the arguments passed, and that caller memory changes only by the exact result of a successful call. For a data abort it compares the fault page only within the guest's address space.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.3 lists the calls without their rights; the harness needs a fixed reading to tell a refusal from a defect, and the object-identity check holds whatever the handle encoding is.
         """#)
 

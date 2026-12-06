@@ -8,13 +8,13 @@ enum DecisionIM038KernelProfilePendingGainsALine4359D5FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `kernel-profile.pending` gains a line only in the request that brings a module into the kernel image, and only for files of that module whose kernel profile diagnostics were already on main; a file of a module the image already holds is never added. `TarwinMMPorts` joins the image with IM-037 and brings five files: two `unsafe` stores without a stated invariant in `KernelEntryStore`'s initializer (`TARWIN-K0003`), and the four functions that build a `LargeMappingPlatform` or `MemoryTagPlatform` in `@AnyContext` through an initializer that declares no context (`TARWIN-K0001`). Every build counts and reports them as not yet refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.1's diagnostics are run by the kernel build over the modules of the image, so a package outside the image is not checked until the composition links it. The list is a ratchet on what the image already holds; refusing a module for diagnostics its own package was never shown would leave §14.4's guard pages uncomposed for a finding that is about declarations, not behaviour (an initializer that only stores its arguments, and two stores of nil). The files stay named, so their owner sees them in every build and the line is removed when they are clean.
         """#)
 

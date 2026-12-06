@@ -8,13 +8,13 @@ enum DecisionLT005PerThreadRandomGeneratorsUseThe01B49D1A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Per-thread random generators use the seed form of `Random.fill` (one word: a 32-byte seed buffer, answering the reseed epoch) through the existing native random backend, and reseed when the kernel's epoch changes; on failure the caller's buffer is zeroed and the error returned.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §31 requires per-thread generators reseeded on a virtual-machine generation change. The seed form keeps bulk output out of the kernel; a failed fill must never leave bytes that look random.
         """#)
 

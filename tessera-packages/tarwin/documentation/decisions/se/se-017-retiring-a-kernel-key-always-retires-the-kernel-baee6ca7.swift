@@ -8,13 +8,13 @@ enum DecisionSE017RetiringAKernelKeyAlwaysRetiresBAEE6CA7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Retiring a kernel key always retires the kernel object even when backend zeroization is uncertain; the false result is evidence for backend retry or hardware-error escalation, never permission to continue using the key object.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.7 does not define destruction failure. Leaving the object ready after a failed zeroization would fail open and contradict the non-exported-key boundary; retiring the object is the safest narrow behavior while the trusted backend handles uncertain physical destruction.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDG001TarwindiagnosticIsTheSingleSemanticCatalogue50FCBB3B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinDiagnostic` is the single semantic catalogue for every §35 code; each value carries its exact area/number, owning kernel-log category and mandated response, and ASCII is emitted only at serialization.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A stringly typed label can drift from the refusal, termination, restart or panic it is meant to evidence. One catalogue makes every diagnostic testable and keeps panic paths non-allocating.
         """#)
 

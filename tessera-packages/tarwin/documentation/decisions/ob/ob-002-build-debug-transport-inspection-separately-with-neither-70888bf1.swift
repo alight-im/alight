@@ -8,13 +8,13 @@ enum DecisionOB002BuildDebugTransportInspectionSeparatelyWith70888BF1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Build debug transport inspection separately, with neither dependency nor entry point in release trace code.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A boot option must not enable a release-image debugger.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPD015ADeviceTreeRegisterBlockIs0051B54A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A device-tree register block is published as memory only when every ancestor bus has `ranges` and the block lies inside one entry; device-tree interrupts are published as raw specifier cells with the controller's phandle; a disabled node hides its subtree; a malformed blob is refused whole.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An address on a bus without `ranges` (I2C, SPI) is not a CPU address, and guessing an identity mapping could grant a driver the wrong memory. Interrupt cells are binding-specific and belong to the interrupt controller's owner to decode.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS035SmpWakeRoutingMarshalsInstantaneousLoad22E46ED6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SMP wake routing marshals instantaneous load as the count of ready or running threads on each CPU. Sleeping, suspended, receiving and serving slots add no load; the count is only a tiebreak after section 12.6 hard placement, demand and energy ordering.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 requires balancing but does not define load. Runnable count is queue-local, bounded and does not mistake EEVDF weight for utilization; donated service is represented by the donor or running slot rather than counting the server independently.
         """#)
 

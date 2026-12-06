@@ -8,13 +8,13 @@ enum DecisionLD044RecognizeStrictBinary128RuntimeIdentifiers0x0170190F3B3A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Recognize strict binary128 runtime identifiers `0x0170` through `0x0182` as assigned TVISA runtime entries, while rejecting the adjacent reserved identifiers. Runtime resolution, development-entry policy and target ABI/tag validation remain caller-owned evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §12.2 assigns the strict forms of the `0x0070`–`0x0082` binary128 entries at identifier + `0x0100`; treating them as reserved would make a conforming strict-f128 image impossible to bind, while widening the range further would admit reserved identifiers.
         """#)
 

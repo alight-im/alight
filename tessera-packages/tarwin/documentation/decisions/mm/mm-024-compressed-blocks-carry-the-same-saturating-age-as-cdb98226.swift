@@ -8,13 +8,13 @@ enum DecisionMM024CompressedBlocksCarryTheSameSaturatingCDB98226 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compressed blocks carry the same saturating age as resident frames: storage starts hot, successful restore refreshes, aging scans halve, and only cold reclaim-path (LZ4) blocks are zstd recompression candidates. Swap write-out is not use.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.6 recompresses long-unused pages, so usage must be tracked after compression as well as before it. Reusing the resident aging model keeps one coldness discipline across both backing states; zstd blocks never recompress because they already carry the background codec.
         """#)
 

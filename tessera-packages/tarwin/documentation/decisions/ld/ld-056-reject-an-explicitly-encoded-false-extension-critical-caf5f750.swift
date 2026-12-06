@@ -8,13 +8,13 @@ enum DecisionLD056RejectAnExplicitlyEncodedFalseExtensionCAF5F750 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject an explicitly encoded false extension `critical` BOOLEAN while retaining X.509’s absent-default noncritical semantics.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains are DER X.509 certificates. Extension `critical` is `DEFAULT FALSE`, and DER does not encode a defaulted value; accepting the explicit false form admits bytes outside DER even when the resulting criticality is unchanged.
         """#)
 

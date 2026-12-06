@@ -8,13 +8,13 @@ enum DecisionRC025OneAgingEpochIsAtomicFromCD69D7B2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One aging epoch is atomic from the pressure thread's point of view (`executeAgingEpoch`): resident pages age once through tarwin-mm's epoch halving, each compressed segment ages once through its intrusive age lists, and the pool directory's per-segment coldness summary is republished from the aged indexes before any later ladder decision reads it. An empty segment publishes coldest age 255, which victim selection already treats as no-candidate rather than as cold memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.6 requires aging of compressed memory but does not state how the resident and compressed halves compose. Aging only resident memory, or aging blocks without refreshing the directory summary swap ordering consults, are the two composition mistakes a split implementation invites; keeping the join in one function makes the epoch boundary explicit so evidence collection never halves twice and a non-epoch pass performs none of the work. Tests: `agingEpochHalvesCompressedBlocksAndPublishesDirectoryColdness`.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionST030A5PreservesLibtesseraSAppend3076B94A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A.5 preserves LibTessera's append sentinel: a `write` request with offset `UInt64.max` appends at the server's serialized current EOF. The sentinel is part of the server protocol rather than being resolved by the kernel mount, because only the server can serialize its mutable EOF for a network or host-backed volume. Host-folder writes use `O_APPEND` and report the consumed byte count like positional writes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `File.write` defines `UInt64.max` as append atomically. If the kernel mount first read attributes and substituted a numeric offset, a concurrent append could overwrite or interleave at a stale EOF; a server-local sentinel is the smallest boundary that can implement the required atomic position reservation for every user-space filesystem.
         """#)
 

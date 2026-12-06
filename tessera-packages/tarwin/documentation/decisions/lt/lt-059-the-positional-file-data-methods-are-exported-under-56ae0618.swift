@@ -8,13 +8,13 @@ enum DecisionLT059ThePositionalFileDataMethodsAre56AE0618 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The positional file data methods are exported under the exact contract names `fileReadAt` and `fileWriteAt`; the train-private call numbers remain `TarwinCall.fileRead` and `TarwinCall.fileWrite`, and no second user-facing spelling is exported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera.md section 23 says `File.read` and `File.write` are exported as `fileReadAt` and `fileWriteAt`, while Tarwin's generated train-private operation names are not part of that user contract. Keeping one exact spelling makes the surface auditable without renumbering kernel operations; `KernelCallTests` and the Namespace kernel tests exercise the exported names through the kernel decoders.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSY042KernelmutexKernelrwlockAndKernelseqlockHaveInterrupt139A33C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelMutex`, `KernelRwLock` and `KernelSeqLock` have interrupt-safe forms of every gate-protected operation. Sleeping-lock admission, cancellation, release, inheritance snapshots, owner snapshots and owner visitation mask immediately before the state gate and restore the exact caller token only after it is released, with donation, wake and owner evidence publications inside the masked section. Mutex adaptive spinning stays outside the mask because it holds no gate; `currentOwner` and sequence-lock readers need no mask because they never take one. Sequence-lock writers use a begin/end ticket or the scoped form, with both odd/even publications inside the masked writer-gate section.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A sleeping lock cannot itself be acquired in interrupt context, but its timeout, cancellation, wake evidence and ownership publication can be driven by timer or device interrupts on the same CPU as an interrupted thread-context operation. Before these forms there was no correct caller-side discipline for that sharing: masking only the spin lock acquisition still left the complete mutation/publication edge outside the architecture mask, while forgetting the mask deadlocked the interrupt on the gate its victim held. Sequence-lock writers have the same same-CPU gate shape even though readers remain lock-free. Tests: `LockInterruptTests`.
         """#)
 

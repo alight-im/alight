@@ -8,13 +8,13 @@ enum DecisionOB064ThePolledWriterDrivesTheBoot4F2BE41E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The polled writer drives the boot device through a work area: whole 4 KiB pages reserved and mapped for the boot device at boot, known by kernel address and bus address (`PolledWorkArea`). Queues, request headers and the transfer buffer live there, memory is copied through the transfer buffer, and the device is never given the address of dumped memory. Registers are reached through `PolledDeviceAccess` (load, store, stall), which the composition implements; the dump partition is a block range the composition supplies (`DumpPartition`), checked against the device's size at bring-up. Every wait is bounded by `PolledLimits`; a device that stops answering or reports itself broken is not driven again. The checksum's slicing tables take the last 8 KiB of the transfer buffer when it is at least four times that, otherwise the checksum runs a byte a step.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         At a panic nothing may be allocated, no IOMMU mapping may be changed and no interrupt is taken. A device given bus addresses of arbitrary memory would need mappings for all of it; copying costs one pass and keeps the device confined to pages it could already reach. Finding the partition (GPT) belongs to boot, not to the panic path.
         """#)
 

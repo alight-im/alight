@@ -8,13 +8,13 @@ enum DecisionGP076OnTheTesseraTvgpuControlPageC0871EB7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On the `tessera.tvgpu` control page, a `REG_SUBMIT` store of 3 registers the image as the lane's one presentation surface; stores of 1 and 2 register and retire plain images. A lane has at most one live surface registration, a surface is also a registered image for blit-source resolution, and a lane with no registered surface fails its first command's submission as inadmissible.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MosaicDisplay profile 1 binds one surface grant per lane, but the device interface's registration protocol otherwise gave the device no way to know which registered image a present command targets: commands name a wire integer, and guessing or first-use binding would make an untrusted byte choose the presentation target. One explicit surface role keeps target selection part of the atomic registration evaluation, keeps blit-source images unprivileged, and matches the lane-per-surface grant model the compositor path already composes.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS006ComputeFrequencyDemandAsTheSaturated096D1F5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compute frequency demand as the saturated sum of decayed utilization and QoS boost, raised to any active work-interval demand, then choose the least-energy point meeting it. Choose the lowest-power idle state whose residency fits the prediction and whose entry plus exit latency fits the QoS tolerance.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 names the inputs and objective but not their combination or tie ordering; saturating arithmetic and fail-closed latency checks avoid underprovisioning.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM110AFailedBackendObjectCopyReports8F714741 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A failed backend object copy reports Unsupported after handle, authority, and extent validation, rather than OutOfRange.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The composition's copy boundary currently returns only success or failure; a valid range is not out of range merely because its backing provider cannot perform the copy.
         """#)
 

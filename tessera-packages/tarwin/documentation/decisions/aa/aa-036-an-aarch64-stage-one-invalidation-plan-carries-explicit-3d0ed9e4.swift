@@ -8,13 +8,13 @@ enum DecisionAA036AnAarch64StageOneInvalidationPlan3D0ED9E4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An aarch64 stage-one invalidation plan carries explicit machine-wide FEAT_TLBIRANGE availability and exposes construction directly from `ArmOptionalProcessorFeatures`. When the feature intersection is absent the same bounded iterator emits one mandatory single-page inner-shareable broadcast per exact 16 KiB page; when present it keeps the existing largest exact range decomposition. Neither mode rounds outside the requested interval or allocates storage.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.3 requires broadcast invalidation on aarch64, while FEAT_TLBIRANGE is only a §5.1 optional feature. A range-only iterator would be correct on some machines and architecturally undefined on others; duplicating fallback decomposition in memory-management composition would invite divergent rounding. Making feature availability plan state keeps the optional instruction an optimization and the single-page broadcast the correctness baseline.
         """#)
 

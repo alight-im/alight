@@ -8,13 +8,13 @@ enum DecisionMM011AllocatorEntryPointsChargeTheFullFB363DE8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Allocator entry points charge the full backing extent owned by an allocation: the small power-of-two slab slot, or the large allocation's page-rounded payload plus both guard pages. A provisional charge is taken before backing allocation, exactly undone if publication fails, and otherwise removed only after the backing free succeeds.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14.5 requires charging kernel memory to the job but does not define allocation granularity. Charging owned backing bytes rather than requested bytes accounts for memory unavailable to other jobs and avoids both undercharging and hidden allocator metadata in payload.
         """#)
 

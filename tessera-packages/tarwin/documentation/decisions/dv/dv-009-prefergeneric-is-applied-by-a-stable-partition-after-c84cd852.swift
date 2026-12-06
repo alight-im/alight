@@ -8,13 +8,13 @@ enum DecisionDV009PrefergenericIsAppliedByAStableC84CD852 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `preferGeneric` is applied by a stable partition after ordinary ranking and exclusions: candidates whose dictionaries do not constrain the device vendor keep their relative order before vendor-constraining candidates. It does not weaken specificity or declared score within either group and never admits a non-matching driver.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §6.5 names the override but not how it interacts with the total order of §6.2. A stable partition is the narrowest interpretation: it reverses only the vendor-origin advantage, rather than discarding the rest of the ranking evidence or matching requirements.
         """#)
 

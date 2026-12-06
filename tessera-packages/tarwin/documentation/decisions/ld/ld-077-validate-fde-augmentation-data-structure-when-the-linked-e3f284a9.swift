@@ -8,13 +8,13 @@ enum DecisionLD077ValidateFdeAugmentationDataStructureWhenE3F284A9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate FDE augmentation-data structure: when the linked CIE augmentation string begins with `z`, the FDE content after `initial_location` and `address_range` must open with a ULEB128 byte count whose data lies wholly inside the FDE record extent. FDEs of unaugmented CIEs carry no augmentation data.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DWARF CFI gives augmented FDEs a length-delimited data area so consumers can skip what they do not interpret; a count that overruns the record makes the boundary between augmentation data and CFI instructions unknowable, so the image cannot be unwound safely.
         """#)
 

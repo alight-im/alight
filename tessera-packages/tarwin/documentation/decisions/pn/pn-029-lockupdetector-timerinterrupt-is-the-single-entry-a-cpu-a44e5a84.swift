@@ -8,13 +8,13 @@ enum DecisionPN029LockupdetectorTimerinterruptIsTheSingleEntryA44E5A84 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `LockupDetector.timerInterrupt` is the single entry a CPU's timer interrupt calls: it stamps the interrupt heartbeat, runs the soft check on the CPU itself, then the hard check on its neighbour, and returns the first unhealthy verdict.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The order matters (a check made before the stamp would measure the CPU's own tick period against its neighbour's observer) and belongs in one place rather than in each architecture's interrupt path.
         """#)
 

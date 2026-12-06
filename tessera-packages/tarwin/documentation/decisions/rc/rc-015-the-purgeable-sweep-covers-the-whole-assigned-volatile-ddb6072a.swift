@@ -8,13 +8,13 @@ enum DecisionRC015ThePurgeableSweepCoversTheWholeDDB6072A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The purgeable sweep covers the whole assigned volatile extent in one pass, capped at the candidates that exist (`purgeSweepPages`), while pinned volatile pages are skipped exactly as tarwin-mm's `PurgeState` decides.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Volatile pages cost nothing but re-creation when wrong, so unlike compression or swap there is no write-out cost to amortize and no reason to slice the sweep. Pinning remains use by a device or copy, and dropping pinned contents would corrupt that user rather than reclaim memory.
         """#)
 

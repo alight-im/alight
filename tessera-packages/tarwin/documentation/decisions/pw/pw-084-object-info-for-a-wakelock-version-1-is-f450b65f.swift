@@ -8,13 +8,13 @@ enum DecisionPW084ObjectInfoForAWakelockVersionF450B65F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Object.info` for a WakeLock, version 1, is 96 little-endian bytes: state (`UInt32`: 0 active, 1 expired, 2 revoked), kind (`UInt32`), the acquiring process's koid, the Boot-clock deadline (zero for none), the reason's length (`UInt64`) and the reason in 64 bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §18.2 says only that `Object.info` shows a revoked lock; no record is laid out anywhere. The fields are what the audit record already holds, so nothing new is disclosed to a holder of the handle with Inspect.
         """#)
 

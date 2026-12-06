@@ -89,6 +89,10 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// carrying note 6 is valid image-format evidence elsewhere, but not as a
   /// boot-set member.
   case finalizedNativeImage(String)
+  /// A native member is well formed for its ELF architecture but not admitted
+  /// to the independently supplied machine evidence. The nested value is the
+  /// exact tarboot admission boundary that refused it.
+  case machineAdmission(member: String, failure: BootSetMachineAdmissionFailure)
 }
 
 /// The enrolled signer class established for a non-kernel native image. This
@@ -129,6 +133,11 @@ public struct BootSetVerification: Equatable, Sendable {
   /// without independent trust-store input; the kernel is absent because BO-052's
   /// tarboot boundary authenticates it separately.
   public var authenticatedImageSigners: [String: BootSetNativeImageSignerClass]
+  /// Whether section 6.3 machine admission also succeeded for every native
+  /// member. This is true only when the caller supplied independent train,
+  /// baseline, trusted CPU-feature and process scalable-vector evidence; it is
+  /// never inferred from the archive or the host running the verifier.
+  public var machineAdmitted: Bool
 }
 
 /// Independent trust evidence used when a signed boot-set proof authenticates
@@ -237,10 +246,16 @@ private func bootSetAuthentication<S: ByteSource>(
 /// run the loader's production embedded-proof authentication for init, DeviceKit,
 /// LibTessera and drivers; no member is looked up a second time and the kernel
 /// remains for `verifyBootKernelImageSignature` because tarboot is its consumer.
+/// Supplying `machineEvidence` additionally proves the section 6.3 machine
+/// admission half in tarboot's deterministic order: init, DeviceKit manager,
+/// LibTessera and drivers first, then the kernel's measured-installation train,
+/// baseline, CPU-feature and scalable-vector evidence. No target fact is taken
+/// from the host or inferred from artifact bytes.
 public func verifyBootSetArtifact<S: ByteSource>(
   _ archive: S, architecture: KernelImageArchitecture, driverNames: [String],
   authenticatedSigner: BootSignerClass? = nil,
-  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
+  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil,
+  machineEvidence: BootSetMachineEvidence? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   let authentication = bootSetAuthentication(
     archive: archive, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
@@ -275,9 +290,10 @@ public func verifyBootSetArtifact<S: ByteSource>(
     return verification
   }
 
-  func image(_ member: BootMember, _ name: String, role: ImageRole)
-    throws(BootSetVerificationRejection) -> ImageVerification
-  {
+  func image(
+    _ member: BootMember, _ name: String, role: ImageRole,
+    machineRole: BootSetMemberRole
+  ) throws(BootSetVerificationRejection) -> ImageVerification {
     let bytes = try memberBytes(member, name)
     let verification: ImageVerification
     if role != .kernel,
@@ -302,7 +318,22 @@ public func verifyBootSetArtifact<S: ByteSource>(
         throw .image(member: name, rejection: rejection)
       }
     }
-    return try unfinalized(verification, name)
+    let verified = try unfinalized(verification, name)
+    if let machineEvidence {
+      if role == .kernel {
+        if let failure = bootSetKernelMachineFailure(
+          bytes, machine: architecture.machine, evidence: machineEvidence)
+        {
+          throw .machineAdmission(member: name, failure: .kernel(failure))
+        }
+      } else if let failure = bootSetNativeImageMachineFailure(
+        bytes, memberRole: machineRole, imageRole: role,
+        machine: architecture.machine, evidence: machineEvidence)
+      {
+        throw .machineAdmission(member: name, failure: .nativeImage(failure))
+      }
+    }
+    return verified
   }
 
   let inventory = bootSet.inventory
@@ -312,11 +343,15 @@ public func verifyBootSetArtifact<S: ByteSource>(
   // Verification preserves that order exactly so the first refusal is the
   // same evidence tarboot would produce; the kernel follows because it is
   // excluded there only to receive the stricter measured-kernel rules.
-  let initVerification = try image(inventory.initProcess, "tessera.init", role: .systemExecutable)
+  let initVerification = try image(
+    inventory.initProcess, "tessera.init", role: .systemExecutable,
+    machineRole: .initProcess)
   let deviceKitVerification = try image(
-    inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable)
+    inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable,
+    machineRole: .deviceKitManager)
   let libTesseraVerification = try image(
-    inventory.libTessera, "LibTessera", role: .systemFramework)
+    inventory.libTessera, "LibTessera", role: .systemFramework,
+    machineRole: .libTessera)
 
   var drivers: [ImageVerification] = []
   drivers.reserveCapacity(inventory.driverCount)
@@ -324,9 +359,12 @@ public func verifyBootSetArtifact<S: ByteSource>(
     guard let driver = inventory.bootDriver(index) else {
       throw .inventory(.missing(.bootDriver(index)))
     }
-    drivers.append(try image(driver, driverNames[index], role: .driver))
+    drivers.append(
+      try image(
+        driver, driverNames[index], role: .driver, machineRole: .bootDriver(index)))
   }
-  let kernelVerification = try image(inventory.kernel, "kernel", role: .kernel)
+  let kernelVerification = try image(
+    inventory.kernel, "kernel", role: .kernel, machineRole: .kernel)
 
   var rootHash: [UInt8] = []
   rootHash.reserveCapacity(32)
@@ -347,7 +385,8 @@ public func verifyBootSetArtifact<S: ByteSource>(
     deviceKitManager: deviceKitVerification,
     libTessera: libTesseraVerification,
     drivers: drivers,
-    authenticatedImageSigners: authenticatedImageSigners)
+    authenticatedImageSigners: authenticatedImageSigners,
+    machineAdmitted: machineEvidence != nil)
 }
 
 /// The in-memory convenience form of boot-set artifact verification. The
@@ -356,10 +395,12 @@ public func verifyBootSetArtifact<S: ByteSource>(
 public func verifyBootSetArtifact(
   _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
   authenticatedSigner: BootSignerClass? = nil,
-  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
+  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil,
+  machineEvidence: BootSetMachineEvidence? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   try verifyBootSetArtifact(
     BootSetArrayBytes(bytes: archive), architecture: architecture, driverNames: driverNames,
     authenticatedSigner: authenticatedSigner,
-    nonKernelImageAuthentication: nonKernelImageAuthentication)
+    nonKernelImageAuthentication: nonKernelImageAuthentication,
+    machineEvidence: machineEvidence)
 }

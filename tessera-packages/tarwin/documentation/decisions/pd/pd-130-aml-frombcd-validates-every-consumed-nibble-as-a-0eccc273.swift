@@ -8,13 +8,13 @@ enum DecisionPD130AmlFrombcdValidatesEveryConsumedNibble0ECCC273 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         AML `FromBCD` validates every consumed nibble as a decimal digit, and `ToBCD` is defined only while the decimal digits fit the definition table's integer width (eight digits for revision 1, sixteen for revision 2 and later). Either failure is `AMLError.numericOverflow` before the operator's target is written.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ACPI 6.4 and ACPICA treat a non-decimal BCD nibble and decimal overflow as numeric-overflow errors; truncating them would publish a different time or device number than firmware wrote. Width matters because a 32-bit table cannot represent every decimal value its integer range can hold in BCD. Test `InterpreterTests.testBCDConversionsFollowTheTableWidthAndRejectBadDigits`.
         """#)
 

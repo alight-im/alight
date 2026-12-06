@@ -8,13 +8,13 @@ enum DecisionEX175TheKernelDoesNotInterpretAC9E49938 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel does not interpret a `Log.write` record: privacy redaction of the persisted log and the "crash-report-style capture" of a Fault entry (LibTessera 20.1) are the logger service's, which reads the level, process and thread from the record. The logger is woken through `DiagnosticsMachine.wakeLogReader` only when it has stored 1 in the directory's waiting word before sleeping; the kernel clears the word, so a burst of records makes one wake. The trace region has the same word and `wakeTraceReader`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The capture needs debug rights over the writing process, which a service holds and the call path does not; an unconditional wake per record would cost a scheduler call on every write.
         """#)
 

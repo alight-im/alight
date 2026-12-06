@@ -8,13 +8,13 @@ enum DecisionMM031SwapBackingAccessIsSlotIndexed9CD1A0F9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap backing access is slot-indexed in both directions (`SwapFrameSink`/`SwapFrameSource`): write-out allocates the ledger slot before asking the backing store for that slot location, and restoration looks up ciphertext per slot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.7 gives every swap slot an independent location in the swap file; a single shared output/input buffer cannot represent more than one live slot and silently conflates ciphertext of distinct pages.
         """#)
 

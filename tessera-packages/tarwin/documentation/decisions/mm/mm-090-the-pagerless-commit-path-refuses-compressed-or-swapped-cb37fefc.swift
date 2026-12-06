@@ -8,13 +8,13 @@ enum DecisionMM090ThePagerlessCommitPathRefusesCompressedCB37FEFC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The pagerless commit path refuses compressed or swapped pages before allocating any holes in the same object range. It does not report successful commitment until those pages have actually been restored to physical frames.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.3 promises physical backing on successful commit. A compressed block or swap slot is not a resident frame; transparent commit of those representations still requires the owning pool and swap provider to be wired into the call.
         """#)
 

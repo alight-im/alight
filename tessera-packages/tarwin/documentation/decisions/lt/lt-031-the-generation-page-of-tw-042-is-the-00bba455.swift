@@ -8,13 +8,13 @@ enum DecisionLT031TheGenerationPageOfTw04200BBA455 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The generation page of TW-042 is the LibTessera shared page that follows the time page: the second page of the region at the top of the user range (`GenerationPage.address(userRangeBits:pageSize:)`, the time page's address plus one page). It holds four little-endian 64-bit words, each read and written atomically (`GenerationPageLayout`): word 0 a sequence (zero before the first publication, odd while the kernel replaces the generation, otherwise even), word 1 the version `0x314E_4547_0000_0000`, words 2 and 3 the generation's low and high halves, both zero on a physical machine. `GenerationPage.current()` reads the words between two reads of the sequence, retries a bounded number of times while it is odd or changed, and answers nil for an unpublished page, another version or a replacement that outlasts the bound; `ThreadRandom` then draws nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.4 and TW-042 put the generation on a read-only page mapped into every process and Appendix A.2 gives the region, but neither states the page's place in it or its words, and no kernel package publishes it yet. The halves are the two words `Random.fill` returns with a seed (LT-005), so a seed and the page are compared without conversion. A sequence word makes a replacement of two words appear whole, as on the time page; a version word lets a later layout be refused instead of misread; failing closed keeps a reader from spinning on a page a stopped writer left odd.
         """#)
 

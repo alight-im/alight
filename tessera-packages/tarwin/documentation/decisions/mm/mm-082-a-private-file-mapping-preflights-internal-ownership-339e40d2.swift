@@ -8,13 +8,13 @@ enum DecisionMM082APrivateFileMappingPreflightsInternal339E40D2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A Private file mapping preflights internal ownership capacity for both its temporary file object and clone. If the temporary object's destruction fails, both remain retryable and the file backing is released only after the clone and original object have both been destroyed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Both objects can refer to the same retained pager identity during failed publication. Releasing it after destroying only one would leave the other with a dangling backing; reserving two records prevents cleanup failure from losing either object.
         """#)
 

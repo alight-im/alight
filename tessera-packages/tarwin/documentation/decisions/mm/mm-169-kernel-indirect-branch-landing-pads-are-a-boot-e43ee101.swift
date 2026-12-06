@@ -8,13 +8,13 @@ enum DecisionMM169KernelIndirectBranchLandingPadsAreE43EE101 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel indirect-branch landing pads are a boot-validated sorted unique index. Validation is the one linear input pass; every later target membership query is binary search with probe evidence, and writable memory remains unconditionally invalid regardless of table contents.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.14 requires BTI/IBT landing pads for kernel code while Tarwin’s performance rule forbids target validation cost proportional to unrelated kernel code. Sortedness is build metadata the boot composition can prove once, making a binary-search table exact without implicit allocation or per-query scanning.
         """#)
 

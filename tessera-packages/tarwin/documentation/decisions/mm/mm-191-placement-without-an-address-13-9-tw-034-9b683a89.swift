@@ -8,13 +8,13 @@ enum DecisionMM191PlacementWithoutAnAddress1399B683A89 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Placement without an address (§13.9, TW-034). `Memory.map` without `Fixed` and `Memory.reserve` with `hint` 0 are placed by the kernel: `MemoryCallContext.drawPlacementEntropy` returns 64 bits of the kernel's generator, the call reduces them to the 30 bits of stacks and heap spans (`randomSlide`), and the mapping takes the first gap at or above `ordinaryMappingRegionBase` plus that many pages; with guards the lower guard starts at the drawn point, and a reservation is aligned up from it. When nothing is free from the drawn point to the end of the region the first gap of the region is taken. A drawn placement never leaves the region (`firstFit` takes a `ceiling`); only a caller's own `hint` can place in another one. A context without a generator (the protocol's default) fails the call with `OutOfMemory` instead of placing it predictably. A nonzero `hint` is still the floor of the search and takes no draw. This supersedes MM-002 and MM-057 where they leave the draw to the caller.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec gave the entropy and the region and not who draws; LibTessera sends `hint` 0 by default and for every thread stack (LT-019), so against this package such a call failed. One draw width serves both rows because the kernel cannot tell a stack from a heap span and the table gives both 30 bits. The draw is one generator call and the search is the existing gap search, so placement costs what a hinted placement costs. Failing without a generator keeps a composition that forgot to supply one from handing out the same addresses in every process.
         """#)
 

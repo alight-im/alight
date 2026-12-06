@@ -8,13 +8,13 @@ enum DecisionOB015CrashReportValidationRequiresTheCapture46CB4457 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Crash-report validation requires the capture order exactly: fixed header, application identifier, developer team, registers and frame section. The fixed header's identity lengths define the following TLV lengths; the frame payload must hold complete eight-byte PCs, stored-frame count and truncation bit must agree, and no trailing or reordered section is accepted even when its CRC is correct.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 requires crash reports but does not say whether the train-private container is a set of independently ordered TLVs or one canonical structure. Canonical ordering and cross-field validation make equality of valid reports byte-for-byte and prevent a corrupted or reassembled report with a valid checksum from being archived as a different but still parseable crash.
         """#)
 

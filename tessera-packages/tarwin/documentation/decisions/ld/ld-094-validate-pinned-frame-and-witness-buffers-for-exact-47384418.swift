@@ -8,13 +8,13 @@ enum DecisionLD094ValidatePinnedFrameAndWitnessBuffers47384418 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate pinned frame and witness buffers for exact page size and relocation extent before use in the pager path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A wrapped or wrongly sized pinned buffer would silently corrupt verification input instead of being rejected at admission.
         """#)
 

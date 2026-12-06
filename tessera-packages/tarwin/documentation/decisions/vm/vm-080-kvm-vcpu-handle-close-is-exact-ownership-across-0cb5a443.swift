@@ -8,13 +8,13 @@ enum DecisionVM080KvmVcpuHandleCloseIsExact0CB5A443 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         KVM vCPU handle close is exact ownership across a concurrent `KVM_RUN`. Each vCPU serializes run admission and close state: `close` is refused while execution owns the vCPU; once close succeeds, a stale handle or a lookup that raced it can never enter the kernel, the vCPU is removed from its machine's live table, and the machine itself cannot close while any vCPU remains.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Closing a vCPU merely because its object reference survived in Swift did not prove execution had left KVM. The machine owner could then close machine and device state while the kernel still ran the vCPU, or a stale handle could enter after close had been reported. The admission/close handshake makes the handle lifetime match the kernel execution ownership without blocking machine teardown behind an arbitrary run. Test: the blocking-guest close race in `TVMMTests/KvmGate.swift`.
         """#)
 

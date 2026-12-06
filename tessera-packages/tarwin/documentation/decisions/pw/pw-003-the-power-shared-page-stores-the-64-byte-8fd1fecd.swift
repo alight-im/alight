@@ -8,13 +8,13 @@ enum DecisionPW003ThePowerSharedPageStoresThe8FD1FECD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The power shared page stores the 64-byte LibTessera PowerInfo record at bytes 0...63 and a kernel refresh sequence word at bytes 64...71; bytes 72...4095 remain zero. Publication is odd-sequence, ordered fields, even-sequence, then notification. Readers retry a torn sequence at most eight times and reject out-of-range field values.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Power.read is trapless, but neither LibTessera nor Tarwin specifies how a client knows a 64-byte shared-page refresh is complete. A sequence immediately after the ABI record preserves that record exactly while providing single-writer/multi-reader consistency in the pinned page already required for the trapless interface.
         """#)
 

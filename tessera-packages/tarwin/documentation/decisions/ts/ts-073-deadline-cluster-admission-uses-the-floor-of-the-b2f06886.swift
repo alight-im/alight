@@ -8,13 +8,13 @@ enum DecisionTS073DeadlineClusterAdmissionUsesTheFloorB2F06886 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Deadline-cluster admission uses the floor of the exact rational 90% capacity boundary in integer parts per billion, computed with full-width multiplication and division. It never sums nine independently floored tenths; the fractional boundary case therefore admits every integer utilization that is truly at or below 90%, while still failing closed above it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 fixes the 90% cluster utilization rule but not integer rounding in normalized ppb accounting. Flooring the exact boundary is the largest representable integer value that cannot exceed the mandate, and exact wide arithmetic avoids making admissibility depend on firmware capacity magnitude or decimal decomposition.
         """#)
 

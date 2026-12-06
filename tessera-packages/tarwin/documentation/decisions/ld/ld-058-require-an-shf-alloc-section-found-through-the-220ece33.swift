@@ -8,13 +8,13 @@ enum DecisionLD058RequireAnShfAllocSectionFound220ECE33 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Require an SHF_ALLOC section found through the loader’s read-only metadata lookup to correspond exactly between file offset and RVA inside a read-only PT_LOAD. A flag-zero section remains non-loaded metadata, and overlap with writable or executable segments remains invalid.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE permits `.tirload` only as SHT_PROGBITS with flags zero or SHF_ALLOC read-only and never in writable or executable segments. ELF SHF_ALLOC means the section occupies process memory, which only a PT_LOAD can supply; accepting an allocated section with no matching read-only load admits a section layout that cannot represent the declared memory bytes. The same containment is the natural ELF meaning of the loaded read-only TVISA metadata sections.
         """#)
 

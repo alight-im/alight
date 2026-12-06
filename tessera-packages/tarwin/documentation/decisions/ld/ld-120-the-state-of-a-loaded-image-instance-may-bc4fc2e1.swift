@@ -8,13 +8,13 @@ enum DecisionLD120TheStateOfALoadedImageBC4FC2E1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The state of a loaded image instance may be held in a protected code-signing record (SE-049) whose identifier is the image's build identifier. `NativeExecutableSegment.prepareProtected` publishes a page only when the record says exactly this instance (identifier and generation) is executable, verifies the frame, and on failure stores `invalid` through the gated writer. A failed page is refused and its process terminated even when that store cannot be made; the result then carries the gate's outcome (`invalidatedUnrecorded`) instead of reporting a recorded invalidation. A record that is loading, invalid, emptied or naming another image refuses the page without a store. `NativeCodeFaultState` remains for callers that keep the flag in ordinary kernel memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 rule 2 makes verification failure permanent for the image, and section 25.2 lists code-signing state as protected data; an in-memory flag can be cleared by a kernel write primitive, a protected record cannot be made executable again by any gated write. The spec does not say what page-in does when the gate itself fails; refusing the page is the only fail-closed answer, and hiding the unrecorded state would let later page-ins of the same image succeed unnoticed.
         """#)
 

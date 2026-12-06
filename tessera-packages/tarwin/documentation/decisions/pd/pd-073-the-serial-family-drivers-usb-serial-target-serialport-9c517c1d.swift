@@ -8,19 +8,19 @@ enum DecisionPD073TheSerialFamilyDriversUsbSerial9C517C1D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `Serial` family (`drivers/usb-serial`, target `SerialPort`) is a control interface (`SerialPortEndpoint`: description, state with counters, a wake for the stream) and one ring pair of 64-byte records between the driver and its client. A record carries up to 56 bytes inline, or one tagged request (line coding, control lines, break, drain) answered by one reply with the same tag (`done`, `unsupported`, `invalid`, `failed`), or the modem signals. A data record with bytes set past its count, or of an unknown kind, is refused and counted, not guessed at.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md lists `Serial` and its client but defines no interface; serial traffic is small and latency-bound, so bytes inline in the A.4 records need no shared buffer region or grant per port.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §19; DeviceKit.md 11.2, A.4
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM009ThePortableKernelCopyTagModel6532D23B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The portable kernel-copy tag model compares the pointer's logical tag with every touched 16-byte granule before copying; architecture code supplies each granule's hardware memory tag. Development builds select synchronous user checking even when otherwise classed as applications.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.11 requires checked kernel accesses to user memory but leaves hardware tag instructions and per-granule storage to the architecture layer. Pre-copy validation avoids partially publishing data after a known tag fault.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM036FileFaultAccessPatternIsPer6056E871 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         File-fault access pattern is per object and forward-only: adjacent forward movement is sequential, a repeated forward stride larger than one is strided, and changing or backward movement is random. Readahead warms predicted cache positions through a read pin released immediately; it never installs an object lease or demand-resident entry. QoS and the reserve floor are fault-context inputs propagated through CPU and device fault composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.5 requires readahead sized by access pattern and QoS but does not define pattern inference or representation. Forward-only prediction is the only behavior justified by observed order, and immediate release follows MM-003's rule that readahead is opportunistic cache work rather than demand-resident memory.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAX003AnX64ThreadSInitialSupervisor28B03E02 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An x64 thread's initial supervisor shadow stack ends in one restore-token slot whose value is `token_address + 8 | 1`. Context switch uses the architected `RSTORSSP`/`SAVEPREVSSP` adjacency and stores the outgoing thread's next token address in its machine context.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Intel CET does not provide a writable SSP MSR for arbitrary supervisor context switching. The restore-token handoff is the architected mechanism; keeping CF between the two instructions preserves the required alignment-hole protocol.
         """#)
 

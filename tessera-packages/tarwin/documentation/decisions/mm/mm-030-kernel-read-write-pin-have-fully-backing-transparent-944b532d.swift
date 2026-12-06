@@ -8,13 +8,13 @@ enum DecisionMM030KernelReadWritePinHaveFully944B532D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel read/write/pin have fully backing-transparent variants that restore compressed and swapped pages through one `resolveBackingPages` path; demand-zero holes are never materialized by restoration.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 object operations must be transparent to backing state; without one composition integrators would open-code restoration and could read a swapped page as a zero hole or fail a DMA pin on invisible state.
         """#)
 

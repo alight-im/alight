@@ -8,13 +8,13 @@ enum DecisionMM028ReclamationIsOneComposedReclaimstepPurge715D8811 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reclamation is one composed `reclaimStep`: purge, then compression, then swap where the device class allows, with a failed mechanism falling through to the next and `exhausted` as the exact jetsam precondition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.10.3 fixes the mechanism order; leaving the composition to integrators would let pressure handling skip ahead or escalate to jetsam while compression or swap could still reclaim.
         """#)
 

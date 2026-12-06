@@ -8,19 +8,19 @@ enum DecisionPW150PowercallmachinePowerwakelockendedIsTheExactKernel3609D4CC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PowerCallMachine.powerWakeLockEnded` is the exact kernel-composition observation point for a wake lock that stops holding power without being released. `KernelPowerHost.wakeLockEnded` calls it with the attributed holder and terminal state under the power lock before publishing PEER_CLOSED; `TarwinPowerKernelLog`'s `reportWakeLockEnd` turns that same hook value into the §28.1 wake-lock entry, while an active state writes nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PW-069 defined expiry and revocation as kernel-log events, but the production power space only updated object signals and gave a composition no moment at which the terminal state and attribution were both known. Copying the table afterward could miss the ending or attribute it to a recycled generation, and logging before the table transition could report an end that never happened. One hook at the existing serialized state transition keeps the log, object publication and terminal record in the same order without making `TarwinPowerKernel` depend upward on the log package.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Logging inside `KernelPowerHost` directly (rejected: the kernel power layer would depend upward on tarwin-trace). Deriving endings from object closure (rejected: ordinary release is not a power event and a transferred handle can close long after expiry). Scanning the wake-lock table for terminal states (rejected: cost grows with capacity and can miss or duplicate transitions).
         """#)
 

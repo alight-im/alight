@@ -8,13 +8,13 @@ enum DecisionMM079MemoryUnmapReleasesOnlyTheRequested987EEBC8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.unmap` releases only the requested intersection of each reservation, splitting or trimming the reservation as needed even where mappings cover it. It accounts every intersecting mapping independently of reserved gaps, and preflights mapping and reservation split capacity before changing either.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.3 makes unmap range-based and releases reserved ranges. Releasing untouched reservation pages or skipping mapped bytes behind an unmapped reservation gap would break both fixed-map authority and backing lifetime; an unsuccessful split must leave the entire address-space state unchanged.
         """#)
 

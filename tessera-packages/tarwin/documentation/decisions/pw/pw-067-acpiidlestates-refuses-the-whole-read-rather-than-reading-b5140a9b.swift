@@ -8,13 +8,13 @@ enum DecisionPW067AcpiidlestatesRefusesTheWholeReadRatherB5140A9B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `acpiIdleStates` refuses the whole read rather than reading in part: `processors` for a UID list that names one twice or a CPU without exactly one processor object, `evaluation` for an idle object whose method fails, `malformedState` for a package of another shape (a count that is not the number of states, an unknown revision, a field that is no 32-bit integer, a register that is no Generic Register Descriptor, a `_CST` type outside 1…3, a latency sum or composite address that overflows), `capacity` when the pinned tables are too small, and `invalidTable` when `CPUIdleStateSet` would not take the result (two states of a CPU with one entry). A container's `_LPI` is read once however many processors lie under it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A partly read table would idle a CPU on guessed latencies; the same fail-closed rule as PW-060. Reading each container once keeps the read proportional to the namespace plus the processors, measured on 256 and 4,096 processors.
         """#)
 

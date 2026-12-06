@@ -8,13 +8,13 @@ enum DecisionEX072WorkerGeneratedTcpInitialSequenceNumbers3D23EB5C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Worker-generated TCP initial sequence numbers use the monotonic four-microsecond clock plus the high 32 bits of HMAC-SHA256 over the local and remote tuple, keyed by a fresh 128-bit worker secret. This applies to endpoint connects and listener SYN/ACKs; lower-level callers supplying explicit sequence numbers retain that responsibility.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 9293 section 3.4.1 requires clock-driven ISNs and recommends a secret tuple PRF to prevent off-path prediction. Koid-derived sequences expose future values, while independently random values alone do not provide the required clock-based selection.
         """#)
 

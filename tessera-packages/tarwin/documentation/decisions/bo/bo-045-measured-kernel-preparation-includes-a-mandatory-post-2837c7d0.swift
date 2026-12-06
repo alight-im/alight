@@ -8,13 +8,13 @@ enum DecisionBO045MeasuredKernelPreparationIncludesAMandatory2837C7D0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Measured-kernel preparation includes a mandatory post-admission anti-rollback composition point before measurement. The platform must discharge the previous confirmed boot's floor transition there, prove that it is not yet due, or boot recovery without a normal-slot transition; persistence uncertainty and transport failure refuse the boot before PCR/DICE side effects. Raw-SoC preparation passes through the same boundary.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.5 makes confirmed-boot floor advancement part of tarboot rather than init, while the authentication and measurement primitives alone left its ordering to caller discipline. A required hook keeps the transition architecture- and counter-transport-independent (TPM NV or secure element) without letting a boot composition silently omit it; performing it only after whole-archive, slot, rollback and native-image admission prevents unauthenticated bytes from moving the floor.
         """#)
 

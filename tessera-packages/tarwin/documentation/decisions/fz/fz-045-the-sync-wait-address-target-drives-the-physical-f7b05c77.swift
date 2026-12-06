@@ -8,13 +8,13 @@ enum DecisionFZ045TheSyncWaitAddressTargetDrivesF7B05C77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `sync-wait-address` target drives the physical-address wait queues through a normalized operation script rather than raw words. Shape bytes choose the page size, bucket count and sleeper-slot count of a real `AddressQueue` built on caller-owned storage; each operation's three 64-bit words are folded through boundary tables so mutations land on exact alignment edges, width validity boundaries, canonical versus forged priority-inheritance owners, deadline horizons and matching or non-matching object signal masks. The oracle is a FIFO model of section 15.2 bucketed exactly as the implementation is, and comparison is over the implementation's own published event stream (block, ready, move) rather than over internal state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 15.2 fixes wait32/wait64/wake/requeue behavior but not the bucket lattice's internal order, the exact point at which the deadline is sampled or how many times the load callback may run. FIFO wake order within one key is the only order compatible with the section's fairness requirement; sampling the deadline only after validation passes and loading exactly once before enqueue is the only behavior under which a hostile load cannot observe queue state or a forging owner cannot inherit priority. The requeue narrow-target rule (a wide waiter never moves to a key invalid at width 8) makes the whole requeue fail atomically because a partial move would strand waiters no wake can find. Tests `SyncFuzzTests`; target `tarwin-fuzz --target sync-wait-address`.
         """#)
 

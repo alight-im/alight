@@ -8,13 +8,13 @@ enum DecisionNET027PerApplicationInterfacePolicyIsOneD3DD5244 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Per-application interface policy is one decision per application per worker: `NetWorker.setApplicationInterfaceAccess(application:allowed:authority:)`. A worker serves one interface generation, so the set of interfaces an application may use is the set of workers that have not barred it. The call takes a `NetworkAuthority`, which can only be built from a resource object the resource directory registered as `network`. Endpoints carry the application of the caller that created them (`EndpointCallContext.callerApplication()`; 0 when the composition attributes nothing, and 0 is itself addressable by policy); an accepted stream takes its listener's application. A denial is applied before the call returns: every bind, listen, connect, send, group join and tunnel activation of the application's endpoints is refused with NotEntitled, existing streams, listeners (with their unaccepted streams), mailboxes, tunnels and streams still closing after their endpoint was destroyed leave the pump without a FIN, RST or leave report, in-flight operations complete Cancelled, and the endpoints signal peer-closed. Allowing the application again admits new endpoints only. Revocation reads the application's own endpoint set, never the endpoint table. Filtering rules stay on the packet-filter hook chain (NET-026).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §21.3 rule 2 says the network service installs which interfaces an application may use but gives no call, no identity for an application and no rule for traffic already flowing. Refusing only new traffic would let an established stream keep using a forbidden interface (for example cellular data), so the safest reading removes it; emitting a reset would itself be a packet on the forbidden interface. A revoked endpoint has lost its transport state, so reviving it on re-allow would present a stream whose sequence state is gone. Requiring the resource object rather than an entitlement bit follows §9.4, where the Network resource is the authority.
         """#)
 

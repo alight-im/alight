@@ -8,13 +8,13 @@ enum DecisionPN001TarwinpanicDoesNotDefineThePanic1D5DC81E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinPanic` does not define the panic record's bytes. It owns the §30 sequence, the cause, the per-CPU capture area, the lockup detectors, watchdog servicing, critical-service supervision and the recovery session; the record of §28.4 is written through `PanicPlatform.writeRecord`, whose composition feeds the capture area to the observability package's record writer. The package depends only on `kcore`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §28.4 owns the record format and one format must have one definition. Keeping §30 behind protocol boundaries makes integration a linking exercise, as the train requires.
         """#)
 

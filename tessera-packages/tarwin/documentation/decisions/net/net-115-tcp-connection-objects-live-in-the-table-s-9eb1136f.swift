@@ -8,13 +8,13 @@ enum DecisionNET115TcpConnectionObjectsLiveInThe9EB1136F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TCP connection objects live in the table's owner memory: `TcpConnectionObjectTable` formats one aligned object slot per `FlowTable` slot in caller storage, initializes a moved-in connection in place, moves it back out on removal and destroys live occupants at table teardown. The hosted `ConnectionTable` allocates only that object storage and the flow-index words; the per-connection class box and slot indirection of the array forms are retired from the kernel-profile path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NET-114 made listener backlog and promotion memory owner-supplied, but the connection objects themselves still hid per-connection allocation inside the transport table, blocking the kernel profile and divorcing object lifetime from the fixed ownership the table already enforces. Formatting object slots in caller storage makes connection memory as fixed and measured as the flow index itself, with destruction at teardown exact rather than collector-dependent. Tests: `ConnectionTable` suites and `check-kernel-profile.sh` on all three targets.
         """#)
 

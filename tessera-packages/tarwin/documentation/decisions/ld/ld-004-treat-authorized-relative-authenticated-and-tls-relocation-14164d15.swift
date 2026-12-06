@@ -8,13 +8,13 @@ enum DecisionLD004TreatAuthorizedRelativeAuthenticatedAndTls14164D15 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Treat authorized relative, authenticated and TLS relocation destinations as complete 8-byte slots in file-backed readable, writable, non-executable `PT_LOAD` data. Reject overlap between any two such slots or with an individual feature byte.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Load-time relocation is an initializer for file-backed data, must never write code or another record's destination, and section 7.3 requires cross-table overlap validation without giving a separate slot-file format.
         """#)
 

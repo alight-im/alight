@@ -8,13 +8,13 @@ enum DecisionLD103AValidatedInitializerPlanBorrowsThe492D3EDA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A validated initializer plan borrows the authenticated `.tirinit` bytes and decodes one fixed-size record at each invocation instead of copying records into allocated memory. The process/image owner must keep the authenticated image backing pinned and immutable for the plan's lifetime, the same backing lifetime required for later authenticated page-in.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.2 requires initializer order but does not define the invocation plan's storage. Copying a record list whose length comes from the image would allocate proportionally to image input inside the kernel, contrary to §8.2; the signed bytes already carry the records in immutable form, so borrowing them is the narrowest fixed-storage representation.
         """#)
 

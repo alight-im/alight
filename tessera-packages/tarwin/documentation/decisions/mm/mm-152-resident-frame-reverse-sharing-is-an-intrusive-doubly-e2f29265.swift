@@ -8,13 +8,13 @@ enum DecisionMM152ResidentFrameReverseSharingIsAnE2F29265 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Resident-frame reverse sharing is an intrusive doubly linked list of backing entries, threaded through fixed entry metadata with each frame's head in its fixed page slot. Contiguous copy-on-write retargeting walks exactly that list, validates the contiguous owner and reference count, and publishes the visit count as conformance evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 requires contiguous memory to preserve physical placement across copy-on-write, while Tarwin's performance rule forbids retargeting cost proportional to unrelated objects or pages. §8.2 forbids implicit allocation, so reverse links live in the caller-owned page entries and frame slots. Write-through aliases are excluded because they are not independent COW references; backing entries are the exact ownership boundary.
         """#)
 

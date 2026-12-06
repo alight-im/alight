@@ -8,13 +8,13 @@ enum DecisionDV003TheDevicekitManagerRegistryKeepsStable83054F92 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The DeviceKit manager registry keeps stable 128-bit IDs immutable, rejects duplicate stable IDs and dangling power dependencies, publishes client-visible properties only through family publication policy, and reports watcher overflow as an explicit lap followed by a rebuilt matching baseline. Lifecycle transitions are the exact DeviceKit §8.3 edges; property, family and power mutations are visible only as change notifications on already matched nodes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §5 defines registry semantics but not duplicate-ID handling, watcher overflow recovery, or whether implementation-internal properties are queryable; §8.3 gives states without a complete transition table. Treating the diagrammed lifecycle paths as exhaustive preserves recovery transitions without inventing shortcuts, while explicit lapping and baseline rebuild are the narrow lossless-resumption semantics for a finite watch queue.
         """#)
 

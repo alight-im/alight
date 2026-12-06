@@ -8,13 +8,13 @@ enum DecisionST001PositionalTrfsRangeWritesCommitOne840B66B2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Positional TRFS range writes commit one authenticated copy-on-write page at a time. Unaligned edge pages are merged through a caller-owned 4 KiB page after an authenticated read; full interior pages publish directly. A failure stops the range without a multi-page rollback.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS requires whole-page or EOF-fragment publication, while LibTessera File.write is positional and permits short transfers but does not make an entire scatter/gather range one transaction. Per-page copy-on-write is the narrowest composition of those rules; fabricating a multi-page atomicity primitive would require a format change the v1 spec does not define.
         """#)
 

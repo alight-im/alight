@@ -8,13 +8,13 @@ enum DecisionEX021TraceWireShapesUsePointerLength3891555F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Trace wire shapes use pointer/length pairs per string field: enabled/end (category), begin/instant (category, name, args), counter (+value), flow (+flowId, phase with Begin=0, Step=1, End=2 validated). Caps: category 64 bytes, name 128, args 4096 — a record must be bounded and the spec sets none. Validation errors surface even for disabled categories; a valid event on a disabled category is dropped without error. Flow phases above 2 are InvalidArgument.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec defines the calls but no caps, wire shapes or the interaction between validation and the disabled fast path; the caps mirror the log record bounds and validation-first matches the other providers.
         """#)
 

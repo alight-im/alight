@@ -8,13 +8,13 @@ enum DecisionST033ATrfsWatchPayloadOwnsCaller713EEAE5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A TRFS Watch payload owns caller-pinned fixed bytes as a bounded packed `WatchEvent` queue. Records use the exact LibTessera field layout and zero padding, reads drain only whole records, `Recursive` is never serialized as an event bit, rename events carry a nonzero pairing cookie and non-rename events carry zero. Capacity exhaustion arms one overrun; the next read discards stale queued bytes and reports `Overrun` once. Minting requires Enumerate on a directory or Read on a file, recursive scope is valid only on a directory with Traverse, and symbolic-link watches are unsupported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §13 fixes the packed event shape and overrun recovery but not the kernel queue representation, cookie canonicalization or link behavior. Caller-pinned fixed storage preserves the no-implicit-allocation object contract and makes compaction cost independent of event history. Once any event is dropped, surviving bytes cannot reconstruct a complete ordering; because the specified consumer recovery is a rescan after `Overrun`, discarding them cannot lose additional semantic information. The rights split is the exact one named by `Node.watch`, with Traverse added only for the subtree authority recursive scope claims.
         """#)
 

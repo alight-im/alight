@@ -8,13 +8,13 @@ enum DecisionMM066MemoryLockAndMemoryUnlockAre31DB8325 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.lock` and `Memory.unlock` are valid only for objects created with Discardable; other Memory objects fail BadState. Slice creation does not turn a shared or copy-on-write window into a Discardable object by itself.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera scopes both calls to Discardable objects. Treating the option as object state prevents ordinary memory from becoming silently purgeable after creation, while the mechanism already gives slices their own purge state.
         """#)
 

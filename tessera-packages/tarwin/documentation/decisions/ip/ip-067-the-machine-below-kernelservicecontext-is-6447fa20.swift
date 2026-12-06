@@ -8,13 +8,13 @@ enum DecisionIP067TheMachineBelowKernelservicecontextIs6447FA20 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The machine below `KernelServiceContext` is `ServiceCallMachine`: `thread` (the scheduler's identity of the calling thread), `onCPU(deadline:)` (runs a step with preemption off on the caller's CPU with that CPU's scheduler state, performs the switch the step left behind before preemption returns, and comes back when the calling thread runs again, saying whether it was resumed, timed out or cancelled), `withPropagation` (the scheduler's propagation lock and class accessors) and `notifyService(cpu:)`. The kernel also calls `runWork` from the service notification, `expire` from its timer and `withdraw`/`threadExited` for a receiver that times out, is cancelled or exits.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §16.4 says "switches directly" without naming the boundary to the context-switch code, which is architecture code outside this package. The protocol is the smallest set the context needs, so integration is implementing four members.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD067RequireEveryPtNoteFileExtent102D2336 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Require every PT_NOTE file extent to begin at or after the rounded file page following all nonzero PT_LOAD file extents. This applies to the complete note segment, not only to the build-identifier or signature records inside it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §18.2 orders the native image with loaded sections before non-loaded metadata, and the loader already uses page-granularity file ordering for load segments and requires the build identifier after them. Admitting leading note bytes inside the final load file page lets note metadata share the image file page or reorder around the existing record checks; requiring the whole segment to follow the loaded file pages is the narrow layout reading.
         """#)
 

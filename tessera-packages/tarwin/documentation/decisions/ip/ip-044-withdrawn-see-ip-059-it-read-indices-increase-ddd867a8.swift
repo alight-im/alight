@@ -8,13 +8,13 @@ enum DecisionIP044WithdrawnSeeIp059ItReadDDD867A8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Withdrawn; see IP-059. (It read "indices increase without wrapping" as an end of the ring at index `UInt32.max`, with a terminal exhausted state. TW-033 corrected Appendix A.4: indices wrap and a ring has no limit.)
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kept so that references to the identifier still resolve.
         """#)
 

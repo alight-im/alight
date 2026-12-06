@@ -8,13 +8,13 @@ enum DecisionDV028TheNetworkFamiliesOfThe90FFC1AE5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The network families of the §9.3 UserInitiated ceiling are `NetworkInterface`, `Wifi` and `Cellular`. A driver offering several families receives the highest ceiling any of them requires (UserInteractive above UserInitiated above Utility), and an empty or unrecognized family list is Utility. The Deadline-class permission is evaluated over the same offered-family list, true exactly when `Audio` or `Display` is present.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §9.3 names "network" without enumerating link-specific families and does not define composition for multi-family drivers. Wi-Fi and cellular drivers carry network traffic with the same latency sensitivity as Ethernet, so excluding them would contradict the ceiling's purpose; the maximum is the only composition that never leaves an interactive family's work at a utility ceiling.
         """#)
 

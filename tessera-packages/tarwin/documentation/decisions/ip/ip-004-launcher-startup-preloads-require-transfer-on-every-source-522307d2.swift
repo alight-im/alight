@@ -8,13 +8,13 @@ enum DecisionIP004LauncherStartupPreloadsRequireTransferOn522307D2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Launcher startup preloads require Transfer on every source handle even though the privileged write does not require Transfer on the child's bootstrap channel. The batch is preflighted after reserving and before moving anything; failure withdraws the reserved child bootstrap name, leaving no visible handle in either table.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.2 says the kernel installs the startup handles the Launcher lists but does not define the authority needed for those source handles. Transfer is the generic right for moving a handle through a channel. The kernel-mediated destination does not make the source capability irrelevant, and whole-batch preflight avoids partially moving a startup list.
         """#)
 

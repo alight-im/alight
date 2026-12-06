@@ -8,13 +8,13 @@ enum DecisionEX095RssQueueCountsAreNotLimited4D749CA9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RSS queue counts are not limited to powers of two. A power-of-two count uses the low hash bits directly, matching the existing RssKey fast path. Any other count requires the interface registration's indirection table: the same low hash bits choose a power-of-two-sized slot vector whose entries name hardware queues. Entries outside the queue range, empty or non-power-of-two table shapes are invalid registration.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 21.4 requires receive-side scaling for the hardware queues that exist and does not restrict hardware to power-of-two queue counts. Hash bits cannot directly name three or another non-power-of-two count without either modulo bias or an invented redistribution rule. An indirection table is the natural steering fact the driver already programs for RSS hardware: it preserves the hash's uniform low-bit selection while making the queue mapping explicit.
         """#)
 

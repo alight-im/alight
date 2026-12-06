@@ -8,13 +8,13 @@ enum DecisionIP022ActiveservicecallsSubmittrackedIsTheOnlyDirect1BF660EC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ActiveServiceCalls.submitTracked` is the only direct-donation submission composition edge: it reserves transaction capacity before the scheduler can create a donation, installs exactly that donation on the direct branch, and abandons the reservation on queued, expired, failed or wake-inconsistent branches. Direct tokens never escape the table as loose ownership.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP-008 fixes reservation-before-switch as a discipline but leaves two independently owned objects to be combined correctly by every caller. Making the composition edge atomic in the API removes the class of bug in which a fallback retains a reservation or a successful donation is never indexed, without changing the channel fallback semantics needed by messages over 128 bytes or four handles.
         """#)
 

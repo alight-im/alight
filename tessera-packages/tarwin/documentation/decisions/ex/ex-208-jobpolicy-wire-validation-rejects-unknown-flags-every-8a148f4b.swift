@@ -8,13 +8,13 @@ enum DecisionEX208JobpolicyWireValidationRejectsUnknownFlags8A148F4B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         JobPolicy wire validation rejects unknown flags, every nonzero reserved byte and values above the architectural process, thread and handle maxima as malformed input before quota or tightening logic. `maxQos` values above 5 are likewise malformed. Tightening compares only caller-stated axes: zero memory and CPU share inherit, while zero process count is a real empty-process policy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §32 gives fixed architectural limits and LibTessera §11 gives only a 64-byte record shape; treating unrepresentable values as quota exhaustion would make the same wire depend on current occupancy. Reserved words are checked individually so future kernels cannot silently reinterpret nonzero caller input. The zero semantics follow the field comments in the train ABI and preserve EX-130's width resolution.
         """#)
 

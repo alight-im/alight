@@ -8,13 +8,13 @@ enum DecisionBO015ForARawSocPayloadComposeF0EB79B3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         For a raw SoC payload, compose the Appendix A.1 memory inventory only after validating the complete device tree. Memory-bank edges round inward to the platform page size and device-tree/memreserve reservations round outward; partial edge bytes are omitted rather than released. The supplied device tree must use the flattened format's required 8-byte physical alignment; the tree, whole pinned boot-set pages and TBIB pages must be pairwise disjoint and contained in usable memory, and are carved as reserved, boot-set and boot-information descriptors respectively.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §§6.2 and 6.6 require the raw-payload chain to supply a device tree and memory map but do not define how unaligned device-tree memory evidence becomes page-owned memory-map entries. Conservative inward/outward rounding preserves every reservation without releasing fractional pages, while containment and disjointness checks prevent ambiguous ownership before the kernel receives TBIB.
         """#)
 

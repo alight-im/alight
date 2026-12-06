@@ -8,13 +8,13 @@ enum DecisionOB024PerformanceSessionCreationIsSplitAt45C006C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Performance-session creation is split at the public native boundary: owned thread/process sessions have no system-scope parameter path, and system-wide sessions require the pinned object registered as the singleton Debug resource. The prior scalar debug fact is confined to the module-internal object state machine.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.3 gives owners access to their own thread or process counters but requires the Debug resource for system-wide access. One public boolean-parameter creation API made the difference a caller-supplied scalar rather than object authority and allowed a composition to widen scope accidentally. Separate public entry points make the two normative authority relationships explicit while reusing the same noncopyable session implementation.
         """#)
 

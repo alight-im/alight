@@ -8,7 +8,7 @@ enum DecisionPD116LinesABridgeCannotSetA0E6E6DF2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lines a bridge cannot set. A rate is set when the chip's nearest divisor is within 3% of it (what an asynchronous receiver tolerates with margin) and refused as `unsupported` otherwise, never rounded silently; a framing the chip lacks (FTDI below 7 data bits, CH34x 1.5 stop bits) is refused the same way, and a CP210x's own refusal (a stall) is passed on as `unsupported`. After bring-up every bridge is at 9600 8N1 with DTR and RTS low, as the port's state says, since the chips cannot all be asked for their line. `sendBreak` is `unsupported` on bridges: their break is a level, and the driver has no timer to hold it for the asked time. (DeviceKit.md 11.2)
         """#)
 

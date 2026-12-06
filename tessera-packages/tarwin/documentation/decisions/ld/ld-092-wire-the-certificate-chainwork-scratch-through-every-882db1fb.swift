@@ -8,13 +8,13 @@ enum DecisionLD092WireTheCertificateChainworkScratchThrough882DB1FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wire the certificate chainWork scratch through every authenticated-image verification entry point (DebugSDK, W0 Authorization, Stage1), partitioning it into the four disjoint regions CertificateVerification requires, and bound the verification UTC input to Int64 range before conversion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Main already required the chainWork parameter but no caller supplied it, leaving chain verification without its mandated scratch; the UTC conversion was undefined for out-of-range values.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionUP015TarwinChangesMdIsCheckedBy8E195E22 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TARWIN-CHANGES.md` is checked by a single-pass validator: every `## YY.M.W` entry must contain all nine headings at the start of a line (Markdown emphasis allowed), entries run strictly newest-first or oldest-first, and the train being built must have an entry.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §33.6 states the required contents; a strict order makes duplicate detection constant-state however many trains the log holds.
         """#)
 

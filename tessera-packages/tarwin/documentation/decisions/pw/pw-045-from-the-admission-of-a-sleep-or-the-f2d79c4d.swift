@@ -8,13 +8,13 @@ enum DecisionPW045FromTheAdmissionOfASleepF2D79C4D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         From the admission of a sleep, or the start of a shutdown, until that transition has finished (including a recovery that is still retrying), the policy answers no to every polling question, and the composition revokes the directory's grants with `suspendRingPolling` before it suspends devices and grants them again with `resumeRingPolling` after. Allowances themselves survive a sleep. After a shutdown the platform accepted, the policy stays in `off` and admits nothing further.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU that polls rings continuously never reaches the idle state §26.1 parks it in, and its polled rings hold no doorbell notification that could be delivered late; the spec orders neither. Taking the grants back first lets each polled port return to notification mode through the IPC layer's own retirement path (IP-053) rather than being stopped mid-turn.
         """#)
 

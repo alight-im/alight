@@ -8,13 +8,13 @@ enum DecisionBO010EncodeReleaseBootJsonAsThe07ADB0E1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Encode release `boot.json` as the closed canonical object `{"flags":[...],"kernelOptions":[...],"securityVersion":N,"slot":"A|B|recovery"}` in exactly that lexicographic key order, with no whitespace. Flags are lowercase letters, digits and hyphens, at most 32 bytes, sorted bytewise without duplicates; kernel options are strictly increasing decimal bit numbers 0–63; the security version is a canonical JSON integer no larger than 2^53−1. The member is at most 4,096 bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.3 names the configuration contents but not their canonical spelling, and section 6.5 requires every boot set to carry a security version. Exact bytes are measured in PCR 9, so one closed spelling prevents semantic re-encoding or unauthenticated policy inputs.
         """#)
 

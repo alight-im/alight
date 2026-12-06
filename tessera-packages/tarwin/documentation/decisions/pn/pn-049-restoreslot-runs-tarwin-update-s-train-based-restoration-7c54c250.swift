@@ -8,13 +8,13 @@ enum DecisionPN049RestoreslotRunsTarwinUpdateSTrain7C54C250 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `restoreSlot` runs `tarwin-update`'s train-based restoration (UP-036) under the recovery session and is reported to it as a reinstallation, so it also ends an erased device's wait for one. It is refused while an erase is unfinished, before anything is fetched. Nothing on the device is written until the staged train is whole, authenticated and for the slot asked for: an incomplete download is refused, a source that stops returns the artifact and offset reached and the same call continues from there, and a download that holds or has begun the other slot's train is refused as the wrong slot before any read or write (`TrainDownload.restart` makes it fetch this slot's). Unreadable slot state is rebuilt, as for a reinstallation (PN-046), only after those checks. The result says what was rewritten (system image, boot set) and whether slot state was rebuilt. The session is told the boot-set evidence of the staged boot set the restoration verified.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.3 lists "repair or reinstall slots"; a slot whose image is damaged cannot be repaired in place, and fetching its own train is a reinstallation of what it already ran, so the session's reinstall rules apply. Writing slot state for a train that then proves wrong or partial would leave a device with less than it had.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionE2E002AnImplementationBoundaryMatrixRowIs0D804B54 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An `implementation-boundary` matrix row is revalidated against source-level capability evidence before it is recorded: the x64 boot-path-kernel boundary holds only while neither tarboot's test-kernel compile selection nor its entry source names x64, and the rv64 UEFI boundary holds only while the platform stand-in's target list has no rv64 entry. When that evidence appears the validator fails the row as `boundary-no-longer-exact`; missing evidence is no verdict.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A boundary recorded once would otherwise become a silent skip when another package gained the missing architecture support. The probes build nothing and do not infer success: they only force the matrix and the scenario implementation to change together, keeping E2E-001's exact-boundary record current without substituting harness code for the owner implementation.
         """#)
 

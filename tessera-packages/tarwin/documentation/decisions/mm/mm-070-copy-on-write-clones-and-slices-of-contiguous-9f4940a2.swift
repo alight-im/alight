@@ -8,13 +8,13 @@ enum DecisionMM070CopyOnWriteClonesAndSlices9F4940A2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Copy-on-write clones and slices of contiguous memory are ordinary clone objects, never contiguous objects. While a contiguous parent writes a clone-shared frame, the parent keeps its reserve frame and the snapshot is copied once into ordinary memory for every clone entry sharing that frame; writes through a clone use the ordinary copy-on-write direction. A clone has physical base zero even when its initial backing is shared contiguous memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.3 does not exempt contiguous objects from clone or slice operations, but normal copy-on-write would move the parent entry to ordinary memory and destroy its contiguous layout. Reverse copying is the only direction that preserves both the snapshot and every externally meaningful parent frame. The clone itself cannot claim contiguity because later writes copy individual pages into ordinary memory.
         """#)
 

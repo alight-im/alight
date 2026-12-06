@@ -8,13 +8,13 @@ enum DecisionAR001Rv64TrapFramesStoreX1X310B001AA5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 trap frames store x1...x31 in register-number order at `(xN - 1) * 8`, followed by `sepc`, `sstatus`, `scause`, `stval`, `fcsr`, the entry user/kernel bit and all 32 double-precision FP registers; allocation is rounded to 560 bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18 requires complete architectural state but not a frame encoding. Register-number order makes assembly and Swift indexing mechanically checkable, while eager F0-F31 state matches the kernel's no-lazy-user-state rule.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSE079AesKeyWrapAndUnwrapAnd2E1A2B2B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         AES key wrap and unwrap and HKDF-SHA-256 admit only input byte intervals disjoint from their output. Each operation proves its wrapping or input key, wrapped or plaintext key bytes, salt, label and context disjoint from the whole output before writing its first byte; intervals that merely touch end to start remain valid. Every overlap is a write-nothing refusal, not an in-place operation. Authentication failure of an unwrap keeps its existing distinct behavior: the output it has used as a work area is erased so no unauthenticated key bytes remain.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SE-075 fixed aliasing for sealed storage, but the same raw-buffer hazard remained in the keyring's lower-level operations. Key wrap copies its input forward into a larger output, unwrap copies ciphertext forward into its plaintext output, and HKDF rereads label and context for every expansion block after earlier output bytes have been written, so overlapped storage makes the result or even the authentication verdict depend on addresses rather than only keys and bytes. Refusing overlap keeps those operations exact without admitting copy-in-place semantics; inputs already fully consumed before output begins are checked as well so the contract does not depend on the current implementation's pass order. Tests: `testKeyWrapRefusesOverlappingKeyAndOutputBeforeWriting`, `testKeyUnwrapRefusesOverlappingWrappedInputAndOutputBeforeWriting`, `testDerivationRefusesOverlappingContextAndOutputBeforeWriting`.
         """#)
 

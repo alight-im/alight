@@ -8,13 +8,13 @@ enum DecisionMM076APrivateMappingOfANocommitE0363805 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A Private mapping of a NoCommit Memory source carries the NoCommit precommit restriction in its mapping-owned clone, including after the source handle and binding retire; decommit remains allowed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.2 forbids precommit on NoCommit memory. Copy-on-write mapping changes write ownership but does not turn a reserve-only source into an eagerly committable view, and the clone can outlive the source binding.
         """#)
 

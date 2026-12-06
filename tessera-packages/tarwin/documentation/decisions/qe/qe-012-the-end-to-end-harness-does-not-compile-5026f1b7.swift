@@ -8,13 +8,13 @@ enum DecisionQE012TheEndToEndHarnessDoes5026F1B7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The end-to-end harness does not compile the composed kernel's stage numbers into itself: it reads the `case` lines of `enum BootStage` in the composition's `BootRecord.swift` and matches the stages it knows by name. A number the kernel publishes under a name the harness does not know, or no name, is `kernel-stage-unknown`, never the next known stage. The composition's last stage is `processors` (after `heap`), and a probe is credited only with its own observation: preemption by the published `preempted` stage, a panic by its fault plus the recovered record, observation additionally by log entries ending in the cause and both trace classes in the record tails, and the guard probe by the guard-page write faulting and the record surviving reset.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6 does not fix the kernel's internal bootstrap-stage numbering, which changes as the composition gains stages; hard-coding it made a later stage look like an earlier one or like success. The probe observations are the smallest evidence that distinguish the mechanism being validated from a kernel that merely reached the same bootstrap stage.
         """#)
 

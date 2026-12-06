@@ -8,13 +8,13 @@ enum DecisionOB020TheDebuggerTransportIsOneNoncopyable1B92245B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The debugger transport is one noncopyable byte-pump owner shared by serial and network endpoints. Connection acceptance is a verified-debug/exclusive-transport operation that freezes all CPUs before any packet is honored; packet scratch is composition-owned fixed storage, malformed frames are negatively acknowledged without machine access, valid frames are acknowledged before dispatch, and detach resumes exactly once after its reply.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 requires the stub over the network or a serial line but does not choose a transport integration. Keeping framing and stop ownership transport-independent lets either endpoint carry the same protocol without allocating in the kernel debugger or duplicating divergent state machines. Negative acknowledgment before machine access prevents checksum or framing corruption from becoming a debugger operation, while detach ordering preserves the protocol reply without leaving CPUs stopped after the connection closes.
         """#)
 

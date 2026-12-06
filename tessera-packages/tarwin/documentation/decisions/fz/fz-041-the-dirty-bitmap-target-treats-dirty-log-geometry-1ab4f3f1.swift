@@ -8,13 +8,13 @@ enum DecisionFZ041TheDirtyBitmapTargetTreatsDirty1AB4F3F1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `dirty-bitmap` target treats dirty-log geometry and the VM owner's callbacks as hostile input. Bitmap ranges may overflow the address space, page intervals may be empty or cross many words, collection may face arbitrary indexes and re-arm or emission failure, and a write retry may face failure at detach, either invalidate or install. The oracle independently predicts acceptance, exact bitmap-word access order, exact emitted indexes and bits, and the extent phase left by a failed write-trap release. Input interval lengths are bounded at 512 pages because a larger valid interval is represented by a proportionally larger bitmap; overflow and boundary geometry remain unbounded inputs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.3 permits a bitmap dirty log and section 34.1 requires invalid-argument coverage, but does not fix callback order or the state left by a failed shootdown. Those details determine whether dirty data can be lost: clearing before a failed emission would lose pages, while resuming after a half-completed write-trap release would let stores escape logging. Bounding only the valid interval length keeps each execution independent of guest size without excusing overflow arithmetic. Tests `DirtyBitmapFuzzTests`; target `tarwin-fuzz --target dirty-bitmap`.
         """#)
 

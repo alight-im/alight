@@ -8,13 +8,13 @@ enum DecisionMM025ObjectLevelZstdRecompressionConvertsThe3074B7BD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object-level zstd recompression converts the object entry reference in place: the pool publishes the replacement before dropping the old lz4 reference, clone-shared blocks convert only the calling object reference, and swap candidates are filtered to cold compressed blocks.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.6 recompression must compose with memory-object ownership or entries would reference freed blocks; §13.7 swaps only the compressed pool coldest segments, so warm blocks are never swap candidates.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW094OnACpuWithUsableMonitorF6B2AB01 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On a CPU with usable MONITOR/MWAIT the x64 port is `X64IdlePort`; its architectural wait is MWAIT C1, and a wake word that changed since the idle loop read it ends the pass (`woken`). A CPU without it gets `X64HaltIdlePort` (PW-095). Neither admits a `_CST` state entered by reading a processor-control I/O port unless the board allows port reads (PW-096).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MWAIT ends on a store to the wake word and can hold the interrupt pending, so where it exists a wake costs no interrupt and the idle loop sees its conditions before any handler runs. Most virtual CPUs and processors whose firmware turned the instructions off do not have it and still have to idle.
         """#)
 

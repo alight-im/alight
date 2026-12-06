@@ -8,13 +8,13 @@ enum DecisionNET102Ipv6FragmentationInTarwinTarwinNetBDB70B17 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IPv6 fragmentation in `tarwin/tarwin-net/ipv6` uses RFC 8200's post-RFC-7112 packet divisions exactly: the per-fragment prefix ends after the Routing header when one is present, otherwise after the Hop-by-Hop header when present, otherwise at the fixed header; every following Destination Options header and the complete upper-layer header is first-fragment evidence outside the fragmentable byte offsets. The implemented upper-layer evidence is TCP's data offset and UDP's fixed header, while other protocols are unsupported composition input rather than guessed lengths. Outbound planning refuses atomic fragments, and reassembly treats a received atomic fragment as an independent whole datagram under RFC 6946.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8200 makes fragment offsets relative to bytes after the upper-layer header and RFC 7112 requires the whole header chain in the first fragment, but neither supplies a universal upper-layer header length. TCP and UDP are the transport profile section 21 assigns to the network stack and have exact lengths; guessing ICMPv6 or encapsulated-protocol boundaries would corrupt reassembly. Atomic generation is prohibited by RFC 8021, while independent atomic reception removes a fragmentation-cache attack surface. Tests: `IPv6FragmentationTests` covers wire fragment shape, reverse-order reassembly, per-fragment extension separation, atomic independence, incomplete first chains, unsupported protocols and refusal-before-writing.
         """#)
 

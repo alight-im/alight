@@ -8,13 +8,13 @@ enum DecisionEX186GrantRequestFailsInvalidargumentInThe12218EBD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Grant.request` fails `InvalidArgument` in the kernel when the rights asked for do not include every right the caller's handle to the target carries.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera 14.3 lists exactly this error ("rights not a superset of current"), and the current rights are in the caller's handle table, which only the kernel reads.
         """#)
 

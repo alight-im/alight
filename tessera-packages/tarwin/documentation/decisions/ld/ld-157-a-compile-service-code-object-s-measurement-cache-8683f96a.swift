@@ -8,13 +8,13 @@ enum DecisionLD157ACompileServiceCodeObjectS8683F96A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A compile-service Code object's measurement cache is `SealedCodeIndex` in `tarwin-loader`: at seal measurement time the memory manager copies every frozen 1 KiB chunk once through caller-pinned scratch, builds every BLAKE3 tree level including promoted rightmost nodes in caller-pinned CV storage, and binds the resulting root as the object digest. At a page fault the index emits exactly the sibling CVs of that page's chunks in `verifyFilePage` order; `sealedCodeFramePageIn` hashes the private frame itself and only then lets `SealedCodeObject.pageIn` publish or invalidate. The object is measured as its whole page-aligned byte count, so there is no unsigned tail inside a page.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 7.4 and 25.3 require compile-service code pages to be verified against the sealed BLAKE3 tree on every page-in, but do not state where the tree over a memory object comes from. Recomputing it on a fault would scan the object, while trusting a digest or proof supplied by the compile service would violate the kernel-measurement boundary. Pinned complete tree storage costs linear memory once and makes page-in cost one page plus logarithmic witnesses; the memory manager owns chunk reads because object frames need not be contiguous. Tests `SealedCodeIndexTests` cover the published BLAKE3 vector, odd-leaf promotion, wrong-position and tampered frames, read failure, insufficient witness space and overlap refusal; benchmark `SealedCodeIndexBenchmarkTests.testWitnessGenerationDoesNotScanTheObject`.
         """#)
 

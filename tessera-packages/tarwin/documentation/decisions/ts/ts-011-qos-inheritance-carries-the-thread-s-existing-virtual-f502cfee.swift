@@ -8,13 +8,13 @@ enum DecisionTS011QosInheritanceCarriesTheThreadSF502CFEE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         QoS inheritance carries the thread's existing virtual-service position across scheduling classes and changes only subsequent accounting and ordering; clearing inheritance returns later accounting to the base class.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 requires temporary propagation but does not define migration between per-class EEVDF clocks. Weighted virtual service uses one scale across classes, so preserving it avoids both a boost reset and a starvation loophole.
         """#)
 

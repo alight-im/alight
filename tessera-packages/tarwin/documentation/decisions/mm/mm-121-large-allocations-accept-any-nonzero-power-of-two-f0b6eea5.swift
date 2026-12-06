@@ -8,13 +8,13 @@ enum DecisionMM121LargeAllocationsAcceptAnyNonzeroPowerF0B6EEA5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Large allocations accept any nonzero power-of-two alignment, including alignments above the base page size. Their reserved extent uses the page-rounded payload plus worst-case alignment padding before the payload and one guard page after it; the payload address is the first suitably aligned address at least one guard page into the slot. All non-payload bytes are guard space, slots remember their exact alignment and payload displacement, and retired ranges can be reused only for the same type and alignment layout.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Swift kernel-profile `heap.alloc.raw` operation takes alignment dynamically and does not impose a page-size ceiling, while Tarwin §14 requires the heap allocator entry point to honor size, alignment and type. Rejecting over-page alignment made valid kernel-profile allocations impossible; reserving the alignment span is the smallest layout that works for every page-aligned slot base without changing type isolation or guard-page ownership.
         """#)
 

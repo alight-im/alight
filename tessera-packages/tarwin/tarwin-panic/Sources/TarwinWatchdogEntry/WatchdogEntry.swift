@@ -52,6 +52,31 @@ func platformTakeResetIndication() -> UInt8
 func platformLockupReport(
   _ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalledNanoseconds: UInt64)
 
+/// Arm the hard-lockup interrupt source of `cpu`. This is called only on
+/// `cpu` itself, with interrupts masked, after the composition has decided
+/// which architectural counter or pseudo-NMI source the watchdog owns. False
+/// means that CPU keeps only its neighbour's timer observation; it is not a
+/// failure of the whole watchdog installation.
+@_extern(c, "tarwin_watchdog_platform_hard_arm")
+@_semantics("tarwin.context.any")
+func platformHardArm(_ cpu: UInt32) -> Bool
+/// Disarm the hard-lockup interrupt source of `cpu`. This is called only on
+/// `cpu` itself before it goes offline, into a power state that loses the
+/// source, or into a debugger hold. The source's event programming may stay
+/// as ownership evidence; its interrupt must not continue to fire.
+@_extern(c, "tarwin_watchdog_platform_hard_disarm")
+@_semantics("tarwin.context.any")
+func platformHardDisarm(_ cpu: UInt32)
+/// Attribute a hard-lockup interrupt on `cpu` and, when it is the watchdog
+/// source's, start its next period: 0 means the interrupt belongs to another
+/// owner (a profiler, platform NMI or spurious source), 1 means the watchdog
+/// heartbeat was consumed and re-armed, and 2 means it was consumed but
+/// could not be re-armed. Once the answer is 1 or 2 no profiler may consume
+/// the interrupt. Any other value is composition damage and is treated as 2.
+@_extern(c, "tarwin_watchdog_platform_hard_claim")
+@_semantics("tarwin.context.any")
+func platformHardClaim(_ cpu: UInt32) -> UInt8
+
 /// The composition's hardware watchdog behind `PlatformWatchdog`.
 struct LinkedWatchdogHardware: PlatformWatchdog {
   let maximumTimeoutNanoseconds: UInt64
@@ -282,18 +307,62 @@ public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64, _ context
   unsafe act(on: verdict, context: context)
 }
 
+/// Arm the hard-lockup interrupt source of the calling CPU. The architecture
+/// composition calls this fixed entry on `cpu` itself when that CPU's watchdog
+/// counter or pseudo-NMI source is ready to be programmed; the platform hook
+/// owns discovery, reservation against profilers and the architectural
+/// registers. False leaves the neighbour's timer check as the only hard
+/// observation of that CPU and is explicit evidence, not a hidden success.
+@_cdecl("tarwin_watchdog_hard_source_arm")
+@_semantics("tarwin.context.any")
+// Invariant: the installation, once published, is never moved or freed.
+public func tarwinWatchdogHardSourceArm(_ cpu: UInt32) -> Bool {
+  guard let installation = unsafe watchdogInstallation,
+    cpu < unsafe installation.pointee.detector.cpuCount
+  else { return false }
+  return platformHardArm(cpu)
+}
+
+/// Disarm the hard-lockup interrupt source of the calling CPU. The
+/// architecture composition calls this fixed entry on `cpu` itself before
+/// offlining, a source-losing power transition or a debugger hold. Logical
+/// lockup detection is separately paused by `tarwin_watchdog_pause`; this
+/// entry is only the CPU-local hardware source.
+@_cdecl("tarwin_watchdog_hard_source_disarm")
+@_semantics("tarwin.context.any")
+// Invariant: the installation, once published, is never moved or freed.
+public func tarwinWatchdogHardSourceDisarm(_ cpu: UInt32) {
+  guard let installation = unsafe watchdogInstallation,
+    cpu < unsafe installation.pointee.detector.cpuCount
+  else { return }
+  platformHardDisarm(cpu)
+}
+
 /// Hard-lockup check of `cpu` from its own NMI or pseudo-NMI source.
-/// `context` is the interrupted frame that source was entered with.
+/// `context` is the interrupted frame that source was entered with. The
+/// interrupt is first attributed through the platform: an answer of 0 means
+/// it belongs to another owner and this entry consumes nothing. The return is
+/// 0 not the watchdog source or not installed, 1 consumed with the source
+/// re-armed, and 2 consumed with the source unable to restart. On a consumed
+/// interrupt the detector always runs, including after a restart failure, so
+/// losing the next heartbeat cannot hide a CPU already stopped.
 @_cdecl("tarwin_watchdog_hard_interrupt")
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed, and
 // the context is only handed back to the panic entry's capture.
-public func tarwinWatchdogHardInterrupt(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) {
-  guard let installation = unsafe watchdogInstallation else { return }
+public func tarwinWatchdogHardInterrupt(
+  _ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer
+) -> UInt8 {
+  guard let installation = unsafe watchdogInstallation,
+    cpu < unsafe installation.pointee.detector.cpuCount
+  else { return 0 }
+  let claim = platformHardClaim(cpu)
+  guard claim != 0 else { return 0 }
   let verdict = unsafe installation.pointee.detector.checkHard(cpu: cpu, now: now)
   // Invariant: the context is the interrupted frame this entry was given,
   // handed to the panic capture untouched.
   unsafe act(on: verdict, context: context)
+  return claim == 1 ? 1 : 2
 }
 
 /// Stop lockup detection while the system is suspended or the kernel

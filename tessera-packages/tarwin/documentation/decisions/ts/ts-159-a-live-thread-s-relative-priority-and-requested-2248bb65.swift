@@ -8,13 +8,13 @@ enum DecisionTS159ALiveThreadSRelativePriority2248BB65 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A live thread's relative priority and requested slice change closes its current EEVDF request at the exact virtual-service position consumed under the old weight, carries the fractional remainder in the fixed lcm(1...32) denominator, and opens a fresh request under the new weight and slice. The mutation applies to runnable, sleeping and suspended threads; migration carries the same fixed-scale fraction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 gives every thread a relative priority and requested slice but does not specify transition semantics when either changes mid-request. Reinterpreting past service under the new weight would rewrite history, while deferring both values would leave the live thread misweighted. Closing the request is the only transition that preserves exact service already given and makes both policy values effective without fractional rounding drift.
         """#)
 

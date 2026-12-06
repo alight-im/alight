@@ -8,13 +8,13 @@ enum DecisionLD080ValidateTheLsdaHeaderAtEvery1E3CC0C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the LSDA header at every validated pointer target: version byte 1, terminate code kind in 0...2, zero reserved bytes, and three decodable ULEB128 table counts inside the `.tirlsda` section extent.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.4 fixes the LSDA header layout exactly: version 1, a three-value terminate kind and reserved padding. A header that does not parse cannot describe any call-site table, so the function's cleanup semantics would be undefined.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionGP004DoorbellDesignationsAreValidatedOnceIntoF6F8D21F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Doorbell designations are validated once into a caller-owned, strictly sorted `DoorbellPageSet`; grants binary-search that read-only slot metadata. Misaligned, overlapping, duplicate, out-of-aperture or unsorted storage fails slot binding, and a grant carries only the resolved process, page and slot epoch to the platform mapping hook.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 22.3 limits grants to driver-designated doorbell pages but does not define the lookup representation. Validating fixed slot metadata before publication avoids trusting client input or allocating in the grant path, while binary search keeps each grant from scanning unrelated doorbells in a large aperture.
         """#)
 

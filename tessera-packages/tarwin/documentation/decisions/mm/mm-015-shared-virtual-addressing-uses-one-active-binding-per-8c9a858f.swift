@@ -8,13 +8,13 @@ enum DecisionMM015SharedVirtualAddressingUsesOneActive8C9A858F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Shared virtual addressing uses one active binding per device/process pair, keyed for device requests by device and PASID. Unbind is published only after a synchronous device invalidation acknowledgment; PRI and ATS requests use the same `UserAddressSpace.lookup` permission decision as CPU faults.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.12 requires process page-table binding and fault-equivalent device requests but not the host-model identity or teardown rule. A unique binding prevents ambiguous PASID ownership, and acknowledged invalidation follows the no-deferred-IOMMU-invalidation rule of section 19.4.
         """#)
 

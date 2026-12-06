@@ -8,13 +8,13 @@ enum DecisionPD027TheClockDriverSWakeAlarm194025D9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The clock driver's wake alarm outlives the driver only when the system wants it to: `suspend` closes the time service but leaves the alarm armed (it is the wake source the manifest names); `stop` for update, shutdown or a requested restart leaves it armed; `stop` for unbind and `prepareForRemoval` cancel it; `stop` because the device was removed touches no hardware and the endpoint answers `deviceRemoved` from then on. A clock whose slot has no interrupt keeps time, refuses alarms as unsupported and sets `power.wakeCapable` false. Starting a clock disarms an alarm left by whoever ran before.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 14.3 gives the family one wake alarm and section 16 the suspend order, without saying what a stopping driver owes the alarm. An alarm set for power-off wake must survive shutdown; one left behind by an unbound driver would wake a system nobody asked to wake.
         """#)
 

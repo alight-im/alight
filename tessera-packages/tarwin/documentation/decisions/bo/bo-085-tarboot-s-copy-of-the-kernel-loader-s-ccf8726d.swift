@@ -8,13 +8,13 @@ enum DecisionBO085TarbootSCopyOfTheKernelCCF8726D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tarboot's copy of the kernel loader's image and certificate checks (BO-025) is held equal to `TarwinLoader` by tests: `TarbootTests` takes `tarwin-loader` as a dependency of the test target only and compares the two, over the images of the recorded signed boot set, the loader's own dispatch-set fixture and tarboot's synthetic images and loader records, each with every structural byte damaged in turn. What is compared is what each inspection read (entry, program headers, loader-record tables, every note's extent), train and target note admission, the assigned runtime entries, and the reading of signature envelopes, certificate chains and X.509 certificates. The one accepted difference is BO-033: tarboot refuses a malformed `PT_TLS` or `PT_GNU_RELRO` header at inspection, the loader when it reserves them. The `Tarboot` library itself still does not link the loader.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The copy had fallen behind the loader by three checks (a note program header with an image address, a dispatch set without a featureless member, the `.tirinit` section) with no test to show it, so tarboot admitted two images the kernel would refuse and refused one it would run. A comparison in the tests fails the request that makes the two differ, whichever side changes. Linking `TarwinLoader` into `Tarboot` and deleting the copy would remove the class of error, and the loader now compiles allocation-free for the three targets, but the freestanding builds that compile tarboot by file list (`conformance/check-embedded.sh`, `conformance/e2e/build-guest.sh`, `tarwin-update/tests/SoftRebootProbe/build.sh`, the stage-0 intake) name the copy's folders and build no loader module; until they do, the gate keeps the copy honest.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM046TypeidZeroIsNeverAValid47213AB0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Typeid zero is never a valid heap type: zone provisioning and direct zone allocation fail closed on zero, matching the object table, per-CPU cache and type-bucket derivation, which all treat zero as empty/invalid.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.2 keys zones by type bucket derived from the typeid. Every other allocator layer rejects zero, so admitting type-zero slabs at the zone layer would create allocations no entry point can account for or cache.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPN018TheWatchdogTimeoutMustExceedThe61DA3A95 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The watchdog timeout must exceed the hard-lockup interval and hold at least two service intervals. The train's policy is a 30 s timeout serviced every 5 s. Hardware that cannot count the timeout is refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The lockup detectors must fire first so that a lockup leaves a panic record; the hardware reset is the backstop that leaves none. Two intervals tolerate one delayed service.
         """#)
 

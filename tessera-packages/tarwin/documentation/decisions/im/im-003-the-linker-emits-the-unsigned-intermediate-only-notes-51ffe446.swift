@@ -8,13 +8,13 @@ enum DecisionIM003TheLinkerEmitsTheUnsignedIntermediate51FFE446 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The linker emits the unsigned intermediate only: notes 1 (BLAKE3 over the final file with its descriptor zeroed), 3 (`[]`), 4, 5 and 7 (profile kernel, kind kernel), all in non-loaded file bytes after the last loaded page. Note 5 for a baseline build is decoded from `TarwinLoader`'s canonical baseline feature set. `linkKernelImage` fails unless `TarwinLoader.inspectUnsignedArtifact` accepts its own output.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE separates linking from signing; note 2 belongs to the signer. Deriving the feature set from the consumer's definition keeps producer and consumer from drifting, and self-inspection means no artifact the loader would refuse leaves the tool.
         """#)
 

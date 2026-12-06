@@ -8,13 +8,13 @@ enum DecisionEX192TheConformanceGuestSeedsItsKernelE9573515 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The conformance guest seeds its kernel random generator with fixed diagnostic bytes under the debug-QEMU entropy policy and a fixed virtual-machine generation, the arrangement the execution probe already uses.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The System calls suite exercises the `Random.fill` wire contract — the seed copy, the epoch result and the range refusals — not entropy quality, and the guest image never migrates or restores, so a fixed generation is truthful for it. Entropy provenance and reseeding are the security package's own conformance surface; a conformance capture that depended on physical entropy could not be replayed or compared across machines.
         """#)
 

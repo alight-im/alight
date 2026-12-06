@@ -8,13 +8,13 @@ enum DecisionSE038KernelRandomSecretMaterialIsErasedCB4AC16D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel random secret material is erased at ownership transitions with volatile byte stores: boot/reseed concatenation buffers immediately after BLAKE3 derivation, the per-call Random.fill seed on every success and error path, a thread generator's replaced or discarded ratchet key before it is dropped, and the kernel generator's replaced ratchet key before reseeding publishes the new stream. Erasure applies only to memory the random composition owns; caller-owned boot/hardware entropy and active protected RNG state are not zeroed underneath their owners.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.7 requires key material to remain protected and never exported, while §5.2 makes the random generator security-critical, but neither defines Swift storage erasure. Ordinary zero assignments are dead stores the compiler may remove; volatile byte stores are the available no-allocation primitive. Erasing at ownership transitions removes stale key material without violating caller ownership or denying the live generator the state it needs.
         """#)
 

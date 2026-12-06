@@ -8,13 +8,13 @@ enum DecisionLD112LibtesseraIsNotSelfIdentifyingImage2EE155C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera is not self-identifying image input. The trusted dependency-resolution composition passes an explicit image-load role when installing it, and the loader then requires a system-profile framework with exactly one nonempty executable PT_LOAD whose memory bytes fit the reservation. The per-process registration carries that exact final-bias interval as the process system-call range; ordinary images carry none.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §10.1 requires the loader to record LibTessera's code range in every process but does not say how the loader knows which dependency is LibTessera or how a multi-segment image forms one range. Trusting bytes inside the image would let a malicious image claim syscall authority, so module identity must come from the already trusted dependency-resolution path. Requiring one executable segment preserves the spec's singular range rather than inventing a multi-range syscall admission state.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP063WhenAnEndOfAChannel59D1D1C9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When an end of a channel closes, the service bound to that end is torn down and unbound, and the service bound to the other end loses its parked receivers and its donated calls (their callers fail with PeerClosed) but stays bound for requests still queued. The teardown is carried by one work record per binding, addressed to one CPU at a time: the closing CPU does its share, reads from the two directories which CPUs still hold receivers or donations, and passes the record to one of them (IP-070); that CPU is sent the service notification, does its share in `runWork` and passes it on, and the last one unbinds. The same record and notification wake a receiver parked on another CPU for a queued request (IP-049). The notification carries nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A parked receiver and a donation can only be undone by the CPU that holds them. One record per binding needs no allocation and no queue that can fill, and the cost of a close is the number of CPUs that hold something of that service, whatever else is bound.
         """#)
 

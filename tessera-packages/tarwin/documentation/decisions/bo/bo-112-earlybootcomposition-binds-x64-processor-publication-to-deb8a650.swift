@@ -8,13 +8,13 @@ enum DecisionBO112EarlybootcompositionBindsX64ProcessorPublicationToDEB8A650 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `EarlyBootComposition` binds x64 processor publication to the ACPI inventory admitted through the immutable handoff RSDP root. `admitACPIProcessorInventory` validates the complete root chain into caller-pinned inventory scratch exactly once; discovery is not an IM-044 machine-state phase, but publication on x64 is exact refusal evidence without it. Before any publication write the startup controller must have the admitted population count and the same hardware and ACPI identities at every immutable inventory index. A handoff without an ACPI root is `processorInventoryAbsentInHandoff`, a missing artifact is `processorInventoryNotAdmitted`, root-chain or MADT malformation remains unchanged `ACPIProcessorDiscoveryFailure` evidence, and count or identity substitution is exact mismatch evidence rather than a second inventory opinion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 5.1 and 6.7 require firmware processor evidence and all-or-nothing publication but do not say which inventory artifact is authoritative. Binding publication to the immutable handoff root prevents a caller-supplied table or a second parse from becoming another opinion, while one-shot admission and comparison before the first publication write make absent, malformed and substituted inventory evidence exact. Tests: `EarlyBootCompositionTests` ACPI inventory cases.
         """#)
 

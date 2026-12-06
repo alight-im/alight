@@ -8,13 +8,13 @@ enum DecisionBO144TheDeviceMappingPlannerSUnmappedD8E5E3FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The device-mapping planner's unmapped page beneath every mapping is unconditional, so the lowest device mapping can never sit its base on the heap end. `BootDeviceMappingPlanner.place` reserves one page of the space above the heap end before any length comparison, and `allocatorRangeExhausted` reports the placeable remainder after that reservation rather than the raw space above the heap. Placement order, downward descent and the guard between two mappings are unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4's heap layout has a guard before the heap extent and none after it because the space above belongs to descending device mappings and their guards. A mapping adjacent to the heap end therefore had no guard beneath it and left the heap with no upward separation: a heap overrun could write device registers and a device-mapping overrun could write heap memory. Exact failure evidence must name what can actually be placed, not a length whose placement would manufacture the adjacency being refused. Tests: `KernelHeapEstablishmentTests` adjacency and exhaustion cases.
         """#)
 

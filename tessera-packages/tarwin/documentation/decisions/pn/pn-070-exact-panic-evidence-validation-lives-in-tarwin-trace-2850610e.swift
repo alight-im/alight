@@ -8,13 +8,13 @@ enum DecisionPN070ExactPanicEvidenceValidationLivesIn2850610E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Exact panic-evidence validation lives in `tarwin-trace` as `validatePanicRecordEvidence`, beside the panic and tail formats. `collectPanic` and `BootDiagnosticSource` both require that proof before archiving or exporting the bytes; `TarwinPanicRecord`'s typed reader consumes the same proof but remains the bridge for callers that need CPU statuses as `TarwinPanic` types. Recovery no longer depends on the record package only to validate raw bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PN-069 put the right proof at the recovery boundary but left the canonical validation in a bridge package, while the boot-time collector still accepted fixed-format bytes whose tails were malformed. Moving the validation to the format owner closes both paths with one implementation and removes a dependency edge without changing the byte-level acceptance rule PN-069 established.
         """#)
 

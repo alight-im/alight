@@ -8,13 +8,13 @@ enum DecisionLD033EnforceThe253SignerAcceptanceFC2BF1D0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Enforce the §25.3 signer acceptance matrix as independent execution-admission evidence: Tessera release signatures are always admitted; device signatures require validated finalization evidence and proof that the key belongs to this device; developer certificates require developer mode; user-enrolled platform keys require a standard installation and a system-profile native image. Boot-set, probe and JIT-code admission use the same matrix at their own artifact boundaries rather than pretending those artifacts are native ELF images.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.3 separates signer classes and acceptance conditions, while note 7 exposes only the native image profile/kind and note 6 exposes finalization. The signer class, installation kind, device-key provenance and developer mode cannot be derived from image bytes, so they must be caller-established evidence. Treating note-7 system profile as the loader-visible boundary of a user-built system image is the narrowest native-image reading; boot sets, probes and JIT memory have different artifact formats and remain outside this ELF admission wrapper.
         """#)
 

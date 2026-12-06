@@ -8,13 +8,13 @@ enum DecisionMM004BackgroundZstdLevel1FramesUse891AC4F4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Background zstd level-1 frames use standard single-segment zstd framing with raw or RLE blocks; incompressible pages remain in their prior LZ4 compressed block rather than growing beyond one resident page.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The normative gain is compression under pressure. Publishing a larger zstd frame would defeat reclamation; raw/RLE blocks are valid zstd blocks and never create a private format.
         """#)
 

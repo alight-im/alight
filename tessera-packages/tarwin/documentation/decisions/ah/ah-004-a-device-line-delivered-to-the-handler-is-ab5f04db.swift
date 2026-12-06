@@ -8,13 +8,13 @@ enum DecisionAH004ADeviceLineDeliveredToTheAB5F04DB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A device line delivered to the handler is in service (masked) until `completeLine(line, sequence:)` names that delivery's sequence; a stale or repeated completion is refused. Edges arriving while disabled or in service latch once; a level line is delivered again after completion while asserted. A pending delivery whose line was disabled or rerouted before the CPU took it is dropped and counted as spurious.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.2: the interrupt is acknowledged and masked by the kernel and unmasked by `Interrupt.complete`. The sequence keeps a completion from a restarted driver from unmasking a later delivery.
         """#)
 

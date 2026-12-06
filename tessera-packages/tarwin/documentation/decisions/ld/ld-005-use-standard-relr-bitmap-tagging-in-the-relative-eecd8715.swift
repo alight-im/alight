@@ -8,13 +8,13 @@ enum DecisionLD005UseStandardRelrBitmapTaggingInEECD8715 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Use standard RELR bitmap tagging in the relative table: an even word is one aligned slot; in an odd bitmap word bit zero is the tag and bit n selects the `(n - 1)`th of the next 63 eight-byte slots. The applier validates every slot, original word and addition before writing any slot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.3 says RELR-style without fixing the bit layout or partial-write behavior; standard tagging removes encoding ambiguity, and validate-then-write prevents a partially relocated image after overflow.
         """#)
 

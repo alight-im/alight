@@ -8,13 +8,13 @@ enum DecisionLD054ValidateTheTirgpuHeaderRevisionByte0A2014B7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the `.tirgpu` header revision byte as the zero TVISA encoding revision whenever a GPU section is present, independently of GPU entry or binary count.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §22.7 places a version revision byte in the exact `.tirgpu` header, and the only current TVISA encoding revision is zero. A nonzero revision is not a native image of this TVISA encoding and cannot be admitted merely because no GPU binary records are interpreted.
         """#)
 

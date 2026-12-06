@@ -8,13 +8,13 @@ enum DecisionQE018X64TarbootUefiBootsQemuSE0C943E8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 `tarboot-uefi` boots QEMU's stock x64 EDK II image (`edk2-x86_64-code.fd`); only `secure-uefi` uses `edk2-x86_64-secure-code.fd`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The control and the Secure Boot chain were the same firmware with different variable stores, so the control did not measure the stock firmware path its name and documentation describe. The distinction is currently invisible in the boundary because tarboot refuses every emulated x64 CPU before platform admission, but using the correct image keeps later firmware behavior from being hidden by the shortcut.
         """#)
 

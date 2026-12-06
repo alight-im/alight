@@ -8,13 +8,13 @@ enum DecisionIP008ActiveSynchronousCallsOccupyABounded46FD5149 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Active synchronous calls occupy a bounded fixed table by Service object, transaction and transport endpoint. Capacity and transaction uniqueness are reserved before the direct switch is attempted, using a move-only reservation token; only a successful donation is installed. The table consumes exactly one live operation for a reply, deadline expiry, transport peer close or server-thread exit, returning victims one at a time so completion/wake code needs no allocation. A malformed reply leaves the live donation owned for correction, deadline or cancellation rather than publishing partial state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.5 requires deadlines and peer death to cancel pending synchronous calls and late replies to be discarded, but does not define where outstanding direct donations live. Because a donation token is unique and noncopyable, inserting it before capacity is proven could strand it on failure. Reservation-before-switch preserves the no-allocation bounded-kernel design and makes exactly-once cancellation the table's sole ownership invariant.
         """#)
 

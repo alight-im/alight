@@ -8,13 +8,13 @@ enum DecisionUP017ThePackageCarriesItsOwnAllocationCCE9083C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The package carries its own allocation-free SHA-256.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinBoot's implementation is internal to that package and other packages may not be edited; boot set and delta digests must be computed in kernel context without allocation.
         """#)
 

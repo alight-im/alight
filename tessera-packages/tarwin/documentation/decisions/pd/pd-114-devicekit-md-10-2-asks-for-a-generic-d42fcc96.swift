@@ -8,7 +8,7 @@ enum DecisionPD114DevicekitMd102AsksForD42FCC96 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 10.2 asks for a generic USB serial driver; most USB serial hardware is not CDC ACM but a bridge chip with its maker's requests. `drivers/usb-serial` speaks three of them as dialects of the one driver (`UsbSerialDialect`): Silicon Labs CP210x, FTDI single-port chips (bcdDevice 4.00, 6.00, 9.00, 10.00: FT232B, FT232R, FT232H, FT-X) and WCH CH340/CH341, matched by the chip maker's vendor and product (`UsbSerialBridge.known`) at the score of a class match. Not spoken: PL2303, multi-port FTDI chips and the FT8U232AM (other divisor and port rules), and products that carry their own identity, which a product's own manifest entry would name. (Tarwin.md 5.3, 19; DeviceKit.md 10.2, 11.2)
         """#)
 

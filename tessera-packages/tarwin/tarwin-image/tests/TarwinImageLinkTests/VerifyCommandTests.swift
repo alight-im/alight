@@ -71,6 +71,22 @@ private func cliExecutionArguments(
   ]
 }
 
+private func cliSharedExecutionArguments(
+  image: String, root: String, revocations: String, features: String, entitlements: String
+) -> [String] {
+  var arguments = cliExecutionArguments(
+    image: image, root: root, revocations: revocations,
+    features: features, entitlements: entitlements)
+  arguments[1] = "--execute-shared"
+  guard let scaleIndex = arguments.firstIndex(of: "--process-vscale") else {
+    Issue.record("execution fixture lost --process-vscale")
+    return arguments
+  }
+  arguments.remove(at: scaleIndex + 1)
+  arguments.remove(at: scaleIndex)
+  return arguments
+}
+
 private struct CLIExecutionFixture {
   var directory: URL
   var image: String
@@ -323,6 +339,64 @@ private func makeCLIAuthenticationFixture(
         && report.contains("signed=yes\n"))
   }
 
+  /// Shared execution admission is the verifier's judge-once evidence level:
+  /// every machine-independent fact is still explicit, while the process
+  /// vector-scale input is deliberately absent and reported as deferred.
+  @Test func sharedExecutionAdmissionCommandReportsDeferredProcessScale() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    let report = try runTarwinImageVerify(
+      arguments: cliSharedExecutionArguments(
+        image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+        features: fixture.features, entitlements: fixture.entitlements))
+    #expect(
+      report.contains("execution-admission=shared-admitted\n")
+        && report.contains("execution-process-scale=deferred\n")
+        && report.contains("execution-entitlement-mask=0x0\n")
+        && report.contains("signed=yes\n"))
+  }
+
+  /// A scale supplied to shared execution is not ignored. It is command
+  /// misuse because ignoring it would let an operator believe the per-process
+  /// half had been judged when the evidence level explicitly deferred it.
+  @Test func sharedExecutionAdmissionRejectsAProcessScaleInput() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    var arguments = cliSharedExecutionArguments(
+      image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+      features: fixture.features, entitlements: fixture.entitlements)
+    guard let imageIndex = arguments.lastIndex(of: fixture.image) else {
+      Issue.record("shared execution fixture lost its image path")
+      return
+    }
+    arguments.insert(contentsOf: ["--process-vscale", "1"], at: imageIndex)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: arguments)
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("defers the process vector scale") == true)
+  }
+
+  /// Shared execution does not relax machine-independent admission. CPU
+  /// evidence still comes from the caller and the loader's exact refusal is
+  /// preserved before any process scale exists.
+  @Test func sharedExecutionAdmissionReportsMissingCPUFeatureAsFailure() throws {
+    let fixture = try makeCLIExecutionFixture(features: [0, 0])
+    defer { fixture.remove() }
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(
+        arguments: cliSharedExecutionArguments(
+          image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+          features: fixture.features, entitlements: fixture.entitlements))
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("unsupportedCPUFeature") == true)
+  }
+
   /// CPU truth is independent evidence at the command boundary. A canonical
   /// empty feature set is well formed input but cannot satisfy the signed
   /// kernel's baseline target, producing the loader's exact TVISA refusal.
@@ -339,6 +413,48 @@ private func makeCLIAuthenticationFixture(
       failure = error
     }
     #expect(failure?.message.contains("unsupportedCPUFeature") == true)
+  }
+
+  /// Process vector scale remains exact execution evidence at the command
+  /// boundary. The same authenticated image that admits at scale one carries
+  /// the loader's TVISA-RT-0002 cause at another scale rather than degrading
+  /// to a generic verification failure.
+  @Test func executionAdmissionCommandReportsProcessScaleRefusal() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(
+        arguments: cliExecutionArguments(
+          image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+          features: fixture.features, entitlements: fixture.entitlements, vscale: "2"))
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("incompatibleProcessVScale") == true)
+  }
+
+  /// `--execute` includes authentication rather than being a parallel mode.
+  /// Asking for both is command misuse, so the operator cannot believe two
+  /// different evidence levels were composed in an undocumented order.
+  @Test func executeCannotBeCombinedWithAuthenticate() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    var arguments = cliExecutionArguments(
+      image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+      features: fixture.features, entitlements: fixture.entitlements)
+    guard let index = arguments.firstIndex(of: "--execute") else {
+      Issue.record("fixture lost --execute")
+      return
+    }
+    arguments.insert("--authenticate", at: index + 1)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: arguments)
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("do not combine") == true)
   }
 
   /// The execution mode never invents train or platform facts. Omitting even
@@ -606,5 +722,93 @@ private func makeCLIAuthenticationFixture(
         && result.stdout.isEmpty
         && result.stderr.hasPrefix("tarwin-image-verify: native image signature does not authenticate:")
         && result.stderr.contains("authenticationRefused"))
+  }
+
+  /// Boot-set machine admission is explicit command evidence. The verifier
+  /// consumes the current train, architecture-baseline answer, trusted
+  /// CPU-feature wire set and process vector scale from files and arguments,
+  /// never from the host, and its report distinguishes target admission from
+  /// archive/signature verification.
+  @Test func bootSetMachineAdmissionCommandReportsIndependentTargetEvidence() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let signed = try cliSignedBootSet()
+    let archive = try writeCLIFile(signed.archive, named: "boot.tira", in: directory)
+    let envelope = try writeCLIFile(signed.envelope, named: "boot.tsg1", in: directory)
+    let root = try writeCLIFile(cliSigningRoot(), named: "root.der", in: directory)
+    let revocations = try writeCLIFile(
+      cliEmptyRevocations(), named: "revocations.trv1", in: directory)
+    let features = try writeCLIFile(
+      cliBaselineFeatures(), named: "features.tvfs", in: directory)
+    let report = try runTarwinImageVerify(arguments: [
+      "aarch64", "--boot-set", "--driver", bootDriverPath,
+      "--signature", envelope,
+      "--enrolled-root", "release=\(root)",
+      "--revocations", revocations,
+      "--at", String(testChainValidAt),
+      "--machine-admission",
+      "--current-train", "26.11.1",
+      "--architecture-baseline", "yes",
+      "--trusted-features", features,
+      "--process-vscale", "1",
+      archive,
+    ])
+    let lines = report.split(separator: "\n").map(String.init)
+    #expect(
+      lines.contains("artifact=boot-set")
+        && lines.contains("verification=inventory-and-native-image-proofs-valid")
+        && lines.contains("archive-signature=detached-tsg1-authenticated")
+        && lines.contains("member-signatures=all-native-images-authenticated")
+        && lines.contains("machine-admission=target-admitted"))
+  }
+
+  /// The baseline answer is Boolean command evidence, not a truthy string.
+  /// Any spelling other than the documented answers is refused before target
+  /// admission rather than being silently interpreted as unsupported.
+  @Test func bootSetMachineAdmissionRejectsAnAmbiguousBaselineAnswer() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = try writeCLIFile(
+      verificationBootSet().archive, named: "boot.tira", in: directory)
+    let features = try writeCLIFile(
+      cliBaselineFeatures(), named: "features.tvfs", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--machine-admission", "--current-train", "26.11.1",
+        "--architecture-baseline", "perhaps", "--trusted-features", features,
+        "--process-vscale", "1", archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("needs yes or no") == true)
+  }
+
+  /// Without `--machine-admission` the same machine input files are not
+  /// silently reinterpreted as one-image execution evidence in boot-set mode;
+  /// the command fails before reading them as authority.
+  @Test func bootSetRejectsMachineEvidenceWithoutTheExplicitAdmissionMode() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = try writeCLIFile(
+      verificationBootSet().archive, named: "boot.tira", in: directory)
+    let features = try writeCLIFile(
+      cliBaselineFeatures(), named: "features.tvfs", in: directory)
+    var refused = false
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--current-train", "26.11.1",
+        "--architecture-baseline", "yes",
+        "--trusted-features", features,
+        "--process-vscale", "1",
+        archive,
+      ])
+    } catch {
+      refused = true
+    }
+    #expect(refused)
   }
 }

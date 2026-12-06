@@ -8,13 +8,13 @@ enum DecisionSE094DiceAttestationIssuanceAdmitsOnlyInputF93D21C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DICE attestation issuance admits only input byte intervals disjoint from its output. `diceLayerPublicKey` proves the CDI disjoint from the public-key output; `issueDiceLayerCertificate` proves the issuer CDI and subject public key disjoint from the whole certificate output before writing its first byte; `writeDiceEvidence` proves the leaf CDI, certificate chain and transcript disjoint from the whole evidence output before writing its header. Intervals that merely touch end to start remain valid. Every overlap is a write-nothing refusal, not an in-place operation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SE-075 and SE-079 fixed aliasing for sealed storage and keyring operations, but the DICE issuance path still copied certificate bytes forward and, more importantly, used the CDI for signing after earlier output bytes had been written. An overlapped output could therefore destroy the secret input before key derivation or make the copied chain depend on addresses rather than only on the evidence inputs. Refusing overlap keeps the operation exact without admitting copy-in-place semantics; inputs already fully consumed before output begins are checked as well so the contract does not depend on the current implementation's pass order. Tests: `testCertificateIssuanceRefusesOverlappingSecretAndOutputBeforeWriting`, `testEvidenceIssuanceRefusesOverlappingSecretAndOutputBeforeWriting`, `testEvidenceIssuanceRefusesOverlappingCertificateInputAndOutputBeforeWriting`.
         """#)
 

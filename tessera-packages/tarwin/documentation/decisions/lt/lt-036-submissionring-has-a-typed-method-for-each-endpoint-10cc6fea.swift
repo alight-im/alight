@@ -8,13 +8,13 @@ enum DecisionLT036SubmissionringHasATypedMethodFor10CC6FEA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `SubmissionRing` has a typed method for each endpoint operation the kernel carries on a port ring (NET-060): `endpointConnect`, `endpointSendTo` and `endpointReceiveFrom` join `endpointAccept`, `endpointSend`, `endpointReceive`, `endpointSendMany` and `endpointReceiveMany` (`libtessera/Sources/LibTesseraNative/Submissions.swift`). A record carries the call's words in order without the trailing port and key: connect two (endpoint, address), sendTo and receiveFrom five (endpoint, list, count, address, flags), which is the most a record holds without an A.3 block. The ring forms of `endpointConnect` and `endpointSendTo` take the address by pointer where the system-call forms take it by value: the caller keeps it valid and unchanged until the completion. They refuse what the system-call forms refuse before a trap (an empty list, a timed send without its time). `NetworkKernelTests` runs all eight through the kernel's ring reader, its interpreter and `EndpointRingCalls` over the loopback worker.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 21.2 has operations submitted through port rings, and the three were reachable only through the untyped `submit(call:…)`, which checks nothing. The kernel reads a ring operation's operands when the entering thread carries the parked work out, after the writer has returned, so a by-value address would be a pointer into a frame that no longer exists; the system call copies at entry and has no such window.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSY002MutexOwnerInheritanceIsSnapshotAs16BDFAE1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Mutex owner inheritance is snapshot as both context and precedence. Cancellation recomputes the maximum remaining waiter donation before the scheduler applies it; with no higher waiter the owner returns to its base scheduling state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 gives mutexes priority inheritance. A context-only snapshot cannot restore the owner's precedence after a boosted waiter leaves, while inheritance that never falls would be a permanent priority leak.
         """#)
 

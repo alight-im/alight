@@ -8,13 +8,13 @@ enum DecisionEX040BindtointerfaceIsTheExactUtf8BFCF64D3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         BindToInterface is the exact UTF-8 byte identity assigned to a NetInterface at composition registration, never a NUL-terminated string or decimal rendering of the interface index. Empty clears the constraint. A serialized NetWorker serves exactly one interface generation, so accepting only that interface's exact name is enforcement: every bind, listener, stream and datagram egress in the worker is already confined to that interface. Unknown names reject as invalid instead of silently leaving traffic unconstrained. Multi-interface route selection and per-application interface policy remain network-service composition above this mechanism.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §15.3 says only that BindToInterface is a string; §2.1 supplies UTF-8 without NUL termination but no namespace or clearing rule. Exact byte identity avoids inventing an encoding, empty-string clearing follows socket convention, and fail-closed rejection is the only safe behavior when the worker cannot know whether another generation owns the name.
         """#)
 

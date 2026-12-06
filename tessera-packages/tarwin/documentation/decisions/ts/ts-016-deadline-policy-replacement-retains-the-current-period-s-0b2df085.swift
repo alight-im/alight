@@ -8,13 +8,13 @@ enum DecisionTS016DeadlinePolicyReplacementRetainsTheCurrent0B2DF085 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Deadline policy replacement retains the current period's consumed deadline service, including across temporary QoS demotion. A different period is refused until the reservation is revoked and its last period has expired.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 limits each thread to its budget per period but does not define live policy replacement. Retaining the debit prevents policy changes from replenishing budget early; refusing a different period avoids rephasing around that debit until a safe transition is available.
         """#)
 

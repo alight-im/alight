@@ -8,13 +8,13 @@ enum DecisionMM103CommitDispatchesThroughTheMemoryCompositionDFF5088C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Commit dispatches through the memory composition and may restore compressed, swapped and file pages using its backing providers before guaranteeing residency. A context without those providers retains the pagerless fail-closed behavior.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Commit must preserve existing contents and provide physical backing immediately; restoring through the owning providers avoids falsely reporting exhaustion for recoverable pages without fabricating data when a provider is absent.
         """#)
 

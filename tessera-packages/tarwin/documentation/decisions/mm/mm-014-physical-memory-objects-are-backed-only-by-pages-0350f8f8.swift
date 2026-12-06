@@ -8,13 +8,13 @@ enum DecisionMM014PhysicalMemoryObjectsAreBackedOnly0350F8F8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Physical memory objects are backed only by pages marked in a boot-frozen physical-memory bitmap, disjoint from the contiguous reserve. A physical object owns its marked extent exclusively, is resident at creation, has fixed shape, and destroying it never zeroes the backing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.3 says physical objects are device memory or reserved RAM, not page-allocator memory. The host model needs an explicit boundary for those pages; fixed residency and shape follow because device memory cannot be demand-zeroed, copy-on-written, decommitted or resized.
         """#)
 

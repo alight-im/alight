@@ -8,13 +8,13 @@ enum DecisionST024ABlockZoneActionIsPart61386CC0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A block zone action is part of `BlockCommand` and therefore part of the scheduler's fixed per-operation state. `BlockLimits.supportsShape` accepts an action exactly for `.zone` and rejects one for every other opcode. During publication the payload resolver supplies only DMA vector-list pinning; the scheduler reinstalls the command's action in the wire payload on first issue and every restart replay.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §20.1 requires zone operations and A.4's block record carries a zone action, but does not say which layer owns it. Treating it as payload resolution would let a replay after driver restart reinterpret the same request as a different zone operation. Keeping it with the ordered command preserves exactly-once request identity across epochs while still revalidating feature shape and DMA grants on every publication.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD095CompleteUserPlacementSelectTheLibrary7EA4DD11 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Complete user placement: select the library reservation from remaining space, bind the slot RVA, and account for process and library reservations plus the library code range.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The prior placement ignored the library reservation layout, allowing overlapping or unplaced library images.
         """#)
 

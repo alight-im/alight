@@ -8,13 +8,13 @@ enum DecisionMM033CloneFailsClosedOnPinnedFrames5666D66C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Clone fails closed on pinned frames: a pin wires the frame for its owner DMA, and sharing the frame-level pin count with a clone that never took the pin would let the clone drop the owner wiring.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 pin ownership is per object operation, but the fixed model counts pins per frame; rejecting clone of pinned frames is the only composition that never lets a non-owner release DMA wiring.
         """#)
 

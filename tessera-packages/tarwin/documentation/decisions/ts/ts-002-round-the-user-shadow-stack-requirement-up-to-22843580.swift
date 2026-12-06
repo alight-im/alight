@@ -8,13 +8,13 @@ enum DecisionTS002RoundTheUserShadowStackRequirement22843580 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Round the user shadow-stack requirement up to a whole ISA page after the one-eighth/16 KiB calculation, and require nonzero page-aligned kernel shadow-stack storage beside every kernel stack.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.3 gives the user size but not allocation granularity, and section 8.3 requires kernel shadow storage without a portable capacity; whole pages are the smallest safe unit.
         """#)
 

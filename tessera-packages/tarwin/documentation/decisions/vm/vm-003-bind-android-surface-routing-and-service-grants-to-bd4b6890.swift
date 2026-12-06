@@ -8,13 +8,13 @@ enum DecisionVM003BindAndroidSurfaceRoutingAndServiceBD4B6890 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Bind Android surface routing and service grants to one sandboxed job, authenticated app, epoch and host-owned handles.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Android permissions are not host authority.
         """#)
 

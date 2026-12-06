@@ -8,13 +8,13 @@ enum DecisionOB053TarwincountercallsBindsThePerformancesessionStartReadBABE8B07 
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinCounterCalls` binds the `PerformanceSession` start, read and stop calls to the counters of the CPU the caller runs on (`performanceSessionCall`) and object destruction to a stop (`performanceSessionDestroyed`). A session's target is the KOID of its thread or process, the number the scheduler gives `CpuCounters.switched`; a system session's target is not used. A start names its selection; a session started again counts under a new selection and adds to the same total. A read answers the events counted since the session was first started.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.3 names the object and OB-050 to OB-052 the counters; the object's operations take the hardware as closures so that it depends on no counter code. The binding lives with the counters so the object package stays free of them and a system-call provider has one function to call per session call.
         """#)
 

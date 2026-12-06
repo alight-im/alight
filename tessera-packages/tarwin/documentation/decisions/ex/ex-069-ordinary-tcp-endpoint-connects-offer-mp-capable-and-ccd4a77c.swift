@@ -8,13 +8,13 @@ enum DecisionEX069OrdinaryTcpEndpointConnectsOfferMpCCD4A77C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ordinary TCP endpoint connects offer MP_CAPABLE and listeners answer a valid offer, drawing fresh per-connection keys from the worker's injected entropy. An absent or invalid peer option falls back to plain TCP.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 21 requires MPTCP v1, while LibTessera section 15 exposes no multipath-specific protocol or enable flag. Opportunistic negotiation is the accessible socket behavior and RFC 8684 preserves interoperability with TCP-only peers.
         """#)
 

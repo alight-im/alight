@@ -8,13 +8,13 @@ enum DecisionEX184ACallThatNamesAPresence030DC5CA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A call that names a Presence fails `NotMainProcess` in any process whose identity is not the application's main process, before the handle is looked at.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera 14.1 gives the Presence to the main process only and 14.3 names `NotMainProcess` as the error; a Presence carries neither `Duplicate` nor `Transfer`, so no other process can hold one and the answer does not depend on what it passed.
         """#)
 

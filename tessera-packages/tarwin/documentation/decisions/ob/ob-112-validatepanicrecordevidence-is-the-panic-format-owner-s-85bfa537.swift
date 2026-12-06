@@ -8,13 +8,13 @@ enum DecisionOB112ValidatepanicrecordevidenceIsThePanicFormatOwner85BFA537 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `validatePanicRecordEvidence` is the panic format owner's validation-only proof of exact boot-failure evidence: fixed capture structure plus every complete log and trace tail record. `validatePanicTailEvidence` is the shared tail half, `collectPanic` and recovery's `BootDiagnosticSource` require the whole proof before archiving, exporting or clearing RAM, and `readPanicEvidence` consumes the same proof rather than a private copy of tail validation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PN-068 made the evidence interpretation canonical, but it lived in the panic-record bridge while `collectPanic` still archived any fixed-format record with a correct checksum. A malformed tail inside such a record could therefore be copied out and erased as if it were exact evidence. Keeping the validation beside the tail format makes every collector and typed reader agree; validation remains bounded and linear in the record.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM093ObjectSpaceMemoryTagChangesCheck1554709D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Object-space memory-tag changes check backing and shared-window seals and split copy-on-write frames before updating their tags. Nonresident pages still require restoration first.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tags belong to physical frames and affect checked access; changing a shared COW frame would silently alter the independent snapshot's tags, while a sealed window must not be modified through another view. Hardware tag updates and translation invalidation remain composition responsibilities.
         """#)
 

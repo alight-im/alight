@@ -244,6 +244,17 @@ func platformExtendWatchdog() { _ = tarwinWatchdogExtend() }
 @_cdecl("tarwin_watchdog_platform_lockup_report")
 func platformLockupReport(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {}
 
+// The probe's machines have no performance-counter hard-lockup source: their
+// hard observation is the neighbour timer check, while the NMI or pseudo-NMI
+// is the panic stop mechanism. The fixed hard-source boundary is therefore
+// explicitly empty rather than a pretend local source.
+@_cdecl("tarwin_watchdog_platform_hard_arm")
+func platformHardArm(_ cpu: UInt32) -> Bool { false }
+@_cdecl("tarwin_watchdog_platform_hard_disarm")
+func platformHardDisarm(_ cpu: UInt32) {}
+@_cdecl("tarwin_watchdog_platform_hard_claim")
+func platformHardClaim(_ cpu: UInt32) -> UInt8 { 0 }
+
 // The two steps that touch the log and the record are the record module's
 // (`TarwinPanicRecord`): the report to the kernel log, and the record of
 // the capture area, the log's tail, the cause and the trace rings' tail.

@@ -8,13 +8,13 @@ enum DecisionJT011RealtimeCapTighteningIsMonotonicInE178D0C3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Realtime-cap tightening is monotonic in the job's own stored cap once that cap exists. A replacement explicit cap must be no larger than the stored cap even when a later ancestor tightening currently masks it; only before the first stored cap is the ancestry-effective ceiling the comparison. Resetting a stated cap to inheritance remains refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         JT-010 made the stated cap monotonic even while masked, but comparing every replacement with the ancestry-effective value froze the stored cap once an ancestor tightened below it: even a strictly tighter replacement above the mask was rejected. Using the stored cap when present preserves exact ownership of the job's own policy axis without letting a first cap widen the ancestry ceiling. Test: `JobTreeTests.testMaskedRealtimeCapStillTightensMonotonically`.
         """#)
 

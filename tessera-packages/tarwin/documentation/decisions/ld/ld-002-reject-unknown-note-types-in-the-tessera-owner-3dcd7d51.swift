@@ -8,13 +8,13 @@ enum DecisionLD002RejectUnknownNoteTypesInThe3DCD7D51 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject unknown note types in the `Tessera` owner namespace; notes of other owners remain outside this profile.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The format defines exactly types 1–7. An unknown Tessera note may carry semantics this loader cannot enforce, so ignoring it is unsafe.
         """#)
 

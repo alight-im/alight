@@ -8,13 +8,13 @@ enum DecisionMM039ACopyOnWritePageIn26E349EF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A copy-on-write page in a private file mapping becomes anonymous private data at the instant of the copy. Compression and swap preserve only that private frame and its tags; they carry no file lease or file-backing metadata, and restoration never consults the pager for the modified page. Unmodified holes in the same clone still resolve through the file mapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 defines clones as private file mappings. Once private content diverges, the file cannot be backing for that page: treating it as file-backed would either discard the modification or write private data into the shared cache. Per-entry backing state is the narrow composition that preserves both modified pages and unmodified file holes.
         """#)
 

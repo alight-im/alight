@@ -8,13 +8,13 @@ enum DecisionSE009AdmitSealedDynamicCpuCodeOnlyC1210838 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Admit sealed dynamic CPU code only when the object was sealed through the process holding the compile-service role, the device-key signature is valid on this device, and the target process's effective signed entitlements include `tessera.tir.dynamic`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 25.3 and 25.4 state each boundary separately. Requiring all three at the kernel admission point is the narrow conjunction: compile-service provenance does not itself grant a target the dynamic-TIR entitlement, and an entitlement does not bypass device-local code authentication.
         """#)
 
