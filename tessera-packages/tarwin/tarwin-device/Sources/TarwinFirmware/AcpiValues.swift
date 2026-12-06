@@ -27,6 +27,14 @@ public final class AcpiPackage {
 public struct AcpiNodeID: Equatable, Hashable, Sendable {
   public let index: Int32
   public let generation: UInt32
+
+  /// Construct the identity of one namespace node generation. Only the
+  /// interpreter normally mints these; the initializer is public so exact
+  /// inventory rows can cross the module boundary in tests and front ends.
+  public init(index: Int32, generation: UInt32) {
+    self.index = index
+    self.generation = generation
+  }
 }
 
 public enum AcpiReference {

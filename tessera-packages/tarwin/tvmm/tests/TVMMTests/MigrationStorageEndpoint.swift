@@ -183,8 +183,9 @@ private func feedStorageDestination(
     extents: { backing.extents($0) },
     read: { object, offset, count in backing.read(object, offset, count) }
   ) { _, bytes in
+    guard frames.count < 2 else { return false }
     frames.append(bytes)
-    return frames.count <= 2
+    return true
   }
   #expect(!interrupted)
   #expect(frames.count == 2)
@@ -199,6 +200,14 @@ private func feedStorageDestination(
     positions.ciphertext, chunk: 5, source: &source)))
   #expect(source.endpoint.storage?.position.sequence == 1)
   #expect(source.endpoint.storage?.position.objectOffset == object.byteCount)
+
+  // The uncertain second frame consumed a confidential sequence on the old
+  // connection. Exactly as in production retransmission, the resume uses a
+  // replacement connection with fresh directional keys while migration
+  // positions survive unchanged.
+  let reconnectKeys = try confidentialEndpointKeys(epoch: 137)
+  source = try #require(source.replacementConnection(transport: reconnectKeys.transport))
+  destination = try #require(destination.replacementConnection(transport: reconnectKeys.transport))
 
   var resumedStream: [UInt8] = []
   let completed = source.emitStorage(
@@ -219,7 +228,7 @@ private func feedStorageDestination(
 @Test func storageEmissionScalesAcrossManyWholeObjectsWithoutExtraDataFrames() throws {
   let objectCount = 8
   let objects = try (0..<objectCount).map {
-    try #require(MigrationStorageObject(kind: .disk, index: $0, byteCount: 1_048_576))
+    try #require(MigrationStorageObject(kind: .disk, index: UInt32($0), byteCount: 1_048_576))
   }
   let plan = try #require(MigrationStoragePlan(objects: objects))
   var source = try #require(MigrationStorageSource(epoch: 151, plan: plan))

@@ -9,8 +9,8 @@
 // independently and only completion of every stream makes the machine prepared.
 
 /// The destination-side ownership phase of one live migration. `receiving`
-/// covers every partial state; `prepared` means both streams finished and
-/// the complete stopped machine is installed, never yet executed; `committed`
+/// covers every partial state; `prepared` means every required stream finished
+/// and the complete stopped machine is installed, never yet executed; `committed`
 /// means the source is fenced, the decision is durable and this machine is
 /// the sole owner, free to run; `abandoned` is terminal and the installed
 /// state must be discarded without ever running.

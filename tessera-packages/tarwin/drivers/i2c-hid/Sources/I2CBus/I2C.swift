@@ -29,16 +29,22 @@ public protocol I2CDeviceEndpoint: Sendable {
 }
 
 /// The speed classes of the bus, by the highest SCL rate each allows.
+///
+/// High-speed mode is the I2C 3.4 MHz class, not merely a faster clock in
+/// fast mode: the transaction begins with the master code at fast-mode
+/// timing and the controller changes speed after the repeated start.
 public enum I2CSpeed: UInt8, Comparable, Sendable, CaseIterable {
   case standard
   case fast
   case fastPlus
+  case highSpeed
 
   public var hertz: UInt32 {
     switch self {
     case .standard: 100_000
     case .fast: 400_000
     case .fastPlus: 1_000_000
+    case .highSpeed: 3_400_000
     }
   }
 

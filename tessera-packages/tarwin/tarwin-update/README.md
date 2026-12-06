@@ -30,8 +30,8 @@ is a generic protocol.
 | `Sources/TarwinUpdate/TrainSwitch.swift` | §29: the switch to an installed train. `switchToInstalledTrain` takes what the installation reported and makes the soft reboot, the restart through firmware (after applications saved state) or, when a failed soft reboot left measurements ahead of what runs and the restart in order is refused, the machine reset (UP-050). `TrainSwitchPlatform` adds the two ways through firmware to `SoftRebootPlatform`; the hosted machine conforms in `TarwinUpdateHosted`. |
 | `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
 | `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to (one PDPT page per 512 GiB across the four-level identity half). |
-| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, pointer-masking, supervisor-access, write-enforcement, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088, UP-089, UP-090). |
-| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper, neutralisation of inherited control-flow-integrity, protection-key, pointer-masking, supervisor-access-control and write-enforcement state and register hygiene, and the routine that copies it to its page. |
+| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, pointer-masking, supervisor-access, write-enforcement, hardware-virtualization, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088, UP-089, UP-090, UP-091, UP-092, UP-093). |
+| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper and self-contained reverse-LA57 mode transition, neutralisation of inherited control-flow-integrity, protection-key, pointer-masking, supervisor-access-control, write-enforcement and rv64 hypervisor-control state and register hygiene, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
@@ -91,7 +91,11 @@ and the QEMU system emulators on `PATH`). Its kernel image, boot set and
 manifest are signed by `tarwin-probe-train` and verified on the machine by
 `PlatformTrainAuthority` (UP-033, UP-049). It records and validates the
 control-flow and supervisor-access state the trampoline leaves (PAN and GCS
-where implemented, aarch64 BT0/EPAN/MTE controls and all ten PAC-key words, x64 CET/LASS/PKS/PKE/SMEP/
-SMAP/UMIP, CR0.WP and RFLAGS.AC, and rv64 `senvcfg` PMM/LPE/SSE with `sstatus.SUM`) through the shared UP-083/UP-084/UP-085/UP-086/UP-089/UP-090
-predicates. Its TPM and slot variable are models in machine memory and its interval ends
+where implemented, aarch64 BT0/EPAN/MTE controls and all ten PAC-key words,
+x64 CET/FRED/LASS/PKS/PKE/SMEP/SMAP/UMIP, CR0.WP and RFLAGS.AC, and rv64
+`senvcfg` PMM/LPE/SSE with `sstatus.SUM` and exact hypervisor-control
+baselines) through the shared UP-083/UP-084/UP-085/UP-086/UP-089/UP-090/UP-093
+predicates. Its x64 old kernel enters five-level paging where the machine
+implements LA57, so the probe exercises the reverse transition of UP-094.
+Its TPM and slot variable are models in machine memory and its interval ends
 when the new kernel has accepted the handoff (UP-022).

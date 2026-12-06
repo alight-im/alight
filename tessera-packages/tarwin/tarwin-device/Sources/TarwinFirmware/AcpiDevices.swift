@@ -9,6 +9,10 @@ public struct AcpiStatus: Equatable, Sendable {
   public var present: Bool { bits & 1 != 0 }
   public var enabled: Bool { bits & 2 != 0 }
   public var functioning: Bool { bits & 8 != 0 }
+
+  /// Construct the raw `_STA` bit set; the convenience properties decode its
+  /// architectural bits.
+  public init(bits: UInt32) { self.bits = bits }
 }
 
 /// One device object of the ACPI namespace.
@@ -43,6 +47,33 @@ public struct AcpiDevice: Equatable, Sendable {
   /// A method this entry needed failed: the fields that depend on it are
   /// absent and the device must not be handed to a driver.
   public let faulted: Bool
+
+  /// Construct one namespace device inventory entry. This initializer is
+  /// public so firmware front ends and their parity tests can represent the
+  /// exact inventory row they decoded rather than depending on ACPI-table
+  /// fixture construction for every consumer contract.
+  public init(
+    node: AcpiNodeID, parent: AcpiNodeID?, path: [UInt8], hardwareID: [UInt8]?,
+    compatibleIDs: [[UInt8]], uniqueID: [UInt8]?, address: UInt64?, status: AcpiStatus,
+    resources: [AcpiResource]?, pciRoot: AcpiPciRoot?, powerStates: UInt8,
+    wakeCapable: Bool, dmaCoherent: Bool?, properties: [AcpiDeviceProperty], faulted: Bool
+  ) {
+    self.node = node
+    self.parent = parent
+    self.path = path
+    self.hardwareID = hardwareID
+    self.compatibleIDs = compatibleIDs
+    self.uniqueID = uniqueID
+    self.address = address
+    self.status = status
+    self.resources = resources
+    self.pciRoot = pciRoot
+    self.powerStates = powerStates
+    self.wakeCapable = wakeCapable
+    self.dmaCoherent = dmaCoherent
+    self.properties = properties
+    self.faulted = faulted
+  }
 }
 
 public struct AcpiPciRoot: Equatable, Sendable {

@@ -26,8 +26,9 @@ for isa in "$@"; do
         -device isa-debug-exit,iobase=0xf4,iosize=0x04
       pass=33 ;;
     rv64)
-      # Tarwin's rv64 supervisor profile includes the environment-control
-      # CSR and control-flow mechanisms the trampoline neutralises.
+      # Tarwin's rv64 supervisor profile includes the hypervisor extension,
+      # environment-control CSR and control-flow mechanisms the trampoline
+      # neutralises. `max` is the reference machine's complete implementation.
       set -- qemu-system-riscv64 -machine virt -cpu max ;;
   esac
   set +e

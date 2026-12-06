@@ -25,8 +25,8 @@ case $isa in
     old=0x100000 ;;
   rv64)
     triple=riscv64-none-none-eabi; ctarget=riscv64-unknown-elf
-    cflags="-march=rv64imac_zicsr -mabi=lp64 -mno-relax"
-    xcc="-Xcc -march=rv64imac_zicsr -Xcc -mabi=lp64 -Xcc -mcmodel=medany -Xcc -mno-relax"
+    cflags="-march=rv64imach_zicsr -mabi=lp64 -mno-relax"
+    xcc="-Xcc -march=rv64imach_zicsr -Xcc -mabi=lp64 -Xcc -mcmodel=medany -Xcc -mno-relax"
     old=0x80200000 ;;
   *) echo "build.sh: unknown ISA $isa" >&2; exit 2 ;;
 esac

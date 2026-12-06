@@ -56,6 +56,75 @@ private func blankPublishedCPUs(_ count: Int) -> [PublishedCPU] {
   #expect(failure == .unsupportedTransport)
 }
 
+@Test func detailedAdmissionStaysExactAtTheProcessorScaleCeiling() {
+  var inventory = (0..<4096).map {
+    FirmwareProcessor(hardwareID: UInt64($0), acpiUID: UInt32($0))
+  }
+  var states = [UInt8](repeating: 0, count: inventory.count)
+  let admitted: Bool = inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      CPUStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 0) != nil
+    }
+  }
+  #expect(admitted)
+
+  inventory[4095] = FirmwareProcessor(hardwareID: 0, acpiUID: 5000)
+  let hardwareFailure: CPUStartupAdmissionFailure? = inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      switch CPUStartupController.admit(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 0)
+      {
+      case .success: return nil
+      case .failure(let failure): return failure
+      }
+    }
+  }
+  #expect(hardwareFailure == .duplicateProcessorHardwareID(inventoryIndex: 4095, hardwareID: 0))
+
+  inventory[4095] = FirmwareProcessor(hardwareID: 5000, acpiUID: 0)
+  let uidFailure: CPUStartupAdmissionFailure? = inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      switch CPUStartupController.admit(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 0)
+      {
+      case .success: return nil
+      case .failure(let failure): return failure
+      }
+    }
+  }
+  #expect(uidFailure == .duplicateProcessorACPIUID(inventoryIndex: 4095, acpiUID: 0))
+}
+
+@Test func maximumScaleStartupAdmissionBenchmark() {
+  // Repeat complete startup-inventory validation at the architectural
+  // ceiling. Exact admission is the behavioural assertion; the printed
+  // duration is the scale benchmark for indexed duplicate validation.
+  let inventory = (0..<4096).map {
+    FirmwareProcessor(hardwareID: UInt64($0), acpiUID: UInt32($0))
+  }
+  var states = [UInt8](repeating: 0, count: inventory.count)
+  let clock = ContinuousClock()
+  var accepted = 0
+  let elapsed = clock.measure {
+    for _ in 0..<8 {
+      inventory.withUnsafeBufferPointer { processors in
+        states.withUnsafeMutableBufferPointer { state in
+          if CPUStartupController(
+            family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+            bootHardwareID: 0) != nil
+          { accepted += 1 }
+        }
+      }
+    }
+  }
+  #expect(accepted == 8)
+  print("maximum-scale startup inventory validation, 8 passes: \(elapsed)")
+}
+
 @Test func detailedAdmissionNamesTheDuplicateHardwareIdentity() {
   let inventory = [
     FirmwareProcessor(hardwareID: 11, acpiUID: 11),

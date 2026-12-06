@@ -110,6 +110,30 @@ public struct KMetalExecutionPublication: Equatable {
   public let commandCount: Int
   public let deadline: UInt64
   public let workInterval: UInt64
+
+  /// Construct publication evidence. This initializer is for the execution
+  /// engine at the moment it publishes validated private commands to a family
+  /// backend; the value is ownership evidence to compose and recheck, never
+  /// authority merely because a caller constructed it.
+  public init(
+    ticket: UInt64, queue: KMetalCommandQueue, queueSerial: UInt64,
+    process: UInt64, context: UInt64, epoch: UInt64, adapter: UInt64,
+    engine: UInt64, operations: UInt64, commandCount: Int,
+    deadline: UInt64, workInterval: UInt64
+  ) {
+    self.ticket = ticket
+    self.queue = queue
+    self.queueSerial = queueSerial
+    self.process = process
+    self.context = context
+    self.epoch = epoch
+    self.adapter = adapter
+    self.engine = engine
+    self.operations = operations
+    self.commandCount = commandCount
+    self.deadline = deadline
+    self.workInterval = workInterval
+  }
 }
 
 /// Exact terminal evidence for one command of one published execution.

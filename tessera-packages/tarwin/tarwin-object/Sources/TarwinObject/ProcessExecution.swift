@@ -211,7 +211,9 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>
   ) -> Bool {
     guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
+      slots.baseAddress != nil,
       let policy = tree.policy(job), cells.count > 0,
+      cells.baseAddress != nil,
       cells.count <= Int(policy.handlesPerProcess),
       cells.count <= Int(HandleLayout.maximumSlots)
     else { return false }
@@ -288,7 +290,16 @@ public struct ProcessExecution: ~Copyable {
     guard
       let member = unsafe tree.attach(
         header.pointee, to: job, fixedFootprint: backingFootprint)
-    else { return nil }
+    else {
+      // The table constructor initialized the caller-pinned cells before the
+      // only remaining failable edge. Leaving them initialized after a refused
+      // process would make a later construction attempt with the same backing
+      // reuse live Swift memory; end the table value and the cell lifetimes
+      // before reporting that no process exists.
+      _ = consume table
+      unsafe cells.baseAddress!.deinitialize(count: cells.count)
+      return nil
+    }
     for i in slots.indices {
       slots[i].nextFree = i + 1 == slots.count ? -1 : Int32(i + 1)
     }

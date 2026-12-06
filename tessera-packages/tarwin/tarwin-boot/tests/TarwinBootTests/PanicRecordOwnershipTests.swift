@@ -167,7 +167,7 @@ private func writeMapWord(_ map: inout [UInt8], entry: Int, wordOffset: Int, val
   #expect(!composition.panicRecordEvidenceAdmitted)
 }
 
-@Test func missingOwningDescriptorIsMutationEvidenceAndConsumesNothing() {
+@Test func wellFormedMapMutationIsSubstitutionEvidenceAndConsumesNothing() {
   var fixture = panicRecordFixture()
   var composition = EarlyBootComposition()
   #expect(admitPanicFixture(fixture, into: &composition) == nil)
@@ -179,7 +179,7 @@ private func writeMapWord(_ map: inout [UInt8], entry: Int, wordOffset: Int, val
   writeMapWord(&fixture.map, entry: panicIndex, wordOffset: 16, value: 1)
   #expect(
     admitPanicRecord(fixture, into: &composition)
-      == .failure(.panicRecordOwnership(.panicRecordRegionAbsent(base: 0x50000))))
+      == .failure(.memoryMapFingerprintMismatch))
   #expect(!composition.panicRecordEvidenceAdmitted)
 
   writeMapWord(&fixture.map, entry: panicIndex, wordOffset: 16, value: 9 | (UInt64(0x10) << 32))

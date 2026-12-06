@@ -20,8 +20,11 @@ public struct DesignWareI2CTiming: Equatable, Sendable {
   /// The rate of the controller's input clock: the `clocks` of a device
   /// tree node, or a fact of the chip.
   public var inputClockHertz: UInt32?
-  /// Counts firmware gives outright (the `SSCN`, `FMCN` and `FPCN` objects
-  /// of an ACPI device). They win over counts computed from the clock.
+  /// Counts firmware gives outright (the `SSCN`, `FMCN`, `FPCN` and `HSCN`
+  /// objects of an ACPI device). They win over counts computed from the
+  /// clock. High-speed counts are evidence only together with the
+  /// controller's own high-speed capability: they never enable a mode the
+  /// hardware parameters say is absent.
   public var counts: [I2CSpeed: DesignWareSCLCounts]
   /// The data hold register's value, when firmware gives one.
   public var dataHold: UInt32?
@@ -48,6 +51,7 @@ extension I2CSpeed {
     case .standard: 4000
     case .fast: 600
     case .fastPlus: 260
+    case .highSpeed: 60
     }
   }
   var minimumLowNanoseconds: UInt64 {
@@ -55,6 +59,7 @@ extension I2CSpeed {
     case .standard: 4700
     case .fast: 1300
     case .fastPlus: 500
+    case .highSpeed: 160
     }
   }
 }

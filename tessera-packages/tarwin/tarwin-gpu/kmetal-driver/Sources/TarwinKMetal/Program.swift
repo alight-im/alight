@@ -114,6 +114,24 @@ public struct KMetalProgramDescription: Equatable {
   public let engine: UInt64
   public let digest: KMetalProgramDigest
   public let debugInformation: Bool
+
+  /// Construct resolution evidence. This initializer is for the program
+  /// table and trusted family composition that already validated the binary;
+  /// the value itself is evidence to recheck, never authority by construction.
+  public init(
+    binding: UInt64, address: UInt64, offset: UInt64, bytes: UInt64,
+    operation: UInt64, engine: UInt64, digest: KMetalProgramDigest,
+    debugInformation: Bool
+  ) {
+    self.binding = binding
+    self.address = address
+    self.offset = offset
+    self.bytes = bytes
+    self.operation = operation
+    self.engine = engine
+    self.digest = digest
+    self.debugInformation = debugInformation
+  }
 }
 
 /// What closing a program came to.

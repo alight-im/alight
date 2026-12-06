@@ -20,6 +20,19 @@ public protocol KernelInterruptMask {
   /// any other value is a caller bug because it can drop an outer nested mask.
   @_semantics("tarwin.context.any")
   borrowing func restoreInterrupts(_ token: Token)
+
+  /// Relax the processor briefly while spinning with interrupts masked. The
+  /// implementation is the architecture's pause/yield hint and must never
+  /// sleep, re-enable interrupts or inspect mutable scheduler state. The
+  /// default empty implementation is architecturally correct but provides no
+  /// pipeline-contention relief; ports should override it with the machine hint.
+  @_semantics("tarwin.context.any")
+  borrowing func pauseWhileInterruptsMasked()
+}
+
+extension KernelInterruptMask {
+  @_semantics("tarwin.context.any")
+  public borrowing func pauseWhileInterruptsMasked() {}
 }
 
 /// A test-and-set spin lock whose critical section runs with maskable

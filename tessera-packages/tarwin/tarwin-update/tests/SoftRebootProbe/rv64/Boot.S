@@ -55,6 +55,31 @@ _start:
      * trampoline, as must sstatus.SUM in the sample above. */
     csrr t1, senvcfg
     sd t1, 32(t0)
+    /* The hypervisor controls the entered kernel inherited.  These are
+     * recorded before stvec or any other kernel state is installed so they
+     * are trampoline evidence rather than probe composition. */
+    csrr t1, hstatus
+    sd t1, 264(t0)
+    csrr t1, hgatp
+    sd t1, 272(t0)
+    csrr t1, hedeleg
+    sd t1, 280(t0)
+    csrr t1, hideleg
+    sd t1, 288(t0)
+    csrr t1, hvip
+    sd t1, 296(t0)
+    csrr t1, hie
+    sd t1, 304(t0)
+    csrr t1, hcounteren
+    sd t1, 312(t0)
+    csrr t1, henvcfg
+    sd t1, 320(t0)
+    csrr t1, hgeie
+    sd t1, 328(t0)
+    csrr t1, htimedelta
+    sd t1, 336(t0)
+    csrr t1, htvec
+    sd t1, 344(t0)
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1
@@ -163,16 +188,36 @@ address_of probe_train, probe_train_table
  * copied trampoline with clearable register residue in place. a0 through a2
  * carry its inputs, a3 carries the nonzero copied entry address and every
  * other clearable register is poisoned. The wrapper first opens supervisor
- * user-memory access and requests the PMM mode that masks sixteen bits, so
- * the entered kernel's clear evidence is positive where the WARL field is
- * implemented rather than observation of reset state. It uses no memory and
- * never returns, so poisoning sp cannot corrupt the kernel that made the
- * jump. */
+ * user-memory access, requests the PMM mode that masks sixteen bits and
+ * poisons the hypervisor controls with architecturally writable nonzero
+ * state, so the entered kernel's clear or exact-baseline evidence is
+ * positive where each WARL field is implemented rather than observation of
+ * reset state. It uses no memory and never returns, so poisoning sp cannot
+ * corrupt the kernel that made the jump. */
 function probe_enter_trampoline
     li t1, 0x40000
     csrs sstatus, t1                /* SUM */
     li t1, 0x300000000
     csrs senvcfg, t1                /* PMM = 11 where implemented */
+    li t1, 0x2007010e0             /* VSXL=2 with trap/access/SPV residue */
+    csrw hstatus, t1
+    li t1, 0x9000100000000000      /* Sv48x4 with VMID 1 */
+    csrw hgatp, t1
+    li t1, 1
+    csrw hedeleg, t1
+    li t1, 4
+    csrw hideleg, t1
+    csrw hvip, t1
+    csrw hie, t1
+    li t1, 1
+    csrw hcounteren, t1
+    csrw henvcfg, t1
+    li t1, 2
+    csrw hgeie, t1
+    li t1, 0x1000
+    csrw htimedelta, t1
+    li t1, 0x80000000
+    csrw htvec, t1
     li t1, 0x5a5a
     mv ra, t1
     mv sp, t1
@@ -232,7 +277,7 @@ probe_secondary:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 264
+probe_evidence_words: .zero 352
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16

@@ -89,7 +89,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
         role: .source, transport: keys.transport, epoch: keys.epoch, connection: connection)
     else { return nil }
     let endpoint: MigrationSourceEndpoint
-    if let storagePlan {
+    if let storagePlan, !storagePlan.objects.isEmpty {
       guard let storageEndpoint = MigrationSourceEndpoint(
         session: session, key: keys.authentication, storagePlan: storagePlan)
       else { return nil }

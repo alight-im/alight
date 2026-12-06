@@ -15,7 +15,7 @@ import TarwinUpdate
 import TarwinUpdateAuthority
 
 @_extern(c, "probe_train") func probe_train() -> UInt64
-@_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ page: UInt64)
+@_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ linear: UInt64, _ physical: UInt64)
 #if arch(x86_64)
   @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
     _ entry: UInt64, _ block: UInt64, _ root: UInt64, _ trampoline: UInt64)
@@ -235,7 +235,7 @@ struct OldKernel: SoftRebootPlatform {
     guard let jump, jump.blockAddress == blockAddress else { return }
     setState(.quiesceStarted, quiesceStarted)
     cleanForOtherProcessors(stateAddress, 0x1_0000)
-    tarwin_soft_reboot_install(jump.trampoline)
+    tarwin_soft_reboot_install(jump.trampoline, jump.trampoline)
     #if arch(x86_64)
       // LASS, where the machine has it, makes the first low-half fetch of the
       // trampoline fault. The probe's entry wrapper poisons the integer

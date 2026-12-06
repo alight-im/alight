@@ -10,6 +10,8 @@ enum Register {
   static let standardLow: UInt64 = 0x18
   static let fastHigh: UInt64 = 0x1c
   static let fastLow: UInt64 = 0x20
+  static let highSpeedHigh: UInt64 = 0x24
+  static let highSpeedLow: UInt64 = 0x28
   static let interruptMask: UInt64 = 0x30
   static let rawInterrupts: UInt64 = 0x34
   static let receiveThreshold: UInt64 = 0x38
@@ -24,6 +26,7 @@ enum Register {
   static let abortSource: UInt64 = 0x80
   static let enableStatus: UInt64 = 0x9c
   static let fastSpikeLength: UInt64 = 0xa0
+  static let highSpeedSpikeLength: UInt64 = 0xa4
   static let clockStuckTimeout: UInt64 = 0xac
   static let dataStuckTimeout: UInt64 = 0xb0
   static let parameters: UInt64 = 0xf4
@@ -41,6 +44,7 @@ enum Control {
   static let master: UInt32 = 1 << 0
   static let standardSpeed: UInt32 = 1 << 1
   static let fastSpeed: UInt32 = 2 << 1
+  static let highSpeed: UInt32 = 3 << 1
   static let tenBitMaster: UInt32 = 1 << 4
   static let restartEnable: UInt32 = 1 << 5
   static let slaveDisable: UInt32 = 1 << 6

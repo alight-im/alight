@@ -44,6 +44,20 @@ enum TarwinDeviceHotplugGuide {
         The owner returns a typed outcome for every event: no event, removal requested, slot failure, a publication containing the exact assignment and complete inventory, or the exact assignment/enumeration refusal. It does not stage the registry itself. That separation preserves the kernel's admission-freeze and restart-aware commit boundary while removing the platform's freedom to enumerate before resources exist or to publish only the hot-plugged subtree.
         """#)
 
+        DocText("ACPI notification reconciliation").docHeading(1).tocID("acpi-notifications")
+
+        DocText(#"""
+        ACPI firmware reports insertion, removal and ejection through Notify values whose meaning is distinct from inventory evidence. `AcpiHotPlugReconciler` keeps the last accepted namespace inventory, resolves Bus Check, Device Check, Device Check Light and Eject Request into explicit directives and compares complete before/after device rows. Namespace node identifiers are deliberately not identity: firmware may reuse or renumber them, so the stable absolute path is the comparison key.
+        """#)
+
+        DocText(#"""
+        The reconciler returns exact arrivals, modifications and removals in inventory order rather than forcing a shell to infer them from a node event. Duplicate namespace paths reject the candidate inventory without replacing the baseline, because either answer would be an invention. An eject request produces `prepareEject` but is not removal evidence by itself; removal is reported only when the subsequent complete inventory no longer contains the device.
+        """#)
+
+        DocText(#"""
+        Comparison is indexed by path before either side is walked. Its cost is linear in the inventory being reconciled rather than quadratic in the number of namespace devices or notifications. This is the firmware-notification decision boundary; native SHPC register handling and platform-specific interrupt delivery remain separate hardware evidence problems.
+        """#)
+
         DocText("Kernel reconciliation").docHeading(1).tocID("kernel-reconciliation")
 
         DocText(#"""
@@ -55,6 +69,14 @@ enum TarwinDeviceHotplugGuide {
         """#)
 
         DocText("DeviceKit batch closure").docHeading(1).tocID("devicekit-batch")
+
+        DocText(#"""
+        The manager-side DeviceRoot boundary is a strict evidence pipeline rather than a byte-copy helper. `DeviceRootWire` decodes fixed little-endian node and event records with reserved-word, aperture, topology and duplicate-identity validation. `DeviceRootInventoryReader` reads exactly one complete snapshot or delta and does not consume its revision until the asynchronous hot-plug transaction commits. This prevents a crash or partial publication from acknowledging hardware history DeviceKit has not made true.
+        """#)
+
+        DocText(#"""
+        `DeviceRootHotplugConsumer` is the serialized composition shells use: at most one registry generation is active, revision bytes are never read past an outstanding batch, removal completion and publication retire the generation before the revision is consumed, and a newer kernel notification waits rather than overtaking the older machine state. Capabilities remain shell-owned process, transport, channel and timer implementations; the consumer owns ordering, not policy hidden in effect switches.
+        """#)
 
         DocText(#"""
         DeviceKit removal is asynchronous because prepare and stop are driver calls. `DeviceKitHardwareRemovalCoordinator` commits every scripted node before the first call, keeps independent subtrees concurrent and each subtree serialized, and retires nodes exactly once at the batch-wide barrier. A crash or hang during removal does not consume restart budget or launch a replacement for hardware that is leaving.
@@ -85,7 +107,7 @@ enum TarwinDeviceHotplugGuide {
         DocText("Evidence boundaries").docHeading(1).tocID("evidence-boundaries")
 
         DocText(#"""
-        The QEMU hot-plug guest exercises slot control, BAR assignment, registry reconciliation, SMMU teardown, block-request completion and reinsertion over a real booted kernel image on the model machine. Hosted machine tests exercise the register state machine in a different evidence class. Neither is physical hot-plug acceptance, and neither covers ACPI SHPC, Thunderbolt or every firmware latch/interlock variant.
+        The QEMU hot-plug guest exercises slot control, BAR assignment, registry reconciliation, SMMU teardown, block-request completion and reinsertion over a real booted kernel image on the model machine. Hosted machine tests exercise the register state machine and ACPI notification reconciliation in a different evidence class. Neither is physical hot-plug acceptance, and neither covers native ACPI SHPC register control, Thunderbolt or every firmware latch/interlock variant.
         """#)
     }
 }

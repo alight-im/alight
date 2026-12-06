@@ -42,7 +42,15 @@ public struct SoftRebootJump: Equatable, Sendable {
       third = layout.bootData.base
       fourth = kernel.end
     case .x64:
-      guard layout.translation.length >= 8192 else { return nil }
+      // The copied trampoline can leave LA57 only through a compatibility-
+      // mode transition, whose far pointers and control-register write carry
+      // 32 bits. Its page and the root page therefore have to be below 4 GiB.
+      // This is a placement rule of the handoff, not a limit on where the new
+      // kernel image itself may be placed.
+      guard layout.translation.length >= 8192,
+        layout.trampoline.end <= UInt64(1) << 32,
+        layout.translation.base <= 0xffff_f000
+      else { return nil }
       third = layout.translation.base
       fourth = 0
     case .rv64:
@@ -71,13 +79,16 @@ public func x64IdentityRootPages(limit: UInt64, gigabytePages: Bool) -> UInt64? 
 /// processor supports 1 GiB leaves; without them 2 MiB leaves are used.
 /// Returns the root's physical address. Memory at or above 2^48 cannot be
 /// identity-mapped by a four-level x64 root and is refused rather than
-/// aliased into low memory.
+/// aliased into low memory. The root page itself must be below 4 GiB: when
+/// the replaced kernel left LA57 active the trampoline's compatibility-mode
+/// transition writes CR3 with a 32-bit value. Other table pages may cross
+/// that boundary because they are consumed only after long mode is restored.
 public func writeX64IdentityRoot(
   tables: UnsafeMutableRawBufferPointer, physical: UInt64, limit: UInt64, gigabytePages: Bool
 ) -> UInt64? {
   guard let pages = x64IdentityRootPages(limit: limit, gigabytePages: gigabytePages),
     physical != 0, physical & 4095 == 0, UInt64(tables.count) >= pages * 4096,
-    physical <= (UInt64(1) << 52) - pages * 4096
+    physical <= 0xffff_f000
   else { return nil }
   for i in 0..<Int(pages) * 4096 { tables[i] = 0 }
   func put(_ page: UInt64, _ index: UInt64, _ value: UInt64) {

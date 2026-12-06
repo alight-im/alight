@@ -22,6 +22,24 @@ enum MeasuredBootDocumentation {
     refusal remains pre-write.
     """#)
 
+    DocText("Security-state consistency").docHeading(1).tocID("security-state")
+    DocText(#"""
+    The handoff security byte and the measured log are two encodings of facts
+    tarboot derived from the same protected boot state. Developer mode is
+    explicit in both places because section 25.5 requires it to be measured
+    and the kernel also consumes the handoff bit as policy evidence.
+    `EarlyBootComposition.admitMeasuredBoot` therefore compares the verified
+    log's developer-mode answer with the immutable handoff bit before the
+    measured-boot artifact exists. A mismatch is corruption or substitution
+    evidence, never a valid machine variation; it writes nothing, records no
+    artifact and leaves later boot phases unavailable.
+
+    The comparison is deliberately limited to developer mode. Secure Boot,
+    debug-image, standard-installation and soft-reboot bits are authenticated
+    handoff facts with different producers and no independent event-log
+    encoding, so this layer cannot manufacture a second measurement of them.
+    """#)
+
     DocText("Runtime services").docHeading(1).tocID("runtime-services")
     DocText(#"""
     UEFI runtime services are serialized machine transactions. Admission

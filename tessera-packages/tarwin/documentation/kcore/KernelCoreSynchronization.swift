@@ -66,11 +66,15 @@ enum KernelCoreSynchronization {
         DocText("Epoch reclamation").docHeading(1).tocID("epochs")
 
         DocText(#"""
-        KernelEpoch coordinates read-side critical sections through caller-owned per-CPU slots. Enrollment publishes the slot and rereads the global epoch in the seq-cst order before protected access. Nesting preserves the outermost reader, including the transient unvalidated state needed when an interrupting enter observes an interrupted first publication. Reclamation scans exactly the online CPU slots and may retire only what every active reader has provably passed.
+        KernelEpochDomain coordinates read-side critical sections through caller-owned per-CPU slots. Enrollment publishes the slot and rereads the global epoch in the seq-cst order before protected access. Nesting preserves the outermost reader, including the transient unvalidated state needed when an interrupting enter observes an interrupted first publication. Reclamation scans exactly the online CPU slots and may retire only what every active reader has provably passed.
         """#)
 
         DocText(#"""
-        There is deliberately no implicit retirement queue inside the epoch object. Retired-object storage, work ordering and the decision to advance an epoch belong to the subsystem that knows object lifetime. Exhaustion of the finite monotonic epoch space fails closed rather than wrapping into an unproven reuse claim.
+        KernelEpochReclamationQueue is the writer-side mechanism for compositions that want bounded deferred destruction. Retiring an object stamps its caller-embedded node with the current retirement epoch and publishes it on a lock-free multi-producer chain. The maintenance consumer examines at most a caller-selected quantum: ready nodes transfer wholly to the reclaim callback, while unready nodes move behind younger work instead of being rescanned in the same pass. An object may be freed inside a consumed callback because the queue unlinks its node completely before invoking the callback.
+        """#)
+
+        DocText(#"""
+        The epoch object still does not decide when memory is retired, when epochs advance or which destruction context is legal. Those decisions belong to the subsystem that knows object lifetime. The queue only makes the deferred ownership transition exact. Exhaustion of the finite monotonic epoch space fails closed rather than wrapping into an unproven reuse claim.
         """#)
 
         DocText("Lock-order validation").docHeading(1).tocID("lock-order")
@@ -81,6 +85,14 @@ enum KernelCoreSynchronization {
 
         DocText(#"""
         The validator deliberately contains no hidden synchronization domain. A debug composition serializes it and calls validation before the primitive can block; validating after blocking would diagnose a deadlock only by entering it. Capacity exhaustion is explicit composition state, never silent loss of cycle evidence.
+        """#)
+
+        DocText(#"""
+        KernelOrderValidatedRawSpinLock, KernelOrderValidatedTicketSpinLock, their interrupt-masking forms, KernelOrderValidatedSeqLock, KernelOrderValidatedMutex and KernelOrderValidatedRwLock are the primitive-side join. Each carries one nonzero class identity and takes the serialized domain plus the caller execution context at acquisition and release. A blocking or spinning acquisition validates before it can wait; a failed nonblocking try records nothing; a successful try records the order after ownership exists and backs the primitive out before panicking if validation rejects it. Release removes the context entry only after the real atomic ownership transition, while the graph edge remains boot-lifetime evidence.
+        """#)
+
+        DocText(#"""
+        KernelLockOrderSerialization is the narrow composition boundary for graph mutation. The primitive calls it only for the fixed-size domain transition and never holds that private serialization while spinning or sleeping for the validated lock, because holding it across acquisition would make the validator gate an unrecorded outer lock. KernelLockOrderDirectSerialization serves already serialized lanes; KernelLockOrderInterruptSerialization is the multiprocessor form, a FIFO interrupt-masking ticket gate whose relaxation hint comes from the architecture's KernelInterruptMask rather than a stored closure. The scheduler still knows which context belongs to a thread or nested interrupt lane. Shared and exclusive ownership of one reader-writer lock intentionally use the same class because they are ownership of one primitive; recursive shared acquisition is not an exemption.
         """#)
 
         DocText("Composition rules").docHeading(1).tocID("composition-rules")

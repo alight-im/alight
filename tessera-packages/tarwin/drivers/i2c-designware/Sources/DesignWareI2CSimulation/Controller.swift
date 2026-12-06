@@ -18,6 +18,12 @@ public struct SimulatedDesignWareI2CConfiguration: Sendable {
   public var hasParameters = true
   /// Whether it was built for more than standard mode.
   public var fastCapable = true
+  /// Whether it was built for the I2C high-speed mode. High-speed hardware
+  /// is also fast-mode hardware; the parameter register reports only the
+  /// highest mode.
+  public var highSpeedCapable = false
+  /// The high-speed spike-filter length the block reports.
+  public var highSpeedSpikeLength: UInt32 = 5
   /// Whether it can clock a device off a held data line.
   public var busClear = false
   /// Whether it holds the clock when it runs out of commands (it does in
@@ -26,9 +32,10 @@ public struct SimulatedDesignWareI2CConfiguration: Sendable {
   public var holdsOnEmpty = true
   public var version: UInt32 = 0x3230_312a
   public var spikeLength: UInt32 = 5
-  /// Counts firmware left in the standard and fast registers.
+  /// Counts firmware left in the standard, fast and high-speed registers.
   public var presetStandard: (high: UInt32, low: UInt32) = (0, 0)
   public var presetFast: (high: UInt32, low: UInt32) = (0, 0)
+  public var presetHighSpeed: (high: UInt32, low: UInt32) = (0, 0)
   /// The block sits in Intel's wrapper and is held in reset until the
   /// wrapper's reset register releases it.
   public var lpssWrapper = false
@@ -52,6 +59,7 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
     var target: UInt32 = 0x55
     var standard: (high: UInt32, low: UInt32)
     var fast: (high: UInt32, low: UInt32)
+    var highSpeed: (high: UInt32, low: UInt32)
     var mask: UInt32 = 0x8ff
     var latched: UInt32 = 0
     var receiveThreshold: UInt32 = 0
@@ -72,6 +80,10 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
 
     var targets: [Attached] = []
     var active: (index: Int, reading: Bool)?
+    /// Whether the current high-speed transaction has already carried its
+    /// fast-mode master-code prefix. A stop or abort ends that transaction
+    /// and requires the next one to carry the prefix again.
+    var highSpeedMasterCodeSent = false
     var budget: UInt64 = 0
     var nanoseconds: UInt64 = 0
     var clockHeld = false
@@ -83,17 +95,33 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
     var findings: [String] = []
     var accesses = 0
     var bytesOnWire = 0
+    var highSpeedMasterCodes = 0
 
     var inReset: Bool { configuration.lpssWrapper && lpssResets & 3 != 3 }
-    var usesFast: Bool { control >> 1 & 3 != 1 }
-    var counts: (high: UInt32, low: UInt32) { usesFast ? fast : standard }
+    var speedMode: UInt32 { control >> 1 & 3 }
+    var usesHighSpeed: Bool { speedMode == 3 }
+    var counts: (high: UInt32, low: UInt32) {
+      switch speedMode {
+      case 1: standard
+      case 3: highSpeed
+      default: fast
+      }
+    }
+    var spikeLength: UInt32 { usesHighSpeed ? configuration.highSpeedSpikeLength : configuration.spikeLength }
     /// SCL's high and low periods in cycles of the input clock: the
     /// controller adds the spike filter and its own latency to the high
     /// count, and one cycle to the low count.
-    var highCycles: UInt64 { UInt64(counts.high) + UInt64(configuration.spikeLength) + 7 }
+    var highCycles: UInt64 { UInt64(counts.high) + UInt64(spikeLength) + 7 }
     var lowCycles: UInt64 { UInt64(counts.low) + 1 }
     var bitNanoseconds: UInt64 {
       max((highCycles + lowCycles) * 1_000_000_000 / UInt64(configuration.inputClockHertz), 1)
+    }
+    /// One bit at the fast-mode counts, used by the high-speed master-code
+    /// prefix even while the data phase uses the high-speed counts.
+    var fastBitNanoseconds: UInt64 {
+      let high = UInt64(fast.high) + UInt64(configuration.spikeLength) + 7
+      let low = UInt64(fast.low) + 1
+      return max((high + low) * 1_000_000_000 / UInt64(configuration.inputClockHertz), 1)
     }
   }
 
@@ -105,7 +133,7 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
     state = Mutex(
       State(
         configuration: configuration, standard: configuration.presetStandard,
-        fast: configuration.presetFast))
+        fast: configuration.presetFast, highSpeed: configuration.presetHighSpeed))
   }
 
   // MARK: The test's side
@@ -130,8 +158,13 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
   public var findings: [String] { state.withLock { $0.findings } }
   /// Register loads and stores so far.
   public var accesses: Int { state.withLock { $0.accesses } }
-  /// Address and data bytes clocked so far.
+  /// Address and data bytes clocked so far, including each high-speed
+  /// transaction's master-code byte.
   public var bytesOnWire: Int { state.withLock { $0.bytesOnWire } }
+  /// High-speed master-code prefixes clocked so far.
+  public var highSpeedMasterCodes: Int { state.withLock { $0.highSpeedMasterCodes } }
+  /// The speed mode field of the control register.
+  public var controlSpeedMode: UInt32 { state.withLock { $0.speedMode } }
   public var enabled: Bool { state.withLock { $0.enabled } }
   /// The SCL rate the timing registers in use give.
   public var clockHertz: UInt64 {
@@ -158,12 +191,13 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
   public func powerCycle() {
     state.withLock { state in
       var fresh = State(
-        configuration: state.configuration, standard: (0, 0), fast: (0, 0))
+        configuration: state.configuration, standard: (0, 0), fast: (0, 0), highSpeed: (0, 0))
       fresh.targets = state.targets
       fresh.nanoseconds = state.nanoseconds
       fresh.findings = state.findings
       fresh.accesses = state.accesses
       fresh.bytesOnWire = state.bytesOnWire
+      fresh.highSpeedMasterCodes = state.highSpeedMasterCodes
       if let active = state.active { state.targets[active.index].target.stop() }
       state = fresh
     }
@@ -185,6 +219,7 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
   }
 
   private static func endTransaction(_ state: inout State) {
+    state.highSpeedMasterCodeSent = false
     if let active = state.active {
       state.targets[active.index].target.stop()
       state.active = nil
@@ -193,6 +228,7 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
   }
 
   private static func abort(_ state: inout State, _ source: UInt32) {
+    state.highSpeedMasterCodeSent = false
     state.abortSource |= source | UInt32(min(state.transmit.count, 0x1ff)) << 23
     state.transmit = []
     state.latched |= 1 << 6
@@ -272,11 +308,22 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
     let addressing =
       state.active == nil || state.active?.reading != reading || entry & 1 << 10 != 0
     let addressBytes = !addressing ? 0 : tenBit ? (reading ? 3 : 2) : 1
-    let cost = UInt64(addressBytes + 1) * 9 * bit + (addressing ? bit : 0)
+    let masterCode = addressing && state.usesHighSpeed && !state.highSpeedMasterCodeSent
+    // In high-speed mode the controller first clocks the master-code byte
+    // with fast-mode timing and starts the addressed device again. The data
+    // byte and any further repeated starts then use high-speed timing.
+    let cost =
+      masterCode
+      ? 10 * state.fastBitNanoseconds + UInt64(addressBytes + 1) * 9 * bit + bit
+      : UInt64(addressBytes + 1) * 9 * bit + (addressing ? bit : 0)
     guard state.budget >= cost else { return false }
     state.budget -= cost
     state.transmit.removeFirst()
-    state.bytesOnWire += addressBytes + 1
+    state.bytesOnWire += addressBytes + 1 + (masterCode ? 1 : 0)
+    if masterCode {
+      state.highSpeedMasterCodeSent = true
+      state.highSpeedMasterCodes += 1
+    }
 
     if state.loseArbitration {
       state.loseArbitration = false
@@ -295,7 +342,9 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
       if let index {
         let rated = state.targets[index].hertz
         let (high, low): (UInt64, UInt64) =
-          rated >= 1_000_000 ? (260, 500) : rated >= 400_000 ? (600, 1300) : (4000, 4700)
+          rated >= 3_400_000
+          ? (60, 160)
+          : rated >= 1_000_000 ? (260, 500) : rated >= 400_000 ? (600, 1300) : (4000, 4700)
         let clock = UInt64(state.configuration.inputClockHertz)
         if state.highCycles * 1_000_000_000 < high * clock
           || state.lowCycles * 1_000_000_000 < low * clock
@@ -379,6 +428,8 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
       case 0x18: value = state.standard.low
       case 0x1c: value = state.fast.high
       case 0x20: value = state.fast.low
+      case 0x24: value = state.highSpeed.high
+      case 0x28: value = state.highSpeed.low
       case 0x2c: value = Self.raw(state) & state.mask
       case 0x30: value = state.mask
       case 0x34: value = Self.raw(state)
@@ -409,13 +460,15 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
       case 0x80: value = state.abortSource
       case 0x9c: value = state.enabled ? 1 : 0
       case 0xa0: value = configuration.spikeLength
+      case 0xa4: value = configuration.highSpeedSpikeLength
       case 0xac: value = state.clockStuckTimeout
       case 0xb0: value = state.dataStuckTimeout
       case 0xf4:
         value =
           !configuration.hasParameters
           ? 0
-          : 2 | (configuration.fastCapable ? 2 : 1) << 2
+          : 2
+            | (configuration.highSpeedCapable ? 3 : configuration.fastCapable ? 2 : 1) << 2
             | UInt32(configuration.receiveDepth - 1) << 8
             | UInt32(configuration.transmitDepth - 1) << 16
       case 0xf8: value = configuration.version
@@ -443,12 +496,13 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
         if value & 3 != 3, state.lpssResets & 3 == 3 || !state.inReset {
           // Into reset: the block forgets everything.
           let was = state
-          state = State(configuration: configuration, standard: (0, 0), fast: (0, 0))
+          state = State(configuration: configuration, standard: (0, 0), fast: (0, 0), highSpeed: (0, 0))
           state.targets = was.targets
           state.nanoseconds = was.nanoseconds
           state.findings = was.findings
           state.accesses = was.accesses
           state.bytesOnWire = was.bytesOnWire
+          state.highSpeedMasterCodes = was.highSpeedMasterCodes
         }
         state.lpssResets = value
         return .success(())
@@ -465,8 +519,12 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
       case 0x00:
         if whileDisabled("control") {
           state.control = value & (configuration.busClear ? 0xfff : 0x7ff)
-          if !configuration.fastCapable, value >> 1 & 3 != 1 {
+          let speed = value >> 1 & 3
+          if !configuration.fastCapable, speed != 1 {
             state.findings.append("speed set beyond what the controller was built for")
+          }
+          if speed == 3, !configuration.highSpeedCapable {
+            state.findings.append("high-speed mode set on a controller built without it")
           }
         }
       case 0x04: if whileDisabled("target address") { state.target = value & 0x1fff }
@@ -485,6 +543,8 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
       case 0x18: if whileDisabled("standard low count") { state.standard.low = value & 0xffff }
       case 0x1c: if whileDisabled("fast high count") { state.fast.high = value & 0xffff }
       case 0x20: if whileDisabled("fast low count") { state.fast.low = value & 0xffff }
+      case 0x24: if whileDisabled("high-speed high count") { state.highSpeed.high = value & 0xffff }
+      case 0x28: if whileDisabled("high-speed low count") { state.highSpeed.low = value & 0xffff }
       case 0x30: state.mask = value & 0x7fff
       case 0x38: state.receiveThreshold = min(value & 0xff, UInt32(configuration.receiveDepth - 1))
       case 0x3c: state.transmitThreshold = min(value & 0xff, UInt32(configuration.transmitDepth - 1))
@@ -492,7 +552,7 @@ public final class SimulatedDesignWareI2C: MmioRegisterBackend {
         let enabling = value & 1 != 0
         if enabling, !state.enableBit {
           let counts = state.counts
-          if counts.high < configuration.spikeLength + 5 || counts.low < configuration.spikeLength + 7 {
+          if counts.high < state.spikeLength + 5 || counts.low < state.spikeLength + 7 {
             state.findings.append(
               "enabled with SCL counts \(counts.high)/\(counts.low), below the controller's minimum")
           }

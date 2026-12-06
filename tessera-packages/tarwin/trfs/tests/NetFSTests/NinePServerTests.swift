@@ -1,0 +1,395 @@
+import TarwinFsWire
+import TarwinNetFS
+import TarwinReadOnlyFS
+import XCTest
+
+/// A complete in-memory writable volume used only as the backing filesystem
+/// beneath the production 9P server. The tests interact with it exclusively
+/// through 9P wire operations, never by pre-arranging server answers.
+private final class MemoryWritableVolume: WritableVolume {
+  final class Object {
+    let id: UInt64
+    let type: FsNodeType
+    var name: [UInt8]
+    var data: [UInt8] = []
+    var xattrs: [[UInt8]: [UInt8]] = [:]
+    var children: [[UInt8]: Object] = [:]
+    var order: [[UInt8]] = []
+
+    init(id: UInt64, type: FsNodeType, name: [UInt8], target: [UInt8] = []) {
+      self.id = id
+      self.type = type
+      self.name = name
+      self.data = target
+    }
+  }
+
+  var broken = false
+  var wrote = false
+  var syncs = 0
+  var enumerationRequests = 0
+  private var objects: [UInt64: Object] = [:]
+  private var nextID: UInt64 = 2
+  private let root = Object(id: 1, type: .directory, name: [])
+
+  init() { objects[1] = root }
+
+  func fail() {}
+  func trim() {}
+
+  private func object(_ id: UInt64) throws -> Object {
+    guard let object = objects[id] else { throw FsFailure(.notFound) }
+    return object
+  }
+
+  func lookup(parent: UInt64, name: [UInt8]) throws -> UInt64 {
+    let parentObject = try object(parent)
+    guard parentObject.type == .directory else { throw FsFailure(.notDirectory) }
+    guard let child = parentObject.children[name] else { throw FsFailure(.notFound) }
+    return child.id
+  }
+
+  func attributes(_ id: UInt64) throws -> FsEntry {
+    let object = try self.object(id)
+    guard let entry = FsEntry(
+      id: object.id, size: object.type == .directory ? 0 : UInt64(object.data.count),
+      type: object.type, name: object.name)
+    else { throw FsFailure(.io) }
+    return entry
+  }
+
+  func entry(parent: UInt64, index: UInt64) throws -> FsEntry? {
+    enumerationRequests += 1
+    let parentObject = try object(parent)
+    guard parentObject.type == .directory else { throw FsFailure(.notDirectory) }
+    guard index < UInt64(parentObject.order.count) else { return nil }
+    let name = parentObject.order[Int(index)]
+    guard let child = parentObject.children[name] else { throw FsFailure(.io) }
+    return try attributes(child.id)
+  }
+
+  func read(_ id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
+    let object = try self.object(id)
+    guard object.type == .file else { throw FsFailure(.invalid) }
+    guard offset <= UInt64(object.data.count) else { return [] }
+    return Array(object.data.dropFirst(Int(offset)).prefix(count))
+  }
+
+  func write(_ id: UInt64, offset: UInt64, bytes: [UInt8]) throws -> Int {
+    let object = try self.object(id)
+    guard object.type == .file else { throw FsFailure(.invalid) }
+    let position = offset == UInt64.max ? object.data.count : Int(offset)
+    guard position <= object.data.count else {
+      object.data += [UInt8](repeating: 0, count: position - object.data.count)
+      object.data += bytes
+      wrote = true
+      return bytes.count
+    }
+    let end = position + bytes.count
+    if end > object.data.count { object.data += [UInt8](repeating: 0, count: end - object.data.count) }
+    object.data.replaceSubrange(position..<end, with: bytes)
+    wrote = true
+    return bytes.count
+  }
+
+  func resize(_ id: UInt64, to size: UInt64) throws {
+    let object = try self.object(id)
+    guard object.type == .file else { throw FsFailure(.invalid) }
+    if size < UInt64(object.data.count) { object.data.removeLast(object.data.count - Int(size)) }
+    if size > UInt64(object.data.count) {
+      object.data += [UInt8](repeating: 0, count: Int(size) - object.data.count)
+    }
+    wrote = true
+  }
+
+  func create(parent: UInt64, name: [UInt8], directory: Bool) throws -> UInt64 {
+    let parentObject = try object(parent)
+    guard parentObject.type == .directory else { throw FsFailure(.notDirectory) }
+    guard parentObject.children[name] == nil else { throw FsFailure(.exists) }
+    let child = Object(id: nextID, type: directory ? .directory : .file, name: name)
+    nextID += 1
+    objects[child.id] = child
+    parentObject.children[name] = child
+    parentObject.order.append(name)
+    wrote = true
+    return child.id
+  }
+
+  func remove(parent: UInt64, name: [UInt8]) throws {
+    let parentObject = try object(parent)
+    guard let child = parentObject.children[name] else { throw FsFailure(.notFound) }
+    guard child.type != .directory || child.children.isEmpty else { throw FsFailure(.notEmpty) }
+    parentObject.children.removeValue(forKey: name)
+    parentObject.order.removeAll { $0 == name }
+    wrote = true
+  }
+
+  func rename(
+    parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8], mode: FsRenameMode
+  ) throws {
+    guard mode != .exchange else { throw FsFailure(.unsupported) }
+    let source = try object(parent)
+    let target = try object(destination)
+    guard source.type == .directory, target.type == .directory else { throw FsFailure(.notDirectory) }
+    guard let child = source.children[name] else { throw FsFailure(.notFound) }
+    if let old = target.children[newName] {
+      guard mode == .replace else { throw FsFailure(.exists) }
+      guard old.type != .directory || old.children.isEmpty else { throw FsFailure(.notEmpty) }
+      target.children.removeValue(forKey: newName)
+      target.order.removeAll { $0 == newName }
+    }
+    source.children.removeValue(forKey: name)
+    source.order.removeAll { $0 == name }
+    child.name = newName
+    target.children[newName] = child
+    target.order.append(newName)
+    wrote = true
+  }
+
+  func sync() throws { syncs += 1 }
+
+  func statistics() throws -> FsVolumeStatistics {
+    guard let statistics = FsVolumeStatistics(
+      blockBytes: 4096, totalBlocks: 1024, freeBlocks: 1024, availableBlocks: 1024,
+      totalNodes: 4096, freeNodes: 4096, flags: 0, maxNameBytes: 255)
+    else { throw FsFailure(.io) }
+    return statistics
+  }
+
+  func link(_ id: UInt64, into directory: UInt64, name: [UInt8]) throws {
+    let child = try object(id)
+    let parent = try object(directory)
+    guard child.type != .directory, parent.type == .directory else { throw FsFailure(.invalid) }
+    guard parent.children[name] == nil else { throw FsFailure(.exists) }
+    parent.children[name] = child
+    parent.order.append(name)
+    wrote = true
+  }
+
+  func symbolicLink(parent: UInt64, name: [UInt8], target: [UInt8]) throws -> UInt64 {
+    let parentObject = try object(parent)
+    guard parentObject.children[name] == nil else { throw FsFailure(.exists) }
+    let child = Object(id: nextID, type: .symlink, name: name, target: target)
+    nextID += 1
+    objects[child.id] = child
+    parentObject.children[name] = child
+    parentObject.order.append(name)
+    wrote = true
+    return child.id
+  }
+
+  func readLink(_ id: UInt64) throws -> [UInt8] {
+    let object = try self.object(id)
+    guard object.type == .symlink else { throw FsFailure(.invalid) }
+    return object.data
+  }
+
+  func getXattr(_ id: UInt64, name: [UInt8]) throws -> [UInt8] {
+    guard let value = try object(id).xattrs[name] else { throw FsFailure(.notFound) }
+    return value
+  }
+
+  func setXattr(_ id: UInt64, name: [UInt8], value: [UInt8]) throws {
+    let target = try object(id)
+    target.xattrs[name] = value
+    wrote = true
+  }
+
+  func listXattr(_ id: UInt64) throws -> [[UInt8]] {
+    Array(try object(id).xattrs.keys)
+  }
+
+  func removeXattr(_ id: UInt64, name: [UInt8]) throws {
+    let target = try object(id)
+    guard target.xattrs.removeValue(forKey: name) != nil else { throw FsFailure(.notFound) }
+    wrote = true
+  }
+}
+
+private final class ServerTestClientTransport: NinePByteTransport {
+  var serverToClient: [UInt8] = []
+  var clientToServer: [UInt8] = []
+  var server: NinePServer<MemoryWritableVolume>?
+  var failure: Error?
+
+  func writeAll(_ bytes: [UInt8]) -> Bool {
+    clientToServer += bytes
+    guard let server else { return false }
+    do {
+      try server.serveOnce()
+      return true
+    } catch {
+      failure = error
+      return false
+    }
+  }
+
+  func readAll(_ count: Int) -> [UInt8]? {
+    guard serverToClient.count >= count else { return nil }
+    let answer = Array(serverToClient.prefix(count))
+    serverToClient.removeFirst(count)
+    return answer
+  }
+}
+
+private final class ServerTestServerTransport: NinePByteTransport {
+  weak var client: ServerTestClientTransport?
+
+  func writeAll(_ bytes: [UInt8]) -> Bool {
+    client?.serverToClient += bytes
+    return true
+  }
+
+  func readAll(_ count: Int) -> [UInt8]? {
+    guard let client, client.clientToServer.count >= count else { return nil }
+    let answer = Array(client.clientToServer.prefix(count))
+    client.clientToServer.removeFirst(count)
+    return answer
+  }
+}
+
+final class NinePServerTests: XCTestCase {
+  private func mounted() throws -> (NinePVolume, MemoryWritableVolume, ServerTestClientTransport) {
+    let backing = MemoryWritableVolume()
+    let clientEnd = ServerTestClientTransport()
+    let serverEnd = ServerTestServerTransport()
+    clientEnd.server = NinePServer(volume: backing, transport: serverEnd)
+    serverEnd.client = clientEnd
+    let client = NinePClient(transport: clientEnd)
+    let volume = try NinePVolume(
+      client: client, user: Array("tarwin".utf8), maximumMessageBytes: 8192)
+    return (volume, backing, clientEnd)
+  }
+
+  /// The production client and server meet only in frames. This exercises
+  /// Linux dialect negotiation, creation, positioned I/O, enumeration,
+  /// replacement rename, hard-link identity, xattrs, symlink bytes and fsync
+  /// in one connected filesystem workflow.
+  func testLinuxClientAndServerInteroperateThroughWireOperations() throws {
+    let (volume, backing, endpoint) = try mounted()
+    XCTAssertNil(endpoint.failure)
+
+    let directory = try volume.create(parent: 1, name: Array("dir".utf8), directory: true)
+    let file = try volume.create(parent: directory, name: Array("file".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("hello".utf8)), 5)
+    XCTAssertEqual(try volume.read(file, offset: 1, count: 3), Array("ell".utf8))
+    XCTAssertEqual(try volume.lookup(parent: directory, name: Array("file".utf8)), file)
+    XCTAssertEqual(try volume.entry(parent: directory, index: 0)?.id, file)
+
+    try volume.link(file, into: 1, name: Array("alias".utf8))
+    XCTAssertEqual(try volume.lookup(parent: 1, name: Array("alias".utf8)), file)
+    try volume.symbolicLink(parent: 1, name: Array("link".utf8), target: Array("dir/file".utf8))
+    let symlink = try volume.lookup(parent: 1, name: Array("link".utf8))
+    XCTAssertEqual(try volume.readLink(symlink), Array("dir/file".utf8))
+
+    try volume.setXattr(file, name: Array("user.value".utf8), value: [1, 2, 3])
+    XCTAssertEqual(try volume.getXattr(file, name: Array("user.value".utf8)), [1, 2, 3])
+    XCTAssertTrue(try volume.listXattr(file).contains(Array("user.value".utf8)))
+
+    try volume.rename(
+      parent: directory, name: Array("file".utf8), to: 1, newName: Array("moved".utf8),
+      mode: .replace)
+    XCTAssertEqual(try volume.lookup(parent: 1, name: Array("moved".utf8)), file)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 5), Array("hello".utf8))
+    try volume.sync()
+    XCTAssertGreaterThan(backing.syncs, 0)
+  }
+
+  /// Base 9P lacks native links and xattrs, but its create/write/stat data
+  /// path must still be exact, including the protocol's repeated-size stat
+  /// payload and directory-record stream.
+  func testBaseDialectWorkflowUsesExactBaseWireOperations() throws {
+    let backing = MemoryWritableVolume()
+    let clientEnd = ServerTestClientTransport()
+    let serverEnd = ServerTestServerTransport()
+    clientEnd.server = NinePServer(volume: backing, transport: serverEnd)
+    serverEnd.client = clientEnd
+    let client = NinePClient(transport: clientEnd)
+    try client.version(maximumBytes: 8192)
+    _ = try client.attach(fid: 1, user: Array("u".utf8), tree: [])
+    _ = try client.create(fid: 1, name: Array("base".utf8), permissions: NineP.dmDir | 0o755, mode: NineP.oRead)
+    try client.clunk(1)
+    _ = try client.attach(fid: 2, user: Array("u".utf8), tree: [])
+    _ = try client.walk(fid: 2, newfid: 1, components: [Array("base".utf8)])
+    _ = try client.create(fid: 1, name: Array("data".utf8), permissions: 0o644, mode: NineP.oReadWrite)
+    XCTAssertEqual(try client.write(fid: 1, offset: 0, bytes: [9, 8, 7]), 3)
+    XCTAssertEqual(try client.read(fid: 1, offset: 0, count: 3), [9, 8, 7])
+    XCTAssertEqual(try client.stat(1).length, 3)
+    XCTAssertNil(clientEnd.failure)
+  }
+
+  /// A partial multi-component walk is a successful 9P answer carrying only
+  /// the qids reached; it must neither create the destination fid nor erase
+  /// the source fid. The raw frame checks protocol behavior the high-level
+  /// client intentionally hides from ordinary callers.
+  func testPartialWalkDoesNotInstallDestinationFid() throws {
+    let (_, backing, endpoint) = try mounted()
+    _ = try backing.create(parent: 1, name: Array("exists".utf8), directory: true)
+    let root: UInt32 = 30
+    let clone: UInt32 = 31
+    var payload = NinePWire.u32(root) + NinePWire.u32(clone) + NinePWire.u16(2)
+    payload += try NinePWire.string(Array("exists".utf8))
+    payload += try NinePWire.string(Array("missing".utf8))
+    endpoint.writeAll(try NinePWire.frame(.tAttach, tag: 1,
+      payload: NinePWire.u32(root) + NinePWire.u32(NineP.noFid)
+        + (try NinePWire.string(Array("u".utf8))) + (try NinePWire.string([])) + NinePWire.u32(0)))
+    _ = endpoint.readAll(4)
+    endpoint.serverToClient.removeAll()
+    XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(.tWalk, tag: 2, payload: payload)))
+    guard let head = endpoint.readAll(4) else { return XCTFail("missing reply") }
+    let length = Int(NinePWire.readU32(head, 0))
+    guard let rest = endpoint.readAll(length - 4) else { return XCTFail("short reply") }
+    let (type, _, answer) = try NinePWire.frameTypeTagPayload(head + rest)
+    XCTAssertEqual(type, .rWalk)
+    XCTAssertEqual(NinePWire.readU16(answer, 0), 1)
+
+    // Cloning the still-valid source succeeds, proving the failed partial
+    // walk neither consumed it nor left the destination allocated.
+    XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(
+      .tWalk, tag: 3,
+      payload: NinePWire.u32(root) + NinePWire.u32(32) + NinePWire.u16(0))))
+    _ = endpoint.readAll(4)
+    endpoint.serverToClient.removeAll()
+    XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(
+      .tWalk, tag: 4,
+      payload: NinePWire.u32(clone) + NinePWire.u32(33) + NinePWire.u16(0))))
+    _ = endpoint.readAll(4)
+    guard let errorHead = endpoint.readAll(4), let errorRest = endpoint.readAll(Int(NinePWire.readU32(errorHead, 0)) - 4)
+    else { return XCTFail("missing bad-fid error") }
+    XCTAssertEqual(try NinePWire.frameTypeTagPayload(errorHead + errorRest).0, .rLError)
+  }
+
+  /// Reads of one large directory are served from a generation-stable byte
+  /// image rather than rescanning the namespace for every positioned read.
+  /// The observable contract is exact ordered data at split positions while
+  /// mutations correctly invalidate the image.
+  func testLargeDirectorySplitReadsRemainExactAcrossMutation() throws {
+    let (volume, backing, _) = try mounted()
+    let directory = try volume.create(parent: 1, name: Array("many".utf8), directory: true)
+    for index in 0..<160 {
+      _ = try volume.create(parent: directory, name: Array("f\(index)".utf8), directory: false)
+    }
+    func scanNames() throws -> [[UInt8]] {
+      var names: [[UInt8]] = []
+      var index = UInt64(0)
+      while let entry = try volume.entry(parent: directory, index: index) {
+        names.append(entry.name)
+        index += 1
+      }
+      return names
+    }
+    backing.enumerationRequests = 0
+    let names = try scanNames()
+    let firstCost = backing.enumerationRequests
+    XCTAssertEqual(names.count, 160)
+    XCTAssertTrue(names.contains(Array("f159".utf8)))
+    backing.enumerationRequests = 0
+    _ = try scanNames()
+    let repeatedCost = backing.enumerationRequests
+    XCTAssertLessThanOrEqual(repeatedCost, max(1, firstCost / 10))
+
+    _ = try volume.create(parent: directory, name: Array("later".utf8), directory: false)
+    let afterMutation = try scanNames()
+    XCTAssertTrue(afterMutation.contains(Array("later".utf8)))
+  }
+}

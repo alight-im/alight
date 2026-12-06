@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 359 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 365 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -668,6 +668,10 @@ enum TarwinDocumentationIndex {
         tarboot kernel command options (`tarwin/tarboot/kernel-command-options`) — `tarboot/BootCommandOptions.swift`.
         """#)
 
+        DocText(#"""
+        tarboot kernel placement (`tarwin/tarboot/kernel-placement`) — `tarboot/KernelPlacement.swift`.
+        """#)
+
         DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
 
         DocText(#"""
@@ -692,6 +696,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         SPI and the PL022 controller (`tarwin/drivers/spi-pl022`) — `drivers/PL022SPI.swift`.
+        """#)
+
+        DocText(#"""
+        GPIO-controlled SPI chip selects (`tarwin/drivers/spi-gpio-chip-selects`) — `drivers/GPIOSPIChipSelects.swift`.
         """#)
 
         DocText(#"""
@@ -816,6 +824,22 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 call-chain capture (`tarwin/arch-x64/call-chain-capture`) — `tarwin-arch-x64/X64CallChainCaptureGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 frequency control (`tarwin/arch-x64/frequency-control`) — `tarwin-arch-x64/X64FrequencyControlGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 I/O permissions (`tarwin/arch-x64/io-permissions`) — `tarwin-arch-x64/X64IOPermissionsGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 nested virtualization evidence (`tarwin/arch-x64/nested-virtualization`) — `tarwin-arch-x64/X64NestedVirtualizationGuide.swift`.
         """#)
 
         DocText(#"""
@@ -1609,7 +1633,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,375 ordered nonheading content lines, 119 exact first-heading page titles and 347 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,512 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,386 ordered nonheading content lines, 119 exact first-heading page titles and 347 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,518 page units with zero diagnostics.
         """#)
 
         DocText(#"""

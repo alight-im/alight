@@ -317,6 +317,25 @@ public struct GpuShareRegistry: ~Copyable {
     return proofAtImport(unpacked.index, generation: unpacked.generation)
   }
 
+  /// Whether an exact export generation is live. Cross-registry composition
+  /// uses this immediately before serialized retirement so two independent
+  /// lifetime records are either both exact or neither is mutated. It is not
+  /// import authority.
+  public func containsExport(_ ticket: UInt64) -> Bool {
+    guard let unpacked = unpack(ticket, tag: Self.exportTag) else { return false }
+    return exportSlots[unpacked.index].live
+      && exportSlots[unpacked.index].generation == unpacked.generation
+  }
+
+  /// Whether an exact imported-alias generation is live. As with
+  /// `containsExport`, this is local composition evidence for atomic
+  /// retirement, never a substitute for per-use entitlement validation.
+  public func containsImport(_ ticket: UInt64) -> Bool {
+    guard let unpacked = unpack(ticket, tag: Self.importTag) else { return false }
+    return importSlots[unpacked.index].live
+      && importSlots[unpacked.index].generation == unpacked.generation
+  }
+
   /// Close an export capability so it cannot produce new imports. Aliases
   /// already imported keep their copied exact shape and remain bound to their
   /// own drain rules; closing the export is the loss of one reference to the

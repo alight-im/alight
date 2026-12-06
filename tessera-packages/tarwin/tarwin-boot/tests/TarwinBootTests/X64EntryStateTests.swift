@@ -46,7 +46,9 @@ private func evidence(cr3: UInt64 = 0x1000, rdi: UInt64 = 0x8000) -> X64KernelEn
         rflags: 2 | (1 << 9), rdi: 0x8000, tbibPhysical: 0x8000,
         codeSegmentIs64Bit: true),
       loadedImageExtents: ranges, physicalMemory: memory))
-    #expect(!x64KernelEntryStateValid(
+    // CR4 bit 12 is FSGSBASE, not SMAP, and feature-enable state is outside
+    // the §6.6 entry contract: a handoff with it already set remains valid.
+    #expect(x64KernelEntryStateValid(
       evidence: X64KernelEntryEvidence(
         cr0: 1 | (1 << 31), cr3: 0x1000, cr4: 1 << 12, efer: (1 << 8) | (1 << 10),
         rflags: 2, rdi: 0x8000, tbibPhysical: 0x8000, codeSegmentIs64Bit: true),

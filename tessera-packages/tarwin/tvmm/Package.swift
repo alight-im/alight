@@ -61,7 +61,7 @@ let package = Package(
       name: "TVMMTests",
       dependencies: [
         "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux", "TVMMTarwin",
-        .product(name: "VirtioGuest", package: "VirtioGuest"),
+        .product(name: "VirtioGuest", package: "virtio"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),

@@ -42,14 +42,50 @@ public struct RV64KernelEntryEvidence {
   }
 }
 
-/// Validate the RV64 §6.6 kernel-entry state: supervisor or
-/// hypervisor-extended supervisor mode, bare translation, supervisor
-/// interrupts globally disabled, `a0` the boot hart ID and `a1` the aligned
-/// TBIB physical address. Other-hart hold evidence is the separate processor
-/// inventory check; this validator proves only the entering hart's state.
+/// The exact reason one RV64 kernel-entry state sample is not §6.6 evidence.
+public enum RV64KernelEntryStateFailure: Error, Equatable, Sendable {
+  /// `satp` is not zero, so the hart did not enter in bare translation.
+  case translationNotBare(satp: UInt64)
+  /// Supervisor interrupts are globally enabled in `sstatus`.
+  case supervisorInterruptsEnabled(sstatus: UInt64)
+  /// `a0` does not carry the inventory's boot-hart hardware identity.
+  case hartRegisterMismatch(a0: UInt64, bootHartID: UInt64)
+  /// `a1` does not carry the same physical block address.
+  case handoffRegisterMismatch(a1: UInt64, tbibPhysical: UInt64)
+  /// The claimed boot-information-block physical base is not 4 KiB aligned.
+  case misalignedBootInformationBlock(address: UInt64)
+}
+
+/// Validate the RV64 §6.6 kernel-entry state with exact failure evidence:
+/// supervisor or hypervisor-extended supervisor mode, bare translation,
+/// supervisor interrupts globally disabled, `a0` the boot hart ID and `a1`
+/// the aligned TBIB physical address. Other-hart hold evidence is the
+/// separate processor inventory check; this validator proves only the
+/// entering hart's state.
+public func checkRV64KernelEntryState(
+  _ evidence: RV64KernelEntryEvidence
+) -> Result<Void, RV64KernelEntryStateFailure> {
+  guard evidence.satp == 0 else { return .failure(.translationNotBare(satp: evidence.satp)) }
+  guard evidence.sstatus & 2 == 0 else {
+    return .failure(.supervisorInterruptsEnabled(sstatus: evidence.sstatus))
+  }
+  guard evidence.a0 == evidence.bootHartID else {
+    return .failure(.hartRegisterMismatch(a0: evidence.a0, bootHartID: evidence.bootHartID))
+  }
+  guard evidence.a1 == evidence.tbibPhysical else {
+    return .failure(
+      .handoffRegisterMismatch(a1: evidence.a1, tbibPhysical: evidence.tbibPhysical))
+  }
+  guard evidence.tbibPhysical & 4095 == 0 else {
+    return .failure(.misalignedBootInformationBlock(address: evidence.tbibPhysical))
+  }
+  return .success(())
+}
+
+/// Boolean compatibility form of `checkRV64KernelEntryState` for callers
+/// already on the terminal bad-boot path. New boot composition uses the
+/// checked form so the exact architectural refusal remains public evidence.
 public func rv64KernelEntryStateValid(_ evidence: RV64KernelEntryEvidence) -> Bool {
-  return evidence.satp == 0 && evidence.sstatus & 2 == 0
-    && evidence.a0 == evidence.bootHartID
-    && evidence.a1 == evidence.tbibPhysical
-    && evidence.tbibPhysical & 4095 == 0
+  guard case .success = checkRV64KernelEntryState(evidence) else { return false }
+  return true
 }

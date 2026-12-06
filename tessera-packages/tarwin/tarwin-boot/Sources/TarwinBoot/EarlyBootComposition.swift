@@ -23,6 +23,31 @@ private func compositionElementExtent(
   return compositionBufferExtent(base, byteCount: bytes)
 }
 
+
+/// SHA-256 evidence of exactly the memory-map descriptor stream admitted
+/// with the handoff. Only `mapCount` descriptors participate; unused pinning
+/// capacity after them is caller memory, not immutable boot evidence.
+private func compositionMemoryMapFingerprint(
+  _ map: UnsafeRawBufferPointer, mapCount: UInt64
+) -> InlineArray<32, UInt8>? {
+  let (mapBytes, overflow) = mapCount.multipliedReportingOverflow(by: 32)
+  guard !overflow, mapBytes <= UInt64(map.count), mapBytes <= UInt64(Int.max),
+    let base = map.baseAddress
+  else { return nil }
+  return bootMeasurementSHA256(UnsafeRawBufferPointer(start: base, count: Int(mapBytes)))
+}
+
+/// Whether two map fingerprints are identical. The digest is evidence rather
+/// than a secret, but the fixed-length loop avoids exposing a variable-time
+/// prefix comparison as a matter of boot hygiene.
+private func compositionSameMemoryMapFingerprint(
+  _ left: borrowing InlineArray<32, UInt8>, _ right: borrowing InlineArray<32, UInt8>
+) -> Bool {
+  var difference: UInt8 = 0
+  for index in 0..<32 { difference |= left[index] ^ right[index] }
+  return difference == 0
+}
+
 /// The exact reason one early-boot composition transition cannot occur.
 /// Ordering refusals come from the heap establishment ordering evidence and
 /// are never renumbered here; every other case is a consistency or admission
@@ -41,6 +66,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// well-formed, so malformed evidence here means they changed afterwards.
   case inventoryMapMutated(entryIndex: Int)
   case inventoryMapIncomplete
+  /// The pinned descriptor stream is still well-formed enough to read but no
+  /// longer carries the cryptographic fingerprint it had when handoff
+  /// admission proved ownership. Because that stream is immutable machine
+  /// evidence, every later ownership walk must refuse it rather than accept
+  /// a well-formed substituted map as a second opinion.
+  case memoryMapFingerprintMismatch
   case zeroUsableMemory
   case usableMemoryOverflow(entryIndex: Int)
   /// The inventory scratch cannot hold even the worst case of one usable
@@ -463,6 +494,36 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// memory the composition merely failed to prove. Containment is
   /// half-open: the first byte beyond the image is outside it.
   case startupEntryOutsideKernelImage(entryPoint: UInt64)
+  /// Heap establishment requires the admitted boot-processor entry-state
+  /// artifact. Section 6.6 is part of the handoff contract: without the
+  /// validated artifact the composition has a boot block and processor
+  /// population but no proof that the machine handed control in the
+  /// architectural state those artifacts presume.
+  case kernelEntryNotAdmitted
+  /// The machine's one boot-processor entry-state artifact already exists.
+  /// The sample is evidence of the handoff instant, so a later sample cannot
+  /// replace or reconsider it.
+  case kernelEntryAlreadyAdmitted
+  /// The entry-state sample names a different physical boot-information
+  /// block than the composition independently admitted. Even architecturally
+  /// valid registers are then evidence for another handoff, not this machine.
+  case kernelEntryHandoffAddressMismatch(admitted: UInt64, evidence: UInt64)
+  /// The entry-state artifact's architecture is not the processor family
+  /// whose population was published. A valid sample for another architecture
+  /// can never satisfy this machine's §6.6 handoff contract.
+  case kernelEntryFamilyMismatch(entry: ProcessorFamily, published: ProcessorFamily)
+  /// On rv64 the hart identity carried in `a0` is not the boot processor
+  /// whose identity the published firmware inventory and startup controller
+  /// used. AArch64 and x64 carry no architectural boot-processor identity in
+  /// their entry registers, so this evidence is rv64-specific.
+  case kernelEntryBootProcessorMismatch(entryBootHardwareID: UInt64, publishedBootHardwareID: UInt64)
+  /// The unchanged exact failure evidence of the aarch64 entry-state
+  /// validator.
+  case aarch64KernelEntryState(AArch64KernelEntryStateFailure)
+  /// The unchanged exact failure evidence of the x64 entry-state validator.
+  case x64KernelEntryState(X64KernelEntryStateFailure)
+  /// The unchanged exact failure evidence of the rv64 entry-state validator.
+  case rv64KernelEntryState(RV64KernelEntryStateFailure)
   /// Heap establishment requires the admitted boot entropy evidence. The
   /// randomized allocator-range draw has no authority on a machine whose
   /// boot seed was never validated, because nothing proves the draw is not
@@ -518,6 +579,20 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of measured-boot log verification
   /// against the handed boot set and the machine's live PCRs.
   case measuredBootVerification(MeasuredBootVerificationFailure)
+  /// The immutable handoff's developer-mode security bit disagrees with the
+  /// measured-boot log proven against the live machine. Tarboot derives both
+  /// facts from the same protected developer-mode state and measures the mode
+  /// explicitly so attestation can expose it; a difference is therefore never
+  /// a valid machine variation. It is exact corruption or substitution
+  /// evidence of either the handoff block or the log.
+  case measuredBootSecurityStateMismatch(
+    handoffDeveloperMode: Bool, measuredDeveloperMode: Bool)
+  /// Runtime boot-success confirmation was requested before early boot had
+  /// established the kernel heap. Section 6.5 allows `tessera.init` to mark
+  /// the slot successful only after system services are up; those services
+  /// cannot exist before the kernel completed this composition, so an earlier
+  /// request is exact ordering evidence rather than a durable success write.
+  case bootSuccessBeforeHeapEstablished
   /// The composition's one early-console admission has already been consumed.
   /// This includes admissions that answered no console because the machine is
   /// not a debug image or has no usable linear aperture: that negative answer
@@ -649,6 +724,14 @@ public struct EarlyBootComposition {
   /// The admitted boot information block, present from the moment the
   /// structural handoff is admitted.
   public private(set) var bootInfo: BootInfo?
+  /// The physical address independently supplied for the admitted block.
+  /// Entry-state evidence must name exactly this address; a register value
+  /// inside the handoff is never allowed to become the authority by itself.
+  private var bootBlockPhysicalAddress: UInt64?
+  /// The boot processor's validated §6.6 entry-state artifact, bound to the
+  /// admitted handoff block. Heap establishment requires it so the terminal
+  /// boot transition cannot complete over an evidenceless entry.
+  public private(set) var kernelEntryAdmission: KernelEntryAdmission?
   /// Whether the machine's panic-record handoff answer has been admitted.
   /// The bit is separate from `panicRecordExtent` because a boot with no
   /// previous record produces the exact negative answer nil; that answer is
@@ -677,6 +760,11 @@ public struct EarlyBootComposition {
   /// The admitted memory-map bytes' virtual-memory extent, retained for the
   /// same immutable-evidence overlap proof after handoff admission.
   private var bootMapMemory: Range<UInt>?
+  /// Cryptographic fingerprint of the exact descriptor stream admitted with
+  /// the handoff. The stream itself remains pinned external memory; this
+  /// digest lets every later ownership walk detect a well-formed substituted
+  /// map rather than merely a malformed one.
+  private var bootMapFingerprint: InlineArray<32, UInt8>?
   /// The number of processors ACPI discovery wrote in immutable firmware
   /// order. The buffer below is the caller-pinned artifact those entries
   /// occupy; publication compares the startup controller against exactly
@@ -775,6 +863,12 @@ public struct EarlyBootComposition {
   public private(set) var deviceTreeSerialConsole: DeviceTreeSerial16550Console?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
+  /// The processor family of the published startup controller. This is the
+  /// machine-family evidence the boot-processor entry artifact must match.
+  private var publishedProcessorFamily: ProcessorFamily?
+  /// The boot processor identity of the published startup controller, used
+  /// for rv64's architectural `a0` entry evidence binding.
+  private var publishedBootHardwareID: UInt64?
   /// The completion evidence of the composition's secondary-startup drive,
   /// present once every secondary has completed kernel entry through it.
   public private(set) var secondaryStartupReport: SecondaryCPUStartupDriveReport?
@@ -852,14 +946,106 @@ public struct EarlyBootComposition {
     case .failure(let failure):
       return .failure(.handoffAdmission(failure))
     case .success(let info):
+      guard let fingerprint = compositionMemoryMapFingerprint(map, mapCount: info.mapCount)
+      else { return .failure(.handoffAdmission(.invalidMapMemory)) }
       guard case .success = ordering.admitHandoff() else {
         return .failure(.ordering(.handoffAlreadyAdmitted))
       }
       bootInfo = info
+      bootBlockPhysicalAddress = address
       bootBlockMemory = compositionBufferExtent(block.baseAddress, byteCount: 4096)
       bootMapMemory = compositionBufferExtent(
         map.baseAddress, byteCount: Int(info.mapCount) * 32)
+      bootMapFingerprint = fingerprint
       return .success(())
+    }
+  }
+
+  /// Record one already validated boot-processor entry-state sample as the
+  /// machine's one artifact. Binding is deliberately separate from the
+  /// architectural proof: even correct registers are not evidence for this
+  /// composition until their claimed block address is the physical address
+  /// independently admitted with the handoff.
+  private mutating func recordKernelEntryAdmission(
+    family: ProcessorFamily, tbibPhysical: UInt64, bootHardwareID: UInt64?
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard let admittedBlock = bootBlockPhysicalAddress else {
+      return .failure(.ordering(.handoffNotAdmitted))
+    }
+    guard kernelEntryAdmission == nil else { return .failure(.kernelEntryAlreadyAdmitted) }
+    guard tbibPhysical == admittedBlock else {
+      return .failure(
+        .kernelEntryHandoffAddressMismatch(admitted: admittedBlock, evidence: tbibPhysical))
+    }
+    kernelEntryAdmission = KernelEntryAdmission(
+      family: family, bootInformationPhysical: tbibPhysical, bootHardwareID: bootHardwareID)
+    return .success(())
+  }
+
+  /// Admit the boot processor's aarch64 entry state as composition evidence.
+  /// `evidence` must be the atomic register sample captured at the kernel
+  /// entry instruction, and `loadedImageExtents` must be the boot path's
+  /// external evidence of what was loaded. The cache closure is a proof of
+  /// already completed maintenance, never permission to perform maintenance
+  /// here. Admission validates the architectural state first, then binds its
+  /// TBIB address to the independently admitted handoff. Failure consumes
+  /// nothing; success is exact-once because the handoff instant cannot be
+  /// sampled again later.
+  public mutating func admitAArch64KernelEntry(
+    evidence: AArch64KernelEntryEvidence,
+    loadedImageExtents: UnsafeBufferPointer<Range<UInt64>>,
+    cacheCleanToPointOfCoherency: (Range<UInt64>) -> Bool
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    switch checkAArch64KernelEntryState(
+      evidence: evidence, loadedImageExtents: loadedImageExtents,
+      cacheCleanToPointOfCoherency: cacheCleanToPointOfCoherency)
+    {
+    case .failure(let failure): return .failure(.aarch64KernelEntryState(failure))
+    case .success:
+      return recordKernelEntryAdmission(
+        family: .arm64, tbibPhysical: evidence.tbibPhysical, bootHardwareID: nil)
+    }
+  }
+
+  /// Admit the boot processor's x64 entry state as composition evidence.
+  /// `physicalMemory` is the byte-source view of machine physical memory in
+  /// which the entry root is walked; the walker only reads it. Admission
+  /// validates 64-bit long mode, the interrupt and register contract, the
+  /// identity map of every loaded-image extent and the TBIB page, then binds
+  /// the claimed block address to the independently admitted handoff.
+  public mutating func admitX64KernelEntry<S: ByteSource>(
+    evidence: X64KernelEntryEvidence,
+    loadedImageExtents: UnsafeBufferPointer<Range<UInt64>>,
+    physicalMemory memory: S
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    switch checkX64KernelEntryState(
+      evidence: evidence, loadedImageExtents: loadedImageExtents, physicalMemory: memory)
+    {
+    case .failure(let failure): return .failure(.x64KernelEntryState(failure))
+    case .success:
+      return recordKernelEntryAdmission(
+        family: .x64, tbibPhysical: evidence.tbibPhysical, bootHardwareID: nil)
+    }
+  }
+
+  /// Admit the boot hart's rv64 entry state as composition evidence. In
+  /// addition to the handoff address binding common to every architecture,
+  /// the artifact preserves the boot-hart hardware identity carried in `a0`;
+  /// heap establishment compares it with the boot processor of the published
+  /// firmware inventory so a valid sample from another hart cannot satisfy
+  /// this machine's entry contract.
+  public mutating func admitRV64KernelEntry(
+    evidence: RV64KernelEntryEvidence
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    switch checkRV64KernelEntryState(evidence) {
+    case .failure(let failure): return .failure(.rv64KernelEntryState(failure))
+    case .success:
+      return recordKernelEntryAdmission(
+        family: .rv64, tbibPhysical: evidence.tbibPhysical,
+        bootHardwareID: evidence.bootHartID)
     }
   }
 
@@ -893,6 +1079,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     guard info.panicRecord != 0 else {
       panicRecordEvidenceAdmitted = true
       return .success(nil)
@@ -905,6 +1094,42 @@ public struct EarlyBootComposition {
       panicRecordExtent = extent
       return .success(extent)
     }
+  }
+
+  /// Confirm the successful normal-slot boot in protected slot state using
+  /// the composition's own admitted handoff, never a caller-constructed
+  /// `BootInfo` value.
+  ///
+  /// The raw `confirmRuntimeBootSuccess` helper remains the compatibility
+  /// form for callers that already carry independent handoff authority. The
+  /// production composition path is this method because the slot being marked
+  /// successful must be the slot tarboot actually selected for this kernel:
+  /// `BootInfo` is a public mutable value type, so accepting another copy at
+  /// the confirmation boundary would let a caller substitute slot A or B for
+  /// the slot in the admitted handoff. Here there is no handoff parameter;
+  /// the method reuses the immutable artifact copied at composition admission.
+  ///
+  /// Confirmation is gated on heap establishment because section 6.5 makes
+  /// the durable success transition `tessera.init`'s after-system-services
+  /// operation. The boot package cannot observe those services, but no
+  /// legitimate init can exist before the kernel completes early boot; a
+  /// request before that point is therefore exact ordering evidence. The
+  /// method deliberately performs no composition state transition of its own
+  /// and is not exact-once: protected-state confirmation is already the
+  /// idempotent durable state machine, including the readback rules needed
+  /// after an uncertain write acknowledgement. Recovery boots remain exact
+  /// `ProtectedBootConfirmation.rejected` evidence because recovery has no
+  /// normal-slot success bit to set.
+  ///
+  /// - Parameter store: Exclusively held authenticated durable slot store.
+  /// - Returns: The protected store's exact confirmation outcome, or the
+  ///   composition ordering refusal before any store access.
+  public mutating func confirmBootSuccess<S: ProtectedSlotStore>(
+    store: inout S
+  ) -> Result<ProtectedBootConfirmation, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard heapEstablished else { return .failure(.bootSuccessBeforeHeapEstablished) }
+    return .success(confirmRuntimeBootSuccess(info: info, store: &store))
   }
 
   /// Admit the machine's one early framebuffer console answer from the
@@ -997,6 +1222,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     let evidence: ACPISerialConsoleDiscoveryEvidence
     switch TarwinBoot.locateACPISerial16550Console(source, rsdp: info.rsdp) {
     case .failure(let failure): return .failure(.acpiSerialConsoleDiscovery(failure))
@@ -1047,6 +1275,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     let tree = WindowedSource(source: source, base: info.deviceTree)
     let evidence: (console: DeviceTreeSerial16550Console?, treeBytes: UInt64)
     switch TarwinBoot.locateDeviceTreeSerial16550Console(tree) {
@@ -1089,6 +1320,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     let table: UEFIRuntimeServiceTable
     switch TarwinBoot.admitUEFIRuntimeServices(source, systemTable: info.uefiTable) {
     case .failure(let failure):
@@ -1130,6 +1364,9 @@ public struct EarlyBootComposition {
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
     }
     if let refusal = processorInventoryScratchOverlapFailure(storage) {
       return .failure(refusal)
@@ -1179,6 +1416,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     if let refusal = processorInventoryScratchOverlapFailure(storage) {
       return .failure(refusal)
     }
@@ -1225,6 +1465,9 @@ public struct EarlyBootComposition {
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
     }
     let discovery: ACPIX64WakeupMailboxDiscoveryEvidence
     switch locateACPIX64WakeupMailbox(source, rsdp: info.rsdp) {
@@ -1287,6 +1530,9 @@ public struct EarlyBootComposition {
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
     }
     if info.deviceTree != 0 {
       let tree = WindowedSource(source: source, base: info.deviceTree)
@@ -1422,6 +1668,9 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
     guard length >= 4096, validExtent(physicalBase, length: length) else {
       return .failure(.malformedKernelImageExtent(base: physicalBase, length: length))
     }
@@ -1525,6 +1774,19 @@ public struct EarlyBootComposition {
     case .failure(let failure):
       return .failure(.measuredBootVerification(failure))
     case .success(let evidence):
+      // Developer mode is both a handoff security bit and an explicit PCR 9
+      // measurement. The measurement is the attestation evidence, while the
+      // handoff bit is what kernel policy reads; tarboot derives them from
+      // the same protected state, so any disagreement is substitution or
+      // corruption evidence rather than a boot variation. Check before the
+      // artifact exists: a failed comparison changes no composition state.
+      let handoffDeveloperMode = info.security & 4 != 0
+      guard handoffDeveloperMode == evidence.developerMode else {
+        return .failure(
+          .measuredBootSecurityStateMismatch(
+            handoffDeveloperMode: handoffDeveloperMode,
+            measuredDeveloperMode: evidence.developerMode))
+      }
       // The verified pinning is immutable evidence for every later write
       // transition: publication, inventory parsing, inventory establishment
       // and the startup drive all refuse scratch overlapping these bytes,
@@ -1536,6 +1798,35 @@ public struct EarlyBootComposition {
       measuredBootEvidence = evidence
       return .success(evidence)
     }
+  }
+
+  /// Whether the pinned map bytes are a well-formed descriptor stream whose
+  /// fingerprint differs from the stream admitted with the handoff. Malformed,
+  /// truncated or incomplete bytes are deliberately not reported here: the
+  /// phase's ownership walker must retain its exact entry-index or byte-count
+  /// mutation evidence. A valid but different stream has no such structural
+  /// witness, so its fingerprint mismatch is the exact substitution evidence.
+  private func admittedMemoryMapSubstitution(
+    _ map: UnsafeRawBufferPointer, info: BootInfo
+  ) -> Bool {
+    let (mapBytes, overflow) = info.mapCount.multipliedReportingOverflow(by: 32)
+    guard !overflow, mapBytes <= UInt64(map.count) else { return false }
+
+    var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
+    for index in 0..<Int(info.mapCount) {
+      func word(_ offset: Int) -> UInt64 {
+        UInt64(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + offset, as: UInt64.self))
+      }
+      guard acceptRegion(
+        &cursor, base: word(0), length: word(8), typeAndAttributes: word(16),
+        reserved: word(24))
+      else { return false }
+    }
+    guard completeMemoryMap(cursor) else { return false }
+    guard let admitted = bootMapFingerprint,
+      let current = compositionMemoryMapFingerprint(map, mapCount: info.mapCount)
+    else { return true }
+    return !compositionSameMemoryMapFingerprint(admitted, current)
   }
 
   /// Copy one usable-memory region out of the admitted inventory. The copy
@@ -1572,6 +1863,9 @@ public struct EarlyBootComposition {
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
     }
     let mapBytes = info.mapCount * 32
     guard mapBytes <= UInt64(map.count) else {
@@ -1829,6 +2123,8 @@ public struct EarlyBootComposition {
         return .failure(.ordering(.processorPopulationAlreadyPublished))
       }
       publishedProcessorCount = count
+      publishedProcessorFamily = controller.family
+      publishedBootHardwareID = controller.bootHardwareID
       return .success(count)
     }
   }
@@ -2665,6 +2961,27 @@ public struct EarlyBootComposition {
     guard measuredBootEvidence != nil else { return .failure(.measuredBootNotAdmitted) }
     guard let kernelImageExtent else { return .failure(.kernelImageExtentNotAdmitted) }
     if let refusal = ordering.heapOrderingFailure { return .failure(.ordering(refusal)) }
+    // Only after every ordering refusal has been ruled out does the terminal
+    // transition require the independent handoff-instant artifact. Keeping
+    // this check here preserves the more exact phase-ordering evidence of an
+    // incomplete boot while still making an evidenceless entry unable to
+    // complete the composition.
+    guard let kernelEntryAdmission else { return .failure(.kernelEntryNotAdmitted) }
+    guard let publishedFamily = publishedProcessorFamily,
+      let publishedBootHardwareID = publishedBootHardwareID
+    else { return .failure(.ordering(.processorPopulationNotPublished)) }
+    guard kernelEntryAdmission.family == publishedFamily else {
+      return .failure(
+        .kernelEntryFamilyMismatch(entry: kernelEntryAdmission.family, published: publishedFamily))
+    }
+    if let entryBootHardwareID = kernelEntryAdmission.bootHardwareID,
+      entryBootHardwareID != publishedBootHardwareID
+    {
+      return .failure(
+        .kernelEntryBootProcessorMismatch(
+          entryBootHardwareID: entryBootHardwareID,
+          publishedBootHardwareID: publishedBootHardwareID))
+    }
     switch KernelHeapLayout.plan(
       usableMemoryBytes: usable,
       allocatorRangeBase: allocatorRangeBase,

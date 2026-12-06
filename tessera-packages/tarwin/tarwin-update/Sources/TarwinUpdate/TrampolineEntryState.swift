@@ -92,9 +92,12 @@ public enum SoftRebootTrampolineEntryControl {
   /// because a composition enables it later than the mandatory controls.
   /// PCIDE (bit 17) and PGE (bit 7) are process-context and global
   /// translation caching state which must not survive the trampoline's root
-  /// LASS (bit 27) is the kernel's linear-address-space separation policy
+  /// switch. LASS (bit 27) is the kernel's linear-address-space separation policy
   /// and is cleared by the upper-half pre-jump helper because the low-half
   /// trampoline could not even fetch its first instruction with it active.
+  /// FRED (bit 32) is the replaced kernel's event-delivery mechanism: the
+  /// entered kernel must publish its own FRED or IDT entry machinery rather
+  /// than inherit control of every later exception and interrupt.
   /// CR0.WP (bit 16) enforces read-only kernel memory and RFLAGS.AC (bit
   /// 18) is the aperture user-copy primitives open through SMAP and LASS.
   /// Both are therefore the replaced kernel's access policy even though they
@@ -108,8 +111,8 @@ public enum SoftRebootTrampolineEntryControl {
   /// LME, LMA and NXE, are part of long mode rather than old-kernel state.
   public static func x64Neutral(cr0: UInt64, cr4: UInt64, efer: UInt64, rflags: UInt64) -> Bool {
     cr0 & (1 << 16) == 0 && efer & (1 << 12) == 0 && rflags & (1 << 18) == 0
-      && cr4 & ((1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20)
-        | (1 << 17) | (1 << 14) | (1 << 13) | (1 << 11) | (1 << 7)) == 0
+      && cr4 & ((UInt64(1) << 32) | (1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21)
+        | (1 << 20) | (1 << 17) | (1 << 14) | (1 << 13) | (1 << 11) | (1 << 7)) == 0
   }
 
   /// rv64: whether the inherited control state is neutral.
@@ -128,6 +131,33 @@ public enum SoftRebootTrampolineEntryControl {
   /// controls must therefore be clear at the first entered instruction.
   public static func rv64Neutral(senvcfg: UInt64, sstatus: UInt64) -> Bool {
     senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & (1 << 18) == 0
+  }
+
+  /// rv64: whether the inherited hypervisor control state is exactly the
+  /// architectural baseline.
+  ///
+  /// Tarwin's rv64 profile requires the H extension and runs the kernel in
+  /// HS-mode, so there is no VMXON-like global enable for the trampoline to
+  /// remove. The active ownership boundary is instead the hypervisor control
+  /// state that changes what the next kernel's own traps, `sret`s and guest
+  /// entries mean. `hstatus` must be exactly VSXL = 2 (a 64-bit virtual
+  /// supervisor) with SPV, SPVP, GVA and every trap, access and endianness
+  /// control clear; in particular an inherited SPV would make the entered
+  /// kernel's first `sret` continue toward virtual-supervisor state it never
+  /// installed. `hgatp` must be zero so no replaced-kernel second-stage
+  /// translation or VMID survives. The interrupt delegation, pending-injection,
+  /// interrupt-enable, counter-access, environment-configuration,
+  /// guest-external-interrupt, time-delta and hypervisor trap-vector controls must all be zero. Guest
+  /// virtual-supervisor register banks are per-machine state destroyed when
+  /// the hypervisor is quiesced, while transient trap-value registers are
+  /// not entry policy; neither belongs in this machine-wide baseline.
+  public static func rv64HypervisorControlNeutral(
+    hstatus: UInt64, hgatp: UInt64, hedeleg: UInt64, hideleg: UInt64, hvip: UInt64, hie: UInt64,
+    hcounteren: UInt64, henvcfg: UInt64, hgeie: UInt64, htimedelta: UInt64, htvec: UInt64
+  ) -> Bool {
+    hstatus == UInt64(2) << 32 && hgatp == 0 && hedeleg == 0 && hideleg == 0 && hvip == 0
+      && hie == 0 && hcounteren == 0 && henvcfg == 0 && hgeie == 0 && htimedelta == 0
+      && htvec == 0
   }
 
   /// Whether the sampled non-argument integer registers are neutral.

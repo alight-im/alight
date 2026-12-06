@@ -65,12 +65,16 @@ public struct DesignWareI2CMaster: Sendable {
   public private(set) var transmitDepth = 1
   public private(set) var receiveDepth = 1
   /// The fastest class the controller was built for and has timing for.
+  /// High speed appears here only when the parameter register proves the
+  /// mode; admission of a high-speed transaction separately requires the
+  /// exact fast-mode timing of its master-code prefix.
   public private(set) var fastestSpeed = I2CSpeed.standard
   /// Whether the controller can clock a device off a data line it holds.
   public private(set) var recoversBus = false
   public private(set) var counters = DesignWareI2CCounters()
   private var classCounts: [I2CSpeed: DesignWareSCLCounts] = [:]
-  private var spikeLength: UInt32 = 0
+  private var fastSpikeLength: UInt32 = 0
+  private var highSpeedSpikeLength: UInt32 = 0
   /// What the controller is enabled for; nil while it is disabled.
   private var selection: Selection?
 
@@ -158,7 +162,11 @@ public struct DesignWareI2CMaster: Sendable {
     if parameters != 0 {
       receiveDepth = Int(parameters >> 8 & 0xff) + 1
       transmitDepth = Int(parameters >> 16 & 0xff) + 1
-      builtFor = parameters >> 2 & 3 == 1 ? .standard : .fastPlus
+      switch parameters >> 2 & 3 {
+      case 1: builtFor = .standard
+      case 3: builtFor = .highSpeed
+      default: builtFor = .fastPlus
+      }
     } else {
       // Built without the parameter register. A threshold cannot be set
       // beyond its FIFO, so the largest one that holds is the depth.
@@ -170,7 +178,15 @@ public struct DesignWareI2CMaster: Sendable {
     try write(Register.receiveThreshold, UInt32(max(receiveDepth / 2, 1) - 1))
     try write(Register.transmitThreshold, UInt32(transmitDepth / 2))
 
-    spikeLength = try read(Register.fastSpikeLength) & 0xff
+    // High-speed mode is a hardware parameter. Firmware counts never widen
+    // the controller: an HSCN object for a part built without high-speed
+    // mode is contradictory evidence, not permission to try reserved bits.
+    if timing.counts[.highSpeed] != nil, builtFor != .highSpeed {
+      throw .invalidRequest("firmware gives high-speed timing to a controller without high-speed mode")
+    }
+    fastSpikeLength = try read(Register.fastSpikeLength) & 0xff
+    highSpeedSpikeLength =
+      builtFor == .highSpeed ? try read(Register.highSpeedSpikeLength) & 0xff : fastSpikeLength
     classCounts = [:]
     for speed in I2CSpeed.allCases where speed <= builtFor {
       if let given = timing.counts[speed] {
@@ -180,11 +196,27 @@ public struct DesignWareI2CMaster: Sendable {
         classCounts[speed] = given
       } else if let clock = timing.inputClockHertz {
         classCounts[speed] = SCLTiming.counts(
-          clock: clock, hertz: speed.hertz, speed: speed, spikeLength: spikeLength)
+          clock: clock, hertz: speed.hertz, speed: speed,
+          spikeLength: speed == .highSpeed ? highSpeedSpikeLength : fastSpikeLength)
       } else if speed != .fastPlus {
         // What firmware programmed before it handed the machine over.
-        let high = try read(speed == .standard ? Register.standardHigh : Register.fastHigh)
-        let low = try read(speed == .standard ? Register.standardLow : Register.fastLow)
+        // Fast-mode Plus uses the fast-mode registers, so it has no
+        // independent preset to reuse.
+        let highRegister: UInt64
+        let lowRegister: UInt64
+        switch speed {
+        case .standard:
+          highRegister = Register.standardHigh
+          lowRegister = Register.standardLow
+        case .fast, .fastPlus:
+          highRegister = Register.fastHigh
+          lowRegister = Register.fastLow
+        case .highSpeed:
+          highRegister = Register.highSpeedHigh
+          lowRegister = Register.highSpeedLow
+        }
+        let high = try read(highRegister)
+        let low = try read(lowRegister)
         if high > 0, low > 0, high <= 0xffff, low <= 0xffff {
           classCounts[speed] = DesignWareSCLCounts(high: UInt16(high), low: UInt16(low))
         }
@@ -244,14 +276,22 @@ public struct DesignWareI2CMaster: Sendable {
       // Below standard mode only an exact rate will do.
       guard let clock = configuration.timing.inputClockHertz,
         let counts = SCLTiming.counts(
-          clock: clock, hertz: wanted, speed: .standard, spikeLength: spikeLength)
+          clock: clock, hertz: wanted, speed: .standard, spikeLength: fastSpikeLength)
       else { throw .unsupported("no SCL timing for a bus of \(wanted) Hz") }
       return Rate(speed: .standard, counts: counts, hertz: wanted)
     }
     for speed in I2CSpeed.allCases.reversed() where speed <= allowed {
-      if let counts = classCounts[speed] {
-        return Rate(speed: speed, counts: counts, hertz: speed.hertz)
-      }
+      guard let counts = classCounts[speed] else { continue }
+      // A high-speed transaction starts with its master code at the
+      // fast-mode timing. Without exact fast counts a high-speed data
+      // phase cannot be admitted, however good its own counts are.
+      if speed == .highSpeed, classCounts[.fast] == nil { continue }
+      return Rate(speed: speed, counts: counts, hertz: speed.hertz)
+    }
+    if I2CSpeed(atMost: wanted) == .highSpeed,
+      classCounts[.highSpeed] != nil, classCounts[.fast] == nil
+    {
+      throw .unsupported("no fast-mode timing for the high-speed master code")
     }
     throw .unsupported("no SCL timing for a bus of \(wanted) Hz")
   }
@@ -262,13 +302,31 @@ public struct DesignWareI2CMaster: Sendable {
     let wanted = Selection(target: target, rate: rate)
     guard selection != wanted else { return }
     try disable()
-    let fast = rate.speed != .standard
+    let speedControl: UInt32
+    switch rate.speed {
+    case .standard:
+      speedControl = Control.standardSpeed
+      try write(Register.standardHigh, UInt32(rate.counts.high))
+      try write(Register.standardLow, UInt32(rate.counts.low))
+    case .fast, .fastPlus:
+      speedControl = Control.fastSpeed
+      try write(Register.fastHigh, UInt32(rate.counts.high))
+      try write(Register.fastLow, UInt32(rate.counts.low))
+    case .highSpeed:
+      speedControl = Control.highSpeed
+      guard let preamble = classCounts[.fast] else {
+        throw .unsupported("no fast-mode timing for the high-speed master code")
+      }
+      // The controller emits the high-speed master code with the fast-mode
+      // counts, then uses the high-speed counts after the repeated start.
+      try write(Register.fastHigh, UInt32(preamble.high))
+      try write(Register.fastLow, UInt32(preamble.low))
+      try write(Register.highSpeedHigh, UInt32(rate.counts.high))
+      try write(Register.highSpeedLow, UInt32(rate.counts.low))
+    }
     try write(
       Register.control,
-      baseControl | (fast ? Control.fastSpeed : Control.standardSpeed)
-        | (target.tenBit ? Control.tenBitMaster : 0))
-    try write(fast ? Register.fastHigh : Register.standardHigh, UInt32(rate.counts.high))
-    try write(fast ? Register.fastLow : Register.standardLow, UInt32(rate.counts.low))
+      baseControl | speedControl | (target.tenBit ? Control.tenBitMaster : 0))
     try write(Register.target, UInt32(target.address) | (target.tenBit ? Target.tenBit : 0))
     try write(Register.enable, Enable.enable)
     _ = try read(Register.clearInterrupts)

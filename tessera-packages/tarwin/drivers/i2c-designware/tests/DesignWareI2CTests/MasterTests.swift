@@ -142,6 +142,96 @@ final class MasterTests: XCTestCase {
     XCTAssertLessThanOrEqual(rig.model.clockHertz, 100_000)
   }
 
+  func testHighSpeedTransactionCarriesOneMasterCodeThenUsesHighSpeed() throws {
+    let target = I2CTarget(address: 0x2c, hertz: 3_400_000)!
+    var rig = try Rig(
+      { $0.highSpeedCapable = true },
+      timing: DesignWareI2CTiming(inputClockHertz: 100_000_000, busHertz: 3_400_000),
+      target: target)
+    let bytesBefore = rig.model.bytesOnWire
+    try check(&rig, write: [0x10], read: 4)
+    XCTAssertEqual(rig.model.controlSpeedMode, 3)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 1)
+    // Each directed phase carries its target address. The extra byte over
+    // the two addresses, one written byte and four read bytes is the
+    // high-speed master code; the repeated start does not carry another.
+    XCTAssertEqual(rig.model.bytesOnWire - bytesBefore, 8)
+    XCTAssertGreaterThan(rig.model.clockHertz, 1_000_000)
+    XCTAssertLessThanOrEqual(rig.model.clockHertz, 3_400_000)
+
+    // A second transaction needs the prefix again, and switching back to a
+    // fast device restores the fast-mode control encoding.
+    let secondBytes = rig.model.bytesOnWire
+    try check(&rig, write: [0x11], read: 1)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 2)
+    XCTAssertEqual(rig.model.bytesOnWire - secondBytes, 5)
+    let fastTarget = I2CTarget(address: 0x2d, hertz: 400_000)!
+    let fastMemory = SimulatedI2CMemory()
+    rig.model.attach(fastMemory, address: fastTarget.address, hertz: fastTarget.hertz)
+    _ = try rig.master.transfer(to: fastTarget, write: [0], readLength: 1).get()
+    XCTAssertEqual(rig.model.controlSpeedMode, 2)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 2)
+    XCTAssertEqual(rig.model.findings, [])
+  }
+
+  func testHighSpeedIsNotInventedOnAControllerBuiltWithoutIt() throws {
+    let target = I2CTarget(address: 0x2c, hertz: 3_400_000)!
+    var rig = try Rig(
+      timing: DesignWareI2CTiming(inputClockHertz: 100_000_000, busHertz: 3_400_000),
+      target: target)
+    try check(&rig, write: [1], read: 2)
+    XCTAssertEqual(rig.model.controlSpeedMode, 2)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 0)
+    XCTAssertLessThanOrEqual(rig.model.clockHertz, 1_000_000)
+  }
+
+  func testHighSpeedWithoutFastMasterCodeTimingIsRefusedBeforeTheWire() throws {
+    let counts = DesignWareSCLCounts(high: 20, low: 40)
+    let target = I2CTarget(address: 0x2c, hertz: 3_400_000)!
+    var rig = try Rig(
+      { $0.highSpeedCapable = true },
+      timing: DesignWareI2CTiming(counts: [.highSpeed: counts], busHertz: 3_400_000),
+      target: target)
+    let wire = rig.model.bytesOnWire
+    guard case .failure(.unsupported) = rig.transfer([1], 1) else {
+      return XCTFail("high-speed data without master-code timing was admitted")
+    }
+    XCTAssertEqual(rig.model.bytesOnWire, wire)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 0)
+    XCTAssertEqual(rig.memory.events, [])
+  }
+
+  func testHighSpeedCountsForAControllerWithoutTheModeAreContradictory() {
+    do throws(DriverError) {
+      _ = try Rig(
+        timing: DesignWareI2CTiming(
+          counts: [.highSpeed: DesignWareSCLCounts(high: 20, low: 40)], busHertz: 3_400_000))
+      XCTFail("high-speed firmware timing widened the controller by itself")
+    } catch {
+      guard case .invalidRequest = error else { return XCTFail("\(error)") }
+    }
+  }
+
+  func testFirmwareHighSpeedCountsWinOverComputedOnes() throws {
+    let target = I2CTarget(address: 0x2c, hertz: 3_400_000)!
+    let given = DesignWareSCLCounts(high: 300, low: 500)
+    var rig = try Rig(
+      { $0.highSpeedCapable = true },
+      timing: DesignWareI2CTiming(
+        inputClockHertz: 100_000_000, counts: [.highSpeed: given], busHertz: 3_400_000),
+      target: target)
+    try check(&rig, write: [1], read: 2)
+    let givenRate = rig.model.clockHertz
+
+    var computed = try Rig(
+      { $0.highSpeedCapable = true },
+      timing: DesignWareI2CTiming(inputClockHertz: 100_000_000, busHertz: 3_400_000),
+      target: target)
+    try check(&computed, write: [1], read: 2)
+    XCTAssertLessThan(givenRate, computed.model.clockHertz)
+    XCTAssertEqual(rig.model.highSpeedMasterCodes, 1)
+  }
+
   func testRateBelowStandardModeIsMetWhenTheClockIsKnown() throws {
     let target = I2CTarget(address: 0x2c, hertz: 20_000)!
     var rig = try Rig(target: target)
@@ -170,14 +260,23 @@ final class MasterTests: XCTestCase {
             {
               $0.inputClockHertz = clock
               $0.spikeLength = spike
-            }, timing: DesignWareI2CTiming(inputClockHertz: clock, busHertz: 1_000_000),
+              $0.highSpeedSpikeLength = spike
+              $0.highSpeedCapable = true
+            }, timing: DesignWareI2CTiming(inputClockHertz: clock, busHertz: 3_400_000),
             target: target)
           try check(&rig, write: [1], read: 2)
           XCTAssertLessThanOrEqual(rig.model.clockHertz, UInt64(speed.hertz), "\(clock) \(speed)")
           if clock >= 48_000_000, spike <= 5 {
-            // A clock that can make the rate gets close to it.
-            XCTAssertGreaterThan(
-              rig.model.clockHertz * 4, UInt64(speed.hertz) * 3, "\(clock) \(speed)")
+            if speed == .highSpeed {
+              // High-speed mode's smallest legal counts make its nominal
+              // rate unreachable on a slow input clock, but it still clocks
+              // faster than Fast-mode Plus where the input clock allows one.
+              XCTAssertGreaterThan(rig.model.clockHertz, 1_000_000, "\(clock) \(speed)")
+            } else {
+              // A clock that can make the rate gets close to it.
+              XCTAssertGreaterThan(
+                rig.model.clockHertz * 4, UInt64(speed.hertz) * 3, "\(clock) \(speed)")
+            }
           }
         }
       }
@@ -300,6 +399,22 @@ final class MasterTests: XCTestCase {
     let before = rig.model.accesses
     _ = try rig.transfer(write, read).get()
     return rig.model.accesses - before
+  }
+
+  func testHighSpeedTransactionCostStaysFlat() throws {
+    let target = I2CTarget(address: 0x2c, hertz: 3_400_000)!
+    var rig = try Rig(
+      { $0.highSpeedCapable = true },
+      timing: DesignWareI2CTiming(inputClockHertz: 100_000_000, busHertz: 3_400_000),
+      target: target)
+    _ = try accesses(&rig, write: [0], read: 8)
+    let early = try accesses(&rig, write: [0], read: 8)
+    for index in 0..<2000 {
+      _ = try rig.transfer([UInt8(truncatingIfNeeded: index)], 8).get()
+    }
+    let late = try accesses(&rig, write: [0], read: 8)
+    XCTAssertEqual(late, early)
+    XCTAssertEqual(rig.model.findings, [])
   }
 
   func testTransactionCostStaysFlat() throws {

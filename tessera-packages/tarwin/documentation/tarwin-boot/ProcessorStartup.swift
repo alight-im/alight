@@ -39,6 +39,32 @@ enum ProcessorStartupDocumentation {
     transition only after all composition evidence agrees.
     """#)
 
+    DocText("Primary processor entry state").docHeading(1).tocID("primary-entry")
+    DocText(#"""
+    Section 6.6 is a contract for the boot processor as well as for every
+    secondary. Architecture entry code samples its control and argument
+    registers atomically at the kernel entry instruction; later kernel code
+    may change paging, interrupt and feature state, so a later sample cannot
+    reconstruct that instant. Boot composition validates the sample with the
+    architecture's checked validator, binds the sample's boot-information
+    address to the physical handoff block it independently admitted and
+    records one exact-once entry artifact. The artifact is evidence, not
+    permission to use a register, page table, cache state or processor later.
+
+    Heap establishment cannot complete without this artifact. After the
+    ordinary handoff, inventory, publication, machine-security, entropy,
+    measurement and kernel-image checks have preserved their more exact
+    ordering evidence, the terminal transition compares the artifact with
+    the published processor family. RV64 also compares the hart identity
+    carried in `a0` with the inventory's boot processor. AArch64 and x64 do
+    not carry such an identity in their architectural entry registers, so
+    their artifact does not invent one. On x64 the validator proves the
+    loaded-image extents and handoff page are identity mapped. It does not
+    require CR4 feature bits such as FSGSBASE or SMAP to be clear: those
+    feature choices are owned by kernel entry code after the architectural
+    handoff and are not part of the firmware contract.
+    """#)
+
     DocText("Handoff processor hold").docHeading(1).tocID("entry-hold")
     DocText(#"""
     The firmware inventory answers which processors exist; it does not answer
@@ -55,6 +81,28 @@ enum ProcessorStartupDocumentation {
     writes even one mutable startup-state byte. A later drive can therefore
     never silently turn a machine whose secondaries were already running at
     handoff into apparently exact startup evidence.
+    """#)
+
+    DocText("Duplicate validation at processor scale").docHeading(1).tocID("duplicate-scale")
+    DocText(#"""
+    Firmware inventories are bounded by Tarwin's physical-processor ceiling, but
+    even that bounded boot work must remain proportional to the inventory rather
+    than compare every new processor with every earlier one. Firmware-table and
+    device-tree discovery reuse otherwise internal words of their caller-owned
+    output storage as a bounded open-addressed index while parsing, confirm every
+    hash hit against the exact hardware or ACPI identity and clear the index
+    before returning the inventory. Startup-controller admission cannot write
+    the immutable inventory it is validating, so it uses fixed inline index
+    storage sized for the architectural ceiling instead. Neither path allocates,
+    scans pairwise, rehashes or treats a hash collision as duplicate evidence.
+
+    The two identity namespaces remain distinct. A hardware identifier and an
+    ACPI UID whose integers happen to be equal do not alias, while a repeated
+    identity is refused with the inventory index and namespace-specific evidence
+    even when the pair first appears thousands of entries apart. Firmware order
+    is never reordered for indexing: the index is probe metadata only, and the
+    published inventory remains exactly the order the firmware description
+    presented.
     """#)
 
     DocText("Architecture mechanisms").docHeading(1).tocID("mechanisms")

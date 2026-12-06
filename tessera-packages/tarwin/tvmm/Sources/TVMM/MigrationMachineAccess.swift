@@ -171,14 +171,20 @@ public struct MigrationSnapshotTargetAccess {
     }
   }
 
-  /// Construct the destination transfer for this exact machine shape.
+  /// Construct the destination transfer for this exact machine shape. A
+  /// nonempty storage plan is part of that transfer, so preparation and
+  /// positions evidence cannot be complete without its stream finish.
   public func makeTransfer(epoch: UInt64) -> MigrationDestinationTransfer? {
     MigrationDestinationTransfer(
       epoch: epoch,
       memoryBytes: shape.memoryBytes,
       pageShift: shape.pageShift,
       cpuCount: shape.cpuCount,
-      requiredDevices: shape.requiredDevices)
+      requiredDevices: shape.requiredDevices,
+      // The empty plan is the legacy storage-free transfer spelling. A
+      // nonempty plan must live inside the destination transfer itself so
+      // preparation and positions cannot omit its finish evidence.
+      storagePlan: storagePlan.objects.isEmpty ? nil : storagePlan)
   }
 
   /// Construct the exact storage receiver for this destination machine shape.
