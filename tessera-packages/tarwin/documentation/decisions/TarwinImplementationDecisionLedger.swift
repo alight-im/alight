@@ -30,7 +30,7 @@ enum TarwinImplementationDecisionLedger {
         """#)
 
         DocText(#"""
-        Every page records its markdown line and ledger section. The eight hexadecimal digits immediately before `.swift` in its filename are the leading eight digits of the SHA-256 digest of the markdown row text used for conversion, excluding its line terminator; the two parts of irregular line 2896 are digested as their separate logical row texts. The digest is conversion provenance, not a replacement for the decision text.
+        Every page records its markdown line and ledger section. The eight hexadecimal digits immediately before `.swift` in its filename are the leading eight digits of the SHA-256 digest of the raw markdown row bytes used for conversion, excluding the line terminator and before decoding table escapes; the two parts of irregular line 2896 are digested as their separate logical row bytes. The digest is conversion provenance, not a replacement for the decision text.
         """#)
 
         DocText(#"""

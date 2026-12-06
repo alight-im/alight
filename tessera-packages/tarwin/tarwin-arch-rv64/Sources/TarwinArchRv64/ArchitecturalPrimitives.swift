@@ -160,7 +160,7 @@
   // a field of that layout and the base is 16-byte aligned, so the word is
   // inside the block and aligned.
   @_semantics("tarwin.context.any")
-  private func perCPUControlWord(_ offset: Int) -> UnsafeMutablePointer<UInt64>? {
+  func perCPUControlWord(_ offset: Int) -> UnsafeMutablePointer<UInt64>? {
     unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(readThreadPointer()) + UInt(offset))
   }
 

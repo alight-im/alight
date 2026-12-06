@@ -66,6 +66,20 @@ enum TarwinArchRv64Overview {
         Context switching owns the complete architectural thread state selected by the machine: integer registers, program counter, privilege status, floating-point state and vector state. Firmware idle states are explicit about context loss. A retentive state wakes with state intact; a non-retentive state reports context loss and the next thread switch reloads floating-point and vector state rather than pretending the sleeping hart preserved it.
         """#)
 
+        DocText("Native-probe architecture boundary").docHeading(1).tocID("native-probes")
+
+        DocText(#"""
+        Native probes need exactly two architectural facts in the hot helper path: which dense logical processor is running and where that processor's helper-frame slot lives. rv64 keeps both in the hart-local per-CPU control block addressed through tp. The dense number is not the platform hart ID: hart IDs can be sparse or noncontiguous, while probe tables are fixed kernel arrays indexed from zero. Boot composition publishes the probe dispatcher's contiguous pinned slot table once per hart before a hook can be armed. Publication validates kernel-half addresses for the selected Sv48 or Sv57 mode, pointer alignment, bounded length, arithmetic overflow and the processor's membership in the table before any hart-local control word changes.
+        """#)
+
+        DocText(#"""
+        The architecture port exports `tarwin_probe_current_frame` without depending upward on the probe package. It reads the precomputed hart-local slot address once and returns its opaque frame pointer, or nil before publication or after withdrawal. There is deliberately no lock or retry loop in that lookup: only the running hart writes its own slot, nested interrupt hits save and restore it in execution order, and the boot composition owns pinning for the table's lifetime. Probe-image ownership, entry arguments and the hit lifecycle remain dispatcher responsibilities.
+        """#)
+
+        DocText(#"""
+        A kernel trap inside the current probe image follows the PR-045 recovery boundary. Dispatcher-proved recovery evidence is validated as even-aligned canonical kernel text before exception classification and takes precedence over copy fixup, because the trapping instruction is failed hit evidence rather than ordinary kernel copy implementation. Applying it replaces only sepc and a0 in the trap frame and clears sstatus.SPELP so a stale Zicfilp landing-pad expectation from the trapping stream cannot be restored against the fixed recovery pad. The interrupted stack pointer, syndrome and all other thread and control-flow state remain as delivery recorded them; user-origin frames are never native-probe recovery frames.
+        """#)
+
         DocText("Operational rule").docHeading(1).tocID("operational-rule")
 
         DocText(#"""

@@ -1,12 +1,14 @@
 import KCore
 
-/// The trap-entry control words as one per-CPU variable (Tarwin §8.4).
+/// The architecture control words as one per-CPU variable (Tarwin §8.4).
 ///
-/// The entry assembly reads and writes these twelve words at fixed offsets
-/// from `tp` (`TARWIN_RV64_PERCPU_*` in `Entry.S`, mirrored by
-/// `Rv64PerCPULayout`); the stored properties are in that order, so the
-/// type's layout is the assembly's. `RvPerCPUSection` declares it through
-/// kcore's per-CPU storage type as the first variable of every hart's block.
+/// The first twelve words are the trap-entry state the assembly reads and
+/// writes at fixed offsets from `tp`; the last four carry dense-processor and
+/// native-probe publication evidence at the same fixed architecture offsets
+/// (`TARWIN_RV64_PERCPU_*` in `Entry.S`, mirrored by `Rv64PerCPULayout`).
+/// The stored properties are in that order, so the type's layout is the
+/// assembly's. `RvPerCPUSection` declares it through kcore's per-CPU storage
+/// type as the first variable of every hart's block.
 public struct RvPerCPUControl {
   /// Top of this hart's exception stack.
   public var exceptionStackTop: UInt64
@@ -28,11 +30,23 @@ public struct RvPerCPUControl {
   public var threadStackTop: UInt64
   /// This hart's `RvEntrySpeculationControl` word.
   public var speculation: UInt64
+  /// Zero-based dense logical processor number assigned by boot composition.
+  /// It indexes fixed kernel tables and is not the platform's hart ID.
+  public var processor: UInt64
+  /// The probe helper-frame slot table publication, or zero/absent before
+  /// native probes are armed. These words are architecture-owned publication
+  /// state; probe dispatch writes only the table entries they point at.
+  public var probeFrameTable: UInt64
+  public var probeFrameSlots: UInt64
+  /// This hart's precomputed helper-frame slot address, zero before
+  /// publication. It is control evidence, not a frame pointer itself.
+  public var probeFrameSlot: UInt64
 
   @_semantics("tarwin.context.any")
   public init(
     exceptionStackTop: UInt64, kernelSSP: UInt64,
-    speculation: RvEntrySpeculationControl, threadStackTop: UInt64 = 0
+    speculation: RvEntrySpeculationControl, threadStackTop: UInt64 = 0,
+    processor: UInt64
   ) {
     self.exceptionStackTop = exceptionStackTop
     exceptionNesting = 0
@@ -46,6 +60,10 @@ public struct RvPerCPUControl {
     threadWork = 0
     self.threadStackTop = threadStackTop
     self.speculation = speculation.rawValue
+    self.processor = processor
+    probeFrameTable = 0
+    probeFrameSlots = 0
+    probeFrameSlot = 0
   }
 }
 
@@ -142,6 +160,8 @@ public struct RvPerCPUSection: Sendable {
       value.threadStackTop == 0
         || value.threadStackTop & stackMask == 0
           && rvCanonicalKernelAddress(value.threadStackTop, sv57: sv57),
+      RvLogicalProcessor.valid(value.processor),
+      value.probeFrameTable == 0, value.probeFrameSlots == 0, value.probeFrameSlot == 0,
       let slot = unsafe control.slot(inBlockBase: base, section: layout),
       let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(base))
     else { return false }

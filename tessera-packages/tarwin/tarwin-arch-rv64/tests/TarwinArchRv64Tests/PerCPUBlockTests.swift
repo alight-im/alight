@@ -36,6 +36,10 @@ private func assemblyLayout() throws -> [String: Int] {
     ("TARWIN_RV64_PERCPU_THREAD_WORK", \.threadWork, Rv64PerCPULayout.threadWork),
     ("TARWIN_RV64_PERCPU_THREAD_STACK_TOP", \.threadStackTop, Rv64PerCPULayout.threadStackTop),
     ("TARWIN_RV64_PERCPU_SPECULATION", \.speculation, Rv64PerCPULayout.speculation),
+    ("TARWIN_RV64_PERCPU_PROCESSOR", \.processor, Rv64PerCPULayout.processor),
+    ("TARWIN_RV64_PERCPU_PROBE_FRAME_TABLE", \.probeFrameTable, Rv64PerCPULayout.probeFrameTable),
+    ("TARWIN_RV64_PERCPU_PROBE_FRAME_SLOTS", \.probeFrameSlots, Rv64PerCPULayout.probeFrameSlots),
+    ("TARWIN_RV64_PERCPU_PROBE_FRAME_SLOT", \.probeFrameSlot, Rv64PerCPULayout.probeFrameSlot),
   ]
   for (name, field, swiftOffset) in fields {
     let stored = MemoryLayout<RvPerCPUControl>.offset(of: field)
@@ -80,7 +84,8 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
         base: base,
         control: RvPerCPUControl(
           exceptionStackTop: exceptionTop(cpu), kernelSSP: exceptionTop(cpu) + 0x4000,
-          speculation: mitigation, threadStackTop: exceptionTop(cpu) + 0x8000)))
+          speculation: mitigation, threadStackTop: exceptionTop(cpu) + 0x8000,
+          processor: UInt64(cpu))))
   }
   // What the entry assembly will load, at its own offsets, and zeroed
   // variables behind it.
@@ -93,6 +98,10 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
     #expect(word(Rv64PerCPULayout.speculation) == mitigation.rawValue)
     #expect(word(Rv64PerCPULayout.threadWork) == 0)
     #expect(word(Rv64PerCPULayout.threadStackTop) == exceptionTop(cpu) + 0x8000)
+    #expect(word(Rv64PerCPULayout.processor) == UInt64(cpu))
+    #expect(word(Rv64PerCPULayout.probeFrameTable) == 0)
+    #expect(word(Rv64PerCPULayout.probeFrameSlots) == 0)
+    #expect(word(Rv64PerCPULayout.probeFrameSlot) == 0)
     for scratch in [
       Rv64PerCPULayout.entryT6, Rv64PerCPULayout.entrySP, Rv64PerCPULayout.userTP,
       Rv64PerCPULayout.entryT4, Rv64PerCPULayout.entryT5, Rv64PerCPULayout.entryUserSSP,
@@ -117,6 +126,8 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
     #expect(control.pointee.exceptionStackTop == exceptionTop(cpu))
     #expect(control.pointee.exceptionNesting == 0)
     #expect(control.pointee.threadWork == 0)
+    #expect(control.pointee.processor == UInt64(cpu))
+    #expect(control.pointee.probeFrameSlot == 0)
   }
 }
 
@@ -140,13 +151,15 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
     section.initializeBlock(
       base: UInt64(UInt(bitPattern: try #require(bySection.baseAddress))),
       control: RvPerCPUControl(
-        exceptionStackTop: exceptionTop(1), kernelSSP: exceptionTop(2), speculation: mitigation)))
+        exceptionStackTop: exceptionTop(1), kernelSSP: exceptionTop(2), speculation: mitigation,
+        processor: 1)))
   #expect(
     initializeRv64PerCPUControlBlock(
       UnsafeMutableBufferPointer(
         start: try #require(byWords.baseAddress).assumingMemoryBound(to: UInt64.self),
         count: Rv64PerCPULayout.minimumSize / 8),
-      exceptionStackTop: exceptionTop(1), kernelSSP: exceptionTop(2), speculation: mitigation))
+      exceptionStackTop: exceptionTop(1), kernelSSP: exceptionTop(2), speculation: mitigation,
+      processor: 1))
   let size = Rv64PerCPULayout.minimumSize
   #expect(bySection[..<size].elementsEqual(byWords[..<size]))
 }
@@ -164,7 +177,7 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
   func control(_ exception: UInt64, _ second: UInt64, thread: UInt64 = 0) -> RvPerCPUControl {
     RvPerCPUControl(
       exceptionStackTop: exception, kernelSSP: second, speculation: mitigation,
-      threadStackTop: thread)
+      threadStackTop: thread, processor: 0)
   }
 
   // A block base the assembly's alignment rule excludes.
@@ -181,6 +194,15 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
   #expect(!section.initializeBlock(base: first, control: control(top, top + 4)))
   #expect(!section.initializeBlock(base: first, control: control(top, top, thread: top + 4)))
   #expect(!section.initializeBlock(base: first, control: control(top, top, thread: 0x1000)))
+  // Logical processor and probe publication words are composition-owned
+  // control evidence. An out-of-range dense number, or probe state supplied
+  // before the validated publication operation, is not a boot block.
+  var denseOutOfRange = control(top, top)
+  denseOutOfRange.processor = RvLogicalProcessor.limit
+  #expect(!section.initializeBlock(base: first, control: denseOutOfRange))
+  var prematureProbePublication = control(top, top)
+  prematureProbePublication.probeFrameSlot = 0xffff_8000_5000_0000
+  #expect(!section.initializeBlock(base: first, control: prematureProbePublication))
   #expect(section.initializeBlock(base: first, control: control(top, top)))
 
   // A variable declared in another section does not resolve in this one

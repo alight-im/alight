@@ -1128,6 +1128,15 @@ enum TarwinArchHostedOperatorContract {
           `UART16550Registers`, so the production early-console driver starts,
           writes logical text and binary bytes and paces output against the hosted
           UART's real FIFO and wire state (sections 4, 6 and 28.5).
+          `publishHostedUEFITables` writes the checksummed UEFI system and runtime
+          services tables firmware publishes, so production
+          `admitUEFIRuntimeServices` validates real bytes, and
+          `HostedRuntimeServiceInvoker` is the caller's `invoke` calling-convention
+          transition: the interface's structures marshalled in the caller's memory
+          in either direction, every answer the hosted firmware model's own, so the
+          production serialized caller runs variables, the clock, the wake alarm,
+          the non-volatile monotonic count, reset and capsules against it (sections
+          4.2, 5.2 and 6.6).
         - `TarwinArchHostedPanic`: `HostedWatchdog` as tarwin-panic's
           `PlatformWatchdog` and `HostedPanicPlatform` as its `PanicPlatform`
           composition edge (section 30). Maskable and forced stops are real hosted

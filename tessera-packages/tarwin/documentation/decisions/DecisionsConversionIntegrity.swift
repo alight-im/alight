@@ -24,7 +24,17 @@ enum DecisionsConversionIntegrity {
         DocText("Shard navigation").docHeading(1).tocID("shard-navigation")
 
         DocText(#"""
-        The 49 navigation pages are root files named `DecisionShard<prefix>.swift` with page paths under `tarwin/decisions/shards`. Each links exactly the decision pages of its prefix shard in markdown-ledger source order. These pages are derived navigation only: their labels are ledger identifiers and they carry no compressed decision or rationale text, so the full-fidelity row pages remain the only converted ledger content. Navigation prose and the Tarwin ledger context use stable shard names rather than volatile page counts, so a later row in an existing shard does not edit the ledger context or rewrite shard prose merely to update derived metadata; the Tessera log context links the TJ shard as well as its nine row pages directly.
+        The 49 navigation pages are root files named `DecisionShard<prefix>.swift` with page paths under `tarwin/decisions/shards`. Each links exactly the decision pages of its prefix shard in markdown-ledger source order. These pages are derived navigation only: their labels are ledger identifiers and they carry no compressed decision or rationale text, so the full-fidelity row pages remain the only converted ledger content. Navigation prose and both ledger context pages use stable shard names rather than volatile page counts or row links, so a later row in an existing shard does not edit either ledger context or rewrite shard prose merely to update derived metadata.
+        """#)
+
+        DocText("Additive maintenance contract").docHeading(1).tocID("additive-maintenance-contract")
+
+        DocText(#"""
+        A new ledger row converts to one new Swift page in the directory for its identifier prefix. The page filename carries the row digest, the page preserves its source cells verbatim, and the only navigation edit is the row link inserted in source order in that prefix's `DecisionShard` page. A new prefix likewise adds one new shard directory and one new shard-navigation page; only then does the owning ledger context gain one stable shard link.
+        """#)
+
+        DocText(#"""
+        Neither ledger context enumerates row pages inside a shard, carries volatile row counts in its navigation prose or requires a rewrite when a row is appended to an existing shard. The central documentation index and the markdown sources are outside this conversion lane: the index lane integrates the rendered tree, and source retirement happens only after that integration is proven.
         """#)
 
         DocText("Fidelity rules").docHeading(1).tocID("fidelity-rules")
@@ -62,7 +72,7 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        The eight hexadecimal digits immediately before `.swift` in each decision filename are the leading eight digits of the SHA-256 digest of the source row text used for that page, excluding the line terminator. For 3,098 decision pages that text is the whole physical markdown line. The two irregular line-2896 pages are the exceptions by necessity: the OB-091 digest covers the line prefix through its mid-word truncation, and the PD-133 digest covers the embedded row from its explicit `| PD-133` row marker through its closing pipe. This digest audit detects source drift independently of the prose comparison below.
+        The eight hexadecimal digits immediately before `.swift` in each decision filename are the leading eight digits of the SHA-256 digest of the raw source row bytes used for that page, excluding the line terminator and before decoding markdown table escapes. For 3,098 decision pages those bytes are the whole physical markdown line. The two irregular line-2896 pages are the exceptions by necessity: the OB-091 digest covers the line prefix through its mid-word truncation, and the PD-133 digest covers the embedded row from its explicit `| PD-133` row marker through its closing pipe. This digest audit detects source drift independently of the prose comparison below.
         """#)
 
         DocText("Verification").docHeading(1).tocID("verification")
@@ -155,6 +165,20 @@ enum DecisionsConversionIntegrity {
 
         DocText(#"""
         The round-11 strict render gate also passed with the final tree: 3,152 documentation units, unique identifiers, titles and paths, 22,202 flat nodes, 9,507 projected sections, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
+
+        DocText("Round-12 additive-navigation verification").docHeading(2).tocID("round-12-additive-navigation-verification")
+
+        DocText(#"""
+        Round 12 tightened the additive navigation contract itself: the Tessera implementation decision log context now links only the stable TJ shard navigation rather than mirroring every TJ row link. A later TJ row therefore changes only its new row page and the small TJ shard navigation, matching the Tarwin ledger context's existing shard-only shape; no row text was removed or compressed by that navigation change.
+        """#)
+
+        DocText(#"""
+        Independent audits after that change, again not using the conversion generator, found all 6,242 source-derived sections across the 3,100 row pages exactly and in order in their provenance-named rows, with reverse coverage leaving no non-table residue. All filename digests matched the raw source-row bytes before table-escape decoding, including the two documented split-row exceptions; the quoted stray suffix still equalled physical line 2897. The mission-specific portion again found the unchanged `docs/decisions.md` digest, exactly the nine row-start lines TJ-001 through TJ-009 on physical lines 8 through 16, exactly one page for each in the `tj` shard, correct raw-row filename digests and provenance lines, and exact Decision and Reason cells. Structural audit found 3,152 unique Swift enums, page titles and page paths, every shard's links exactly in markdown source order, all 3,151 explicit `doc:` links resolved, and zero remaining direct TJ row links in the Tessera log context.
+        """#)
+
+        DocText(#"""
+        The round-12 strict render gate passed on this final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,200 flat nodes, 9,509 projected sections, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
         """#)
     }
 }

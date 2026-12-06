@@ -228,7 +228,8 @@ func makeControlBlock(_ hart: UInt64) -> Bool {
   let words = unsafe UnsafeMutableBufferPointer<UInt64>(
     start: UnsafeMutablePointer<UInt64>(bitPattern: UInt(perCPUAddress(hart))), count: 16)
   return unsafe initializeRv64PerCPUControlBlock(
-    words, exceptionStackTop: exceptionStackTop(hart), kernelSSP: shadowStackPointer(2 + hart))
+    words, exceptionStackTop: exceptionStackTop(hart), kernelSSP: shadowStackPointer(2 + hart),
+    processor: hart)
 }
 
 /// What every hart does for itself. Returns zero, or the step that failed.
