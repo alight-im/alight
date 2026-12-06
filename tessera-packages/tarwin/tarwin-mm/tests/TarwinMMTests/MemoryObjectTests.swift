@@ -3416,3 +3416,124 @@ private func withMemorySpace(
     }
   }
 }
+
+@Test func residentFrameEvacuationRetargetsSharedOwnersAndRetiresSource() {
+  withMemorySpace(objectCount: 40, pageCapacity: 2, pageSlots: 24, reserveCount: 2) { space in
+    var noise: [MemoryObjectHandle] = []
+    for _ in 0..<12 {
+      guard let object = space.create(kind: .anonymous, pages: 1) else {
+        Issue.record("evacuation noise object")
+        return
+      }
+      noise.append(object)
+    }
+    guard let parent = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("evacuation parent")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    for index in 0..<4096 { inputMemory[index] = UInt8((index * 31 + 7) & 0xff) }
+    let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+    #expect(space.write(parent, offset: 0, from: input))
+    var clones: [MemoryObjectHandle] = []
+    for _ in 0..<16 {
+      guard let clone = space.clone(parent) else {
+        Issue.record("evacuation clone")
+        return
+      }
+      clones.append(clone)
+    }
+    guard let before = space.backingIdentity(of: parent, page: 0), before.storage == .residentFrame
+    else {
+      Issue.record("resident source identity")
+      return
+    }
+    let source = before.frame
+    let freeBefore = space.freeOrdinaryPages()
+    var revokedOwners = 0
+    var revokedPages = 0
+    let result = space.evacuateResidentFrameForRetirement(source) { object, pages in
+      // Revocation must be asked of each exact backing owner, not of a table
+      // scan or a superset range. The owner count is the operation's cost.
+      if space.info(object) != nil, pages.count == 1 {
+        revokedOwners += 1
+        revokedPages += pages.count
+      }
+      return true
+    }
+    guard case .moved(let replacement, let owners) = result else {
+      Issue.record("evacuation did not move")
+      return
+    }
+    #expect(owners == clones.count + 1)
+    #expect(revokedOwners == owners)
+    #expect(revokedPages == owners)
+    #expect(replacement != source)
+    #expect(space.healthRetiredFrames() == 1)
+    #expect(space.freeOrdinaryPages() == freeBefore - 1)
+
+    for object in [parent] + clones {
+      guard let identity = space.backingIdentity(of: object, page: 0) else {
+        Issue.record("post-evacuation backing identity")
+        return
+      }
+      #expect(identity.storage == .residentFrame)
+      #expect(identity.frame == replacement)
+      #expect(!identity.exclusive)
+      #expect(space.translationFrame(object, page: 0)?.location == .frame(replacement))
+      for index in 0..<4096 { outputMemory[index] = 0 }
+      let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 4096)
+      #expect(space.read(object, offset: 0, into: output))
+      var identical = true
+      for index in 0..<4096 where outputMemory[index] != inputMemory[index] { identical = false }
+      #expect(identical)
+    }
+
+    // Retired memory is not release-to-free memory. Use every frame the test
+    // fixture can still supply; the source frame must never reappear as
+    // backing even under allocation pressure.
+    var allocated: [MemoryObjectHandle] = []
+    while space.freeOrdinaryPages() > 0 {
+      guard let object = space.create(kind: .anonymous, pages: 1),
+        space.commit(object, pageRange: 0..<1)
+      else { break }
+      allocated.append(object)
+    }
+    for object in allocated {
+      #expect(space.backingIdentity(of: object, page: 0)?.frame != source)
+    }
+    #expect(space.backingIdentity(of: parent, page: 0)?.frame == replacement)
+  }
+}
+
+@Test func residentFrameEvacuationRefusalLeavesBackingUnchanged() {
+  withMemorySpace(objectCount: 3, pageCapacity: 2, pageSlots: 8, reserveCount: 1) { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("refusal parent")
+      return
+    }
+    var byte: UInt8 = 91
+    #expect(withUnsafeBytes(of: &byte) { space.write(parent, offset: 0, from: $0) })
+    guard let before = space.backingIdentity(of: parent, page: 0) else {
+      Issue.record("refusal source identity")
+      return
+    }
+    let freeBefore = space.freeOrdinaryPages()
+    let refused = space.evacuateResidentFrameForRetirement(before.frame) { _, _ in false }
+    #expect(refused == .revocationRefused)
+    #expect(space.backingIdentity(of: parent, page: 0) == before)
+    #expect(space.freeOrdinaryPages() == freeBefore)
+    #expect(space.healthRetiredFrames() == 0)
+
+    #expect(space.pin(parent, pageRange: 0..<1))
+    let pinned = space.evacuateResidentFrameForRetirement(before.frame) { _, _ in true }
+    #expect(pinned == .pinned)
+    #expect(space.backingIdentity(of: parent, page: 0) == before)
+    #expect(space.unpin(parent, pageRange: 0..<1))
+  }
+}

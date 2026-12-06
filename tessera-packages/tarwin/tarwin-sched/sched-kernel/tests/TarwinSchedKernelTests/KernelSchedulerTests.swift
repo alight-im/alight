@@ -54,6 +54,29 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertEqual(result.withLock { $0 }?.1, true)
   }
 
+  /// Section 26.5's coordinated-frequency boundary: the owning CPU applies
+  /// a pending hardware write at the start of a scheduler pass and its
+  /// machine receives the certified control point, not a frequency re-read.
+  /// Consuming the write does not manufacture another boundary on later
+  /// passes.
+  func testPendingFrequencyWriteIsAppliedOnceAtSchedulerPass() {
+    let world = HostWorld(cpus: 1)
+    let hz = UInt64(1_800_000_000)
+    world.boot { world in
+      world.setPendingFrequencyWrite(on: 0, hz: hz)
+      // An invalid creation still enters the scheduler before it examines
+      // the thread record, making it a precise pass-boundary probe that
+      // changes no runnable-thread state.
+      XCTAssertFalse(world.scheduler.create(thread: 99, qos: SchedClass.normal))
+      XCTAssertFalse(world.scheduler.create(thread: 99, qos: SchedClass.normal))
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(world.exactFrequencyWrites.count, 1)
+    XCTAssertEqual(world.exactFrequencyWrites.first?.cpu, 0)
+    XCTAssertEqual(world.exactFrequencyWrites.first?.hz, hz)
+  }
+
   /// Section 25.8 composed into section 17.2: on a vulnerable physical core,
   /// a second job is not placed on the idle sibling while the first runs,
   /// does not displace it on its own hardware thread, and runs once the

@@ -44,7 +44,7 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        Source-derived decision, reason and additional-cell sections use `DocMarkdown`, not `DocText`, because their source is markdown table-cell inline prose. `DocMarkdown` stores the same payload byte-exact while marking it as markdown for compilation and rendering, so inline code spans, emphasis and links keep the meaning they had in the source table without rewriting the preserved text. Conversion-authored provenance and explanatory prose remain `DocText` because they are not markdown source-cell content.
+        Source-derived decision, reason and additional-cell sections use `DocMarkdown`, not `DocText`, because their source is markdown table-cell inline prose. `DocMarkdown` stores the same payload bytes while marking them as markdown for compilation and rendering, so inline code spans, emphasis and links keep the meaning they had in the source table without rewriting the preserved text. Conversion-authored provenance and explanatory prose remain `DocText` because they are not markdown source-cell content.
         """#)
 
         DocText(#"""

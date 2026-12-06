@@ -123,6 +123,17 @@ public struct LazyVectorMachine<Machine: SchedulerMachine & ~Copyable, Port: Laz
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func settleEnergy() { machine.settleEnergy() }
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyChanged() { machine.frequencyChanged() }
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    machine.frequencyWriteAccepted(cpu: cpu, hz: hz)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {
     port.save(thread: thread, mask: mask)
   }

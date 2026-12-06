@@ -34,7 +34,7 @@ enum TarwinSchedulerPortsValidation {
         DocText("Behavioral evidence").docHeading(1).tocID("behavioral-evidence")
 
         DocText(#"""
-        Hosted tests exercise observable scheduler behavior: dispatch order, migration, deadlines, sleeps, wake interruptions, balancing, frequency requests, thermal ordering, WorkInterval propagation, exact wake-energy ranking in wake and balancing, and class separation, direct waits, process-energy accounting and vector save or restore masks. Scale tests use machine populations large enough that linear scans and unbounded critical sections would be visible as behavior, not merely as source-code style. Parity tests compare independent or reference implementations only where an independent contract exists.
+        Hosted tests exercise observable scheduler behavior: dispatch order, migration, deadlines, sleeps, wake interruptions, balancing, frequency requests, exact pending-frequency application at scheduler-pass boundaries, thermal ordering, WorkInterval propagation, exact wake-energy ranking in wake and balancing, and class separation, direct waits, process-energy accounting and vector save or restore masks. Scale tests use machine populations large enough that linear scans and unbounded critical sections would be visible as behavior, not merely as source-code style. Parity tests compare independent or reference implementations only where an independent contract exists.
         """#)
 
         DocText(#"""

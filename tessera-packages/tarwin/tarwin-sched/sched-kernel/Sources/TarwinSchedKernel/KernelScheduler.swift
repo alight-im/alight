@@ -434,6 +434,17 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     unsafe processor(cpu).pointee.disabledSince =
       unsafe processor(cpu).pointee.budget.openedAt ?? now
     unsafe lockStorage.pointee.lock(pause: Platform.spinHint)
+    // Frequency hardware is per-CPU even when one request coordinates a
+    // cluster. The first serialized instant after this processor acquires
+    // the scheduler lock is the start of its pass: apply what its own
+    // hardware owes and close its energy interval at the exact accepted
+    // control point. Putting the boundary here also covers idle re-entry,
+    // timer interrupts and reschedule catch-up, which reacquire this same
+    // lock rather than going only through `enter`.
+    if let hz = Platform.applyPendingFrequency(on: cpu) {
+      guard hz != 0 else { Platform.fault(.machineCompositionInvalid) }
+      unsafe heart(cpu).pointee.frequencyWriteAccepted(cpu: cpu, hz: hz)
+    }
     return mask
   }
 

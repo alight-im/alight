@@ -114,6 +114,25 @@ import Testing
         cr0: architecturalCR0, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 18)))
   }
 
+  /// Every x64 hardware-debug address and enable is independently observable:
+  /// one surviving nonzero word makes entry unclean, while zeroed DR6 status
+  /// is outside the contract rather than required of it.
+  @Test func x64DebugControlNeutralStateIsExact() {
+    func neutral(dr0: UInt64 = 0, dr1: UInt64 = 0, dr2: UInt64 = 0, dr3: UInt64 = 0, dr7: UInt64 = 0) -> Bool {
+      SoftRebootTrampolineEntryControl.x64DebugControlNeutral(
+        dr0: dr0, dr1: dr1, dr2: dr2, dr3: dr3, dr7: dr7)
+    }
+    #expect(neutral())
+    // DR7 bit 10 is architectural fixed state on implementations which read
+    // it as one; it is not a debug enable or condition chosen by the old kernel.
+    #expect(neutral(dr7: 1 << 10))
+    #expect(!neutral(dr0: 1))
+    #expect(!neutral(dr1: 1))
+    #expect(!neutral(dr2: 1))
+    #expect(!neutral(dr3: 1))
+    #expect(!neutral(dr7: 1))
+  }
+
   /// rv64's unrelated environment and floating-point/vector state survive;
   /// pointer masking, control-flow enforcement and supervisor user access are
   /// trampoline-owned residue.

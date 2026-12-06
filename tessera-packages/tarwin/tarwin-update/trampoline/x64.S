@@ -144,6 +144,24 @@ tarwin_soft_reboot_trampoline_long:
     btr $16, %rax
     mov %rax, %cr0
 
+    /* Hardware debug state is the replaced kernel's execution-control and
+     * address residue.  DR7's enables and conditions are cleared first so no
+     * breakpoint or watchpoint can fire while its address is being removed;
+     * bit 10 is the architecture's read-as-one fixed value rather than an
+     * enable.  The four address registers are then cleared rather than
+     * carrying kernel or session addresses into the entered kernel.  DR6 is
+     * transient status, not an enable or an address, and its reset-one
+     * architecture makes it unsuitable for a zero-valued neutrality proof.
+     * This needs no feature probe: the architectural debug registers exist
+     * on every x64 processor admitted to long mode. */
+    mov $0x400, %rax              /* DR7 controls zero, bit 10 read-as-one */
+    mov %rax, %dr7
+    xor %eax, %eax
+    mov %rax, %dr0
+    mov %rax, %dr1
+    mov %rax, %dr2
+    mov %rax, %dr3
+
     /* The copied page itself must also be below 4 GiB.  Its base is rbx
      * through the transition, because ebx is one of the registers
      * compatibility mode can address.  A composition that violated the

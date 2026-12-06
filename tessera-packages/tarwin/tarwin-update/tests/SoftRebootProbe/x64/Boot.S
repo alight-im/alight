@@ -178,6 +178,19 @@ _start:
     mov %r14, probe_evidence_words + 152(%rip)
     mov %r15, probe_evidence_words + 160(%rip)
     mov %rax, probe_evidence_words + 168(%rip)
+    /* Hardware-debug residue at the same instruction.  DR6 is not sampled:
+     * it is transient status rather than enable/address state and its
+     * architectural reset value contains set bits. */
+    mov %dr0, %rax
+    mov %rax, probe_evidence_words + 176(%rip)
+    mov %dr1, %rax
+    mov %rax, probe_evidence_words + 184(%rip)
+    mov %dr2, %rax
+    mov %rax, probe_evidence_words + 192(%rip)
+    mov %dr3, %rax
+    mov %rax, probe_evidence_words + 200(%rip)
+    mov %dr7, %rax
+    mov %rax, probe_evidence_words + 208(%rip)
     mov %cr0, %rax
     mov %rax, probe_evidence_words + 8(%rip)
     mov %cr3, %rax
@@ -379,6 +392,19 @@ function probe_enter_trampoline
     mov %r9, %rsi
     mov %r10, %rdx
     mov %r11, %rcx
+    /* Hardware breakpoints are unconditional x64 residue.  Arm slot zero
+     * with its local enable and put nonzero addresses in the other slots, so
+     * the entered kernel's zero sample proves the trampoline removed both
+     * execution control and address residue rather than inheriting a reset
+     * machine.  DR7 is written after the addresses, the reverse of the
+     * production clear order. */
+    movabs $0x5151515151515151, %rax
+    mov %rax, %dr0
+    mov %rax, %dr1
+    mov %rax, %dr2
+    mov %rax, %dr3
+    mov $1, %rax                  /* L0: slot zero enabled */
+    mov %rax, %dr7
     stac
     movabs $0x5151515151515151, %rax
     mov %rax, %rbx
@@ -411,7 +437,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 176
+probe_evidence_words: .zero 216
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

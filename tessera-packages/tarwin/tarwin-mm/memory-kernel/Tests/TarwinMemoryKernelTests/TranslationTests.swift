@@ -452,4 +452,43 @@ final class TranslationTests: XCTestCase {
         $0.base <= middle && middle + page <= $0.base + $0.size
       })
   }
+
+  func testMemoryHealthEvacuationRevokesAndRepublishesTheReplacement() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    guard let sourceLeaf = host.translation(client.process, base) else {
+      return XCTFail("the mapped page has no source translation")
+    }
+    let sourceFrame = Int((sourceLeaf.physical - Host.frameBase) / Host.pageSize)
+
+    guard
+      let result = host.memory.pointee.evacuateResidentFrameForRetirement(
+        sourceFrame, translations: host.translations
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(
+          device: device, pasid: pasid, base: base, size: size)
+      }
+    else { return XCTFail("the composition cannot evacuate backing") }
+    guard case .moved(let replacement, let owners) = result else {
+      return XCTFail("evacuation did not move the frame")
+    }
+    XCTAssertEqual(owners, 1)
+    XCTAssertNotEqual(replacement, sourceFrame)
+    XCTAssertEqual(host.composition.pointee.objects.healthRetiredFrames(), 1)
+    // Revocation precedes backing mutation: after the move no processor
+    // translation can still name the retired frame. The next fault republishes
+    // the replacement through the ordinary backing lookup, with bytes intact.
+    XCTAssertNil(host.translation(client.process, base))
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    guard let replacementLeaf = host.translation(client.process, base) else {
+      return XCTFail("the replacement was not republished")
+    }
+    XCTAssertEqual(
+      Int((replacementLeaf.physical - Host.frameBase) / Host.pageSize), replacement)
+    XCTAssertEqual(host.load(replacementLeaf), 5)
+  }
 }

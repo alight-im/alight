@@ -211,7 +211,7 @@ final class ExceptionOfferTests: XCTestCase {
         XCTAssertEqual(size.handles, 0)
         XCTAssertEqual(size.bytes, try XCTUnwrap(exceptionWireByteCount(registers: 4, backtrace: 2)))
         XCTAssertEqual(fixture.receive(at: .a), .ok)
-        let bytes = UnsafeRawBufferPointer(rebasing: fixture.output.prefix(size.bytes))
+        let bytes = UnsafeRawBufferPointer(start: fixture.output.baseAddress, count: size.bytes)
         let decoded = try XCTUnwrap(decodeExceptionMessage(bytes: bytes))
         XCTAssertEqual(decoded.exchange, 0x1122_3344)
         XCTAssertEqual(decoded.cause, .tagCheck)

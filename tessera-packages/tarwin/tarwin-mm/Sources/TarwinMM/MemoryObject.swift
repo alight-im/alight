@@ -382,6 +382,10 @@ public struct MemoryPageSlot {
   /// Head entry index of the reverse share list for this resident frame.
   /// The list length is exactly `references` while entries own the frame.
   fileprivate var frameShareHead = -1
+  /// Permanently withdrawn after memory-health evacuation. A retired frame
+  /// is outside every free list and reservation and is never reused, even
+  /// though its slot remains in the caller-owned physical frame array.
+  fileprivate var healthRetired = false
   /// Intrusive links in this frame's fixed access-age list. They are live
   /// exactly while `references` is nonzero, so aging walks resident frames
   /// rather than provisioned physical-memory capacity.
@@ -405,6 +409,10 @@ public struct MemoryObjectSpaceIndex {
   /// Ordinary frames not in use: free buddy blocks plus the frames of
   /// large-page reservations nobody has touched yet.
   public fileprivate(set) var ordinaryFreeCount = 0
+  /// Ordinary frames permanently withdrawn by memory-health evacuation.
+  /// They are neither free nor resident; the total ordinary supply is the
+  /// architecture's frames minus this count.
+  public fileprivate(set) var healthRetiredFrameCount = 0
   /// Partially populated large-page reservations, oldest first, and the
   /// unused frames they hold. Those frames stay counted as free: a
   /// reservation is broken the moment the buddy lists cannot serve a frame.
@@ -1487,6 +1495,14 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.ordinaryFreeCount
   }
 
+  /// Ordinary frames permanently withdrawn by memory-health evacuation.
+  /// This is accounting evidence for the platform health monitor and memory
+  /// reporter: a retired frame is neither free nor resident and can never
+  /// return to either class.
+  public borrowing func healthRetiredFrames() -> Int {
+    index.pointee.healthRetiredFrameCount
+  }
+
   /// Remove one frame from its resident access-age list in constant time.
   private func unlinkResidentAge(_ page: Int) {
     guard pages.indices.contains(page), pages[page].residentAgeLinked else { return }
@@ -1707,6 +1723,24 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Break the exact reservation containing `frame`, returning its unused
+  /// frames to order-zero buddy blocks. Evacuation uses this rather than
+  /// carrying retired-frame exceptions through reservation accounting: a
+  /// frame about to be withdrawn must first stand outside every large-page
+  /// reservation. The work is bounded by the reservation's fixed maximum
+  /// size and is independent of memory size.
+  private func breakReservation(containing frame: Int) -> Bool {
+    guard let head = reservationContaining(frame) else { return false }
+    let order = forgetReservation(head)
+    for free in head..<head + (1 << order) where pages[free].references == 0 {
+      precondition(!pages[free].healthRetired,
+        "retired frame remained inside a large-page reservation")
+      freeBlock(free, order: 0)
+    }
+    index.pointee.lastReservationsBroken += 1
+    return true
+  }
+
   /// The frame that keeps `placing`'s extent able to become one large page:
   /// its slot in the extent's reservation; else, when a neighbouring page
   /// of the extent is resident, the free frame beside that neighbour's;
@@ -1765,7 +1799,8 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let taken = takeBlock(order: 0) else { return nil }
       page = taken
     }
-    guard pages.indices.contains(page), pages[page].references == 0, pageOrdinary(page)
+    guard pages.indices.contains(page), pages[page].references == 0, pageOrdinary(page),
+      !pages[page].healthRetired
     else { return nil }
     index.pointee.ordinaryFreeCount -= 1
     pages[page].references = 1
@@ -5783,6 +5818,122 @@ public struct MemoryObjectSpace: ~Copyable {
     return visited != 0 && visited == pages[frame].references
   }
 
+  /// Move every object reference owned by ordinary resident frame slot `frame`
+  /// (a slot in this space's frame array, not a physical address) to one
+  /// replacement frame, preserving bytes, memory tags, dirty state,
+  /// access age and frozen-reclaim priority. This is the memory-object half
+  /// of correctable-memory-error evacuation: after it succeeds the health
+  /// monitor may retire the source frame because no object entry or future
+  /// translation can name it, while a fault after the revocations republishes
+  /// the replacement through the ordinary frame lookup.
+  ///
+  /// Translation removal is deliberately the caller's operation, exactly as
+  /// in compression and purge. `revokeTranslations` is asked once for every
+  /// object entry sharing the frame before the first byte or metadata moves.
+  /// A refusal leaves backing ownership unchanged; translations already
+  /// revoked remain absent and are restored only by later faults. The frame
+  /// is also left unchanged when it is pinned for DMA, when its reverse
+  /// ownership list is inconsistent, or when no ordinary replacement frame
+  /// exists. Reserved contiguous and physical/device frames are refused:
+  /// their position is externally meaningful and this operation would not be
+  /// a transparent evacuation.
+  ///
+  /// The operation costs exactly the frame's owner count plus one buddy
+  /// allocation. It never scans objects, pages or frame history.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
+  public borrowing func evacuateResidentFrameForRetirement(
+    _ frame: Int, revokeTranslations: PageTranslationRevoke
+  ) -> ResidentFrameEvacuation {
+    guard pages.indices.contains(frame), pageOrdinary(frame), pages[frame].references != 0
+    else { return .notResident }
+    guard pages[frame].pins == 0 else { return .pinned }
+
+    // Validation is a complete pass before mutation. A cyclic or overlong
+    // reverse list is corruption evidence, never something evacuation may
+    // repair by moving only a prefix of the owners.
+    var owners = 0
+    var share = pages[frame].frameShareHead
+    while share >= 0 {
+      guard owners < pages[frame].references,
+        entries.indices.contains(share), entries[share].page == frame,
+        entries[share].aliasObject < 0, entries[share].frameShareLinked,
+        entries[share].framePins == 0
+      else { return .inconsistentOwnership }
+      let ownerObject = share / pageCapacity
+      let ownerPage = share % pageCapacity
+      guard objects.indices.contains(ownerObject), objects[ownerObject].kind != .empty,
+        ownerPage < objects[ownerObject].pages
+      else { return .inconsistentOwnership }
+      let handle = MemoryObjectHandle(
+        slot: ownerObject, generation: objects[ownerObject].generation)
+      guard revokeTranslations(handle, ownerPage..<(ownerPage + 1))
+      else { return .revocationRefused }
+      owners += 1
+      share = entries[share].frameShareNext
+    }
+    guard owners != 0, owners == pages[frame].references
+    else { return .inconsistentOwnership }
+
+    guard let replacement = allocatePage() else { return .noMemory }
+    unsafe pagePointer(replacement).copyMemory(from: pagePointer(frame), byteCount: pageSize)
+    pages[replacement].tags = pages[frame].tags
+    pages[replacement].pins = 0
+    pages[replacement].dirty = pages[frame].dirty
+    pages[replacement].accessAge = pages[frame].accessAge
+    pages[replacement].reclaimFirst = pages[frame].reclaimFirst
+    linkResidentAge(replacement)
+    pages[replacement].references = owners
+
+    var moved = 0
+    share = pages[frame].frameShareHead
+    while share >= 0 {
+      let next = entries[share].frameShareNext
+      setEntryFrame(share, replacement)
+      moved += 1
+      share = next
+    }
+    // The first pass proved the exact owner count under the caller's
+    // serialization. Anything else is memory-owner corruption; moving back
+    // would compound it, so stop rather than manufacture consistency.
+    precondition(moved == owners && pages[frame].frameShareHead == -1,
+      "resident-frame evacuation lost exact reverse ownership")
+    precondition(pages[replacement].frameShareHead >= 0,
+      "resident-frame evacuation produced an ownerless replacement")
+
+    // A frame inside a partially populated large-page reservation cannot be
+    // retired in place: reservation accounting has no hole for unusable
+    // memory. Break exactly that reservation first. This loses one future
+    // coalescing opportunity but preserves the correctness rule that retired
+    // memory is never in a free block or reservation again.
+    if reservationContaining(frame) != nil {
+      precondition(breakReservation(containing: frame),
+        "resident-frame evacuation could not leave its reservation")
+    }
+
+    // Retirement is not release: the source must never enter a buddy list,
+    // a contiguous reserve or another reservation. It remains a physical slot
+    // with no references and no ownership list, permanently withdrawn by
+    // `healthRetired`. Erasing it after the copy is defense in depth; nothing
+    // may ever allocate it again, but retirement must not leave secrets in a
+    // frame later firmware or diagnostics could inspect.
+    unlinkResidentAge(frame)
+    zeroPage(frame)
+    clearTags(frame)
+    pages[frame].references = 0
+    pages[frame].pins = 0
+    pages[frame].dirty = false
+    pages[frame].accessAge = 0
+    pages[frame].reclaimFirst = false
+    pages[frame].frameShareHead = -1
+    pages[frame].healthRetired = true
+    index.pointee.healthRetiredFrameCount += 1
+    refreshCompressionCandidatesForFrame(replacement)
+    return .moved(replacement: replacement, owners: owners)
+  }
+
   /// The frame a translation of one resolved page names (§13.5): what the
   /// address space's tables are given once `resolveFault` has said the page
   /// may be published. Nil when the page has no frame now (a hole, a
@@ -5850,6 +6001,30 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     return true
   }
+}
+
+/// Result of evacuating one ordinary resident frame before health retirement.
+/// `moved` names the replacement frame slot and the exact number of object
+/// references retargeted; every refusal leaves object backing ownership as it
+/// was, although translations already revoked remain fault-restorable.
+public enum ResidentFrameEvacuation: Equatable, Sendable {
+  /// The frame slot is free, unknown, reserved or physical/device memory.
+  case notResident
+  /// DMA wiring still owns the frame, so moving it would desynchronize a
+  /// device-visible physical address.
+  case pinned
+  /// Reverse frame ownership does not agree with the frame reference count.
+  /// This is fail-closed corruption evidence rather than an empty frame.
+  case inconsistentOwnership
+  /// Translation revocation refused for one owner before backing mutation.
+  case revocationRefused
+  /// No ordinary replacement frame is currently available. Reclamation may
+  /// produce one; the source remains owned exactly as before.
+  case noMemory
+  /// Every owner now names `replacement`; the source frame was permanently
+  /// withdrawn from allocation and may be reported retired to the health
+  /// monitor without any later reuse race.
+  case moved(replacement: Int, owners: Int)
 }
 
 /// Where the frame of a published page is. `frame` is a position in the

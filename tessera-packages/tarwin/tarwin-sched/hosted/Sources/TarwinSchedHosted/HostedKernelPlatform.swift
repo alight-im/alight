@@ -677,6 +677,14 @@ public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwn
     energy?.frequencyChanged()
   }
 
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    if energy != nil {
+      energy?.frequencyWriteAccepted(cpu: cpu, hz: hz)
+    } else {
+      machine.frequencyWriteAccepted(cpu: cpu, hz: hz)
+    }
+  }
+
   public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
     if energy != nil {
       energy?.endCPUAccounting(executing: executing, charging: charging)

@@ -51,6 +51,16 @@ enum TarwinSchedulerKernelComposition {
         `KernelEnergyBootComposition` is the fail-closed boot form of that condition. It validates the wake/frequency tables and exact classification before writing finished scheduler CPU descriptions, and `KernelEnergyPlacementClasses` publishes only nonzero identifiers derived from record-by-record normalized table equality. The hosted adapter uses the same classifier rather than a host-only approximation, while still treating its generated operating points as development evidence rather than firmware truth. A platform that intentionally has no energy evaluation leaves the class zero; a platform that composes evaluation may not mix that absence marker with partial evidence.
         """#)
 
+        DocText("Exact frequency accounting").docHeading(1).tocID("exact-frequency-accounting")
+
+        DocText(#"""
+        Coordinated frequency hardware splits a cluster decision into a published request and one application on each affected CPU. `KernelSchedulerPlatform.applyPendingFrequency(on:)` is the scheduler kernel boundary for that second half. It runs on the owning CPU at the start of its serialized pass, before the pass examines or runs a thread; reschedule-interrupt catch-up and the first pass after idle enter through the same path. The hook performs only bounded hardware/observation work and returns the certified control-point frequency when it newly crossed a boundary.
+        """#)
+
+        DocText(#"""
+        The scheduler forwards that frequency as `frequencyWriteAccepted(cpu:hz:)`, through every portable machine wrapper, instead of asking process-energy accounting to re-read a later shared frequency. This preserves section 26.5's exact old-rate interval even when several coordinated requests complete before a member observes them. A zero frequency is invalid machine composition. Implementations without pending frequency hardware use the default no-boundary hook, while explicit legacy `frequencyChanged` composition remains available for boundaries whose evidence the platform already trusts.
+        """#)
+
         DocText("WorkIntervals, donation and accounting").docHeading(1).tocID("workintervals-donation-accounting")
 
         DocText(#"""
