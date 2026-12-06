@@ -226,7 +226,9 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
     values[system] = measurements
   }
   guard !missing else { return .missing }
-  guard !methodFailed, performanceSeriesConsistent(healths) else { return .missed }
+  guard !methodFailed, performanceSeriesConsistent(healths),
+    performanceSeriesHasIndependentExecutions(healths)
+  else { return .missed }
   guard let measured = geometricMean(values["tarwin"] ?? []) else { return .missing }
   var baseline = 1.0
   if budget.baseline == "best-fs" {

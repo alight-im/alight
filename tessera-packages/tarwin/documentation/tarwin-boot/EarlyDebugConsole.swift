@@ -36,5 +36,41 @@ enum EarlyDebugConsoleDocumentation {
     the noncopyable console itself stops at the bottom of the mode rather than
     scrolling beyond memory it owns.
     """#)
+
+    DocText("16550A serial transport").docHeading(1).tocID("uart16550")
+    DocText(#"""
+    `UART16550` is the polled transport for a serial early console. It is not
+    firmware discovery: device-tree `stdout-path`, ACPI SPCR or board evidence
+    selects the UART, while architecture code supplies ordered volatile MMIO or
+    x64 port access through `UART16550Registers`. The driver performs no
+    allocation, copy, recursion, sleep or time calibration and owns no mapping.
+    Every wait is a bounded count of line-status reads supplied by the platform,
+    so cost is explicit machine evidence rather than a hidden timer.
+
+    Start-up is deliberately fail-closed. A line-status value of all ones is
+    treated as an absent window before the driver writes anything. Interrupts
+    are disabled because the transport is polled, the line is put in 8N1 without
+    modifying the firmware-programmed baud divisor, FIFOs are reset and enabled,
+    the 16550A FIFO-identification bits must read back, and two complementary
+    scratch-register probes must round-trip. A part failing any of those facts
+    is not driven as a console.
+
+    Composition supplies debug authority separately with one exact-once,
+    noncopyable `UART16550ConsoleAdmission`. The token carries no address: it is
+    not a substitute for platform hardware evidence. It carries only the admitted
+    immutable handoff's signed debug-image fact. Consuming it in `UART16550.start`
+    creates the machine's one ordered writer. A release machine receives nil as
+    positive machine evidence, and even that negative answer cannot be requested
+    again as if console policy were reconsiderable.
+
+    The transport distinguishes logical text from wire bytes. Static text is UTF-8
+    already present in the image; bare LF is transmitted as CRLF for terminal
+    compatibility while an existing CR is never duplicated. Binary `ByteSource`
+    writes pass through exactly. Writes stop at the exact logical byte whose
+    transmitter wait failed, and failure evidence carries the logical offset,
+    wire-byte count, status and poll count. `drain` separately waits for the
+    shift-register-empty bit within the same caller-supplied bound so shutdown or
+    reset cannot silently truncate the last byte.
+    """#)
   }
 }

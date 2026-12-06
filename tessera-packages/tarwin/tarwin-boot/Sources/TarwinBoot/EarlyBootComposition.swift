@@ -502,6 +502,11 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// is machine evidence too, not an invitation to ask again with different
   /// caller intent.
   case debugConsoleAlreadyAdmitted
+  /// The composition's one 16550A serial-console admission has already been
+  /// consumed. This includes an admission that answered no console because
+  /// the machine is not a debug image: that negative answer is immutable
+  /// machine evidence, not an invitation to ask again.
+  case uartConsoleAlreadyAdmitted
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -666,6 +671,10 @@ public struct EarlyBootComposition {
   /// such console; either way it is a single-writer artifact and cannot be
   /// re-issued.
   public private(set) var debugConsoleAdmissionConsumed = false
+  /// Whether the machine's one 16550A serial-console answer has been issued.
+  /// The token itself is noncopyable and consumed by architecture code; this
+  /// bit is the exact-once evidence for both positive and negative answers.
+  public private(set) var uartConsoleAdmissionConsumed = false
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The completion evidence of the composition's secondary-startup drive,
@@ -791,6 +800,28 @@ public struct EarlyBootComposition {
     else { return .success(nil) }
     return .success(
       DebugConsoleAdmission(physicalBase: described.base, mode: described.mode))
+  }
+
+  /// Admit the machine's 16550A serial-console authority from the admitted
+  /// immutable handoff's security state.
+  ///
+  /// The serial early console exists only on an authenticated debug image.
+  /// A release machine receives nil as positive machine evidence. On a debug
+  /// machine the method returns one noncopyable admission token. The token
+  /// deliberately carries no UART address: device-tree, ACPI or board evidence
+  /// selects the hardware window and architecture code owns its mapping or
+  /// port access, while this composition owns only the handoff's debug-image
+  /// authority. Consuming the token in `UART16550.start` then creates the
+  /// machine's single ordered serial writer. Admission is independent of the
+  /// heap-ordering chain because console output is needed before memory
+  /// inventory, never maps or writes memory itself, and is exact-once even
+  /// when its answer is nil.
+  public mutating func admitUART16550Console() -> Result<UART16550ConsoleAdmission?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard !uartConsoleAdmissionConsumed else { return .failure(.uartConsoleAlreadyAdmitted) }
+    uartConsoleAdmissionConsumed = true
+    guard info.security & 2 != 0 else { return .success(nil) }
+    return .success(UART16550ConsoleAdmission())
   }
 
   /// Admit the runtime services of a UEFI handoff before any post-handoff

@@ -49,7 +49,26 @@ tarwin_soft_reboot_trampoline:
     msr s3_4_c2_c5_0, xzr         /* GCSCR_EL2 */
     msr s3_0_c2_c5_2, xzr         /* GCSCRE0_EL1 */
     isb
-3:  mrs x4, sctlr_el2
+3:  /* PAN is the same class of inherited security control: section 6.7 has
+     * the entered kernel enable it in its own order, before any other kernel
+     * code, rather than execute its entry shim under the replaced kernel's
+     * access policy. */
+    msr pan, #0
+    /* PAC keys are material of the replaced kernel. They are inert once the
+     * enables below are clear, but leaving them would still make the entered
+     * kernel's first authenticated operations depend on whether it had or had
+     * not completed its own key installation. Clear all five banks. */
+    msr apiakeylo_el1, xzr
+    msr apiakeyhi_el1, xzr
+    msr apibkeylo_el1, xzr
+    msr apibkeyhi_el1, xzr
+    msr apdakeylo_el1, xzr
+    msr apdakeyhi_el1, xzr
+    msr apdbkeylo_el1, xzr
+    msr apdbkeyhi_el1, xzr
+    msr apgakeylo_el1, xzr
+    msr apgakeyhi_el1, xzr
+    mrs x4, sctlr_el2
     bic x4, x4, #1                /* M: stage-one translation off */
     bic x4, x4, #4                /* C: no data caching until the kernel says so */
     bic x4, x4, #(1 << 26)        /* EnDB */

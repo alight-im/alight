@@ -30,8 +30,8 @@ is a generic protocol.
 | `Sources/TarwinUpdate/TrainSwitch.swift` | §29: the switch to an installed train. `switchToInstalledTrain` takes what the installation reported and makes the soft reboot, the restart through firmware (after applications saved state) or, when a failed soft reboot left measurements ahead of what runs and the restart in order is refused, the machine reset (UP-050). `TrainSwitchPlatform` adds the two ways through firmware to `SoftRebootPlatform`; the hosted machine conforms in `TarwinUpdateHosted`. |
 | `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
 | `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to (one PDPT page per 512 GiB across the four-level identity half). |
-| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow and stale translation state neutral on aarch64, x64 or rv64 (UP-083). |
-| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including neutralisation of inherited control-flow-integrity state and register hygiene, and the routine that copies it to its page. |
+| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, supervisor-access and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084). |
+| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including neutralisation of inherited control-flow-integrity and supervisor-access-control state and register hygiene, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
@@ -90,7 +90,8 @@ kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`
 and the QEMU system emulators on `PATH`). Its kernel image, boot set and
 manifest are signed by `tarwin-probe-train` and verified on the machine by
 `PlatformTrainAuthority` (UP-033, UP-049). It records and validates the
-control-flow state the trampoline leaves (GCS where implemented, CET where
-implemented and rv64 `senvcfg`) through the shared UP-083 predicates. Its
+control-flow and supervisor-access state the trampoline leaves (PAN and GCS
+where implemented, all ten aarch64 PAC-key words, x64 CET/SMEP/SMAP/UMIP
+and rv64 `senvcfg`) through the shared UP-083/UP-084 predicates. Its
 TPM and slot variable are models in machine memory and its interval ends
 when the new kernel has accepted the handoff (UP-022).

@@ -43,10 +43,10 @@ long_entry:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
-    /* Where the processor implements supervisor CET, make it the old
-     * kernel's inherited control state so the probe proves the trampoline
-     * cleared it rather than merely finding a machine that never had it.
-     * CR0.WP is already set as the architecture requires before CR4.CET. */
+    /* Where the processor implements each supervisor control, make it the
+     * old kernel's inherited security state so the probe proves the
+     * trampoline cleared it rather than merely finding a machine that never
+     * had it. CR0.WP is already set as the architecture requires before CET. */
     xor %eax, %eax
     cpuid
     cmp $7, %eax
@@ -54,11 +54,20 @@ long_entry:
     mov $7, %eax
     xor %ecx, %ecx
     cpuid
-    test $0x80, %ecx              /* CPUID.7.0:ECX bit 7: CET_SS */
-    jz 1f
     mov %cr4, %rax
+    test $0x80, %ebx              /* CPUID.7.0:EBX bit 7: SMEP */
+    jz 2f
+    or $0x100000, %rax            /* SMEP */
+2:  test $0x100000, %ebx          /* CPUID.7.0:EBX bit 20: SMAP */
+    jz 3f
+    or $0x200000, %rax            /* SMAP */
+3:  test $0x4, %ecx               /* CPUID.7.0:ECX bit 2: UMIP */
+    jz 4f
+    or $0x800, %rax               /* UMIP */
+4:  test $0x80, %ecx              /* CPUID.7.0:ECX bit 7: CET_SS */
+    jz 5f
     or $0x800000, %rax            /* CET */
-    mov %rax, %cr4
+5:  mov %rax, %cr4
 1:  mov %rsi, probe_evidence_words(%rip)
     lea probe_stack_top(%rip), %rsp
     xor %ebp, %ebp

@@ -213,11 +213,11 @@ public struct KernelContextChecker {
             program.classMethods[key] ?? [], of: "class method '\(key)'", from: subject,
             at: place)
         case .parameter:
-          // Only a non-escaping parameter has its body checked where the
-          // caller hands it to this function. An escaping function parameter
-          // is just another opaque value: it may be invoked after the caller's
-          // obligation ended, so nothing declares the context of this call.
-          if !callee.noEscape {
+          // Only a parameter declared non-escaping at this function's own
+          // boundary has its body checked where the caller hands it over. A
+          // local conversion of an escaping parameter to a non-escaping type
+          // does not create that caller-side obligation.
+          if !callee.isDeclaredNonEscapingParameter {
             found.append(
               KernelDiagnostic(
                 code: "TARWIN-K0001", position: place,
@@ -226,12 +226,22 @@ public struct KernelContextChecker {
               ))
           }
         case .unknown:
-          found.append(
-            KernelDiagnostic(
-              code: "TARWIN-K0001", position: place,
-              message:
-                "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
-            ))
+          // Representation conversions erase the parameter origin for the
+          // indirect-call proof. They do not erase the fact that the object
+          // is still exactly a declared non-escaping parameter; that one
+          // provenance case remains admissible under KC-021. A conversion
+          // that merely makes an escaping parameter non-escaping in this body
+          // does not carry the fact and is refused here.
+          let exactDeclaredParameter =
+            callee.indirectOrigin == .parameter && callee.isDeclaredNonEscapingParameter
+          if !exactDeclaredParameter {
+            found.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0001", position: place,
+                message:
+                  "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+              ))
+          }
         }
       case .floatingPoint:
         break
@@ -339,7 +349,13 @@ public struct KernelContextChecker {
       return target.isForeign && annotations.anyContext.contains(target.symbol)
     }
 
-    switch callee.origin {
+    // Applying a function value erases its direct origin for the indirect
+    // call itself, but not the closed-world fact of which consumer it names.
+    // The pass-site closure rule is about the consumer's declared context,
+    // so an indirect spelling of an @AnyContext higher-order function still
+    // holds the non-escaping body written here to @AnyContext.
+    let origin = callee.indirectOrigin ?? callee.origin
+    switch origin {
     case .function(let target):
       return targetIsAnyContext(target)
     case .witness(let key, let type):

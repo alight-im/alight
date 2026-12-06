@@ -14,11 +14,11 @@ enum DecisionsConversionIntegrity {
         DocText("Scope").docHeading(1).tocID("scope")
 
         DocText(#"""
-        Two markdown decision sources are converted into DocKit pages beneath `tarwin/decisions`. The Tarwin implementation decision ledger `tessera-packages/tarwin/docs/decisions.md` carries 3,090 table rows in two sections: 2,138 rows in the main `Tarwin implementation decisions — 26.11.1` section and 952 rows in the `LibTessera on Tarwin (§31, libtessera/)` section. The cross-cutting Tessera implementation decision log `docs/decisions.md` carries 9 rows, TJ-001 through TJ-009.
+        Two markdown decision sources are converted into DocKit pages beneath `tarwin/decisions`. The Tarwin implementation decision ledger `tessera-packages/tarwin/docs/decisions.md` carries 3,090 row-start lines in two sections: 2,138 rows in the main `Tarwin implementation decisions — 26.11.1` section and 952 rows in the `LibTessera on Tarwin (§31, libtessera/)` section. One LibTessera physical line also carries a second, embedded decision row, so the Tarwin ledger contains 3,091 logical decision rows. The cross-cutting Tessera implementation decision log `docs/decisions.md` carries 9 rows, TJ-001 through TJ-009.
         """#)
 
         DocText(#"""
-        The converted tree holds 3,100 decision pages plus the two context pages `TarwinImplementationDecisionLedger` and `TesseraImplementationDecisionLog`. The page count exceeds the row count by one because one physical markdown line carries two decision rows, as catalogued under irregular source rows below. Pages are sharded into 49 directories named by the lowercased decision-identifier prefix, one file per page, so a later ledger addition is a new file in an existing or new shard rather than an edit to a shared page.
+        The converted tree therefore holds 3,100 decision pages: 2,138 pages for the main Tarwin section, 953 logical LibTessera pages and 9 Tessera log pages. It also holds the two context pages `TarwinImplementationDecisionLedger` and `TesseraImplementationDecisionLog`, plus this integrity page. Decision pages are sharded into 49 directories named by the lowercased decision-identifier prefix, one file per page, so a later ledger addition is a new file in an existing or new shard rather than an edit to a shared page.
         """#)
 
         DocText("Fidelity rules").docHeading(1).tocID("fidelity-rules")
@@ -32,7 +32,7 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        Rows whose markdown has only one populated cell after the identifier are converted with a single combined decision-and-rationale section: the conversion does not invent a boundary the source does not draw. 71 rows convert this way. Rows whose identifiers repeat in the markdown remain distinct pages in source order; the repeated identifiers are SY-001 (ledger lines 596 and 652) and AR-045 (ledger lines 1732 and 1734), and each affected page records its occurrence ordinal in its provenance.
+        Rows whose markdown has only one populated cell after the identifier are converted with a single combined decision-and-rationale section: the conversion does not invent a boundary the source does not draw. 71 rows convert this way. Rows whose identifiers repeat in the markdown remain distinct pages in source order; the repeated identifiers are SY-001 (ledger lines 596 and 652), AR-045 (ledger lines 1732 and 1734) and RC-014 (ledger lines 2962 and 2986), and each affected page records its occurrence ordinal in its provenance.
         """#)
 
         DocText("Irregular source rows").docHeading(1).tocID("irregular-source-rows")
@@ -45,14 +45,28 @@ enum DecisionsConversionIntegrity {
         Ledger line 2897 is an unheaded fragment beginning `t, because a hit's bound of 1,000,000 instructions` that exactly duplicates a suffix of the OB-093 row rather than forming a distinct decision. The fragment is retained verbatim on the OB-093 page under a stray-duplicate-suffix heading so the conversion drops no source text, with an explanation of what the fragment is.
         """#)
 
-        DocText("Verification").docHeading(1).tocID("verification")
+        DocText("Provenance and digests").docHeading(1).tocID("provenance-and-digests")
 
         DocText(#"""
-        The converted tree was verified against the markdown sources in both directions. In the forward direction, every content section of every decision page appears verbatim in the markdown row its provenance names, after normalising whitespace and decoding table escapes: 3,099 of 3,100 pages match exactly, and the single exception is the OB-093 stray-suffix section whose explanatory prose is conversion metadata while its quoted fragment was verified against ledger line 2897 separately. In the reverse direction, every character of every markdown table row is covered by the union of the pages converted from that row, so no decision, reason, evidence reference or test reference was dropped.
+        Every decision page records its markdown source path, physical line number and ledger section in a source-provenance section. Repeated identifiers also record their occurrence ordinal. Line numbers are conversion provenance for the markdown source as converted, not a stable external citation scheme: a future markdown edit can renumber later rows, while the page content and digest still identify the row that was converted.
         """#)
 
         DocText(#"""
-        Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,102 files, and every page sits in the shard directory named by its decision-identifier prefix. Every file parses cleanly as Swift under `swiftc -parse`. The audit was run with the workspace at main sequence 20002, where the converted tree is landed; the markdown sources at that sequence are byte-identical to the converted inputs.
+        The eight hexadecimal digits immediately before `.swift` in each decision filename are the leading eight digits of the SHA-256 digest of the source row text used for that page, excluding the line terminator. For 3,098 decision pages that text is the whole physical markdown line. The two irregular line-2896 pages are the exceptions by necessity: the OB-091 digest covers the line prefix through its mid-word truncation, and the PD-133 digest covers the embedded row from its explicit `| PD-133` row marker through its closing pipe. This digest audit detects source drift independently of the prose comparison below.
+        """#)
+
+        DocText("Verification").docHeading(1).tocID("verification")
+
+        DocText(#"""
+        The converted tree was verified against the markdown sources in both directions. In the forward direction, every source-derived content section of every one of the 3,100 decision pages appears verbatim in the markdown row its provenance names after normalising whitespace and decoding table escapes. The only conversion-authored prose inside a decision page is the explanation introducing the OB-093 stray suffix; the quoted suffix itself is exactly the whole of ledger line 2897 after whitespace normalisation and is also an exact suffix of the OB-093 decision row.
+        """#)
+
+        DocText(#"""
+        In the reverse direction, the decision, combined decision-and-rationale, reason and additional-column sections of each page cover all non-table-delimiter text of their source row in source order. Once conversion metadata is excluded, every row reduces to its row marker, identifier, table delimiters and separating whitespace; the unheaded line 2897 is covered separately and exactly by the quoted stray suffix on the OB-093 page. No decision, reason, evidence reference or test reference was dropped.
+        """#)
+
+        DocText(#"""
+        Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The original conversion audit also parsed every file cleanly as Swift under `swiftc -parse`. That audit was run with the workspace at main sequence 20002. A subsequent digest comparison of the conversion output against the same markdown inputs found the 3,098 ordinary rows unchanged byte-for-byte and both irregular line-2896 segments unchanged byte-for-byte.
         """#)
     }
 }

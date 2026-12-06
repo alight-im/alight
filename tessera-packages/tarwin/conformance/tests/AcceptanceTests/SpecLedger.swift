@@ -85,6 +85,7 @@ private func limitValue(_ key: String, _ field: KeyPath<LimitRequirement, String
   }
 
   try require("CPUs", "limits.cpus")
+  #expect(referenceMaximumLogicalCPUs == limitValue("limits.cpus", \.first))
   try require("Physical memory", "limits.physical-memory")
   try require("NUMA nodes", "limits.numa-nodes")
   try require("Processes (system)", "limits.processes")

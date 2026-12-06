@@ -4595,3 +4595,73 @@ private func debugConsoleFixture(security: UInt8, framebuffer: Bool, small: Bool
     Issue.record("the machine's console admission was issued twice")
   }
 }
+
+private final class CompositionUARTMock: UART16550Registers {
+  var scratch: UInt8 = 0
+  var fifoEnabled = false
+  var written: [UInt8] = []
+
+  @_semantics("tarwin.context.any")
+  func readUART16550(_ register: UART16550Register) -> UInt8 {
+    switch register {
+    case .interruptIdentificationFIFOControl: return fifoEnabled ? 0xc7 : 0x01
+    case .lineStatus: return 0x60
+    case .scratch: return scratch
+    default: return 0
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  func writeUART16550(_ register: UART16550Register, value: UInt8) {
+    switch register {
+    case .data: written.append(value)
+    case .interruptIdentificationFIFOControl: fifoEnabled = (value & 1) != 0
+    case .scratch: scratch = value
+    default: break
+    }
+  }
+}
+
+@Test func uartConsoleAdmissionIsDebugOnlyExactOnceAndStartsTheTransport() throws {
+  for security in [UInt8(1), UInt8(3)] {
+    let fixture = debugConsoleFixture(security: security, framebuffer: false)
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    switch composition.admitUART16550Console() {
+    case .success(nil):
+      #expect(security == 1)
+    case .success(.some(let admission)):
+      #expect(security == 3)
+      let mock = CompositionUARTMock()
+      switch UART16550.start(registers: mock, pollLimit: 4, admission: admission) {
+      case .success(var console):
+        switch console.write("UART") {
+        case .success(let report): #expect(report.wireBytes == 4)
+        case .failure(let failure): Issue.record("admitted UART write failed: \(failure)")
+        }
+        #expect(mock.written == Array("UART".utf8))
+      case .failure(let failure):
+        Issue.record("admitted UART did not start: \(failure)")
+      }
+    case .failure(let failure):
+      Issue.record("UART-console admission failed: \(failure)")
+    }
+    #expect(composition.uartConsoleAdmissionConsumed)
+    #expect(!composition.debugConsoleAdmissionConsumed)
+    if case .failure(let failure) = composition.admitUART16550Console() {
+      #expect(failure == .uartConsoleAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's UART-console answer was issued twice")
+    }
+  }
+}
+
+@Test func uartConsoleAdmissionRequiresTheAdmittedHandoff() {
+  var composition = EarlyBootComposition()
+  if case .failure(let failure) = composition.admitUART16550Console() {
+    #expect(failure == .ordering(.handoffNotAdmitted))
+  } else {
+    Issue.record("UART-console admission preceded the handoff")
+  }
+  #expect(!composition.uartConsoleAdmissionConsumed)
+}

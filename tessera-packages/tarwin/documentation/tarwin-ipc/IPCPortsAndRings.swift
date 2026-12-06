@@ -31,6 +31,16 @@ enum IPCPortsAndRings {
         Closing a port is not backend cancellation. It discards completions not yet consumed and reports only the signal observers their backends still own, so those backends can detach the operations from the object being observed. The port keeps an intrusive chain of live signal operations — pending and cancelling, never other asynchronous operations, completed slots or spare capacity — and close walks exactly that chain. The operation therefore stays constant-time as unrelated pending work, reserved capacity and completed history grow, which the close scale benchmark checks by comparing small and large slabs with different populations of live non-signal operations after the same amount of completed work.
         """#)
 
+        DocText("Waiting threads lend their class").docHeading(1).tocID("completion-lending")
+
+        DocText(#"""
+        A thread blocked on a port lends its scheduling class to the thread producing work that will complete on that port (section 12.2 rule 3; decision IP-051). Because a port wait names no single operation, `PortCompletionWaits` pairs each blocked thread with exactly one recorded operation: one nobody lends to, or else the oldest. Lenders move when work arrives, completes or loses its worker so no operation is left unraised beside an operation with two lenders. Work still queued with no known server thread is not recorded and lends nothing; a thread paired with its own operation lends nothing; a deadline-class waiter lends `UserInteractive`.
+        """#)
+
+        DocText(#"""
+        `PortCompletionLending` is the composition boundary for that rule. It wraps the port's sleep scheduler: enrollment records the calling thread in the pinned lending table before arming the base sleep ticket, both under the port lock, and rolls the record back if the base ticket cannot be installed. A terminal park removes the record for wake, timeout and cancellation alike; passing a wake changes nothing because the passing thread has already stopped waiting. The work half is explicit at the asynchronous-operation boundary: begin it when a known server thread dequeues work whose completion will be posted to the port, end it when that completion is posted, cancelled or failed, and release the owner before that thread leaves the scheduler. Every mutation runs under the scheduler's propagation lock, so no second lock is introduced beneath the port lock, and table storage remains fixed and caller-pinned.
+        """#)
+
         DocText("The submission ring").docHeading(1).tocID("submission-ring")
 
         DocText(#"""
@@ -78,7 +88,7 @@ enum IPCPortsAndRings {
         DocText("Validation").docHeading(1).tocID("validation")
 
         DocText(#"""
-        `PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait, close) and a post and wait on a standing port with 16 and with 16,384 other ports open. `PortRingBenchmarkTests` does the same for one operation through a port's rings and for creating and closing a ring-backed port. `KernelRingPollingBenchmarkTests` measures one polled operation and one grant and revoke with 16 and with 4,096 other ring ports enrolled, and `PortDeferredWorkTests` measures parking and taking work with few and with many other operations pending. `OperationScaleBenchmarkTests` additionally measures close after identical completed histories in 256- and 4,096-slot ports. Each fails when the larger scale costs more:
+        `PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait, close) and a post and wait on a standing port with 16 and with 16,384 other ports open. `PortRingBenchmarkTests` does the same for one operation through a port's rings and for creating and closing a ring-backed port. `KernelRingPollingBenchmarkTests` measures one polled operation and one grant and revoke with 16 and with 4,096 other ring ports enrolled, and `PortDeferredWorkTests` measures parking and taking work with few and with many other operations pending. `OperationScaleBenchmarkTests` additionally measures close after identical completed histories in 256- and 4,096-slot ports. `PortCompletionWaitBenchmarkTests` measures work begin/end and wait block/unblock beside small and large paired lending populations. Each fails when the larger scale costs more:
         """#)
 
         DocCode(#"""

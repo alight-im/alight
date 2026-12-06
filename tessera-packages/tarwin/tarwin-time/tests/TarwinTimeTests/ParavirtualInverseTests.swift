@@ -16,6 +16,70 @@ private func sample(
     shift: shift, stable: true)
 }
 
+// Independent bitwise reference for the exact dividend used by inversion.
+// Production uses three native word divisions over base-2^32 limbs because
+// kernel images cannot depend on 128-bit compiler-runtime division; this
+// oracle intentionally keeps the slower bit-at-a-time form so the optimized
+// quotient, overflow bit and remainder are checked rather than assumed.
+private func referenceTimes2Pow32Division(
+  _ nanoseconds: UInt64, divisor: UInt32
+) -> (quotientHigh: UInt64, quotientLow: UInt64, remainder: UInt64) {
+  let high = nanoseconds >> 32
+  let low = nanoseconds << 32
+  var remainder: UInt64 = 0
+  var quotientHigh: UInt64 = 0
+  var quotientLow: UInt64 = 0
+  let divisor64 = UInt64(divisor)
+  var index = 127
+  while index >= 0 {
+    let bit: UInt64 =
+      index >= 64 ? (high >> UInt64(index - 64)) & 1 : (low >> UInt64(index)) & 1
+    remainder = (remainder << 1) | bit
+    if remainder >= divisor64 {
+      remainder -= divisor64
+      if index >= 64 {
+        quotientHigh |= 1 << UInt64(index - 64)
+      } else {
+        quotientLow |= 1 << UInt64(index)
+      }
+    }
+    index -= 1
+  }
+  return (quotientHigh, quotientLow, remainder)
+}
+
+private func referenceInverse(
+  _ scale: ParavirtualClockSample, nanoseconds: UInt64
+) -> ParavirtualInverseDelta? {
+  if nanoseconds == 0 { return ParavirtualInverseDelta(counterDelta: 0, exact: true) }
+  let division = referenceTimes2Pow32Division(nanoseconds, divisor: scale.multiplier)
+  guard division.quotientHigh == 0 else { return nil }
+  var minimumScaled = division.quotientLow
+  if division.remainder != 0 {
+    guard minimumScaled != UInt64.max else { return nil }
+    minimumScaled += 1
+  }
+  let delta: UInt64
+  if scale.shift >= 0 {
+    let amount = UInt64(scale.shift)
+    let low = minimumScaled & ((1 << amount) - 1)
+    delta = (minimumScaled >> amount) + (low != 0 ? 1 : 0)
+    guard delta <= UInt64.max >> amount else { return nil }
+  } else {
+    let amount = UInt64(-Int(scale.shift))
+    guard minimumScaled <= UInt64.max >> amount else { return nil }
+    delta = minimumScaled << amount
+  }
+  let zero = sample(multiplier: scale.multiplier, shift: scale.shift)
+  let forward = paravirtualClockNanoseconds(zero, counter: delta)
+  guard forward >= nanoseconds else { return nil }
+  if delta != 0 {
+    let before = paravirtualClockNanoseconds(zero, counter: delta - 1)
+    guard before < nanoseconds else { return nil }
+  }
+  return ParavirtualInverseDelta(counterDelta: delta, exact: forward == nanoseconds)
+}
+
 final class ParavirtualInverseTests: XCTestCase {
   func testZeroTargetConvertsExactlyAtZeroDelta() {
     for shift in Int8(-31)...31 {
@@ -146,10 +210,41 @@ final class ParavirtualInverseTests: XCTestCase {
     XCTAssertNil(ParavirtualCounterFrequency(sample(multiplier: 3, shift: 32)))
   }
 
-  /// The inversion is one bounded 128-step division plus two verification
-  /// conversions: it has no input-dependent retry and no scan. Run it across
-  /// irregular scales and targets so a future implementation whose cost
-  /// grows with the target magnitude is visible in CI's benchmark baseline.
+  func testThreeLimbDivisionMatchesTheBitwiseOracleAcrossDomainEdges() {
+    let scales: [(UInt32, Int8)] = [
+      (1, 0), (3, -31), (0x3333_3333, -9), (0x8000_0000, 1),
+      (0xffff_ffff, 4), (0xffff_fffe, 31),
+    ]
+    let edges: [UInt64] = [
+      1, 2, 0xffff_ffff, 0x1_0000_0000, 0x1_0000_0001,
+      0xffff_ffff_ffff, 0x1_0000_0000_0000, UInt64.max / 2,
+      UInt64.max - 1, UInt64.max,
+    ]
+    var state: UInt64 = 0x0123_4567_89ab_cdef
+    for (multiplier, shift) in scales {
+      let scale = sample(multiplier: multiplier, shift: shift)
+      for target in edges {
+        XCTAssertEqual(
+          paravirtualClockInverseDelta(scale, nanoseconds: target),
+          referenceInverse(scale, nanoseconds: target),
+          "limb division diverged at edge target \(target) scale \(multiplier)/\(shift)")
+      }
+      for _ in 0..<64 {
+        state = state &* 2862933555777941757 &+ 3037000493
+        let target = state
+        XCTAssertEqual(
+          paravirtualClockInverseDelta(scale, nanoseconds: target),
+          referenceInverse(scale, nanoseconds: target),
+          "limb division diverged at full-width target \(target) scale \(multiplier)/\(shift)")
+      }
+    }
+  }
+
+  /// The inversion is one bounded three-limb division plus two verification
+  /// conversions: it has no input-dependent retry, scan or compiler-runtime
+  /// 128-bit division. Run it across irregular scales and targets so a future
+  /// implementation whose cost grows with the target magnitude is visible in
+  /// CI's benchmark baseline.
   func testInverseConversionBenchmark() {
     let scales: [(UInt32, Int8)] = [
       (0x8000_0001, -3), (0xffff_ffff, 4), (0x4000_0000, 0), (0x3333_3333, -9),

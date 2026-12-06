@@ -29,6 +29,16 @@ enum TraceWireFormats {
     The TUTR region header carries release-published head, consumer tail and dropped count at fixed shared offsets. The service copies one record into stable storage after acquiring head, validates it, exports or consumes it, and only then releases tail. A writable user producer cannot change evidence between validation and output.
     """#)
 
+    DocText("Performance sample rings").docHeading(1).tocID("performance-sample-rings")
+
+    DocText(#"""
+    A performance sample record remains the tightly packed OB-021 format: header, frame PCs and shadow-stack PCs with no trailing padding. Its `TPSR` transport ring is therefore a circular byte ring rather than an array of maximum-size slots. The header is little-endian: bytes zero through three are magic `54 50 53 52`, version one and the maximum record size follow, byte capacity is a power of two from 4,096 through 65,536, producer head is at byte 64, consumer tail at byte 128, samples lost at byte 192, and circular record bytes begin at byte 4,096.
+    """#)
+
+    DocText(#"""
+    Head and tail count bytes monotonically and are reduced modulo capacity only for storage. A producer publishes head with release ordering after one complete validated record is present; a consumer copies and validates the exact record before delivery and releases tail only after acceptance. A record may cross the circular storage boundary, but length comes only from its validated chain counts. Unused bytes are never part of the record and cannot carry stale PCs into evidence.
+    """#)
+
     DocText("Crash and panic evidence").docHeading(1).tocID("crash-and-panic-evidence")
 
     DocText(#"""

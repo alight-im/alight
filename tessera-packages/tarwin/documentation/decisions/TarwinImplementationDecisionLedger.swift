@@ -18,11 +18,19 @@ enum TarwinImplementationDecisionLedger {
         DocText("Conversion shape").docHeading(1).tocID("conversion-shape")
 
         DocText(#"""
-        Each row of the markdown ledger is converted to its own DocKit page beneath this folder. Pages are sharded by decision identifier prefix and named with a short content digest, so later ledger additions are new files rather than edits to a shared monolithic page. Rows whose identifiers repeat in the markdown remain distinct pages in source order. Structurally irregular source rows are preserved with explicit provenance rather than repaired by inventing missing text.
+        Each logical row of the markdown ledger is converted to its own DocKit page beneath this folder. Pages are sharded by decision identifier prefix and named with a short content digest, so later ledger additions are new files rather than edits to a shared monolithic page. Rows whose identifiers repeat in the markdown remain distinct pages in source order. Structurally irregular source rows are preserved with explicit provenance rather than repaired by inventing missing text.
+        """#)
+
+        DocText(#"""
+        The converted Tarwin ledger holds 3,091 decision pages: 2,138 rows in the main section and 953 logical rows in the LibTessera section. The LibTessera count is one greater than its 952 row-start lines because ledger line 2896 contains both the truncated OB-091 row and the embedded PD-133 row. The repeated identifiers are SY-001, AR-045 and RC-014; each occurrence remains a distinct page with its source-order ordinal in its provenance.
         """#)
 
         DocText(#"""
         The headed markdown columns are Id, Decision and Reason. Some source rows carry additional unheaded columns, including specification references, evidence references, rejected alternatives or ledger status; those cells are preserved as separate content on the affected decision pages. Test and evidence references embedded in reason cells remain verbatim in those cells.
+        """#)
+
+        DocText(#"""
+        Every page records its markdown line and ledger section. The eight hexadecimal digits immediately before `.swift` in its filename are the leading eight digits of the SHA-256 digest of the markdown row text used for conversion, excluding its line terminator; the two parts of irregular line 2896 are digested as their separate logical row texts. The digest is conversion provenance, not a replacement for the decision text.
         """#)
 
         DocText(#"""

@@ -30,6 +30,16 @@ enum TarwinBlockQosKernelPorts {
         `TarwinBlockKernel` provides the production kernel object-space implementation of the port protocol. It retains the exact port objects used by the scheduler and indexes them in fixed storage. It does not reinterpret them as file descriptors, capabilities or request identifiers. Object identity remains the kernel object's identity; scheduler identity remains the operation identifier and epoch pair. Keeping those namespaces separate is what makes exact completion validation possible.
         """#)
 
+        DocText("Hardware-queue ring pairs").docHeading(1).tocID("ring-pairs")
+
+        DocText(#"""
+        `BlockKernelRingPair` binds one hardware queue number to the request-producer and completion-consumer endpoints constructed from the same `IoRingMapping`. That construction is the storage attachment contract. Once the pair exists, publication and completion interpretation always use the queue number carried by the pair rather than relying on every call site to pass a matching endpoint argument.
+        """#)
+
+        DocText(#"""
+        Both directions are bounded drains. Publication stops at the caller's budget, at scheduler idle, at ring capacity or on exact endpoint evidence without losing the ready operation. Completion consumption treats malformed, stale, forged and duplicate driver records as hostile input: each record is consumed exactly once so it cannot act as permanent backpressure, but only a record naming the current queue, epoch and live operation retires storage work. The per-record cost does not scan other hardware queues or the live-operation slab.
+        """#)
+
         DocText("Wakeup and event routing").docHeading(1).tocID("wakeups")
 
         DocText(#"""

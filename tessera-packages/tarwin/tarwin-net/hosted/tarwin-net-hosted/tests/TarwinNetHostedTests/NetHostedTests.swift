@@ -688,6 +688,25 @@ final class NetHostedTests: XCTestCase {
     _ = b
   }
 
+  func testBackgroundAttributionIsImmutableAndInheritedByAcceptedStreams() throws {
+    let n = net(server: true)
+    let listener = try n.listen(app: "app", on: v4, background: true)
+    XCTAssertTrue(listener.creatorBackground)
+    let port = try XCTUnwrap(listener.local?.port)
+    let client = try n.connect(app: "app", to: .loopback(.v4, port: port))
+    XCTAssertFalse(client.creatorBackground)
+    wait(listener.fd)
+    let accepted = try listener.accept()
+    XCTAssertTrue(accepted.creatorBackground,
+      "an accepted stream carries the service endpoint's immutable QoS attribution")
+
+    let datagram = try n.datagram(app: "app", on: v4, background: true)
+    XCTAssertTrue(datagram.creatorBackground)
+    let connectedDatagram = try n.connectDatagram(
+      app: "app", on: v4, to: .loopback(.v4, port: 9), background: true)
+    XCTAssertTrue(connectedDatagram.creatorBackground)
+  }
+
   func openFDs() -> Int {
     (0..<256).filter { fcntl(Int32($0), F_GETFD) != -1 }.count
   }

@@ -34,10 +34,20 @@ enum TraceCountersExport {
     Kernel and user rings are not merged by trusting their raw shared memory. User evidence is first copied into stable storage and validated; malformed evidence detaches that ring and emits a loss marker rather than poisoning the whole export. Kernel shared memory is kernel-owned, but consumer tails still move only after output acceptance. Backpressure therefore preserves evidence rather than converting a temporary output stall into silent loss.
     """#)
 
+    DocText("Sample transport").docHeading(1).tocID("sample-transport")
+
+    DocText(#"""
+    One sampling session owns one `TPSR` byte ring. The ring is byte-oriented because sample records are tightly packed variable-length evidence: fixed slots would either publish padding or waste most of the ring behind short chains. Its self-describing page-aligned header names the canonical maximum record size, a power-of-two byte capacity, monotonic byte head and tail, and a loss count; records occupy circular bytes after the header and may straddle the end of storage without becoming two records.
+    """#)
+
+    DocText(#"""
+    The producer copies a claimed record into still-unpublished ring bytes, validates those exact bytes as one complete canonical record, serializes authorized session-overflow samples through private scratch, and publishes head only after every valid byte exists. Process and system sessions can overflow on several CPUs, so admission is one bounded atomic writer word: a colliding or full sample is counted as loss rather than making counter interrupt handling wait or overwriting unconsumed evidence. The consumer copies the next record into stable private memory after acquiring head, validates it again, and moves tail only after delivery. Backpressure therefore retries identical bytes.
+    """#)
+
     DocText("Sample export").docHeading(1).tocID("sample-export")
 
     DocText(#"""
-    `PerfettoPerformanceSampleSeries` is the export half of one session's sample evidence. The transport that delivers samples supplies a stable canonical record snapshot; the series validates that whole snapshot before any output, declares its session track exactly once, and makes backpressure a retry of the same sample rather than consumption. Timestamps cannot regress on the track, so a transport cannot silently reorder evidence after the fact.
+    `PerfettoPerformanceSampleRing` joins that transport to `PerfettoPerformanceSampleSeries`. The series validates the stable snapshot before any output, declares its session track exactly once, and propagates output backpressure into the ring so the shared byte tail does not move before the complete packet is accepted. Timestamps cannot regress on the track, so a transport cannot silently reorder evidence after the fact.
     """#)
 
     DocText(#"""

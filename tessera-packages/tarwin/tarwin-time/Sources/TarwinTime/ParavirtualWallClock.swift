@@ -385,12 +385,60 @@ public struct ParavirtualUTCSeed: Equatable, Sendable {
     self.machineStable = machineStable
   }
 
-  /// Publish this seed as UTC in `clocks` at the exact counter sample it was
-  /// derived from. The clock's ordinary authorization, step and slew rules
-  /// remain in force; this is only the initial evidence composition.
+  /// Compose UTC evidence at one already proven scale/counter snapshot. This
+  /// is the form needed when the snapshot is also a synthetic clock origin:
+  /// the wall-clock base and system-time sample name exactly the same instant,
+  /// so boot UTC can be installed without inventing a correction for the time
+  /// between two independent counter reads. UInt64 overflow is no-evidence.
+  @_semantics("tarwin.context.any")
+  public init?(wallClock: ParavirtualWallClockSample, snapshot: ParavirtualCounterSnapshot) {
+    let (utc, overflow) = wallClock.nanosecondsSinceZero.addingReportingOverflow(
+      snapshot.systemTime)
+    guard !overflow else { return nil }
+    self.init(
+      counter: snapshot.counter, systemTime: snapshot.systemTime, utc: utc,
+      machineStable: snapshot.machineStable)
+  }
+
+  /// Read the wall-clock record and compose it with one already proven
+  /// scale/counter snapshot. Use this overload when the snapshot has another
+  /// role (for example the machine clock origin) and the seed must name that
+  /// exact instant rather than a later independent counter sample.
+  @_semantics("tarwin.context.any")
+  public static func read(
+    wallClockRecord: UnsafeRawPointer, snapshot: ParavirtualCounterSnapshot,
+    barrier: () -> Void
+  ) -> ParavirtualUTCSeed? {
+    guard let wallClock = unsafe ParavirtualWallClock.read(wallClockRecord, barrier: barrier)
+    else { return nil }
+    return ParavirtualUTCSeed(wallClock: wallClock, snapshot: snapshot)
+  }
+
+  /// Publish this seed as UTC in `clocks` at the exact architectural counter
+  /// sample it was derived from. This form is for a composition whose
+  /// `SystemClocks` still runs directly on architectural ticks. A paravirtual
+  /// synthetic-nanosecond clock must use `stepUTCIntoSyntheticClock` instead:
+  /// passing the raw architectural counter there would pair the UTC evidence
+  /// with a different counter epoch.
   @_semantics("tarwin.context.any")
   public func stepUTC(into clocks: inout SystemClocks) -> Bool {
     clocks.stepUTC(to: utc, counter: counter)
+  }
+
+  /// Publish this seed into a clock bootstrapped in the synthetic
+  /// one-nanosecond paravirtual counter domain. The seed's `systemTime` is
+  /// the exact same instant as its raw architectural `counter`; converting
+  /// that instant here keeps the raw word out of the synthetic clock while
+  /// preserving the evidence pairing. Machine stability is required because
+  /// the synthetic clock is shared across CPUs. The host system time
+  /// UInt64.max cannot be represented in the synthetic domain and is
+  /// no-evidence.
+  @_semantics("tarwin.context.any")
+  public func stepUTCIntoSyntheticClock(into clocks: inout SystemClocks) -> Bool {
+    guard machineStable,
+      let synthetic = ParavirtualSyntheticClock.syntheticCounter(forSystemTime: systemTime)
+    else { return false }
+    return clocks.stepUTC(to: utc, counter: synthetic)
   }
 
   /// Read the two records and compose one UTC seed, or return nil as
@@ -410,11 +458,6 @@ public struct ParavirtualUTCSeed: Equatable, Sendable {
     guard let snapshot = unsafe ParavirtualCounterSnapshot.read(
       clockRecord: clockRecord, hypervisor: hypervisor, counter: counter, barrier: barrier)
     else { return nil }
-    let (utc, overflow) = wallClock.nanosecondsSinceZero.addingReportingOverflow(
-      snapshot.systemTime)
-    guard !overflow else { return nil }
-    return ParavirtualUTCSeed(
-      counter: snapshot.counter, systemTime: snapshot.systemTime, utc: utc,
-      machineStable: snapshot.machineStable)
+    return ParavirtualUTCSeed(wallClock: wallClock, snapshot: snapshot)
   }
 }

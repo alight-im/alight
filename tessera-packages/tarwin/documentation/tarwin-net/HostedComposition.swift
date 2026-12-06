@@ -68,7 +68,7 @@ enum TarwinNetHostedGuide {
         DocText("Remaining hosted gaps").docHeading(1).tocID("remaining-hosted-gaps")
 
         DocText(#"""
-        The principal gaps are composition integration rather than host socket mechanics. The hosted kernel context still needs complete application and background attribution, raw and VPN entitlement mapping, endpoint ring-backend registration and a production network-service routing layer. Zero-copy transmission is unavailable while the hosted context cannot pin transmit memory. Receive buffers are posted per operation rather than registered in advance as a stack-owned ring. These gaps belong to the same memory and ownership migration as the native kernel profile: they are not reasons to weaken policy or invent external connectivity.
+        The principal gaps are composition integration rather than host socket mechanics. The BSD broker now carries application identity and the creating thread's immutable Background attribution through stream, listener, datagram and accepted-child endpoints, matching the native worker's ownership facts at its own boundary. The hosted kernel context still must supply complete application and Background attribution to native endpoint calls, and the stack still needs raw and VPN entitlement mapping, endpoint ring-backend registration and a production network-service routing/QoS layer. Zero-copy transmission is unavailable while the hosted context cannot pin transmit memory. Receive buffers are posted per operation rather than registered in advance as a stack-owned ring. These gaps belong to the same memory and ownership migration as the native kernel profile: they are not reasons to weaken policy or invent external connectivity.
         """#)
     }
 }

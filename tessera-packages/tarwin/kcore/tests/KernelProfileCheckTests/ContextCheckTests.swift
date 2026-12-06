@@ -168,6 +168,89 @@ private func parameterApplicationModule(noEscape: Bool) -> String {
   #expect(check(parameterApplicationModule(noEscape: true)).isEmpty)
 }
 
+@Test func parameterIdentitySurvivesOnlyRepresentationConversions() {
+  let sil = """
+    sil_stage raw
+
+    // convertedDeclared(_:), loc "p.swift":2:6, scope 1
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M17convertedDeclaredyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = convert_function %0 to $@noescape @callee_guaranteed () -> (), loc "p.swift":3:3, scope 1
+      %2 = apply %1() : $@noescape @callee_guaranteed () -> (), loc "p.swift":3:3, scope 1
+      %3 = tuple (), loc "p.swift":4:1, scope 1
+      return %3, loc "p.swift":4:1, scope 1
+    } // end sil function '$s1M17convertedDeclaredyyyXEF'
+
+    // convertedEscaping(_:), loc "p.swift":6:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M17convertedEscapingyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = convert_escape_to_noescape [not_guaranteed] %0 to $@noescape @callee_guaranteed () -> (), loc "p.swift":7:3, scope 2
+      %2 = apply %1() : $@noescape @callee_guaranteed () -> (), loc "p.swift":7:3, scope 2
+      %3 = tuple (), loc "p.swift":8:1, scope 2
+      return %3, loc "p.swift":8:1, scope 2
+    } // end sil function '$s1M17convertedEscapingyyyXEF'
+
+    // partialDeclared(_:), loc "p.swift":10:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M15partialDeclaredyyyXE_SitF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed (Int) -> (), Int) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed (Int) -> (), %1 : $Int):
+      %2 = partial_apply [on_stack] %0(%1) : $@noescape @callee_guaranteed (Int) -> (), loc "p.swift":11:8, scope 3
+      %3 = apply %2() : $@noescape @callee_guaranteed () -> (), loc "p.swift":12:3, scope 3
+      %4 = tuple (), loc "p.swift":13:1, scope 3
+      return %4, loc "p.swift":13:1, scope 3
+    } // end sil function '$s1M15partialDeclaredyyyXE_SitF'
+    """
+  #expect(
+    check(sil) == [
+      "p.swift:7:3: error: TARWIN-K0001: 'convertedEscaping(_:)' runs in @AnyContext but calls a function value whose context is not declared",
+      "p.swift:12:3: error: TARWIN-K0001: 'partialDeclared(_:)' runs in @AnyContext but calls a function value whose context is not declared",
+    ])
+}
+
+@Test func indirectAnyContextConsumerStillChecksTheClosureItReceives() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "i.swift":1:6, scope 1
+    sil hidden [ossa] @$s1M6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "i.swift":1:16, scope 1
+      return %0, loc "i.swift":1:16, scope 1
+    } // end sil function '$s1M6sleepsyyF'
+
+    // consume(_:), loc "i.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "i.swift":4:3, scope 2
+      %2 = tuple (), loc "i.swift":5:1, scope 2
+      return %2, loc "i.swift":5:1, scope 2
+    } // end sil function '$s1M7consumeyyyXEF'
+
+    // caller(), loc "i.swift":7:6, scope 3
+    sil hidden [ossa] @$s1M6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "i.swift":8:8, scope 3
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "i.swift":8:8, scope 3
+      %2 = function_ref @$s1M6calleryyFyyXEfU_ : $@convention(thin) () -> (), loc "i.swift":9:12, scope 3
+      %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "i.swift":9:12, scope 3
+      %4 = apply %1(%3) : $@callee_guaranteed (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "i.swift":9:3, scope 3
+      %5 = tuple (), loc "i.swift":10:1, scope 3
+      return %5, loc "i.swift":10:1, scope 3
+    } // end sil function '$s1M6calleryyF'
+
+    // closure #1 in caller(), loc "i.swift":9:12, scope 4
+    sil private [ossa] @$s1M6calleryyFyyXEfU_ : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M6sleepsyyF : $@convention(thin) () -> (), loc "i.swift":9:14, scope 4
+      %1 = apply %0() : $@convention(thin) () -> (), loc "i.swift":9:14, scope 4
+      return %1, loc "i.swift":9:23, scope 4
+    } // end sil function '$s1M6calleryyFyyXEfU_'
+    """
+  #expect(
+    check(sil) == [
+      "i.swift:9:14: error: TARWIN-K0001: 'closure #1 in caller()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
 @Test func bodyLessSwiftModulesAreNotTheCoreLibrary() {
   let sil = """
     sil_stage raw

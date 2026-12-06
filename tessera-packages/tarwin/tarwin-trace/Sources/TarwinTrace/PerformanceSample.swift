@@ -95,6 +95,19 @@ func sampleLittleEndian(_ get: (UInt64) -> UInt8, _ at: UInt64, _ bytes: UInt64)
   return value
 }
 
+/// The exact byte length of a sample record with these chain counts, or nil
+/// when the counts cannot belong to a canonical record. Transport readers use
+/// this one calculation before copying a variable-length shared-memory record;
+/// keeping it beside the parser prevents a reader from accepting a padding or
+/// truncation shape the writer could not produce.
+public func performanceSampleRecordBytes(frameCount: UInt64, shadowCount: UInt64) -> UInt64? {
+  guard frameCount <= PerformanceSampleLayout.callersPerChain,
+    shadowCount <= PerformanceSampleLayout.callersPerChain,
+    frameCount + shadowCount != 0
+  else { return nil }
+  return PerformanceSampleLayout.headerBytes + (frameCount + shadowCount) * 8
+}
+
 /// Validate one complete performance-sample record. A record is canonical only
 /// when its version, backend, reserved bytes, counts, exact length, nonzero
 /// target and every nonzero PC agree. The service performs this validation
@@ -112,14 +125,9 @@ public func parsePerformanceSample(
   guard let backend = PerformanceSampleBackend(rawValue: get(1)) else { return nil }
   let frameCount = sampleLittleEndian(get, 4, 2)
   let shadowCount = sampleLittleEndian(get, 6, 2)
-  if frameCount > PerformanceSampleLayout.callersPerChain
-    || shadowCount > PerformanceSampleLayout.callersPerChain
-    || frameCount + shadowCount == 0
-  {
-    return nil
-  }
-  let expected = PerformanceSampleLayout.headerBytes + (frameCount + shadowCount) * 8
-  if length != expected { return nil }
+  guard let expected = performanceSampleRecordBytes(
+    frameCount: frameCount, shadowCount: shadowCount), length == expected
+  else { return nil }
   let target = sampleLittleEndian(get, 16, 8)
   if target == 0 { return nil }
   var index: UInt64 = 0

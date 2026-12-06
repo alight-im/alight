@@ -122,7 +122,13 @@ Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whol
 When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal marks every live operation DeviceLost and `releaseTerminal` drains those terminal operations in order at the public ABI.
 
 `kernel-ports` (`TarwinBlockKernel`) is the kernel-side completion-port
-adapter. Its `BlockKernelPorts` resolves only open PORT KOIDs for new
+adapter. Its `BlockKernelRingPair` binds one hardware queue number to the
+A.4 request/completion endpoints constructed from one ring mapping and
+provides bounded publication and completion drains. A malformed, stale or
+duplicate driver completion is consumed once but retires nothing, so it
+cannot become permanent backpressure or scheduler truth; the drain's cost
+is the records transferred rather than a scan of live slots or other queues.
+Its `BlockKernelPorts` resolves only open PORT KOIDs for new
 reservations, retains the exact port object so outstanding work can finish
 or cancel against that object after close, revisits it under the real port lock
 and forwards ring events to the native port machine. Its integration tests

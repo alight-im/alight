@@ -201,8 +201,12 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
   if ref.target == .physical {
     lines.append(
       [
-        "reference-isa", ref.arch, referenceISATarget(ref.arch), "reference-isa-features",
+        "reference-isa", ref.arch, referenceISATarget(ref.arch), "reference-isa-features", "v2",
+        "logical-cpus-required",
       ].joined(separator: "\t"))
+    lines.append(
+      "reference-isa-cpus\tlogical-cpus\tdecimal-positive\tmaximum\t"
+        + String(referenceMaximumLogicalCPUs))
     lines.append(
       [
         "reference-evidence", "tarwin-reference-evidence", "v1",
@@ -220,7 +224,8 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       lines.append(["reference-isa-backend", backend].joined(separator: "\t"))
     }
     for feature in referenceISAFeatures(arch: ref.arch, backend: ref.backend) {
-      lines.append(["reference-isa-feature", feature, "present"].joined(separator: "\t"))
+      lines.append(
+        ["reference-isa-feature", feature, "present", "all-cores"].joined(separator: "\t"))
     }
     for budget in budgets(ref.battery) {
       lines.append(

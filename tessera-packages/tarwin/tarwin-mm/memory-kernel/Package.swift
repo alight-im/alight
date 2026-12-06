@@ -34,6 +34,7 @@ let package = Package(
         .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
         .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
         .product(name: "TarwinMMVirt", package: "TarwinMMVirt"),
+        .product(name: "TarwinMMVirtReclaim", package: "TarwinMMVirt"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),

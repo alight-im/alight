@@ -127,7 +127,8 @@ private func writeSeries(
 @Test func performanceEvidenceCannotClaimCompleteRawEvidenceWithNoRawBytes() throws {
   let (root, ref, budget, collection) = try performanceFixture(key: "switch")
   defer { try? FileManager.default.removeItem(at: root) }
-  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  try writeSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
   let log = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
     .appendingPathComponent("tarwin-1.log")
@@ -154,11 +155,66 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 }
 
+@Test func performanceExecutionIdentityMustBePresentWellFormedAndV2() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "switch")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, execution: "execution with spaces")
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection)
+  let log = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
+    .appendingPathComponent("tarwin-2.log")
+  let text = try String(contentsOf: log, encoding: .utf8)
+  try text.replacingOccurrences(
+    of: "tarwin-performance-health\tv2", with: "tarwin-performance-health\tv1"
+  ).write(to: log, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+
+  let reordered = text.replacingOccurrences(
+    of: "trial\t2\nexecution\texecution-tarwin-2",
+    with: "execution\texecution-tarwin-2\ntrial\t2")
+  try reordered.write(to: log, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+}
+
+@Test func performanceTrialsCannotReuseOneExecutionIdentity() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "switch")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, execution: "execution-tarwin-1")
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "linux", trial: 5, value: 100,
+    collection: collection, execution: "execution-tarwin-1")
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
 @Test func physicalDefinitionsSealPerformanceMethodVocabulary() throws {
   let ref = try #require(reference("physical\taarch64\tboard\tt\tl\tyes\tno\tno"))
   let text = requiredDefinitions(ref, run: UUID())
   let rows = text.components(separatedBy: "\n").filter { $0.hasPrefix("performance-evidence\t") }
   #expect(rows.count == budgets(true).count)
+  #expect(rows.allSatisfy { $0.contains("tarwin-performance-health\tv2\t") })
+  #expect(rows.allSatisfy { $0.contains("unique-execution-required") })
   let interactive = try #require(rows.first { $0.contains("interactive.wake-p99-us") })
   #expect(interactive.contains("p99-under-load"))
   #expect(interactive.contains("minimum-samples-100"))

@@ -4,123 +4,172 @@ import DocKit
 ///
 /// Converted from `tessera-packages/tarwin/packaging/README.md`. The markdown original remains
 /// canonical until the DocKit pipeline renders this tree end-to-end;
-/// do not delete it yet.
-@DocPage(title: "Tarwin release packaging validation", path: "tarwin/release-packaging")
+/// do not delete it yet. The conversion preserves the source prose, tables, links and command
+/// blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and
+/// represents the first markdown heading by the page title. No source statement is intentionally
+/// summarised or dropped.
+@DocPage(title: "packaging", path: "tarwin/release-packaging")
 enum ReleasePackaging {
     static let content: [DocNode] = DocContentBuilder.build {
-        DocText(#"""
+        DocMarkdown(#"""
         Release packaging validation for Tarwin trains.
-        """#)
 
-        DocText(#"""
-        `tarwin-train-publish` writes the objects a device downloads, but publication and installation are separate trust boundaries. This package is the independent check release automation runs before a directory is served or copied to carried media. It validates the complete layout rather than sampling it:
-        """#)
+        `tarwin-train-publish` writes the objects a device downloads, but publication
+        and installation are separate trust boundaries. This package is the independent
+        check release automation runs before a directory is served or copied to carried
+        media. It validates the complete layout rather than sampling it:
 
-        DocText(#"""
-        - `BOOT-A.TIR`, `BOOT-A.SIG`, `BOOT-B.TIR` and `BOOT-B.SIG` authenticate as a device authenticates them, against caller-supplied enrolled roots and the caller's boot-driver inventory.
-        """#)
-
-        DocText(#"""
+        - `BOOT-A.TIR`, `BOOT-A.SIG`, `BOOT-B.TIR` and `BOOT-B.SIG` authenticate as a
+          device authenticates them, against caller-supplied enrolled roots and the
+          caller's boot-driver inventory.
         - Each kernel image carries its own signature by the boot set's signer.
-        """#)
-
-        DocText(#"""
-        - Each boot-set archive verifies as a complete native-image artifact: the kernel, early executables, LibTessera and every policy-selected driver are well-formed Tessera-profile images of the roles the boot-set inventory assigns them, and slots A and B carry the same kernel architecture.
-        """#)
-
-        DocText(#"""
-        - Every `TRAIN-A.MAN`/`TRAIN-B.MAN` is exactly one signed manifest, its signature fits the update transport's capacity, and the manifest names the boot-set archive and detached signature beside it by size and SHA-256.
-        """#)
-
-        DocText(#"""
-        - The manifests, authenticated boot-set claims, kernel digest, security version and target system root agree across both slots and every edition.
-        """#)
-
-        DocText(#"""
-        - Each `IMAGE-A.TDL` and `IMAGE-B.TDL` pair is byte-identical, has exactly the size and SHA-256 its manifests name, is a well-formed system delta stream, and carries the target head record whose SHA-256 is the target root.
-        """#)
-
-        DocText(#"""
-        - Every `FROM-<base root>` edition directory names the base root of the manifests it contains. Root editions are whole images from the empty volume.
-        """#)
-
-        DocText(#"""
+        - Each boot-set archive verifies as a complete native-image artifact: the
+          kernel, early executables, LibTessera and every policy-selected driver are
+          well-formed Tessera-profile images of the roles the boot-set inventory
+          assigns them, and slots A and B carry the same kernel architecture.
+        - Every `TRAIN-A.MAN`/`TRAIN-B.MAN` is exactly one signed manifest, its
+          signature fits the update transport's capacity, and the manifest names the
+          boot-set archive and detached signature beside it by size and SHA-256.
+        - The manifests, authenticated boot-set claims, kernel digest, security
+          version and target system root agree across both slots and every edition.
+        - Each `IMAGE-A.TDL` and `IMAGE-B.TDL` pair is byte-identical, has exactly the
+          size and SHA-256 its manifests name, is a well-formed system delta stream,
+          and carries the target head record whose SHA-256 is the target root.
+        - Every `FROM-<base root>` edition directory names the base root of the
+          manifests it contains. Root editions are whole images from the empty volume.
         - Incomplete `*.partial` publication objects are rejected.
-        """#)
+        - The publication namespace is exact: every entry is one of the train objects
+          the layout names or a well-formed `FROM-<base root>` edition directory, every
+          object is a regular file rather than a link or special file, and foreign or
+          nested publication entries are rejected before authentication.
 
-        DocText(#"""
-        - The publication namespace is exact: every entry is one of the train objects the layout names or a well-formed `FROM-<base root>` edition directory, every object is a regular file rather than a link or special file, and foreign or nested publication entries are rejected before authentication.
-        """#)
-
-        DocText(#"""
-        Validation reads each image object in one streaming pass and rereads only small metadata sectors; it does not hold a system image in memory. `LargePublicationBenchmarkTests` validates a multi-megabyte pair and prints throughput, so release CI has an operation-level performance signal.
+        Validation reads each image object in one streaming pass and rereads only small
+        metadata sectors; it does not hold a system image in memory.
+        `LargePublicationBenchmarkTests` validates a multi-megabyte pair and prints
+        throughput, so release CI has an operation-level performance signal.
         """#)
 
         DocText("Command").docHeading(1).tocID("command")
 
-        DocCode(#"""
+        DocMarkdown(#"""
+        ```
         tarwin-package-check --publication <directory> \
           --release-root <root certificate DER> \
           --boot-driver <archive member path> [--boot-driver <path>...] \
           [--platform-root <root certificate DER>] [--trust certified|standard] \
           [--revocations <revocation member>] [--now <unix seconds>] \
           [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        At least one enrolled root and one boot-driver member are required. The boot drivers are installation policy in load order, exactly as `tarboot` requires. When `--revocations` is absent the check uses an empty revocation list of the train being validated; supplying the train's signed revocation member is the production configuration. `standard` admits user-platform train signers in addition to Tessera release signers; `certified` admits only release signers.
-        """#)
+        At least one enrolled root and one boot-driver member are required. The boot
+        drivers are installation policy in load order, exactly as `tarboot` requires.
+        When `--revocations` is absent the check uses an empty revocation list of the
+        train being validated; supplying the train's signed revocation member is the
+        production configuration. `standard` admits user-platform train signers in
+        addition to Tessera release signers; `certified` admits only release signers.
 
-        DocText(#"""
-        The command exits nonzero and names the first contract violation. On success it prints the train, target system root, security version and validated edition count.
+        The command exits nonzero and names the first contract violation. On success it
+        prints the train, target system root, security version and validated edition
+        count.
         """#)
 
         DocText("Train package archives").docHeading(1).tocID("train-package-archives")
 
-        DocText(#"""
-        `tarwin-package-pack` produces the single-file artifact release automation ships: one canonical archive of the validated publication directory.
-        """#)
+        DocMarkdown(#"""
+        `tarwin-package-pack` produces the single-file artifact release automation
+        ships: one canonical archive of the validated publication directory.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack pack --publication <directory> --output <archive>
         tarwin-package-pack verify --package <archive>
         tarwin-package-pack contents --package <archive>
         tarwin-package-pack extract --package <archive> --directory <directory>
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The format (`TPK1`, documented at the top of `TrainPackageArchive.swift`) is reproducible: the same publication bytes pack to the same archive bytes on every host and every run. Entries are ordered by path bytes and no timestamps, permissions or host paths enter the output. New archives use format version 2: each distinct object size/SHA-256 identity is stored once in the order its first record appears, and later records of byte-identical objects alias that extent. A train's `IMAGE-A.TDL` and `IMAGE-B.TDL` are byte-identical by the publication contract, as are their delta-edition counterparts, so the transport archive does not carry every system image twice; extraction still writes both slot objects independently. Archives produced before this contract, format version 1 with one concatenated object per record, remain readable and are checked by the same digest rules. The header carries the train version, security version and target system root decoded from the publication's root manifest, so the artifact is self-describing without trusting its filename. A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest; release metadata names the artifact by it and reproduction is checked against it. Object paths are portable relative names with no dot components or host separators, so extraction can never write outside its target directory; extraction refuses a directory that already exists. Publication and mirror trees are enumerated component by component rather than through a host path spelling: a nested directory always receives the archive's `/` separator on every host, while a literal backslash in a POSIX filename remains part of that one filename and is rejected or reported foreign instead of becoming a false directory boundary.
-        """#)
+        The format (`TPK1`, documented at the top of `TrainPackageArchive.swift`) is
+        reproducible: the same publication bytes pack to the same archive bytes on
+        every host and every run. Entries are ordered by path bytes and no
+        timestamps, permissions or host paths enter the output. New archives use
+        format version 2: each distinct object size/SHA-256 identity is stored once
+        in the order its first record appears, and later records of byte-identical
+        objects alias that extent. A train's `IMAGE-A.TDL` and `IMAGE-B.TDL` are
+        byte-identical by the publication contract, as are their delta-edition
+        counterparts, so the transport archive does not carry every system image
+        twice; extraction still writes both slot objects independently. Archives
+        produced before this contract, format version 1 with one concatenated object
+        per record, remain readable and are checked by the same digest rules. The
+        header carries the train version, security version and target system root
+        decoded from the publication's root manifest, so the artifact is
+        self-describing without trusting its filename. A 32-byte SHA-256 trailer
+        over every preceding byte is the artifact's digest; release metadata names
+        the artifact by it and reproduction is checked against it. Object paths are
+        portable relative names with no dot components or host separators, so
+        extraction can never write outside its target directory; extraction refuses
+        a directory that already exists. Publication and mirror trees are enumerated
+        component by component rather than through a host path spelling: a nested
+        directory always receives the archive's `/` separator on every host, while a
+        literal backslash in a POSIX filename remains part of that one filename and
+        is rejected or reported foreign instead of becoming a false directory
+        boundary.
 
-        DocText(#"""
-        Packing hashes each publication object once and copies each distinct object identity once in streaming passes. The copy pass independently hashes the bytes reaching the artifact and abandons it when a stored publication object changes between those passes, so the index never names bytes other than the ones the package carries. Verification checks the trailer and every stored object extent's digest in one sequential pass over the archive's bytes without holding an image in memory; aliased records share that digest proof because the index binds them to the same size and SHA-256 identity. `pack` refuses incomplete `*.partial` objects, non-regular publication entries and directories whose `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and extraction outputs must not already exist: output bytes are written under a temporary sibling and moved into place only when complete, with file artifacts synchronized before that rename, so failure never replaces or exposes a partial artifact.
+        Packing hashes each publication object once and copies each distinct object
+        identity once in streaming passes. The copy pass independently hashes the
+        bytes reaching the artifact and abandons it when a stored publication object
+        changes between those passes, so the index never names bytes other than the
+        ones the package carries. Verification checks the trailer and every stored
+        object extent's digest in one sequential pass over the archive's bytes
+        without holding an image in memory; aliased records share that digest proof
+        because the index binds them to the same size and SHA-256 identity. `pack`
+        refuses incomplete
+        `*.partial` objects, non-regular publication entries and directories whose
+        `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and
+        extraction outputs must not already exist: output bytes are written under a
+        temporary sibling and moved into place only when complete, with file
+        artifacts synchronized before that rename, so failure never replaces or
+        exposes a partial artifact.
         """#)
 
         DocText("End-to-end archive authentication").docHeading(1).tocID("end-to-end-archive-authentication")
 
-        DocText(#"""
-        `verify` proves an archive's bytes are the bytes its index names and `tarwin-package-check` proves a publication directory authenticates under installation trust, but neither alone is the release gate: a mirror ships the archive, so the question is whether the artifact itself, unpacked, is a train a device may install. `tarwin-package-pack validate` closes that loop.
-        """#)
+        DocMarkdown(#"""
+        `verify` proves an archive's bytes are the bytes its index names and
+        `tarwin-package-check` proves a publication directory authenticates under
+        installation trust, but neither alone is the release gate: a mirror ships
+        the archive, so the question is whether the artifact itself, unpacked, is a
+        train a device may install. `tarwin-package-pack validate` closes that loop.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack validate --package <archive> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Extraction itself verifies the archive end to end before one object is written - a tampered object never reaches authentication - so the single pass into a private temporary directory (removed on every path) is all the archive I/O the gate needs, and the extraction is validated exactly as `tarwin-package-check` validates a served publication, with the same trust options. Finally the archive's self-describing header is cross-checked against what the signed manifests inside it claim, so an artifact that misdescribes its train is rejected. Because the archive format carries objects without authenticating the layout, an incomplete publication still packs; this validation is the gate that keeps such an artifact from distribution.
+        Extraction itself verifies the archive end to end before one object is
+        written - a tampered object never reaches authentication - so the single
+        pass into a private temporary directory (removed on every path) is all the
+        archive I/O the gate needs, and the extraction is validated
+        exactly as `tarwin-package-check` validates a served publication, with the
+        same trust options. Finally the archive's self-describing header is
+        cross-checked against what the signed manifests inside it claim, so an
+        artifact that misdescribes its train is rejected. Because the archive
+        format carries objects without authenticating the layout, an incomplete
+        publication still packs; this validation is the gate that keeps such an
+        artifact from distribution.
         """#)
 
         DocText("Carried-media layout").docHeading(1).tocID("carried-media-layout")
 
-        DocText(#"""
-        Recovery does not read the package archive: it reads the ten whole-image objects of slots A and B from `EFI/TARWIN/TRAIN` on FAT media, under their 8.3 names (`TRAIN-A.MAN`, `TRAIN-A.SIG`, `BOOT-A.TIR`, `BOOT-A.SIG` and `IMAGE-A.TDL`, then the same five for B). `tarwin-package-pack media` turns an authenticated archive into that install layout as an ordinary directory tree a macOS release host can copy onto FAT media with the system tools.
-        """#)
+        DocMarkdown(#"""
+        Recovery does not read the package archive: it reads the ten whole-image
+        objects of slots A and B from `EFI/TARWIN/TRAIN` on FAT media, under their
+        8.3 names (`TRAIN-A.MAN`, `TRAIN-A.SIG`, `BOOT-A.TIR`, `BOOT-A.SIG` and
+        `IMAGE-A.TDL`, then the same five for B). `tarwin-package-pack media` turns
+        an authenticated archive into that install layout as an ordinary directory
+        tree a macOS release host can copy onto FAT media with the system tools.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack media --package <archive> --output <media-root> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -131,19 +180,41 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The archive authenticates end to end before one output byte is staged. The output root must not exist; objects are written under a temporary sibling and the tree moves into place only when all ten objects are complete, so a failed staging never appears as a partial media root. `mediacheck` validates the archive again and compares every carried object byte for byte against its authenticated contents. Foreign entries in the train directory reject the medium, except `.DS_Store` and `._*` metadata names macOS itself adds when FAT media are browsed or copied; recovery never interprets those names. Delta editions stay in the archive and metadata: carried recovery media use only whole images, as the update transport contract requires. Every carried object must fit FAT's file-size limit (below 4 GiB); a train whose whole image is larger remains publishable over HTTP but is refused for carried media rather than producing a layout FAT cannot represent.
+        The archive authenticates end to end before one output byte is staged. The
+        output root must not exist; objects are written under a temporary sibling
+        and the tree moves into place only when all ten objects are complete, so a
+        failed staging never appears as a partial media root. `mediacheck` validates
+        the archive again and compares every carried object byte for byte against
+        its authenticated contents. Foreign entries in the train directory reject
+        the medium, except `.DS_Store` and `._*` metadata names macOS itself adds
+        when FAT media are browsed or copied; recovery never interprets those names.
+        Delta editions stay in the archive and metadata: carried recovery media use
+        only whole images, as the update transport contract requires. Every carried
+        object must fit FAT's file-size limit (below 4 GiB); a train whose whole
+        image is larger remains publishable over HTTP but is refused for carried
+        media rather than producing a layout FAT cannot represent.
         """#)
 
         DocText("Bootable recovery media").docHeading(1).tocID("bootable-recovery-media")
 
-        DocText(#"""
-        The train payload alone is not bootable recovery media. tarboot also opens `EFI/TARWIN/BOOT-RECOVERY.TIR` and `EFI/TARWIN/BOOT-RECOVERY.SIG` on the recovery volume; those are a separately signed recovery boot set, not objects copied from the A/B train. `bootmedia` authenticates that supplied pair under the same enrolled roots, revocation state, trust policy, driver inventory and security floor as the train package, requires the kernel image's own signature to verify under the same signer class as the boot-set archive, admits the pair only when its signed boot configuration selects the recovery path (slot 2), verifies the recovery pair's complete native-image artifact contract and requires its kernel architecture to be the train's, and then stages it beside the authenticated whole-image train. `bootmediacheck` performs the same authentication and checks the complete medium byte for byte.
-        """#)
+        DocMarkdown(#"""
+        The train payload alone is not bootable recovery media. tarboot also opens
+        `EFI/TARWIN/BOOT-RECOVERY.TIR` and `EFI/TARWIN/BOOT-RECOVERY.SIG` on the
+        recovery volume; those are a separately signed recovery boot set, not objects
+        copied from the A/B train. `bootmedia` authenticates that supplied pair under
+        the same enrolled roots, revocation state, trust policy, driver inventory and
+        security floor as the train package, requires the kernel image's own
+        signature to verify under the same signer class as the boot-set archive,
+        admits the pair only when its signed boot configuration selects the recovery
+        path (slot 2), verifies the recovery pair's complete native-image artifact
+        contract and requires its kernel architecture to be the train's, and then
+        stages it beside the authenticated whole-image train. `bootmediacheck`
+        performs the same authentication and checks the complete medium byte for
+        byte.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack bootmedia --package <archive> --output <media-root> \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
@@ -156,19 +227,31 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        `bootmediacheck` accepts only the exact Tarwin namespace recovery uses: `BOOT-RECOVERY.TIR`, `BOOT-RECOVERY.SIG` and the `TRAIN` directory under `EFI/TARWIN`, with the same macOS metadata tolerance as the train directory. Other objects, a recovery pair that differs by one byte, a non-recovery boot set, or an output root that already exists all fail closed. Staging remains atomic: cryptographic authentication completes before output bytes are copied and the finished directory moves into place only after every object is complete.
+        `bootmediacheck` accepts only the exact Tarwin namespace recovery uses:
+        `BOOT-RECOVERY.TIR`, `BOOT-RECOVERY.SIG` and the `TRAIN` directory under
+        `EFI/TARWIN`, with the same macOS metadata tolerance as the train directory.
+        Other objects, a recovery pair that differs by one byte, a non-recovery boot
+        set, or an output root that already exists all fail closed. Staging remains
+        atomic: cryptographic authentication completes before output bytes are copied
+        and the finished directory moves into place only after every object is
+        complete.
         """#)
 
         DocText("Bootable recovery volume images").docHeading(1).tocID("bootable-recovery-volume-images")
 
-        DocText(#"""
-        `bootimage` turns the same authenticated inputs into the release artifact a host can write directly to recovery media: one raw whole-disk FAT volume image, formatted natively by the package. No host formatting tool, partition tool, timestamps or machine-specific serial numbers enter the artifact. The image is FAT16 when that geometry carries the authenticated objects and FAT32 when it does not; in both cases the type is the one the FAT cluster-count rule states. EFI firmware reads the volume from sector zero, which is the whole-disk recovery layout tarboot's UEFI media uses.
-        """#)
+        DocMarkdown(#"""
+        `bootimage` turns the same authenticated inputs into the release artifact a
+        host can write directly to recovery media: one raw whole-disk FAT volume
+        image, formatted natively by the package. No host formatting tool, partition
+        tool, timestamps or machine-specific serial numbers enter the artifact. The
+        image is FAT16 when that geometry carries the authenticated objects and FAT32
+        when it does not; in both cases the type is the one the FAT cluster-count rule
+        states. EFI firmware reads the volume from sector zero, which is the
+        whole-disk recovery layout tarboot's UEFI media uses.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack bootimage --package <archive> --output <volume-image> \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
@@ -181,19 +264,33 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The package and recovery boot set authenticate before the output file is created. The image is formatted and populated under a temporary sibling name, synchronized through the FAT implementation's own clean-volume ordering, and moved into place only when complete. Because allocation order, timestamps, volume serial, file order and geometry are fixed by the authenticated input, packing the same release on any host produces the same image bytes. `bootimagecheck` authenticates the inputs again, validates the image's whole FAT structure with Tarwin's read-only implementation, requires exactly the recovery namespace and compares every object byte for byte. Foreign files, a dirty or malformed volume, a changed object and an existing output path all fail closed.
+        The package and recovery boot set authenticate before the output file is
+        created. The image is formatted and populated under a temporary sibling name,
+        synchronized through the FAT implementation's own clean-volume ordering, and
+        moved into place only when complete. Because allocation order, timestamps,
+        volume serial, file order and geometry are fixed by the authenticated input,
+        packing the same release on any host produces the same image bytes.
+        `bootimagecheck` authenticates the inputs again, validates the image's whole
+        FAT structure with Tarwin's read-only implementation, requires exactly the
+        recovery namespace and compares every object byte for byte. Foreign files,
+        a dirty or malformed volume, a changed object and an existing output path all
+        fail closed.
         """#)
 
         DocText("Partitioned physical recovery disk images").docHeading(1).tocID("partitioned-physical-recovery-disk-images")
 
-        DocText(#"""
-        `bootimage` is the bare whole-disk FAT volume tarboot's QEMU recovery media uses. Physical removable media are normally partitioned: firmware discovers the recovery volume as an EFI system partition through the disk's partition table. `bootdisk` produces that physical-media artifact without a host partitioning or formatting tool: one deterministic protective-MBR/GPT disk image containing exactly one EFI System Partition, with the authenticated recovery volume formatted inside it.
-        """#)
+        DocMarkdown(#"""
+        `bootimage` is the bare whole-disk FAT volume tarboot's QEMU recovery media
+        uses. Physical removable media are normally partitioned: firmware discovers
+        the recovery volume as an EFI system partition through the disk's partition
+        table. `bootdisk` produces that physical-media artifact without a host
+        partitioning or formatting tool: one deterministic protective-MBR/GPT disk
+        image containing exactly one EFI System Partition, with the authenticated
+        recovery volume formatted inside it.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack bootdisk --package <archive> --output <disk-image> \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
@@ -206,47 +303,45 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The disk uses 512-byte GPT logical sectors, a protective MBR, primary and backup GPTs and one partition beginning on a 1 MiB boundary. The partition is exactly the deterministic FAT volume's size and is the disk's only defined partition; bytes between the primary GPT and that partition are zero. Disk and partition identifiers are derived from the authenticated target system root rather than random or host state, so packing one release on any host produces the same image bytes while different system contents do not share a disk identity. As with the bare image, authentication completes before the staging file is created, the inner volume is synchronized before the GPTs are written, and the finished image moves into place only after the complete disk is synchronized.
-        """#)
+        The disk uses 512-byte GPT logical sectors, a protective MBR, primary and
+        backup GPTs and one partition beginning on a 1 MiB boundary. The partition is
+        exactly the deterministic FAT volume's size and is the disk's only defined
+        partition; bytes between the primary GPT and that partition are zero. Disk
+        and partition identifiers are derived from the authenticated target system
+        root rather than random or host state, so packing one release on any host
+        produces the same image bytes while different system contents do not share a
+        disk identity. As with the bare image, authentication completes before the
+        staging file is created, the inner volume is synchronized before the GPTs
+        are written, and the finished image moves into place only after the complete
+        disk is synchronized.
 
-        DocText(#"""
-        `bootdiskcheck` authenticates the inputs again, requires the exact disk size, protective MBR, primary and backup headers and entry arrays, rejects nonzero padding or foreign partition-table bytes, validates the inner FAT structure and compares every recovery object byte for byte. A valid but non-canonical partition table is therefore not the release artifact, and foreign boot code or an extra partition cannot hide in a passing image.
+        `bootdiskcheck` authenticates the inputs again, requires the exact disk size,
+        protective MBR, primary and backup headers and entry arrays, rejects nonzero
+        padding or foreign partition-table bytes, validates the inner FAT structure
+        and compares every recovery object byte for byte. A valid but non-canonical
+        partition table is therefore not the release artifact, and foreign boot code
+        or an extra partition cannot hide in a passing image.
         """#)
 
         DocText("Complete release layouts").docHeading(1).tocID("complete-release-layouts")
 
-        DocText(#"""
-        `release` turns one authenticated train package and one authenticated recovery boot-set pair into the self-contained directory release automation ships:
-        """#)
+        DocMarkdown(#"""
+        `release` turns one authenticated train package and one authenticated recovery
+        boot-set pair into the self-contained directory release automation ships:
 
-        DocText(#"""
         - `train.tpk`, the canonical TPK1 package archive;
-        """#)
-
-        DocText(#"""
         - `train.trm`, the canonical TRM1 release metadata reproduced from it;
-        """#)
-
-        DocText(#"""
         - `recovery.img`, the deterministic bootable FAT recovery volume image;
-        """#)
+        - `recovery-disk.img`, the deterministic GPT-partitioned physical recovery
+          disk image carrying that same volume as its EFI System Partition;
+        - `recovery.tir` and `recovery.sig`, the exact authenticated recovery boot-set
+          pair inside those images; and
+        - `release.trl`, a canonical TRL1 inventory binding the train and security
+          version plus the size and whole-object SHA-256 of the six artifacts.
 
-        DocText(#"""
-        - `recovery-disk.img`, the deterministic GPT-partitioned physical recovery disk image carrying that same volume as its EFI System Partition;
-        """#)
-
-        DocText(#"""
-        - `recovery.tir` and `recovery.sig`, the exact authenticated recovery boot-set pair inside those images; and
-        """#)
-
-        DocText(#"""
-        - `release.trl`, a canonical TRL1 inventory binding the train and security version plus the size and whole-object SHA-256 of the six artifacts.
-        """#)
-
-        DocCode(#"""
+        ```
         tarwin-package-pack release --package <archive> --output <release-directory> \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
@@ -258,23 +353,58 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The package artifact is repacked from the authenticated extraction rather than reopening the input path after validation; because each supported TPK1 format version is canonical those are the same bytes without a time-of-check/time-of-use gap. Packages newly packed by this tooling use format version 2; release staging preserves whichever supported canonical version its input carries, and exact validation reproduces that same version so a historical format-version-1 release remains checkable rather than being rejected merely for predating shared extents. The recovery boot-set pair is copied from the bytes that authenticated, not reread from their input paths. All output is written below a temporary sibling and moved into place only after every artifact and the inventory are complete. A TRL1 inventory (format version 2) is small and canonical (its format is documented at the top of `TrainReleaseLayout.swift`); its own trailing SHA-256 makes a tampered inventory self-evident, while its whole-object digests bind the larger artifacts before validation.
-        """#)
+        The package artifact is repacked from the authenticated extraction rather than
+        reopening the input path after validation; because each supported TPK1 format
+        version is canonical those are the same bytes without a
+        time-of-check/time-of-use gap. Packages newly packed by this tooling use
+        format version 2; release staging preserves whichever supported canonical
+        version its input carries, and exact validation reproduces that same version
+        so a historical format-version-1 release remains checkable rather than being
+        rejected merely for predating shared extents. The recovery boot-set
+        pair is copied from the bytes that authenticated, not reread from their input
+        paths. All output is written below a temporary sibling and moved into place
+        only after every artifact and the inventory are complete. A TRL1 inventory
+        (format version 2) is small and canonical (its format is documented at the top
+        of `TrainReleaseLayout.swift`); its own trailing SHA-256 makes a tampered
+        inventory self-evident, while its whole-object digests bind the larger
+        artifacts before validation.
 
-        DocText(#"""
-        `releasecheck` needs only the release directory plus installation trust: the recovery pair authenticates from the layout itself, the recovery volume and physical disk images are validated byte for byte against that authenticated pair and train, the package authenticates as an installable train, and every deterministic artifact must reproduce byte for byte from the authenticated extraction: a merely equivalent foreign FAT geometry, GPT layout, object order or archive spelling is not the release artifact. Foreign objects reject the layout, except `.DS_Store` and `._*` metadata names macOS itself adds when a directory is browsed or copied. The exact namespace is otherwise fixed, so release automation cannot accidentally ship a stale or unrelated file beside the train. Staging one input twice produces the same bytes for every artifact and the inventory on every host. Artifact production and checking are parallel where the contract is independent: package/metadata emission runs beside recovery-image generation, reproduction checking uses the same two lanes, and the six whole-object inventory hashes use the host's processors. Results are still collected in the serial contract's order, the first failure identity is unchanged, and parallelism never makes a partial output publishable; only the wall time of staging and `releasecheck` changes.
+        `releasecheck` needs only the release directory plus installation trust: the
+        recovery pair authenticates from the layout itself, the recovery volume and
+        physical disk images are validated byte for byte against that authenticated
+        pair and train, the package authenticates as an installable train, and every
+        deterministic artifact must reproduce byte for byte from the authenticated
+        extraction: a merely equivalent foreign FAT geometry, GPT layout, object order
+        or archive spelling is not the release artifact. Foreign objects reject the
+        layout, except `.DS_Store` and `._*` metadata names macOS itself adds when a
+        directory is browsed or copied.
+        The exact namespace is otherwise fixed, so release automation cannot
+        accidentally ship a stale or unrelated file beside the train. Staging one
+        input twice produces the same bytes for every artifact and the inventory on
+        every host. Artifact production and checking are parallel where the contract
+        is independent: package/metadata emission runs beside recovery-image
+        generation, reproduction checking uses the same two lanes, and the six
+        whole-object inventory hashes use the host's processors. Results are still
+        collected in the serial contract's order, the first failure identity is
+        unchanged, and parallelism never makes a partial output publishable; only the
+        wall time of staging and `releasecheck` changes.
         """#)
 
         DocText("macOS transport archives").docHeading(1).tocID("macos-transport-archives")
 
-        DocText(#"""
-        The release directory is the install contract, but macOS user-mode tools move directories poorly: Finder copies can add metadata files and ordinary file transfer does not preserve one artifact boundary. `macosarchive` turns an authenticated release layout into one canonical ZIP64 archive that Finder, Archive Utility and `ditto` unpack natively. The transport is uncompressed ZIP64: compression is not part of the install contract, and storing members keeps every transported byte exactly the authenticated artifact byte without depending on a host compression implementation.
-        """#)
+        DocMarkdown(#"""
+        The release directory is the install contract, but macOS user-mode tools
+        move directories poorly: Finder copies can add metadata files and ordinary
+        file transfer does not preserve one artifact boundary. `macosarchive` turns
+        an authenticated release layout into one canonical ZIP64 archive that Finder,
+        Archive Utility and `ditto` unpack natively. The transport is uncompressed
+        ZIP64: compression is not part of the install contract, and storing members
+        keeps every transported byte exactly the authenticated artifact byte without
+        depending on a host compression implementation.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack macosarchive --release <release-directory> --output <zip> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -285,23 +415,44 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Emission validates the complete release layout before writing. Each artifact is then streamed once into the archive while its SHA-256 is recomputed and checked against the authenticated inventory, so a file replaced after validation cannot ride through the copy. `release.trl` is encoded from that inventory rather than reread. Entries are exactly the six release artifacts followed by the inventory, in that order, at the archive root. There are no directory entries, comments, padding, permissions, extra fields beyond ZIP64 sizing, data descriptors, multiple disks or host timestamps: the fixed 1980-01-01 ZIP date is used and every member is a stored ZIP64 record. One input therefore produces one byte sequence on every host. Output is staged under a temporary sibling and moved into place only after the complete central directory and end records are synchronized.
-        """#)
+        Emission validates the complete release layout before writing. Each artifact
+        is then streamed once into the archive while its SHA-256 is recomputed and
+        checked against the authenticated inventory, so a file replaced after
+        validation cannot ride through the copy. `release.trl` is encoded from that
+        inventory rather than reread. Entries are exactly the six release artifacts
+        followed by the inventory, in that order, at the archive root. There are no
+        directory entries, comments, padding, permissions, extra fields beyond ZIP64
+        sizing, data descriptors, multiple disks or host timestamps: the fixed
+        1980-01-01 ZIP date is used and every member is a stored ZIP64 record. One
+        input therefore produces one byte sequence on every host. Output is staged
+        under a temporary sibling and moved into place only after the complete
+        central directory and end records are synchronized.
 
-        DocText(#"""
-        `macosarchivecheck` first requires that exact canonical ZIP64 spelling, including entry order, record placement and end records, then extracts into a private temporary directory while checking every member's CRC-32 and validates the extraction exactly as `releasecheck` validates a release layout. ZIP CRCs are transport integrity only; installation trust still comes from the signed train and recovery boot-set validation. Foreign or reordered entries, trailing bytes, a tampered member and noncanonical ZIP spelling all fail closed.
+        `macosarchivecheck` first requires that exact canonical ZIP64 spelling,
+        including entry order, record placement and end records, then extracts into
+        a private temporary directory while checking every member's CRC-32 and
+        validates the extraction exactly as `releasecheck` validates a release
+        layout. ZIP CRCs are transport integrity only; installation trust still
+        comes from the signed train and recovery boot-set validation. Foreign or
+        reordered entries, trailing bytes, a tampered member and noncanonical ZIP
+        spelling all fail closed.
         """#)
 
         DocText("macOS release disk images").docHeading(1).tocID("macos-release-disk-images")
 
-        DocText(#"""
-        `macosimage` is the macOS-native attachable form of the same complete release layout. It emits one read-only uncompressed UDIF image. The UDIF media bytes are a deterministic MBR-partitioned disk whose single FAT16 or FAT32 volume carries exactly the six release artifacts followed by `release.trl` at the volume root, in canonical order. The volume is formatted by this package with epoch timestamps; no host disk-image, partition or formatting tool is part of production, so one authenticated release produces one byte sequence on every host.
-        """#)
+        DocMarkdown(#"""
+        `macosimage` is the macOS-native attachable form of the same complete release
+        layout. It emits one read-only uncompressed UDIF image. The UDIF media bytes
+        are a deterministic MBR-partitioned disk whose single FAT16 or FAT32 volume
+        carries exactly the six release artifacts followed by `release.trl` at the
+        volume root, in canonical order. The volume is formatted by this package with
+        epoch timestamps; no host disk-image, partition or formatting tool is part of
+        production, so one authenticated release produces one byte sequence on every
+        host.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack macosimage --release <release-directory> --output <release.dmg> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -312,23 +463,41 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The image uses one uncompressed UDIF block run over the whole MBR disk. Its CRC-32 data, block and master checksums make transport corruption detectable by macOS, but those checksums are not installation trust. Staging validates the release first and then re-checks every artifact digest in the same pass that copies it into the volume; `release.trl` is encoded from the validated inventory rather than reread. Output is written to a temporary sibling, synchronized and moved into place only when complete, never replacing an existing output.
-        """#)
+        The image uses one uncompressed UDIF block run over the whole MBR disk. Its
+        CRC-32 data, block and master checksums make transport corruption detectable
+        by macOS, but those checksums are not installation trust. Staging validates
+        the release first and then re-checks every artifact digest in the same pass
+        that copies it into the volume; `release.trl` is encoded from the validated
+        inventory rather than reread. Output is written to a temporary sibling,
+        synchronized and moved into place only when complete, never replacing an
+        existing output.
 
-        DocText(#"""
-        `macosimagecheck` fails closed on any noncanonical byte spelling: malformed or nonexact UDIF XML/trailer/checksums, nonzero pre-partition padding, foreign MBR partitions, malformed FAT structure, missing/duplicate/foreign root entries, or unexpected filesystem state. It extracts the exact root namespace into a private temporary directory and validates it exactly as `releasecheck` validates a release layout, then requires that the release inventory imply the same deterministic FAT geometry, partition table and disk length. Finder metadata or any other write cannot therefore be accepted as a Tarwin release image.
+        `macosimagecheck` fails closed on any noncanonical byte spelling: malformed
+        or nonexact UDIF XML/trailer/checksums, nonzero pre-partition padding,
+        foreign MBR partitions, malformed FAT structure, missing/duplicate/foreign
+        root entries, or unexpected filesystem state. It extracts the exact root
+        namespace into a private temporary directory and validates it exactly as
+        `releasecheck` validates a release layout, then requires that the release
+        inventory imply the same deterministic FAT geometry, partition table and disk
+        length. Finder metadata or any other write cannot therefore be accepted as a
+        Tarwin release image.
         """#)
 
         DocText("Materializing macOS transports").docHeading(1).tocID("materializing-macos-transports")
 
-        DocText(#"""
-        The two macOS transports are convenient to move, but installation automation consumes the release layout. Unpacking either one with a general-purpose host tool would separate transport decoding from the installation-trust validation that gives the bytes meaning. `macosarchivematerialize` and `macosimagematerialize` close that return path: they decode the canonical transport into a private sibling of the caller's output, validate that exact tree end to end as a release layout, synchronize it and rename it into place only after authentication succeeds.
-        """#)
+        DocMarkdown(#"""
+        The two macOS transports are convenient to move, but installation automation
+        consumes the release layout. Unpacking either one with a general-purpose host
+        tool would separate transport decoding from the installation-trust validation
+        that gives the bytes meaning. `macosarchivematerialize` and
+        `macosimagematerialize` close that return path: they decode the canonical
+        transport into a private sibling of the caller's output, validate that exact
+        tree end to end as a release layout, synchronize it and rename it into place
+        only after authentication succeeds.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack macosarchivematerialize --release-archive <zip> --output <release-directory> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -339,19 +508,31 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Archive materialization enforces the same canonical ZIP64 spelling and entry CRCs as `macosarchivecheck` while writing the private tree. Disk-image materialization enforces the same canonical UDIF, MBR, FAT, object-namespace and inventory-implied geometry checks as `macosimagecheck`. In both cases the output path must not already exist; malformed, tampered or unauthentic input leaves no operator-visible release directory and removes its private staging tree. Because the result is the authenticated layout itself, it can be checked again with `releasecheck`, packed into either transport byte-for-byte by the canonical staging operations, or used directly by installation automation without trusting the transport channel or host unpacker.
+        Archive materialization enforces the same canonical ZIP64 spelling and entry
+        CRCs as `macosarchivecheck` while writing the private tree. Disk-image
+        materialization enforces the same canonical UDIF, MBR, FAT, object-namespace
+        and inventory-implied geometry checks as `macosimagecheck`. In both cases the
+        output path must not already exist; malformed, tampered or unauthentic input
+        leaves no operator-visible release directory and removes its private staging
+        tree. Because the result is the authenticated layout itself, it can be
+        checked again with `releasecheck`, packed into either transport byte-for-byte
+        by the canonical staging operations, or used directly by installation
+        automation without trusting the transport channel or host unpacker.
         """#)
 
         DocText("Release bundles").docHeading(1).tocID("release-bundles")
 
-        DocText(#"""
-        Release CI ships the install layout and its two macOS transports as one family. Validating `release/`, `release.zip` and `release.dmg` separately proves that each artifact is authentic, but not that all three belong to the same train: a valid transport from an older or otherwise different release would pass its own check beside the wrong layout. `releasebundle` and `releasebundlecheck` close that release-assembly gap.
-        """#)
+        DocMarkdown(#"""
+        Release CI ships the install layout and its two macOS transports as one
+        family. Validating `release/`, `release.zip` and `release.dmg` separately
+        proves that each artifact is authentic, but not that all three belong to the
+        same train: a valid transport from an older or otherwise different release
+        would pass its own check beside the wrong layout. `releasebundle` and
+        `releasebundlecheck` close that release-assembly gap.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack releasebundle --package <archive> --output <bundle> \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
@@ -363,61 +544,178 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The bundle root carries exactly `release/` (the complete TRL1 release layout), `release.zip` (its canonical ZIP64 transport), `release.dmg` (its canonical UDIF transport) and `release.trb` (the canonical TRB1 family inventory). TRB1 is a fixed-width digest-trailered record naming the train, security version and target system root and carrying the size and whole-object SHA-256 of `release/release.trl`, `release.zip` and `release.dmg` in that fixed order. It gives release automation one small machine-readable boundary for the assembled family without parsing either macOS transport; its digests are transport evidence, never installation trust. Staging authenticates the package and recovery pair before the layout is written, then produces both transports from that same staged layout in parallel. Neither transport revalidates the just-staged layout from scratch during production; their object copies still recompute and enforce the authenticated inventory digests, so a replaced artifact cannot ride into either output. The three inventory object hashes are computed in parallel after transport production, `release.trb` is written as one synchronized small object, and the whole bundle is staged below a private sibling, synchronized and renamed only when all four outputs are complete.
-        """#)
+        The bundle root carries exactly `release/` (the complete TRL1 release
+        layout), `release.zip` (its canonical ZIP64 transport), `release.dmg` (its
+        canonical UDIF transport) and `release.trb` (the canonical TRB1 family
+        inventory). TRB1 is a fixed-width digest-trailered record naming the train,
+        security version and target system root and carrying the size and
+        whole-object SHA-256 of `release/release.trl`, `release.zip` and
+        `release.dmg` in that fixed order. It gives release automation one small
+        machine-readable boundary for the assembled family without parsing either
+        macOS transport; its digests are transport evidence, never installation
+        trust. Staging authenticates the package and recovery pair before the layout
+        is written, then produces both transports from that same staged layout in
+        parallel. Neither transport revalidates the just-staged layout from scratch
+        during production; their object copies still recompute and enforce the
+        authenticated inventory digests, so a replaced artifact cannot ride into
+        either output. The three inventory object hashes are computed in parallel
+        after transport production, `release.trb` is written as one synchronized
+        small object, and the whole bundle is staged below a private sibling,
+        synchronized and renamed only when all four outputs are complete.
 
-        DocText(#"""
-        `releasebundlecheck` first validates `release/` exactly as `releasecheck`, then validates the archive and disk image end to end in parallel. The authenticated release report inside each transport must equal the layout's report exactly, including train, security version, recovery boot-set facts and the complete TRL1 inventory. A mixed family therefore fails closed even when every artifact is individually a valid Tarwin release. Validation then decodes the canonical TRB1 record, requires its train facts to be the authenticated layout's and compares every size and whole-object digest with a streaming pass over the object it names. A substituted, truncated or repointed inventory fails even when the artifacts themselves authenticate. Foreign, missing or wrongly typed bundle entries fail before validation; `.DS_Store` and `._*` names at the bundle root are ignored as macOS metadata because bundle consumers never interpret them. The transports remain transport forms rather than additional install artifacts: installation trust still comes only from the signed train and recovery boot set inside `release/`.
+        `releasebundlecheck` first validates `release/` exactly as `releasecheck`,
+        then validates the archive and disk image end to end in parallel. The
+        authenticated release report inside each transport must equal the layout's
+        report exactly, including train, security version, recovery boot-set facts
+        and the complete TRL1 inventory. A mixed family therefore fails closed even
+        when every artifact is individually a valid Tarwin release. Validation then
+        decodes the canonical TRB1 record, requires its train facts to be the
+        authenticated layout's and compares every size and whole-object digest with
+        a streaming pass over the object it names. A substituted, truncated or
+        repointed inventory fails even when the artifacts themselves authenticate.
+        Foreign, missing or wrongly typed bundle entries fail before validation;
+        `.DS_Store` and `._*` names at the bundle root are ignored as macOS metadata
+        because bundle consumers never interpret them. The transports remain
+        transport forms rather than additional install artifacts: installation trust
+        still comes only from the signed train and recovery boot set inside
+        `release/`.
         """#)
 
         DocText("Train release metadata").docHeading(1).tocID("train-release-metadata")
 
-        DocText(#"""
-        `tarwin-package-pack metadata` produces the small canonical object release automation publishes beside the archive (`TRM1` format version 2, documented at the top of `TrainReleaseMetadata.swift`): the train, its security version, target system root, kernel architecture, kernel and system call table digests, the package's own digest and size, and every image edition with its base root, size and digest. A mirror or device learns what an update decision needs without downloading the archive; in particular it never offers an update artifact for the wrong kernel architecture.
-        """#)
+        DocMarkdown(#"""
+        `tarwin-package-pack metadata` produces the small canonical object release
+        automation publishes beside the archive (`TRM1` format version 2, documented
+        at the top of `TrainReleaseMetadata.swift`): the train, its security version,
+        target system root, kernel architecture, kernel and system call table
+        digests, the package's own digest and size, and every image edition with its
+        base root, size and digest. A mirror or device learns what an update
+        decision needs without downloading the archive; in particular it never
+        offers an update artifact for the wrong kernel architecture. The first
+        edition record is always the whole-image edition, because section 29.1 makes
+        it the fallback when no delta from the inactive snapshot is published. At
+        most 52 nonzero delta editions follow, the UP-071 signed-train-window bound;
+        the same bound is a publication validation failure before edition objects are
+        read, not merely a publisher convention.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack metadata --package <archive> --output <metadata>
         tarwin-package-pack metacheck --package <archive> --metadata <metadata>
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Emission verifies the archive end to end first, then decodes the signed manifests of both slots and every edition the archive carries and cross-checks them against that slot's archived objects: a manifest whose claimed boot-set archive, detached signature, kernel member digest, image size or image digest is not what the archive carries never becomes metadata. Because TRM1 names one image digest for an edition, the slot manifests must describe one train and their image objects must bind to the same size and digest; a missing or divergent slot-B object is not metadata emission can overlook. The kernel architecture and kernel digest are read from both boot-set kernel images and emission refuses the archive when they differ. The record is reproducible - one archive, one byte sequence on every host - so release automation checks reproduction with `metacheck`, which byte-compares a served pair. Emission never replaces an existing output and publishes the record by rename only after its complete bytes are synchronized. Metadata binds digests and the architecture only; authenticating the signatures against enrolled roots remains `tarwin-package-check`'s contract.
+        Emission verifies the archive end to end first, then decodes the signed
+        manifests of both slots and every edition the archive carries and
+        cross-checks them against that slot's archived objects: a manifest whose
+        claimed boot-set archive, detached signature, kernel member digest, image
+        size or image digest is not what the archive carries never becomes metadata.
+        Because TRM1 names one image digest for an edition, the slot manifests must
+        describe one train and their image objects must bind to the same size and
+        digest; a missing or divergent slot-B object is not metadata emission can
+        overlook. The kernel architecture and kernel digest are read from both
+        boot-set kernel images and emission refuses the archive when they differ.
+        The record is reproducible - one archive, one byte sequence on every host -
+        so release automation checks reproduction with `metacheck`, which
+        byte-compares a served pair. Emission never replaces an existing output and
+        publishes the record by rename only after its complete bytes are synchronized.
+        Metadata binds digests and the architecture only; authenticating the
+        signatures against enrolled roots remains `tarwin-package-check`'s contract.
         """#)
 
         DocText("Train release catalogs").docHeading(1).tocID("train-release-catalogs")
 
-        DocText(#"""
-        One mirror normally offers more than one train and may offer the same train for several kernel architectures. `TRC1` is the small canonical discovery record `catalog.trc` at that mirror root: each entry names a release prefix, copies the train, security version, kernel architecture, target system root, package size and digest a client needs for first selection, and binds the exact size and SHA-256 of the canonical `TRM1` object at `<prefix>train.trm`. The train object tree `mirrorstage` produces is published at `<prefix>objects/`; that object-tree prefix is what a device's `HttpTrainSource` is configured with. Discovery therefore never requires downloading every train package before architecture and anti-rollback selection.
-        """#)
+        DocMarkdown(#"""
+        One mirror normally offers more than one train and may offer the same train
+        for several kernel architectures. `TRC1` is the small canonical discovery
+        record `catalog.trc` at that mirror root: each entry names a release prefix,
+        copies the train, security version, kernel architecture, target system root,
+        package size and digest a client needs for first selection, and binds the
+        exact size and SHA-256 of the canonical `TRM1` object at `<prefix>train.trm`.
+        The train object tree `mirrorstage` produces is published at
+        `<prefix>objects/`; that object-tree prefix is what a device's
+        `HttpTrainSource` is configured with. Discovery therefore never requires
+        downloading every train package before architecture and anti-rollback
+        selection.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack catalog --output <catalog> \
           --release-prefix <path> --metadata <trm> \
           [--release-prefix <path> --metadata <trm>]...
         tarwin-package-pack catalogcheck --catalog <catalog> \
           --release-prefix <path> --metadata <trm> \
           [--release-prefix <path> --metadata <trm>]...
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Release prefixes are URL paths, never host paths: they start and end with `/`, use ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty path components and reject `.` and `..` components. Prefixes are disjoint publication namespaces: one prefix may not nest inside another, because every prefix owns the fixed `train.trm` and `objects/` names and overlap would make foreign-object validation ambiguous. Entries are independent of input order and canonicalize to kernel architecture ascending, then train version descending, then prefix bytes. One catalog is one linear channel: a release prefix may appear once, an architecture and train pair may appear once, one train carries the same security version on every architecture, and an older entry may not carry a higher security version than a newer entry for the same architecture. The record's trailing SHA-256 makes substitution self-evident, while `catalogcheck` derives the catalog from the same metadata objects again and requires the complete bytes to reproduce. Catalog emission never replaces an existing output and publishes by rename only after its bytes are synchronized.
+        Release prefixes are URL paths, never host paths: they start and end with
+        `/`, use ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty path
+        components and reject `.` and `..` components. Prefixes are disjoint
+        publication namespaces: one prefix may not nest inside another, because every
+        prefix owns the fixed `train.trm` and `objects/` names and overlap would make
+        foreign-object validation ambiguous. Entries are independent of input order
+        and canonicalize to kernel architecture ascending, then train version
+        descending, then prefix bytes. One catalog is one linear channel:
+        a release prefix may appear once, an architecture and train pair may appear
+        once, one train carries the same security version on every architecture,
+        and an older entry may not carry a higher security version than a newer
+        entry for the same architecture. The
+        record's trailing SHA-256 makes substitution self-evident, while
+        `catalogcheck` derives the catalog from the same metadata objects again and
+        requires the complete bytes to reproduce. Catalog emission never replaces
+        an existing output and publishes by rename only after its bytes are
+        synchronized.
+
+        A catalog is discovery evidence, not installation trust. Its metadata
+        digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the
+        train signer against enrolled roots remains the package validation gate.
         """#)
 
-        DocText(#"""
-        A catalog is discovery evidence, not installation trust. Its metadata digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the train signer against enrolled roots remains the package validation gate.
+        DocText("Catalog-driven release selection").docHeading(1).tocID("catalog-driven-release-selection")
+
+        DocMarkdown(#"""
+        TRC1 also has a consuming half. `mirrorselect` fetches only the two bounded
+        discovery documents: the canonical catalog at the document root, then the
+        metadata of the newest entry for the requested kernel architecture that
+        satisfies the security floor. The metadata is accepted only when its size
+        and SHA-256 are the entry's exact binding and its decoded train, security
+        version, architecture, system root and package identity match the entry.
+        Releases of other architectures, absent entries, unmet security floors,
+        malformed catalogs and unbound metadata all fail before one image byte is
+        requested.
+
+        ```
+        tarwin-package-pack mirrorselect \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> [--security-floor <version>]
+        tarwin-package-pack mirrorfetchselected \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> --output <archive> \
+          (--release-root <root certificate DER> | --platform-root <der>)...
+          --boot-driver <archive member path>...
+          [--trust certified|standard] [--revocations <revocation member>]
+          [--now <unix seconds>] [--security-floor <version>]
+        ```
+
+        `mirrorfetchselected` performs those small discovery fetches once and then
+        reconstructs the selected train exactly as `mirrorfetch` does. Discovery
+        selection never becomes installation trust; the signed train objects still
+        authenticate under the caller's installation policy before output appears.
         """#)
 
         DocText("Local mirror staging").docHeading(1).tocID("local-mirror-staging")
 
-        DocText(#"""
-        Before a mirror can serve a train, release automation has to produce the object payload tree it uploads at `<prefix>objects/`. Plain archive extraction is not that contract: it proves object digests but does not authenticate the train under installation trust. `mirrorstage` closes that pre-upload gap. It verifies and extracts the package only under a temporary sibling, authenticates the extraction end to end and cross-checks the archive header, then moves the exact tree into place atomically. An unauthenticated or incomplete train never appears at the operator-visible mirror root.
-        """#)
+        DocMarkdown(#"""
+        Before a mirror can serve a train, release automation has to produce the
+        object payload tree it uploads at `<prefix>objects/`. Plain archive extraction
+        is not that contract: it proves object digests but does not authenticate the
+        train under installation trust. `mirrorstage` closes that pre-upload gap. It
+        verifies and extracts the
+        package only under a temporary sibling, authenticates the extraction end to
+        end and cross-checks the archive header, then moves the exact tree into place
+        atomically. An unauthenticated or incomplete train never appears at the
+        operator-visible mirror root.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrorstage --package <archive> --output <mirror-root> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -428,19 +726,32 @@ enum ReleasePackaging {
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        The output root must not exist: staging never merges into a tree that may carry stale objects. `mirrorlayoutcheck` authenticates the package again, then requires exactly the authenticated publication namespace and compares every object byte for byte in streaming passes. Missing, truncated, overlong or changed objects fail, as do foreign files or directories, links and other non-regular entries. The tree is deliberately exact rather than tolerant of `.DS_Store` or `._*` spill: it is the machine contract for what will be uploaded, so host metadata must be excluded before upload rather than carried into the mirror namespace. The multi-megabyte staging and validation benchmark in `MirrorValidationTests` prints both operation durations, so release CI has an operation-level performance signal for the pre-upload gate.
+        The output root must not exist: staging never merges into a tree that may
+        carry stale objects. `mirrorlayoutcheck` authenticates the package again,
+        then requires exactly the authenticated publication namespace and compares
+        every object byte for byte in streaming passes. Missing, truncated, overlong
+        or changed objects fail, as do foreign files or directories, links and other
+        non-regular entries. The tree is deliberately exact rather than tolerant of
+        `.DS_Store` or `._*` spill: it is the machine contract for what will be
+        uploaded, so host metadata must be excluded before upload rather than carried
+        into the mirror namespace. The multi-megabyte staging and validation
+        benchmark in `MirrorValidationTests` prints both operation durations, so
+        release CI has an operation-level performance signal for the pre-upload gate.
         """#)
 
         DocText("Complete mirror release document trees").docHeading(1).tocID("complete-mirror-release-document-trees")
 
-        DocText(#"""
-        `mirrorstage` prepares only the object payload. The mirror document root a client discovers is the larger fixed namespace: `catalog.trc`, then for every release prefix the canonical `<prefix>train.trm` and the exact object tree at `<prefix>objects/`. `mirrorrelease` stages that complete tree from one or more authenticated train packages, and `mirrorreleasecheck` proves an operator-visible root is exactly what those same authenticated packages reproduce.
-        """#)
+        DocMarkdown(#"""
+        `mirrorstage` prepares only the object payload. The mirror document root a
+        client discovers is the larger fixed namespace: `catalog.trc`, then for every
+        release prefix the canonical `<prefix>train.trm` and the exact object tree at
+        `<prefix>objects/`. `mirrorrelease` stages that complete tree from one or more
+        authenticated train packages, and `mirrorreleasecheck` proves an operator-visible
+        root is exactly what those same authenticated packages reproduce.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrorrelease --output <mirror-root> \
           --release-prefix <path> --package <archive> \
           [--release-prefix <path> --package <archive>]... \
@@ -455,65 +766,124 @@ enum ReleasePackaging {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Every package's archive is verified, extracted and authenticated under installation trust before the output root appears. Its canonical TRM1 bytes are derived from the same digest-bound extraction that is staged, and the catalog is derived from those exact metadata bytes; metadata is never copied from a separately supplied file that could describe different bytes. The output root must not exist and is moved into place only after every object, metadata record and the catalog are complete. Input source order does not change the resulting tree: release prefixes are processed in byte order and catalog entries use the TRC1 canonical order.
-        """#)
+        Every package's archive is verified, extracted and authenticated under
+        installation trust before the output root appears. Its canonical TRM1 bytes
+        are derived from the same digest-bound extraction that is staged, and the
+        catalog is derived from those exact metadata bytes; metadata is never copied
+        from a separately supplied file that could describe different bytes. The
+        output root must not exist and is moved into place only after every object,
+        metadata record and the catalog are complete. Input source order does not
+        change the resulting tree: release prefixes are processed in byte order and
+        catalog entries use the TRC1 canonical order.
 
-        DocText(#"""
-        Extraction, authentication and metadata derivation of independent releases are independent work on disjoint bytes, so every multi-release operation - `mirrorrelease`, `mirrorreleasecheck` and `mirrorsitecheck` - evaluates them in parallel bounded to the host's processor count. Results collect in canonical prefix order and the first failure reported is exactly the one a sequential pass reports, so output bytes, error identity and reports are unchanged; only the wall time release automation waits on a mirror of many trains changes.
-        """#)
+        Extraction, authentication and metadata derivation of independent releases
+        are independent work on disjoint bytes, so every multi-release operation -
+        `mirrorrelease`, `mirrorreleasecheck` and `mirrorsitecheck` - evaluates them
+        in parallel bounded to the host's processor count. Results collect in
+        canonical prefix order and the first failure reported is exactly the one a
+        sequential pass reports, so output bytes, error identity and reports are
+        unchanged; only the wall time release automation waits on a mirror of many
+        trains changes.
 
-        DocText(#"""
-        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
+        `mirrorreleasecheck` authenticates every package again, compares each
+        `<prefix>train.trm` byte for byte with freshly derived metadata, validates
+        each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an
+        object payload, requires the exact whole-root namespace and finally requires
+        `catalog.trc` to reproduce byte for byte. Foreign files or directories,
+        `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested
+        release prefixes and a substituted catalog all fail closed. The tree is a
+        machine upload contract, so host metadata is excluded rather than tolerated.
+        The benchmark in `MirrorReleaseTests` prints staging and validation durations
+        for a multi-megabyte mirror tree, giving release CI an operation-level
+        performance signal for the complete pre-upload layout gate.
         """#)
 
         DocText("Served-mirror validation").docHeading(1).tocID("served-mirror-validation")
 
-        DocText(#"""
-        Neither the archive nor the release layout is what a device downloads: the mirror is. `tarwin-package-pack mirrorcheck` closes the distribution loop - it authenticates the package end to end under installation trust, then fetches every object of every edition from the mirror exactly as a device fetches it, over the same HTTP/1.1 range transport the update service composes (`HttpTrainSource`), and compares every delivered byte against the authenticated extraction.
-        """#)
+        DocMarkdown(#"""
+        Neither the archive nor the release layout is what a device downloads: the
+        mirror is. `tarwin-package-pack mirrorcheck` closes the distribution loop -
+        it authenticates the package end to end under installation trust, then
+        fetches every object of every edition from the mirror exactly as a device
+        fetches it, over the same HTTP/1.1 range transport the update service
+        composes (`HttpTrainSource`), and compares every delivered byte against the
+        authenticated extraction.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrorcheck --package <archive> \
           --host <host> [--port <port>] --prefix <path> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        `prefix` is the path the train's objects are published under, starting and ending with `/`, exactly as a device is configured with it; the port defaults to 80. The fetch covers the boot-set pair and the manifest, signature and image of the whole-image edition and of every delta edition under its `FROM-<base root>/` directory, for both slots. A conforming range response, the whole-object fallback, object-end answers and connection reuse behave exactly as they do on the device because the transport is the device's own implementation. A mirror object that ends early, carries one byte past the authenticated end or serves one differing byte fails the check, as do coded responses and unreachable or stalled servers; release automation treats the upload as published only after this passes. Integrity never comes from the channel: even over a flawless connection the bytes are the authenticated publication's or they are rejected.
+        `prefix` is the path the train's objects are published under, starting and
+        ending with `/`, exactly as a device is configured with it; the port
+        defaults to 80. The fetch covers the boot-set pair and the manifest,
+        signature and image of the whole-image edition and of every delta edition
+        under its `FROM-<base root>/` directory, for both slots. A conforming range
+        response, the whole-object fallback, object-end answers and connection reuse
+        behave exactly as they do on the device because the transport is the
+        device's own implementation. A mirror object that ends early, carries one
+        byte past the authenticated end or serves one differing byte fails the
+        check, as do coded responses and unreachable or stalled servers; release
+        automation treats the upload as published only after this passes. Integrity
+        never comes from the channel: even over a flawless connection the bytes are
+        the authenticated publication's or they are rejected.
         """#)
 
         DocText("Served-mirror discovery validation").docHeading(1).tocID("served-mirror-discovery-validation")
 
-        DocText(#"""
-        `mirrorcheck` proves the object payload, but a device never starts from the objects: it discovers the train through `catalog.trc` at the mirror document root and the canonical metadata at `<prefix>train.trm` before selecting anything. `mirrordiscoverycheck` closes that half of the distribution loop.
-        """#)
+        DocMarkdown(#"""
+        `mirrorcheck` proves the object payload, but a device never starts from the
+        objects: it discovers the train through `catalog.trc` at the mirror document
+        root and the canonical metadata at `<prefix>train.trm` before selecting
+        anything. `mirrordiscoverycheck` closes that half of the distribution loop.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrordiscoverycheck --package <archive> \
           --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix exactly as it appears in the catalog. The package authenticates end to end under installation trust first; discovery validation can never describe bytes the artifact did not authenticate. The canonical TRM1 metadata is derived from the authenticated extraction, then both documents are fetched as whole documents over the same plain HTTP/1.1 transport: the served `train.trm` must reproduce the canonical bytes exactly, and the served `catalog.trc` must decode as a canonical TRC1 record carrying an entry for this release prefix whose train, security version, kernel architecture, system root, package size and digest match the authenticated train and whose metadata size and SHA-256 bind the exact metadata bytes the mirror served. A tampered, truncated, overlong, coded or missing document, ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records - a catalog caps at 1024 fixed-size entries - so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past.
+        `root` is the mirror document root's URL path, starting and ending with `/`;
+        it defaults to `/`, the server root. `release-prefix` is the catalog layout
+        prefix exactly as it appears in the catalog. The package authenticates end
+        to end under installation trust first; discovery validation can never
+        describe bytes the artifact did not authenticate. The canonical TRM1
+        metadata is derived from the authenticated extraction, then both documents
+        are fetched as whole documents over the same plain HTTP/1.1 transport: the
+        served `train.trm` must reproduce the canonical bytes exactly, and the
+        served `catalog.trc` must decode as a canonical TRC1 record carrying an
+        entry for this release prefix whose train, security version, kernel
+        architecture, system root, package size and digest match the authenticated
+        train and whose metadata size and SHA-256 bind the exact metadata bytes the
+        mirror served. A tampered, truncated, overlong, coded or missing document,
+        ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without
+        an entry for the prefix, an entry whose train facts diverge and an entry
+        that does not bind the served metadata all fail closed.
+        Discovery documents are small bounded records - a catalog caps at 1024
+        fixed-size entries - so each fetch is one bounded pass with a hard size
+        ceiling a hostile mirror cannot stream past.
         """#)
 
         DocText("Complete served-mirror validation").docHeading(1).tocID("complete-served-mirror-validation")
 
-        DocText(#"""
-        `mirrorcheck` and `mirrordiscoverycheck` validate one release at a time, but a mirror is one channel whose catalog is canonical across every train and architecture it offers. `mirrorsitecheck` is the complete post-upload gate: it takes every release prefix/package pair the operator published, validates the served catalog, every metadata document and every object payload as one site.
-        """#)
+        DocMarkdown(#"""
+        `mirrorcheck` and `mirrordiscoverycheck` validate one release at a time, but
+        a mirror is one channel whose catalog is canonical across every train and
+        architecture it offers. `mirrorsitecheck` is the complete post-upload gate:
+        it takes every release prefix/package pair the operator published, validates
+        the served catalog, every metadata document and every object payload as one
+        site.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrorsitecheck \
           --host <host> [--port <port>] [--root <path>] \
           --release-prefix <path> --package <archive> \
@@ -522,49 +892,167 @@ enum ReleasePackaging {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        Every package authenticates end to end under installation trust before one served byte is accepted. Canonical TRM1 metadata is derived from each authenticated extraction, the canonical TRC1 catalog is derived from those exact metadata bytes, and the served `catalog.trc` must reproduce that catalog byte for byte. A foreign entry for a release the operator did not publish, a missing entry, a substitution, a canonical-order violation or a stale train fact is therefore a site validation failure rather than an uninspected unrelated release. Each served `<prefix>train.trm` must then reproduce its canonical bytes exactly. Only after the complete discovery surface passes are the large object payloads fetched from `<root>/<prefix>objects/` through the device's own HTTP/1.1 range transport and compared byte for byte with the authenticated extractions.
-        """#)
+        Every package authenticates end to end under installation trust before one
+        served byte is accepted. Canonical TRM1 metadata is derived from each
+        authenticated extraction, the canonical TRC1 catalog is derived from those
+        exact metadata bytes, and the served `catalog.trc` must reproduce that
+        catalog byte for byte. A foreign entry for a release the operator did not
+        publish, a missing entry, a substitution, a canonical-order violation or a
+        stale train fact is therefore a site validation failure rather than an
+        uninspected unrelated release. Each served `<prefix>train.trm` must then
+        reproduce its canonical bytes exactly. Only after the complete discovery
+        surface passes are the large object payloads fetched from
+        `<root>/<prefix>objects/` through the device's own HTTP/1.1 range transport
+        and compared byte for byte with the authenticated extractions.
 
-        DocText(#"""
-        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer.
+        `root` is the document tree's URL path, starting and ending with `/` and
+        defaulting to `/`; release prefixes remain the catalog layout prefixes inside
+        that tree. Input source order is irrelevant: release reports are in prefix
+        byte order and the catalog is the canonical TRC1 order. The command fails
+        closed on duplicate or overlapping source prefixes, a tampered metadata
+        document, a missing object, one changed object byte, transport coding and
+        framing violations. Validation keeps each extraction private and removes it
+        on every path; the discovery proof completes before any image object is
+        fetched, so a broken catalog never costs an image transfer.
         """#)
 
         DocText("Train package reconstruction from a served mirror").docHeading(1).tocID("train-package-reconstruction-from-a-served-mirror")
 
-        DocText(#"""
-        Every downstream artifact contract of this package - carried media, bootable recovery images, release layouts and the macOS transports - begins from the authenticated train package archive, but the archive itself is not an object the mirror serves: a mirror publishes the object payload tree and the discovery documents. `mirrorfetch` closes that reproduction loop without changing the mirror namespace. Because TPK1 packing is canonical, the archive is exactly reproducible from the object tree the mirror already serves, and the served TRM1 metadata binds the archive's size and whole-object SHA-256.
-        """#)
+        DocMarkdown(#"""
+        Every downstream artifact contract of this package - carried media, bootable
+        recovery images, release layouts and the macOS transports - begins from the
+        authenticated train package archive, but the archive itself is not an object
+        the mirror serves: a mirror publishes the object payload tree and the
+        discovery documents. `mirrorfetch` closes that reproduction loop without
+        changing the mirror namespace. Because TPK1 packing is canonical, the archive
+        is exactly reproducible from the object tree the mirror already serves, and
+        the served TRM1 metadata binds the archive's size and whole-object SHA-256.
 
-        DocCode(#"""
+        ```
         tarwin-package-pack mirrorfetch \
           --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
-        """#, language: "sh")
+        ```
 
-        DocText(#"""
-        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, then every object of both slots and every edition the metadata names is fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it. The assembled publication authenticates under installation trust exactly as `tarwin-package-check` validates a served directory before one output byte is written; a mirror serving bytes that are no authentic train fails there. The canonical archive is then reproduced from the authenticated tree and must be exactly the package the served metadata binds by size and SHA-256: a mirror whose objects authenticate as one train but whose metadata describes another, or whose objects do not reconstruct the bound package, never produces output. Archives published before shared object extents reproduce in canonical format version 1, because both spellings remain implementable; everything newer reproduces in format version 2. The output must not already exist and is published atomically by the pack contract; a failed reconstruction leaves no output behind.
-        """#)
+        `root` is the mirror document root's URL path, starting and ending with `/`;
+        it defaults to `/`, the server root. `release-prefix` is the catalog layout
+        prefix the release is published under inside that root, also starting and
+        ending with `/`. The metadata document is fetched whole from the release
+        prefix below the document root at `train.trm`, and the canonical catalog at
+        the document root must carry an entry for that exact prefix whose train facts
+        match the metadata and whose size and SHA-256 bind the metadata bytes. A
+        broken discovery chain therefore fails before an image transfer. Only then is
+        every object of both slots and every edition the metadata names fetched
+        through the device's own HTTP/1.1 range transport from the release prefix's
+        `objects/` tree, exactly as a device fetches it. Fetching is bounded before
+        authentication rather than merely after it: a manifest cannot exceed the
+        fixed manifest record size, a signature cannot exceed the device transport's
+        signature capacity, each image cannot exceed the exact size its TRM1 edition
+        record publishes, and a boot set cannot exceed the bound package byte count.
+        A mirror streaming beyond those limits fails closed at the first excess byte,
+        so reconstruction cannot be turned into an unbounded staging write. The assembled
+        publication authenticates under installation trust exactly as
+        `tarwin-package-check` validates a served directory before one output byte is
+        written; a mirror serving bytes that are no authentic train fails there. The
+        canonical archive is then reproduced from the authenticated tree and must be
+        exactly the package the served metadata binds by size and SHA-256: a mirror
+        whose objects authenticate as one train but whose metadata describes another,
+        or whose objects do not reconstruct the bound package, never produces output.
+        Archives published before shared object extents reproduce in canonical format
+        version 1, because both spellings remain implementable; everything newer
+        reproduces in format version 2. The output must not already exist and is
+        published atomically by the pack contract; a failed reconstruction leaves no
+        output behind.
 
-        DocText(#"""
-        Installation trust comes from the signed manifests inside the fetched objects, never from the channel or the metadata. The reconstruction is exactly what the mirror serves: metadata is discovery evidence, so a mirror that consistently drops a delta edition from both its metadata and its object tree reproduces the smaller publication it describes. Release automation holding the original artifact digest detects that substitution by comparing it against the reproduced digest the report carries.
+        Installation trust comes from the signed manifests inside the fetched
+        objects, never from the channel or the metadata. The reconstruction is
+        exactly what the mirror serves: metadata is discovery evidence, so a mirror
+        that consistently drops a delta edition from both its metadata and its object
+        tree reproduces the smaller publication it describes. Release automation
+        holding the original artifact digest detects that substitution by comparing
+        it against the reproduced digest the report carries.
         """#)
 
         DocText("Output durability").docHeading(1).tocID("output-durability")
 
-        DocText(#"""
-        Every operator-visible output of this package, whether a single artifact or a staged directory tree, is written below a private temporary sibling and moved into place only after its complete bytes are synchronized. Directory trees are walked once at that boundary, children before parents, so the objects inside the tree and the directory entries that name them reach the host platform's durability barrier before the root rename. After the rename the output directory chain is synchronized upward; macOS uses its full power-cut barrier where the volume provides one. A failure of any barrier fails the operation: release automation never receives success for output whose namespace or bytes were not ordered. The tree pass is bounded by the publication format's object count and the directory pass by path depth, so durability adds release-time work proportional to the objects being published rather than to mirror or release history.
+        DocMarkdown(#"""
+        Every operator-visible output of this package, whether a single artifact or a
+        staged directory tree, is written below a private temporary sibling and moved
+        into place only after its complete bytes are synchronized. Directory trees are
+        walked once at that boundary, children before parents, so the objects inside
+        the tree and the directory entries that name them reach the host platform's
+        durability barrier before the root rename. After the rename the output
+        directory chain is synchronized upward; macOS uses its full power-cut barrier
+        where the volume provides one. A failure of any barrier fails the operation:
+        release automation never receives success for output whose namespace or bytes
+        were not ordered. The tree pass is bounded by the publication format's object
+        count and the directory pass by path depth, so durability adds release-time
+        work proportional to the objects being published rather than to mirror or
+        release history.
         """#)
 
         DocText("Library").docHeading(1).tocID("library")
 
-        DocText(#"""
-        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present, with the report carrying the kernel architecture established by boot-set artifact validation, plus `validateTrainPackage` for the end-to-end artifact gate, `stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact pre-upload mirror document tree, `validateTrainMirror` and the host-side `TrainMirrorConnection` for the served-mirror distribution gate, `validateTrainMirrorDiscovery` for the served discovery-document chain of `catalog.trc` and per-release metadata, `validateTrainMirrorSite` for the complete served mirror channel across every release prefix, metadata document and object payload, `fetchTrainMirrorPackage` for reconstructing the canonical train package archive from a served mirror under installation trust, `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete mirror document tree carrying `catalog.trc`, per-release metadata and object payloads, `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the carried-media layout, `stageBootableRecoveryMedia` and `validateBootableRecoveryMedia` for authenticated bootable recovery media, `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage` for the reproducible raw FAT recovery artifact, `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage` for the GPT-partitioned physical recovery artifact, `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete self-contained release layout carrying both recovery image forms and its canonical inventory codec, `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for the macOS-native ZIP64 transport of that layout, plus `materializeMacOSTrainReleaseArchive` for atomically returning that transport to its authenticated layout, `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage` for the attachable read-only UDIF transport of that layout, plus `materializeMacOSTrainReleaseDiskImage` for the same authenticated materialization path, `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic layout/ZIP64/UDIF release family and its mixed-artifact validation, plus the `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec for its canonical TRB1 family inventory, plus `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage` for the reproducible artifact, `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the release metadata record, and `makeTrainReleaseCatalog`, `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`, `checkTrainReleaseCatalog` and the `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec for mirror release discovery. The packaging rules are implemented in the package rather than shell so the same validation runs on macOS, Linux and Windows-hosted release tooling.
+        DocMarkdown(#"""
+        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
+        `TrainPublicationValidationError` cases a caller can present, with the report
+        carrying the kernel architecture established by boot-set artifact validation,
+        plus `validateTrainPackage` for the end-to-end artifact gate,
+        `stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact
+        pre-upload mirror document tree,
+        `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
+        served-mirror distribution gate,
+        `validateTrainMirrorDiscovery` for the served discovery-document chain of
+        `catalog.trc` and per-release metadata,
+        `validateTrainMirrorSite` for the complete served mirror channel across every
+        release prefix, metadata document and object payload,
+        `fetchTrainMirrorPackage` for reconstructing the canonical train package
+        archive from a served mirror under installation trust,
+        `selectTrainRelease` and `resolveTrainMirrorRelease` for exact catalog-driven
+        release discovery and `fetchSelectedTrainMirrorPackage` for reconstruction of
+        the catalog-selected train,
+        `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
+        mirror document tree carrying `catalog.trc`, per-release metadata and object
+        payloads,
+        `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
+        carried-media layout, `stageBootableRecoveryMedia` and
+        `validateBootableRecoveryMedia` for authenticated bootable recovery media,
+        `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage`
+        for the reproducible raw FAT recovery artifact,
+        `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage`
+        for the GPT-partitioned physical recovery artifact,
+        `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete
+        self-contained release layout carrying both recovery image forms and its
+        canonical inventory codec,
+        `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for
+        the macOS-native ZIP64 transport of that layout, plus
+        `materializeMacOSTrainReleaseArchive` for atomically returning that transport
+        to its authenticated layout,
+        `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage`
+        for the attachable read-only UDIF transport of that layout, plus
+        `materializeMacOSTrainReleaseDiskImage` for the same authenticated
+        materialization path,
+        `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic
+        layout/ZIP64/UDIF release family and its mixed-artifact validation, plus the
+        `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
+        for its canonical TRB1 family inventory,
+        plus `packTrainPublication`, `verifyTrainPackage` and
+        `extractTrainPackage` for the reproducible artifact,
+        `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
+        `checkTrainReleaseMetadata` and the
+        `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the
+        release metadata record, and `makeTrainReleaseCatalog`,
+        `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`,
+        `checkTrainReleaseCatalog` and the
+        `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec for mirror
+        release discovery. The packaging
+        rules are implemented in the package rather than shell so the same validation
+        runs on macOS, Linux and Windows-hosted release tooling.
         """#)
     }
 }

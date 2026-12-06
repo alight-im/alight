@@ -29,7 +29,46 @@ _start:
     str x11, [x9, #40]
     mrs x11, s3_0_c2_c5_2         /* GCSCRE0_EL1 */
     str x11, [x9, #48]
-1:  msr daifset, #0xf
+1:  mrs x10, pan                  /* privileged-access state at entry */
+    str x10, [x9, #56]
+    /* PAC key material at entry, in the storage order of section 6.7. */
+    mrs x10, apiakeylo_el1
+    str x10, [x9, #64]
+    mrs x10, apiakeyhi_el1
+    str x10, [x9, #72]
+    mrs x10, apibkeylo_el1
+    str x10, [x9, #80]
+    mrs x10, apibkeyhi_el1
+    str x10, [x9, #88]
+    mrs x10, apdakeylo_el1
+    str x10, [x9, #96]
+    mrs x10, apdakeyhi_el1
+    str x10, [x9, #104]
+    mrs x10, apdbkeylo_el1
+    str x10, [x9, #112]
+    mrs x10, apdbkeyhi_el1
+    str x10, [x9, #120]
+    mrs x10, apgakeylo_el1
+    str x10, [x9, #128]
+    mrs x10, apgakeyhi_el1
+    str x10, [x9, #136]
+    msr daifset, #0xf
+#ifdef PROBE_OLD
+    /* Give the old kernel the section 6.7 state it owns so the probe proves
+     * the reserved trampoline clears it before entry. */
+    msr pan, #1
+    mov x10, #0x51
+    msr apiakeylo_el1, x10
+    msr apiakeyhi_el1, x10
+    msr apibkeylo_el1, x10
+    msr apibkeyhi_el1, x10
+    msr apdakeylo_el1, x10
+    msr apdakeyhi_el1, x10
+    msr apdbkeylo_el1, x10
+    msr apdbkeyhi_el1, x10
+    msr apgakeylo_el1, x10
+    msr apgakeyhi_el1, x10
+#endif
     adrp x9, probe_stack_top
     add x9, x9, :lo12:probe_stack_top
     mov sp, x9
@@ -161,7 +200,7 @@ probe_secondary:
 
 .section .data,"aw"
 .balign 8
-probe_evidence_words: .zero 64
+probe_evidence_words: .zero 192
 probe_exit_block:
     .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
     .quad 0
