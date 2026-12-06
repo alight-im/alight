@@ -34,6 +34,20 @@ enum TarwinMemoryReclaimPressureGuide {
         Recompression and victim-shard evacuation are maintenance, not substitutes for reclaim. Recompression shrinks cold LZ4 blocks in place with zstd and has priority because it reduces compressed storage without changing backing identity. Evacuation receives only the operations left in the same bounded maintenance quantum. Moving a block preserves its compressed identity, so object owners and published translations do not change. A conversion failure, transfer edge or unfinished recompression quantum suppresses evacuation rather than hiding the invariant failure behind movement.
         """#)
 
+        DocText("Directed execution of the rungs").docHeading(1).tocID("directed-rungs")
+
+        DocText(#"""
+        The measured pass is not a policy sketch beside the memory owner: `executeVirtPressurePass` joins the reclamation skeleton to the real object space, compressed-pool directory, swap ledger and fault director in one serialized pass. Availability comes from the incremental clean-file, compression-candidate and compressed-age cardinalities. Volatile purge is reported as means evidence rather than a dishonest exact page count because volatile discard is object-granular and pin or seal state is per page; the planner still caps the rung by the pass goal exactly as it caps the exact cardinalities.
+        """#)
+
+        DocText(#"""
+        Every rung mutation is revocation-first. Volatile discard, clean-file eviction, compression and swap write-out drain the exact backing's consumers through the fault director's bounded translation quanta before storage ownership changes. Production is counted after the backing transfer edge closes, never merely because a candidate was selected. Volatile overshoot is certified because one object cannot be partly discarded; every other mechanism is clamped to its assignment. This is what makes underproduction inheritance safe: a later rung inherits only deficit honestly left by earlier backing ownership work, never an accounting artifact.
+        """#)
+
+        DocText(#"""
+        `executeVirtPressureMaintenancePass` unifies that ladder with background maintenance. One physical aging epoch is shared by availability, recompression victim selection and shard-evacuation evidence; continuing a full conversion quantum never ages memory again merely because the fixed budget was spent. Recompression runs after the reclaim deficit has had its bounded chance and before evacuation, and evacuation receives only the remaining operations of the same quantum. The same aging report is therefore evidence for three decisions without three inconsistent snapshots of memory coldness.
+        """#)
+
         DocText("Evidence for waiters and jetsam").docHeading(1).tocID("evidence")
 
         DocText(#"""

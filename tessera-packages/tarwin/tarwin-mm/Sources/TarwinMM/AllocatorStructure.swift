@@ -53,7 +53,7 @@ public struct PerCPUCaches: ~Copyable {
     self.capacityPerLine = capacityPerLine
   }
 
-  private func lineIndex(cpu: Int, typeID: UInt64, sizeClass: Int) -> Int? {
+  private func lineIndex(cpu: Int, typeID: UInt64, sizeClass: Int, allocateEmpty: Bool) -> Int? {
     guard cpu >= 0, cpu < cpuCount, typeID != 0, sizeClass > 0 else { return nil }
     let first = cpu * linesPerCPU
     let end = first + linesPerCPU
@@ -62,7 +62,7 @@ public struct PerCPUCaches: ~Copyable {
       if lines[i].typeID == typeID && lines[i].sizeClass == sizeClass { return i }
       if empty == -1 && lines[i].count == 0 { empty = i }
     }
-    guard empty != -1 else { return nil }
+    guard allocateEmpty, empty != -1 else { return nil }
     lines[empty].cpu = cpu
     lines[empty].typeID = typeID
     lines[empty].sizeClass = sizeClass
@@ -73,8 +73,12 @@ public struct PerCPUCaches: ~Copyable {
     line * capacityPerLine + position
   }
 
+  /// Cache one freed object at the front of its CPU's exact type/size line.
+  /// Only a push may assign an empty line to a type; lookup operations never
+  /// consume the fixed front merely by missing.
   public borrowing func push(cpu: Int, typeID: UInt64, sizeClass: Int, pointer: UInt) -> Bool {
-    guard pointer != 0, let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass),
+    guard pointer != 0,
+      let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass, allocateEmpty: true),
       lines[line].count < capacityPerLine
     else { return false }
     objects[objectIndex(line: line, position: lines[line].count)] = pointer
@@ -82,8 +86,11 @@ public struct PerCPUCaches: ~Copyable {
     return true
   }
 
+  /// Remove the most recently cached object of exactly this type and size on
+  /// this CPU. A miss is only a miss: it must not relabel an empty line and
+  /// thereby starve a type that later has a real object to cache.
   public borrowing func pop(cpu: Int, typeID: UInt64, sizeClass: Int) -> UInt? {
-    guard let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass),
+    guard let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass, allocateEmpty: false),
       lines[line].count != 0
     else { return nil }
     lines[line].count -= 1
@@ -93,8 +100,10 @@ public struct PerCPUCaches: ~Copyable {
     return pointer == 0 ? nil : pointer
   }
 
+  /// Drain exactly one type/size line, returning its objects through `body`.
   public borrowing func flush(cpu: Int, typeID: UInt64, sizeClass: Int, body: (UInt) -> Void) -> Int {
-    guard let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass) else { return 0 }
+    guard let line = lineIndex(cpu: cpu, typeID: typeID, sizeClass: sizeClass, allocateEmpty: false)
+    else { return 0 }
     let count = lines[line].count
     for position in stride(from: count - 1, through: 0, by: -1) {
       let index = objectIndex(line: line, position: position)

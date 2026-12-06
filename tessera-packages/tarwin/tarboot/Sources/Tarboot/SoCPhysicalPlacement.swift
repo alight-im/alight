@@ -38,92 +38,6 @@ private func alignSoCUp(_ value: UInt64, alignment: UInt64) -> UInt64? {
   return (value + mask) & ~mask
 }
 
-private func siftPlacementCuts(_ cuts: UnsafeMutableBufferPointer<UInt64>, count: Int, root: Int) {
-  var parent = root
-  while true {
-    let left = parent * 2 + 1
-    let right = left + 1
-    var largest = parent
-    if left < count && cuts[largest] < cuts[left] { largest = left }
-    if right < count && cuts[largest] < cuts[right] { largest = right }
-    if largest == parent { return }
-    let value = cuts[parent]
-    cuts[parent] = cuts[largest]
-    cuts[largest] = value
-    parent = largest
-  }
-}
-
-private func sortPlacementCuts(_ cuts: UnsafeMutableBufferPointer<UInt64>, count: Int) {
-  if count < 2 { return }
-  var root = count / 2
-  while root > 0 {
-    root -= 1
-    siftPlacementCuts(cuts, count: count, root: root)
-  }
-  var end = count
-  while end > 1 {
-    end -= 1
-    let value = cuts[0]
-    cuts[0] = cuts[end]
-    cuts[end] = value
-    siftPlacementCuts(cuts, count: end, root: 0)
-  }
-}
-
-private func addPlacementCut(
-  _ cuts: UnsafeMutableBufferPointer<UInt64>, count: inout Int, value: UInt64
-) -> Bool {
-  guard count < cuts.count else { return false }
-  cuts[count] = value
-  count += 1
-  return true
-}
-
-private func addExclusionCuts(
-  _ spans: UnsafeBufferPointer<SoCMemorySpan>, cuts: UnsafeMutableBufferPointer<UInt64>,
-  count: inout Int, bankStart: UInt64, bankEnd: UInt64
-) -> Bool {
-  for span in spans {
-    let end = endOfSoCSpan(span)
-    if end <= bankStart { continue }
-    if span.base >= bankEnd { break }
-    let start = max(span.base, bankStart)
-    let clippedEnd = min(end, bankEnd)
-    guard addPlacementCut(cuts, count: &count, value: start),
-      addPlacementCut(cuts, count: &count, value: clippedEnd)
-    else { return false }
-  }
-  return true
-}
-
-private func firstExclusionEndingAfter(
-  _ spans: UnsafeBufferPointer<SoCMemorySpan>, start: UInt64
-) -> Int {
-  var low = 0
-  var high = spans.count
-  while low < high {
-    let middle = low + (high - low) / 2
-    if endOfSoCSpan(spans[middle]) <= start { low = middle + 1 } else { high = middle }
-  }
-  return low
-}
-
-private func sortedExclusionIntersects(
-  _ spans: UnsafeBufferPointer<SoCMemorySpan>, start: UInt64, end: UInt64
-) -> Bool {
-  let index = firstExclusionEndingAfter(spans, start: start)
-  return index < spans.count && spans[index].base < end
-}
-
-private func segmentIsFree(
-  reservations: UnsafeBufferPointer<SoCMemorySpan>, pinned: UnsafeBufferPointer<SoCMemorySpan>,
-  start: UInt64, end: UInt64
-) -> Bool {
-  !sortedExclusionIntersects(reservations, start: start, end: end)
-    && !sortedExclusionIntersects(pinned, start: start, end: end)
-}
-
 private func placementCount(
   start: UInt64, end: UInt64, bytes: UInt64, alignment: UInt64
 ) -> UInt64 {
@@ -131,6 +45,12 @@ private func placementCount(
     bytes <= end - first
   else { return 0 }
   return 1 + (end - first - bytes) / alignment
+}
+
+private func firstAlignedPlacement(start: UInt64, alignment: UInt64, rank: UInt64) -> UInt64 {
+  // The caller reaches this helper only after `placementCount` proved that the
+  // aligned first position exists and rank is inside that segment.
+  ((start + alignment - 1) & ~(alignment - 1)) + rank * alignment
 }
 
 /// Count or select uniformly among all aligned physical positions available
@@ -153,9 +73,14 @@ private func placementCount(
 /// partial page at the outside of a contiguous run are not placement
 /// candidates, but an unaligned edge shared by two adjacent nodes is interior
 /// memory. All suitable starts in all banks have equal weight; there is no
-/// per-bank or per-descriptor bias. `cuts` is caller-owned scratch whose
-/// contents are not meaningful on return. Its capacity must be at least
-/// `2 * (reservations.count + pinned.count + 1)`.
+/// per-bank or per-descriptor bias.
+///
+/// The walk is a two-pass linear sweep over the already sorted banks and the
+/// union of the two sorted exclusion inventories. It performs no allocation,
+/// cut sorting or quadratic rescanning: one pass counts the uniform position
+/// space and the second selects the sampled rank. Because both passes use the
+/// same immutable evidence, a rank selected in the first pass's count is the
+/// same physical position in the second pass.
 ///
 /// The function inspects memory evidence only. It neither writes memory nor
 /// publishes the selected extent; composition must pin the exact result in
@@ -167,22 +92,50 @@ public func chooseSoCPhysicalPlacement(
   pageSize: UInt64,
   bytes: UInt64,
   alignment: UInt64,
-  randomWord: UInt64,
-  cuts: UnsafeMutableBufferPointer<UInt64>
+  randomWord: UInt64
 ) -> SoCPhysicalPlacement? {
-  let maxExclusions = Int.max / 2 - 1
   guard !memoryBanks.isEmpty, bytes > 0, isPowerOfTwo(pageSize), pageSize >= 4096,
     isPowerOfTwo(alignment), alignment >= pageSize,
     normalizedSoCSpans(memoryBanks), normalizedSoCSpans(reservations),
-    normalizedSoCSpans(pinned),
-    pinned.count <= maxExclusions,
-    reservations.count <= maxExclusions - pinned.count,
-    cuts.count >= 2 * (reservations.count + pinned.count + 1)
+    normalizedSoCSpans(pinned)
   else { return nil }
 
   func pass(select rank: inout UInt64?) -> UInt64? {
     var total: UInt64 = 0
     var bankIndex = 0
+    var reservationIndex = 0
+    var pinnedIndex = 0
+
+    func account(start: UInt64, end: UInt64) -> UInt64? {
+      let countHere = placementCount(start: start, end: end, bytes: bytes, alignment: alignment)
+      if rank != nil {
+        if rank! < countHere {
+          return firstAlignedPlacement(start: start, alignment: alignment, rank: rank!)
+        }
+        rank! -= countHere
+      } else {
+        // Disjoint aligned positions in disjoint segments cannot overflow:
+        // alignment is at least 4096, so even the entire address space has
+        // at most 2^52 positions.
+        total += countHere
+      }
+      return nil
+    }
+
+    func nextExclusion() -> (span: SoCMemorySpan, pinnedList: Bool)? {
+      let haveReservation = reservationIndex < reservations.count
+      let havePinned = pinnedIndex < pinned.count
+      if haveReservation, havePinned {
+        let reservation = reservations[reservationIndex]
+        let pin = pinned[pinnedIndex]
+        return pin.base < reservation.base
+          ? (pin, true) : (reservation, false)
+      }
+      if haveReservation { return (reservations[reservationIndex], false) }
+      if havePinned { return (pinned[pinnedIndex], true) }
+      return nil
+    }
+
     while bankIndex < memoryBanks.count {
       let rawStart = memoryBanks[bankIndex].base
       var rawEnd = endOfSoCSpan(memoryBanks[bankIndex])
@@ -197,40 +150,48 @@ public func chooseSoCPhysicalPlacement(
       guard let bankStart = alignSoCUp(rawStart, alignment: pageSize) else { return nil }
       let bankEnd = rawEnd & ~(pageSize - 1)
       if bankStart >= bankEnd { continue }
-      var cutCount = 0
-      guard addPlacementCut(cuts, count: &cutCount, value: bankStart),
-        addPlacementCut(cuts, count: &cutCount, value: bankEnd),
-        addExclusionCuts(
-          reservations, cuts: cuts, count: &cutCount, bankStart: bankStart, bankEnd: bankEnd),
-        addExclusionCuts(
-          pinned, cuts: cuts, count: &cutCount, bankStart: bankStart, bankEnd: bankEnd)
-      else { return nil }
-      sortPlacementCuts(cuts, count: cutCount)
-      var position = 0
-      while position + 1 < cutCount {
-        let start = cuts[position]
-        var next = position + 1
-        while next < cutCount && cuts[next] == start { next += 1 }
-        guard next < cutCount else { break }
-        let end = cuts[next]
-        if start < end
-          && segmentIsFree(reservations: reservations, pinned: pinned, start: start, end: end)
-        {
-          let countHere = placementCount(start: start, end: end, bytes: bytes, alignment: alignment)
-          if rank != nil {
-            if rank! < countHere {
-              return firstAlignedPlacement(start: start, alignment: alignment, rank: rank!)
-            }
-            rank! -= countHere
-          } else {
-            // Disjoint aligned positions in disjoint segments cannot overflow:
-            // alignment is at least 4096, so even the entire address space has
-            // at most 2^52 positions.
-            total += countHere
-          }
-        }
-        position = next
+
+      while reservationIndex < reservations.count
+        && endOfSoCSpan(reservations[reservationIndex]) <= bankStart
+      { reservationIndex += 1 }
+      while pinnedIndex < pinned.count && endOfSoCSpan(pinned[pinnedIndex]) <= bankStart {
+        pinnedIndex += 1
       }
+
+      var freeStart = bankStart
+      sweep: while freeStart < bankEnd {
+        guard let next = nextExclusion() else { break }
+        let span = next.span
+        if span.base >= bankEnd { break }
+        let spanEnd = endOfSoCSpan(span)
+        let clippedStart = max(span.base, bankStart)
+        let clippedEnd = min(spanEnd, bankEnd)
+
+        if clippedEnd <= freeStart {
+          // The exclusion is wholly behind the current free cursor. It cannot
+          // straddle this bank's end in that state, so consuming it is exact.
+          if next.pinnedList { pinnedIndex += 1 } else { reservationIndex += 1 }
+          continue
+        }
+
+        if clippedStart > freeStart,
+          let selected = account(start: freeStart, end: clippedStart)
+        { return selected }
+
+        freeStart = max(freeStart, clippedEnd)
+        if spanEnd > bankEnd {
+          // A span reaching past this bank may also cover the next bank. Leave
+          // its index in place; because it closes the rest of this bank, the
+          // sweep can continue there without rescanning earlier evidence.
+          freeStart = bankEnd
+          break sweep
+        }
+        if next.pinnedList { pinnedIndex += 1 } else { reservationIndex += 1 }
+      }
+
+      if freeStart < bankEnd,
+        let selected = account(start: freeStart, end: bankEnd)
+      { return selected }
     }
     return total
   }
@@ -242,10 +203,4 @@ public func chooseSoCPhysicalPlacement(
   var rank: UInt64? = randomWord % total
   guard let selected = pass(select: &rank) else { return nil }
   return .placement(selected)
-}
-
-private func firstAlignedPlacement(start: UInt64, alignment: UInt64, rank: UInt64) -> UInt64 {
-  // The caller reaches this helper only after `placementCount` proved that the
-  // aligned first position exists and rank is inside that segment.
-  ((start + alignment - 1) & ~(alignment - 1)) + rank * alignment
 }

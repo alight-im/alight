@@ -735,11 +735,11 @@ public func zstdLevel1Compress<S: ByteSource, D: ByteBuffer, H: MatchTable>(
 }
 
 private func rawLiteralsHeader<S: ByteSource>(
-  _ input: S, at: UInt64, end: UInt64
+  _ input: S, at: UInt64, end: UInt64, kind: UInt8 = 0
 ) -> (size: UInt64, bytes: UInt64)? {
   guard at < end else { return nil }
   let first = input.byteAt(at)
-  guard first & 3 == 0 else { return nil }
+  guard (first & 3) == kind else { return nil }
   let format = (first >> 2) & 3
   if format == 0 || format == 2 { return (UInt64(first >> 3), 1) }
   if format == 1 {
@@ -754,51 +754,62 @@ private func rawLiteralsHeader<S: ByteSource>(
 }
 
 
-/// Decoder state for one frame: the literals tree and repeat-offset history
-/// carried between blocks, and the current block's sequence tables.
+/// Decoder state for one frame: the literals tree, repeat-offset history and
+/// sequence tables carried between blocks. A table may be reused only after
+/// an earlier block of the same frame defined it.
 private struct ZstdDecoder: ~Copyable {
   var huffman = ZstdHuffmanDecoder()
   var literalLengths = ZstdFSEDecoder()
   var matchLengths = ZstdFSEDecoder()
   var offsets = ZstdFSEDecoder()
+  var literalLengthsValid = false
+  var matchLengthsValid = false
+  var offsetsValid = false
   var repeat0: UInt64 = 1
   var repeat1: UInt64 = 4
   var repeat2: UInt64 = 8
 }
 
-/// Read one sequence table in the given mode: predefined, single-symbol or
-/// transmitted. Repeat mode is outside the published subset.
+/// Read one sequence table in the given mode: predefined, single-symbol,
+/// transmitted or repeat. Repeat mode is the standard's reference to the
+/// table of the same kind last defined in this frame; it is malformed before
+/// such a definition exists.
 @inline(never)
 private func zstdReadTable<S: ByteSource>(
   _ input: S, mode: UInt8, limit: Int,
-  table: inout ZstdFSEDecoder, pos: inout UInt64, end: UInt64
+  table: inout ZstdFSEDecoder, valid: inout Bool, pos: inout UInt64, end: UInt64
 ) -> Bool {
+  if mode == 3 { return valid }
+  let built: Bool
   if mode == 0 {
     // The symbol limit names the table: 36 literal lengths, 29 offsets,
     // 53 match lengths.
-    if limit == 36 { return table.build(zstdPredefinedLiteralLengths()) }
-    if limit == 29 { return table.build(zstdPredefinedOffsets()) }
-    return table.build(zstdPredefinedMatchLengths())
-  }
-  if mode == 1 {
+    if limit == 36 { built = table.build(zstdPredefinedLiteralLengths()) }
+    else if limit == 29 { built = table.build(zstdPredefinedOffsets()) }
+    else { built = table.build(zstdPredefinedMatchLengths()) }
+  } else if mode == 1 {
     guard pos < end, Int(input.byteAt(pos)) < limit else { return false }
     table.buildSingle(Int(input.byteAt(pos)))
     pos += 1
-    return true
+    built = true
+  } else {
+    var d = ZstdDistribution()
+    guard mode == 2, pos < end,
+      let used = zstdReadDistribution(input, at: pos, bytes: end - pos, limit: limit, into: &d)
+    else { return false }
+    built = table.build(d)
+    if built { pos += used }
   }
-  var d = ZstdDistribution()
-  guard mode == 2, pos < end,
-    let used = zstdReadDistribution(input, at: pos, bytes: end - pos, limit: limit, into: &d),
-    table.build(d)
-  else { return false }
-  pos += used
-  return true
+  valid = built
+  return built
 }
 
 /// Streaming source of one block's literals, raw or Huffman coded in one or
 /// four streams, consumed strictly in order by sequence execution.
 private struct ZstdLiterals {
   var raw = true
+  var rle = false
+  var rleByte: UInt8 = 0
   var position: UInt64 = 0
   var remaining: UInt64 = 0
   var streams = 0
@@ -821,6 +832,7 @@ private struct ZstdLiterals {
   mutating func next<S: ByteSource>(_ input: S, _ table: inout ZstdHuffmanDecoder) -> UInt8? {
     guard remaining != 0 else { return nil }
     remaining -= 1
+    if rle { return rleByte }
     if raw {
       position += 1
       return input.byteAt(position - 1)
@@ -836,7 +848,7 @@ private struct ZstdLiterals {
 
   /// Every literal consumed and every stream read to exactly its start.
   func finished() -> Bool {
-    remaining == 0 && (raw || (bits.left == 0 && stream + 1 == streams))
+    remaining == 0 && (raw || rle || (bits.left == 0 && stream + 1 == streams))
   }
 }
 
@@ -862,7 +874,16 @@ private func decodeCompressedBlock<S: ByteSource, D: ByteBuffer>(
     literals.remaining = header.size
     sequencePos = literals.position + header.size
   } else if kind == 1 {
-    return false
+    // RLE literals use the same size header as raw literals, followed by
+    // exactly one repeated byte rather than regenerated-size bytes.
+    guard let header = rawLiteralsHeader(input, at: pos, end: end, kind: 1),
+      end - pos - header.bytes >= 1
+    else { return false }
+    literals.raw = false
+    literals.rle = true
+    literals.rleByte = input.byteAt(pos + header.bytes)
+    literals.remaining = header.size
+    sequencePos = pos + header.bytes + 1
   } else {
     let format = UInt64((input.byteAt(pos) >> 2) & 3)
     let headerBytes: UInt64 = format < 2 ? 3 : (format == 2 ? 4 : 5)
@@ -933,13 +954,16 @@ private func decodeCompressedBlock<S: ByteSource, D: ByteBuffer>(
     guard modes & 3 == 0,
       zstdReadTable(
         input, mode: modes >> 6, limit: 36,
-        table: &decoder.literalLengths, pos: &sequencePos, end: end),
+        table: &decoder.literalLengths, valid: &decoder.literalLengthsValid,
+        pos: &sequencePos, end: end),
       zstdReadTable(
         input, mode: (modes >> 4) & 3, limit: 29,
-        table: &decoder.offsets, pos: &sequencePos, end: end),
+        table: &decoder.offsets, valid: &decoder.offsetsValid,
+        pos: &sequencePos, end: end),
       zstdReadTable(
         input, mode: (modes >> 2) & 3, limit: 53,
-        table: &decoder.matchLengths, pos: &sequencePos, end: end),
+        table: &decoder.matchLengths, valid: &decoder.matchLengthsValid,
+        pos: &sequencePos, end: end),
       sequencePos < end,
       var bits = ZstdBackwardBits(input, base: sequencePos, count: end - sequencePos)
     else { return false }
@@ -1015,9 +1039,8 @@ private func decodeCompressedBlock<S: ByteSource, D: ByteBuffer>(
 
 /// Decode the raw/RLE/compressed single-segment zstd frames produced above.
 /// `logical` is authenticated object metadata, not attacker-controlled frame
-/// content. RLE literals, repeated sequence tables, accuracy logs above six,
-/// dictionaries and checksums are outside the kernel encoder's published
-/// subset and are rejected rather than guessed.
+/// content. Accuracy logs above six, dictionaries and checksums are outside
+/// the kernel encoder's published subset and are rejected rather than guessed.
 public func zstdDecompress<S: ByteSource, D: ByteBuffer>(
   _ input: S, stored: UInt64, output: inout D, logical: UInt64
 ) -> Bool {

@@ -99,13 +99,23 @@ public func x64WriteTSS(
 }
 
 /// Serialize the fixed seven-entry Tarwin GDT into caller-pinned storage.
+/// `tssLimit` is architectural publication evidence, not a free descriptor
+/// field: Tarwin composes either the 104-byte bitmapless TSS (limit 103,
+/// refusing every user port) or the complete TSS plus 8,192 permission bytes
+/// and terminator (limit 8,296). Intermediate limits are partial-bitmap
+/// shapes this package deliberately cannot publish.
 // Invariant: The guard proved `X64GDTLayout.byteCount` bytes at a non-nil
 // base, and `write64` is called only with the layout's entry indices, each of
 // which ends inside that count.
 @_semantics("tarwin.context.any")
-public func x64WriteGDT(into storage: UnsafeMutableRawBufferPointer, tssBase: UInt64) -> Bool {
+public func x64WriteGDT(
+  into storage: UnsafeMutableRawBufferPointer,
+  tssBase: UInt64,
+  tssLimit: UInt32 = 103
+) -> Bool {
+  guard tssLimit == 103 || tssLimit == 8_296 else { return false }
   guard storage.count >= X64GDTLayout.byteCount, let base = storage.baseAddress,
-    let tss = x64TSSDescriptor(base: tssBase, limit: 103)
+    let tss = x64TSSDescriptor(base: tssBase, limit: tssLimit)
   else { return false }
   @_semantics("tarwin.context.any")
   func write64(_ value: UInt64, entry: Int) {

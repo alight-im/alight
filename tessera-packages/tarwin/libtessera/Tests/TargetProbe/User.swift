@@ -1430,9 +1430,10 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let job = Handle(raw: inheritedJob())
 
   // 0. The kernel's bootstrap channel carries the process's one Startup
-  // message. Decoding it yields the executable node and the launch and
-  // entitlement Memory objects; their strict records then yield the
-  // process's arguments and its binary-searchable entitlement set.
+  // message. The runtime-startup composition decodes it into the startup
+  // table and copies launch and entitlement Memory into strict records:
+  // the executable node, the process's arguments and its binary-searchable
+  // entitlement set.
   var original = Handle.invalid
   var launch = Handle.invalid
   var entitlements = Handle.invalid
@@ -1440,57 +1441,55 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   var startupBytes = InlineArray<72, UInt8>(repeating: 0)
   var startupHandles = InlineArray<3, Handle>(repeating: .invalid)
   var launchCopy = InlineArray<4096, UInt8>(repeating: 0)
+  var entitlementCopy = InlineArray<4096, UInt8>(repeating: 0)
   var entitlementOffsets = InlineArray<4, UInt32>(repeating: 0)
   withUnsafeMutableBytes(of: &startupBytes) { messageBytes in
     withUnsafeMutableBytes(of: &startupHandles) { handleBytes in
       let handles = handleBytes.bindMemory(to: Handle.self)
-      guard let startup = try? kernel.startupMessage(
-        bootstrap, bytes: messageBytes, handles: handles),
-        startup.entryCount == 3, startup.flags.rawValue == 0,
-        startup.appId == 0, startup.processId != 0, startup.jobId != 0,
-        let executable = startup.handle(.executable), let launchHandle = startup.handle(.launch),
-        let entitlementHandle = startup.handle(.entitlements),
-        let launchDescription = try? kernel.handleInfo(launchHandle),
-        let entitlementDescription = try? kernel.handleInfo(entitlementHandle),
-        launchDescription.rights
-          == Rights(rawValue: Rights.inspect.rawValue | Rights.read.rawValue),
-        entitlementDescription.rights == launchDescription.rights,
-        startup.handle(.stdOut) == nil
-      else { return }
-      original = executable
-      launch = launchHandle
-      entitlements = entitlementHandle
-      var argumentMarks: UInt64 = 0
-      let argumentsRead = withUnsafeMutableBytes(of: &launchCopy) { copy -> Bool in
-        guard let arguments = try? kernel.processArguments(startup: startup, bytes: copy),
-          arguments.count == 2
-        else { return false }
-        arguments.forEachArgument { argument in
-          if sameBytes(argument, "probe") { argumentMarks |= 1 }
-          if sameBytes(argument, "--startup") { argumentMarks |= 2 }
-        }
-        return argumentMarks == 3
-      }
-      // The launch bytes are dead once their view has been checked; the one
-      // page-sized copy buffer is reused for the equally page-sized set.
-      let entitlementsRead = withUnsafeMutableBytes(of: &launchCopy) { copy -> Bool in
-        withUnsafeMutableBytes(of: &entitlementOffsets) { rawOffsets -> Bool in
-          let offsets = rawOffsets.bindMemory(to: UInt32.self)
-          guard let set = try? kernel.entitlementSet(
-            startup: startup, bytes: copy, offsets: offsets),
-            set.count == 2,
-            set.contains(Script.bytes(Script.powerWakeEntitlement)),
-            set.contains(Script.bytes(Script.realtimeEntitlement)),
-            !set.contains(Script.bytes(Script.missingEntitlement))
-          else { return false }
-          guard let value = set.value(Script.bytes(Script.powerWakeEntitlement)),
-            value.count == 1, value[0] == 1
-          else { return false }
-          if set.value(Script.bytes(Script.realtimeEntitlement)) != nil { return false }
-          return true
+      withUnsafeMutableBytes(of: &launchCopy) { launchBytes in
+        withUnsafeMutableBytes(of: &entitlementCopy) { entitlementBytes in
+          withUnsafeMutableBytes(of: &entitlementOffsets) { rawOffsets in
+            let offsets = rawOffsets.bindMemory(to: UInt32.self)
+            guard let startup = try? kernel.runtimeStartup(
+              bootstrap, startupBytes: messageBytes, startupHandles: handles,
+              launchBytes: launchBytes, entitlementBytes: entitlementBytes,
+              entitlementOffsets: offsets),
+              startup.message.entryCount == 3, startup.message.flags.rawValue == 0,
+              startup.message.appId == 0, startup.message.processId != 0,
+              startup.message.jobId != 0,
+              let executable = startup.table.handle(.executable),
+              let launchHandle = startup.table.handle(.launch),
+              let entitlementHandle = startup.table.handle(.entitlements),
+              let launchDescription = try? kernel.handleInfo(launchHandle),
+              let entitlementDescription = try? kernel.handleInfo(entitlementHandle),
+              launchDescription.rights
+                == Rights(rawValue: Rights.inspect.rawValue | Rights.read.rawValue),
+              entitlementDescription.rights == launchDescription.rights,
+              startup.table.handle(.stdOut) == nil
+            else { return }
+            original = executable
+            launch = launchHandle
+            entitlements = entitlementHandle
+            var argumentMarks: UInt64 = 0
+            startup.arguments.forEachArgument { argument in
+              if sameBytes(argument, "probe") { argumentMarks |= 1 }
+              if sameBytes(argument, "--startup") { argumentMarks |= 2 }
+            }
+            guard startup.arguments.count == 2 else { return }
+            let set = startup.entitlements
+            let entitlementsRead = set.count == 2
+              && set.contains(Script.bytes(Script.powerWakeEntitlement))
+              && set.contains(Script.bytes(Script.realtimeEntitlement))
+              && !set.contains(Script.bytes(Script.missingEntitlement))
+              && set.value(Script.bytes(Script.realtimeEntitlement)) == nil
+            guard argumentMarks == 3, entitlementsRead,
+              let value = set.value(Script.bytes(Script.powerWakeEntitlement)),
+              value.count == 1, value[0] == 1
+            else { return }
+            startupPassed = true
+          }
         }
       }
-      startupPassed = argumentsRead && entitlementsRead
     }
   }
   guard startupPassed, original.isValid, launch.isValid, entitlements.isValid,

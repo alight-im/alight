@@ -198,6 +198,39 @@ for count in [0, 64, LaunchInfo.maximumArguments] {
   precondition(decoded != 0)
 }
 
+// Building a startup table is bounded one-time process work. The worst
+// version-1 shape is 64 distinct entries: direct-map insertion plus proof
+// that no tag shadows another. Measure that maximum rather than a convenient
+// small table.
+do {
+  var startupBytes = [UInt8](repeating: 0, count: StartupMessage.maximumByteCount)
+  startupBytes.withUnsafeMutableBytes { raw in
+    Wire.put(StartupMessage.magic, raw, 0)
+    Wire.put(StartupMessage.version, raw, 4)
+    Wire.put(UInt32(64), raw, 8)
+    Wire.put(UInt32(1), raw, 12)
+    for index in 0..<64 {
+      let at = StartupMessage.headerByteCount + index * 8
+      Wire.put(UInt32(32 + index), raw, at)
+      Wire.put(UInt32(index), raw, at + 4)
+    }
+  }
+  let startupHandles = (0..<64).map { Handle(raw: UInt64($0 + 1)) }
+  var consumed = 0
+  measure("startup table construction, 64 entries", iterations: 100_000) { _ in
+    startupBytes.withUnsafeBytes { raw in
+      startupHandles.withUnsafeBufferPointer { handles in
+        if let message = try? StartupMessage(bytes: raw, handles: handles),
+          let table = try? StartupTable(message: message)
+        {
+          consumed &+= (table.system == nil ? 1 : 2)
+        }
+      }
+    }
+  }
+  precondition(consumed != 0)
+}
+
 // The Launcher's Process.create marshals a fixed 64-byte record: constant
 // work, whatever the process is made from.
 do {
@@ -808,6 +841,57 @@ do {
   }
 }
 
+
+// Endpoint option calls are fixed-word control operations: validation of the
+// selector and u32 shape plus one marshal. The gate returns immediately, so
+// this measures LibTessera's own control-plane cost rather than network work.
+do {
+  var value = UInt32(1).littleEndian
+  withUnsafeBytes(of: &value) { bytes in
+    measure("endpoint set u32 option", iterations: iterations) { i in
+      try? tessera.endpointSetOption(Handle(raw: UInt64(i) | 1), option: .keepAliveCount, value: bytes)
+    }
+  }
+  withUnsafeMutableBytes(of: &value) { bytes in
+    measure("endpoint get u32 option", iterations: iterations) { i in
+      _ = try? tessera.endpointGetOption(Handle(raw: UInt64(i) | 1), option: .keepAliveCount, out: bytes)
+    }
+  }
+
+  // The two non-u32 shapes take different validation paths: fixed
+  // NetAddress-plus-interface width and UTF-8 scanning of the interface name.
+  let membership = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: NetAddress.byteCount + 4, alignment: 8)
+  defer { membership.deallocate() }
+  membership.initializeMemory(as: UInt8.self, repeating: 0)
+  measure("endpoint set multicast option", iterations: iterations) { i in
+    try? tessera.endpointSetOption(
+      Handle(raw: UInt64(i) | 1), option: .multicastJoin,
+      value: UnsafeRawBufferPointer(membership))
+  }
+  let interfaceName = Array("loopback0".utf8)
+  interfaceName.withUnsafeBytes { bytes in
+    measure("endpoint set interface option", iterations: iterations) { i in
+      try? tessera.endpointSetOption(
+        Handle(raw: UInt64(i) | 1), option: .bindToInterface, value: bytes)
+    }
+  }
+}
+
+// Picker.present marshals a fixed 96-byte options record plus the 32-byte
+// interaction token in one six-word entry. The input record is fixed here;
+// the measurement is validation, encoding and call construction.
+do {
+  var options = PickerOptions(rights: [.read], lifetime: .session)
+  options.flags = [.allowSubtree, .showHidden]
+  let token = InteractionToken(id: GrantId(low: 1, high: 2), surfaceId: 3, issued: 4)
+  measure("picker present marshal", iterations: iterations) { i in
+    try? tessera.pickerPresent(
+      presence: Handle(raw: 5), mode: .openDirectories, options: options, token: token,
+      port: Handle(raw: 9), key: UInt64(i))
+  }
+}
+
 // The hypervisor domain (section 23.3). The gate stands in for the kernel
 // by writing what it would: an exit record, and one dirty bit per word.
 // What is measured is the library's own cost per exit, and that a dirty log
@@ -971,8 +1055,32 @@ do {
   measure("stream loss reported", iterations: iterations) { i in
     try? stream.streamLost(end, count: UInt64(i | 1))
   }
+  // A client open marshals the same 96-byte canonical record whether the
+  // buffer size is explicit or zero meaning "compute it from the format";
+  // typed format encode/decode is fixed work over the union's 64 bytes.
+  let audioFormat = AudioStreamFormat(
+    sampleRate: 48_000, channels: 2, sampleFormat: .f32, framesPerBuffer: 480,
+    channelMask: 0x3)
+  let audioWire = StreamFormat(audio: audioFormat)
+  measure("audio stream format encoded", iterations: iterations) { i in
+    var changing = audioFormat
+    changing.sampleRate = 48_000 &+ UInt32(i & 1)
+    let wire = StreamFormat(audio: changing)
+    seen &+= wire.rawWords.0
+  }
+  measure("audio stream format decoded", iterations: iterations) { _ in
+    if let decodedFormat = audioWire.decodeAudio() {
+      seen &+= UInt64(decodedFormat.framesPerBuffer)
+    }
+  }
   for count in [2, 32] {
     let ring = [Handle](repeating: Handle(raw: 9), count: count)
+    var openDescriptor = StreamDescriptor(
+      deviceClass: .audioOutput, deviceId: 1, bufferCount: UInt32(count), bufferSize: 0)
+    openDescriptor.format = audioWire
+    measure("stream of \(count) slots opened, computed size", iterations: iterations) { _ in
+      try? stream.streamOpen(openDescriptor, port: Handle(raw: 9), key: 1)
+    }
     let descriptor = StreamDescriptor(
       deviceClass: .audioOutput, deviceId: 1, bufferCount: UInt32(count), bufferSize: 4096)
     ring.withUnsafeBufferPointer { ring in

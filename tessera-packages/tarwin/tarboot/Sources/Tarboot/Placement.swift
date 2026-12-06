@@ -97,21 +97,64 @@ public struct KernelPositions: Equatable, Sendable {
 }
 
 // Only called on the validated, sorted, immutable prefix from stageFirmwareMap.
+// UEFI may report one contiguous piece of unallocated memory as adjacent
+// conventional-memory descriptors. Those descriptors are not separate memory
+// pools: an allocation may cross their shared edge, so the uniform position
+// set is calculated after coalescing adjacent ordinary writable conventional
+// memory. Keeping the edge as a barrier would both omit the straddling
+// positions and overweight the positions inside small descriptors, violating
+// section 7.6's descriptor-count-independent distribution.
 func physicalBase(_ regions: UnsafeBufferPointer<FirmwareRegion>, bytes: UInt64, alignment: UInt64,
   word: UInt64) -> UInt64? {
+  func visitSpans(_ body: (CandidateSpan) -> Bool) -> Bool {
+    var runBase: UInt64 = 0
+    var runEnd: UInt64 = 0
+    var haveRun = false
+
+    func flush() -> Bool {
+      guard haveRun else { return true }
+      haveRun = false
+      let region = FirmwareRegion(
+        base: runBase, length: runEnd - runBase, type: 7, attributes: 8)
+      guard let span = CandidateSpan(region, bytes: bytes, alignment: alignment) else { return true }
+      return body(span)
+    }
+
+    for region in regions {
+      let ordinary = region.type == 7 && region.ordinaryWritableRAM
+        && validExtent(region.base, length: region.length)
+      let end = region.base + region.length
+      if ordinary, haveRun, region.base == runEnd {
+        runEnd = end
+        continue
+      }
+      guard flush() else { return false }
+      if ordinary {
+        runBase = region.base
+        runEnd = end
+        haveRun = true
+      }
+    }
+    return flush()
+  }
+
   var count: UInt64 = 0
-  for region in regions {
-    if let span = CandidateSpan(region, bytes: bytes, alignment: alignment) {
-      guard count <= UInt64.max - span.count else { return nil }
-      count += span.count
+  guard visitSpans({ span in
+    guard count <= UInt64.max - span.count else { return false }
+    count += span.count
+    return true
+  }), var rank = unbiasedRank(word, count: count)
+  else { return nil }
+
+  var selected: UInt64?
+  guard visitSpans({ span in
+    if rank < span.count {
+      selected = span.base + rank * alignment
+      return false
     }
-  }
-  guard var rank = unbiasedRank(word, count: count) else { return nil }
-  for region in regions {
-    if let span = CandidateSpan(region, bytes: bytes, alignment: alignment) {
-      if rank < span.count { return span.base + rank * alignment }
-      rank -= span.count
-    }
-  }
-  return nil
+    rank -= span.count
+    return true
+  }) || selected != nil
+  else { return nil }
+  return selected
 }

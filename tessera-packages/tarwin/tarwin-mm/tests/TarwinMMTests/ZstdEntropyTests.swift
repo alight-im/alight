@@ -1,7 +1,9 @@
 import TarwinMM
 import Testing
 
-#if canImport(Glibc)
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
 import Glibc
 #endif
 
@@ -108,6 +110,49 @@ private func unpack(_ frame: [UInt8], logical: Int) -> [UInt8]? {
 
 private let frameSizes = [1, 7, 8, 9, 63, 300, 1_023, 1_024, 4_096, 4_224, 16_384, 16_896, 40_000, 65_535]
 
+
+private func zstdTestBlockHeader(last: Bool, type: UInt32, size: Int) -> [UInt8] {
+  let value = (UInt32(size) << 3) | (type << 1) | (last ? 1 : 0)
+  return [UInt8(value & 255), UInt8((value >> 8) & 255), UInt8((value >> 16) & 255)]
+}
+
+private func zstdRleLiteralsFixture(logical: Int, byte: UInt8) -> [UInt8] {
+  // A single compressed block with no sequences: its RLE literals are the
+  // whole output. The size is small enough for the one-byte raw/RLE literals
+  // header, whose low two bits name the RLE kind.
+  let literals = [UInt8(logical << 3) | 1, byte, 0]
+  return [0x28, 0xb5, 0x2f, 0xfd, 0x20, UInt8(logical)]
+    + zstdTestBlockHeader(last: true, type: 2, size: literals.count) + literals
+}
+
+private func zstdRepeatedTableFixture() -> [UInt8] {
+  // Two compressed blocks, one sequence each. Both use single-symbol tables:
+  // literal-length code 1 (one literal), offset code 0 (repeat offset one)
+  // and match-length code 0 (length three). No code carries additional bits,
+  // so the backward bitstream is its one-bit end mark. The second block's
+  // mode byte is repeat/repeat/repeat (0xfc): it has no table descriptions
+  // and is valid only if the decoder carried the first block's tables.
+  let firstLiterals: [UInt8] = [8, 65]
+  let secondLiterals: [UInt8] = [8, 66]
+  let first = firstLiterals + [1, 0x54, 1, 0, 0, 1]
+  let second = secondLiterals + [1, 0xfc, 1]
+  return [0x28, 0xb5, 0x2f, 0xfd, 0x20, 8]
+    + zstdTestBlockHeader(last: false, type: 2, size: first.count) + first
+    + zstdTestBlockHeader(last: true, type: 2, size: second.count) + second
+}
+
+@Test func zstdStandardRleLiteralsAndRepeatedTablesDecode() {
+  let repeated = zstdRleLiteralsFixture(logical: 19, byte: 0x5a)
+  #expect(unpack(repeated, logical: 19) == [UInt8](repeating: 0x5a, count: 19))
+  #expect(unpack(zstdRepeatedTableFixture(), logical: 8) == Array("AAAABBBB".utf8))
+
+  // A repeat-mode first block has no table to repeat and must be refused.
+  var malformed = zstdRepeatedTableFixture()
+  let firstModes = 6 + 3 + 2 + 1
+  malformed[firstModes] = 0xfc
+  #expect(unpack(malformed, logical: 8) == nil)
+}
+
 @Test func zstdFramesRoundTripEveryShapeAndSize() {
   for shape in Shape.allCases {
     for (index, size) in frameSizes.enumerated() {
@@ -188,7 +233,7 @@ private let frameSizes = [1, 7, 8, 9, 63, 300, 1_023, 1_024, 4_096, 4_224, 16_38
   }
 }
 
-#if canImport(Glibc)
+#if canImport(Darwin) || canImport(Glibc)
 private typealias ReferenceDecompress = @convention(c) (
   UnsafeMutableRawPointer?, Int, UnsafeRawPointer?, Int
 ) -> Int
@@ -196,7 +241,12 @@ private typealias ReferenceIsError = @convention(c) (Int) -> UInt32
 
 @Test func zstdFramesDecodeWithTheReferenceLibrary() {
   var handle: UnsafeMutableRawPointer?
-  for name in ["libzstd.so.1", "libzstd.so"] where handle == nil { handle = dlopen(name, RTLD_LAZY) }
+  #if canImport(Darwin)
+  let referenceLibraryNames = ["libzstd.1.dylib", "libzstd.dylib"]
+  #else
+  let referenceLibraryNames = ["libzstd.so.1", "libzstd.so"]
+  #endif
+  for name in referenceLibraryNames where handle == nil { handle = dlopen(name, RTLD_LAZY) }
   guard let handle, let decompressSymbol = dlsym(handle, "ZSTD_decompress"),
     let isErrorSymbol = dlsym(handle, "ZSTD_isError")
   else {
@@ -227,9 +277,41 @@ private typealias ReferenceIsError = @convention(c) (Int) -> UInt32
     }
   }
 }
+
+@Test func zstdStandardFixturesDecodeWithTheReferenceLibrary() {
+  var handle: UnsafeMutableRawPointer?
+  #if canImport(Darwin)
+  let names = ["libzstd.1.dylib", "libzstd.dylib"]
+  #else
+  let names = ["libzstd.so.1", "libzstd.so"]
+  #endif
+  for name in names where handle == nil { handle = dlopen(name, RTLD_LAZY) }
+  guard let handle, let decompressSymbol = dlsym(handle, "ZSTD_decompress"),
+    let isErrorSymbol = dlsym(handle, "ZSTD_isError")
+  else {
+    Issue.record("reference zstd library unavailable")
+    return
+  }
+  defer { dlclose(handle) }
+  let decompress = unsafeBitCast(decompressSymbol, to: ReferenceDecompress.self)
+  let isError = unsafeBitCast(isErrorSymbol, to: ReferenceIsError.self)
+  for (frame, logical) in [
+    (zstdRleLiteralsFixture(logical: 19, byte: 0x5a), 19),
+    (zstdRepeatedTableFixture(), 8),
+  ] {
+    var decoded = [UInt8](repeating: 0, count: logical)
+    let produced = frame.withUnsafeBytes { source in
+      decoded.withUnsafeMutableBytes { destination in
+        decompress(destination.baseAddress, logical, source.baseAddress, frame.count)
+      }
+    }
+    #expect(isError(produced) == 0 && produced == logical)
+    #expect(unpack(frame, logical: logical) == decoded)
+  }
+}
 #endif
 
-#if canImport(Glibc)
+#if canImport(Darwin) || canImport(Glibc)
 private func monotonicNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_MONOTONIC, &time)
