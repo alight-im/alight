@@ -136,5 +136,25 @@ enum DecisionsConversionIntegrity {
         DocText(#"""
         Exact-cover audit at main sequence 20779: both markdown source digests remained the values above, all 6,242 sections under the regular source-derived headings across the 3,100 decision pages occurred exactly and in page order in their provenance-named rows, and reverse coverage left no non-table residue in any whole-line row. All 3,098 whole-line filename digests matched, the OB-091 and PD-133 split-row digests matched their documented inputs, and the quoted stray suffix equalled physical line 2897 exactly. All 49 shard-navigation pages linked their row pages exactly once in markdown-ledger source order; the tree had 3,152 unique Swift enum names, page titles and page paths, and all 3,160 explicit `doc:` links resolved. Re-running the strict gate on the final tree produced 3,152 documentation units, 22,197 flat nodes and 9,507 projected sections with zero diagnostics, zero warnings and all four compiler artifacts written.
         """#)
+
+        DocText(#"""
+        Tessera log audit at workspace sequence 20908: the cross-cutting source `docs/decisions.md` still had the digest above, and an audit independent of the conversion generator found exactly the nine row-start lines TJ-001 through TJ-009 and exactly one Swift page for each in the `tj` shard. Every filename digest matched the first eight SHA-256 digits of its physical markdown row, every page named its correct source line, every Decision and Reason section occurred exactly as the corresponding headed markdown cell, and both the Tessera log context and TJ shard navigation linked the nine pages exactly once in source order. This checked the mission-specific cross-cutting log directly rather than inferring its fidelity only from the larger Tarwin ledger audit.
+        """#)
+
+        DocText(#"""
+        The strict render gate was then re-run in this workspace. The final tree produced 3,152 documentation units with unique identifiers, titles and paths; all 3,160 explicit `doc:` links resolved; extraction, link resolution and catalog validation emitted zero diagnostics; strict mode completed with zero warnings; and all four compiler artifacts were written. The final catalog contained 22,199 flat nodes and 9,507 projected sections.
+        """#)
+
+        DocText(#"""
+        Round-11 reverification at workspace sequence 22999 repeated the mission-specific Tessera-log audit without using the conversion generator. `docs/decisions.md` still had the digest above and exactly the nine row-start lines TJ-001 through TJ-009 on physical lines 8 through 16; each row had exactly one page in the `tj` shard, each filename digest matched the first eight SHA-256 digits of its physical row, each provenance line number matched its source row, and every Decision and Reason section equalled its corresponding headed markdown cell exactly. Both the Tessera log context and the TJ shard navigation linked the nine row pages exactly once in source order, and all 3,160 explicit `doc:` links in the 3,152-file tree resolved to existing page paths.
+        """#)
+
+        DocText(#"""
+        The same round independently re-ran the exact-cover audit across all 3,100 decision pages without using the conversion generator. All 6,242 sections under the regular source-derived headings occurred exactly and in page order in their provenance-named rows after decoding markdown table escapes; removing those sections in source order left only row markers, identifiers, table delimiters and whitespace in every logical row. All 3,098 whole-line filename digests matched, the OB-091 and PD-133 split-row digests matched their documented inputs, the quoted stray suffix equalled physical line 2897 exactly, and the only repeated identifiers remained the three documented pairs AR-045, RC-014 and SY-001. All 49 shard-navigation pages linked their 3,100 row pages exactly once in markdown-ledger source order.
+        """#)
+
+        DocText(#"""
+        The round-11 strict render gate also passed with the final tree: 3,152 documentation units, unique identifiers, titles and paths, 22,202 flat nodes, 9,507 projected sections, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
     }
 }
