@@ -234,6 +234,131 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(bench.model.register(0x14), 1)
   }
 
+  // MARK: GPIO ranges
+
+  private func withGPIORanges(
+    _ description: inout PinctrlSingleDescription,
+    ranges: [PinctrlSingleGPIORange]? = nil
+  ) -> PinctrlSingleDescription {
+    description.gpioRanges = ranges ?? [
+      PinctrlSingleGPIORange(
+        handle: 30, nodeName: "gpio-a", pinBase: 4, pinCount: 3, gpioFunction: 5),
+      PinctrlSingleGPIORange(
+        handle: 31, nodeName: "gpio-overlap", pinBase: 5, pinCount: 2, gpioFunction: 6),
+      PinctrlSingleGPIORange(
+        handle: 32, nodeName: "gpio-broken", pinBase: 62, pinCount: 4, gpioFunction: 1),
+    ]
+    return description
+  }
+
+  func testGPIORequestMuxesThePinAndOwnsItUntilRelease() async throws {
+    var description = plain()
+    let bench = Bench(withGPIORanges(&description), reset: 0xffff_fff8)
+    try await bench.start().get()
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+    let pins = try bench.pins
+
+    try gpio.requestGPIO(pin: 6).get()
+    XCTAssertEqual(bench.model.register(0x18), 0xffff_fffd)
+    XCTAssertEqual(try pins.multiplexer(pin: 6).get(), 5)
+    XCTAssertNil(try pins.holder(pin: 6).get(), "a GPIO hold is not a selected state")
+    let accesses = bench.model.accesses
+    assertRefused(gpio.requestGPIO(pin: 6))
+    XCTAssertEqual(bench.model.accesses, accesses, "a duplicate request is refused before hardware")
+    assertUnsupported(pins.configure(pin: 6, PinConfiguration(bias: .pullUp)))
+    XCTAssertEqual(bench.model.accesses, accesses)
+
+    try gpio.releaseGPIO(pin: 6).get()
+    XCTAssertEqual(bench.model.register(0x18), 0xffff_ffff)
+    assertRefused(gpio.releaseGPIO(pin: 6))
+    // The line can be requested again after release.
+    try gpio.requestGPIO(pin: 6).get()
+    XCTAssertEqual(try pins.multiplexer(pin: 6).get(), 5)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testGPIOAndStateOwnershipExcludeEachOtherAtomically() async throws {
+    var description = plain()
+    let bench = Bench(withGPIORanges(&description))
+    try await bench.start().get()
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+    let pins = try bench.pins
+    let uart = try pins.state(firmwareHandle: 10).get()
+
+    try gpio.requestGPIO(pin: 5).get()
+    let writes = bench.model.writes
+    assertRefused(pins.select(state: uart, replacing: nil))
+    XCTAssertEqual(bench.model.writes, writes)
+    XCTAssertNil(try pins.holder(pin: 4).get())
+    assertRefused(gpio.releaseGPIO(pin: 4))
+    try gpio.releaseGPIO(pin: 5).get()
+
+    try pins.select(state: uart, replacing: nil).get()
+    let selectedWrites = bench.model.writes
+    assertRefused(gpio.requestGPIO(pin: 5))
+    XCTAssertEqual(bench.model.writes, selectedWrites)
+    XCTAssertEqual(try pins.multiplexer(pin: 5).get(), 1)
+  }
+
+  func testOverlappingGPIORangesUseFirmwareOrderAndBadRangesAreNotUsable() async throws {
+    var description = plain()
+    let bench = Bench(withGPIORanges(&description))
+    try await bench.start().get()
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+
+    try gpio.requestGPIO(pin: 5).get()
+    XCTAssertEqual(try bench.pins.multiplexer(pin: 5).get(), 5, "the first range wins the overlap")
+    assertRefused(gpio.requestGPIO(pin: 63))
+    assertRefused(gpio.requestGPIO(pin: 8))
+    let controller = try XCTUnwrap(try bench.pins as? PinctrlSingleController)
+    XCTAssertTrue(controller.diagnostics.contains { $0.contains("gpio-broken") })
+    XCTAssertEqual(controller.counters.gpioRequests, 1)
+    XCTAssertEqual(controller.counters.refusedGPIORequests, 2)
+  }
+
+  func testGPIORequestOnOnePinPerRegisterUsesTheBindingsInPlaceValue() async throws {
+    let description = PinctrlSingleDescription(
+      registerWidth: 32, functionMask: 0x30, functionOff: 3,
+      gpioRanges: [
+        PinctrlSingleGPIORange(
+          handle: 41, nodeName: "gpio", pinBase: 0, pinCount: 2, gpioFunction: 0x20),
+        PinctrlSingleGPIORange(
+          handle: 42, nodeName: "bad-function", pinBase: 2, pinCount: 1, gpioFunction: 0x04),
+      ])
+    let bench = Bench(description, registers: 3, reset: 0xcf)
+    try await bench.start().get()
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+
+    try gpio.requestGPIO(pin: 1).get()
+    XCTAssertEqual(bench.model.register(4), 0xef)
+    XCTAssertEqual(try bench.pins.multiplexer(pin: 1).get(), 2)
+    try gpio.releaseGPIO(pin: 1).get()
+    XCTAssertEqual(bench.model.register(4), 0xff)
+    assertRefused(gpio.requestGPIO(pin: 2))
+    let controller = try XCTUnwrap(try bench.pins as? PinctrlSingleController)
+    XCTAssertTrue(controller.diagnostics.contains { $0.contains("bad-function") })
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testGPIORequestWithBitPerMuxChangesOnlyThatPinsField() async throws {
+    let description = PinctrlSingleDescription(
+      registerWidth: 32, functionMask: 0xf, functionOff: 0, bitPerMux: true,
+      gpioRanges: [
+        PinctrlSingleGPIORange(
+          handle: 40, nodeName: "gpio", pinBase: 0, pinCount: 8, gpioFunction: 3)
+      ])
+    let bench = Bench(description, registers: 2, reset: 0x1122_3344)
+    try await bench.start().get()
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+
+    try gpio.requestGPIO(pin: 1).get()
+    XCTAssertEqual(bench.model.register(0), 0x1122_3334)
+    try gpio.releaseGPIO(pin: 1).get()
+    XCTAssertEqual(bench.model.register(0), 0x1122_3304)
+    assertRefused(gpio.requestGPIO(pin: 8))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testNarrowRegistersAreReadAndWrittenAtTheirWidth() async throws {
     for width: UInt32 in [8, 16] {
       let bytes = width / 8
@@ -407,26 +532,35 @@ final class DriverTests: XCTestCase {
   // MARK: Power and leaving
 
   func testAControllerTurnedOffGetsEveryRegisterBack() async throws {
-    let bench = Bench(plain(), registers: 16, reset: 0x40)
+    var description = plain()
+    let bench = Bench(withGPIORanges(&description), registers: 16, reset: 0x40)
     bench.model.preset(0x3c, 0x1234_5675)
     try await bench.start().get()
     let pins = try bench.pins
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
     let uart = try pins.state(firmwareHandle: 10).get()
     try pins.select(state: uart, replacing: nil).get()
+    try gpio.requestGPIO(pin: 6).get()
 
     assertRefused(await bench.driver.suspend(target: .on))
     try await bench.driver.suspend(target: .off).get()
     assertRefused(pins.select(state: uart, replacing: nil))
     assertRefused(pins.multiplexer(pin: 4))
+    assertRefused(gpio.requestGPIO(pin: 6))
+    assertRefused(gpio.releaseGPIO(pin: 6))
     assertRefused(await bench.driver.suspend(target: .off))
     bench.model.losePower()
     try await bench.driver.resume().get()
     XCTAssertEqual(bench.model.register(0x10), 0x41)
     XCTAssertEqual(bench.model.register(0x14), 0x41)
+    XCTAssertEqual(bench.model.register(0x18), 0x45)
     XCTAssertEqual(bench.model.register(0x00), 0x40)
     XCTAssertEqual(bench.model.register(0x3c), 0x1234_5675)
     // The states are as they were.
     XCTAssertEqual(try pins.holder(pin: 4).get(), uart)
+    assertRefused(gpio.requestGPIO(pin: 6))
+    try gpio.releaseGPIO(pin: 6).get()
+    XCTAssertEqual(bench.model.register(0x18), 0x47)
     try pins.release(state: uart).get()
     XCTAssertEqual(bench.model.register(0x10), 0x47)
     assertRefused(await bench.driver.resume())
@@ -511,21 +645,40 @@ final class DriverTests: XCTestCase {
       }
       states.append(state("s\(index)", UInt32(index + 1), entries))
     }
+    let gpioRanges = [
+      PinctrlSingleGPIORange(
+        handle: 100, nodeName: "gpio-a", pinBase: 2, pinCount: 7, gpioFunction: 4),
+      PinctrlSingleGPIORange(
+        handle: 101, nodeName: "gpio-overlap", pinBase: 6, pinCount: 5, gpioFunction: 5),
+      PinctrlSingleGPIORange(
+        handle: 102, nodeName: "gpio-b", pinBase: 16, pinCount: 5, gpioFunction: 2),
+    ]
     let description = PinctrlSingleDescription(
-      registerWidth: 32, functionMask: mask, functionOff: off, states: states)
+      registerWidth: 32, functionMask: mask, functionOff: off, states: states,
+      gpioRanges: gpioRanges)
     let bench = Bench(description, registers: registers, reset: 0xa5a5_a5a0)
     try await bench.start().get()
     let pins = try bench.pins
+    let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
 
     var expected = [UInt32](repeating: 0xa5a5_a5a0, count: registers)
+    // State indexes are nonnegative and -1 is the reference model's GPIO owner.
     var holders = [Int?](repeating: nil, count: registers)
     var selected = Set<Int>()
+    let gpioOwner = -1
+    var gpioFunctions = [Int: UInt32]()
+    for range in gpioRanges {
+      for offset in 0..<Int(range.pinCount) {
+        let pin = Int(range.pinBase) + offset
+        if gpioFunctions[pin] == nil { gpioFunctions[pin] = range.gpioFunction }
+      }
+    }
     func pinsOf(_ index: Int) -> [Int] { states[index].entries.map { Int($0.offset / 4) } }
     func park(_ pin: Int) { expected[pin] = expected[pin] & ~mask | off }
 
     for step in 0..<4000 {
       let index = Int(random.next() % 16)
-      switch random.next() % 3 {
+      switch random.next() % 5 {
       case 0:
         let free = pinsOf(index).allSatisfy { holders[$0] == nil }
         let result = pins.select(state: index, replacing: nil)
@@ -544,12 +697,33 @@ final class DriverTests: XCTestCase {
         }
       case 1:
         let result = pins.release(state: index)
-        if selected.remove(index) != nil {
+        if selected.contains(index) {
           try result.get()
-          for pin in Set(pinsOf(index)) {
+          selected.remove(index)
+          for pin in Set(pinsOf(index)) where holders[pin] == index {
             holders[pin] = nil
             park(pin)
           }
+        } else {
+          assertRefused(result)
+        }
+      case 2:
+        let pin = Int(random.next() % UInt64(registers))
+        let result = gpio.requestGPIO(pin: pin)
+        if gpioFunctions[pin] != nil, holders[pin] == nil {
+          try result.get()
+          expected[pin] = expected[pin] & ~mask | gpioFunctions[pin]!
+          holders[pin] = gpioOwner
+        } else {
+          assertRefused(result)
+        }
+      case 3:
+        let pin = Int(random.next() % UInt64(registers))
+        let result = gpio.releaseGPIO(pin: pin)
+        if holders[pin] == gpioOwner {
+          try result.get()
+          holders[pin] = nil
+          park(pin)
         } else {
           assertRefused(result)
         }
@@ -579,8 +753,10 @@ final class DriverTests: XCTestCase {
         }
       }
       for pin in 0..<registers {
+        let holder = try pins.holder(pin: pin).get()
+        let owner = holders[pin]
         guard bench.model.register(UInt64(pin) * 4) == expected[pin],
-          try pins.holder(pin: pin).get() == holders[pin]
+          owner == gpioOwner ? holder == nil : holder == owner
         else { return XCTFail("seed \(seed), step \(step): pin \(pin) differs") }
       }
     }

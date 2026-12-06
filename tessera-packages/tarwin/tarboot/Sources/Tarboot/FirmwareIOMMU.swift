@@ -140,7 +140,7 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
     // IORT node type 3 is SMMUv1/v2. Section 5.2 makes SMMUv3 the only
     // admissible Arm system MMU, so those nodes are never translation
     // evidence even when their mappings cover every requester.
-    iort.byteAt(offset) == 4
+    return iort.byteAt(offset) == 4
   }
   var devices = 0
   for _ in 0..<count {

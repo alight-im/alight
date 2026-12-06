@@ -17,7 +17,7 @@ public protocol PinctrlSingleEnvironment: Sendable {
 }
 
 /// The `PinControl` family's implementation.
-public final class PinctrlSingleController: PinController {
+public final class PinctrlSingleController: PinController, PinGPIOController {
   enum Phase: Sendable { case running, suspended, leaving, stopped, removed }
 
   struct State: Sendable {
@@ -82,6 +82,13 @@ public final class PinctrlSingleController: PinController {
   }
   public func configure(pin: Int, _ change: PinConfiguration) -> Result<Void, DriverError> {
     running { pins throws(DriverError) in try pins.configure(pin: pin, change) }
+  }
+
+  public func requestGPIO(pin: Int) -> Result<Void, DriverError> {
+    running { pins throws(DriverError) in try pins.requestGPIO(pin: pin) }
+  }
+  public func releaseGPIO(pin: Int) -> Result<Void, DriverError> {
+    running { pins throws(DriverError) in try pins.releaseGPIO(pin: pin) }
   }
 
   var phase: Phase { state.withLock { $0.phase } }

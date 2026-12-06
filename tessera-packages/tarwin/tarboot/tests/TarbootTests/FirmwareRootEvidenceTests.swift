@@ -83,7 +83,8 @@ private func evidenceTableHeader(_ bytes: UnsafeMutableRawBufferPointer, _ signa
 }
 
 private func withEvidenceFirmware<R>(
-  failAt: UInt64 = 0, body: (FirmwareBootServices, UnsafeMutableRawBufferPointer) throws -> R
+  failAt: UInt64 = 0,
+  body: (borrowing FirmwareBootServices, UnsafeMutableRawBufferPointer) throws -> R
 ) rethrows -> R? {
   let map: EvidenceMap = { _, _, _, _, _ in 1 }
   let exit: EvidenceExit = { _, _ in 1 }
@@ -131,7 +132,8 @@ private func withEvidenceFirmware<R>(
     return
   }
   let result = withEvidenceFirmware { firmware, tableBytes in
-    #expect(firmware.protectedRootOfTrustEvidence())
+    let rootEvidence = firmware.protectedRootOfTrustEvidence()
+    #expect(rootEvidence)
     let sealed = withUnsafeBytes(of: &slotName) { name in
       firmware.protectedSlotStorageEvidence(
         index: socProtectedSlotNVIndex,
@@ -150,15 +152,18 @@ private func withEvidenceFirmware<R>(
     return
   }
   for failAt in [UInt64(1), 2] {
-    guard let rootAndSealed = withEvidenceFirmware(failAt: failAt) { firmware, _ in
-      let sealed = withUnsafeBytes(of: &slotName) { name in
-        firmware.protectedSlotStorageEvidence(
-          index: socProtectedSlotNVIndex,
-          name: name,
-          authorization: UnsafeRawBufferPointer(start: nil, count: 0))
-      }
-      return (firmware.protectedRootOfTrustEvidence(), sealed)
-    }
+    guard
+      let rootAndSealed = withEvidenceFirmware(
+        failAt: failAt,
+        body: { firmware, _ in
+          let sealed = withUnsafeBytes(of: &slotName) { name in
+            firmware.protectedSlotStorageEvidence(
+              index: socProtectedSlotNVIndex,
+              name: name,
+              authorization: UnsafeRawBufferPointer(start: nil, count: 0))
+          }
+          return (firmware.protectedRootOfTrustEvidence(), sealed)
+        })
     else {
       Issue.record("firmware fixture was not accepted")
       continue
@@ -169,10 +174,11 @@ private func withEvidenceFirmware<R>(
 }
 
 @Test func rootEvidenceIsAbsentWhenFirmwareHasNoProtectedTCGTransport() {
-  guard let root = withEvidenceFirmware { firmware, _ in
-    evidenceLocatedTable = nil
-    return firmware.protectedRootOfTrustEvidence()
-  }
+  guard
+    let root = withEvidenceFirmware(body: { firmware, _ in
+      evidenceLocatedTable = nil
+      return firmware.protectedRootOfTrustEvidence()
+    })
   else {
     Issue.record("firmware fixture was not accepted")
     return

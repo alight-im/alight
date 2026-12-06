@@ -98,6 +98,33 @@ public protocol PinController: Sendable {
   func configure(pin: Int, _ change: PinConfiguration) -> Result<Void, DriverError>
 }
 
+/// The GPIO-muxing surface a pin controller may have beside the state
+/// surface. Device-tree `gpio-ranges` evidence is in pins: a GPIO line
+/// number belongs to the GPIO controller, while the pin number is in this
+/// controller's own numbering. The manager requests the pin before it
+/// hands the corresponding GPIO line to a consumer and releases it when
+/// that assignment ends. Requesting is ownership, not merely a write: a
+/// pin already held by a firmware state or by GPIO is refused without
+/// touching its register, and a state that names a GPIO-held pin is
+/// refused atomically as any other conflicting state is.
+///
+/// This is a separate protocol because not every pin-control transport
+/// can represent the binding. Implementations returned as the
+/// `PinControl` family may be cast to it when firmware says the GPIO
+/// controller has a range behind the pin controller.
+public protocol PinGPIOController: Sendable {
+  /// Muxes `pin` to the GPIO function firmware assigns it. The pin number
+  /// is the pin controller's local number, not a GPIO line number. The
+  /// result is `invalidRequest` when no GPIO range covers the pin or the
+  /// pin is already held, and nothing is written in either case.
+  func requestGPIO(pin: Int) -> Result<Void, DriverError>
+  /// Releases a pin `requestGPIO` holds. With a function for unused pins
+  /// the controller parks the pin there; otherwise its mux is left as it
+  /// is. Releasing a state-held or unheld pin is `invalidRequest` and
+  /// writes nothing.
+  func releaseGPIO(pin: Int) -> Result<Void, DriverError>
+}
+
 public enum PinControlFamily: DeviceKitFamilyType {
   public static let familyName = "PinControl"
   public typealias Implementation = any PinController

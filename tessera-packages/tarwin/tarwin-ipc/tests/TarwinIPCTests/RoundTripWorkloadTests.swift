@@ -117,4 +117,75 @@ final class RoundTripWorkloadTests: XCTestCase {
     XCTAssertEqual(
       RoundTripResult(rounds: 1, nanoseconds: 1_000, failures: 0).microseconds(into: small), 0)
   }
+
+  private func capture(
+    _ result: RoundTripResult, system: String = "tarwin", workload: String = "pipe",
+    capacity: Int = 512
+  ) -> (count: Int, text: String, untouchedTail: Bool) {
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 1)
+    bytes.initializeMemory(as: UInt8.self, repeating: 0xa5)
+    defer { bytes.deallocate() }
+    var count = 0
+    system.utf8.withContiguousStorageIfAvailable { systemBytes in
+      workload.utf8.withContiguousStorageIfAvailable { workloadBytes in
+        count = RoundTripCapture.write(
+          result: result,
+          system: UnsafeRawBufferPointer(systemBytes),
+          workload: UnsafeRawBufferPointer(workloadBytes),
+          cpu: 2, warmup: 10_000, into: bytes)
+      }
+    }
+    return (
+      count,
+      String(decoding: UnsafeRawBufferPointer(rebasing: bytes[..<count]), as: UTF8.self),
+      count == capacity || bytes[count] == 0xa5
+    )
+  }
+
+  func testCaptureMatchesTheLinuxRoundTripLogShapeExactly() {
+    let result = RoundTripResult(rounds: 200_000, nanoseconds: 87_400_000, failures: 0)
+    let made = capture(result)
+    XCTAssertTrue(made.untouchedTail)
+    XCTAssertEqual(
+      made.text,
+      "tarwin-ipc-round-trip\tv1\n"
+        + "system\ttarwin\n"
+        + "workload\tpipe\n"
+        + "cpu\t2\n"
+        + "bytes\t64\n"
+        + "warmup\t10000\n"
+        + "rounds\t200000\n"
+        + "nanoseconds\t87400000\n"
+        + "failures\t0\n"
+        + "microseconds\t0.437000\n")
+    XCTAssertEqual(made.count, made.text.utf8.count)
+
+    // The preflight size is exact, not merely conservative: exactly the
+    // capture's length is enough and one byte less is not.
+    let exact = capture(result, capacity: made.count)
+    XCTAssertEqual(exact.count, made.count)
+    XCTAssertEqual(exact.text, made.text)
+    let short = capture(result, capacity: made.count - 1)
+    XCTAssertEqual(short.count, 0)
+    XCTAssertTrue(short.untouchedTail)
+  }
+
+  func testCapturePreservesTheWriteNothingBoundary() {
+    let valid = RoundTripResult(rounds: 3, nanoseconds: 1, failures: 0)
+    var made = capture(valid, capacity: 1)
+    XCTAssertEqual(made.count, 0)
+    XCTAssertTrue(made.untouchedTail)
+    made = capture(RoundTripResult(rounds: 1, nanoseconds: 1, failures: 1))
+    XCTAssertEqual(made.count, 0)
+    XCTAssertTrue(made.untouchedTail)
+    made = capture(valid, system: "bad\tsystem")
+    XCTAssertEqual(made.count, 0)
+    XCTAssertTrue(made.untouchedTail)
+    made = capture(valid, workload: "bad\nworkload")
+    XCTAssertEqual(made.count, 0)
+    XCTAssertTrue(made.untouchedTail)
+    made = capture(valid, workload: "bad workload")
+    XCTAssertEqual(made.count, 0)
+    XCTAssertTrue(made.untouchedTail)
+  }
 }

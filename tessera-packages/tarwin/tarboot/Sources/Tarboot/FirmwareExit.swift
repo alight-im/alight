@@ -14,7 +14,7 @@ public enum FirmwareExit {
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
 
   typealias LocateHandles = @convention(c) (
-    UInt32, UnsafeRawPointer, UnsafeRawPointer?, UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer
+    UInt32, UnsafeRawPointer, UnsafeRawPointer?, UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer?
   ) -> UInt
 
   private struct MappedBytes: ByteSource {
@@ -553,11 +553,40 @@ public enum FirmwareExit {
         image, protocolFor: protocolFor, path: path, reserve: reserve)
     }
 
+    /// Recovery enumeration storage, scaled to firmware's own complete handle
+    /// inventory when the caller's fixed scratch is too small.
+    ///
+    /// The normal scan uses caller storage and allocates nothing. When that
+    /// storage cannot hold the inventory, the exact UEFI sizing answer is
+    /// page-rounded through the loader-page allocator and used for this scan.
+    /// This keeps a large firmware handle population from becoming either an
+    /// arbitrary admission ceiling or, worse, a partial scan read as proof
+    /// that no recovery pair exists. Firmware that cannot establish its
+    /// sizing contract fails closed. The allocation is scoped to the scan and
+    /// released before the result is returned.
+    func withRecoveryHandleScanStorage<R>(
+      callerScratch: UnsafeMutableRawBufferPointer,
+      _ body: (UnsafeMutableRawBufferPointer) -> R?
+    ) -> R? {
+      guard let handles,
+        let required = requiredSimpleFileSystemHandleBytes(handles)
+      else { return nil }
+      guard required > UInt(callerScratch.count) else { return body(callerScratch) }
+      guard let count = uefiWholePageCount(bytes: UInt64(required)),
+        let pages = reserveLoaderPages(count), pages.length <= UInt64(Int.max),
+        let base = UnsafeMutableRawPointer(bitPattern: UInt(pages.base))
+      else { return nil }
+      let result = body(UnsafeMutableRawBufferPointer(start: base, count: Int(pages.length)))
+      _ = releaseLoaderPages(pages)
+      return result
+    }
+
     /// Read exactly the boot-set object named by an already durable protected
     /// selection. A and B come from the loaded image's volume. Recovery comes
     /// from the one distinct recovery file system, found by an exhaustive
-    /// handle scan using `handleScratch`; zero, multiple or partial inventory
-    /// is a refusal. Both scratch buffers are caller-owned fixed storage whose
+    /// handle scan using `handleScratch` or exact scaled loader storage when
+    /// that scratch is too small; zero, multiple or partial inventory is a
+    /// refusal. Both scratch buffers are caller-owned fixed storage whose
     /// lifetime only needs to cover this call; the file bytes are in the
     /// returned reservation, never in either scratch buffer.
     @unsafe public func readSelectedBootFile(
@@ -573,9 +602,11 @@ public enum FirmwareExit {
       let path = UnsafeBufferPointer(start: base, count: count)
       if usesRecovery {
         guard let handles else { return nil }
-        return readRecoveryFileMeasured(
-          image, protocolFor: protocolFor, handles: handles, path: path,
-          scratch: handleScratch, reserve: reserve)
+        return withRecoveryHandleScanStorage(callerScratch: handleScratch) { scanStorage in
+          readRecoveryFileMeasured(
+            image, protocolFor: protocolFor, handles: handles, path: path,
+            scratch: scanStorage, reserve: reserve)
+        }
       }
       return readMeasuredBootFile(path: path, reserve: reserve)
     }
@@ -610,11 +641,13 @@ public enum FirmwareExit {
       let signaturePath = UnsafeBufferPointer(start: signatureBase, count: signatureCount)
       if usesRecovery {
         guard let handles else { return nil }
-        return readRecoveryBootSetPairMeasured(
-          image, protocolFor: protocolFor, handles: handles,
-          archivePath: archivePath, signaturePath: signaturePath,
-          scratch: handleScratch,
-          reserveArchive: reserveArchive, reserveSignature: reserveSignature)
+        return withRecoveryHandleScanStorage(callerScratch: handleScratch) { scanStorage in
+          readRecoveryBootSetPairMeasured(
+            image, protocolFor: protocolFor, handles: handles,
+            archivePath: archivePath, signaturePath: signaturePath,
+            scratch: scanStorage,
+            reserveArchive: reserveArchive, reserveSignature: reserveSignature)
+        }
       }
       guard let archive = readMeasuredBootFile(path: archivePath, reserve: reserveArchive),
         let signature = readMeasuredBootFile(path: signaturePath, reserve: reserveSignature)

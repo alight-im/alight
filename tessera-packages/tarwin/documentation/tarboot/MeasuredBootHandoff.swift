@@ -19,6 +19,10 @@ enum TarbootMeasuredBootHandoffGuide {
         The state itself is protected by the machine root of trust. TPM platforms store the exact pinned object in NV storage with atomic write semantics. DICE secure-element platforms encode the state in a monotonic counter so no earlier state can be restored. In both forms a malformed or unavailable object stops boot rather than being replaced with a convenient default.
         """#)
 
+        DocText(#"""
+        On UEFI, recovery installation media are evidence only as a pair: the archive and detached signature must both be present on exactly one separate simple file system. Tarboot enumerates every firmware handle before reaching that conclusion. If its fixed scan scratch cannot hold firmware's handle inventory, it first uses UEFI's required-size answer, borrows exactly enough page-rounded loader memory for the enumeration and releases that memory after the scan. A large handle population therefore changes the amount of temporary evidence storage, not the rule, and an incomplete inventory can never be read as absence of recovery media.
+        """#)
+
         DocText("Authentication and measurement").docHeading(1).tocID("measurement")
 
         DocText(#"""
