@@ -1,4 +1,5 @@
 import LibTesseraTarwin
+import Synchronization
 import TarwinABI
 
 // Tarwin.md section 28.3: `PerformanceSession` objects give access to CPU
@@ -121,6 +122,9 @@ public struct PerformanceSample {
   /// The most addresses in each of the two chains.
   public static let chainLimit = 128
   static let headerBytes = 24
+  /// The most bytes one canonical sample record occupies: its fixed header
+  /// and both complete address chains at their limits.
+  public static let recordBytes = headerBytes + chainLimit * 2 * 8
 
   private let record: UnsafeRawBufferPointer
   /// `Monotonic` nanoseconds at the sample.
@@ -167,5 +171,237 @@ public struct PerformanceSample {
   public func shadow(_ index: Int) -> UInt64? {
     guard index >= 0, index < shadowCount else { return nil }
     return Wire.u64(record, PerformanceSample.headerBytes + (frameCount + index) * 8)
+  }
+}
+
+/// The canonical shared-memory form of one performance session's sample ring
+/// (Tarwin.md section 28.3, OB-136). The kernel owns the producing end and
+/// the Memory object; the session's owner or the trace service owns one
+/// consuming end. Records are tightly packed variable-length OB-021 sample
+/// records in a circular byte ring. All fields are little-endian:
+///
+///   0     u32 magic 54 50 53 52 ("TPSR"), u16 version 1,
+///         u16 maximum record bytes (2,072)
+///   8     u32 ring byte capacity (a power of two, 4,096 to 65,536), u32 zero
+///   64    u64 producer head: sample bytes published since creation
+///   128   u64 consumer tail: sample bytes the owner has taken
+///   192   u64 samples lost (ring full, or the ring was being written)
+///   4096  capacity bytes of tightly packed records, wrapping circularly
+///
+/// Head and tail count bytes without wrapping. The kernel publishes head
+/// with release ordering only after a whole validated record is present; the
+/// reader copies and validates the same bytes after acquiring head, and
+/// releases tail only after delivery. A record may straddle the end of the
+/// circular storage without ever being two records to a consumer.
+public enum PerformanceSampleRingLayout {
+  public static let magic: UInt32 = 0x5253_5054
+  public static let version: UInt16 = 1
+  public static let pageBytes: UInt64 = 4096
+  public static let headOffset: UInt64 = 64
+  public static let tailOffset: UInt64 = 128
+  public static let lostOffset: UInt64 = 192
+  public static let recordsOffset: UInt64 = 4096
+
+  /// The byte capacities a ring may have. The lower bound admits one longest
+  /// record with useful slack; the upper bound keeps one session inside the
+  /// train's fixed-memory ring regime. The power-of-two rule makes circular
+  /// reduction one mask rather than a division.
+  public static func validCapacity(_ capacity: UInt64) -> Bool {
+    capacity >= 4096 && capacity <= 65_536 && capacity & (capacity - 1) == 0
+  }
+
+  /// Whole pages one ring of `capacity` bytes occupies; nil for a capacity
+  /// no ring may have.
+  public static func regionBytes(capacity: UInt64) -> UInt64? {
+    guard validCapacity(capacity) else { return nil }
+    let bytes = recordsOffset + capacity
+    return (bytes + pageBytes - 1) & ~(pageBytes - 1)
+  }
+
+  /// Read the capacity of an initialized ring header, or nil when it is not
+  /// the canonical version-1 sample-ring header. `region` need cover only
+  /// the first page.
+  public static func capacity(of region: UnsafeRawBufferPointer) -> UInt64? {
+    guard region.count >= Int(pageBytes), Wire.u32(region, 0) == magic,
+      Wire.u16(region, 4) == version,
+      Wire.u16(region, 6) == UInt16(PerformanceSample.recordBytes),
+      Wire.u32(region, 12) == 0
+    else { return nil }
+    let capacity = UInt64(Wire.u32(region, 8))
+    return validCapacity(capacity) ? capacity : nil
+  }
+}
+
+/// What one attempt to take a sample ring record did.
+public enum PerformanceSampleRingStep: Equatable, Sendable {
+  /// No published byte is waiting.
+  case empty
+  /// One complete canonical record was delivered and its bytes released.
+  case record
+  /// The sink did not accept the stable record. The shared tail did not
+  /// move, so the same evidence is retried by the next step.
+  case backpressure
+  /// The shared ring is not canonical transport evidence. The reader is
+  /// abandoned rather than skipping bytes whose meaning cannot be proved.
+  case invalid
+}
+
+/// The no-kernel-entry consuming end of one performance session's canonical
+/// sample ring. One instance is the ring's only consuming cursor; when the
+/// owner is replaced, a new instance begins at the tail its predecessor
+/// released rather than replaying consumed evidence. The session-to-Memory
+/// association and mapping lifetime remain the kernel composition's
+/// responsibilities: this value validates and drains bytes, never authenticates
+/// which session they belong to.
+public struct PerformanceSampleRingReader: ~Copyable {
+  public let capacity: UInt64
+  private let base: UnsafeMutableRawPointer
+  private let headWord: UnsafePointer<Atomic<UInt64>>
+  private let tailWord: UnsafeMutablePointer<Atomic<UInt64>>
+  private let lostWord: UnsafePointer<Atomic<UInt64>>
+  /// Bytes this cursor has delivered and released.
+  public private(set) var consumed: UInt64
+  /// False once shared counts or record bytes stopped making sense. Nothing
+  /// is read from such a ring again.
+  public private(set) var isValid = true
+
+  /// Take `mapping` as one canonical sample ring. Nil when its header or
+  /// geometry is not version-1 sample-ring evidence or the mapping does not
+  /// cover the whole region. The mapping must be writable because consuming
+  /// releases the shared tail; a Memory mapping's natural page alignment is
+  /// stronger than the word alignment this transport requires.
+  public init?(mapping: UnsafeMutableRawBufferPointer) {
+    guard let base = mapping.baseAddress,
+      UInt(bitPattern: base) % UInt(MemoryLayout<Atomic<UInt64>>.alignment) == 0,
+      MemoryLayout<Atomic<UInt64>>.stride == 8,
+      let capacity = PerformanceSampleRingLayout.capacity(
+        of: UnsafeRawBufferPointer(mapping)),
+      let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity),
+      UInt64(mapping.count) >= bytes
+    else { return nil }
+    self.base = base
+    self.capacity = capacity
+    headWord = UnsafePointer(
+      (base + Int(PerformanceSampleRingLayout.headOffset)).assumingMemoryBound(
+        to: Atomic<UInt64>.self))
+    tailWord = (base + Int(PerformanceSampleRingLayout.tailOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    lostWord = UnsafePointer(
+      (base + Int(PerformanceSampleRingLayout.lostOffset)).assumingMemoryBound(
+        to: Atomic<UInt64>.self))
+    consumed = tailWord.pointee.load(ordering: .acquiring)
+  }
+
+  /// Bytes the kernel-side producer has published. Meaningful only while
+  /// `isValid`; the value is shared transport state, not authentication.
+  public func head() -> UInt64 {
+    headWord.pointee.load(ordering: .acquiring)
+  }
+
+  /// Samples the producer could not record because the ring was full or
+  /// another CPU was writing it.
+  public var lost: UInt64 {
+    lostWord.pointee.load(ordering: .relaxed)
+  }
+
+  /// Published bytes not yet delivered by this cursor, or zero once the
+  /// counts no longer describe a possible ring.
+  public var unreadBytes: UInt64 {
+    let published = head()
+    return isValid && published >= consumed && published - consumed <= capacity
+      ? published - consumed : 0
+  }
+
+  @inline(__always)
+  private func byte(position: UInt64) -> UInt8 {
+    let at = position & (capacity - 1)
+    return base.load(
+      fromByteOffset: Int(PerformanceSampleRingLayout.recordsOffset + at), as: UInt8.self)
+  }
+
+  /// Take at most one complete sample. The next record is copied into fixed
+  /// private scratch after head is acquired, validated exactly as a canonical
+  /// `PerformanceSample`, and passed to `sink` as a stable byte snapshot.
+  /// Only an accepting sink moves the shared tail, so output backpressure
+  /// retries identical evidence. Returning `.invalid` abandons this reader;
+  /// malformed shared evidence is never skipped silently.
+  public mutating func step(
+    sink: (UInt64, (UInt64) -> UInt8) -> Bool
+  ) -> PerformanceSampleRingStep {
+    guard isValid else { return .invalid }
+    let published = head()
+    guard published >= consumed, published - consumed <= capacity else {
+      isValid = false
+      return .invalid
+    }
+    guard published != consumed else { return .empty }
+    let available = published - consumed
+    guard available >= UInt64(PerformanceSample.headerBytes) else {
+      isValid = false
+      return .invalid
+    }
+
+    // 2,072 bytes, the longest canonical sample record, as aligned words on
+    // this frame. No record copy allocates or escapes the step.
+    var scratch = InlineArray<259, UInt64>(repeating: 0)
+    var outcome = PerformanceSampleRingStep.invalid
+    var release: UInt64? = nil
+    withUnsafeMutableBytes(of: &scratch) { bytes in
+      var index = 0
+      while index < PerformanceSample.headerBytes {
+        bytes[index] = byte(position: consumed + UInt64(index))
+        index += 1
+      }
+      let header = UnsafeRawBufferPointer(
+        rebasing: bytes[0..<PerformanceSample.headerBytes])
+      let frames = Int(Wire.u16(header, 4))
+      let shadows = Int(Wire.u16(header, 6))
+      guard frames <= PerformanceSample.chainLimit, shadows <= PerformanceSample.chainLimit,
+        frames + shadows != 0
+      else { return }
+      let length = PerformanceSample.headerBytes + (frames + shadows) * 8
+      guard length <= PerformanceSample.recordBytes, UInt64(length) <= available,
+        consumed <= UInt64.max - UInt64(length)
+      else { return }
+      while index < length {
+        bytes[index] = byte(position: consumed + UInt64(index))
+        index += 1
+      }
+      let record = UnsafeRawBufferPointer(rebasing: bytes[0..<length])
+      guard PerformanceSample(record) != nil else { return }
+      guard sink(UInt64(length), { bytes[Int($0)] }) else {
+        outcome = .backpressure
+        return
+      }
+      release = consumed + UInt64(length)
+      outcome = .record
+    }
+    guard outcome != .backpressure else { return .backpressure }
+    guard let released = release else {
+      isValid = false
+      return .invalid
+    }
+    consumed = released
+    tailWord.pointee.store(released, ordering: .releasing)
+    return .record
+  }
+
+  /// Copy the oldest unread sample into caller-owned storage and release its
+  /// ring bytes. `out` may be any size: when it is smaller than the record
+  /// the answer is `.backpressure`, the tail does not move and a later call
+  /// with enough storage receives the same record. The largest buffer a
+  /// caller ever needs is `PerformanceSample.recordBytes`.
+  public mutating func next(
+    into out: UnsafeMutableRawBufferPointer
+  ) -> PerformanceSampleRingStep {
+    step { length, byte in
+      guard length <= UInt64(out.count), let destination = out.baseAddress else { return false }
+      var index: UInt64 = 0
+      while index < length {
+        destination.storeBytes(of: byte(index), toByteOffset: Int(index), as: UInt8.self)
+        index += 1
+      }
+      return true
+    }
   }
 }

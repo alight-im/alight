@@ -15,6 +15,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "22338-24155")
+            .docAttribute("audit-source-sha256", "93f1edcae802e55c02e4807536f4e80cfe8c355f2b4a337f692a2bf45116dc22")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

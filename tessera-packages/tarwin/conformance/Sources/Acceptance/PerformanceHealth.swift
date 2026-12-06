@@ -4,10 +4,14 @@ import Foundation
 /// numeric TSV row says what was measured; this prefix says whether the run
 /// was an independent, isolated sample whose workload, version, configuration
 /// and toolchain can be compared with the other rows in its budget series. Its
-/// execution identity is adapter-owned provenance for the one execution that
-/// produced the raw capture; uniqueness across the series is a cross-row
+/// machine processor population is the width the measurement claims to have
+/// used or normalized against; budget scoring cross-binds that width to the
+/// reference-ISA inventory so per-core evidence cannot invent a denominator.
+/// Its execution identity is adapter-owned provenance for the one execution
+/// that produced the raw capture; uniqueness across the series is a cross-row
 /// method requirement rather than a per-row health bit.
 struct PerformanceHealth: Equatable {
+  let machineProcessors: UInt64
   let workload: String
   let workloadVersion: String
   let configuration: String
@@ -26,7 +30,8 @@ struct PerformanceHealth: Equatable {
     let compilerPairConsistent = (compiler == "-") == (compilerOptions == "-")
     let compilerBound = compiler != "-" && compilerOptions != "-"
     let requiredWorkload = performanceRequiredWorkload(key)
-    return samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
+    return machineProcessors >= 1 && machineProcessors <= referenceMaximumLogicalCPUs
+      && samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
       && (requiredWorkload == nil || workload == requiredWorkload)
@@ -81,8 +86,8 @@ func performanceCompilerBound(_ key: String) -> Bool {
 
 func performanceEvidenceRow(_ budget: Budget) -> String {
   [
-    "performance-evidence", budget.name, "tarwin-performance-health", "v2",
-    "unique-execution-required", performanceStatistic(budget.name),
+    "performance-evidence", budget.name, "tarwin-performance-health", "v3",
+    "unique-execution-required", "machine-processors-cross-bound", performanceStatistic(budget.name),
     performanceCompilerBound(budget.name) ? "compiler-bound" : "compiler-not-bound",
     performanceRequiredWorkload(budget.name) ?? "adapter-selected-workload",
     "minimum-samples-" + String(performanceMinimumSamples(budget.name)),
@@ -129,12 +134,12 @@ func performanceHealth(
     let text = String(data: data.prefix(end.upperBound), encoding: .utf8)
   else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
-  guard lines.next() == "tarwin-performance-health\tv2\t26.11.1" else { return nil }
+  guard lines.next() == "tarwin-performance-health\tv3\t26.11.1" else { return nil }
 
   let names = [
-    "collection", "key", "arch", "serial", "system", "build", "trial", "execution", "workload",
-    "workload-version", "configuration", "compiler", "compiler-options", "statistic",
-    "unit", "samples", "independent", "interference", "raw-evidence",
+    "collection", "key", "arch", "serial", "machine-processors", "system", "build", "trial",
+    "execution", "workload", "workload-version", "configuration", "compiler", "compiler-options",
+    "statistic", "unit", "samples", "independent", "interference", "raw-evidence",
   ]
   var singles: [String: String] = [:]
   var terminated = false
@@ -157,6 +162,7 @@ func performanceHealth(
     singles["key"] == key,
     singles["arch"] == ref.arch,
     singles["serial"] == ref.serial,
+    let machineProcessors = singles["machine-processors"].flatMap(performanceDecimal),
     singles["system"] == system,
     singles["build"] == evidenceBuild(ref, system: system),
     singles["trial"].flatMap(performanceDecimal) == UInt64(trial),
@@ -177,6 +183,7 @@ func performanceHealth(
   else { return nil }
 
   return PerformanceHealth(
+    machineProcessors: machineProcessors,
     workload: workload, workloadVersion: workloadVersion, configuration: configuration,
     compiler: compiler, compilerOptions: compilerOptions, statistic: statistic,
     execution: execution, samples: samples, independent: independentText == "yes",

@@ -11,15 +11,15 @@ enum SpecAudit07ImagesAndTheLoader {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 13729–14382. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 13729–14382. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "13729-14382")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 17235 (the change of 17227; read, not run), §7.2 step 3.
+        DocMarkdown(#"""
+        Folded at 17235 (the change of 17227; read, not run), §7.2 step 3.
           `validateLinkImage` now validates TLS and dispatch operands against the
           same immutable image before any write: a TLS record requires a PT_TLS
           template and an offset inside its memory extent; dispatch candidates
@@ -30,10 +30,11 @@ enum SpecAudit07ImagesAndTheLoader {
           remains host package mechanism rather than a booted process loader. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16204 (the change of 16186; read, not run), §7.1 and §7.5.
+        DocMarkdown(#"""
+        Folded at 16204 (the change of 16186; read, not run), §7.1 and §7.5.
           Producer-side image tools now reject a malformed canonical certificate-chain
           JSON envelope before writing a signed artifact, and the kernel linker
           validates note 4 with the same train admission rule the loader applies:
@@ -42,10 +43,11 @@ enum SpecAudit07ImagesAndTheLoader {
           the linker. This closes a producer/consumer metadata mismatch; it is not
           booted-loader evidence. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the changes of 15932, 15934, 16146, 16157 and 16158; read,
+        DocMarkdown(#"""
+        Folded at 16161 (the changes of 15932, 15934, 16146, 16157 and 16158; read,
           not run), §7.2 and §7.5. tarboot's x64 target admission now uses the complete
           AVX10.2/APX evidence closure of section 5 rather than a partial feature bit.
           Loader-memory composition installs images only through validated linkage, so
@@ -56,10 +58,11 @@ enum SpecAudit07ImagesAndTheLoader {
           at the freestanding boundary. These are host and embedded-profile mechanisms;
           no booted production loader yet composes the whole chain. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15879 (the change of 15801; read, not run), §7.2 step 3.
+        DocMarkdown(#"""
+        Folded at 15879 (the change of 15801; read, not run), §7.2 step 3.
           Batch closure resolution now treats dependency order as exact edge
           evidence: the input closure remains strictly module-name ordered,
           duplicate identity is refused before any reservation, a module the
@@ -72,10 +75,11 @@ enum SpecAudit07ImagesAndTheLoader {
           and tests only; no booted loader composition changed. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the change of 15718; read, not run), §7.2 step 3.
+        DocMarkdown(#"""
+        Folded at 15783 (the change of 15718; read, not run), §7.2 step 3.
           LD-159 records the batch closure-resolution contract: in exact
           dependency order, each image's imports resolve once against the
           process module table before that image is bound; an already loaded
@@ -87,10 +91,11 @@ enum SpecAudit07ImagesAndTheLoader {
           `docs/decisions.md`, no `tarwin-loader` source — so it narrows the
           design but does not yet implement the step. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15699; read, not run), §7.2 step 3.
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15699; read, not run), §7.2 step 3.
           Closure validation becomes closure-wide: `LinkClosureValidation`
           plans dependency-first over the whole closure rather than image by
           image, extending the batch resolution of 15601 with the validation
@@ -99,10 +104,11 @@ enum SpecAudit07ImagesAndTheLoader {
           Package mechanism with host tests; no process creation composes it.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15604 (the change of 15601; read, not run), §7.2 step 3.
+        DocMarkdown(#"""
+        Folded at 15604 (the change of 15601; read, not run), §7.2 step 3.
           `resolveLinkClosure` is the batch form of import binding for a whole
           dependency-ordered closure: each framework image binds in the order
           `planModuleDependencyOrder` proved, one pass over its import records
@@ -116,10 +122,11 @@ enum SpecAudit07ImagesAndTheLoader {
           (`Tests/TarwinLoaderLinkingTests/LinkClosureResolutionTests.swift`);
           no process creation composes it. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15365 (the changes of 15298 and 15300; read, not run),
+        DocMarkdown(#"""
+        Folded at 15365 (the changes of 15298 and 15300; read, not run),
           §7.2 and §7.5. `validateLinkImage` now ties loader records back to the
           same admitted immutable file, proves the complete relocation write set
           disjoint, inside the reservation and inside complete file-backed RW data,
@@ -132,10 +139,11 @@ enum SpecAudit07ImagesAndTheLoader {
           kernel boot evidence composes the validated-linkage wrapper yet. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15319 (the change of 15272; read, not run), §7.4 with
+        DocMarkdown(#"""
+        Folded at 15319 (the change of 15272; read, not run), §7.4 with
           §25.3. `SealedCodeIndex` measures a frozen compile-service Code object
           once into a caller-pinned BLAKE3 tree, emits only the sibling witnesses
           of the page being faulted, and `sealedCodeFramePageIn` hashes the
@@ -148,10 +156,11 @@ enum SpecAudit07ImagesAndTheLoader {
           sequence, so the memory manager still has no production frozen-object
           read callback or sealed-page-in composition. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the change of 15198, LD-156; read, not run), §7.2
+        DocMarkdown(#"""
+        Folded at 15225 (the change of 15198, LD-156; read, not run), §7.2
           eager binding. `TarwinLoaderLinking.planModuleDependencyOrder` extracts
           dependency edges directly from `.tirload` import records of an admitted
           image closure, binary-searches strictly sorted module names, canonicalizes
@@ -163,10 +172,11 @@ enum SpecAudit07ImagesAndTheLoader {
           tests calls it (`grep` at this sequence), so no process creation or
           image-loading composition uses the order yet. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14593 (the change of 14558, IM-053; the focused linker test
+        DocMarkdown(#"""
+        Folded at 14593 (the change of 14558, IM-053; the focused linker test
           run here, 1 passed), §7.5. `tarwin-image-link` now admits a relative
           relocation target only inside the page-granularity memory extent of a
           load, or exactly at the image end for linker boundary symbols
@@ -179,10 +189,11 @@ enum SpecAudit07ImagesAndTheLoader {
           kernel image here, and section 6 records an independent current type
           error in the aarch64 kernel composition. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
+        DocMarkdown(#"""
+        Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
           3's late-loaded static-TLS initialization. `ProcessLateTLS` now reads the
           relocated template from the process's written copy-on-write image data
           after binding, never from zeroed staging, validates layout, template,
@@ -195,10 +206,11 @@ enum SpecAudit07ImagesAndTheLoader {
           but still hosted/package evidence rather than a linked kernel with a
           thread registry and user-copy port. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the change of 13351; read, not run):
+        DocMarkdown(#"""
+        Folded at 13568 (the change of 13351; read, not run):
           `testAnEntryOutsideExecutablePagesUndoesTheWholeLaunch` in
           `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageProcessLaunchTests.swift`
           proves the section 11.2/7.2 rollback shape after a late entry refusal:
@@ -208,10 +220,11 @@ enum SpecAudit07ImagesAndTheLoader {
           This is host-package evidence only; no linked kernel performs image
           admission or process launch. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13072 (the change of 13072; read, not run), the evidence side
+        DocMarkdown(#"""
+        Folded at 13072 (the change of 13072; read, not run), the evidence side
           of §7.2 and §34.1's Loader and code-signing suite. Every signed-image
           loader case now owes one strict completion row in a
           `tarwin-loader-health` prefix (`conformance/Sources/Acceptance/LoaderBehaviorHealth.swift`):
@@ -219,14 +232,15 @@ enum SpecAudit07ImagesAndTheLoader {
           trust state. The collector accepts `completed-passed`, turns
           `completed-failed` and `failed-incomplete` into failure, and treats an
           incomplete, missing, duplicate or malformed behavior row as unverified
-          through the shared checker (`BehaviorHealth.swift`). Standing: this
+          through the shared checker (`BehaviorHealth.swift`). **Standing:** this
           is stricter evidence accounting, not new loader machinery and not an
           observed target pass.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.1, read at 2456: the profile is checked when an image is inspected.
+        DocMarkdown(#"""
+        §7.1, read at 2456: the profile is checked when an image is inspected.
           Page size per machine `tarwin-loader/Sources/TarwinLoader/Image.swift:7`;
           a `PT_LOAD` that is misaligned, carries a flag other than R, W and X, or
           is both writable and executable is refused (`Image.swift:68`), as is one
@@ -235,25 +249,28 @@ enum SpecAudit07ImagesAndTheLoader {
           note types are captured once each, a repeat being an error
           (`ELF64.swift:13`); sections `ELFSections.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.2 step 2: CPU features `TargetSupport.swift:114` (`TVISA-RT-0004`);
+        DocMarkdown(#"""
+        §7.2 step 2: CPU features `TargetSupport.swift:114` (`TVISA-RT-0004`);
           `svec` mode `SVecAdmission.swift:18` (`TVISA-RT-0002`). Step 4: trap-site
           and unwind tables are validated by `ImageExceptionTables.swift:525`;
           registration with a process is `ImageLoadRegistration.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.2 step 1: train, expiry and signature admission
+        DocMarkdown(#"""
+        §7.2 step 1: train, expiry and signature admission
           `tarwin-loader/Sources/TarwinLoader/TrainAdmission.swift:68`; revocation and
           the 182-day developer limit `RevocationAdmission.swift:35`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.2, §34.1 "Loader and code signing" on target:
+        DocMarkdown(#"""
+        §7.2, §34.1 "Loader and code signing" on target:
           `tarwin-loader/tests/LoaderExecutionProbe/run.sh` links the freestanding
           loader and security modules into a bare-metal guest for each ISA and runs
           admission of a signed image, its refusals (altered content, altered
@@ -267,43 +284,48 @@ enum SpecAudit07ImagesAndTheLoader {
           loader project, and the kernel paths that would call these entry points
           at process creation are not part of the probe.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
+        DocMarkdown(#"""
+        §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
           `ImageInitializers.swift:3`; sharing `ImageSharingCache.swift:9`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.3: dispatch selection and GPU entries
+        DocMarkdown(#"""
+        §7.3: dispatch selection and GPU entries
           `PlainImageBindingInstallation.swift:199`, `:330`; system-call range
           `SystemCallRange.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift`
+        DocMarkdown(#"""
+        §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift`
           (`chooseKernelVirtualBase`), drawn from the kernel's own position set
           (`KernelPositions`, decision BO-064; agreement with `TarwinImage` is tested
           by `tarwin-image/tests/TarwinImageLinkTests/KernelPositionAgreementTests.swift`);
           relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
           independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §7.4: compile-service role and sealed Code objects
+        DocMarkdown(#"""
+        §7.4: compile-service role and sealed Code objects
           `tarwin-security/Sources/TarwinSecurity/CompileService.swift`; page-in of
           sealed pages through the image BLAKE3 tree
           `tarwin-loader/Sources/TarwinLoader/SealedCodePaging.swift` (policy and
           object state, hosted tests; not yet called by the memory-object or process
           packages).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 2765. §7.1 rule 1 ("Type `ET_DYN`, little-endian, machine
+        DocMarkdown(#"""
+        Re-read at 2765. §7.1 rule 1 ("Type `ET_DYN`, little-endian, machine
           `EM_AARCH64`, `EM_X86_64` or `EM_RISCV`"): the header check is
           `tarwin-loader/Sources/TarwinLoader/Image.swift:32` (class 64-bit,
           little-endian, kind 3, the machine equal to the target loaded for).
@@ -318,7 +340,7 @@ enum SpecAudit07ImagesAndTheLoader {
           process, it"): since 2744 the place a kernel does so is one call,
           `ProcessLaunchMachine.prepareProcess`
           (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift:61`,
-          called at `:187`). Gap, unchanged in substance: no source but the
+          called at `:187`). **Gap, unchanged in substance:** no source but the
           host test machine implements it; the linked kernel compiles
           `TarwinLoader` and uses it for its own placement only
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:74`,
@@ -385,10 +407,11 @@ enum SpecAudit07ImagesAndTheLoader {
           sources naming `ImageInstanceMemory` were then that file and its test,
           and since LD-134 also `TarwinLoaderMemory`; tests not run.)
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
+        DocMarkdown(#"""
+        Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
           role yet; the hosted loader still carries its own sealed-code model
           (`HostedImageCache.entry` in
           `tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Loader.swift`),
@@ -413,17 +436,19 @@ enum SpecAudit07ImagesAndTheLoader {
           and the image (`MemoryStage.swift:228`). Gap: the allocator range is
           still a reservation, since no kernel heap is started in it (§14).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 5653, clause by clause, caller by caller. A caller is a
+        DocMarkdown(#"""
+        Re-read at 5653, clause by clause, caller by caller. A caller is a
           source outside `tarwin-loader/Sources/TarwinLoader` that is not a
           test, a fuzz target or a benchmark.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §7.1 rules 1 to 3 stand as cited above. Rule 2 ("`PT_GNU_RELRO`
+        DocMarkdown(#"""
+        §7.1 rules 1 to 3 stand as cited above. Rule 2 ("`PT_GNU_RELRO`
             covers relocated read-only data; `PT_TLS` holds the TLS template"):
             `ImageRelroCursor.swift:19`, `ImageRelroSealPlan.swift:26`,
             `TLSTemplate.swift:49`. Rule 4 ("The sections are those of TVISA.md
@@ -436,10 +461,11 @@ enum SpecAudit07ImagesAndTheLoader {
             the other four are open question 35. The order §18.2 gives the
             sections is not checked by this function.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.1, the notes. Note 1 ("BLAKE3-256 of the image without its
+        DocMarkdown(#"""
+        §7.1, the notes. Note 1 ("BLAKE3-256 of the image without its
             signature"): `nativeSigningID` (`HybridEnvelope.swift:1`) hashes the
             file with the build identifier zeroed and the two signatures left
             out; the certificate chain is inside the hash. Note 2 ("over the
@@ -450,10 +476,11 @@ enum SpecAudit07ImagesAndTheLoader {
             6: required when the caller says the image is finalized and refused
             otherwise (`ELF64.swift:170`). Note 7: two bytes, profile and kind.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2 step 1. `nativeImageExecutionAdmission`
+        DocMarkdown(#"""
+        §7.2 step 1. `nativeImageExecutionAdmission`
             (`ExecutionAdmission.swift:82`), the one function that makes the
             whole decision of steps 1 and 2 with the codes `TIR-RT-0400` to
             `0402` and `TVISA-RT-0002` and `0004`, has two callers: the
@@ -466,7 +493,7 @@ enum SpecAudit07ImagesAndTheLoader {
             `tarboot/Sources/Tarboot/KernelPlacement.swift:126`, and
             `BootSetNativeImages.swift`; revocation at
             `tarboot/Sources/Tarboot/Signing/KernelImageAuthentication.swift`).
-            Gap: no kernel calls any of them for an image it loads into a
+            **Gap:** no kernel calls any of them for an image it loads into a
             process. The hosted kernel has its own admission
             (`tessera/build/tarwin-hosted/Sources/TarwindSigning/Admission.swift:40`):
             one pinned debug key and no certificate chain or revocation list,
@@ -478,17 +505,19 @@ enum SpecAudit07ImagesAndTheLoader {
             train, so it reports neither `TIR-RT-0400` nor `TIR-RT-0402` and
             will refuse every image of a later train.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2 step 2: mechanism as cited; callers are those of step 1. The
+        DocMarkdown(#"""
+        §7.2 step 2: mechanism as cited; callers are those of step 1. The
             hosted kernel compares the target note with the W0 baseline
             (`Admission.swift:70`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2 step 3, clause by clause.
+        DocMarkdown(#"""
+        §7.2 step 3, clause by clause.
             "Maps segments with randomized placement (section 13.9)":
             `ImagePlacementSpace` (`ImagePlacement.swift:26`; the window
             `2^32` to `2^43` of Appendix A.2 and the 2^28 positions of §13.9 at
@@ -552,7 +581,7 @@ enum SpecAudit07ImagesAndTheLoader {
             mode, the revocation member and the day each decide, and a load
             through the catalog judges once per epoch. The case is a guest
             object, not a kernel that owns the state.
-            Gap:
+            **Gap:**
             no kernel image conforms to `ImageLoadKernel` or owns a
             `KernelImageTrust`, nothing enrolls the release root from the boot
             handoff and no call installs a revocation member through it; the
@@ -574,7 +603,7 @@ enum SpecAudit07ImagesAndTheLoader {
             (tests `ImageImportBindingTests`, scale
             `ImageImportBindingBenchmarkTests`; inside the embedded
             no-allocation gate). Its output is the `importAddresses` of
-            `PlainImageBinder` and `ArmImageBinder`. Gap: the module table
+            `PlainImageBinder` and `ArmImageBinder`. **Gap:** the module table
             is owned by `ProcessImageSet`, which no kernel composition holds,
             and none builds an index when it caches an image instance, so
             outside tests the addresses still come from the hosted resolver
@@ -601,7 +630,7 @@ enum SpecAudit07ImagesAndTheLoader {
             LD-140) builds a new process's main-thread control block and
             static TLS area over the memory manager from the layout and the
             process's relocated templates (hosted tests
-            `MainThreadAreaTests`, both block directions). Gap: no kernel
+            `MainThreadAreaTests`, both block directions). **Gap:** no kernel
             composition calls it (no `ProcessLaunchMachine` conformer uses
             the loader), and nothing copies a later image's template into the
             surplus of threads that already exist (TVISA.md section 19.2).
@@ -610,14 +639,15 @@ enum SpecAudit07ImagesAndTheLoader {
             (`ImageInstanceLoad.swift`, step 5 of its order), which stand as
             described above.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2 step 4 ("Registers the image's trap-site table and unwind
+        DocMarkdown(#"""
+        §7.2 step 4 ("Registers the image's trap-site table and unwind
             tables with the process"): both installers return an
             `ImageLoadRegistration` (`ImageLoadRegistration.swift:10`: exception
             tables, initializer plan, system-call range, GPU entry count) for
-            "the process owner". Gap: no source outside the loader reads
+            "the process owner". **Gap:** no source outside the loader reads
             one; `loadProcess` takes a closure that returns `Bool`, so the
             registration its writes produce has nowhere to go, and no process
             object holds trap-site or unwind tables. The hosted loader keeps
@@ -637,29 +667,31 @@ enum SpecAudit07ImagesAndTheLoader {
             image. Tests `ProcessImageTablesTests` (six), benchmark
             `LoaderScaleBenchmarkTests.testTrapSiteLookupIsLogarithmicInImagesAndSites`;
             compiled allocation-free for the three targets by
-            `check-loader-core-embedded.sh`. Gap, narrowed: no process
+            `check-loader-core-embedded.sh`. **Gap, narrowed:** no process
             object owns a `ProcessImageTables`, no trap path of a kernel calls
             `trapCode(at:)` to make a `tirTrap` exception
             (`tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:15`), and
             no system-call entry reads `systemCallRange`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2 step 5 ("Runs initializers in priority order on the process's
+        DocMarkdown(#"""
+        §7.2 step 5 ("Runs initializers in priority order on the process's
             main thread ... or on the loading thread"): `inspectImageInitializers`
             (`ImageInitializers.swift:102`) and `ImageInitializerPlan` (`:40`).
             Across a process's images `ProcessImageSet.nextInitializer(on:)`
             gives them in load order, each image's by priority, and makes a
-            caller of the other context wait (LD-142). Gap: nothing takes
+            caller of the other context wait (LD-142). **Gap:** nothing takes
             a record from it and runs it, in any kernel. §7.3 lists no table for
             initializers; the loader reads them from `.tirinit` (open question
             35).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.2, last paragraph ("the kernel caches verified,
+        DocMarkdown(#"""
+        §7.2, last paragraph ("the kernel caches verified,
             relocated-read-only-ready images per train"): `ImageInstanceCache`
             (`loader-memory/Sources/TarwinLoaderMemory/ImageInstanceCache.swift:58`,
             decision LD-138) keeps one instance (`ImageInstanceStorage`) per
@@ -673,25 +705,27 @@ enum SpecAudit07ImagesAndTheLoader {
             `ImageInstanceCacheTests` (two processes share one instance's code
             pages and record; another image or train is another instance; last
             unload evicts; refused load leaves nothing; full cache and full
-            table refuse), benchmark `ImageInstanceCacheBenchmarks`. Gap:
+            table refuse), benchmark `ImageInstanceCacheBenchmarks`. **Gap:**
             no kernel composition owns a cache and calls it from
             `ProcessLaunchMachine.prepareProcess`; hosted tests are its only
             caller. An image is cached while a load holds it and not after
             (LD-138), so a train's images are verified again once no process
             has them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.3: stands as cited. The system-call range cited there
+        DocMarkdown(#"""
+        §7.3: stands as cited. The system-call range cited there
             (`SystemCallRange.swift`) is §10.1's, not a table of §7.3; it is
             computed inside the installers and returned in the registration of
             step 4, so it has no reader either.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.4 ("Only the loader, the hypervisor ... and memory objects
+        DocMarkdown(#"""
+        §7.4 ("Only the loader, the hypervisor ... and memory objects
             sealed by the compile service ... produce executable mappings"): the
             rule a mapping is checked by is `permitsMapping`
             (`tarwin-mm/Sources/TarwinMM/Mapping.swift:40`): execute only with
@@ -701,10 +735,11 @@ enum SpecAudit07ImagesAndTheLoader {
             `tarwin-security/Sources/TarwinSecurity/CompileService.swift` and
             `SealedCodePaging.swift`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.5 ("with no relocations other than relative relocations applied
+        DocMarkdown(#"""
+        §7.5 ("with no relocations other than relative relocations applied
             by `tarboot`"): `tarboot` refuses a kernel image whose loader
             records hold anything but the relative table
             (`tarboot/Sources/Tarboot/BootLoader/TargetValidation.swift:99`,
@@ -712,10 +747,11 @@ enum SpecAudit07ImagesAndTheLoader {
             produces none (IM-001). Present, and run at every boot of the
             composed kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.5 and §7.6, `tarboot`'s own copy. `tarboot` does not link
+        DocMarkdown(#"""
+        §7.5 and §7.6, `tarboot`'s own copy. `tarboot` does not link
             `TarwinLoader`: it carries a copy of eighteen of its files in
             `tarboot/Sources/Tarboot/BootLoader/` (BO-025). Compared by script
             at 5653, eight are byte for byte the loader's, seven differ and three
@@ -745,36 +781,40 @@ enum SpecAudit07ImagesAndTheLoader {
             checks from the copy fails those tests (tried for each). The copy
             remains a copy.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §7.6: stands as cited (`KernelPositions`,
+        DocMarkdown(#"""
+        §7.6: stands as cited (`KernelPositions`,
             `tarboot/Sources/Tarboot/Placement.swift:58`; the physical draw is
             `physicalBase`, `:100`, uniform over every aligned start of
             ordinary RAM).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Status stays Mechanism: every rule has code and host tests, and the
+        DocMarkdown(#"""
+        Status stays Mechanism: every rule has code and host tests, and the
             rules of §7.5 and §7.6 run on the three targets at each boot; the
             five steps of §7.2 run in a kernel only in the hosted one, with its
             own admission and its own loader.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Read at 9418: the entry above on `CatalogImageProvider` (LD-145;
+        DocMarkdown(#"""
+        Read at 9418: the entry above on `CatalogImageProvider` (LD-145;
           written by the change of 9350) was compared with its sources and
           stands: `ImageLoadKernel` is declared in
           `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/CatalogImageProvider.swift`
           and conformed to only by `CatalogImageProviderTests` (searched the
           sources of `tessera-packages/tarwin` and `tessera/build`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12129 (the change of 12041; read, tests not run), §7.6's
+        DocMarkdown(#"""
+        Folded at 12129 (the change of 12041; read, tests not run), §7.6's
           uniform physical placement in the staged-image harness. The harness
           now enumerates every page-aligned position that holds the measured
           kernel image and draws one with `chooseKernelUniformIndex`, rejecting
@@ -783,14 +823,15 @@ enum SpecAudit07ImagesAndTheLoader {
           to `:228`; the primitive is `KernelStartupRandomization.swift:70` to
           `:78`). A seeded run keeps the historical first draw and derives only
           the retries, so an accepted placement is unchanged (`main.swift:156`
-          to `:175`). Scope: this is the host staging harness, not a second
+          to `:175`). **Scope:** this is the host staging harness, not a second
           production placement rule; tarboot's own sampler was already recorded
           above. No kernel image was rebuilt or booted here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13079 (FZ-038, the change of 13078; read, the target not run),
+        DocMarkdown(#"""
+        Folded at 13079 (FZ-038, the change of 13078; read, the target not run),
           §7.4's page-proof verification and §34.1's tampered-pages evidence. The
           `image-paging` fuzz target
           (`conformance/fuzz/Sources/ImageFuzz/ImagePagingFuzz.swift:5` to `:31`)
@@ -800,15 +841,16 @@ enum SpecAudit07ImagesAndTheLoader {
           implementation. Its oracle is an independent state machine: exactly the
           next chunk's complete untampered proof may be accepted, every other proof
           poisons the page, and a poisoned or complete page never accepts again.
-          Gaps: this is malformed-input harness evidence, not a recorded fuzz
+          **Gaps:** this is malformed-input harness evidence, not a recorded fuzz
           result and not proof that the target loader performs the same verification
           in the kernel composition; the loader's target-execution evidence gaps
           stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13119 (the change of 13118; read, test not run), §7.2 steps 3
+        DocMarkdown(#"""
+        Folded at 13119 (the change of 13118; read, test not run), §7.2 steps 3
           to 5's failure atomicity. `testAProtectionPlanMismatchUndoesTheWholeLoad`
           (`tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageProcessLaunchTests.swift:364`
           to `:398`) uses a binder that reports success but replaces the protection
@@ -816,10 +858,11 @@ enum SpecAudit07ImagesAndTheLoader {
           expected outcome is `.planMismatch`, with the load storage unloaded, no
           live process or image record, no reservation mapping left, the frame
           count restored, staging zeroed and the same storage reusable for a correct
-          launch. Gaps: this is hosted rollback evidence for one mismatch class,
+          launch. **Gaps:** this is hosted rollback evidence for one mismatch class,
           not target execution evidence and not a proof of every binder or mapping
           failure path; §7's target loader gaps stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
     }
 }

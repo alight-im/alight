@@ -1061,6 +1061,51 @@ do {
     }
     memory.deallocate()
   }
+
+  // One sampling session's owner ring. The measured record is one frame and
+  // 32 bytes; both ring capacities are multiples of its length, so the same
+  // tightly packed circular bytes are a canonical record at every monotonic
+  // position. The benchmark therefore moves only the producer head, as the
+  // kernel would, and measures LibTessera's stable copy, validation and tail
+  // release without measuring sample production.
+  var sampleRecord = [UInt8](repeating: 0, count: 32)
+  sampleRecord[0] = 1
+  sampleRecord[1] = 1
+  sampleRecord[4] = 1
+  sampleRecord[16] = 9
+  sampleRecord[24] = 1
+  for capacity in [4_096, 65_536] as [UInt64] {
+    let bytes = Int(PerformanceSampleRingLayout.regionBytes(capacity: capacity)!)
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    Wire.put(PerformanceSampleRingLayout.magic, memory, 0)
+    Wire.put(PerformanceSampleRingLayout.version, memory, 4)
+    Wire.put(UInt16(PerformanceSample.recordBytes), memory, 6)
+    Wire.put(UInt32(capacity), memory, 8)
+    Wire.put(UInt32(0), memory, 12)
+    let head = (memory.baseAddress! + Int(PerformanceSampleRingLayout.headOffset))
+      .assumingMemoryBound(to: Atomic<UInt64>.self)
+    head.initialize(to: Atomic(0))
+    (memory.baseAddress! + Int(PerformanceSampleRingLayout.tailOffset))
+      .assumingMemoryBound(to: Atomic<UInt64>.self)
+      .initialize(to: Atomic(0))
+    (memory.baseAddress! + Int(PerformanceSampleRingLayout.lostOffset))
+      .assumingMemoryBound(to: Atomic<UInt64>.self)
+      .initialize(to: Atomic(0))
+    for index in 0..<Int(capacity) {
+      memory[Int(PerformanceSampleRingLayout.recordsOffset) + index] = sampleRecord[index % 32]
+    }
+    if var reader = PerformanceSampleRingReader(mapping: memory) {
+      var out = [UInt8](repeating: 0, count: PerformanceSample.recordBytes)
+      out.withUnsafeMutableBytes { out in
+        measure("sample ring record read (\(capacity) bytes)", iterations: iterations) { i in
+          head.pointee.store(UInt64(i + 1) * 32, ordering: .releasing)
+          if reader.next(into: out) == .record { decoded &+= UInt64(out[16]) }
+        }
+      }
+    }
+    memory.deallocate()
+  }
 }
 
 // A trace event goes into the thread's ring with no call: a disabled

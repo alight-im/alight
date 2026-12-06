@@ -4,8 +4,9 @@ import PackageDescription
 // Advanced synchronization semantics of Tarwin section 15: starvation-bounded
 // sequence-lock reads, race-exact thread parking, two-phase wait-queue edge
 // handling, mutex/condition-variable composition, fixed-storage counting
-// semaphores, reusable fixed-party barriers, countdown latches, exactly-once initialization,
-// requeue classification and lock-order depth/witness analysis.
+// semaphores, reusable fixed-party barriers, countdown latches, resettable
+// events, exactly-once initialization, requeue classification and lock-order
+// depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(

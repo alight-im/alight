@@ -51,7 +51,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, barrier and latch. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion and permanent completion cannot be revoked by a losing cancellation edge.
+        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, barrier, latch and resettable event. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion, permanent completion and signal transfer cannot be revoked by a losing cancellation edge.
         """#)
 
         DocText(#"""
@@ -72,6 +72,10 @@ enum SynchronizationArchitecture {
 
         DocText(#"""
         `KernelLatch` is the one-use countdown fan-in. Count-down events are producer evidence rather than thread ownership; the final event permanently opens the latch and releases the committed FIFO batch in the same gate edge, while later waits complete immediately. Cancellation of a waiter never restores producer count. Like semaphores and barriers, latches have no single dependency owner and no priority-inheritance edge.
+        """#)
+
+        DocText(#"""
+        `KernelEvent` is the resettable signaling composition. Its signal state and embedded FIFO are serialized as one edge. Manual-reset mode broadcasts one set to the complete committed batch and remains visible until explicit reset; auto-reset mode transfers one signal to the oldest waiter or, with no waiter, latches exactly one token. Republishing a latched event is idempotent rather than a covert counting semaphore, and reset never retracts committed waiters or revokes transfer edges that already won. Events likewise have no dependency owner and no priority-inheritance edge.
         """#)
 
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")

@@ -15,6 +15,7 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "32524-33275")
+            .docAttribute("audit-source-sha256", "8396b74e24c56b693c3e97e1813fa1c1138a6d75387daf7c67b3be0f0281a7db")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

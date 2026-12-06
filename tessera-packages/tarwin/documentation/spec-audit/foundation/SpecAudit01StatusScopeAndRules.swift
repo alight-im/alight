@@ -11,15 +11,15 @@ enum SpecAudit01StatusScopeAndRules {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11763–11808. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11763–11808. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "11763-11808")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • §1.4 rule 2 (Swift only, Embedded Swift, strict concurrency): the kernel
+        DocMarkdown(#"""
+        §1.4 rule 2 (Swift only, Embedded Swift, strict concurrency): the kernel
           packages are Swift; the freestanding gate is
           `conformance/check-embedded.sh`. Gap: `TarwinNet` fails the
           no-allocation embedded gate. `Tarboot` passes it for the three targets
@@ -29,39 +29,44 @@ enum SpecAudit01StatusScopeAndRules {
           `TRFSBlock` pass it. `tarwin-device/Sources/TarwinFirmware` (AML and
           device-tree interpretation, DV-092) allocates and is outside the gate.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §1.4 rule 3 ("A section is implemented when its conformance tests (section
+        DocMarkdown(#"""
+        §1.4 rule 3 ("A section is implemented when its conformance tests (section
           34) pass on aarch64, x64 and rv64"): not met by any section.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §1.4 rule 1 (choices recorded in Appendix B format): met,
-          decisions.md. Qualified at 3717: 176 decisions are
+        DocMarkdown(#"""
+        §1.4 rule 1 (choices recorded in Appendix B format): met,
+          [decisions.md](decisions.md). Qualified at 3717: 176 decisions are
           recorded only in package files and four identifiers are used twice
           (section 38).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
+        DocMarkdown(#"""
+        §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
           compiles every listed module with `-enable-experimental-feature Embedded
           -no-allocations` and fails on `TarwinNet` unless
           `TARWIN_KERNEL_PARTIAL=1` (its README, "What is not composed yet").
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Packages not named in §36.1's table: see §36.
+        DocMarkdown(#"""
+        Packages not named in §36.1's table: see §36.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 2583, with the rules numbered as the section numbers them
+        DocMarkdown(#"""
+        Re-read at 2583, with the rules numbered as the section numbers them
           (the three entries above carried the wrong rule numbers until then).
-          Gap §1.4 rule 2 ("Assembly appears only in architecture-specific
+          **Gap §1.4 rule 2** ("Assembly appears only in architecture-specific
           entry, exception and context-switch code, isolated in the `tarwin-arch-*`
           packages. No other language is used"): a search of `tarwin/` for
           assembly and C sources outside the `tarwin-arch-*` packages and outside
@@ -69,37 +74,42 @@ enum SpecAudit01StatusScopeAndRules {
           `tarwin-arch-*/Sources/*Asm/Entry.S` (`build-kernel.sh:189`), so none of
           the four is in it today.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `trfs/Sources/TRFSAesAsm/{Aarch64,Rv64,X64}.S` (ST-051): the AES
+        DocMarkdown(#"""
+        `trfs/Sources/TRFSAesAsm/{Aarch64,Rv64,X64}.S` (ST-051): the AES
             instructions of §20.3. It is not entry, exception or context-switch
             code and not in a `tarwin-arch-*` package.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `tarwin-update/trampoline/{aarch64,rv64,x64}.S` (UP-021): the
+        DocMarkdown(#"""
+        `tarwin-update/trampoline/{aarch64,rv64,x64}.S` (UP-021): the
             soft-reboot trampoline of §29.3 step 3. It is entry code, outside the
             `tarwin-arch-*` packages.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `tarboot/soc/aarch64/Entry.S`, `tarboot/soc/qemu/kernel/Entry.S` and
+        DocMarkdown(#"""
+        `tarboot/soc/aarch64/Entry.S`, `tarboot/soc/qemu/kernel/Entry.S` and
             `early.S`, `tarboot/uefi/aarch64/Entry.S`: Tarboot's own entry code.
             §5 specifies Tarboot in this document, and §36.1 gives it a package
             of its own, so the rule's "isolated in the `tarwin-arch-*` packages"
             cannot hold for it as written (open question 13).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `tarwin-task/Sources/CTarwinTaskGate/Policy.c` and `Entry.S`: C over
+        DocMarkdown(#"""
+        `tarwin-task/Sources/CTarwinTaskGate/Policy.c` and `Entry.S`: C over
             Mach and pthread interfaces, a target of the hosted task gate only
             (`tarwin-task/Package.swift:22`). It is not kernel code, but it is
             another language in a kernel package.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
     }
 }

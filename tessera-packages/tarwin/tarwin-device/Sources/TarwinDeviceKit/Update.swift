@@ -373,3 +373,96 @@ public struct DeviceKitDriverUpdateCenter: Sendable {
     rows[node] = nil
   }
 }
+
+/// Shell capabilities invoked by driver-update decisions. Both are invocation
+/// boundaries only: starting a replacement is not completion evidence, and an
+/// armed timer becomes evidence only when its exact generation is reported
+/// back to the center.
+public protocol DeviceKitDriverUpdateShellCapabilities: Sendable {
+  /// Begin the ordinary driver replacement path for this exact update start,
+  /// using `StopReason.update` and the instruction's restart-state zeroing
+  /// decision. The shell reports the end of that path exactly once with the
+  /// start generation.
+  func startDriverUpdate(_ start: DeviceKitDriverUpdateStart)
+  /// Arm the shell timer source for this exact idle-point generation. A newer
+  /// timer for the same node retires older generations by token replacement;
+  /// no separate cancellation message is required.
+  func armDriverUpdateTimer(_ timer: DeviceKitDriverUpdateTimer)
+}
+
+/// Canonical invocation adapter for `DeviceKitDriverUpdateCenter` decisions.
+/// The center remains a pure serialized owner of idle time, generations and
+/// node lifetimes; this adapter performs the shell effects of one event
+/// exactly once before returning its decision as bookkeeping evidence. The
+/// caller must not execute the returned arrays a second time.
+///
+/// The executor is stateless and not itself a serialization boundary. Keep it
+/// under the same manager serialization as the update center, process
+/// replacement machinery and timer source.
+public struct DeviceKitDriverUpdateShellExecutor<C: DeviceKitDriverUpdateShellCapabilities> {
+  public let capabilities: C
+
+  public init(capabilities: C) {
+    self.capabilities = capabilities
+  }
+
+  /// Invoke every effect of one already produced decision in deterministic
+  /// order. Present center events produce either a start or a timer, never a
+  /// causal pair; the fixed order merely prevents shell-dependent dispatch.
+  public func execute(_ decision: DeviceKitDriverUpdateDecision) {
+    for start in decision.starts { capabilities.startDriverUpdate(start) }
+    for timer in decision.timers { capabilities.armDriverUpdateTimer(timer) }
+  }
+
+  /// Record an update installation and invoke whatever exact effect it
+  /// produces before returning the decision evidence.
+  @discardableResult
+  public func install(
+    center: inout DeviceKitDriverUpdateCenter,
+    node: UInt64, offer: DriverUpdateOffer, currentVersion: String,
+    outstandingRequests: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    let decision = center.install(
+      node: node, offer: offer, currentVersion: currentVersion,
+      outstandingRequests: outstandingRequests, at: now)
+    execute(decision)
+    return decision
+  }
+
+  /// Report the exact outstanding-request count and invoke the resulting
+  /// timer or replacement start exactly once.
+  @discardableResult
+  public func outstandingRequests(
+    center: inout DeviceKitDriverUpdateCenter,
+    node: UInt64, count: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    let decision = center.outstandingRequests(node: node, count: count, at: now)
+    execute(decision)
+    return decision
+  }
+
+  /// Fire one exact idle-timer generation and invoke the resulting effect
+  /// exactly once. Stale generations produce no invocation.
+  @discardableResult
+  public func idleTimerFired(
+    center: inout DeviceKitDriverUpdateCenter,
+    node: UInt64, generation: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    let decision = center.idleTimerFired(node: node, generation: generation, at: now)
+    execute(decision)
+    return decision
+  }
+
+  /// Complete one exact replacement generation and invoke any newer offer's
+  /// next idle timer exactly once.
+  @discardableResult
+  public func replacementFinished(
+    center: inout DeviceKitDriverUpdateCenter,
+    node: UInt64, generation: UInt64, outstandingRequests: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    let decision = center.replacementFinished(
+      node: node, generation: generation, outstandingRequests: outstandingRequests, at: now)
+    execute(decision)
+    return decision
+  }
+}

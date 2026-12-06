@@ -211,7 +211,9 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
     // is absent or malformed.
     return .missing
   }
-  guard let method = methodFacts[budget.name] else { return .missing }
+  guard let method = methodFacts[budget.name],
+    let machineProcessors = referenceLogicalCPUs(root: root, ref: ref, collection: collection)
+  else { return .missing }
   var values: [String: [Double]] = [:]
   var healths: [PerformanceHealth] = []
   var missing = false
@@ -229,7 +231,9 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
         missing = true
         continue
       }
-      if !health.healthy(key: budget.name) || !method.matches(health) { methodFailed = true }
+      if !health.healthy(key: budget.name) || !method.matches(health)
+        || health.machineProcessors != machineProcessors
+      { methodFailed = true }
       healths.append(health)
       measurements.append(value)
     }

@@ -17,17 +17,17 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown strong-emphasis delimiters and paired prose single-asterisk emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and deeper nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
+        The conversion invariant is line exact after only the structural flat-DocKit transformation documented on every page: markdown list indentation and dash markers become typed DocKit list levels, while every inline code span, emphasis delimiter, link label and link target remains exact markdown source inside `DocMarkdown` nodes. Hard-wrapped evidence lines and continuation indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
         """#)
 
         DocText(#"""
-        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
         DocText("Refresh verification").docHeading(1).tocID("refresh-verification")
 
         DocText(#"""
-        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; markdown link, emphasis and list-marker transformations are the only textual rewrites; the Swift parser accepts every page; the page bodies typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed; and the dockit compiler ingests the shard in strict mode without warnings. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
+        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; structural list-marker encoding is the only textual rewrite; inline markdown remains exact; every typed DocKit list level agrees with its zero-based audit metadata; the Swift parser accepts every page; the page bodies typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed; and the dockit compiler ingests the shard in strict mode without warnings. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
         """#)
 
         DocText(#"""
@@ -35,7 +35,7 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Every ledger bullet node also carries `audit-list-level` metadata recording its zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose, and the list-level attribute keeps nesting recoverable even when a downstream extraction pipeline normalises indentation.
+        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Every ledger bullet node is a `DocMarkdown` node with a typed one-based DocKit list level and also carries `audit-list-level` metadata recording its zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. Renderers may ignore the redundant attributes; auditors can use them to detect drift without reparsing prose, and the pair of structural encodings keeps nesting recoverable even when a downstream extraction pipeline normalises either typed nodes or indentation.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

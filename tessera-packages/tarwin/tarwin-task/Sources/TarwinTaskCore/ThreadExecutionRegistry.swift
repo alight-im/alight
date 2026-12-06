@@ -89,16 +89,23 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
   public let endCause: ThreadExecutionEndCause?
   public let isa: TaskISA
   public let threadPointer: UInt64
+  /// Terminal code recorded by the thread-end edge. Live threads read as
+  /// zero, matching object information before termination; a voluntary exit
+  /// stores its exact caller-supplied code, while kill, exception-directed
+  /// termination and creation rollback store zero because no user exit ran.
+  public let exitCode: Int64
 
   public init(
     token: ThreadExecutionToken, phase: ThreadExecutionPhase,
-    endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64
+    endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64,
+    exitCode: Int64
   ) {
     self.token = token
     self.phase = phase
     self.endCause = endCause
     self.isa = isa
     self.threadPointer = threadPointer
+    self.exitCode = exitCode
   }
 }
 
@@ -140,6 +147,7 @@ public struct ThreadExecutionSlot {
   fileprivate var live = false
   fileprivate var phase: ThreadExecutionPhase = .ended
   fileprivate var endCause: ThreadExecutionEndCause?
+  fileprivate var exitCode: Int64 = 0
   fileprivate var contract: ThreadCreateContract?
   fileprivate var runtime: ThreadRuntimeState?
   /// Channel object identifier of this thread's first synchronous-exception
@@ -397,6 +405,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].live = true
     slots[slot].phase = .suspended
     slots[slot].endCause = nil
+    slots[slot].exitCode = 0
     // Admission is the birth edge of a new execution generation. Even though
     // normal retirement zeroes the slot, lane identity must be initialized
     // here rather than inherited as an accidental consequence of teardown.
@@ -441,7 +450,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     guard let slot = exactIndex(of: token), let contract = slots[slot].contract else { return nil }
     return ThreadExecutionSnapshot(
       token: token, phase: slots[slot].phase, endCause: slots[slot].endCause,
-      isa: contract.isa, threadPointer: contract.tcb)
+      isa: contract.isa, threadPointer: contract.tcb, exitCode: slots[slot].exitCode)
   }
 
   /// Install or clear the first exception lane owned by this exact thread
@@ -496,11 +505,12 @@ public struct ProcessThreadRegistry: ~Copyable {
   }
 
   private mutating func end(
-    _ slot: Int, cause: ThreadExecutionEndCause
+    _ slot: Int, cause: ThreadExecutionEndCause, exitCode: Int64 = 0
   ) -> Bool {
     guard slots[slot].live, slots[slot].phase != .ended else { return false }
     slots[slot].phase = .ended
     slots[slot].endCause = cause
+    slots[slot].exitCode = exitCode
     // Exception-lane ownership follows execution lifetime exactly. The same
     // edge that ends the generation withdraws it as a fault-handling lane;
     // retaining the object identifier until slot retirement would let a route
@@ -513,14 +523,15 @@ public struct ProcessThreadRegistry: ~Copyable {
     return activeCount == 0
   }
 
-  /// The running thread's voluntary terminal exit. If kill authority already
-  /// won the race, the thread remains in `stopping` and owes the safe-point
-  /// completion instead; death is not attributed twice or rewritten.
-  public mutating func threadExited(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+  /// The running thread's voluntary terminal exit with its exact caller
+  /// supplied code. If kill authority already won the race, the thread
+  /// remains in `stopping` and owes the safe-point completion instead;
+  /// neither death nor its code is attributed twice or rewritten.
+  public mutating func threadExited(_ token: ThreadExecutionToken, code: Int64) -> ThreadEndOutcome {
     guard let slot = exactIndex(of: token) else { return .invalidToken }
     switch slots[slot].phase {
     case .running:
-      return .ended(processEmpty: end(slot, cause: .exited))
+      return .ended(processEmpty: end(slot, cause: .exited, exitCode: code))
     case .suspended:
       return .badState
     case .stopping:

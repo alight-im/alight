@@ -78,6 +78,22 @@ public enum BlockingLatchEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of a blocking kernel-event wait.
+public enum BlockingEventEnd: Equatable, Sendable {
+  /// The event was already signaled or its signal-transfer edge won. This
+  /// includes the race in which timeout or cancellation resumed the waiter
+  /// after a set had already released its exact ticket.
+  case signaled
+  /// The deadline won before signal transfer and removed the exact waiter.
+  case timeout
+  /// Cancellation won before signal transfer and removed the exact waiter.
+  case cancelled
+  /// Fixed waiter storage had no slot; the wait was not committed.
+  case full
+  /// The thread identifier was not valid for admission.
+  case invalid
+}
+
 /// Completion of a blocking reusable-barrier arrival.
 public enum BlockingBarrierEnd: Equatable, Sendable {
   /// The caller's generation completed. This includes the final arrival,
@@ -1465,5 +1481,119 @@ extension KernelLatch {
     return countDownInterrupts(
       mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
+  }
+}
+
+extension KernelEvent {
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
+    _ result: EventWaitResult,
+    deadline: UInt64,
+    machine: inout M
+  ) -> BlockingEventEnd {
+    switch result {
+    case .signaled:
+      return .signaled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        // A correctly matched event wake means signal transfer had already
+        // removed this exact ticket before the scheduler resumed it.
+        return .signaled
+      case .timeout:
+        return cancel(ticket) ? .timeout : .signaled
+      case .cancelled:
+        return cancel(ticket) ? .cancelled : .signaled
+      }
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmissionInterrupts<M: WaitQueueBlockingMachine>(
+    _ result: EventWaitResult,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingEventEnd {
+    switch result {
+    case .signaled:
+      return .signaled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .signaled
+      case .timeout:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .signaled
+      case .cancelled:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .signaled
+      }
+    }
+  }
+
+  /// Wait for the event and sleep until a signal transfer wins, fixed waiter
+  /// storage is full, the monotonic deadline fires or the scheduler cancels
+  /// the wait. Timeout or cancellation retracts only this wait. When signal
+  /// transfer wins first, the result is `.signaled` even if the scheduler
+  /// edge that resumed the caller was timeout.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingEventEnd {
+    let result = wait(thread: thread, context: context)
+    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+  }
+
+  /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
+  /// masked primitive edges; the scheduler park itself remains unmasked
+  /// thread-context work.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingEventEnd {
+    let result = waitInterrupts(
+      thread: thread, context: context,
+      mask: mask, restore: restore)
+    return finishBlockingAdmissionInterrupts(
+      result, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+  }
+
+  /// Publish one signal and forward every exact waiter release to the
+  /// scheduler. Republishing an already latched signal reaches no machine
+  /// callback and manufactures no additional token.
+  @_semantics("tarwin.context.any")
+  public borrowing func setBlocking<M: WaitQueueBlockingMachine>(
+    machine: inout M
+  ) -> EventSetResult {
+    set { wake in machine.wakeWait(wake) }
+  }
+
+  /// Interrupt-safe signal publication and scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func setBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> EventSetResult {
+    setInterrupts(
+      wake: { wake in machine.wakeWait(wake) },
+      mask: mask, restore: restore)
   }
 }

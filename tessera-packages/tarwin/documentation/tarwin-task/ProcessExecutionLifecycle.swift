@@ -39,6 +39,16 @@ enum ProcessExecutionLifecycleGuide {
         Later exit, kill, crash, job-kill and jetsam attempts are only refused death claimants; they do not rewrite the cause or repeat the sweep. Thread safe points after the first claim are quiescence evidence for the existing termination, not new process deaths.
         """#)
 
+        DocText("Exact termination codes").docHeading(1).tocID("exact-termination-codes")
+
+        DocText(#"""
+        The death claimant carries the code that Object.info later exposes. Voluntary `Thread.exit` stores its exact `Int64` in the thread's generationed execution slot before membership accounting runs. If that thread is the last live member and no external claimant exists, the same code becomes the process's `.lastThreadExited` termination code; if kill authority already won the thread race, the late exit call neither changes the end cause nor overwrites the thread's terminal zero. Kill-before-start, safe-point kill, exception-directed thread termination and creation rollback likewise record zero because no user exit path ran.
+        """#)
+
+        DocText(#"""
+        `Process.exit` is an external process claim and therefore carries its caller's exact code at the claim edge rather than waiting for a particular member to stop. A crash claim carries the TIR runtime code when the exception has one and zero for a machine fault with no runtime code. Manage-authorized process kill, job kill and jetsam publish zero because no user exit ran. Once the first claimant wins, both reason and code are immutable: a racing exit cannot rewrite a crash, and a late kill cannot rewrite an exit.
+        """#)
+
         DocText("Quiescence before termination effects").docHeading(1).tocID("quiescence-before-termination-effects")
 
         DocText(#"""

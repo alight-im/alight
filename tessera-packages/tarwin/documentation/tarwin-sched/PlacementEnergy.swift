@@ -41,6 +41,12 @@ enum TarwinSchedulerPlacementEnergy {
         `EnergyWakeEvaluationTable` is the pinned machine-table form used by a kernel composition. It validates every flattened state range once at boot, then evaluates only the asked CPU's slice at a wake or balancing decision. The scheduler kernel passes the current cluster ceiling at the instant of placement, so thermal pressure changes the evidence without mutating boot tables. Internally inconsistent results fail their placement class closed; missing tables fall back to the static capacity and energy summaries already carried by the scheduler.
         """#)
 
+        DocText("Kernel composition").docHeading(1).tocID("kernel-composition")
+
+        DocText(#"""
+        `KernelEnergyTables` is the boot composition boundary between these energy proofs and the scheduler kernel's static platform hooks. It validates the flattened placement-state and coordinated-frequency tables once, pins them without copying, then answers `frequencyDomain` by slicing exactly one cluster and `wakeEnergyEvaluation` by evaluating exactly one CPU under the platform's current thermal ceiling. `KernelEnergyAwareSchedulerPlatform` supplies those two kernel hook implementations from the same object; hardware frequency writes, work-interval demand and the dynamic ceiling remain explicit platform operations. A malformed table rejects boot composition whole rather than letting frequency control and wake placement consult different partial versions of the machine.
+        """#)
+
         DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")
 
         DocText(#"""

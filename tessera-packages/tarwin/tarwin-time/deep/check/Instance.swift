@@ -170,6 +170,47 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
   return seen
 }
 
+// Instantiate the paravirtual machine clock-start and secondary-admission
+// compositions with heap allocation disabled. The records are never read
+// here; the compile proves the deep package boundary's outcome matching,
+// closure passes and exact arithmetic allocate nothing.
+public func checkParavirtualClockStartInstance() -> UInt64 {
+  let hypervisor = ParavirtualHypervisor(
+    tarwin: true, clock: true, stealTime: true, kick: true, yield: true,
+    stableClock: true, featureBase: ParavirtualGuestABI.x64CompatibleBase)
+  var seen = UInt64(1)
+  if let system = unsafe UnsafeRawPointer(bitPattern: 4_096),
+    let wall = unsafe UnsafeRawPointer(bitPattern: 8_192),
+    let lane = unsafe X64ParavirtualClockLane(cpu: 0, cpuCount: 1, record: system),
+    let wallBinding = unsafe X64ParavirtualWallClockBinding(record: wall)
+  {
+    switch deepParavirtualClockStart(
+      lane: lane, wallClock: wallBinding, hypervisor: hypervisor,
+      counter: { 1_250 }, barrier: {})
+    {
+    case .success(let start):
+      seen &+= start.originCounter & 1
+      seen += start.utcSeeded ? 2 : 0
+    case .failure(let failure):
+      if failure == .noClockEvidence { seen += 4 }
+    }
+    switch deepParavirtualClockStart(
+      lane: lane, hypervisor: hypervisor, counter: { 1_250 }, barrier: {})
+    {
+    case .success(let start): seen &+= start.frequency & 1
+    case .failure: seen += 8
+    }
+    switch deepParavirtualAdmitSecondary(
+      lane: lane, hypervisor: hypervisor, counter: { 1_250 }, barrier: {})
+    {
+    case .admitted(let snapshot): seen &+= snapshot.counter & 1
+    case .noClockEvidence, .scaleUnreadable, .machineUnstable:
+      seen += 16
+    }
+  }
+  return seen
+}
+
 // Invariant: `memory` is pinned backing for `slotCount` deadline slots,
 // exclusively held for the center this compile-time instance represents.
 public func checkDeepTimekeepingInstance(

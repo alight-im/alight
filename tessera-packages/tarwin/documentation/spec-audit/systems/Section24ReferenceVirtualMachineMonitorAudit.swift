@@ -15,6 +15,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "27343-28311")
+            .docAttribute("audit-source-sha256", "311139b7bb6e8911d0f7bc5d1f4716b33f60a34e79cee44d2eb71c3d3089ee65")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

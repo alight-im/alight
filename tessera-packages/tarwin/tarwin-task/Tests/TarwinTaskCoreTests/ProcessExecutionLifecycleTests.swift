@@ -136,13 +136,14 @@ private func start(
         == .ended(processEmpty: false, termination: nil))
       #expect(lifecycle.liveThreadCount == 1)
 
-      let end = lifecycle.threadExited(lifecycle.mainThread, resources: lifecycleResources())
+      let end = lifecycle.threadExited(lifecycle.mainThread, code: -42, resources: lifecycleResources())
       guard case .ended(let processEmpty, let termination) = end else {
         Issue.record("main-thread exit did not end the process")
         return
       }
       #expect(processEmpty)
       #expect(termination?.reason == .lastThreadExited)
+      #expect(termination?.exitCode == -42)
       #expect(lifecycle.isTerminated == true)
       #expect(lifecycle.liveThreadCount == 0)
 
@@ -186,12 +187,13 @@ private func start(
       #expect(start(&lifecycle, lifecycle.mainThread))
       #expect(start(&lifecycle, second))
 
-      let claim = lifecycle.terminate(.processExit, resources: lifecycleResources())
+      let claim = lifecycle.terminate(.processExit, terminationCode: 77, resources: lifecycleResources())
       guard case .claimed(let effects, let sweep) = claim else {
         Issue.record("process exit was not accepted as the first death claim")
         return
       }
       #expect(effects.reason == .processExit)
+      #expect(effects.exitCode == 77)
       #expect(sweep.visited == 2)
       #expect(sweep.stopRequests == 2)
       #expect(!sweep.processEmpty)
@@ -202,7 +204,7 @@ private func start(
         notifyObservers: { _ in true }, updateJobAccounting: { _ in true }
       ) == .awaitingThreadStop(activeThreads: 2))
 
-      #expect(lifecycle.threadExited(lifecycle.mainThread, resources: lifecycleResources())
+      #expect(lifecycle.threadExited(lifecycle.mainThread, code: -42, resources: lifecycleResources())
         == .alreadyStopping)
       #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources())
         == .ended(processEmpty: false, termination: nil))
@@ -210,7 +212,8 @@ private func start(
         == .ended(processEmpty: true, termination: nil))
       #expect(lifecycle.activeThreadCount == 0)
       #expect(lifecycle.terminationEffects?.reason == .processExit)
-      #expect(lifecycle.terminate(.jetsam, resources: lifecycleResources()) == .alreadyTerminated)
+      #expect(lifecycle.terminationEffects?.exitCode == 77)
+      #expect(lifecycle.terminate(.jetsam, terminationCode: 0, resources: lifecycleResources()) == .alreadyTerminated)
 
       #expect(lifecycle.commitTermination(
         closeHandles: { _ in true }, releaseMemory: { _ in true },
@@ -224,7 +227,7 @@ private func start(
   try withLifecycle(capacity: 2) { lifecycle in
     withJobs(maximumThreads: 4) { jobs in
       #expect(lifecycle.terminate(
-        .killedWithManage, authorizedWithManage: false, resources: lifecycleResources()
+        .killedWithManage, terminationCode: 0, authorizedWithManage: false, resources: lifecycleResources()
       ) == .unauthorized)
       #expect(lifecycle.isTerminated == false)
       #expect(lifecycle.activeThreadCount == 1)
@@ -296,7 +299,7 @@ private func start(
           #expect(lifecycle.liveThreadCount == UInt32(threads))
 
           guard case .claimed(_, let sweep) = lifecycle.terminate(
-            .processExit, resources: lifecycleResources())
+            .processExit, terminationCode: 77, resources: lifecycleResources())
           else {
             Issue.record("scale process termination was refused")
             return

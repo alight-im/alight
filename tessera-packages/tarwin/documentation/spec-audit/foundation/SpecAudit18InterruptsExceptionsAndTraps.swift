@@ -11,15 +11,15 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 21645–22336. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 21645–22336. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "21645-22336")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 17343 (the change of 17343; read, not run), §18.1 and §18.2.
+        DocMarkdown(#"""
+        Folded at 17343 (the change of 17343; read, not run), §18.1 and §18.2.
           x64 wired interrupts now have architectural IOAPIC routing mechanism:
           firmware pin polarity and trigger are preserved, direct and interrupt-
           remappable redirection formats remain distinct, the remappable form names
@@ -35,20 +35,22 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           root platform gate in this interval; no physical IOAPIC or VT-d routing
           acceptance is claimed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16204 (the change of 16203; read, not run), §18.4. The x64 FRED
+        DocMarkdown(#"""
+        Folded at 16204 (the change of 16203; read, not run), §18.4. The x64 FRED
           integration preserves architectural event evidence independently of later
           control- or debug-register mutation and refuses half-enabled configuration
           when the entry address, canonical stack or MSR readback is wrong. Legacy
           IDT/SYSCALL evidence remains separate, and no physical FRED machine or full
           nested-event conformance claim is made. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the change of 16155; read, not run), §18. The hosted
+        DocMarkdown(#"""
+        Folded at 16161 (the change of 16155; read, not run), §18. The hosted
           architecture now composes exception lifecycle through termination instead of
           treating exception delivery as an isolated report: the hosted probe can
           enter, observe and end a faulting execution with the same state transitions a
@@ -56,10 +58,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           real interrupt controllers, trap admission and target exception suites of the
           section remain incomplete. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15365 (the change of 15321, AA-085; read, not run), §18.3.
+        DocMarkdown(#"""
+        Folded at 15365 (the change of 15321, AA-085; read, not run), §18.3.
           Stage-one aarch64 invalidation now distinguishes ASID-tagged user
           operations from all-ASID VAA/RVAA forms needed by global kernel-half
           translations, validates canonical input halves and ASID width, and the
@@ -71,10 +74,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           Cross-core shootdown coordination remains composition work; the audit
           did not run the claimed target probe. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the changes of 15178 and 15214; read, not run),
+        DocMarkdown(#"""
+        Folded at 15225 (the changes of 15178 and 15214; read, not run),
           §18.3. aarch64 stage-two invalidation now has leaf-exact single-page
           forms and FEAT_TLBIRANGE range forms beside all-level and VM-context
           forms. The range operand is width-validated, distinguishes the non-LPA2
@@ -90,20 +94,22 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           visible to the profile checker but changes no behavior. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14948 (the change of 14913; read, not run): the kernel call
+        DocMarkdown(#"""
+        Folded at 14948 (the change of 14913; read, not run): the kernel call
           context's exception space
           (`tarwin-syscall/providers/Sources/TarwinCallKernel/ExceptionSpace.swift`)
           was corrected in its kernel-context discipline. Read at title and path
           only in this round; the entry is refined when section 18 is next
           re-read. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the change of 13382, AA-075; read, not run), §18.1's
+        DocMarkdown(#"""
+        Folded at 13568 (the change of 13382, AA-075; read, not run), §18.1's
           GICv4.1 direct-injection requirement. `tarwin-arch-aarch64` now owns the
           architectural encodings and width checks for VMAPP map/unmap, VMAPTI,
           VMOVI, VMOVP, VSYNC, VINVALL, virtual redistributor invalidate registers
@@ -113,31 +119,33 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           serialization, multi-ITS membership, table memory and vCPU residency
           remain composition policy with no production caller. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13072 (AX-067 and AA-073, the changes of 13009 and 13057;
+        DocMarkdown(#"""
+        Folded at 13072 (AX-067 and AA-073, the changes of 13009 and 13057;
           read, not run). x64 FRED now has an architectural representation before
           any entry-path switch-over: CR4.FRED and the FRED MSRs, the CS and
           SS/event-information words, the eight-quadword frame layout and a
           fail-closed decoder in `tarwin-arch-x64/Sources/TarwinArchX64/Fred.swift`.
           The decoder rejects reserved bits and event types, inconsistent NMI
           duplication, a nested double fault and instruction lengths the event
-          kind cannot carry. Gap: no interrupt or exception entry uses FRED
+          kind cannot carry. **Gap:** no interrupt or exception entry uses FRED
           yet. On aarch64, `ArmGICv41DirectInjectionCapabilities`
           (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:83`)
           admits direct injection only when ITS virtual-LPI/VMAPP evidence and
           every redistributor's virtual-LPI/RVPEID evidence agree, with
           GICD_TYPER2's vPE width decoded fail-closed and VMOVP reported as the
-          movement-serialization fact. Gap: this is capability evidence only;
+          movement-serialization fact. **Gap:** this is capability evidence only;
           vPE allocation, command serialization, table placement, vCPU residency
           and direct injection itself remain uncomposed, and QEMU here still does
           not model it.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.1: pseudo-NMI plan
+        DocMarkdown(#"""
+        §18.1: pseudo-NMI plan
           `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICPriority.swift:63`; x64
           remapped messages `tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:177`.
           On aarch64 `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` programs
@@ -151,10 +159,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           verify: a device raising its own MSI through GITS_TRANSLATER, and GICv4.1
           direct injection, which QEMU 6.2 does not model.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.2 rule 1: the acknowledge-and-mask, post, complete-and-unmask state
+        DocMarkdown(#"""
+        §18.2 rule 1: the acknowledge-and-mask, post, complete-and-unmask state
           machine is `tarwin-device/Sources/TarwinDevice/Interrupt.swift:13`
           (`DriverInterrupt.deliver`, `complete`, `revoke`), bound to a port in
           `PortInterrupt.swift` and reached from `Interrupt.complete` through
@@ -162,7 +171,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           vector allocation `MessageSignaledInterrupts.swift` (`MsiXVectorAllocator`),
           programming `MsiProgramming.swift`, `MsiXProgramming.swift`; the
           allocation call `Interrupts.swift:225` (`SlotAllocateVectorsQuery`).
-          Gap, read at 2449: routing "to the CPUs on which the driver's threads
+          **Gap, read at 2449:** routing "to the CPUs on which the driver's threads
           run" and the IOMMU remapping are obligations the call places on an
           `allocate` closure its context supplies; no source implements that
           closure, and `InterruptsCallContext`, `InterruptCallContext`,
@@ -175,13 +184,14 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MessageVectors.swift:50`,
           `:121`, `:133`) allocate per device slot, route to a CPU, and refuse
           a message from a slot that does not hold the vector, the hosted form of
-          remapping. Gap: none of them is called outside `tarwin-arch-hosted`,
+          remapping. **Gap:** none of them is called outside `tarwin-arch-hosted`,
           so it is not yet the `allocate` closure above.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
+        DocMarkdown(#"""
+        §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
           `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
           Address-space identifiers come from kcore
           `kcore/Sources/KCore/ContextIDGenerations.swift` (KC-025): generations, a
@@ -249,10 +259,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           other hart has left, with SFENCE.VMA and, on a QEMU with Svinval, with
           SINVAL.VMA. Gap: nothing in a linked kernel sends a shootdown.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
+        DocMarkdown(#"""
+        §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
           Error classification per architecture
           `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`,
           `tarwin-arch-x64/Sources/TarwinArchX64/CorrectedMemory.swift:71`,
@@ -264,13 +275,14 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:3`) nor
           LibTessera's `ProcessInfo.TerminationReason`
           (`libtessera/Sources/LibTesseraNative/Processes.swift:73`) has another
-          value. Gap: nothing consumes `terminateUserMappings` to end a process
+          value. **Gap:** nothing consumes `terminateUserMappings` to end a process
           or to write that crash report.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2460: the hosted machine has §18.4 and §18.5 as a machine model:
+        DocMarkdown(#"""
+        At 2460: the hosted machine has §18.4 and §18.5 as a machine model:
           `takeException`
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Exceptions.swift:170`)
           saves and restores the interrupt mask around the kernel's handler and
@@ -280,27 +292,29 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           page, decide count, retire, terminate the mappers or panic from who
           holds the page, and unmap it. Tests:
           `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/ExceptionAndMemoryErrorTests.swift`.
-          Gap: no source outside `tarwin-arch-hosted` calls any of the four;
+          **Gap:** no source outside `tarwin-arch-hosted` calls any of the four;
           the hosted kernel (`tessera/build/tarwin-hosted`) installs no exception
           handler and resolves no memory error, so the gap above stands there too.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.2 rule 1 has run against one emulated interrupt controller:
+        DocMarkdown(#"""
+        §18.2 rule 1 has run against one emulated interrupt controller:
           `device.interrupts` (`conformance/check-devices-guest.sh`, aarch64) binds
           two `edu` devices' wired lines of QEMU's GICv3 through
           `DeviceSlot.interrupts`, `BoundDriverInterrupt` and `Interrupt.complete`,
           and shows mask-before-post, no redelivery until completion, refire after
-          it, and revocation. Gap: the guest polls the interrupt interface; no
+          it, and revocation. **Gap:** the guest polls the interrupt interface; no
           kernel image takes the exception and wakes a driver thread, so rule 2 is
           unmeasured, and no message-signalled interrupt has been delivered to a
           driver on a target.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
+        DocMarkdown(#"""
+        At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
           hardware that a kernel must invalidate itself. A `HostedTranslationUnit`
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/KernelTranslation.swift:98`)
           caches per CPU by identifier and page and drops nothing until
@@ -310,26 +324,28 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           test of a shootdown asserts on. Its tests run kcore's
           `ContextIDGenerations` over a unit with few identifiers
           (`Tests/TarwinArchHostedMachineTests/KernelTranslationTests.swift:229`).
-          Gap: no source outside `tarwin-arch-hosted` uses the unit (searched
+          **Gap:** no source outside `tarwin-arch-hosted` uses the unit (searched
           for `HostedTranslationUnit`): the hosted kernel still runs on
           `HostedAddressSpace`, which invalidates for its caller (AH-010), so
           `tarwin-mm`'s revocation path has run against no translation cache
           that can go stale, hosted or real, and the gap above (no scheduler
           calls a switch, nothing advances or acknowledges an epoch) stands.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 2750 (every search below
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 2750 (every search below
           is over the sources, not the tests, of `tessera-packages/tarwin` and
           `tessera-packages/tessera/build`). What the earlier entries did not say:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §18.1, x64 row ("Interrupt remapping is mandatory: devices cannot
+        DocMarkdown(#"""
+        §18.1, x64 row ("Interrupt remapping is mandatory: devices cannot
             target arbitrary vectors") and §18.2 rule 3 ("remapped by the IOMMU").
-            Gap: no IOMMU backend remaps interrupts. The encodings exist in the
+            **Gap: no IOMMU backend remaps interrupts.** The encodings exist in the
             architecture package: the remappable IOAPIC entry, the VT-d
             interrupt-remapping table entry and its writer
             (`tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:191`,
@@ -347,35 +363,37 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:46`, a
             predicate over a flag its caller supplies. On aarch64 the equivalent
             is the ITS device and collection tables (AA-049, above).
-            At 7774 (DV-112): the VT-d backend now has the table:
+            **At 7774 (DV-112):** the VT-d backend now has the table:
             `VtdInterruptRemapping`
             (`tarwin-device/Sources/TarwinDevice/VtdInterrupts.swift`) starts
             remapping for x2APIC destinations over a cleared table, installs
             source-verified entries, retargets and retires them through the
             invalidation queue and gives the remappable message to program;
             `VtdInterruptTests` (14 run here, passed) hold it to an independent
-            model of the unit's request handling. Gaps that stand: nothing
+            model of the unit's request handling. **Gaps that stand:** nothing
             outside the tests calls it (no x64 `DeviceInterruptHardware` exists,
             and `x64WriteInterruptRemappingEntry` still has no caller), AMD-Vi
             and the RISC-V IOMMU install no interrupt tables, and nothing has
             run against an emulated or physical unit.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
+        DocMarkdown(#"""
+        §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
             `tarwin-arch-rv64/Sources/TarwinArchRv64/AIA.swift` (`RvIMSIC`, `:5`;
             `RvAPLICRegister`, `:113`; MSI delivery mode `RvAPLICDomainConfig`,
             `:161`), and a wired source delivered as an MSI is
-            `WiredMSI.swift:4` (`RvWiredMSI`). Gap: `RvWiredMSI` is named by
+            `WiredMSI.swift:4` (`RvWiredMSI`). **Gap:** `RvWiredMSI` is named by
             no other source, so no wired interrupt is routed through an APLIC by
             anything but its tests; the interrupt files are driven on a target
             only by the IPI probe (AR-054, below).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.1, aarch64 row ("pseudo-NMI for the watchdog and profiling"):
+        DocMarkdown(#"""
+        §18.1, aarch64 row ("pseudo-NMI for the watchdog and profiling"):
             `ArmGICCPUInterface.initializeForTarwin(policy:)`
             (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:581`)
             is called by the on-target probes only (`tests/IPIProbe`, `LPIProbe`,
@@ -386,10 +404,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             pseudo-NMI in the linked kernel. GICv4.1 is on the hypervisor's side
             (`tarwin-hv/Sources/TarwinHV/GICv4.swift`, see §23).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.3 ("`invlpgb` and `tlbsync` on x64 CPUs that support them,
+        DocMarkdown(#"""
+        §18.3 ("`invlpgb` and `tlbsync` on x64 CPUs that support them,
             `sinval.vma` with Svinval on rv64"): x64 operands and execution
             `tarwin-arch-x64/Sources/TarwinArchX64/Invalidation.swift:68`,
             `ArchitecturalPrimitives.swift:291`, `:295` over
@@ -398,16 +417,17 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `tarwin-arch-rv64/Sources/TarwinArchRv64/ArchitecturalPrimitives.swift:287`
             (`invalidateRv64LeafTranslation`: `sinval.vma` for a leaf,
             `sfence.vma` for a whole address space, which Svinval does not cover,
-            `:203`). Gap, unchanged: the three live-edit sequences
+            `:203`). **Gap, unchanged:** the three live-edit sequences
             (`ArmLiveEditSequence`, `X64LiveEditSequence`, `RvLiveEditSequence`,
             each port's `LiveTableEdit.swift`) are named by no source outside their
             architecture package, so `tarwin-mm` revokes through none of them,
             and "IPIs otherwise" has run only in the probes above.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.4 had no entry for the three targets. "Exception entry saves the
+        DocMarkdown(#"""
+        §18.4 had no entry for the three targets. "Exception entry saves the
             interrupted context, applies the CPU's speculative-execution
             mitigations for the transition (section 25.8), and dispatches": the
             entry assembly saves the frame and runs the mitigation before the
@@ -426,7 +446,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             symbols
             (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:221`,
             `ArchX64.swift:227`, `ArchRv64.swift:141`) and resumes a `copyFixup`.
-            Gaps: (a) "User faults follow section 11.4": the user-fault kinds
+            **Gaps:** (a) "User faults follow section 11.4": the user-fault kinds
             (`ArmUserExceptionKind`, `X64UserExceptionKind`, `RvUserExceptionKind`)
             are named by no source outside the three `ExceptionDispatch.swift`
             files, so nothing turns one into the exception delivery of §11.4;
@@ -440,13 +460,14 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             dispositions halt as well: no handler of §18.2 or §18.5 is behind
             them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.5 ("Correctable memory errors are counted per page; a page whose
+        DocMarkdown(#"""
+        §18.5 ("Correctable memory errors are counted per page; a page whose
             count crosses a threshold is retired"): the counters and threshold are
             `MonitoredPageArena` (`tarwin-mm/Sources/TarwinMM/PageHealth.swift:12`).
-            Gap: its one user is the read-queue pin pool
+            **Gap:** its one user is the read-queue pin pool
             (`tarwin-mm/Sources/TarwinMM/ReadQueuePins.swift:20`, `:71`, `:87`),
             which answers every uncorrectable error as kernel memory
             (`{ _ in .kernelOrUnknown }`, `:88`); the page allocator the memory
@@ -455,12 +476,13 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             architecture classifiers above produce actions no source reads. So no
             page of a running kernel is counted or retired.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.5 ("the crash handler records a crash report for it (section
+        DocMarkdown(#"""
+        §18.5 ("the crash handler records a crash report for it (section
             28.4) whose cause is `MemoryError` and which names the retired
-            page", TW-027). Gap: the crash report cannot say either. The
+            page", TW-027). **Gap: the crash report cannot say either.** The
             report's fixed header
             (`tarwin-trace/Sources/TarwinTrace/CrashReport.swift:120`) carries a
             32-bit LibTessera fault reason, the fault address, process and
@@ -473,21 +495,23 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             (`tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:50`), reached
             by no machine-check handler (gap (c) of §18.4).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 5046 (searches as at
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 5046 (searches as at
           2750: the sources, not the tests or the on-target probes, of
           `tessera-packages/tarwin` and `tessera-packages/tessera/build`). No
           test was run in this round. What changed since 2750, and what did
           not:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §18.4 ("Kernel faults are either expected faults in copy routines
-            (section 10.3) or panics (section 30)"). Gap (b) of 2750 is
-            closed in the linked kernel. The three dispatch functions
+        DocMarkdown(#"""
+        §18.4 ("Kernel faults are either expected faults in copy routines
+            (section 10.3) or panics (section 30)"). **Gap (b) of 2750 is
+            closed in the linked kernel.** The three dispatch functions
             (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:196`,
             `ArchX64.swift:229`, `ArchRv64.swift:144`) resume a `copyFixup` and
             hand every other disposition to `panicOnKernelFault`
@@ -495,7 +519,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `kernelFault`, the program counter, the fault address and the
             syndrome, and the trap frame as its context; `archHalt()` is left
             for a frame or a copy-fault table the dispatch cannot read. The
-            panic's own evidence is in section 30. What stands: the
+            panic's own evidence is in section 30. **What stands:** the
             interrupt, system-call, machine-check and user-fault dispositions
             take that same path, so each is reported as a kernel fault: the
             composition enables no interrupt source and has no user thread
@@ -507,10 +531,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             started by this composition"), so the stop IPI of §18.3 has no
             caller there either.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.2 rule 1, in the native device space (DV-099, the change
+        DocMarkdown(#"""
+        §18.2 rule 1, in the native device space (DV-099, the change
             recorded in section 19.2; not in this entry before).
             `KernelDeviceSpace.deliver(route:acknowledgeAndMask:notify:)`
             (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:1188`)
@@ -521,7 +546,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             number of interrupts. `complete` (`:1149`) is `Interrupt.complete`:
             it clears the signal, arms the state and calls the hardware's
             `unmask`, and `KernelDeviceContext` reaches it from a handle name
-            (`KernelDeviceInterrupts.swift:174`). Gaps: (1) `deliver` is
+            (`KernelDeviceInterrupts.swift:174`). **Gaps:** (1) `deliver` is
             called by the package's tests only
             (`kernel/Tests/TarwinDeviceKernelTests/Host.swift:244`,
             `InterruptTests.swift:222`); no interrupt entry of an architecture
@@ -533,10 +558,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             interrupt has posted a packet to a port through this path. (3)
             Rule 2 (5 µs) is unmeasured, as before.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.2 rule 1, two mechanisms. The older one is still on main:
+        DocMarkdown(#"""
+        §18.2 rule 1, two mechanisms. The older one is still on main:
             `PortInterrupt` and `BoundDriverInterrupt`
             (`tarwin-device/Sources/TarwinDevice/PortInterrupt.swift:7`,
             `InterruptCall.swift:9`) fix a port and a key in the kernel when
@@ -550,19 +576,20 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             device space instead raises the object's signal (DV-099 item 1: "No
             separate bind call exists in the ABI, and §18.2 rule 1's port
             completion is the wait-async packet"). The specification said only
-            "posts a completion to the port the driver bound it to". Corrected
-            at 5046 (TW-045): rule 1 now says that the handler asserts
+            "posts a completion to the port the driver bound it to". **Corrected
+            at 5046 (TW-045):** rule 1 now says that the handler asserts
             `SIGNALED`, that the binding is `Object.waitAsync` on the `Interrupt`
             handle and the completion its `Signal` completion, and that
-            `Interrupt.complete` clears the signal and unmasks. Gap this
-            leaves: the one on-target evidence of rule 1 (`device.interrupts`,
+            `Interrupt.complete` clears the signal and unmasks. **Gap this
+            leaves:** the one on-target evidence of rule 1 (`device.interrupts`,
             aarch64) exercises the mechanism the rule no longer describes; the
             mechanism it describes has host tests only.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.2 rule 3 ("allocated per `DeviceSlot`, routed to the CPUs on
+        DocMarkdown(#"""
+        §18.2 rule 3 ("allocated per `DeviceSlot`, routed to the CPUs on
             which the driver's threads run, and remapped by the IOMMU"). The
             `allocate` closure that 2449 found unimplemented now has a native
             implementation: `KernelDeviceContext.withLockedVectorAllocation`
@@ -575,7 +602,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             lease's group and epoch, and leave them masked"; a failed copy of
             the names gives the vectors back. So allocation per slot is
             implemented and the other two obligations are the hardware's.
-            Gap: the conformers of `DeviceInterruptHardware` are
+            **Gap:** the conformers of `DeviceInterruptHardware` are
             `NoDeviceInterrupts` (`:58`), which allocates nothing, and the test
             board (`kernel/Tests/TarwinDeviceKernelTests/Board.swift:381`). No
             source implements it over a GIC ITS, an IOAPIC with a remapping
@@ -587,10 +614,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `:124`, `:138`) are still called by nothing outside
             `tarwin-arch-hosted`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.1, x64 row, and rule 3's remapping: unchanged.
+        DocMarkdown(#"""
+        §18.1, x64 row, and rule 3's remapping: unchanged.
             `x64WriteInterruptRemappingEntry`
             (`tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:276`)
             has no caller; the same searches of `tarwin-device` (`IRTA`,
@@ -598,10 +626,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             admission predicate
             (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:53`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.1, rv64 and aarch64 rows: unchanged. `RvWiredMSI`
+        DocMarkdown(#"""
+        §18.1, rv64 and aarch64 rows: unchanged. `RvWiredMSI`
             (`tarwin-arch-rv64/Sources/TarwinArchRv64/WiredMSI.swift:4`) is
             named by no other source; `ArmGICCPUInterface.initializeForTarwin`
             (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:581`)
@@ -610,10 +639,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `GICPriority.swift:73`, `:144`; the `:63` cited above was the line
             at 2180).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.3: unchanged. The live-edit sequences
+        DocMarkdown(#"""
+        §18.3: unchanged. The live-edit sequences
             (`ArmLiveEditSequence`, `X64LiveEditSequence`, `RvLiveEditSequence`)
             are named by no source outside their architecture package; the
             identifier switches (`switchArmUserRoot` with `armAssignASID`,
@@ -631,10 +661,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             without a flush have run in the probes cited above and in no
             kernel, as section 12 records for the scheduler itself.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.5: unchanged. `MonitoredPageArena`
+        DocMarkdown(#"""
+        §18.5: unchanged. `MonitoredPageArena`
             (`tarwin-mm/Sources/TarwinMM/PageHealth.swift:12`) is held only by
             the read-queue pin pool (`ReadQueuePins.swift:22`, with
             `corrected(at:)` at `:86` and `uncorrectable(at:)` answered
@@ -655,10 +686,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             kernel memory it panics" has a cause for: nothing reads the error
             record to tell a memory error from another machine check.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 11796 (AA-068, the change of 11752; read,
+        DocMarkdown(#"""
+        Folded at 11796 (AA-068, the change of 11752; read,
           `MachineCheckTests` run here, 5 passed), §18.5. aarch64 now has the
           exception-delivered decoder the entry above says was missing:
           `ArmSErrorSyndrome` accepts only well-formed SError evidence and
@@ -670,7 +702,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           table-walk levels, instruction fetches and whether the vector came
           from user execution, while refusing ordinary memory faults and other
           vectors (`:124` to `:186`). The tests cover every architected AET,
-          malformed evidence and the synchronous forms. Gaps that stand:
+          malformed evidence and the synchronous forms. **Gaps that stand:**
           this is a pure decoder. Nothing outside `MachineCheck.swift` and its
           tests names `armMemoryErrorException` or `ArmSErrorSyndrome`; the
           linked kernel's machine-check disposition still takes the generic
@@ -679,18 +711,20 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           termination, retirement or the `uncorrectableMemoryError` panic. The
           §18.5 composition gaps above are unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
+        DocMarkdown(#"""
+        §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
           not run). The entry of 5046 said the linked kernel has "no machine
           that supplies its interrupt hardware"; for the processor's own timer
           it now has one.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ aarch64: the GICv3 distributor and redistributors are found in the
+        DocMarkdown(#"""
+        aarch64: the GICv3 distributor and redistributors are found in the
             device tree by the compatible string `arm,gic-v3`
             (`interruptControllerRegisters`,
             `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:205`),
@@ -705,10 +739,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             interrupt enabled in `sie` (`ArchRv64.swift:155`); a hart's timer
             does not pass through the IMSIC, so no AIA code is involved.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps (§18.1): the timer is the one interrupt each composition
+        DocMarkdown(#"""
+        **Gaps (§18.1):** the timer is the one interrupt each composition
             enables, and any other interrupt is a kernel fault
             (`ArchAarch64.swift:365`, "The one interrupt this composition
             enables"). So no ITS or LPI on aarch64, no IOAPIC and no interrupt
@@ -717,11 +752,12 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             that raises one (§30's watchdog gap). The remapping gap of 2750 and
             5046 stands.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap (§5.2, "ACPI 6.4 or later on UEFI systems; device tree ...
-            otherwise"): the aarch64 composition finds its interrupt
+        DocMarkdown(#"""
+        **Gap (§5.2, "ACPI 6.4 or later on UEFI systems; device tree ...
+            otherwise"):** the aarch64 composition finds its interrupt
             controller only in a device tree (`deviceTree`,
             `DeviceMemory.swift:48`, needs `info.deviceTree`); it reads no MADT.
             An aarch64 machine described by ACPI is refused at the scheduler
@@ -729,28 +765,31 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             walk also takes a controller only at depth one below the root, the
             place QEMU's `virt` puts it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.2 to §18.5: unchanged. No `Interrupt` object exists in the
+        DocMarkdown(#"""
+        §18.2 to §18.5: unchanged. No `Interrupt` object exists in the
             linked kernel and no device interrupt is enabled, so the delivery
             of §18.2 rule 1 (TW-045) still runs on no target; §18.3: one
             processor, no IPI.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §18.4 ("Exception entry saves the interrupted context ... and
+        DocMarkdown(#"""
+        §18.4 ("Exception entry saves the interrupted context ... and
             dispatches"): the three dispatches now return from one interrupt
             kind and run thread work on the way out (`tarwin_aarch64_thread_work`,
             `ArchAarch64.swift:360`; `ArchRv64.swift:182`; `ArchX64.swift:313`
             calls `runThreadWork`), the first preemption point of a linked
             kernel (§12).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 8116 (DV-113 and DV-114, the changes of 7945 and 8057;
+        DocMarkdown(#"""
+        Folded at 8116 (DV-113 and DV-114, the changes of 7945 and 8057;
           read, tests run). §18.1 ("Interrupt remapping is mandatory: devices
           cannot target arbitrary vectors") and §18.2 rule 3 ("remapped by the
           IOMMU") now have the AMD backend beside the Intel one of DV-112:
@@ -770,7 +809,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           named twice or by none is refused, and the IVRS pass-through settings
           are not honoured. Tests `tests/TarwinDeviceTests/AmdViInterrupts.swift`,
           `Dmar.swift`, `Ivrs.swift`, run here (see the header).
-          Gaps that stand: nothing outside `tarwin-device` names
+          **Gaps that stand:** nothing outside `tarwin-device` names
           `AmdViInterruptTable`, `VtdInterruptRemapping`,
           `firmwareVtdInterruptSource` or `firmwareAmdViInterruptSource`: no
           linked kernel starts a unit, attaches a table or programs an I/O APIC
@@ -778,10 +817,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           with host evidence only. No table is exercised against an emulated or
           real IOMMU.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 9418 (AA-064, the change of 9294; read), §18.1 ("aarch64
+        DocMarkdown(#"""
+        Folded at 9418 (AA-064, the change of 9294; read), §18.1 ("aarch64
           | GICv3 or GICv4.1 with ITS") with §5.2 ("ACPI 6.4 or later on UEFI
           systems; device tree (specification 0.4 or later) otherwise").
           `ArmFirmwareInterrupts`
@@ -793,19 +833,21 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           timers' interrupts and the first non-secure watchdog. What it cannot
           read it refuses; it maps and writes nothing.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification: where the kernel learns the
+        DocMarkdown(#"""
+        Not in the specification: where the kernel learns the
             controller's addresses and the timer interrupts (AA-064 chooses
             the MADT and GTDT or the tree), and the fixed capacities. Left out
             by the row: lookups by interrupt-parent phandle, GICv2m frames and
             memory-mapped timer blocks.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap that stands, stated by the row itself. No source outside
+        DocMarkdown(#"""
+        **Gap that stands, stated by the row itself.** No source outside
             the file and `FirmwareInterruptsTests` names the type or either
             function. The linked kernel still walks the tree itself for an
             `arm,gic-v3` node and takes INTID 26 for its timer
@@ -813,10 +855,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `:200`), so an aarch64 machine described by ACPI alone still takes
             no interrupt in it, which §5.2 requires of UEFI systems.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9418 (AX-059, the change of 9323; read, the probe not
+        DocMarkdown(#"""
+        Folded at 9418 (AX-059, the change of 9323; read, the probe not
           run), §18.5 ("Correctable memory errors are counted per page; a
           page whose count crosses a threshold is retired. An uncorrectable
           error in a user page terminates the processes mapping it and
@@ -838,22 +881,24 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           monitor and takes three of them on vector 18; `platform-tests.sh:35`
           runs it.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by AX-059: the registers, the
+        DocMarkdown(#"""
+        Not in the specification, chosen by AX-059: the registers, the
             shared-bank test, Intel's recovery classes, that AMD's signaled
             uncorrected errors are always fatal, and that a kernel-mode machine
             check is survived only at a user-copy fixup. The last is narrower
             than "in kernel memory it panics" only in that an error in a
-            user page the kernel was copying fails the copy instead of
+            *user* page the kernel was copying fails the copy instead of
             ending the kernel, which §10.3 and §18.4 already allow. No text
             was changed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside the file, its tests and
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside the file, its tests and
             its probe calls any of the functions: the linked kernel's x64
             dispatch still answers `.machineCheck` with the halt of gap (c)
             above (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:345`),
@@ -864,10 +909,11 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             The change adds nothing for aarch64 or rv64. `MachineCheckTests`
             was run here (see the header); the QEMU probe was not.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 13150 (AA-074, the change of 13150; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 13150 (AA-074, the change of 13150; read, tests not run),
           §18.3's TLB maintenance and §23.1's guest address regimes on aarch64.
           `armStage2TlbiOperand`
           (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageTwoInvalidation.swift:30`
@@ -876,11 +922,12 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           alignment and rejects an IPA outside the width instead of hard-coding
           the prior 36-bit composition; the executing invalidation carries that
           width through (`:59` to `:69`). The compatibility spelling remains the
-          36-bit form. Gap: searched at 13194, the operand builder is used by
+          36-bit form. **Gap:** searched at 13194, the operand builder is used by
           architecture and memory-conformance tests only; no hypervisor or kernel
           invalidation composition calls it. This is a more exact primitive, not a
           running §18.3/§23.1 path. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
     }
 }

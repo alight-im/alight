@@ -69,6 +69,20 @@ enum TarwinParavirtualTimekeeping {
         The deep comparator boundary performs the inverse transformation. It receives a synthetic nanosecond compare from the tickless lane, rereads the scale/counter pair, and programs the underlying x64 comparator with the minimum raw counter word whose forward conversion reaches the target. If a host reanchor has already reached the target, the sampled counter is programmed for immediate delivery rather than dropping the timer. Torn, unstable or unrepresentable evidence refuses the operation and makes the clock unreadable instead of inventing time.
         """#)
 
+        DocText("Booting the machine clock").docHeading(1).tocID("boot-composition")
+
+        DocText(#"""
+        A paravirtual machine does not calibrate anything. Calibration measures an unknown oscillator against a reference; the host scaling record is already exact rational evidence, so the deep clock-start composition consumes the registered lane directly. The boot rendezvous takes exactly two architectural counter samples inside the lane's unchanged-scale proof, reads the bound wall-clock record against that same snapshot and constructs the kernel clock in the synthetic nanosecond domain. The origin, the UTC base and the comparator conversion therefore all name one instant rather than three independent samples glued together in boot code.
+        """#)
+
+        DocText(#"""
+        Starting the clock produces exact outcomes rather than a nullable result. Missing clock feature evidence, a torn or backwards scale rendezvous, per-CPU-only stability, the one unrepresentable system-time word, an unpublished or torn wall-clock record, UTC overflow and clock-domain refusal are distinct answers, because they demand different boot behavior: a torn read is transient, while per-CPU-only stability means the machine can never have one clock. A UTC-absent boot is a deliberate clock shape for a machine whose time service steps UTC later; it is never the silent outcome of lost wall-clock evidence. The start carries the lane ownership beside the clock state and the time page accepts it directly, so no composition can boot a paravirtual clock by fabricating calibration evidence.
+        """#)
+
+        DocText(#"""
+        Secondary virtual CPUs join the machine clock differently than on bare hardware. The architectural admission rendezvous compares raw counter samples because independent oscillators share no epoch until measured. Virtual CPU raw counters are host-controlled values with no oscillator meaning, so the rendezvous is never run on them; the host's stability contract — the stable-clock feature bit and the record's stable-counter bit together — is the epoch evidence instead. Admission requires a fresh machine-stable snapshot through the secondary CPU's own lane: the boot CPU's stability cannot promote another CPU's per-CPU evidence, and a lane whose record tears mid-sample is simply not admitted.
+        """#)
+
         DocText("Steal time and preemption").docHeading(1).tocID("steal-time")
 
         DocText(#"""

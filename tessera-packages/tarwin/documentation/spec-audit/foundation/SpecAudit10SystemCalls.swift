@@ -11,15 +11,15 @@ enum SpecAudit10SystemCalls {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15908–16693. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15908–16693. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "15908-16693")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 17363 (the changes of 17335 and 17363; read, not run), hosted
+        DocMarkdown(#"""
+        Folded at 17363 (the changes of 17335 and 17363; read, not run), hosted
           user-mode evidence. The hosted Mach transport now refuses a send whose
           total message size is not representable at Mach's four-byte user-wire
           granularity: because the wire carries no separate inline payload length,
@@ -32,10 +32,11 @@ enum SpecAudit10SystemCalls {
           transport mechanism evidence, not yet the complete composed Tarwin
           system-call gate or target acceptance. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 17235 (the change of 17230; read, not run), hosted user-mode
+        DocMarkdown(#"""
+        Folded at 17235 (the change of 17230; read, not run), hosted user-mode
           evidence for HS-004's gate shape. `HostMachTransport` now owns simple
           Mach message transport beneath the hosted gate and task-host command
           channel: sending borrows a send right and copies it, a request can make
@@ -49,10 +50,11 @@ enum SpecAudit10SystemCalls {
           composed Tarwin system-call gate, dispatcher evidence or target
           acceptance. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16204 (the changes of 16202 and 16203; read, not run), §10.2 and
+        DocMarkdown(#"""
+        Folded at 16204 (the changes of 16202 and 16203; read, not run), §10.2 and
           §10.3. The rv64 preemption probe now exercises user-copy fault recovery at
           the architectural boundary. x64 integrates FRED as an event-entry path:
           single-level event stacks, exact MSR programming/readback, a validated
@@ -61,10 +63,11 @@ enum SpecAudit10SystemCalls {
           return. These are probe and host-mechanism advances, not completion of the
           system-call conformance matrix. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the changes of 15916, 15956, 15966, 15968, 16005, 16141 and
+        DocMarkdown(#"""
+        Folded at 16161 (the changes of 15916, 15956, 15966, 15968, 16005, 16141 and
           16154; read, not run), §10.1 and §10.2 with §34. Launch/job, vector-state,
           thread-control-block and call-observer inputs now have exact edge oracles
           rather than only happy-path provider tests, and the user-trap probe's
@@ -75,10 +78,11 @@ enum SpecAudit10SystemCalls {
           three-architecture linked-kernel syscall suite or provider composition. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the changes of 15747, 15750, 15756 and 15780;
+        DocMarkdown(#"""
+        Folded at 15783 (the changes of 15747, 15750, 15756 and 15780;
           read, not run), §10.1 to §10.3 and §11. The hosted registry now
           marks the development-only system-call evidence with `hosted.` keys
           (`hosted.syscall.dispatch-origin-arguments`,
@@ -101,10 +105,11 @@ enum SpecAudit10SystemCalls {
           All are host evidence; none is a linked-kernel dispatch. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15698, EX-200; read, not run), §10.1.
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15698, EX-200; read, not run), §10.1.
           The per-process system-call range is now write-once for kernel-made
           processes: the kernel composition pins the range at creation and no
           later call can widen it. Host-tested composition. The hosted
@@ -112,53 +117,58 @@ enum SpecAudit10SystemCalls {
           section's suite rows at 15639 and 15677 (the §34 entry). No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15580 (the change of 15572, EX-199; read, not run), §10.1.
+        DocMarkdown(#"""
+        Folded at 15580 (the change of 15572, EX-199; read, not run), §10.1.
           The call layer now carries the per-process system-call range: process
           creation admits the range and the call context enforces it
           (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift`,
           `CallContext.swift`). Host-tested composition; no linked kernel
           dispatches through it. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15557 (the change of 15545; read, not run), §10.1. The
+        DocMarkdown(#"""
+        Folded at 15557 (the change of 15545; read, not run), §10.1. The
           syscall edge package now pins completion error exactness: completion
           wire kinds form one closed enumeration with exact issue reporting
           (`tarwin-syscall/edge/Sources/TarwinSyscallEdge/CompletionExactness.swift:5`
           to `:28`), benchmarked. Host tests only. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15432 (the change of 15392; read, not run), §10.1 and
+        DocMarkdown(#"""
+        Folded at 15432 (the change of 15392; read, not run), §10.1 and
           §10.2. Exact dispatch now has architecture trap entries: aarch64
           accepts only the exact EL0 `svc #0` shape and 31-register frame,
           validates library-origin exceptions, preserves non-result registers
           and carries stop/bad-origin outcomes; x64 consumes the architectural
           `syscall` frame and returns the four contract result words
           (`tarwin-syscall/edge/Sources/TarwinSyscallEdge/ExactTraps.swift:1` to
-          `:69`, `:416` onward). Composition gap: no production caller
+          `:69`, `:416` onward). **Composition gap:** no production caller
           outside the edge package was found, so these exact entries are not
           wired into live architecture vectors. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15365 (the change of 15292; read, not run), §10.4. Exact
+        DocMarkdown(#"""
+        Folded at 15365 (the change of 15292; read, not run), §10.4. Exact
           dispatch now returns `.stopCaller` after a successful `Thread.exit` as
           well as `Process.exit`, so the trap composition switches off the exiting
           stack instead of resuming it (`tarwin-syscall/edge/Sources/TarwinSyscallEdge/ExactDispatch.swift:90`
           to `:101`). This is correct edge semantics; the larger exact-dispatch
           composition gap of round 106 remains. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15319 (the change of 15269; read, not run), §10.1. The
+        DocMarkdown(#"""
+        Folded at 15319 (the change of 15269; read, not run), §10.1. The
           older `TarwinSyscall.dispatchCall` now makes the same train-edge
           distinction the exact edge does: a number outside the generated
           `TarwinCall` table is refused as invalid input before the provider is
@@ -168,10 +178,11 @@ enum SpecAudit10SystemCalls {
           is on real mechanism paths; the newer `TarwinSyscallEdge` composition
           gap recorded in round 106 is unchanged. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the change of 15172, EX-196 to EX-198; read, not
+        DocMarkdown(#"""
+        Folded at 15225 (the change of 15172, EX-196 to EX-198; read, not
           run), §10.1 to §10.3 and the §11.1 freeze edge. `TarwinSyscallEdge`
           distinguishes a train-unassigned number (`InvalidArgument`) from an
           assigned number without a provider (`Unsupported`), terminates a call
@@ -186,35 +197,40 @@ enum SpecAudit10SystemCalls {
           linked kernel still does not dispatch user system calls through it.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.1: `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift:295`.
+        DocMarkdown(#"""
+        §10.1: `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift:295`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.2: per-architecture traps
+        DocMarkdown(#"""
+        §10.2: per-architecture traps
           `tarwin-syscall/Sources/TarwinSyscall/{Arm64Trap,X64Trap,Rv64Trap}.swift`;
           status word `Entry.swift:28`; sorted call index
           `tarwin-syscall/Sources/CallIndex/Catalogue.swift:67`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`; over the
+        DocMarkdown(#"""
+        §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`; over the
           architecture's unprivileged routines,
           `tarwin-syscall/arch-copy/Sources/TarwinUserCopy/`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
+        DocMarkdown(#"""
+        §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
+        DocMarkdown(#"""
+        §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
           turn `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:110`, the
           dedicated CPU's pass and Power-policy admission
           `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift:71`, which ports
@@ -233,8 +249,8 @@ enum SpecAudit10SystemCalls {
           the port's whole life and returned by `KernelPortSpace.settle`
           (`tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/PortRingTests.swift`,
           `PortRingBenchmarkTests.swift`).
-          Gap (§10.5 rule 1, "in a Memory object shared between the process and
-          the kernel"): `pinPortRing` has an implementation over `tarwin-mm`'s
+          **Gap (§10.5 rule 1, "in a Memory object shared between the process and
+          the kernel"):** `pinPortRing` has an implementation over `tarwin-mm`'s
           Memory objects in `PortRingPins` (`tarwin-ipc/ring-memory`, IP-083), but
           no kernel composition conforms to `PortCallMachine` yet. The dedicated
           polling CPU's pass is driven from the native port space by
@@ -242,11 +258,11 @@ enum SpecAudit10SystemCalls {
           (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingPolling.swift`,
           IP-084; tests and scale benchmark
           `tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/RingPollingTests.swift`).
-          Gap: no kernel composition makes a `KernelPollSpace`, runs a
+          **Gap:** no kernel composition makes a `KernelPollSpace`, runs a
           `KernelRingPoller` or `KernelRingChannelPoller` on a CPU, or calls
           `grant` with the Power policy.
-          Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
-          channel operations) to the submission ring"): nothing conforms to
+          **Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
+          channel operations) to the submission ring"):** nothing conforms to
           `PortRingAsyncCallBackend` or `PortRingBackend` outside
           `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
           call of another package is submitted through a ring yet.
@@ -258,10 +274,11 @@ enum SpecAudit10SystemCalls {
           `libtessera/Tests/LibTesseraNativeTests/SubmissionRingTests.swift` has
           `PortSubmissions` and `CorePortRingWork` take them from the same memory.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
+        DocMarkdown(#"""
+        On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
           unprivileged process under QEMU on aarch64, x64 and rv64; its system
           calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
           providers composed with `CallProviderRouter` inside `UserCopyProvider`
@@ -277,10 +294,11 @@ enum SpecAudit10SystemCalls {
           level-triggered Object.wait on an Event and an EventPair (§9.6), and
           the non-sleeping outcomes of Sync.wait32 and Sync.wake (§15.2).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: that probe's entry code is its own. The linked kernel installs each
+        DocMarkdown(#"""
+        Gap: that probe's entry code is its own. The linked kernel installs each
           architecture package's trap vectors
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift`
           `archInstallTraps`, IM-015), but its exception dispatch classifies and
@@ -289,10 +307,11 @@ enum SpecAudit10SystemCalls {
           a user process has slept and been woken, and only the calls of those
           five providers have been made from one.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, read at 2430: a call provider under
+        DocMarkdown(#"""
+        Gap, read at 2430: a call provider under
           `tarwin-syscall/providers/Sources/` decodes and validates the wire shape
           and hands the operation to a context protocol. No source under
           `tessera-packages/tarwin/` outside tests conforms to any of them except
@@ -342,10 +361,11 @@ enum SpecAudit10SystemCalls {
           (`Scheduling.swift:154`). No test of `TarwindKernelTests` can run until
           it builds.)
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Narrowed by EX-134: `KernelCallContext`
+        DocMarkdown(#"""
+        Narrowed by EX-134: `KernelCallContext`
           (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`)
           is a package source that conforms to `HandleCallContext`,
           `EventNamespace`, `WaitCallContext`, `WaitQueueContext`,
@@ -354,7 +374,7 @@ enum SpecAudit10SystemCalls {
           ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
           waking, cancelling and timing-out paths run on host threads
           (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
-          its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`; the `Job`, `Process` and `Thread` records are produced by `KernelTaskSpace.objectInfo` (EX-163). Still a Gap: nothing in
+          its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`; the `Job`, `Process` and `Thread` records are produced by `KernelTaskSpace.objectInfo` (EX-163). Still a **Gap:** nothing in
           `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
           context, so the linked kernel dispatches none of these calls; and the
           other protocols listed above are as they were.
@@ -377,10 +397,11 @@ enum SpecAudit10SystemCalls {
           `ThreadExitContext`, so `CurrentProcessContext` leaves the last list and
           the other five are no longer met only by the hosted kernel.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
+        DocMarkdown(#"""
+        Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
           register conventions (`Arm64Trap.swift`, `X64Trap.swift`,
           `Rv64Trap.swift`), rule 1 `syscallStatus` (`Entry.swift:26`), rule 2 the
           argument block (`Dispatch.swift:138`, `syscallTailBytes`
@@ -400,11 +421,12 @@ enum SpecAudit10SystemCalls {
           completions held in the port's slab while the ring is full
           (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:74`, state `held`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §10.1 ("The loader records the address range of LibTessera's code
-          in each process"): the loader computes the range
+        DocMarkdown(#"""
+        **Gap, §10.1 ("The loader records the address range of LibTessera's code
+          in each process"):** the loader computes the range
           (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`) and stores
           it in `ImageLoadRegistration.systemCallRange`
           (`ImageLoadRegistration.swift:13`), which no source reads. The launch
@@ -417,10 +439,11 @@ enum SpecAudit10SystemCalls {
           with a range of its own making. So no path carries the loader's range to
           the trap entry.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §10.1 ("terminates the process with `TARWIN-S0001`"): the
+        DocMarkdown(#"""
+        **Gap, §10.1 ("terminates the process with `TARWIN-S0001`"):** the
           dispatcher answers `terminateBadOrigin` and
           `tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:111` turns that answer into the
           log entry, but nothing calls that function, and the only code that acts
@@ -429,11 +452,12 @@ enum SpecAudit10SystemCalls {
           and the hosted kernel
           (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:672`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §10.3 ("only through copy routines that use unprivileged loads and
-          stores"): the routines are joined to the system-call layer but no kernel
+        DocMarkdown(#"""
+        **Gap, §10.3 ("only through copy routines that use unprivileged loads and
+          stores"):** the routines are joined to the system-call layer but no kernel
           composition uses the join. `ArchUserCopy`
           (`tarwin-syscall/arch-copy/Sources/TarwinUserCopy/Aarch64.swift`,
           `X64.swift`, `Rv64.swift`; decision EX-148) conforms to
@@ -451,16 +475,18 @@ enum SpecAudit10SystemCalls {
           conformer over the routines. The tag check of the same sentence is the
           §13.11 gap.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §10.2 rule 4 ("generated ... by the build"): see above; a stale
+        DocMarkdown(#"""
+        **Gap, §10.2 rule 4 ("generated ... by the build"):** see above; a stale
           table fails a host suite, not a build.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §10.4 ("mapped into every process"): `PublishedClocks`
+        DocMarkdown(#"""
+        **Gap, §10.4 ("mapped into every process"):** `PublishedClocks`
           (`tarwin-time/Sources/TarwinTime/PublishedClocks.swift:12`) is
           constructed only by the W1 bootstrap
           (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`,
@@ -468,24 +494,27 @@ enum SpecAudit10SystemCalls {
           `tarwin-task`, `tarwin-mm` or `tarwin-loader` maps the page when a
           process is made.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.5 and Appendix A.4: a port's ring pair carries any number of
+        DocMarkdown(#"""
+        §10.5 and Appendix A.4: a port's ring pair carries any number of
           submissions and completions; its indices wrap (IP-059, TW-033;
           `tarwin-ipc/tests/TarwinIPCTests/RingIndexWrapTests.swift` runs the
           endpoint, the submission reader and the completion port across 2^32).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 4254. Where an entry
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 4254. Where an entry
           above says otherwise, this one is the later reading.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ The linked kernel. `build-kernel.sh` compiles `TarwinSyscall`,
+        DocMarkdown(#"""
+        **The linked kernel.** `build-kernel.sh` compiles `TarwinSyscall`,
             `TarwinObjectCalls`, `TarwinSyncCalls`, `TarwinKernelCalls`,
             `TarwinChannelCalls` and `TarwinRandomCalls`, and still not
             `TarwinCallKernel`, `TarwinUserCopy`, `TarwinIPCKernel`, `TRFSKernel`
@@ -499,10 +528,11 @@ enum SpecAudit10SystemCalls {
             `dispatchRv64EL0`) are called by tests, fuzzers, the two target
             probes, the W1 bootstrap and the hosted kernel, and by nothing else.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The machine boundary. `CallMachine`
+        DocMarkdown(#"""
+        **The machine boundary.** `CallMachine`
             (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallMachine.swift`)
             now has seven refinements: `ThreadControlMachine`,
             `ProcessLaunchMachine`, `PortCallMachine`, `ServiceCallMachine`,
@@ -510,14 +540,15 @@ enum SpecAudit10SystemCalls {
             conformer of the eight is a test host or a probe
             (`tarwin-syscall/tests/UserTrapProbe/Kernel.swift:130`,
             `libtessera/Tests/TargetProbe/Kernel.swift:148` and `:277`, and the
-            `Host.Machine` of each `*KernelTests` target). Gap: the same as
+            `Host.Machine` of each `*KernelTests` target). **Gap:** the same as
             at 2550, wider: every kernel-profile context of sections 9, 11, 16,
             19, 20 and 22 stands on a machine nothing provides.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The provider contexts, recounted by matching each protocol name
+        DocMarkdown(#"""
+        **The provider contexts, recounted** by matching each protocol name
             in the inheritance clause of every type and extension declaration
             outside tests, probes, fuzzers and the conformance suite. The
             providers under `tarwin-syscall/providers/Sources/` now declare
@@ -547,10 +578,11 @@ enum SpecAudit10SystemCalls {
             `PresenceContext`, `RandomCallContext`, `StreamContext`,
             `SystemInfoContext`, `TimeDetailsSource`, `TraceCallContext`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Two providers for one call number. The call layers of the
+        DocMarkdown(#"""
+        **Two providers for one call number.** The call layers of the
             subsystem packages, not matched to these protocols at 2430, were
             matched here by the `TarwinCall` names each `CallProvider` decodes.
             Five of the thirteen protocols above belong to a provider whose
@@ -570,8 +602,8 @@ enum SpecAudit10SystemCalls {
             (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ObjectWaitAsyncCalls.swift`
             and `tarwin-ipc/Sources/TarwinIPCObservers/WaitAsyncCalls.swift`).
             The argument counts of each pair agree except for one.
-            Gap (§10.2 rule 4, one table "generated into both LibTessera and
-            the kernel"; §31): the two providers of `Random.fill` take
+            **Gap (§10.2 rule 4, one table "generated into both LibTessera and
+            the kernel"; §31):** the two providers of `Random.fill` take
             different words under the one number. `TarwinRandomCalls` takes one,
             the address of a 32-byte seed (`RandomCalls.swift:19`), which is what
             LibTessera issues (`libtessera/Sources/LibTesseraNative/Random.swift`,
@@ -584,10 +616,11 @@ enum SpecAudit10SystemCalls {
             bank) and decoding functions (`tarwin-probe/Sources/TarwinProbe/Native.swift:14`)
             but no `CallProvider`, as section 27 records.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §10.1, unchanged: `ImageLoadRegistration.systemCallRange`
+        DocMarkdown(#"""
+        §10.1, unchanged: `ImageLoadRegistration.systemCallRange`
             (`tarwin-loader/Sources/TarwinLoader/ImageLoadRegistration.swift:13`)
             is read by the loader's tests only; no source outside tests makes a
             `SyscallRange` or a `ProcessLaunchContract`
@@ -606,10 +639,11 @@ enum SpecAudit10SystemCalls {
             (`tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:111`)
             is still called by its tests only.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §10.2, unchanged. The two `CallNumbers.swift` are byte for byte the
+        DocMarkdown(#"""
+        §10.2, unchanged. The two `CallNumbers.swift` are byte for byte the
             same at 4254 (176 numbers; 174 at 2550); the tool is still run by
             hand or by the host suite, not by a build. Rule 3: the user-trap
             probe fills every general register, `v0` to `v31`, `f0` to `f31` and
@@ -622,10 +656,11 @@ enum SpecAudit10SystemCalls {
             or a scheduler restores them. Wider x64 state (`ymm`, `zmm`, mask registers) is not
             compared.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §10.3, unchanged: `ArchUserCopy` conforms to `UserCopyPrimitive` on
+        DocMarkdown(#"""
+        §10.3, unchanged: `ArchUserCopy` conforms to `UserCopyPrimitive` on
             the three architectures and is compiled by the two probes only.
             `PortWaitUserOutput`, `ChannelUserInput`, `ChannelUserOutput` and
             `PowerCallUserMemory` have no conformer outside tests, probes, the
@@ -634,10 +669,11 @@ enum SpecAudit10SystemCalls {
             (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:187`),
             so its composition must supply the copy.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §10.4, unchanged: `PublishedClocks` is constructed by the W1
+        DocMarkdown(#"""
+        §10.4, unchanged: `PublishedClocks` is constructed by the W1
             bootstrap alone outside tests
             (`tessera/build/tarwin/Sources/TarwinW1Bootstrap/ClockPage.swift:49`);
             the hosted kernel holds a `TimePageWriter` of its own. LibTessera's
@@ -645,10 +681,11 @@ enum SpecAudit10SystemCalls {
             `timeRead` at `:86` answers from the page and calls only when it
             cannot).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §10.5, unchanged: `PortRingBackend` and `PortRingAsyncCallBackend`
+        DocMarkdown(#"""
+        §10.5, unchanged: `PortRingBackend` and `PortRingAsyncCallBackend`
             are conformed to by tests and the LibTessera probe
             (`libtessera/Tests/TargetProbe/Kernel.swift:242`, a backend that
             refuses every operation); `RingPollMachine` by tests only, and
@@ -658,20 +695,22 @@ enum SpecAudit10SystemCalls {
             `tarwin-power/Sources/TarwinPowerPolicy/RingPolling.swift:6`; see
             section 26).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Not rerun in this round: the two target probes
+        DocMarkdown(#"""
+        Not rerun in this round: the two target probes
             (`tarwin-syscall/tests/UserTrapProbe/run.sh`,
             `libtessera/Tests/TargetProbe/run.sh`): a run of the first was
             started and was still waiting for the machine's compiler queue when
             this entry was written, so the on-target results above are those of
             the sequences at which they were recorded.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 5363 (AH-050, the change of 5296; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 5363 (AH-050, the change of 5296; read, tests not run),
           §10.3 ("only through copy routines that use unprivileged loads and
           stores") on the hosted machine: `HostedUserCopy` has the two bulk members EX-148 added to
           `UserCopyPrimitive`, `loadUserBytes` and `storeUserBytes`
@@ -685,10 +724,11 @@ enum SpecAudit10SystemCalls {
           the gap above (no kernel composition uses the join of the copy
           routines to the call layer) is about the hardware ports and stands.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 8572 (EX-164, the change of 8462; read, tests run here),
+        DocMarkdown(#"""
+        Folded at 8572 (EX-164, the change of 8462; read, tests run here),
           §10.2 rule 4 ("Call numbers are assigned per train by sorting
           LibTessera's call index (LibTessera.md section 23)") with §9.4
           (`Clock`: "Set UTC time"). `tarwin-syscall/extensions.txt` has a
@@ -703,10 +743,11 @@ enum SpecAudit10SystemCalls {
           (`providers/Sources/TarwinKernelCalls/ClockCalls.swift:40`); what
           it does is in section 17.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 9418 (AH-069, the change of 9344; read), §10.2 (the table
+        DocMarkdown(#"""
+        Folded at 9418 (AH-069, the change of 9344; read), §10.2 (the table
           of instruction, call number, arguments and results; rule 3, "Every
           register not used for results is preserved, including floating-point
           and vector registers"), §10.1 (the call instruction's address) and
@@ -724,18 +765,20 @@ enum SpecAudit10SystemCalls {
           is a register of each CPU (`userThreadPointer`), kept in the thread's
           frame while the thread is off a CPU.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by AH-069: that the hosted
+        DocMarkdown(#"""
+        Not in the specification, chosen by AH-069: that the hosted
             machine uses aarch64's row. No text was changed; the hosted machine
             is not one of §5's architectures, and the choice is recorded where
             Appendix B asks.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap that stands. No source outside `tarwin-arch-hosted` names
+        DocMarkdown(#"""
+        **Gap that stands.** No source outside `tarwin-arch-hosted` names
             `executeSystemCall`, `HostedSystemCallConvention` or the hosted
             `userThreadPointer`, and inside the package only
             `SystemCallEntryTests` calls them: no hosted kernel's entry path
@@ -743,10 +786,11 @@ enum SpecAudit10SystemCalls {
             is checked for the machine model's own bookkeeping and for no
             kernel. The status stays Mechanism.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9418 (IP-083, the change of 9414; read), §10.5 rule 1 ("in
+        DocMarkdown(#"""
+        Folded at 9418 (IP-083, the change of 9414; read), §10.5 rule 1 ("in
           a Memory object shared between the process and the kernel"). The
           memory manager's side of `PortCallMachine.pinPortRing` and
           `unpinPortRing` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelPortContext.swift:45`,
@@ -761,10 +805,11 @@ enum SpecAudit10SystemCalls {
           memory worker's `drain`. Scale evidence is in the same change
           (`PortRingPinBenchmarkTests`: 16 against 8,192 standing pins).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by IP-083: how the kernel holds
+        DocMarkdown(#"""
+        Not in the specification, chosen by IP-083: how the kernel holds
             the rings; the refusals (InvalidArgument, OutOfRange, BadState,
             AlreadyExists, OutOfMemory); that a page that is still a file's
             cache page is refused. The last narrows rule 1, which says "a
@@ -773,10 +818,11 @@ enum SpecAudit10SystemCalls {
             process running, where a pager cannot be waited for). No text was
             changed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap that stands. `PortRingMapping` and `PortRingMemoryGate`
+        DocMarkdown(#"""
+        **Gap that stands.** `PortRingMapping` and `PortRingMemoryGate`
             have no conformer or constructor outside the package's test
             harness (`Tests/TarwinIPCMemoryTests/Harness.swift:78`, `:188`),
             and no source outside `tarwin-ipc/ring-memory` imports
@@ -785,19 +831,21 @@ enum SpecAudit10SystemCalls {
             and no linked kernel composes port rings. Host evidence only; the
             package's `check-embedded.sh` was not run here.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Full re-read at 11150 (round 68), against Tarwin.md lines 413–453 and
+        DocMarkdown(#"""
+        Full re-read at 11150 (round 68), against Tarwin.md lines 413–453 and
           the §34.1 system-call row at line 1335. Since 4254 the section has gained
           real call semantics, but the section's composition question is sharper:
           most new code is mechanism behind machine protocols, not a path a kernel
           or the conformance guest can execute.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.2 rule 4: the generated call table is still exact on both sides.
+        DocMarkdown(#"""
+        §10.2 rule 4: the generated call table is still exact on both sides.
           `tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift` and
           `libtessera/app/Backend/Tarwin/CallNumbers.swift` compare byte-identical
           (`cmp` exit 0). The kernel copy has 192 `public static let` call
@@ -807,10 +855,11 @@ enum SpecAudit10SystemCalls {
           by sed-ing the kernel copy (`conformance/guest/build.sh`), so those three
           users agree at this sequence.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Gap that stands, narrowed. Rule 4 says "generated into both
+        DocMarkdown(#"""
+        **Gap that stands, narrowed.** Rule 4 says "generated into both
             LibTessera and the kernel by the build." The generator exists
             (`tarwin-syscall/Sources/CallIndex`; `Package.swift:9` names the
             `call-index` executable, and `Catalogue.swift:110` emits the generated
@@ -821,78 +870,87 @@ enum SpecAudit10SystemCalls {
             Agreement is therefore maintained by a manual tool plus a check, not
             by the build the clause requires.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • New or materially completed mechanisms since 4254:
+        DocMarkdown(#"""
+        New or materially completed mechanisms since 4254:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ The Time providers are composed in the conformance guest:
+        DocMarkdown(#"""
+        The Time providers are composed in the conformance guest:
             `TimeProviders` is `TimeCalls`, `TimeDetailsCalls` and `ClockCalls`
             over `KernelTimeContext` (`conformance/guest/Sources/GuestCases/Syscalls.swift:716`-`:722`),
             and `CallGuestMachine` conforms to `TimeCallMachine` (`:377`-`:379`).
             This is real guest coverage of the package semantics, but not evidence
             of the §10.4 no-call time page in a linked kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `ThreadSpawnMachine` and `KernelTaskContext: ThreadSpawnContext` now
+        DocMarkdown(#"""
+        `ThreadSpawnMachine` and `KernelTaskContext: ThreadSpawnContext` now
             implement the fused spawn reservation/admission path
             (`tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpawn.swift:21`-`:42`,
             `:74`-`:164`); its provider is `ThreadSpawnCalls`
             (`TarwinKernelCalls/ThreadSpawnCalls.swift:37`-`:40`). The machine has
             to reserve and release the guard/stack/control region.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `SystemInfoMachine` publishes the five machine-wide topics once in a
+        DocMarkdown(#"""
+        `SystemInfoMachine` publishes the five machine-wide topics once in a
             wire-layout page and `KernelTaskContext: SystemInfoContext` answers
             topics from it, with Session per process
             (`SystemInfo.swift:98`-`:104`, `:215`-`:219`, `:231`-`:240`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `CrashReporterMachine` asks the machine for the exact signed-note
+        DocMarkdown(#"""
+        `CrashReporterMachine` asks the machine for the exact signed-note
             entitlement and `KernelTaskContext: CrashReporterContext` installs the
             process crash reporter (`CrashReporter.swift:7`-`:16`, `:17`-`:32`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `DebugBreakMachine` supplies caller state and `KernelTaskContext:
+        DocMarkdown(#"""
+        `DebugBreakMachine` supplies caller state and `KernelTaskContext:
             DebugCallContext` implements `Debug.isAttached`/`break` over exception
             lanes (`DebugBreak.swift:5`-`:19`, `:20`-`:32`); decisions EX-172/173
             record that an unhandled break is a no-op rather than a crash.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The eight Presence calls have provider argument tables in
+        DocMarkdown(#"""
+        The eight Presence calls have provider argument tables in
             `PresenceCalls` (`TarwinKernelCalls/PresenceCalls.swift:46`-`:58`) and
             native-context forwarding/validation in `KernelTaskContext:
             PresenceContext` (`PresenceForward.swift:50`-`:60`, `:144`-`:150`);
             EX-183–187 record handle re-proof, job-tree brokering and copy-once
             validation.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `Log.write` and the six Trace calls now have concrete kernel ring
+        DocMarkdown(#"""
+        `Log.write` and the six Trace calls now have concrete kernel ring
             machinery in `tarwin-syscall/diagnostics`: the layouts are documented
             in `UserLogRing.swift:3`-`:35` and implemented through
             `KernelDiagnosticsContext: LogCallContext`/`TraceCallContext`
             (`KernelDiagnosticsSpace.swift:168`-`:235`, `:260`-`:293`). Their call
             providers are `LogCalls` and `TraceCalls` in `TarwinKernelCalls`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `Process.launch` has a kernel-side Launcher transport:
+        DocMarkdown(#"""
+        `Process.launch` has a kernel-side Launcher transport:
             `KernelLaunchContext`/`KernelLaunchSpace` and the two private service
             calls, with `LaunchServiceCalls.argumentCount` returning 3 for
             `launchNext` and 5 for `launchComplete`
@@ -900,18 +958,20 @@ enum SpecAudit10SystemCalls {
             EX-178–182 record the boot-sized pool, handle movement, completion and
             restart semantics.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The §10.5 port-ring memory mechanism folded at 9418 remains present:
+        DocMarkdown(#"""
+        The §10.5 port-ring memory mechanism folded at 9418 remains present:
             `TarwinIPCMemory` pins and maps ring memory, but the caveat below it
             remains exactly right — no non-test conformer or linked-kernel
             composition (`spec-audit` lines just above this entry).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Composition gap, narrowed but still decisive. Every new native path
+        DocMarkdown(#"""
+        **Composition gap, narrowed but still decisive.** Every new native path
           above is conditional:
           `KernelTaskContext` conforms only `where M: ThreadSpawnMachine`,
           `SystemInfoMachine`, `CrashReporterMachine`, `DebugBreakMachine` or
@@ -930,10 +990,11 @@ enum SpecAudit10SystemCalls {
           the suite is designed to fail until §10 is composed; it is not passing
           evidence yet.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Narrowed at 11853 (the change of 11804; read; the package's host
+        DocMarkdown(#"""
+        Narrowed at 11853 (the change of 11804; read; the package's host
           `SystemInfoTests` and `ThreadSpawnTests` run here with
           `nice -n 10 swift test -j 2 --filter 'SystemInfoTests|ThreadSpawnTests'`,
           11 passed; `check-syscalls-guest.sh` not run here). The historical
@@ -954,7 +1015,7 @@ enum SpecAudit10SystemCalls {
           with the invalid forms immediately below (`:2105` onward).
           `conformance/syscall-boundary.tsv` records valid and invalid rows for
           `systemInfo` (109) and `threadSpawn` (118), which its header defines
-          as executed on aarch64, x64 and rv64. Gaps that stand: this is
+          as executed on aarch64, x64 and rv64. **Gaps that stand:** this is
           still the conformance guest's machine model, not a linked kernel; the
           information page is kernel-model storage copied out by the call, not
           evidence that a process is started with LibTessera's read-only shared
@@ -962,10 +1023,11 @@ enum SpecAudit10SystemCalls {
           first-fit arena in the guest's flat user block, not `tarwin-mm`. The
           linked-kernel composition gap below is unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Linked-kernel composition gap that stands. The linked kernel's module
+        DocMarkdown(#"""
+        **Linked-kernel composition gap that stands.** The linked kernel's module
           list still compiles `TarwinKernelCalls` and `TarwinRandomCalls`
           (`tessera/build/tarwin-kernel/build-kernel.sh:134`-`:164`) but does not
           compile or compose `TarwinCallKernel`, `TarwinUserCopy`, `TarwinMMCalls`,
@@ -975,10 +1037,11 @@ enum SpecAudit10SystemCalls {
           non-test call machine/context/router composition. The earlier exception
           fallback remains a panic in the examined kernel entry sources.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Resolved defect: duplicate incompatible `Random.fill` providers.
+        DocMarkdown(#"""
+        **Resolved defect: duplicate incompatible `Random.fill` providers.**
           Decision LT-005 (`tarwin/docs/decisions.md:1699`) resolves the ABI as the
           seed form, one word naming a 32-byte buffer with the reseed epoch in the
           result. `tarwin-security/random/Sources/TarwinRandomCalls/RandomCalls.swift`
@@ -988,10 +1051,11 @@ enum SpecAudit10SystemCalls {
           gap is composition, not the contract: no non-test machine yet composes the
           seed provider in the linked kernel.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.1 gap that stands, narrowed. The dispatcher does implement the
+        DocMarkdown(#"""
+        **§10.1 gap that stands, narrowed.** The dispatcher does implement the
           origin comparison: `callOriginAllowed` checks the trapping instruction's
           address against the supplied library-code range
           (`tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift:37`-`:41`), and
@@ -1008,20 +1072,22 @@ enum SpecAudit10SystemCalls {
           (`Syscalls.swift:768`), and no linked kernel composition acts on
           `terminateBadOrigin` by terminating the process.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.2 rule 3 evidence remains partial. The architecture entry
+        DocMarkdown(#"""
+        **§10.2 rule 3 evidence remains partial.** The architecture entry
           routines save/restore what their dispatchers use, and hosted-machine
           bookkeeping exists, but the whole-link register check is still gated by
           `if [ "$arch" = aarch64 ]` (`build-kernel.sh:403`-`:409`). There is no
           equivalent post-link check for x64 or rv64, and no probe under QEMU was
           run in this audit.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §10.3 evidence improved but incomplete. The new implementations do
+        DocMarkdown(#"""
+        **§10.3 evidence improved but incomplete.** The new implementations do
           use the machine's fault-recoverable accessors (`SystemInfo.swift:221`-`:228`,
           `ThreadSpawn.swift:75`-`:82`, `KernelDiagnosticsSpace.swift:192`-`:199`),
           so provider code follows the required shape. The underlying machine copy
@@ -1029,10 +1095,11 @@ enum SpecAudit10SystemCalls {
           architectural `ldtr/sttr`, `stac/clac` or `sstatus.SUM` behavior of the
           clause remains unproven outside tests.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34.1 consequence. The "System calls" row requires every call with
+        DocMarkdown(#"""
+        **§34.1 consequence.** The "System calls" row requires every call with
           valid and invalid arguments plus continuous coverage-guided fuzzing on
           all three architectures. The guest intentionally fails uncomposed calls,
           the linked kernel does not compose the native providers, duplicate
@@ -1041,15 +1108,17 @@ enum SpecAudit10SystemCalls {
           on-target health record for the current build was found. Host-unit
           evidence is useful but does not satisfy the row.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Status stays Mechanism.
+        DocMarkdown(#"""
+        Status stays **Mechanism**.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11326 (AH-075, the change of 11275; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 11326 (AH-075, the change of 11275; read, tests not run),
           §10.3 on the hosted machine. `TarwinArchHostedSyscall`
           (`tarwin-arch-hosted/kernel-ports/Sources/TarwinArchHostedSyscall/UserCopy.swift`)
           is the leaf conformance of the hosted machine's `HostedUserCopy` to
@@ -1060,6 +1129,7 @@ enum SpecAudit10SystemCalls {
           kernel: no non-test machine yet registers the system-call providers,
           and the §10 composition gaps above stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
     }
 }

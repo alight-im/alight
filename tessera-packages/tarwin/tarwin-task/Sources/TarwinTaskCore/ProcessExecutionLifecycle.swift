@@ -270,12 +270,13 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   private mutating func accountForEndedThread(
     processEmpty: Bool,
     processAlreadyTerminated: Bool,
+    exitCode: Int64,
     resources: ProcessResourceSummary
   ) -> ProcessExecutionThreadEndOutcome {
     if processAlreadyTerminated {
       return .ended(processEmpty: processEmpty, termination: nil)
     }
-    switch termination.threadEnded(resources: resources) {
+    switch termination.threadEnded(exitCode: exitCode, resources: resources) {
     case .stillLive:
       return processEmpty
         ? .inconsistentThreadAccounting
@@ -294,18 +295,20 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     }
   }
 
-  /// Voluntary terminal `Thread.exit`. If kill authority already won, the
-  /// exit does not become a second claimant; the safe-point completion owed
-  /// by that kill remains the only end edge.
+  /// Voluntary terminal `Thread.exit` with the caller's exact code. If kill
+  /// authority already won, the exit does not become a second claimant and
+  /// its code is not recorded; the safe-point completion owed by that kill
+  /// remains the only end edge.
   public mutating func threadExited(
-    _ token: ThreadExecutionToken, resources: ProcessResourceSummary
+    _ token: ThreadExecutionToken, code: Int64, resources: ProcessResourceSummary
   ) -> ProcessExecutionThreadEndOutcome {
     let alreadyTerminated = termination.isTerminated
-    switch threads.threadExited(token) {
+    switch threads.threadExited(token, code: code) {
     case .ended(let processEmpty):
       return accountForEndedThread(
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
+        exitCode: code,
         resources: resources)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
@@ -330,6 +333,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return accountForEndedThread(
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
+        exitCode: 0,
         resources: resources)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
@@ -355,6 +359,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       switch accountForEndedThread(
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
+        exitCode: 0,
         resources: resources)
       {
       case .ended(let empty, let termination):
@@ -368,6 +373,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       switch accountForEndedThread(
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
+        exitCode: 0,
         resources: resources)
       {
       case .ended(let empty, let termination):
@@ -398,6 +404,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return accountForEndedThread(
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
+        exitCode: 0,
         resources: resources)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
@@ -431,11 +438,16 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// member in the same serialized mutation. `.lastThreadExited` is not a
   /// valid external claim because it is derived by the thread-end accounting
   /// edge itself. Manage-less kill is refused before any thread is condemned.
-  /// `alreadyAtSafePoint` is architecture or freeze evidence only: it can end
-  /// a running member in the sweep when that member cannot execute another
-  /// user instruction, but it never changes the process death claimant.
+  /// `terminationCode` is part of the first claimant, not a later accounting
+  /// rewrite: `Process.exit` uses the exact caller code, crash uses the
+  /// runtime/fault code, and callers pass zero for kills or jetsam because no
+  /// user exit ran. `alreadyAtSafePoint` is architecture or freeze evidence
+  /// only: it can end a running member in the sweep when that member cannot
+  /// execute another user instruction, but it never changes the process death
+  /// claimant or code.
   public mutating func terminate(
     _ cause: ProcessTerminationReason,
+    terminationCode: Int64,
     authorizedWithManage: Bool = true,
     resources: ProcessResourceSummary,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
@@ -444,12 +456,12 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     let effects: ProcessTerminationEffects?
     switch cause {
     case .processExit:
-      effects = termination.exit(resources: resources)
+      effects = termination.exit(code: terminationCode, resources: resources)
     case .killedWithManage:
       guard authorizedWithManage else { return .unauthorized }
       effects = termination.kill(authorizedWithManage: true, resources: resources)
     case .crashed:
-      effects = termination.crash(resources: resources)
+      effects = termination.crash(code: terminationCode, resources: resources)
     case .jobKilled:
       effects = termination.jobKilled(resources: resources)
     case .jetsam:

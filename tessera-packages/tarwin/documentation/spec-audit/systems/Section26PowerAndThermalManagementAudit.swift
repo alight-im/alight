@@ -15,6 +15,7 @@ enum Section26PowerAndThermalManagementAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "29105-30034")
+            .docAttribute("audit-source-sha256", "dd20e284a4d727ea1a26e3fa352d1cc0d69a89ecea0aceeb2471809c023c8170")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

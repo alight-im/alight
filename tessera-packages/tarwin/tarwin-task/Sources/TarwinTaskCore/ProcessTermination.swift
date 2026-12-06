@@ -24,13 +24,19 @@ public struct ProcessResourceSummary: Equatable, Sendable {
 
 public struct ProcessTerminationEffects: Equatable, Sendable {
   public let reason: ProcessTerminationReason
+  /// The exact user-visible termination code published with the process's
+  /// terminal state. A voluntary last-thread exit carries that thread's code;
+  /// `Process.exit` carries its caller's code; a crash carries the runtime
+  /// fault code. Kills and jetsam use zero because no user exit ran.
+  public let exitCode: Int64
   public let handlesClosed: UInt32
   public let memoryBytesReleased: UInt64
   public let observersTerminated: UInt32
   public let jobAccountingUpdatedFor: UInt64
 
-  public init(reason: ProcessTerminationReason, resources: ProcessResourceSummary) {
+  public init(reason: ProcessTerminationReason, exitCode: Int64, resources: ProcessResourceSummary) {
     self.reason = reason
+    self.exitCode = exitCode
     handlesClosed = resources.handlesToClose
     memoryBytesReleased = resources.memoryBytesToRelease
     observersTerminated = resources.observersToNotify
@@ -100,10 +106,10 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   public var canCreateThread: Bool { effects == nil && liveThreads != .max }
 
   private mutating func finish(
-    _ reason: ProcessTerminationReason, resources: ProcessResourceSummary
+    _ reason: ProcessTerminationReason, exitCode: Int64, resources: ProcessResourceSummary
   ) -> ProcessTerminationEffects? {
     guard effects == nil else { return nil }
-    let value = ProcessTerminationEffects(reason: reason, resources: resources)
+    let value = ProcessTerminationEffects(reason: reason, exitCode: exitCode, resources: resources)
     effects = value
     liveThreads = 0
     return value
@@ -129,50 +135,64 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   /// One live thread execution slot has ended before any external process
   /// death claim. When this was the process's last live thread the process
   /// itself terminates; an earlier end is successful but produces no
-  /// termination effects.
+  /// termination effects. `exitCode` is the ended thread's terminal code:
+  /// exact for voluntary `Thread.exit` and zero for a kill or another end
+  /// that ran no user exit path.
   @discardableResult
-  public mutating func threadEnded(resources: ProcessResourceSummary) -> ThreadExitResult {
+  public mutating func threadEnded(
+    exitCode: Int64, resources: ProcessResourceSummary
+  ) -> ThreadExitResult {
     guard effects == nil, liveThreads != 0 else { return .invalid }
     liveThreads -= 1
     if liveThreads != 0 { return .stillLive }
-    guard let value = finish(.lastThreadExited, resources: resources) else { return .invalid }
+    guard let value = finish(.lastThreadExited, exitCode: exitCode, resources: resources) else {
+      return .invalid
+    }
     return .terminated(value)
   }
 
-  /// The last voluntarily exiting thread terminates the process. This is the
-  /// voluntary-exit spelling of the exact thread-end accounting edge; killed
-  /// and safe-point-ended threads use `threadEnded` through their owning
-  /// execution composition.
+  /// The last voluntarily exiting thread terminates the process with that
+  /// thread's exact exit code. This is the voluntary-exit spelling of the
+  /// exact thread-end accounting edge; killed and safe-point-ended threads
+  /// use `threadEnded` through their owning execution composition.
   @discardableResult
-  public mutating func threadExited(resources: ProcessResourceSummary) -> ThreadExitResult {
-    threadEnded(resources: resources)
+  public mutating func threadExited(
+    code: Int64, resources: ProcessResourceSummary
+  ) -> ThreadExitResult {
+    threadEnded(exitCode: code, resources: resources)
   }
 
-  public mutating func exit(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
-    finish(.processExit, resources: resources)
+  /// `Process.exit` claims death with the exact caller-supplied code. The
+  /// code is immutable once the first claimant wins; a racing later cause
+  /// cannot rewrite it.
+  public mutating func exit(code: Int64, resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
+    finish(.processExit, exitCode: code, resources: resources)
   }
 
   public mutating func kill(authorizedWithManage: Bool, resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
     guard authorizedWithManage else { return nil }
-    return finish(.killedWithManage, resources: resources)
+    return finish(.killedWithManage, exitCode: 0, resources: resources)
   }
 
-  /// An unhandled exception claims the process. As with every termination
-  /// cause there is no priority ordering: only the first claimant publishes
-  /// effects, and a later exit, kill, job kill or jetsam changes nothing.
-  public mutating func crash(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
-    finish(.crashed, resources: resources)
+  /// An unhandled exception claims the process with the TIR runtime code or
+  /// other exact fault code carried by the crash report. As with every
+  /// termination cause there is no priority ordering: only the first claimant
+  /// publishes effects, and a later exit, kill, job kill or jetsam changes
+  /// neither the cause nor its code.
+  public mutating func crash(code: Int64, resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
+    finish(.crashed, exitCode: code, resources: resources)
   }
 
   /// A job kill that reaches a still-live process claims it. Job membership
   /// and kick delivery are outside this value; this is the once-only death
-  /// attribution edge those mechanisms use after winning the race.
+  /// attribution edge those mechanisms use after winning the race. No user
+  /// exit ran, so the published exit code is zero.
   public mutating func jobKilled(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
-    finish(.jobKilled, resources: resources)
+    finish(.jobKilled, exitCode: 0, resources: resources)
   }
 
   public mutating func jetsam(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
-    finish(.jetsam, resources: resources)
+    finish(.jetsam, exitCode: 0, resources: resources)
   }
 
   /// Commit the mandated termination effects in section 11.5 order: close

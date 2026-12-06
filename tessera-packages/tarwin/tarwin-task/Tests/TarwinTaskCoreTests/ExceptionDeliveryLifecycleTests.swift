@@ -260,6 +260,7 @@ private func withExceptionMessage<T>(
       // zero; only the live process and system lanes are offered here.
       #expect(routed == [20, 50])
       #expect(effects.reason == .crashed)
+      #expect(effects.exitCode == Int64(TIRRuntimeFault.tagCheck))
       // The faulting main thread is already at the trap safe point and ends in
       // the sweep; the independent second running thread still owes its own
       // architecture/scheduler safe point.
@@ -418,7 +419,7 @@ private func withExceptionMessage<T>(
 
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
       #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
-      guard case .claimed = lifecycle.terminate(.processExit, resources: exceptionResources()) else {
+      guard case .claimed = lifecycle.terminate(.processExit, terminationCode: 77, resources: exceptionResources()) else {
         Issue.record("process exit claim failed")
         return
       }
