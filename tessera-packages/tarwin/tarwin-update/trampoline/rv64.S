@@ -25,16 +25,46 @@ tarwin_soft_reboot_trampoline:
     .4byte 0x00000017             /* lpad 0 */
     csrci sstatus, 2              /* SIE */
     csrw sie, zero
+    /* senvcfg bits 3 (SSE) and 2 (LPE) are the supervisor control-flow
+     * enables of the kernel being replaced.  Clear them before the jump: the
+     * entered kernel enables and proves its own Zicfiss/Zicfilp state before
+     * kernel code runs, and a call made with the old state would push onto the
+     * old kernel's shadow stack.  Tarwin's rv64 profile makes the CSR and both
+     * mechanisms mandatory, so this is not conditional. */
+    li t3, 0xc
+    csrc senvcfg, t3
     csrw satp, zero
     sfence.vma
     mv t2, a0
     mv a0, a2
+    mv ra, zero
+    mv sp, zero
+    mv gp, zero
+    mv tp, zero
+    mv t0, zero
+    mv t1, zero
     mv a2, zero
     mv a3, zero
     mv a4, zero
     mv a5, zero
     mv a6, zero
     mv a7, zero
+    mv s0, zero
+    mv s1, zero
+    mv s2, zero
+    mv s3, zero
+    mv s4, zero
+    mv s5, zero
+    mv s6, zero
+    mv s7, zero
+    mv s8, zero
+    mv s9, zero
+    mv s10, zero
+    mv s11, zero
+    mv t3, zero
+    mv t4, zero
+    mv t5, zero
+    mv t6, zero
     jr t2
 .globl tarwin_soft_reboot_trampoline_end
 tarwin_soft_reboot_trampoline_end:

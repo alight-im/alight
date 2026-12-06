@@ -111,6 +111,16 @@ public enum JobCloseResult: Equatable, Sendable {
   case killProcesses
 }
 
+/// Outcome of a monotonic job-policy replacement. `unchanged` is distinct
+/// from `tightened` because only a real narrowing can require scheduler,
+/// memory and I/O standing republication for the job's member processes.
+public enum JobPolicyTightening: Equatable, Sendable {
+  case tightened
+  case unchanged
+  case missing
+  case loosened
+}
+
 /// Fixed-capacity job tree. All stored process and memory totals are
 /// aggregate totals for the job's whole subtree; every admission and charge
 /// also walks every ancestor, which is what makes inherited ceilings enforceable
@@ -289,6 +299,18 @@ public struct JobTable: ~Copyable {
     return live(i)
   }
 
+  /// Validate a proposed stored policy against every ceiling currently
+  /// offered by the ancestry, not merely the parent's stored record. Once an
+  /// ancestor has been tightened, a descendant's older stored record may be
+  /// wider than the ceiling it now offers; creation beneath that descendant
+  /// must still use the whole live ancestry as the effective ceiling.
+  private func policyWithinAncestry(_ policy: JobPolicy, parent: UInt64) -> Bool {
+    ancestors(of: parent) { i in
+      guard let ceiling = slots[i].policy else { return false }
+      return policy.isWithinCeiling(ceiling)
+    }
+  }
+
   @discardableResult
   public mutating func createRoot(id: UInt64, policy: JobPolicy) -> Bool {
     guard id != 0, root == 0, index(of: id) == nil, let slot = takeFreeSlot() else { return false }
@@ -306,8 +328,8 @@ public struct JobTable: ~Copyable {
   @discardableResult
   public mutating func createJob(parent: UInt64, id: UInt64, policy: JobPolicy) -> Bool {
     guard id != 0, parent != 0, id != parent, contains(parent), index(of: id) == nil,
-      let parentIndex = index(of: parent), let parentPolicy = slots[parentIndex].policy,
-      policy.isWithinCeiling(parentPolicy), let slot = takeFreeSlot()
+      let parentIndex = index(of: parent), policyWithinAncestry(policy, parent: parent),
+      let slot = takeFreeSlot()
     else { return false }
     slots[slot].id = id
     slots[slot].parent = parent
@@ -339,6 +361,31 @@ public struct JobTable: ~Copyable {
   public func policy(of id: UInt64) -> JobPolicy? {
     guard let i = index(of: id) else { return nil }
     return slots[i].policy
+  }
+
+  /// Replace a job policy only when every observable axis is within the
+  /// ceiling the job is currently offered. The comparison walks the whole
+  /// live ancestry because an ancestor tightening can make that effective
+  /// offer narrower than the job's older stored record. A refusal leaves the
+  /// policy bit-for-bit unchanged; there is no partial axis mutation for a
+  /// concurrent accounting or admission path to observe.
+  ///
+  /// The replacement is stored even when existing usage is already above the
+  /// new ceiling. Tightening is enforcement state, not retroactive proof that
+  /// the past fit inside it: later admissions, footprint growth, realtime
+  /// acquisition and handle creation are refused while current usage remains
+  /// outside the narrowed ceiling, and callers that maintain scheduler or I/O
+  /// standing republish those member-process consequences when `.tightened`
+  /// is returned.
+  @discardableResult
+  public mutating func tightenPolicy(of id: UInt64, to replacement: JobPolicy) -> JobPolicyTightening {
+    guard let slot = index(of: id), live(slot), let current = slots[slot].policy else {
+      return .missing
+    }
+    guard policyWithinAncestry(replacement, parent: id) else { return .loosened }
+    guard replacement != current else { return .unchanged }
+    slots[slot].policy = replacement
+    return .tightened
   }
 
   public func isDescendant(_ candidate: UInt64, of job: UInt64) -> Bool {

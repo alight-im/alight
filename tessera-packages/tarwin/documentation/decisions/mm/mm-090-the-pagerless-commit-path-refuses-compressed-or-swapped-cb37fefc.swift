@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-090` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-090 — The pagerless commit path refuses compressed or swapped pages before allocating any…", path: "tarwin/decisions/mm/mm-090-the-pagerless-commit-path-refuses-compressed-or-swapped-cb37fefc")
+enum DecisionMM090ThePagerlessCommitPathRefusesCompressedCB37FEFC {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        The pagerless commit path refuses compressed or swapped pages before allocating any holes in the same object range. It does not report successful commitment until those pages have actually been restored to physical frames.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        LibTessera §6.3 promises physical backing on successful commit. A compressed block or swap slot is not a resident frame; transparent commit of those representations still requires the owning pool and swap provider to be wired into the call.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 810, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

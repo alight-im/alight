@@ -171,9 +171,10 @@ private let readOnlyBit = UInt64(1) << 7
   }
   let va: UInt64 = 1 << 32
   let pa: UInt64 = 0x24000
-  #expect(tables.insertCached(
+  let inserted = tables.insertCached(
     virtual: va, physical: pa, write: true, execute: false, cachePolicy: .writeBack,
-    dirtyTracked: true))
+    dirtyTracked: true)
+  #expect(inserted)
 
   let words = storage.bindMemory(to: UInt64.self)
   let leafIndex = try #require(words.indices.first {

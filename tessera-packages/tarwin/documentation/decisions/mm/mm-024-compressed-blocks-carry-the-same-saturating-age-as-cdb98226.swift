@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-024` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-024 — Compressed blocks carry the same saturating age as resident frames: storage starts hot…", path: "tarwin/decisions/mm/mm-024-compressed-blocks-carry-the-same-saturating-age-as-cdb98226")
+enum DecisionMM024CompressedBlocksCarryTheSameSaturatingCDB98226 {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Compressed blocks carry the same saturating age as resident frames: storage starts hot, successful restore refreshes, aging scans halve, and only cold reclaim-path (LZ4) blocks are zstd recompression candidates. Swap write-out is not use.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        §13.6 recompresses long-unused pages, so usage must be tracked after compression as well as before it. Reusing the resident aging model keeps one coldness discipline across both backing states; zstd blocks never recompress because they already carry the background codec.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 615, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

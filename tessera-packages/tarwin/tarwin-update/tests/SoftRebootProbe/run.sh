@@ -26,7 +26,9 @@ for isa in "$@"; do
         -device isa-debug-exit,iobase=0xf4,iosize=0x04
       pass=33 ;;
     rv64)
-      set -- qemu-system-riscv64 -machine virt -cpu rv64 ;;
+      # Tarwin's rv64 supervisor profile includes the environment-control
+      # CSR and control-flow mechanisms the trampoline neutralises.
+      set -- qemu-system-riscv64 -machine virt -cpu max ;;
   esac
   set +e
   # shellcheck disable=SC2086

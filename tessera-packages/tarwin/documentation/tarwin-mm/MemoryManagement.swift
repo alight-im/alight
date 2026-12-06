@@ -1,0 +1,67 @@
+import DocKit
+
+/// Conceptual architecture of Tarwin's memory-management package: virtual
+/// memory, memory objects, backing ownership, compression, reclaim and kernel
+/// allocation as one ownership system rather than independent mechanisms.
+@DocPage(title: "Tarwin memory management", path: "tarwin/memory")
+enum TarwinMemoryManagementGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin memory management is one ownership system. Memory objects own logical pages; physical frames, compressed blocks, swap slots and pager leases own backing storage; address spaces own virtual placement; translation owners publish processor and device access; the fault director proves exactly which consumers may still reach backing before that backing is mutated; the pressure pass ages, compresses, evicts, purges and swaps only after that proof. Treating any one of those pieces as a self-contained cache or allocator loses the invariant that makes the others correct.
+        """#)
+
+        DocText("Virtual memory and memory objects").docHeading(1).tocID("virtual-memory")
+
+        DocText(#"""
+        A memory object is the logical owner of pages. Anonymous memory begins as demand-zero, file memory begins as a pager lease, copy-on-write shares a frame until write separation, and cache policy or purge state is object metadata rather than a property of the physical frame. User address spaces place object pages at virtual addresses through fixed mapping trees whose split, merge, protect, decommit and query operations are exact range operations. A virtual address is never backing ownership: it is only a consumer of whatever backing the object page owns at one serialized instant.
+        """#)
+
+        DocText(#"""
+        Fault handling is therefore a transaction, not a table update. The memory owner first snapshots the mapping and backing under serialization. Demand-zero allocation, copy-on-write separation, private-file copy, pager read and write-upgrade then execute through the backing-completion contract. Publication happens last. If translation-table capacity, reverse-index capacity or backing handoff evidence is unavailable, the access fails closed as a table refusal rather than publishing a partial or unaccounted translation.
+        """#)
+
+        DocText("Backing identity and revocation").docHeading(1).tocID("backing-revocation")
+
+        DocText(#"""
+        Backing identities are typed storage keys. Resident frames, compressed blocks, swap generations and pager leases deliberately occupy separate namespaces because equal integers in different storage systems are not the same backing. Every published translation is a relation between one backing identity, one consumer and one virtual address, with write and execute authority recorded separately. CPU contexts, device page-request consumers and device translated-access consumers are distinct consumer identities.
+        """#)
+
+        DocText(#"""
+        The reverse index is fixed-capacity and exact-chain. It answers which consumers translate one backing page and which backing pages one consumer translates without scanning unrelated mappings. Capacity is reserved before a translation owner publishes and committed only after publication succeeds. Removal after unmap, protect or teardown forgets exactly the consumer relations in the affected virtual range. A continuing veneer over already initialized records lets the fault director and translation decorator share one serialized index; constructing a second index would make revocation enumerate an empty or partial consumer set while live translations remained reachable.
+        """#)
+
+        DocText(#"""
+        Reclamation and backing mutation are bounded revocation protocols. The director enumerates only the consumers in the required scope, invalidates a bounded batch, removes each relation and unpublished consumer count in one serialized completion, and permits mutation only when the exact count reaches zero. Read-only consumers do not block a write-authority revocation they do not hold; all consumers block storage reuse. Refusal rewinds the retry cursor to the refused relation rather than silently dropping it.
+        """#)
+
+        DocText("Compression, swap and reclaim").docHeading(1).tocID("reclaim")
+
+        DocText(#"""
+        Compression is backing migration with identity preservation. LZ4 is the foreground reclaim codec because latency matters; zstd recompression is background maintenance because density matters. Compressed blocks carry age, checksum, slot and generation evidence. Moving a block during shard evacuation preserves its identity, so object owners do not retarget and translations do not change. Swap is a further backing migration of the coldest compressed memory, protected by the boot swap key, nonce generation and slot ledger. Restoration consumes exactly the generation admitted by the fault.
+        """#)
+
+        DocText(#"""
+        The pressure pass is measured and ordered. Its aging clock counts elapsed pressure-thread passes; when an epoch opens, resident and compressed aging run before availability is snapshotted. The planner orders volatile purge, clean file eviction, anonymous compression and compressed swap, with underproduction inherited inside the same serialized pass. Free memory is measured after the work. If memory remains critical, availability is refreshed before escalation may claim that the means of reclamation are exhausted. Jetsam is therefore evidence of exhaustion, not a substitute for an untried rung.
+        """#)
+
+        DocText(#"""
+        Aging, recompression and evacuation share one physical epoch and bounded maintenance quantum. Recompression has priority because it shrinks storage in place; victim-shard evacuation receives only operations left in that quantum and only after clean recompression evidence. A failed conversion, transfer or victim selection suppresses evacuation for the turn so background movement cannot hide an ownership invariant failure.
+        """#)
+
+        DocText("Kernel memory allocation").docHeading(1).tocID("kernel-allocation")
+
+        DocText(#"""
+        Kernel allocation is separate from user backing ownership but shares the same pressure contract. The kernel heap is fixed storage carved into per-CPU magazine caches, size-class slabs, large guarded mappings and contiguous reserve arenas. Quarantine delays reuse so use-after-free is detected before type confusion becomes silent corruption. Hardware memory tagging, where admitted, gives allocations random tags and validates granules at the platform boundary; a composition that cannot draw or store a tag fails closed rather than weakening the tag policy.
+        """#)
+
+        DocText(#"""
+        Sleepable allocation may wait on reclamation tickets. The pressure thread answers those tickets only after measurable work or exhaustion evidence, never merely because time passed. Non-sleepable allocation never waits and never invokes the pressure thread's sleeping operations. This separation is what lets memory pressure free user backing without turning every kernel allocation into a locking inversion.
+        """#)
+
+        DocText("Evidence boundaries").docHeading(1).tocID("evidence-boundaries")
+
+        DocText(#"""
+        Package tests prove object, fault, compression, swap, reverse-index, pressure-policy and allocator behavior at their own boundaries. Hosted tests prove those mechanisms against the hosted machine where the bridge exists. Neither evidence class is yet proof of a linked production kernel booting on hardware. The correct implementation order is therefore exact ownership composition first, then machine integration; a green isolated mechanism is not license to bypass revocation, handoff or footprint accounting in the composition.
+        """#)
+    }
+}

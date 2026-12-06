@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-032` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-032 — Device page requests are serviced through one serviceFault composition on the shared…", path: "tarwin/decisions/mm/mm-032-device-page-requests-are-serviced-through-one-servicefault-43c20f5c")
+enum DecisionMM032DevicePageRequestsAreServicedThrough43C20F5C {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Device page requests are serviced through one `serviceFault` composition on the shared virtual addressing table — binding validation, mapping permission and backing restoration — and the dead duplicate binding implementation in the kernel address space file is removed.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        §13.12 requires device faults to be serviced like CPU faults with the same permissions; a lookup-only path would publish device translations to unrestored backing, and two parallel binding implementations invite integrators to pick the wrong one.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 623, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

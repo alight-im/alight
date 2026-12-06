@@ -40,6 +40,15 @@ tarwin_soft_reboot_trampoline:
     xor %ecx, %ecx
     xor %ebx, %ebx
     xor %ebp, %ebp
+    xor %esp, %esp
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
     jmp *%rax
 .globl tarwin_soft_reboot_trampoline_end
 tarwin_soft_reboot_trampoline_end:

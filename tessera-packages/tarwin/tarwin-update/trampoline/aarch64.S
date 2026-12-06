@@ -36,9 +36,27 @@ tarwin_soft_reboot_trampoline:
     add x2, x2, x5
     b 1b
 2:  dsb sy
-    mrs x4, sctlr_el2
+    /* Control-flow state belongs to the kernel being replaced.  BTI and
+     * pointer authentication are SCTLR_EL2 controls and are cleared with the
+     * old translation/caching state; a kernel entered by tarboot starts with
+     * them off and installs its own keys before any other kernel code.  GCS
+     * is optional: where ID_AA64PFR1_EL1.GCS (bits [47:44]) exists, turn off
+     * the EL2 and EL0 controls before the first call of the new entry shim,
+     * which must not push onto the old kernel's guarded control stack. */
+    mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #44, #4
+    cbz x4, 3f
+    msr s3_4_c2_c5_0, xzr         /* GCSCR_EL2 */
+    msr s3_0_c2_c5_2, xzr         /* GCSCRE0_EL1 */
+    isb
+3:  mrs x4, sctlr_el2
     bic x4, x4, #1                /* M: stage-one translation off */
     bic x4, x4, #4                /* C: no data caching until the kernel says so */
+    bic x4, x4, #(1 << 26)        /* EnDB */
+    bic x4, x4, #(1 << 27)        /* EnDA */
+    bic x4, x4, #(1 << 30)        /* EnIB */
+    bic x4, x4, #(1 << 31)        /* EnIA */
+    bic x4, x4, #(1 << 36)        /* BT */
     msr sctlr_el2, x4
     isb
     ic iallu
@@ -53,6 +71,30 @@ tarwin_soft_reboot_trampoline:
     mov x4, xzr
     mov x5, xzr
     mov x6, xzr
+    mov x7, xzr
+    mov x8, xzr
+    mov x9, xzr
+    mov x10, xzr
+    mov x11, xzr
+    mov x12, xzr
+    mov x13, xzr
+    mov x14, xzr
+    mov x15, xzr
+    mov x17, xzr
+    mov x18, xzr
+    mov x19, xzr
+    mov x20, xzr
+    mov x21, xzr
+    mov x22, xzr
+    mov x23, xzr
+    mov x24, xzr
+    mov x25, xzr
+    mov x26, xzr
+    mov x27, xzr
+    mov x28, xzr
+    mov x29, xzr
+    mov x30, xzr
+    mov sp, x4
     br x16
 .globl tarwin_soft_reboot_trampoline_end
 tarwin_soft_reboot_trampoline_end:

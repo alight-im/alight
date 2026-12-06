@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §28, Observability and debugging. Status: Partial.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31491.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§28 Observability and debugging — Partial", path: "tarwin/spec-audit/systems/28-observability-and-debugging")
 enum Section28ObservabilityAndDebuggingAudit {

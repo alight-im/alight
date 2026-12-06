@@ -315,6 +315,12 @@ public struct SignalObservers: ~Copyable {
     return remains == true
   }
 
+  /// Re-evaluate every observer of the list against the object's current
+  /// signal word, delivering in arming order. One-shot observers that fire
+  /// are removed; repeating observers stay armed and fire again when their
+  /// edge condition is next satisfied. Delivery reserves nothing here — the
+  /// reservation existed since the arm — it publishes the completion and
+  /// counts the port wakeups for the caller to perform unlocked.
   public mutating func changed<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
     let signals = unsafe boundObject.pointee.signals
     var i = first
@@ -347,6 +353,11 @@ public struct SignalObservers: ~Copyable {
     }
   }
 
+  /// End one observer because its operation was cancelled — by `Port.cancel`
+  /// on its key or by the close of the handle name it was armed through.
+  /// The Cancelled completion is published on the observer's destination
+  /// port before the observer is removed, so cancellation never loses the
+  /// completion the arming owed.
   public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {

@@ -40,6 +40,10 @@ public struct ChannelPair: ~Copyable {
     toB.writer = account
   }
 
+  /// The exact byte and handle dimensions of the message at the head of
+  /// `end`'s incoming queue, or nil when nothing is readable. A reader uses
+  /// this to size its output buffers rather than guessing at the wire
+  /// maximum.
   public func peek(at end: ChannelEnd) -> ChannelSize? {
     end == .a ? toA.nextSize : toB.nextSize
   }
@@ -57,6 +61,9 @@ public struct ChannelPair: ~Copyable {
     unsafe end == .a ? a : b
   }
 
+  /// The kernel object identifier of one end, read from its pinned header.
+  /// Service binding, parking and the call tables key on this value, so it
+  /// is stable for the pair's whole lifetime.
   public func endpointKoid(_ end: ChannelEnd) -> UInt64 {
     unsafe end == .a ? a.pointee.koid : b.pointee.koid
   }
@@ -71,6 +78,10 @@ public struct ChannelPair: ~Copyable {
     }
   }
 
+  /// The head message's dimensions in the status vocabulary of a read:
+  /// `ok` with `size` filled, `peerClosed` when the queue is shut and empty,
+  /// or `shouldWait` while it is merely empty. A reader uses this to learn
+  /// whether a read would block and what it would deliver.
   public func peek(at end: ChannelEnd, size: inout ChannelSize) -> ChannelStatus {
     if let next = peek(at: end) {
       size = next
@@ -368,6 +379,10 @@ public struct ChannelPair: ~Copyable {
       invalidate: invalidate, retire: retire, notify: notify)
   }
 
+  /// Dequeue one message arriving at `end` and refresh both headers'
+  /// signals afterwards: draining the queue may assert `WRITABLE` for a
+  /// blocked sender and clears `READABLE` when it empties, which `notify`
+  /// reports to the object's observers.
   public mutating func receive(
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
@@ -457,6 +472,10 @@ public struct ChannelPair: ~Copyable {
     }
   }
 
+  /// Close one end: its incoming queue's unread messages are destroyed and
+  /// the peer's outgoing queue is shut, so the peer observes `PEER_CLOSED`
+  /// while still draining what was sent to it. Both headers' signals are
+  /// refreshed through `notify`.
   public mutating func close(
     _ end: ChannelEnd, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void

@@ -353,6 +353,10 @@ public struct CompletionPort: ~Copyable {
     available += 1
   }
 
+  /// Post one unsolicited user completion. The packet's kind is forced to
+  /// zero because a user process may not speak in the kernel's authenticated
+  /// subsystem kinds; `postKernel` is the kernel-originated form. False when
+  /// the port is closed or has no free completion slot.
   public mutating func post(_ packet: PortPacket) -> Bool {
     guard !closed, free >= 0 else { return false }
     let i = free
@@ -381,6 +385,10 @@ public struct CompletionPort: ~Copyable {
     cancelKeyChain(key) { object, op in schedule(op) }
   }
 
+  /// Cancel every operation reserved under `key`, as `cancel` does, with
+  /// the source object of each operation passed to the scheduler callback so
+  /// the backend can route the cancellation without asking the port again.
+  /// The callback runs under the port lock and must not re-enter it.
   public mutating func cancelWithSource(
     key: UInt64, schedule: (UInt64, PortOperation) -> Void
   ) -> Int {

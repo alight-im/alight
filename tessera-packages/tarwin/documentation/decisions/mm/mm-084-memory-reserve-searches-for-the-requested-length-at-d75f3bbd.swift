@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-084` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-084 — Memory.reserve searches for the requested length at aligned candidate addresses…", path: "tarwin/decisions/mm/mm-084-memory-reserve-searches-for-the-requested-length-at-d75f3bbd")
+enum DecisionMM084MemoryReserveSearchesForTheRequestedD75F3BBD {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        `Memory.reserve` searches for the requested length at aligned candidate addresses, including exact-size gaps, rather than demanding a larger alignment-padded free span. Guarded first-fit aligns the mapping base and checks both guard extents.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Section 6.3 requires an aligned reservation of the requested length, not extra free space. Aligning each candidate after a collision preserves valid narrow gaps without weakening guard or overflow checks.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 804, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

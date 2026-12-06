@@ -129,8 +129,8 @@ public struct ArmSpeculationModel: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   public func matches(midr: UInt64) -> Bool {
-    UInt8(truncatingIfNeeded: midr >> 24) == implementer
-      && UInt16(truncatingIfNeeded: midr >> 4) & 0xfff == part
+    ArmProcessorIdentity(rawMIDR: midr).matchesMitigationRow(
+      implementer: implementer, part: part)
   }
 }
 

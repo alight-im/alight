@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-018` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-018 — Compressed blocks carry explicit reference counts.", path: "tarwin/decisions/mm/mm-018-compressed-blocks-carry-explicit-reference-counts-0f96d532")
+enum DecisionMM018CompressedBlocksCarryExplicitReferenceCounts0F96D532 {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Compressed blocks carry explicit reference counts. Immutable compressed data may be shared by copy-on-write object clones, and storage is compacted only after the final reference is dropped.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Memory-object clones can share compressed anonymous pages, while compressed-segment storage is movable and reused. References are the minimum ownership metadata that makes sharing safe without implicit allocation.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 609, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

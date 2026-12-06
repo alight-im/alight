@@ -25,7 +25,7 @@ enum TarwinAarch64ArchitectureGuide {
         DocText("Major surfaces").docHeading(1).tocID("major-surfaces")
 
         DocText(#"""
-        Processor admission folds identification-register evidence across every online CPU. Mandatory properties use conjunction, optional machine-wide properties use intersection and widths use minima, so the published machine is only what can be programmed identically on every core. Heterogeneity is not hidden: unsupported mandatory evidence stops the machine, while optional features simply remain absent.
+        Processor admission folds identification-register evidence across every online CPU. MIDR_EL1 is decoded as the complete implementer, variant, architecture-encoding, part and revision identity consumed by the train-versioned CPU mitigation table; unknown implementer or part evidence is not a decode failure because the security table must make that refusal itself. Mandatory properties use conjunction, optional machine-wide properties use intersection and widths use minima, so the published machine is only what can be programmed identically on every core. Heterogeneity is not hidden: unsupported mandatory evidence stops the machine, while optional features simply remain absent.
         """#)
 
         DocText(#"""

@@ -208,6 +208,10 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     return true
   }
 
+  /// Whether any thread is parked in `Service.receive` for the service on
+  /// this CPU. A caller checks this before attempting the direct switch:
+  /// with no receiver parked here, the request takes the channel queue path
+  /// instead.
   public func waiting(for service: ServiceEnd) -> Bool {
     firstIndex(of: service.service) != nil
   }

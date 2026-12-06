@@ -192,6 +192,7 @@ func busyWait(nanoseconds wait: UInt64) {
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
+      && probe_evidence(3) & (1 << 23) == 0
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }
 

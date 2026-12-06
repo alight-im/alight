@@ -56,6 +56,38 @@ public struct VirtTranslationReverseIndex<
     self.indexes = indexes
   }
 
+  /// Continue the reverse index over storage the fault director already
+  /// initialized and owns as its revocation authority. The director and this
+  /// translation decorator are two veneers of the same fixed records under
+  /// the memory lock: publication commits through this decorator exactly
+  /// where compression, copy-on-write, purge, eviction and swap revocation
+  /// enumerate through the director. Initializing a second independent index
+  /// would make those mechanisms drain zero consumers while live
+  /// translations remained reachable.
+  ///
+  /// `records` and `state` must first have been passed to the resetting
+  /// `VirtShareIndex` initializer consumed by the director, and every use of
+  /// both veneers must remain inside the same serialized memory-owner
+  /// critical section.
+  // Invariant: the caller's shared-storage and serialization promise above,
+  // taken once; the veneer is written into uninitialized storage and then
+  // reached only through this decorator under the memory owner's serialization.
+  @_semantics("tarwin.context.any")
+  public init?(
+    wrapping wrapped: Base,
+    memory: UnsafePointer<KernelMemorySpace<Lock>>,
+    continuingShareRecords records: UnsafeMutableBufferPointer<VirtShareRecord>,
+    state: UnsafeMutablePointer<VirtShareIndexState>,
+    indexStorage: UnsafeMutableBufferPointer<VirtShareIndex>
+  ) {
+    guard let indexes = unsafe MemorySlab(indexStorage), indexes.count == 1 else { return nil }
+    unsafe indexes.initialize(
+      0, to: VirtShareIndex(continuing: records, state: state))
+    self.wrapped = wrapped
+    unsafe self.memory = memory
+    self.indexes = indexes
+  }
+
   private func consumer(for slot: Int) -> VirtConsumer {
     guard let name = unsafe memory.pointee.addressSpaceName(slot: slot) else {
       return VirtConsumer.cpu(addressSpace: 0)

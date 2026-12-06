@@ -54,11 +54,14 @@ public struct SoftRebootJump: Equatable, Sendable {
 }
 
 /// How many 4096-byte pages `writeX64IdentityRoot` needs to map
-/// `[0, limit)`.
+/// `[0, limit)`. The four-level root covers the architectural 48-bit
+/// identity half: one PDPT page for every 512 GiB and, without 1 GiB leaves,
+/// one page-directory page for every GiB.
 public func x64IdentityRootPages(limit: UInt64, gigabytePages: Bool) -> UInt64? {
-  guard limit != 0, limit <= UInt64(1) << 39 else { return nil }
+  guard limit != 0, limit <= UInt64(1) << 48 else { return nil }
   let gigabytes = (limit + (UInt64(1) << 30) - 1) >> 30
-  return gigabytePages ? 2 : 2 + gigabytes
+  let pdptPages = (gigabytes + 511) / 512
+  return gigabytePages ? 1 + pdptPages : 1 + pdptPages + gigabytes
 }
 
 /// Write four-level tables that map `[0, limit)` (rounded up to 1 GiB) at
@@ -66,7 +69,9 @@ public func x64IdentityRootPages(limit: UInt64, gigabytePages: Bool) -> UInt64? 
 /// a kernel is entered with. `tables` is the memory at physical address
 /// `physical`; the root is its first page. `gigabytePages` says whether the
 /// processor supports 1 GiB leaves; without them 2 MiB leaves are used.
-/// Returns the root's physical address.
+/// Returns the root's physical address. Memory at or above 2^48 cannot be
+/// identity-mapped by a four-level x64 root and is refused rather than
+/// aliased into low memory.
 public func writeX64IdentityRoot(
   tables: UnsafeMutableRawBufferPointer, physical: UInt64, limit: UInt64, gigabytePages: Bool
 ) -> UInt64? {
@@ -81,14 +86,18 @@ public func writeX64IdentityRoot(
   }
   let present: UInt64 = 0x3  // present, writable
   let leaf: UInt64 = 0x83  // present, writable, page size
-  put(0, 0, (physical + 4096) | present)
   let gigabytes = (limit + (UInt64(1) << 30) - 1) >> 30
+  let pdptPages = (gigabytes + 511) / 512
   for g in 0..<gigabytes {
+    let slot = g / 512
+    let pdpt = 1 + slot
+    put(0, slot, (physical + pdpt * 4096) | present)
     if gigabytePages {
-      put(1, g, g << 30 | leaf)
+      put(pdpt, g % 512, g << 30 | leaf)
     } else {
-      put(1, g, (physical + (2 + g) * 4096) | present)
-      for m in UInt64(0)..<512 { put(2 + g, m, (g << 30 | m << 21) | leaf) }
+      let directory = 1 + pdptPages + g
+      put(pdpt, g % 512, (physical + directory * 4096) | present)
+      for m in UInt64(0)..<512 { put(directory, m, (g << 30 | m << 21) | leaf) }
     }
   }
   return physical

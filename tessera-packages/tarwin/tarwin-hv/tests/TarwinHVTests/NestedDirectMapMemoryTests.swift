@@ -120,6 +120,10 @@ private struct RecordingNestedAtomicOperations: NestedDirectMapAtomicOperations 
   let counts: NestedAtomicOperationCounts
   private var operations = NestedKernelAtomicOperations()
 
+  init(counts: NestedAtomicOperationCounts) {
+    self.counts = counts
+  }
+
   @unsafe func atomicLoad64(directMapAddress: UInt) -> UInt64 {
     counts.loads += 1
     return unsafe operations.atomicLoad64(directMapAddress: directMapAddress)

@@ -223,6 +223,22 @@ struct PhysicalBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
+/// A sparse high-memory machine whose only nonzero bytes are page tables at
+/// `tables`; every mapped high-memory payload reads as zero.
+struct SparsePhysicalBytes: ByteSource {
+  let tableBytes: [UInt8]
+  let tables: UInt64
+  let count: UInt64
+  func byteCount() -> UInt64 { count }
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    if offset >= tables {
+      let tableOffset = offset - tables
+      if tableOffset < UInt64(tableBytes.count) { return tableBytes[Int(tableOffset)] }
+    }
+    return 0
+  }
+}
+
 struct X64IdentityRootTests {
   @Test func theTablesSatisfyTheBootPackagesEntryValidator() throws {
     for gigabytePages in [false, true] {
@@ -254,6 +270,55 @@ struct X64IdentityRootTests {
       }
       #expect(!empty)
     }
-    #expect(x64IdentityRootPages(limit: (1 << 39) + 1, gigabytePages: true) == nil)
+    #expect(x64IdentityRootPages(limit: UInt64(1) << 48, gigabytePages: true) != nil)
+    #expect(x64IdentityRootPages(limit: (UInt64(1) << 48) + 1, gigabytePages: true) == nil)
+  }
+
+  @Test func identityTablesScalePastTheFirst512GiB() throws {
+    let gib = UInt64(1) << 30
+    #expect(x64IdentityRootPages(limit: 512 * gib, gigabytePages: true) == 2)
+    #expect(x64IdentityRootPages(limit: 512 * gib + 1, gigabytePages: true) == 3)
+    #expect(x64IdentityRootPages(limit: 600 * gib, gigabytePages: false) == 603)
+
+    for gigabytePages in [false, true] {
+      let physical: UInt64 = 0x20_0000
+      let pages = try #require(x64IdentityRootPages(limit: 600 * gib, gigabytePages: gigabytePages))
+      var memory = [UInt8](repeating: 0, count: Int(pages) * 4096)
+      let root = memory.withUnsafeMutableBytes { bytes in
+        writeX64IdentityRoot(tables: bytes, physical: physical, limit: 600 * gib, gigabytePages: gigabytePages)
+      }
+      #expect(root == physical)
+      func entry(_ page: UInt64, _ index: UInt64) -> UInt64 {
+        memory.withUnsafeBytes { bytes in
+          UInt64(littleEndian: bytes.loadUnaligned(
+            fromByteOffset: Int(page * 4096 + index * 8), as: UInt64.self))
+        }
+      }
+      #expect(entry(0, 0) == (physical + 4096) | 0x3)
+      #expect(entry(0, 1) == (physical + 2 * 4096) | 0x3)
+      if gigabytePages {
+        #expect(entry(1, 511) == (511 * gib) | 0x83)
+        #expect(entry(2, 87) == (599 * gib) | 0x83)
+      } else {
+        #expect(entry(1, 511) == (physical + 514 * 4096) | 0x3)
+        #expect(entry(2, 87) == (physical + 602 * 4096) | 0x3)
+        #expect(entry(602, 511) == (599 * gib + 511 * 2 * 1024 * 1024) | 0x83)
+      }
+
+      // TarwinBoot's own page walker reaches memory beyond the first PDPT
+      // page rather than treating the writer's layout as a private format.
+      let machine = SparsePhysicalBytes(tableBytes: memory, tables: physical, count: 600 * gib)
+      let block: UInt64 = 4096
+      let high = (600 * gib - 4096)..<(600 * gib)
+      let extents: [Range<UInt64>] = [high]
+      let valid = extents.withUnsafeBufferPointer {
+        x64KernelEntryStateValid(
+          evidence: X64KernelEntryEvidence(
+            cr0: 0x8000_0011, cr3: physical, cr4: 0x20, efer: 0x500, rflags: 2, rdi: block,
+            tbibPhysical: block, codeSegmentIs64Bit: true),
+          loadedImageExtents: $0, physicalMemory: machine)
+      }
+      #expect(valid)
+    }
   }
 }
