@@ -12,7 +12,7 @@ enum TarbootPlatformAdmissionGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Admission is evidence evaluation, not a configuration check. On UEFI, evidence comes from Secure Boot state, firmware and ACPI revisions, DMA-remapping tables, the memory inventory, the TPM or equivalent firmware root, entropy and the boot-storage device. On a raw SoC payload, the verified chain supplies a narrow set of declarations while the payload observes memory banks, processors, the root of trust, its monotonic rollback counter, sealed protected-slot storage and hardware entropy itself.
+        Admission is evidence evaluation, not a configuration check. On UEFI, evidence comes from Secure Boot state, firmware and ACPI revisions, DMA-remapping tables, the memory inventory, the TPM or equivalent firmware root, entropy and the boot-storage device. The entropy row is satisfied only by drawing TPM2_GetRandom bytes through the same protected TCG transport that proves the root of trust; UEFI RNG protocol output is not admission evidence because that protocol does not establish the provenance of its source. On a raw SoC payload, the verified chain supplies a narrow set of declarations while the payload observes memory banks, processors, the root of trust, its monotonic rollback counter, sealed protected-slot storage and hardware entropy itself.
         """#)
 
         DocText(#"""
@@ -50,13 +50,13 @@ enum TarbootPlatformAdmissionGuide {
         """#)
 
         DocText(#"""
-        Absence is never a passing zero. Missing storage discovery becomes zero bytes or zero version evidence and fails exactly. Missing root-of-trust rows are independent boolean evidence and fail as their own cases. Higher versions pass by ordering rather than by equality to the current floor.
+        Absence is never a passing zero. Missing storage discovery becomes zero bytes or zero version evidence and fails exactly. Missing root-of-trust rows are independent boolean evidence and fail as their own cases. A failed or partial TPM entropy draw clears the whole candidate seed and fails the entropy row rather than letting firmware substitute an unproven RNG stream. DMA isolation evidence is generation evidence as well as coverage evidence: an IORT mapping whose destination is an SMMUv1/v2 node is not the mandatory SMMUv3, even when it covers every requester. Higher versions pass by ordering rather than by equality to the current floor.
         """#)
 
         DocText("Testing expectations").docHeading(1).tocID("testing")
 
         DocText(#"""
-        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, and exercise the processor intersection at the complete 4,096-processor boundary. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
+        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, exercise the processor intersection at the complete 4,096-processor boundary, and prove boot entropy comes from TPM commands even when no UEFI RNG protocol exists. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
         """#)
     }
 }

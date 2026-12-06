@@ -21,13 +21,14 @@ private func source() -> ModelDiagnostics {
 
 private func export(
   _ device: RecoveryWorld, _ session: borrowing RecoverySession, _ source: inout ModelDiagnostics,
-  _ sink: inout ModelSink, scratch: Int = 512
+  _ sink: inout ModelSink, scratch: Int = 512, watchdogResetIndication: Bool? = nil
 ) -> DiagnosticExportReport {
   let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: scratch, alignment: 8)
   defer { memory.deallocate() }
   return exportDiagnostics(
     session: session, source: &source, sink: &sink, authority: device.world.authority,
-    bootSets: &device.world.bootSets, slots: &device.world.slots, scratch: memory)
+    bootSets: &device.world.bootSets, slots: &device.world.slots,
+    watchdogResetIndication: watchdogResetIndication, scratch: memory)
 }
 
 @Suite struct ExportTests {
@@ -70,7 +71,7 @@ private func export(
     let device = RecoveryWorld()
     let session = recoverySession(.debug)
     var kept: [[UInt8: [UInt8]]] = []
-    for scratch in [48, 100, 4096, 65536] {
+    for scratch in [56, 100, 4096, 65536] {
       var from = source()
       var sink = ModelSink()
       _ = export(device, session, &from, &sink, scratch: scratch)
@@ -154,5 +155,62 @@ private func export(
     let second = try #require(again.kept[DiagnosticArtifact.slotState.rawValue])
     #expect(second[5] & 1 == 0)
     #expect(second[8..<24].allSatisfy { $0 == 0 })
+  }
+
+  @Test func theSlotStateArtifactCarriesOnlyAKnownWatchdogResetIndication() throws {
+    let device = RecoveryWorld()
+    let session = recoverySession()
+    for answer in [true, false] {
+      var from = source()
+      var sink = ModelSink()
+      _ = export(device, session, &from, &sink, watchdogResetIndication: answer)
+      let record = try #require(sink.kept[DiagnosticArtifact.slotState.rawValue])
+      #expect(record[4] == 2)
+      #expect(record[5] & 8 == 8)
+      #expect(record[48] == (answer ? 1 : 0))
+      let report = record.withUnsafeBytes { readSlotStateArtifact($0) }
+      #expect(report?.watchdogReset == answer)
+    }
+
+    var from = source()
+    var unknown = ModelSink()
+    _ = export(device, session, &from, &unknown)
+    let record = try #require(unknown.kept[DiagnosticArtifact.slotState.rawValue])
+    #expect(record[5] & 8 == 0)
+    #expect(record[48] == 0)
+    #expect(record.withUnsafeBytes { readSlotStateArtifact($0) }?.watchdogReset == nil)
+
+    // A torn indication byte or trailing field makes the evidence unreadable
+    // rather than letting a host guess at the previous reset.
+    var damaged = record
+    damaged[5] |= 8
+    damaged[48] = 2
+    #expect(damaged.withUnsafeBytes { readSlotStateArtifact($0) } == nil)
+    damaged[48] = 0
+    damaged[55] = 1
+    #expect(damaged.withUnsafeBytes { readSlotStateArtifact($0) } == nil)
+    var reserved = record
+    reserved[48] = 1
+    #expect(reserved.withUnsafeBytes { readSlotStateArtifact($0) } == nil)
+
+    // Revision 1 remains readable as older evidence and has no watchdog fact.
+    let old = Array(record[0..<48])
+    var revisionOne = old
+    revisionOne[4] = 1
+    revisionOne[5] &= 7
+    let decoded = revisionOne.withUnsafeBytes { readSlotStateArtifact($0) }
+    #expect(decoded != nil)
+    #expect(decoded?.watchdogReset == nil)
+  }
+
+  @Test func scratchTooSmallForTheSlotStateArtifactExportsNothing() {
+    let device = RecoveryWorld()
+    let session = recoverySession(.debug)
+    var from = source()
+    var sink = ModelSink()
+    let report = export(device, session, &from, &sink, scratch: slotStateArtifactBytes - 1)
+    #expect(report.exported == 0)
+    #expect(sink.kept.isEmpty)
+    #expect(from.asked.isEmpty)
   }
 }

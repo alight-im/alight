@@ -46,26 +46,36 @@ public struct DiagnosticExportReport: Equatable, Sendable {
 }
 
 /// Bytes of the slot-state artifact.
-public var slotStateArtifactBytes: Int { 48 }
+public var slotStateArtifactBytes: Int { 56 }
 
-/// Write the slot-state artifact: both slots' tries and success flags, and
-/// the security versions (§6.5). All integers are little-endian.
+/// Write the slot-state artifact: both slots' tries and success flags, the
+/// security versions (§6.5) and the hardware watchdog's evidence that the
+/// previous boot ended in its reset when the boot composition preserved that
+/// evidence for recovery. All integers are little-endian.
 ///
 ///      0  u32  magic "TSLS"
-///      4  u8   revision, 1
+///      4  u8   revision, 2
 ///      5  u8   bit 0: protected slot state read and is well formed;
-///              bit 1: slot A's boot set verifies; bit 2: slot B's does
+///              bit 1: slot A's boot set verifies; bit 2: slot B's does;
+///              bit 3: the watchdog-reset indication is known
 ///      6  u16  zero
 ///      8  16 bytes: protected slot state in `tarwin-boot`'s encoding
 ///              (`encodeProtectedSlotConfiguration`), or zero without bit 0
 ///     24  u64  the anti-rollback floor
 ///     32  u64  security version of slot A's boot set, or zero without bit 1
 ///     40  u64  security version of slot B's boot set, or zero without bit 2
+///     48  u8   watchdog-reset indication: 1 when the previous boot ended in
+///              a hardware watchdog reset, 0 when it did not; meaningful only
+///              with flags bit 3
+///     49  7 bytes zero
 ///
-/// Reads only. Returns false when `output` is not exactly that size.
+/// Reads only. Returns false when `output` is not exactly that size. The
+/// revision-1 48-byte form remains readable; it simply carries no watchdog
+/// evidence.
 // Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
 public func writeSlotStateArtifact<A: TrainAuthority, B: BootSetStore, P: ProtectedSlotStore>(
-  authority: A, bootSets: inout B, slots: inout P, into output: UnsafeMutableRawBufferPointer
+  authority: A, bootSets: inout B, slots: inout P, watchdogResetIndication: Bool? = nil,
+  into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard output.count == slotStateArtifactBytes else { return false }
   for index in 0..<output.count { unsafe output[index] = 0 }
@@ -99,7 +109,11 @@ public func writeSlotStateArtifact<A: TrainAuthority, B: BootSetStore, P: Protec
   unsafe output[1] = 0x53  // S
   unsafe output[2] = 0x4c  // L
   unsafe output[3] = 0x53  // S
-  unsafe output[4] = 1
+  if let watchdogResetIndication {
+    flags |= 8
+    unsafe output[48] = watchdogResetIndication ? 1 : 0
+  }
+  unsafe output[4] = 2
   unsafe output[5] = flags
   return true
 }
@@ -114,6 +128,10 @@ public struct SlotStateReport: Equatable, Sendable {
   /// verifies.
   public var versionA: UInt64?
   public var versionB: UInt64?
+  /// Whether the previous boot ended in a hardware watchdog reset, when the
+  /// device preserved that indication. Nil means the hardware or boot chain
+  /// had no dependable answer, never that no reset happened.
+  public var watchdogReset: Bool?
 }
 
 /// Read a slot-state artifact (`writeSlotStateArtifact`). Nil when `bytes`
@@ -121,17 +139,30 @@ public struct SlotStateReport: Equatable, Sendable {
 /// set, or slot state its flag promises that does not decode.
 // Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
 public func readSlotStateArtifact(_ bytes: UnsafeRawBufferPointer) -> SlotStateReport? {
-  guard bytes.count == slotStateArtifactBytes, unsafe bytes[0] == 0x54, unsafe bytes[1] == 0x53,
-    unsafe bytes[2] == 0x4c, unsafe bytes[3] == 0x53, unsafe bytes[4] == 1, unsafe bytes[5] & ~7 == 0, unsafe bytes[6] == 0,
+  let revision = bytes.count == slotStateArtifactBytes ? 2 : bytes.count == 48 ? 1 : 0
+  let knownFlags: UInt8 = revision == 2 ? 0xf : 0x7
+  guard revision != 0, unsafe bytes[0] == 0x54, unsafe bytes[1] == 0x53,
+    unsafe bytes[2] == 0x4c, unsafe bytes[3] == 0x53, unsafe bytes[4] == UInt8(revision),
+    unsafe bytes[5] & ~knownFlags == 0, unsafe bytes[6] == 0,
     unsafe bytes[7] == 0
   else { return nil }
+  let flags = unsafe bytes[5]
+  if revision == 2 {
+    // Without the flag the indication byte is reserved; with it the byte is
+    // boolean. Anything else is damage, not an unknown answer.
+    if flags & 8 == 0 {
+      guard unsafe bytes[48] == 0 else { return nil }
+    } else {
+      guard unsafe bytes[48] <= 1 else { return nil }
+    }
+    for index in 49..<56 where unsafe bytes[index] != 0 { return nil }
+  }
   // Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
   func word(_ offset: Int) -> UInt64 {
     var value: UInt64 = 0
     for index in 0..<8 { unsafe value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8) }
     return value
   }
-  let flags = unsafe bytes[5]
   var slots: ProtectedSlotConfiguration?
   if flags & 1 != 0 {
     guard
@@ -142,7 +173,8 @@ public func readSlotStateArtifact(_ bytes: UnsafeRawBufferPointer) -> SlotStateR
   }
   return SlotStateReport(
     slots: slots, securityFloor: word(24), versionA: flags & 2 != 0 ? word(32) : nil,
-    versionB: flags & 4 != 0 ? word(40) : nil)
+    versionB: flags & 4 != 0 ? word(40) : nil,
+    watchdogReset: revision == 2 && flags & 8 != 0 ? unsafe bytes[48] == 1 : nil)
 }
 
 /// Export every diagnostic artifact the session permits.
@@ -158,7 +190,8 @@ public func exportDiagnostics<
   S: DiagnosticSource, K: DiagnosticSink, A: TrainAuthority, B: BootSetStore, P: ProtectedSlotStore
 >(
   session: borrowing RecoverySession, source: inout S, sink: inout K,
-  authority: A, bootSets: inout B, slots: inout P, scratch: UnsafeMutableRawBufferPointer
+  authority: A, bootSets: inout B, slots: inout P, watchdogResetIndication: Bool? = nil,
+  scratch: UnsafeMutableRawBufferPointer
 ) -> DiagnosticExportReport {
   var report = DiagnosticExportReport()
   guard scratch.count >= slotStateArtifactBytes else { return report }
@@ -174,7 +207,8 @@ public func exportDiagnostics<
       let record = unsafe UnsafeMutableRawBufferPointer(rebasing: scratch[0..<slotStateArtifactBytes])  // Invariant: the buffer range is valid and bounded by its checked count.
       var sent = false
       if unsafe writeSlotStateArtifact(  // Invariant: the buffer range is valid and bounded by its checked count.
-        authority: authority, bootSets: &bootSets, slots: &slots, into: record),
+        authority: authority, bootSets: &bootSets, slots: &slots,
+        watchdogResetIndication: watchdogResetIndication, into: record),
         sink.begin(artifact, size: UInt64(record.count))
       {
         let content = UnsafeRawBufferPointer(record)

@@ -28,6 +28,10 @@ enum EnergyClocksGuide {
         Clock-frequency coordination is represented separately from thermal ceilings. Devicetree operating points and performance domains describe what hardware can do; thermal policy decides what the machine may do now; actuators program cluster ceilings. Keeping those layers distinct prevents a firmware table error from becoming an unexamined thermal decision and prevents thermal pressure from rewriting hardware capability.
         """#)
 
+        DocText(#"""
+        Consumer clock and power-domain references are validated firmware links, not guessed device dependencies. `deviceTreeClocks` and `deviceTreePowerDomains` resolve every phandle against the provider's `#clock-cells` or `#power-domain-cells` width, preserve the exact specifier cells in the immutable tree and keep the consumer's own clock or domain names as positions rather than copied strings. `deviceTreeFirmwareLinkDependencies` then collapses repeated references to unique consumer-to-provider ordering facts. DeviceKit still owns the final mapping from a firmware node to a registry device; the decoder neither invents that mapping nor treats a shared clock index as a second dependency.
+        """#)
+
         DocText("Firmware interfaces").docHeading(1).tocID("firmware")
 
         DocText(#"""

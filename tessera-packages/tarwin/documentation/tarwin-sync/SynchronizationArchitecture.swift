@@ -62,6 +62,10 @@ enum SynchronizationArchitecture {
         `KernelOnce` covers exactly-once initialization at the same boundary. It selects one executor without running arbitrary initialization inside the primitive, queues later callers in fixed FIFO storage and makes successful completion permanent. A retryable uncommitted attempt can hand executor duty to the oldest waiter rather than thundering every waiter back into admission. Completion and execution grants are distinct evidence and remain occupied until the owner or a losing timeout consumes them; the blocking adapter therefore knows whether it must initialize or merely observe completion even when scheduler timeout and primitive grant race.
         """#)
 
+        DocText(#"""
+        `KernelSemaphore` is the fixed-storage counting composition. It has no owner and therefore no priority inheritance; its correctness contract is exact FIFO permit transfer. Waiting consumes one free permit or commits the caller to a fixed waiter slot. Signaling validates the complete batch against maximum capacity before mutation, grants queued waiters first in FIFO order and publishes only the unclaimed remainder as free permits. Cancellation after a machine timeout is resolved inside the semaphore gate: removing the ticket means timeout won, while failure after a live admission means the permit transfer had already won. There is no partial signal whose direct grants are visible but whose free-count overflow is retracted.
+        """#)
+
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")
 
         DocText(#"""

@@ -138,6 +138,35 @@ private struct MigrationAuthenticatedEnvelopeFramer: Sendable {
     return value
   }
 
+
+  /// Validate the fixed header grammar once and compute the complete envelope
+  /// size. Streaming assembly calls this only when the whole fixed header is
+  /// present; exact-record framing uses the same facts without copying the
+  /// migration payload.
+  static func inspectHeader(
+    _ header: [UInt8],
+    direction: MigrationAuthenticationDirection,
+    expectedStream: MigrationAuthenticatedStream?
+  ) -> Result<(stream: MigrationAuthenticatedStream, envelopeBytes: Int), MigrationAuthenticationError> {
+    guard header.count == MigrationAuthentication.headerBytes,
+      header[0] == 0x54 && header[1] == 0x56 && header[2] == 0x4d && header[3] == 0x41
+    else { return .failure(.malformed) }
+    guard word(header, 4, 2) == 1 else { return .failure(.unsupportedVersion) }
+    let streamBits = word(header, 6, 2)
+    guard streamBits <= UInt64(UInt16.max),
+      let stream = MigrationAuthenticatedStream(rawValue: UInt16(streamBits))
+    else { return .failure(.wrongStream) }
+    if let expectedStream, stream != expectedStream { return .failure(.wrongStream) }
+    guard word(header, 8, 2) == UInt64(direction.rawValue) else { return .failure(.wrongDirection) }
+    let payloadLength = word(header, 28, 4)
+    guard word(header, 10, 2) == 0, word(header, 20, 8) != .max,
+      payloadLength <= UInt64(MigrationAuthenticationLimit.frameBytes),
+      payloadLength <= UInt64(Int.max)
+    else { return .failure(.malformed) }
+    return .success(
+      (stream, MigrationAuthentication.envelopeOverhead + Int(payloadLength)))
+  }
+
   private mutating func reject(_ error: MigrationAuthenticationError) {
     if failure == nil { failure = error }
   }
@@ -157,40 +186,17 @@ private struct MigrationAuthenticatedEnvelopeFramer: Sendable {
     while pending.count - position >= MigrationAuthentication.headerBytes {
       let base = position
       let header = Array(pending[base..<(base + MigrationAuthentication.headerBytes)])
-      guard header[0] == 0x54 && header[1] == 0x56 && header[2] == 0x4d && header[3] == 0x41
-      else {
-        reject(.malformed)
-        return .failure(.malformed)
+      let facts: (stream: MigrationAuthenticatedStream, envelopeBytes: Int)
+      switch Self.inspectHeader(
+        header, direction: direction, expectedStream: expectedStream)
+      {
+      case .failure(let error):
+        reject(error)
+        return .failure(error)
+      case .success(let valid): facts = valid
       }
-      guard Self.word(header, 4, 2) == 1 else {
-        reject(.unsupportedVersion)
-        return .failure(.unsupportedVersion)
-      }
-      let streamBits = Self.word(header, 6, 2)
-      guard streamBits <= UInt64(UInt16.max),
-        let stream = MigrationAuthenticatedStream(rawValue: UInt16(streamBits))
-      else {
-        reject(.wrongStream)
-        return .failure(.wrongStream)
-      }
-      if let expectedStream, stream != expectedStream {
-        reject(.wrongStream)
-        return .failure(.wrongStream)
-      }
-      guard Self.word(header, 8, 2) == UInt64(direction.rawValue) else {
-        reject(.wrongDirection)
-        return .failure(.wrongDirection)
-      }
-      let payloadLength = Self.word(header, 28, 4)
-      guard Self.word(header, 10, 2) == 0, Self.word(header, 20, 8) != .max,
-        payloadLength <= UInt64(MigrationAuthenticationLimit.frameBytes),
-        payloadLength <= UInt64(Int.max)
-      else {
-        reject(.malformed)
-        return .failure(.malformed)
-      }
-
-      let envelopeBytes = MigrationAuthentication.envelopeOverhead + Int(payloadLength)
+      let stream = facts.stream
+      let envelopeBytes = facts.envelopeBytes
       guard pending.count - position >= envelopeBytes else { break }
       complete.append(
         MigrationAuthenticatedFramedEnvelope(
@@ -224,6 +230,32 @@ private struct MigrationAuthenticatedEnvelopeFramer: Sendable {
     }
     return .success(())
   }
+}
+
+/// Frame exactly one complete TVMA envelope occupying a whole plaintext
+/// record. Unlike stream assembly, this has no carry-over position: a record
+/// that is short, holds more than one envelope or carries trailing bytes is
+/// refused before any of it reaches migration state. The confidential
+/// endpoint composition uses this because TVMS records preserve the envelope
+/// boundaries that an arbitrary byte stream does not.
+func frameExactMigrationEnvelope(
+  _ bytes: [UInt8],
+  direction: MigrationAuthenticationDirection,
+  expectedStream: MigrationAuthenticatedStream?
+) -> Result<MigrationAuthenticatedFramedEnvelope, MigrationAuthenticationError> {
+  guard bytes.count >= MigrationAuthentication.headerBytes else { return .failure(.truncated) }
+  let header = Array(bytes[..<MigrationAuthentication.headerBytes])
+  let facts: (stream: MigrationAuthenticatedStream, envelopeBytes: Int)
+  switch MigrationAuthenticatedEnvelopeFramer.inspectHeader(
+    header, direction: direction, expectedStream: expectedStream)
+  {
+  case .failure(let error): return .failure(error)
+  case .success(let valid): facts = valid
+  }
+  guard facts.envelopeBytes == bytes.count else {
+    return .failure(bytes.count < facts.envelopeBytes ? .truncated : .malformed)
+  }
+  return .success(MigrationAuthenticatedFramedEnvelope(stream: facts.stream, bytes: bytes))
 }
 
 /// Reassemble one direction of one authenticated migration stream from the

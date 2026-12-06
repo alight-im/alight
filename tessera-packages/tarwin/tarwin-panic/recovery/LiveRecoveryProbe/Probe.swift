@@ -58,6 +58,10 @@ enum Device {
   static var userDataBytes: Int { 136 }
   static var keys: Int { 144 }
   static var keyBytes: Int { 32 }
+  /// The boot composition's preserved watchdog-reset indication: 0 no,
+  /// 1 yes, anything else unknown. In this probe the harness seeds it as
+  /// boot evidence; it is not watchdog hardware state.
+  static var watchdogResetIndication: Int { 176 }
   static var bootSets: Int { 0x1000 }
   static var bootSetStride: Int { 0x4000 }
   static var bytes: Int { 0x10_0000 }
@@ -292,6 +296,14 @@ struct ProbeMachine: RecoveryMachine {
   var element = ModelElement()
   var diagnostics: BootDiagnosticSource<RAMMemory, ProbeLog, NoDiagnosticBytes>
   var carried = NoCarriedTrains()
+
+  var watchdogResetIndication: Bool? {
+    switch deviceBlock[Device.watchdogResetIndication] {
+    case 0: return false
+    case 1: return true
+    default: return nil
+    }
+  }
 }
 
 /// Compose the recovery program over the device the harness laid out and

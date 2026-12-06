@@ -3,12 +3,12 @@ import TarwinTimeDeep
 import XCTest
 
 private final class BenchmarkParavirtualPort: DeepParavirtualX64Port {
-  let clockRecord: UnsafeRawPointer
+  let clockLane: X64ParavirtualClockLane
   let hypervisor: ParavirtualHypervisor
   var rawCounter: UInt64 = 1_000
 
   init(record: UnsafeRawPointer) {
-    self.clockRecord = record
+    self.clockLane = unsafe X64ParavirtualClockLane(cpu: 0, cpuCount: 1, record: record)!
     self.hypervisor = ParavirtualHypervisor(
       tarwin: true, clock: true, stealTime: false, kick: false, yield: false,
       stableClock: true, featureBase: ParavirtualGuestABI.x64CompatibleBase)

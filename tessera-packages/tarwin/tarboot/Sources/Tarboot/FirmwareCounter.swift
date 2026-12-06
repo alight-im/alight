@@ -58,6 +58,54 @@
       }
     }
 
+    /// Fill the boot seed or placement sample from the TPM itself.
+    ///
+    /// Section 5.2 names the TPM as an accepted hardware entropy source. Two
+    /// independent TPM2_GetRandom samples fill the 64-byte boot entropy form;
+    /// no UEFI RNG protocol output is accepted as entropy evidence because
+    /// the protocol does not establish the provenance of its source. Every
+    /// failure clears the whole output so a partial first sample cannot be
+    /// mistaken for fresh entropy.
+    @available(macOS 26, *)
+    func readEntropy64(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+      guard bytes.count == 64 else { return false }
+      guard let send = instance.load(fromByteOffset: 24, as: TPMSubmit?.self)
+      else {
+        bytes.initializeMemory(as: UInt8.self, repeating: 0)
+        return false
+      }
+      var command = InlineArray<44, UInt8>(repeating: 0)
+      var reply = InlineArray<44, UInt8>(repeating: 0xff)
+      return withUnsafeMutableBytes(of: &command) { c in
+        withUnsafeMutableBytes(of: &reply) { r in
+          var port = FirmwareTPMPort(instance: instance, send: send, command: c, reply: r)
+          var first = InlineArray<32, UInt8>(repeating: 0)
+          var second = InlineArray<32, UInt8>(repeating: 0)
+          defer {
+            // The published seed is the caller's output. TPM transport bytes
+            // and the two staging samples must not become extra stack copies
+            // of that seed after this evidence draw returns.
+            for index in 0..<32 {
+              first[index] = 0
+              second[index] = 0
+            }
+            for index in 0..<c.count { c[index] = 0 }
+            for index in 0..<r.count { r[index] = 0 }
+          }
+          guard readTPMEntropy32(&port, into: &first), readTPMEntropy32(&port, into: &second)
+          else {
+            bytes.initializeMemory(as: UInt8.self, repeating: 0)
+            return false
+          }
+          for index in 0..<32 {
+            bytes[index] = first[index]
+            bytes[32 + index] = second[index]
+          }
+          return true
+        }
+      }
+    }
+
     /// Write-lock an `indexUntilLocked` counter for the rest of this boot.
     @available(macOS 26, *)
     func lockFloor(index: UInt32, name: UnsafeRawBufferPointer) -> Bool {

@@ -20,7 +20,10 @@ public struct RecoveryDeviceStatus: Equatable, Sendable {
   public var slotState: SlotStateReport
 
   init?(_ bytes: UnsafeRawBufferPointer) {
-    guard bytes.count == recoveryStatusAnswerBytes, bytes[0] == 1, bytes[1] <= 1,
+    // Revision 1 answers carried the 48-byte revision-1 slot-state artifact;
+    // revision 2 carries the current artifact with its watchdog evidence.
+    let artifactBytes = bytes.count > 8 && bytes[0] == 1 ? 48 : slotStateArtifactBytes
+    guard bytes.count == 8 + artifactBytes, bytes[0] == 1 || bytes[0] == 2, bytes[1] <= 1,
       bytes[3] & ~1 == 0,
       let slotState = readSlotStateArtifact(UnsafeRawBufferPointer(rebasing: bytes[8...]))
     else { return nil }

@@ -18,7 +18,7 @@ struct DeepCheckHardware: DeepDeadlineTimerHardware {
 
 @safe
 struct DeepCheckParavirtualPort: DeepParavirtualX64Port {
-  let clockRecord: UnsafeRawPointer
+  let clockLane: X64ParavirtualClockLane
   let hypervisor: ParavirtualHypervisor
 
   func readRawCounter() -> UInt64 { deepCheckCounter() }
@@ -45,8 +45,10 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     counter: 1_100, systemTime: 5_100, machineStable: true)
   if snapshot.counterDeadline(systemTime: 5_300)?.counter == 1_300 { seen += 32 }
   if ParavirtualSystemClockBootstrap(snapshot: snapshot) != nil { seen += 64 }
-  if let record = unsafe UnsafeRawPointer(bitPattern: 4_096) {
-    let port = unsafe DeepCheckParavirtualPort(clockRecord: record, hypervisor: hypervisor)
+  if let record = unsafe UnsafeRawPointer(bitPattern: 4_096),
+    let lane = unsafe X64ParavirtualClockLane(cpu: 0, cpuCount: 1, record: record)
+  {
+    let port = DeepCheckParavirtualPort(clockLane: lane, hypervisor: hypervisor)
     if var adapter = unsafe DeepParavirtualX64TimerHardware(
       port: port, architectural: DeepCheckHardware())
     {
@@ -57,7 +59,7 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
       if var concrete = unsafe DeepParavirtualX64TimerHardware<
         DeepX64ParavirtualPort, DeepX64TscDeadlineHardware
-      >(clockRecord: record, hypervisor: hypervisor) {
+      >(clockLane: lane, hypervisor: hypervisor) {
         seen &+= concrete.readCounter() & 1
         if concrete.programDeadline(5_300) { seen += 256 }
         concrete.cancelDeadline()
@@ -76,6 +78,29 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
       },
       readMSR: { _ in readback })
     if outcome == .completed { seen += 4 }
+  }
+  if let record = unsafe UnsafeRawPointer(bitPattern: 4_096) {
+    var clockReadback = UInt64(0)
+    let clockLane = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x9000, physicalBits: 48, record: record,
+      hypervisor: hypervisor,
+      writeMSR: { _, value in
+        clockReadback = value
+        return true
+      },
+      readMSR: { _ in clockReadback })
+    if case .bound(let boundClock) = clockLane, boundClock.cpu == 0 { seen += 16_384 }
+    var clockDisabled = UInt64(1)
+    if ParavirtualClockLanes.teardownX64SystemTimeForCurrentCPU(
+      cpu: 0, cpuCount: 1,
+      writeMSR: { _, value in
+        clockDisabled = value
+        return true
+      },
+      readMSR: { _ in clockDisabled }) == .completed
+    {
+      seen += 32_768
+    }
   }
   if let steal = X64ParavirtualRegistration.stealTime(
     address: 0xa000, physicalBits: 48, hypervisor: hypervisor)

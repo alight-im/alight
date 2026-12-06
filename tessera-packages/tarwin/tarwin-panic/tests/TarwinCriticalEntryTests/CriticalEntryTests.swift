@@ -4,6 +4,7 @@ import XCTest
 @testable import TarwinCriticalEntry
 @testable import TarwinPanic
 @testable import TarwinPanicEntry
+import TarwinEntryTestPlatform
 
 // The entries, called through their linked symbols as the kernel's process
 // lifecycle and timer paths call them.
@@ -80,66 +81,6 @@ nonisolated(unsafe) var criticalWorld: CriticalWorld!
   criticalWorld.restart(service, deadline)
 }
 
-/// The panic machine reached by a critical-service failure. The panic entry
-/// halts forever after publishing and reset, so panic tests invoke the
-/// critical entry on a thread they never join.
-final class CriticalPanicProbe: @unchecked Sendable {
-  private let lock = NSLock()
-  private(set) var published: [[UInt8]] = []
-  private(set) var reset = false
-  private(set) var haltEntered = false
-
-  func publish(_ bytes: [UInt8]) {
-    lock.lock()
-    published.append(bytes)
-    lock.unlock()
-  }
-
-  func noteReset() {
-    lock.lock()
-    reset = true
-    lock.unlock()
-  }
-
-  func noteHalt() {
-    lock.lock()
-    haltEntered = true
-    lock.unlock()
-  }
-
-  func snapshot() -> (published: [[UInt8]], reset: Bool, halt: Bool) {
-    lock.lock()
-    defer { lock.unlock() }
-    return (published, reset, haltEntered)
-  }
-}
-
-nonisolated(unsafe) var criticalPanicProbe: CriticalPanicProbe!
-
-@_cdecl("tarwin_panic_platform_cpu") func criticalPanicMockCPU() -> UInt32 { 0 }
-@_cdecl("tarwin_panic_platform_mask_interrupts") func criticalPanicMockMask() {}
-@_cdecl("tarwin_panic_platform_monotonic_now") func criticalPanicMockNow() -> UInt64 { 100 }
-@_cdecl("tarwin_panic_platform_relax") func criticalPanicMockRelax() {}
-@_cdecl("tarwin_panic_platform_is_online") func criticalPanicMockOnline(_ cpu: UInt32) -> Bool { false }
-@_cdecl("tarwin_panic_platform_capture") func criticalPanicMockCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {}
-@_cdecl("tarwin_panic_platform_extend_watchdog") func criticalPanicMockExtend() {}
-@_cdecl("tarwin_panic_platform_publish")
-func criticalPanicMockPublish(_ bytes: UnsafePointer<UInt8>, _ count: Int) {
-  criticalPanicProbe.publish(Array(UnsafeBufferPointer(start: bytes, count: count)))
-}
-@_cdecl("tarwin_panic_platform_request_stop") func criticalPanicMockRequestStop(_ cpu: UInt32) {}
-@_cdecl("tarwin_panic_platform_force_stop") func criticalPanicMockForceStop(_ cpu: UInt32) {}
-@_cdecl("tarwin_panic_platform_write_record")
-func criticalPanicMockWriteRecord(_ bytes: UnsafePointer<UInt8>, _ count: Int) -> UInt8 { 1 }
-@_cdecl("tarwin_panic_platform_write_kernel_dump") func criticalPanicMockDump() -> Bool { false }
-@_cdecl("tarwin_panic_platform_reset") func criticalPanicMockReset() {
-  criticalPanicProbe.noteReset()
-}
-@_cdecl("tarwin_panic_platform_halt") func criticalPanicMockHalt() {
-  criticalPanicProbe.noteHalt()
-  while true { Thread.sleep(forTimeInterval: 3600) }
-}
-
 /// Thread-safe storage for the concurrent registration race's winners.
 final class RegistrationWinners: @unchecked Sendable {
   private let lock = NSLock()
@@ -166,7 +107,7 @@ final class CriticalEntryTests: XCTestCase {
   override func setUp() {
     super.setUp()
     criticalWorld = CriticalWorld()
-    criticalPanicProbe = CriticalPanicProbe()
+    world = World(cpus: 1, installed: false)
     criticalInstallation = nil
     panicInstallation = nil
     earlyPanic.storeRelease(0)
@@ -179,7 +120,8 @@ final class CriticalEntryTests: XCTestCase {
     storage?.deallocate()
     storage = nil
     criticalWorld = nil
-    criticalPanicProbe = nil
+    world?.finish()
+    world = nil
     super.tearDown()
   }
 
@@ -193,8 +135,9 @@ final class CriticalEntryTests: XCTestCase {
   private func waitForPanic(file: StaticString = #filePath, line: UInt = #line) -> [UInt8] {
     let deadline = Date().addingTimeInterval(10)
     while Date() < deadline {
-      let snapshot = criticalPanicProbe.snapshot()
-      if let first = snapshot.published.first, snapshot.reset, snapshot.halt { return first }
+      if let first = world.published.first, world.journal.contains("reset"), !world.halted.isEmpty {
+        return first
+      }
       Thread.sleep(forTimeInterval: 0.001)
     }
     XCTFail("the critical-service failure never reached the panic entry", file: file, line: line)
@@ -260,7 +203,7 @@ final class CriticalEntryTests: XCTestCase {
     XCTAssertEqual(registerEntry(7, 101, 1), 2)
     XCTAssertEqual(nextDeadlineEntry(), .max)
     pollEntry(1_200, 0)
-    XCTAssertTrue(criticalPanicProbe.snapshot().published.isEmpty)
+    XCTAssertTrue(world.published.isEmpty)
     XCTAssertEqual(criticalWorld.snapshot().imbalance, 0)
   }
 

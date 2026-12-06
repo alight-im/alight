@@ -2,8 +2,9 @@
 // hint operands and invocation; this file is the small policy primitive lock
 // and scheduler code composes when deciding whether another architectural
 // spin is still useful. The policy never owns the lock, never halts the CPU
-// itself and never retries a hypercall: it turns machine-shape, holder
-// preemption and detected hypervisor evidence into one explicit next action.
+// itself and never retries a hypercall: it turns machine-shape, lane-owned
+// holder preemption evidence and detected hypervisor evidence into one
+// explicit next action.
 //
 // The ordering is deliberate:
 //   1. machine-shape corruption is explicit before any feature is consulted;
@@ -30,13 +31,35 @@ public enum ParavirtualSpinStep: Equatable, Sendable {
   case invalidCPU
 }
 
+/// Lane-validated ownership evidence for one contended wait. `cpu` is the
+/// owner named by the lock or scheduler. `stealEvidence` is that same CPU's
+/// latest consistent host sample, or nil when the sample was unavailable at
+/// this decision boundary. Construction refuses cross-CPU evidence, so the
+/// policy never has to guess whether a preemption bit belongs to the owner.
+public struct ParavirtualSpinOwner: Equatable, Sendable {
+  public let cpu: UInt64
+  public let stealEvidence: ParavirtualStealEvidence?
+
+  /// Bind owner identity to optional steal evidence. A torn or missing sample
+  /// is represented by nil evidence, not by reusing an older sample; evidence
+  /// for another CPU is ownership corruption and produces no value.
+  @_semantics("tarwin.context.any")
+  public init?(cpu: UInt64, stealEvidence: ParavirtualStealEvidence?) {
+    if let stealEvidence, stealEvidence.cpu != cpu { return nil }
+    self.cpu = cpu
+    self.stealEvidence = stealEvidence
+  }
+}
+
 public enum ParavirtualSpinPolicy {
   /// Choose one waiting action. `spins` is the number of architectural spins
   /// already spent and `budget` the caller's ordinary spin budget. `holder`
-  /// is the virtual CPU currently owning the contended word when ownership
-  /// evidence knows it, and `holderPreempted` must come from that CPU's
-  /// steal-time record (or an equivalent host-publication boundary), never
-  /// from a guess.
+  /// is the lane-validated ownership record of the virtual CPU currently
+  /// owning the contended word when ownership evidence knows it. Because the
+  /// evidence carries the lane CPU and tri-state preemption meaning, only
+  /// positive `.preempted` evidence can yield: Arm's `.unknown` is never
+  /// flattened into either running or preempted, and a cross-CPU sample
+  /// cannot be represented as evidence for the owner.
   ///
   /// A nil hypervisor means bare metal or no detection evidence, so the
   /// result is always the ordinary fallback. Positive evidence is consulted
@@ -45,14 +68,14 @@ public enum ParavirtualSpinPolicy {
   /// hypervisor facility.
   @_semantics("tarwin.context.any")
   public static func step(
-    spins: UInt32, budget: UInt32, holder: UInt64?, holderPreempted: Bool,
+    spins: UInt32, budget: UInt32, holder: ParavirtualSpinOwner?,
     cpuCount: UInt64, hypervisor: ParavirtualHypervisor?
   ) -> ParavirtualSpinStep {
     guard cpuCount != 0 else { return .invalidCPU }
     if let holder {
-      guard holder < cpuCount else { return .invalidCPU }
-      if holderPreempted, hypervisor?.yield == true {
-        return .yield(cpu: holder)
+      guard holder.cpu < cpuCount else { return .invalidCPU }
+      if holder.stealEvidence?.preemption == .preempted, hypervisor?.yield == true {
+        return .yield(cpu: holder.cpu)
       }
     }
     if spins >= budget, hypervisor?.kick == true {

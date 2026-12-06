@@ -88,6 +88,7 @@ tarwin_watchdog_suspend
 tarwin_watchdog_resume
 tarwin_watchdog_extend
 tarwin_watchdog_hardware_present
+tarwin_watchdog_take_reset_indication
 EOF
     while IFS= read -r symbol; do
         "$nm" --defined-only "$stage/TarwinWatchdogEntry.o" | grep -Eq "[[:space:]]$symbol$" || {

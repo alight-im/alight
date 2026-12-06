@@ -26,7 +26,7 @@ enum RecoveryValidation {
         DocText("Bare recovery probe").docHeading(1).tocID("bare-probe")
 
         DocText(#"""
-        `recovery/LiveRecoveryProbe/run.sh` runs the recovery composition as machine code on emulated aarch64, x64 and rv64. It uses real serial register models, real TRFS and update logic and a host `tarwin-recover` client, but its machine memory and device block are arranged by the harness. It is closed-loop recovery evidence, not boot-set authority evidence: no tarboot verification of a recovery partition is involved.
+        `recovery/LiveRecoveryProbe/run.sh` runs the recovery composition as machine code on emulated aarch64, x64 and rv64. It uses real serial register models, real TRFS and update logic and a host `tarwin-recover` client, but its machine memory and device block are arranged by the harness. It is closed-loop recovery evidence, not boot-set authority evidence: no tarboot verification of a recovery partition is involved. Its device block seeds a positive preserved watchdog-reset indication, and the exported revision-2 slot-state artifact must carry that exact bit; this proves propagation through the recovery program and cable, while the live panic probes remain the hardware-indication evidence.
         """#)
 
         DocText(#"""

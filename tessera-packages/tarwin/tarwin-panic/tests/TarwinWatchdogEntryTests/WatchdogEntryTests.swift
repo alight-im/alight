@@ -4,6 +4,7 @@ import XCTest
 @testable import TarwinPanic
 @testable import TarwinPanicEntry
 @testable import TarwinWatchdogEntry
+import TarwinEntryTestPlatform
 
 // The entries, called through their linked symbols as the kernel's scheduler
 // and interrupt paths call them.
@@ -28,6 +29,7 @@ func interruptContext() -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: 0x515
 @_extern(c, "tarwin_watchdog_resume") func resumeEntry(_ now: UInt64, _ dispatches: UInt64) -> Bool
 @_extern(c, "tarwin_watchdog_extend") func extendEntry() -> Bool
 @_extern(c, "tarwin_watchdog_hardware_present") func hardwarePresentEntry() -> Bool
+@_extern(c, "tarwin_watchdog_take_reset_indication") func takeResetIndicationEntry() -> UInt8
 
 /// The platform behind the watchdog symbols.
 final class WatchdogWorld: @unchecked Sendable {
@@ -36,9 +38,11 @@ final class WatchdogWorld: @unchecked Sendable {
   var startAnswer = true
   var serviceAnswer = true
   var stopAnswer = true
+  var resetIndication: UInt8 = 2
   private(set) var starts: [UInt64] = []
   private(set) var services = 0
   private(set) var stops = 0
+  private(set) var resetIndicationReads = 0
   private(set) var reports: [(kind: UInt8, cpu: UInt32, observer: UInt32, stalled: UInt64)] = []
 
   private func locked<T>(_ body: () -> T) -> T {
@@ -65,6 +69,12 @@ final class WatchdogWorld: @unchecked Sendable {
       return stopAnswer
     }
   }
+  func takeResetIndication() -> UInt8 {
+    locked {
+      resetIndicationReads += 1
+      return resetIndication
+    }
+  }
   func report(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {
     locked { reports.append((kind, cpu, observer, stalled)) }
   }
@@ -85,74 +95,13 @@ nonisolated(unsafe) var watchdogWorld: WatchdogWorld!
 @_cdecl("tarwin_watchdog_platform_stop") func mockWatchdogStop() -> Bool {
   watchdogWorld.stop()
 }
+@_cdecl("tarwin_watchdog_platform_take_reset_indication")
+func mockWatchdogTakeResetIndication() -> UInt8 { watchdogWorld.takeResetIndication() }
 @_cdecl("tarwin_watchdog_platform_lockup_report")
 func mockLockupReport(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {
   watchdogWorld.report(kind, cpu, observer, stalled)
 }
 
-
-/// What a release-image lockup reaches through the panic entries.
-final class PanicProbe: @unchecked Sendable {
-  private let lock = NSLock()
-  private(set) var published: [[UInt8]] = []
-  private(set) var reset = false
-  private(set) var halted = false
-  private(set) var capturedContextBits: UInt?
-
-  func publish(_ bytes: [UInt8]) {
-    lock.lock()
-    published.append(bytes)
-    lock.unlock()
-  }
-  func noteReset() {
-    lock.lock()
-    reset = true
-    lock.unlock()
-  }
-  func noteHalted() {
-    lock.lock()
-    halted = true
-    lock.unlock()
-  }
-  func noteCapture(context: UnsafeRawPointer?) {
-    lock.lock()
-    capturedContextBits = context.map { UInt(bitPattern: $0) } ?? 0
-    lock.unlock()
-  }
-  func snapshot() -> (published: [[UInt8]], reset: Bool, halted: Bool, contextBits: UInt?) {
-    lock.lock()
-    defer { lock.unlock() }
-    return (published, reset, halted, capturedContextBits)
-  }
-}
-
-nonisolated(unsafe) var panicProbe: PanicProbe!
-
-// The composition-side panic symbols the panic entries reach.
-@_cdecl("tarwin_panic_platform_cpu") func panicMockCPU() -> UInt32 { 0 }
-@_cdecl("tarwin_panic_platform_mask_interrupts") func panicMockMask() {}
-@_cdecl("tarwin_panic_platform_monotonic_now") func panicMockNow() -> UInt64 { 0 }
-@_cdecl("tarwin_panic_platform_relax") func panicMockRelax() {}
-@_cdecl("tarwin_panic_platform_is_online") func panicMockOnline(_ cpu: UInt32) -> Bool { false }
-@_cdecl("tarwin_panic_platform_capture")
-func panicMockCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {
-  panicProbe.noteCapture(context: context)
-}
-@_cdecl("tarwin_panic_platform_extend_watchdog") func panicMockExtend() {}
-@_cdecl("tarwin_panic_platform_publish")
-func panicMockPublish(_ bytes: UnsafePointer<UInt8>, _ count: Int) {
-  panicProbe.publish(Array(UnsafeBufferPointer(start: bytes, count: count)))
-}
-@_cdecl("tarwin_panic_platform_request_stop") func panicMockRequestStop(_ cpu: UInt32) {}
-@_cdecl("tarwin_panic_platform_force_stop") func panicMockForceStop(_ cpu: UInt32) {}
-@_cdecl("tarwin_panic_platform_write_record")
-func panicMockWriteRecord(_ bytes: UnsafePointer<UInt8>, _ count: Int) -> UInt8 { 1 }
-@_cdecl("tarwin_panic_platform_write_kernel_dump") func panicMockDump() -> Bool { false }
-@_cdecl("tarwin_panic_platform_reset") func panicMockReset() { panicProbe.noteReset() }
-@_cdecl("tarwin_panic_platform_halt") func panicMockHalt() {
-  panicProbe.noteHalted()
-  while true { Thread.sleep(forTimeInterval: 3600) }
-}
 
 final class WatchdogEntryTests: XCTestCase {
   private var storage: UnsafeMutableRawBufferPointer?
@@ -165,7 +114,7 @@ final class WatchdogEntryTests: XCTestCase {
   override func setUp() {
     super.setUp()
     watchdogWorld = WatchdogWorld()
-    panicProbe = PanicProbe()
+    world = World(cpus: 1, installed: false)
     watchdogInstallation = nil
     panicInstallation = nil
     earlyPanic.storeRelease(0)
@@ -180,6 +129,8 @@ final class WatchdogEntryTests: XCTestCase {
     panicStorage?.deallocate()
     panicStorage = nil
     watchdogWorld = nil
+    world?.finish()
+    world = nil
     super.tearDown()
   }
 
@@ -197,6 +148,8 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertEqual(serviceEntry(0, 0), 0)
     XCTAssertEqual(nextServiceTimeEntry(), .max)
     XCTAssertFalse(extendEntry())
+    XCTAssertEqual(takeResetIndicationEntry(), 2)
+    XCTAssertEqual(watchdogWorld.resetIndicationReads, 0)
     timerInterruptEntry(0, 1_000, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
   }
@@ -337,6 +290,32 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertTrue(hardwarePresentEntry())
   }
 
+  func testResetIndicationComesFromHardwareEvenWhenItCannotCountThePolicy() {
+    watchdogWorld.maximum = 999
+    watchdogWorld.resetIndication = 1
+    XCTAssertTrue(install())
+    XCTAssertFalse(hardwarePresentEntry())
+    XCTAssertEqual(takeResetIndicationEntry(), 1)
+    XCTAssertEqual(watchdogWorld.resetIndicationReads, 1)
+  }
+
+  func testResetIndicationIsUnknownWithoutHardwareAndInvalidAnswersAreNotTrusted() {
+    watchdogWorld.resetIndication = 1
+    watchdogWorld.maximum = 0
+    XCTAssertTrue(install())
+    XCTAssertEqual(takeResetIndicationEntry(), 2)
+    XCTAssertEqual(watchdogWorld.resetIndicationReads, 0)
+
+    watchdogInstallation = nil
+    storage?.deallocate()
+    storage = nil
+    watchdogWorld = WatchdogWorld()
+    watchdogWorld.resetIndication = 3
+    XCTAssertTrue(install())
+    XCTAssertEqual(takeResetIndicationEntry(), 2)
+    XCTAssertEqual(watchdogWorld.resetIndicationReads, 1)
+  }
+
   func testAReleaseLockupPanicsThroughThePanicEntry() {
     XCTAssertTrue(install(cpus: 1, image: .release))
     let bytes = panicEntryBytesRequired(cpuCount: 1, registerCapacity: 16, frameCapacity: 4)!
@@ -352,13 +331,12 @@ final class WatchdogEntryTests: XCTestCase {
       timerInterruptEntry(0, 100, interruptContext())
     }
     let deadline = Date().addingTimeInterval(10)
-    while Date() < deadline, !panicProbe.snapshot().halted {
+    while Date() < deadline, world.halted.isEmpty {
       Thread.sleep(forTimeInterval: 0.001)
     }
-    let outcome = panicProbe.snapshot()
-    XCTAssertTrue(outcome.halted)
-    XCTAssertTrue(outcome.reset)
-    guard let published = outcome.published.first,
+    XCTAssertFalse(world.halted.isEmpty)
+    XCTAssertTrue(world.journal.contains("reset"))
+    guard let published = world.published.first,
       let decoded = PanicCauseEncoding.decode(byteCount: published.count, { published[$0] })
     else {
       XCTFail("the panic did not publish a decodable cause")
@@ -367,7 +345,7 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertEqual(decoded.cause.code, .lockupDetected)
     XCTAssertEqual(decoded.cause.reason, .softLockup)
     XCTAssertEqual(decoded.cause.cpu, 0)
-    XCTAssertEqual(outcome.contextBits, UInt(bitPattern: interruptContext()))
+    XCTAssertEqual(world.captureContexts[0], UInt(bitPattern: interruptContext()))
   }
 
   /// The scheduler's call is a fixed-cost heartbeat, even when every CPU of

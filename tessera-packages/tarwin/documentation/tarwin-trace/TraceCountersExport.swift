@@ -5,7 +5,7 @@ import DocKit
 enum TraceCountersExport {
   static let content: [DocNode] = DocContentBuilder.build {
     DocText(#"""
-    Performance evidence in Tarwin is not a sideband profilers' registry. A `PerformanceSession` owns explicit counter selections across explicitly named CPUs, samples are architecture-defined evidence, and export is a typed fan-in of kernel and user evidence. The implementation separates machine access from semantic decisions so tests can prove exact behavior without pretending to be a PMU.
+    Performance evidence in Tarwin is not a sideband profilers' registry. A `PerformanceSession` owns explicit counter selections across explicitly named CPUs, samples are architecture-defined evidence, and export is a typed fan-in of kernel, user and performance-sample evidence. The implementation separates machine access from semantic decisions so tests can prove exact behavior without pretending to be a PMU.
     """#)
 
     DocText("Sessions and CPUs").docHeading(1).tocID("sessions-and-cpus")
@@ -27,11 +27,11 @@ enum TraceCountersExport {
     DocText("Perfetto fan-in").docHeading(1).tocID("perfetto-fan-in")
 
     DocText(#"""
-    `PerfettoTraceEvidence` fairly drains a kernel log ring, per-CPU kernel trace rings and attached user trace rings. Fairness is round-robin and total order is by timestamp where evidence permits. Interned strings, track descriptors, counter tracks and slices are emitted as canonical Perfetto TracePacket bytes. Trusted sequence flags and incremental state are explicit, so a consumer can distinguish a complete ordered stream from one with loss.
+    `PerfettoTraceEvidence` fairly drains a kernel log ring, per-CPU kernel trace rings, attached user trace rings and attached performance-sample rings. Fairness is round-robin and total order is by timestamp where evidence permits. Interned strings, track descriptors, counter tracks, sample-session tracks and slices are emitted as canonical Perfetto TracePacket bytes from one allocator. Trusted sequence flags and incremental state are explicit, so a consumer can distinguish a complete ordered stream from one with loss.
     """#)
 
     DocText(#"""
-    Kernel and user rings are not merged by trusting their raw shared memory. User evidence is first copied into stable storage and validated; malformed evidence detaches that ring and emits a loss marker rather than poisoning the whole export. Kernel shared memory is kernel-owned, but consumer tails still move only after output acceptance. Backpressure therefore preserves evidence rather than converting a temporary output stall into silent loss.
+    Kernel, user and sample rings are not merged by trusting their raw shared memory. User evidence is first copied into stable storage and validated; malformed evidence detaches that ring and emits a loss marker rather than poisoning the whole export. Kernel shared memory is kernel-owned, and a sample ring is kernel-backed transport memory, so corrupt sample bytes remain fail-closed input rather than producer misbehavior the exporter may isolate. Consumer tails still move only after output acceptance. Backpressure therefore preserves evidence rather than converting a temporary output stall into silent loss.
     """#)
 
     DocText("Sample transport").docHeading(1).tocID("sample-transport")
@@ -47,7 +47,7 @@ enum TraceCountersExport {
     DocText("Sample export").docHeading(1).tocID("sample-export")
 
     DocText(#"""
-    `PerfettoPerformanceSampleRing` joins that transport to `PerfettoPerformanceSampleSeries`. The series validates the stable snapshot before any output, declares its session track exactly once, and propagates output backpressure into the ring so the shared byte tail does not move before the complete packet is accepted. Timestamps cannot regress on the track, so a transport cannot silently reorder evidence after the fact.
+    `PerfettoPerformanceSampleRing` joins that transport to `PerfettoPerformanceSampleSeries`. The series validates the stable snapshot before any output, declares its session track exactly once, and propagates output backpressure into the ring so the shared byte tail does not move before the complete packet is accepted. Timestamps cannot regress on the track, so a transport cannot silently reorder evidence after the fact. `PerfettoTraceEvidence` attaches these rings through fixed tokenized sample slots beside user slots; detachment retires a generation and track permanently, and the dense active-source list keeps empty reserved capacity out of every export step.
     """#)
 
     DocText(#"""

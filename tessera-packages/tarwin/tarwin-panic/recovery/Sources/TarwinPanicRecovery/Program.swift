@@ -31,9 +31,19 @@ public protocol RecoveryMachine {
   /// The secure element and the user-data volume.
   var element: Element { get set }
   var diagnostics: Diagnostics { get set }
+  /// Whether the hardware watchdog says the previous boot ended in its
+  /// reset, preserved by the boot composition for recovery. Nil means no
+  /// dependable indication exists; it must never mean "no reset".
+  var watchdogResetIndication: Bool? { get }
   /// The trains the device carries (`NoCarriedTrains` when it has none); a
   /// slot it has none for is fetched from the host.
   var carried: Carried { get set }
+}
+
+extension RecoveryMachine {
+  /// A composition that has not yet preserved the indication exports the
+  /// fact as unknown rather than as a false negative.
+  public var watchdogResetIndication: Bool? { nil }
 }
 
 /// What one call of `RecoveryProgram.serve` did.
@@ -155,7 +165,8 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     var slots = machine.slots
     let report = unsafe exportDiagnostics(
       session: session, source: &source, sink: &sink, authority: machine.authority,
-      bootSets: &bootSets, slots: &slots, scratch: scratch)
+      bootSets: &bootSets, slots: &slots,
+      watchdogResetIndication: machine.watchdogResetIndication, scratch: scratch)
     machine.diagnostics = source
     machine.bootSets = bootSets
     machine.slots = slots
@@ -263,8 +274,9 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
 
   // MARK: Answers
   //
-  // `statusAnswer`, 56 bytes:
-  //      0  u8   frame revision, 1
+  // `statusAnswer`, 64 bytes:
+  //      0  u8   answer revision, 2 (revision 1 was 56 bytes and carried the
+  //             48-byte slot-state artifact without watchdog evidence)
   //      1  u8   image kind: 0 release, 1 debug
   //      2  u8   the erase step that is due, 0xff when no erase is unfinished
   //      3  u8   bit 0: a recovery of the slots is waiting for its train
@@ -273,7 +285,7 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
   // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private mutating func statusAnswer() -> Int {
     let out = unsafe data.payload
-    unsafe out[0] = 1
+    unsafe out[0] = 2
     unsafe out[1] = session.image.rawValue
     unsafe out[2] = session.pendingEraseStep?.rawValue ?? 0xff
     unsafe out[3] = recovery == DeviceRecovery() ? 0 : 1
@@ -282,6 +294,7 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     var slots = machine.slots
     _ = unsafe writeSlotStateArtifact(
       authority: machine.authority, bootSets: &bootSets, slots: &slots,
+      watchdogResetIndication: machine.watchdogResetIndication,
       into: UnsafeMutableRawBufferPointer(rebasing: out[8..<recoveryStatusAnswerBytes]))
     machine.bootSets = bootSets
     machine.slots = slots

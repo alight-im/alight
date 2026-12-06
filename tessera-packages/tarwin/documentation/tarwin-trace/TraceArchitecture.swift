@@ -22,7 +22,7 @@ enum TraceArchitecture {
     DocText("Evidence and backpressure").docHeading(1).tocID("evidence-and-backpressure")
 
     DocText(#"""
-    A record is consumed only after the complete output derived from it has been accepted. This rule applies to the kernel log ring, per-CPU kernel trace rings and per-thread user rings. If a Perfetto sink applies backpressure, the shared consumer tail does not move; a later retry revalidates the same stable snapshot. Conversely, once a packet is accepted the tail moves exactly once. This is what makes export replay-free without making the producer trust writable service memory.
+    A record is consumed only after the complete output derived from it has been accepted. This rule applies to the kernel log ring, per-CPU kernel trace rings, per-thread user rings and per-session performance-sample byte rings. If a Perfetto sink applies backpressure, the shared consumer tail does not move; a later retry revalidates the same stable snapshot. Conversely, once a packet is accepted the tail moves exactly once. This is what makes export replay-free without making the producer trust writable service memory. Kernel log control input follows the same boundary: canonical TKLL bytes are copied out of sender-writable memory before validation and installation.
     """#)
 
     DocText(#"""

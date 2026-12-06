@@ -203,8 +203,11 @@ private func migrationDirectionKeys(
   direction: MigrationAuthenticationDirection
 ) -> MigrationDirectionKeys? {
   let derived = secret.withBytes { bytes in
-    MigrationHKDF.derive(
-      inputKeyMaterial: bytes, salt: nil,
+    // The provisioned transport secret is already a pseudorandom HKDF key for
+    // this exact migration attempt. Per-direction and per-connection keys are
+    // expansions of it; extracting again would add no identity evidence.
+    MigrationHKDF.expand(
+      pseudoRandomKey: bytes,
       info: migrationDirectionInfo(epoch: epoch, connection: connection, direction: direction),
       length: 64)
   }
@@ -344,13 +347,11 @@ private struct MigrationConfidentialSender {
   let connection: UInt64
   private(set) var nextSequence: UInt64 = 1
 
-  mutating func protect(
-    _ plaintext: [UInt8]
+  private func makeFrame(
+    _ plaintext: [UInt8], sequence: UInt64
   ) -> Result<[UInt8], MigrationConfidentialTransportError> {
     guard !plaintext.isEmpty, plaintext.count <= MigrationConfidentialTransportLimit.plaintextBytes
     else { return .failure(.plaintextTooLarge) }
-    guard nextSequence != .max else { return .failure(.exhausted) }
-    let sequence = nextSequence
     let header = migrationTransportHeader(
       direction: direction, epoch: epoch, connection: connection,
       sequence: sequence, plaintextBytes: plaintext.count)
@@ -358,8 +359,37 @@ private struct MigrationConfidentialSender {
     guard let ciphertext = MigrationChaCha20.xor(plaintext, key: keys.encryption, nonce: nonce)
     else { return .failure(.malformed) }
     let tag = migrationTransportTag(key: keys.authentication, header: header, ciphertext: ciphertext)
-    nextSequence += 1
     return .success(header + ciphertext + tag)
+  }
+
+  mutating func protect(
+    _ plaintext: [UInt8]
+  ) -> Result<[UInt8], MigrationConfidentialTransportError> {
+    guard nextSequence != .max else { return .failure(.exhausted) }
+    switch makeFrame(plaintext, sequence: nextSequence) {
+    case .failure(let error): return .failure(error)
+    case .success(let frame):
+      nextSequence += 1
+      return .success(frame)
+    }
+  }
+
+  /// Protect a record only when the byte-stream consumer accepts the whole
+  /// frame. False acceptance is definite pre-send backpressure: the transport
+  /// sequence is not consumed, so a later retry cannot invent a gap the
+  /// receiver must refuse. True acceptance publishes the frame and consumes
+  /// exactly one sequence.
+  mutating func protectWhenAccepted(
+    _ plaintext: [UInt8], accept: ([UInt8]) -> Bool
+  ) -> Result<Bool, MigrationConfidentialTransportError> {
+    guard nextSequence != .max else { return .failure(.exhausted) }
+    switch makeFrame(plaintext, sequence: nextSequence) {
+    case .failure(let error): return .failure(error)
+    case .success(let frame):
+      guard accept(frame) else { return .success(false) }
+      nextSequence += 1
+      return .success(true)
+    }
   }
 }
 
@@ -418,6 +448,16 @@ public struct MigrationConfidentialPeer: Sendable {
     _ plaintext: [UInt8]
   ) -> Result<[UInt8], MigrationConfidentialTransportError> {
     sender.protect(plaintext)
+  }
+
+  /// Offer one protected record to a byte-stream consumer. The sequence
+  /// advances only when `accept` returns true, which makes this the correct
+  /// primitive underneath migration emission's definite pre-effect
+  /// backpressure contract.
+  public mutating func protectWhenAccepted(
+    _ plaintext: [UInt8], accept: ([UInt8]) -> Bool
+  ) -> Result<Bool, MigrationConfidentialTransportError> {
+    sender.protectWhenAccepted(plaintext, accept: accept)
   }
 
   private mutating func reject(

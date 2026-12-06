@@ -593,6 +593,18 @@ A plane cannot be built while a hot-plug is being reconciled, and
 plane and new controllers then, and admit no transition on a stale one.
 `node(of:)` finds a device's node in one probe run.
 
+`deviceTreePowerDomains` and `deviceTreeClocks` in `TarwinPowerFirmware` are
+the boot-time readers for the firmware half of those extra dependencies. They
+validate provider phandles and specifier widths, preserve variable-length
+clock/domain specifiers by immutable-tree offset, decode the consumer's names
+as positions and report providers and references in caller-pinned fixed
+storage. `deviceTreeFirmwareLinkDependencies` heapsorts and compacts those
+references into unique consumer-to-provider ordering facts by firmware-node
+identity. A board composition maps those node identities to DeviceKit registry
+identifiers and supplies the resulting `DevicePowerDependency` list; the
+decoder deliberately does not invent that registry mapping or treat a clock
+index as a power edge of its own.
+
 `DeviceSleepDriver` asks the manager to suspend or resume one node and waits
 for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and
 `resumeDevice` to `suspend(node:reason:link:)` and `resume(node:reason:link:)`;

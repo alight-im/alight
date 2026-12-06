@@ -50,11 +50,15 @@ enum TVMMMigrationSecurity {
         DocText("Endpoint composition").docHeading(1).tocID("endpoint-composition")
 
         DocText(#"""
-        The monitor-facing composition is a confidential endpoint rather than a pair of loosely coupled objects. Source data-plane emission methods are the migration session's own precopy, dirty-pass and stop-and-copy operations, but every byte array their callbacks receive is already a TVMS ciphertext frame. Inbound ciphertext is authenticated and exactly ordered before any plaintext reaches the migration endpoint; only then does TVMA authentication and memory, stopped-state or control interpretation run. This ordering means a network peer cannot choose even the shape of the migration parser input.
+        The monitor-facing composition is a confidential endpoint rather than a pair of loosely coupled objects. Source data-plane emission methods are the migration session's own precopy, dirty-pass and stop-and-copy operations, but every byte array their callbacks receive is already a TVMS ciphertext frame. Inbound ciphertext is authenticated and exactly ordered before any plaintext reaches the migration endpoint; only then does TVMA authentication and memory, stopped-state or control interpretation run. This ordering means a network peer cannot choose even the shape of the migration parser input. The boundary is enforced in both directions: a confidential plaintext record that splits one migration envelope, concatenates two or carries trailing bytes fails before any of it reaches migration state. Once migration plaintext itself fails, later ciphertext on that connection is poisoned too: recovery is a replacement connection, never selective continuation after an ambiguous ownership or state position.
         """#)
 
         DocText(#"""
-        Control output is an atomic triple of decision record, plaintext TVMA envelope and ciphertext. Constructing the triple inside the composition prevents a monitor from committing one ownership decision locally while sending another on the wire. Replacement connections preserve migration positions inside the session, expand fresh directional keys and discard only incomplete bytes that never became a migration fact. The identical uncertain commit can therefore be retransmitted under fresh connection keys without becoming a second ownership decision.
+        Control output is an atomic triple of decision record, plaintext TVMA envelope and ciphertext. Constructing the triple inside the composition prevents a monitor from committing one ownership decision locally while sending another on the wire. Taking the ciphertext consumes the connection sequence, so a monitor either appends it whole and in order or abandons that connection; migration uncertainty is recovered on the replacement connection rather than by quietly dropping one ciphertext. Replacement connections preserve migration positions inside the session, expand fresh directional keys and discard only incomplete bytes that never became a migration fact. The identical uncertain commit can therefore be retransmitted under fresh connection keys without becoming a second ownership decision.
+        """#)
+
+        DocText(#"""
+        Host byte streams do not always accept one write atomically, while migration backpressure must be exact. `MigrationConfidentialOutputQueue` is the adapter boundary: a complete ciphertext frame is copied into fixed monitor memory before acceptance or refused before any byte of it is accepted, and the queue then tolerates arbitrary partial network writes. Backpressure therefore consumes neither a migration frame position nor a confidential-transport sequence. On replacement the queue drops only ciphertext whose network delivery was uncertain; it never becomes a second migration retransmission store, because endpoint positions are the sole semantic retransmission evidence.
         """#)
 
         DocText("Boundaries").docHeading(1).tocID("boundaries")
@@ -64,7 +68,7 @@ enum TVMMMigrationSecurity {
         """#)
 
         DocText(#"""
-        Tests pin the implementation at three levels. RFC vectors prove the HKDF and ChaCha20 primitives against external references. Behavioral tests prove transcript binding, duplicate refusal, tamper rejection, replay and reordering detection, reflection refusal, fragmented reassembly, replacement-connection key separation and end-to-end carriage of an authenticated migration envelope. They are protocol evidence, not yet evidence of a production Tessera Cloud Services network handshake.
+        Tests pin the implementation at three levels. RFC vectors prove the HKDF and ChaCha20 primitives against external references. Behavioral tests prove transcript binding, duplicate refusal, tamper rejection, replay and reordering detection, reflection refusal, fragmented reassembly, replacement-connection key separation, atomic output backpressure across partial network writes and end-to-end carriage of an authenticated migration envelope. They are protocol evidence, not yet evidence of a production Tessera Cloud Services network handshake.
         """#)
     }
 }

@@ -126,9 +126,10 @@ public func ivrsCoversAllDevices<I: ByteSource, M: ByteSource>(ivrs: I, mcfg: M)
 }
 
 /// Arm IORT: there is at least one device node; every named component maps
-/// its stream to an SMMU; every PCI root complex maps the whole requester-ID
-/// space, contiguously from zero, to SMMUs. A mapping that goes straight to
-/// an ITS group bypasses translation and makes the answer no.
+/// its stream to an SMMUv3; every PCI root complex maps the whole requester-ID
+/// space, contiguously from zero, to SMMUv3 nodes. SMMUv1/v2 nodes are not
+/// evidence because section 5.2 mandates SMMUv3. A mapping that goes straight
+/// to an ITS group bypasses translation and makes the answer no.
 public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
   guard let length = acpiTable(iort, signature: 0x5452_4f49, minimum: 48) else { return false }
   let count = little(iort, at: 36, bytes: 4)
@@ -136,8 +137,10 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
   guard at >= 48 else { return false }
   func isSMMU(_ offset: UInt64) -> Bool {
     guard offset >= 48, offset < length, length - offset >= 16 else { return false }
-    let type = iort.byteAt(offset)
-    return type == 3 || type == 4
+    // IORT node type 3 is SMMUv1/v2. Section 5.2 makes SMMUv3 the only
+    // admissible Arm system MMU, so those nodes are never translation
+    // evidence even when their mappings cover every requester.
+    iort.byteAt(offset) == 4
   }
   var devices = 0
   for _ in 0..<count {

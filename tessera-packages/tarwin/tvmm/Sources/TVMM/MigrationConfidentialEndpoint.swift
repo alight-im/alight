@@ -21,12 +21,20 @@ public enum MigrationConfidentialEndpointError: Error, Equatable, Sendable {
   /// framing, migration authentication, stream position or ownership phase
   /// rejected it.
   case endpoint(MigrationEndpointError)
+  /// An earlier endpoint failure already made this connection's input
+  /// ambiguous. Recovery uses a replacement connection; later ciphertext on
+  /// the failed one is never interpreted.
+  case inputPoisoned
 }
 
 /// One control record, the TVMA envelope that authenticates it and the
 /// confidential-transport bytes actually placed on the network. The three
 /// values are constructed together so a monitor cannot accidentally emit one
-/// ownership decision under the ciphertext of another.
+/// ownership decision under the ciphertext of another. Returning the
+/// ciphertext consumes one confidential-stream sequence: the caller must
+/// either append it whole and in order to that stream or abandon the
+/// connection. Dropping it and continuing would be a local sequence gap, not
+/// migration backpressure.
 public struct MigrationConfidentialControlEnvelope: Equatable, Sendable {
   public let record: MigrationControlRecord
   public let plaintext: [UInt8]
@@ -49,6 +57,7 @@ public struct MigrationConfidentialControlEnvelope: Equatable, Sendable {
 public struct MigrationConfidentialSourceEndpoint: Sendable {
   public private(set) var endpoint: MigrationSourceEndpoint
   public private(set) var transport: MigrationConfidentialPeer
+  private var endpointInputFailed = false
 
   /// Compose an already constructed migration endpoint and transport peer.
   /// The peer must be the source role for the same epoch as the migration
@@ -84,7 +93,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   }
 
   public var bufferedInputBytes: Int { transport.bufferedInputBytes + endpoint.bufferedInputBytes }
-  public var inputIsFailed: Bool { transport.inputIsFailed }
+  public var inputIsFailed: Bool { transport.inputIsFailed || endpointInputFailed }
 
   private mutating func protectControl(
     _ envelope: MigrationControlEnvelope?
@@ -111,8 +120,8 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   ) -> Bool {
     var transport = self.transport
     let completed = endpoint.beginPrecopy(read: read, cancellation: cancellation) { frame, plaintext in
-      switch transport.protect(plaintext) {
-      case .success(let ciphertext): return emit(frame, ciphertext)
+      switch transport.protectWhenAccepted(plaintext, accept: { emit(frame, $0) }) {
+      case .success(let accepted): return accepted
       case .failure: return false
       }
     }
@@ -132,8 +141,8 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     let completed = endpoint.precopyPass(
       words: words, read: read, cancellation: cancellation
     ) { frame, plaintext in
-      switch transport.protect(plaintext) {
-      case .success(let ciphertext): return emit(frame, ciphertext)
+      switch transport.protectWhenAccepted(plaintext, accept: { emit(frame, $0) }) {
+      case .success(let accepted): return accepted
       case .failure: return false
       }
     }
@@ -168,14 +177,14 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
       readMemory: readMemory, cpuState: cpuState, deviceState: deviceState,
       cancellation: cancellation,
       emitMemory: { frame, plaintext in
-        switch transport.protect(plaintext) {
-        case .success(let ciphertext): return emitMemory(frame, ciphertext)
+        switch transport.protectWhenAccepted(plaintext, accept: { emitMemory(frame, $0) }) {
+        case .success(let accepted): return accepted
         case .failure: return false
         }
       },
       emitState: { frame, plaintext in
-        switch transport.protect(plaintext) {
-        case .success(let ciphertext): return emitState(frame, ciphertext)
+        switch transport.protectWhenAccepted(plaintext, accept: { emitState(frame, $0) }) {
+        case .success(let accepted): return accepted
         case .failure: return false
         }
       })
@@ -192,6 +201,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   public mutating func acceptDestinationBytes(
     _ ciphertext: [UInt8]
   ) -> Result<Int, MigrationConfidentialEndpointError> {
+    guard !endpointInputFailed else { return .failure(.inputPoisoned) }
     let messages: [MigrationConfidentialMessage]
     switch transport.acceptInput(ciphertext) {
     case .failure(let error): return .failure(.transport(error))
@@ -200,9 +210,14 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
 
     var accepted = 0
     for message in messages {
-      switch endpoint.acceptDestinationBytes(message.plaintext) {
-      case .failure(let error): return .failure(.endpoint(error))
-      case .success(let count): accepted += count
+      // A TVMS plaintext record is exactly one migration envelope. The
+      // endpoint's record-boundary input validates that shape before any of
+      // it can become migration evidence.
+      switch endpoint.acceptDestinationEnvelope(message.plaintext) {
+      case .failure(let error):
+        endpointInputFailed = true
+        return .failure(.endpoint(error))
+      case .success: accepted += 1
       }
     }
     return .success(accepted)
@@ -212,12 +227,15 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   /// transport truncation before the migration endpoint is asked whether its
   /// plaintext assembly is clean.
   public mutating func finishInput() -> Result<Void, MigrationConfidentialEndpointError> {
+    guard !endpointInputFailed else { return .failure(.inputPoisoned) }
     switch transport.finishInput() {
     case .failure(let error): return .failure(.transport(error))
     case .success: break
     }
     switch endpoint.finishInput() {
-    case .failure(let error): return .failure(.endpoint(error))
+    case .failure(let error):
+      endpointInputFailed = true
+      return .failure(.endpoint(error))
     case .success: return .success(())
     }
   }
@@ -259,6 +277,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     guard let peer = transport.replacementConnection(transport: secret) else { return nil }
     replacement.transport = peer
     replacement.endpoint.reconnectInput()
+    replacement.endpointInputFailed = false
     return replacement
   }
 }
@@ -271,6 +290,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
 public struct MigrationConfidentialDestinationEndpoint: Sendable {
   public private(set) var endpoint: MigrationDestinationEndpoint
   public private(set) var transport: MigrationConfidentialPeer
+  private var endpointInputFailed = false
 
   public init?(endpoint: MigrationDestinationEndpoint, transport: MigrationConfidentialPeer) {
     guard endpoint.session.control.epoch == transport.epoch else { return nil }
@@ -298,7 +318,7 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
   }
 
   public var bufferedInputBytes: Int { transport.bufferedInputBytes + endpoint.bufferedInputBytes }
-  public var inputIsFailed: Bool { transport.inputIsFailed }
+  public var inputIsFailed: Bool { transport.inputIsFailed || endpointInputFailed }
 
   private mutating func protectControl(
     _ envelope: MigrationControlEnvelope?
@@ -324,6 +344,7 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
     write: (UInt64, [UInt8]) -> Bool,
     apply: (MigrationStateFrameContent) -> Bool
   ) -> Result<Int, MigrationConfidentialEndpointError> {
+    guard !endpointInputFailed else { return .failure(.inputPoisoned) }
     let messages: [MigrationConfidentialMessage]
     switch transport.acceptInput(ciphertext) {
     case .failure(let error): return .failure(.transport(error))
@@ -332,9 +353,16 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
 
     var accepted = 0
     for message in messages {
-      switch endpoint.acceptSourceBytes(message.plaintext, write: write, apply: apply) {
-      case .failure(let error): return .failure(.endpoint(error))
-      case .success(let count): accepted += count
+      // Memory, stopped-state and control envelopes may share one
+      // confidential connection, but each protected plaintext remains exactly
+      // one complete envelope.
+      switch endpoint.acceptSourceEnvelope(
+        message.plaintext, write: write, apply: apply)
+      {
+      case .failure(let error):
+        endpointInputFailed = true
+        return .failure(.endpoint(error))
+      case .success: accepted += 1
       }
     }
     return .success(accepted)
@@ -343,12 +371,15 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
   /// Finish the incoming confidential stream without silently discarding a
   /// partial encrypted frame or plaintext migration envelope.
   public mutating func finishInput() -> Result<Void, MigrationConfidentialEndpointError> {
+    guard !endpointInputFailed else { return .failure(.inputPoisoned) }
     switch transport.finishInput() {
     case .failure(let error): return .failure(.transport(error))
     case .success: break
     }
     switch endpoint.finishInput() {
-    case .failure(let error): return .failure(.endpoint(error))
+    case .failure(let error):
+      endpointInputFailed = true
+      return .failure(.endpoint(error))
     case .success: return .success(())
     }
   }
@@ -393,6 +424,7 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
     guard let peer = transport.replacementConnection(transport: secret) else { return nil }
     replacement.transport = peer
     replacement.endpoint.reconnectInput()
+    replacement.endpointInputFailed = false
     return replacement
   }
 }

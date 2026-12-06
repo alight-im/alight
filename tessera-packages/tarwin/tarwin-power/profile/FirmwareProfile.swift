@@ -61,3 +61,36 @@ public func firmwareProfile(
   if case .success(let form) = fixedAcpiMachineForm(tree), form.isMobile { total += 1 }
   return total
 }
+
+// Instantiates the clock and power-domain link decoders and their dependency
+// projection in the same non-allocating Embedded profile.
+public func firmwarePowerLinkProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ providers: UnsafeMutablePointer<DeviceTreeFirmwareProvider>, _ providerCount: Int,
+  _ references: UnsafeMutablePointer<DeviceTreeFirmwareReference>, _ referenceCount: Int,
+  _ dependencies: UnsafeMutablePointer<DeviceTreeFirmwareLinkDependency>,
+  _ scratch: UnsafeMutablePointer<DeviceTreeFirmwareLinkScanFrame>, _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
+  let referenceBuffer = UnsafeMutableBufferPointer(start: references, count: referenceCount)
+  let scratchBuffer = UnsafeMutableBufferPointer(start: scratch, count: depthCount)
+  var total = 0
+  for clocks in [false, true] as InlineArray<2, _> {
+    let read = clocks
+      ? deviceTreeClocks(
+        tree, providers: providerBuffer, references: referenceBuffer,
+        scratchNodes: scratchBuffer)
+      : deviceTreePowerDomains(
+        tree, providers: providerBuffer, references: referenceBuffer,
+        scratchNodes: scratchBuffer)
+    if case .success(let tables) = read {
+      total += tables.providerCount + tables.referenceCount
+      total += deviceTreeFirmwareLinkDependencies(
+        references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
+        providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+        into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
+    }
+  }
+  return total
+}

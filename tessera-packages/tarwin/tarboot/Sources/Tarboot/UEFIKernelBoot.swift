@@ -415,12 +415,13 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     let signature = bootPair.signatureContents
 
     var seed = InlineArray<64, UInt8>(repeating: 0)
-    guard
-      withUnsafeMutableBytes(of: &seed, { seedBytes in
-        firmware.readBootSeed(into: seedBytes, scratch: map)
-          && transferBootEntropy(&info, seed: seedBytes)
-      })
-    else { return .bootSeedUnavailable }
+    let seedTransferred = withUnsafeMutableBytes(of: &seed, { seedBytes in
+      firmware.readBootSeed(into: seedBytes, scratch: map)
+        && transferBootEntropy(&info, seed: seedBytes)
+    })
+    // The immutable TBIB copy is the only copy that may survive composition.
+    for index in 0..<64 { seed[index] = 0 }
+    guard seedTransferred else { return .bootSeedUnavailable }
 
     // Section 6.5 rule 3: the floor is the pinned TPM counter, read here and
     // never supplied by the caller; an unreadable counter is no floor at all.

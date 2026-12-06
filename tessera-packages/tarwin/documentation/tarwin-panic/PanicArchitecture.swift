@@ -33,6 +33,10 @@ enum PanicArchitecture {
         `LockupDetector` watches processor progress rather than service health. It is evidence-oriented: a lockup report carries which processor stopped making progress and what interprocessor evidence was observed. The detector must avoid cascading false positives when every processor is stopped by the same platform event, and must not allocate or block in the reporting path. Production wiring still belongs to the kernel's scheduler and interrupt owners; this package supplies the policy and evidence primitives those owners embed.
         """#)
 
+        DocText(#"""
+        A hardware watchdog reset is deliberately outside the panic record: the machine reset because the kernel could not even complete panic capture. Where the watchdog hardware keeps a reset indication, the linked watchdog entries expose it through `tarwin_watchdog_take_reset_indication` exactly once as yes, no or unknown. Unknown is semantically different from no. The boot composition must preserve a known answer for recovery; losing that distinction would make the one reset with no panic record indistinguishable from an ordinary reboot.
+        """#)
+
         DocText("Boot-chain handoff").docHeading(1).tocID("handoff")
 
         DocText(#"""

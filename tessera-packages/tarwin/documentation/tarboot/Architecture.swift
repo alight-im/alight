@@ -12,7 +12,7 @@ enum TarbootArchitectureGuide {
         DocText("Why there are two entry forms").docHeading(1).tocID("entry-forms")
 
         DocText(#"""
-        The UEFI application starts in firmware boot services. It observes the firmware revision, Secure Boot state, ACPI table inventory, memory map, IOMMU coverage, TPM availability, entropy and boot storage before admission. It uses boot-services allocation while firmware services are live, exits boot services exactly once and then owns the machine memory map it publishes.
+        The UEFI application starts in firmware boot services. It observes the firmware revision, Secure Boot state, ACPI table inventory, memory map, IOMMU coverage, TPM availability, entropy and boot storage before admission. Entropy is observed by command through the machine's TPM rather than inferred from the presence of UEFI's RNG protocol. The application uses boot-services allocation while firmware services are live, exits boot services exactly once and then owns the machine memory map it publishes.
         """#)
 
         DocText(#"""

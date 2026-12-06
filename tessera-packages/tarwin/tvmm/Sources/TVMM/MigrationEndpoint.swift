@@ -102,19 +102,44 @@ public struct MigrationSourceEndpoint: Sendable {
 
     var accepted = 0
     for bytes in envelopes {
-      switch openExactAuthenticatedMigrationControlRecord(
-        key: key, direction: .destinationToSource, bytes: bytes)
-      {
-      case .failure(let error):
-        return .failure(.controlAuthentication(error))
-      case .success(let record):
-        switch session.acceptControl(record) {
-        case .failure(let error): return .failure(.control(error))
-        case .success: accepted += 1
-        }
+      switch acceptAuthenticatedDestinationEnvelope(bytes) {
+      case .failure(let error): return .failure(error)
+      case .success: accepted += 1
       }
     }
     return .success(accepted)
+  }
+
+  private mutating func acceptAuthenticatedDestinationEnvelope(
+    _ bytes: [UInt8]
+  ) -> Result<Void, MigrationEndpointError> {
+    switch openExactAuthenticatedMigrationControlRecord(
+      key: key, direction: .destinationToSource, bytes: bytes)
+    {
+    case .failure(let error): return .failure(.controlAuthentication(error))
+    case .success(let record):
+      switch session.acceptControl(record) {
+      case .failure(let error): return .failure(.control(error))
+      case .success: return .success(())
+      }
+    }
+  }
+
+  /// Accept one control record whose transport already preserves envelope
+  /// boundaries. The whole byte array must be exactly one complete TVMA
+  /// control envelope: a fragment, concatenated envelopes or trailing bytes
+  /// fail before migration control interpretation. This is the input shape of
+  /// a record-preserving confidential transport; `acceptDestinationBytes`
+  /// remains the arbitrary byte-stream shape.
+  public mutating func acceptDestinationEnvelope(
+    _ bytes: [UInt8]
+  ) -> Result<Void, MigrationEndpointError> {
+    switch frameExactMigrationEnvelope(
+      bytes, direction: .destinationToSource, expectedStream: .control)
+    {
+    case .failure(let error): return .failure(.framing(error))
+    case .success(let envelope): return acceptAuthenticatedDestinationEnvelope(envelope.bytes)
+    }
   }
 
   public mutating func beginPrecopy(
@@ -268,32 +293,62 @@ public struct MigrationDestinationEndpoint: Sendable {
 
     var accepted = 0
     for envelope in envelopes {
-      switch envelope.stream {
-      case .memory:
-        switch session.acceptMemoryEnvelope(key: key, bytes: envelope.bytes, write: write) {
-        case .failure(let error): return .failure(.dataTransport(error))
-        case .success: accepted += 1
-        }
-      case .stoppedState:
-        switch session.acceptStateEnvelope(key: key, bytes: envelope.bytes, apply: apply) {
-        case .failure(let error): return .failure(.dataTransport(error))
-        case .success: accepted += 1
-        }
-      case .control:
-        switch openExactAuthenticatedMigrationControlRecord(
-          key: key, direction: .sourceToDestination, bytes: envelope.bytes)
-        {
-        case .failure(let error):
-          return .failure(.controlAuthentication(error))
-        case .success(let record):
-          switch session.acceptControl(record) {
-          case .failure(let error): return .failure(.control(error))
-          case .success: accepted += 1
-          }
-        }
+      switch acceptAuthenticatedSourceEnvelope(envelope, write: write, apply: apply) {
+      case .failure(let error): return .failure(error)
+      case .success: accepted += 1
       }
     }
     return .success(accepted)
+  }
+
+  private mutating func acceptAuthenticatedSourceEnvelope(
+    _ envelope: MigrationAuthenticatedFramedEnvelope,
+    write: (UInt64, [UInt8]) -> Bool,
+    apply: (MigrationStateFrameContent) -> Bool
+  ) -> Result<Void, MigrationEndpointError> {
+    switch envelope.stream {
+    case .memory:
+      switch session.acceptMemoryEnvelope(key: key, bytes: envelope.bytes, write: write) {
+      case .failure(let error): return .failure(.dataTransport(error))
+      case .success: return .success(())
+      }
+    case .stoppedState:
+      switch session.acceptStateEnvelope(key: key, bytes: envelope.bytes, apply: apply) {
+      case .failure(let error): return .failure(.dataTransport(error))
+      case .success: return .success(())
+      }
+    case .control:
+      switch openExactAuthenticatedMigrationControlRecord(
+        key: key, direction: .sourceToDestination, bytes: envelope.bytes)
+      {
+      case .failure(let error): return .failure(.controlAuthentication(error))
+      case .success(let record):
+        switch session.acceptControl(record) {
+        case .failure(let error): return .failure(.control(error))
+        case .success: return .success(())
+        }
+      }
+    }
+  }
+
+  /// Accept one source→destination migration envelope whose transport already
+  /// preserves record boundaries. The byte array must be exactly one complete
+  /// memory, stopped-state or control envelope. Boundary violations are
+  /// refused before authentication or migration interpretation, which makes
+  /// this the correct input method underneath TVMS plaintext records rather
+  /// than splitting them through the arbitrary byte-stream assembler.
+  public mutating func acceptSourceEnvelope(
+    _ bytes: [UInt8],
+    write: (UInt64, [UInt8]) -> Bool,
+    apply: (MigrationStateFrameContent) -> Bool
+  ) -> Result<Void, MigrationEndpointError> {
+    switch frameExactMigrationEnvelope(
+      bytes, direction: .sourceToDestination, expectedStream: nil)
+    {
+    case .failure(let error): return .failure(.framing(error))
+    case .success(let envelope):
+      return acceptAuthenticatedSourceEnvelope(envelope, write: write, apply: apply)
+    }
   }
 
   private func emission(_ record: MigrationControlRecord?) -> MigrationControlEnvelope? {

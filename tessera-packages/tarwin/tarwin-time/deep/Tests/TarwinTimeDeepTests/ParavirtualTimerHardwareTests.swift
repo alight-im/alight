@@ -32,13 +32,13 @@ private func makeScalingRecord(
 }
 
 private final class FakeParavirtualPort: DeepParavirtualX64Port {
-  let clockRecord: UnsafeRawPointer
+  let clockLane: X64ParavirtualClockLane
   let hypervisor: ParavirtualHypervisor
   var rawCounter: UInt64
   private(set) var barriers = 0
 
   init(record: UnsafeRawPointer, hypervisor: ParavirtualHypervisor, rawCounter: UInt64) {
-    self.clockRecord = record
+    self.clockLane = unsafe X64ParavirtualClockLane(cpu: 0, cpuCount: 1, record: record)!
     self.hypervisor = hypervisor
     self.rawCounter = rawCounter
   }
@@ -155,11 +155,11 @@ final class ParavirtualTimerHardwareTests: XCTestCase {
       anchor: 1_000, systemTime: 5_000, multiplier: 0xaaaa_aaab, shift: 0)
     defer { record.deallocate() }
     var adapter = try XCTUnwrap(makeAdapter(record: record, rawCounter: 1_000))
-    let snapshot = try XCTUnwrap(
-      unsafe ParavirtualCounterSnapshot.read(
-        clockRecord: UnsafeRawPointer(record), hypervisor: paravirtualFeatures,
-        counter: { 1_000 }, barrier: {}))
-    let bootstrap = try XCTUnwrap(ParavirtualSystemClockBootstrap(snapshot: snapshot))
+    let lane = try XCTUnwrap(
+      unsafe X64ParavirtualClockLane(cpu: 0, cpuCount: 1, record: UnsafeRawPointer(record)))
+    let bootstrap = try XCTUnwrap(
+      ParavirtualSystemClockBootstrap(
+        lane: lane, hypervisor: paravirtualFeatures, counter: { 1_000 }, barrier: {}))
 
     var slots = Array(repeating: DeepDeadlineSlot(), count: 2)
     try slots.withUnsafeMutableBufferPointer { storage in
@@ -177,8 +177,7 @@ final class ParavirtualTimerHardwareTests: XCTestCase {
       XCTAssertEqual(update, .armed(counter: expectedSynthetic, changed: true, uncertain: false))
       XCTAssertEqual(cpu.programmed, expectedSynthetic)
 
-      let sample = try XCTUnwrap(
-        unsafe ParavirtualClock.read(UnsafeRawPointer(record), barrier: {}))
+      let sample = bootstrap.snapshot.scale
       let targetSystemTime = bootstrap.snapshot.systemTime + 100
       XCTAssertEqual(
         adapter.architectural.programmed,

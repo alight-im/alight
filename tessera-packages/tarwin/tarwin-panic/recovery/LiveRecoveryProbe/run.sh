@@ -148,6 +148,12 @@ for arch in "$@"; do
   ask 0 export "$dir/exported"
   cmp "$dir/exported/panic-record" "$dir/panic-record.expected"
   [ -s "$dir/exported/recovery-log" ]
+  # The seeded boot evidence reached the exported slot state as a
+  # revision-2 artifact with a positive watchdog-reset indication.
+  [ "$(od -An -tu1 -j4 -N1 "$dir/exported/slot-state" | tr -d " ")" = 2 ]
+  flags=$(od -An -tu1 -j5 -N1 "$dir/exported/slot-state" | tr -d " ")
+  [ $((flags & 8)) -eq 8 ]
+  [ "$(od -An -tu1 -j48 -N1 "$dir/exported/slot-state" | tr -d " ")" = 1 ]
   echo "$arch: the panic record and the recovery log were exported over the serial line"
 
   # Slot B has a damaged file: without its train it cannot be recovered.
