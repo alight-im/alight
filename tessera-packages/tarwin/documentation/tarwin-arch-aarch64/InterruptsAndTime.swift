@@ -76,6 +76,40 @@ enum TarwinAarch64InterruptsTimeGuide {
         PMU-based hard-lockup and instruction-meter surfaces expose counter selection, event typing, overflow state and bounded control sequences. They do not infer causality. A hard-lockup source is evidence that a CPU failed to make progress under a policy chosen elsewhere; instruction-meter evidence is accounting input, not a completed scheduler charge.
         """#)
 
+        DocText("General performance counters").docHeading(1).tocID("performance-counters")
+
+        DocText(#"""
+        General PMU sessions are fixed-width architecture evidence rather than an assumed Linux-style perf implementation. PMCEID0 and PMCEID1 expose the architectural common events the part really implements; implementation-defined event numbers are admitted only behind nonzero CPU-model evidence supplied by the composition that owns that table. Counter allocation is a bounded bitmap, never a scan over sessions, and high counters are reserved for watchdog or native-probe owners by policy rather than overwritten by a later allocation.
+
+        PMEVTYPER privilege filtering is explicit. User sessions exclude EL1 and admit host EL0; kernel sessions exclude EL1 and EL0 while setting NSH for Tarwin's non-secure EL2 kernel; system sessions combine those host scopes without silently charging guest time. Counting sessions widen wrapping 32-bit evidence in software. Sampling sessions load the negated period, enable the exact counter interrupt bit and require overflow bit, counter enable, interrupt enable and event-type ownership before consuming a shared PMU interrupt. A restart verifies the reload and enable evidence, and a failed read never invents continuity for the missing interval.
+        """#)
+
+        DocText("Call-chain capture").docHeading(1).tocID("call-chain-capture")
+
+        DocText(#"""
+        Sampling evidence includes a bounded AArch64 frame-pointer chain. Element zero is the interrupted program counter; later entries are link values in caller order. The walker validates the ABI shape before trusting it: frame records are sixteen-byte aligned and wholly inside the sampled stack window, caller frame pointers move upward because the stack grows down, a zero initial frame pointer is the complete ABI root, and a zero link value or non-monotonic pointer is corruption evidence rather than another frame. Memory itself is supplied through a safe composition primitive, so capture in interrupt context never faults and never follows a stale or attacker-controlled frame pointer outside the sampled stack.
+
+        Capture is fixed-depth evidence, not a best-effort infinite walk. A depth limit preserves every proven frame and says so explicitly; unreadable, invalid or cyclic chains retain partial caller evidence with a distinct termination reason. This is the architectural input that a PerformanceSession serializes beside its counter identity and sample ordinal. Guarded-control-stack corroboration remains a separate machine-dependent composition boundary because ordinary loads do not have a universal non-invasive contract for GCS memory.
+        """#)
+
+        DocText("Statistical profiling").docHeading(1).tocID("statistical-profiling")
+
+        DocText(#"""
+        Arm SPE is the statistical-profiling extension used when the machine proves it. Discovery is exact hardware evidence: ID_AA64DFR0_EL1.PMSVer admits only the architectural versions whose contract the port implements, PMBIDR.P refuses a buffer owned by a higher exception level, alignment and maximum-record encodings are bounded, unknown counter or interval encodings fail closed, and PMSEVFR support is measured only after profiling and the buffer are quiesced. The implementation never assumes that an unknown future encoding is merely a larger version of the one it knows.
+        """#)
+
+        DocText(#"""
+        Tarwin's host execution regime makes PMSCR_EL2 the control boundary. E2SPE profiles the non-secure EL2 kernel and E0HSPE profiles host EL0 user work; PMSCR_EL1 is guest-control evidence, not a synonym for Tarwin's kernel and user boundary. Session scope is therefore explicit as user, kernel or system. Guest attribution and the entitlement decision that permits kernel, physical-address or machine-wide collection remain composition responsibilities rather than hidden architecture defaults.
+        """#)
+
+        DocText(#"""
+        A sample interval is represented in operations and encoded once into PMSIRR's architectural field. Type, event, inverse-event, inverse-data-source and latency filters are admitted only when PMSIDR says they exist, and event bits are checked against the measured implementation mask. Random interval perturbation requires exact-random evidence and discard-on-full requires SPEv1p2. Unsupported configuration is refused before a register write exists; no profile is silently degraded into a different measurement.
+        """#)
+
+        DocText(#"""
+        Profiling buffers are pinned contiguous virtual memory with a base aligned to the implementation's write alignment and an end exactly representable in PMBLIMITR. The architecture surface programs the buffer before enabling record generation, verifies every ownership-significant readback, stops generation before draining, and treats impossible pointer evidence as corruption rather than as a byte count. Interrupt service decodes PMBSR without clearing it: loss, collision, buffer-full, translation-fault and malformed event evidence remain intact until the performance-session owner has consumed the bytes. Rearming makes the pointer and limit sane first, clears the syndrome second and only then re-enables profiling. This ordering is the difference between exact sampling evidence and records written over memory their consumer has not finished reading.
+        """#)
+
         DocText("Scale discipline").docHeading(1).tocID("scale-discipline")
 
         DocText(#"""

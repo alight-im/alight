@@ -101,7 +101,87 @@ final class DeviceTreeRegulatorConstraintTests: XCTestCase {
     XCTAssertTrue(
       decoded.count == 1 && decoded.constraints[0].minimumMicrovolts == nil
         && decoded.constraints[0].flags == 0
-        && decoded.constraints[0].allowedModesCount == 0)
+        && decoded.constraints[0].allowedModesCount == 0
+        && decoded.constraints[0].protection == DeviceTreeRegulatorProtectionLimits())
+  }
+
+  func testProtectionLimitsDecodeExactFirmwareCells() throws {
+    let tree = TreeNode(
+      "", [],
+      [
+        constraintNode(
+          "protected", handle: 9,
+          properties: [
+            ("regulator-oc-protection-microamp", .cells([900_000])),
+            ("regulator-oc-error-microamp", .cells([700_000])),
+            ("regulator-oc-warn-microamp", .cells([500_000])),
+            ("regulator-ov-protection-microvolt", .cells([150_000])),
+            ("regulator-ov-error-microvolt", .cells([100_000])),
+            ("regulator-ov-warn-microvolt", .cells([50_000])),
+            ("regulator-uv-protection-microvolt", .cells([160_000])),
+            ("regulator-uv-error-microvolt", .cells([110_000])),
+            ("regulator-uv-warn-microvolt", .cells([60_000])),
+            ("regulator-uv-less-critical-window-ms", .cells([20])),
+            ("regulator-temp-protection-kelvin", .cells([393])),
+            ("regulator-temp-error-kelvin", .cells([373])),
+            ("regulator-temp-warn-kelvin", .cells([353])),
+          ])
+      ])
+    let protection = try decodeConstraints(tree).get().constraints[0].protection
+    XCTAssertTrue(
+      protection.overCurrentProtectionMicroamps == 900_000
+        && protection.overCurrentErrorMicroamps == 700_000
+        && protection.overCurrentWarningMicroamps == 500_000
+        && protection.overVoltageProtectionMicrovolts == 150_000
+        && protection.overVoltageErrorMicrovolts == 100_000
+        && protection.overVoltageWarningMicrovolts == 50_000
+        && protection.underVoltageProtectionMicrovolts == 160_000
+        && protection.underVoltageErrorMicrovolts == 110_000
+        && protection.underVoltageWarningMicrovolts == 60_000
+        && protection.underVoltageLessCriticalWindowMilliseconds == 20
+        && protection.temperatureProtectionKelvin == 393
+        && protection.temperatureErrorKelvin == 373
+        && protection.temperatureWarningKelvin == 353)
+  }
+
+  func testProtectionZeroAndOneRemainDistinctFirmwareCommands() throws {
+    let tree = TreeNode(
+      "", [],
+      [
+        constraintNode(
+          "protected",
+          properties: [
+            ("regulator-oc-protection-microamp", .cells([0])),
+            ("regulator-ov-protection-microvolt", .cells([1])),
+          ])
+      ])
+    let protection = try decodeConstraints(tree).get().constraints[0].protection
+    XCTAssertTrue(
+      protection.overCurrentProtectionMicroamps == 0
+        && protection.overVoltageProtectionMicrovolts == 1
+        && protection.temperatureProtectionKelvin == nil)
+  }
+
+  func testMalformedProtectionShapesAndDuplicatesFailTheWholeRead() throws {
+    let badShape = TreeNode(
+      "", [],
+      [
+        constraintNode(
+          "rail", properties: [("regulator-temp-warn-kelvin", .cells([350, 360]))])
+      ])
+    XCTAssertEqual(decodeConstraints(badShape).failure, .malformedConstraints)
+
+    let duplicate = TreeNode(
+      "", [],
+      [
+        constraintNode(
+          "rail",
+          properties: [
+            ("regulator-uv-error-microvolt", .cells([100])),
+            ("regulator-uv-error-microvolt", .cells([100])),
+          ])
+      ])
+    XCTAssertEqual(decodeConstraints(duplicate).failure, .malformedConstraints)
   }
 
   func testDisabledRegulatorsKeepTheirFirmwareFactsAndState() throws {

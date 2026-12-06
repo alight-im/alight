@@ -5,6 +5,61 @@ import TarwinBoot
 // feeds which consumer; these facts say what a rail may safely be asked to
 // do. Values are validated as firmware evidence, not turned into board policy.
 
+/// The validated protection thresholds of one regulator node.
+///
+/// Every field preserves the cell exactly as firmware wrote it. Zero is the
+/// binding's explicit disable value, one means the detection or protection is
+/// enabled without programming a numeric limit, and any larger value is the
+/// limit in the unit named by the property. An absent property is nil rather
+/// than zero so a composition never mistakes no firmware evidence for a
+/// request to disable protection. Voltage limits are offsets from the voltage
+/// set on the regulator.
+public struct DeviceTreeRegulatorProtectionLimits: Equatable, Sendable {
+  public let overCurrentProtectionMicroamps: UInt32?
+  public let overCurrentErrorMicroamps: UInt32?
+  public let overCurrentWarningMicroamps: UInt32?
+  public let overVoltageProtectionMicrovolts: UInt32?
+  public let overVoltageErrorMicrovolts: UInt32?
+  public let overVoltageWarningMicrovolts: UInt32?
+  public let underVoltageProtectionMicrovolts: UInt32?
+  public let underVoltageErrorMicrovolts: UInt32?
+  public let underVoltageWarningMicrovolts: UInt32?
+  public let underVoltageLessCriticalWindowMilliseconds: UInt32?
+  public let temperatureProtectionKelvin: UInt32?
+  public let temperatureErrorKelvin: UInt32?
+  public let temperatureWarningKelvin: UInt32?
+
+  public init(
+    overCurrentProtectionMicroamps: UInt32? = nil,
+    overCurrentErrorMicroamps: UInt32? = nil,
+    overCurrentWarningMicroamps: UInt32? = nil,
+    overVoltageProtectionMicrovolts: UInt32? = nil,
+    overVoltageErrorMicrovolts: UInt32? = nil,
+    overVoltageWarningMicrovolts: UInt32? = nil,
+    underVoltageProtectionMicrovolts: UInt32? = nil,
+    underVoltageErrorMicrovolts: UInt32? = nil,
+    underVoltageWarningMicrovolts: UInt32? = nil,
+    underVoltageLessCriticalWindowMilliseconds: UInt32? = nil,
+    temperatureProtectionKelvin: UInt32? = nil,
+    temperatureErrorKelvin: UInt32? = nil,
+    temperatureWarningKelvin: UInt32? = nil
+  ) {
+    self.overCurrentProtectionMicroamps = overCurrentProtectionMicroamps
+    self.overCurrentErrorMicroamps = overCurrentErrorMicroamps
+    self.overCurrentWarningMicroamps = overCurrentWarningMicroamps
+    self.overVoltageProtectionMicrovolts = overVoltageProtectionMicrovolts
+    self.overVoltageErrorMicrovolts = overVoltageErrorMicrovolts
+    self.overVoltageWarningMicrovolts = overVoltageWarningMicrovolts
+    self.underVoltageProtectionMicrovolts = underVoltageProtectionMicrovolts
+    self.underVoltageErrorMicrovolts = underVoltageErrorMicrovolts
+    self.underVoltageWarningMicrovolts = underVoltageWarningMicrovolts
+    self.underVoltageLessCriticalWindowMilliseconds = underVoltageLessCriticalWindowMilliseconds
+    self.temperatureProtectionKelvin = temperatureProtectionKelvin
+    self.temperatureErrorKelvin = temperatureErrorKelvin
+    self.temperatureWarningKelvin = temperatureWarningKelvin
+  }
+}
+
 /// The validated operating constraints of one regulator node.
 ///
 /// Numeric values are microvolts, microamps, microseconds or milliwatts
@@ -49,6 +104,8 @@ public struct DeviceTreeRegulatorConstraints: Equatable, Sendable {
   public let allowedModesOffset: UInt64
   public let allowedModesCount: UInt32
   public let flags: UInt32
+  /// Hardware protection and detection limits supplied for the rail.
+  public let protection: DeviceTreeRegulatorProtectionLimits
 
   public init(
     nodeNameOffset: UInt64, nodeNameLength: UInt64, handle: UInt32, enabled: Bool,
@@ -60,7 +117,8 @@ public struct DeviceTreeRegulatorConstraints: Equatable, Sendable {
     rampMicrovoltsPerMicrosecond: UInt32?, enableRampMicroseconds: UInt32?,
     settlingMicroseconds: UInt32?, settlingUpMicroseconds: UInt32?,
     settlingDownMicroseconds: UInt32?, initialMode: UInt32?,
-    allowedModesOffset: UInt64, allowedModesCount: UInt32, flags: UInt32
+    allowedModesOffset: UInt64, allowedModesCount: UInt32, flags: UInt32,
+    protection: DeviceTreeRegulatorProtectionLimits = DeviceTreeRegulatorProtectionLimits()
   ) {
     self.nodeNameOffset = nodeNameOffset
     self.nodeNameLength = nodeNameLength
@@ -87,6 +145,7 @@ public struct DeviceTreeRegulatorConstraints: Equatable, Sendable {
     self.allowedModesOffset = allowedModesOffset
     self.allowedModesCount = allowedModesCount
     self.flags = flags
+    self.protection = protection
   }
 
   /// Whether the immutable regulator node name is exactly `name`.
@@ -156,6 +215,19 @@ public struct DeviceTreeRegulatorConstraintScanFrame {
   var allowedModesOffset: UInt64 = 0
   var allowedModesCount: UInt32 = 0
   var sawAllowedModes = false
+  var overCurrentProtectionMicroamps: UInt32?
+  var overCurrentErrorMicroamps: UInt32?
+  var overCurrentWarningMicroamps: UInt32?
+  var overVoltageProtectionMicrovolts: UInt32?
+  var overVoltageErrorMicrovolts: UInt32?
+  var overVoltageWarningMicrovolts: UInt32?
+  var underVoltageProtectionMicrovolts: UInt32?
+  var underVoltageErrorMicrovolts: UInt32?
+  var underVoltageWarningMicrovolts: UInt32?
+  var underVoltageLessCriticalWindowMilliseconds: UInt32?
+  var temperatureProtectionKelvin: UInt32?
+  var temperatureErrorKelvin: UInt32?
+  var temperatureWarningKelvin: UInt32?
   var flags: UInt32 = 0
   var seenFlags: UInt32 = 0
 
@@ -197,6 +269,18 @@ private func readRegulatorConstraintFlag(
   guard item.valueLength == 0, frame.seenFlags & bit == 0 else { return .malformedConstraints }
   frame.seenFlags |= bit
   frame.flags |= bit
+  return nil
+}
+
+/// Record one protection-limit cell. Zero and one are meaningful binding
+/// values and are preserved exactly like every larger threshold.
+private func readRegulatorProtectionCell<Tree: ByteSource>(
+  _ tree: Tree, _ item: FdtItem, into field: inout UInt32?
+) -> DeviceTreeRegulatorConstraintsFailure? {
+  guard field == nil, let value = readRegulatorConstraintCell(tree, item) else {
+    return .malformedConstraints
+  }
+  field = value
   return nil
 }
 
@@ -339,6 +423,50 @@ private func scanRegulatorConstraintProperty<Tree: ByteSource>(
     return nil
   }
 
+  if regulatorConstraintName(tree, item, "regulator-oc-protection-microamp") {
+    return readRegulatorProtectionCell(
+      tree, item, into: &frame.overCurrentProtectionMicroamps)
+  }
+  if regulatorConstraintName(tree, item, "regulator-oc-error-microamp") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.overCurrentErrorMicroamps)
+  }
+  if regulatorConstraintName(tree, item, "regulator-oc-warn-microamp") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.overCurrentWarningMicroamps)
+  }
+  if regulatorConstraintName(tree, item, "regulator-ov-protection-microvolt") {
+    return readRegulatorProtectionCell(
+      tree, item, into: &frame.overVoltageProtectionMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-ov-error-microvolt") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.overVoltageErrorMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-ov-warn-microvolt") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.overVoltageWarningMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-uv-protection-microvolt") {
+    return readRegulatorProtectionCell(
+      tree, item, into: &frame.underVoltageProtectionMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-uv-error-microvolt") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.underVoltageErrorMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-uv-warn-microvolt") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.underVoltageWarningMicrovolts)
+  }
+  if regulatorConstraintName(tree, item, "regulator-uv-less-critical-window-ms") {
+    return readRegulatorProtectionCell(
+      tree, item, into: &frame.underVoltageLessCriticalWindowMilliseconds)
+  }
+  if regulatorConstraintName(tree, item, "regulator-temp-protection-kelvin") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.temperatureProtectionKelvin)
+  }
+  if regulatorConstraintName(tree, item, "regulator-temp-error-kelvin") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.temperatureErrorKelvin)
+  }
+  if regulatorConstraintName(tree, item, "regulator-temp-warn-kelvin") {
+    return readRegulatorProtectionCell(tree, item, into: &frame.temperatureWarningKelvin)
+  }
+
   if regulatorConstraintName(tree, item, "regulator-always-on") {
     return readRegulatorConstraintFlag(
       &frame, item, bit: DeviceTreeRegulatorConstraints.alwaysOn)
@@ -478,7 +606,22 @@ private func scanRegulatorConstraintNodes<Tree: ByteSource>(
               initialMode: frame.initialMode,
               allowedModesOffset: frame.allowedModesOffset,
               allowedModesCount: frame.allowedModesCount,
-              flags: frame.flags))
+              flags: frame.flags,
+              protection: DeviceTreeRegulatorProtectionLimits(
+                overCurrentProtectionMicroamps: frame.overCurrentProtectionMicroamps,
+                overCurrentErrorMicroamps: frame.overCurrentErrorMicroamps,
+                overCurrentWarningMicroamps: frame.overCurrentWarningMicroamps,
+                overVoltageProtectionMicrovolts: frame.overVoltageProtectionMicrovolts,
+                overVoltageErrorMicrovolts: frame.overVoltageErrorMicrovolts,
+                overVoltageWarningMicrovolts: frame.overVoltageWarningMicrovolts,
+                underVoltageProtectionMicrovolts: frame.underVoltageProtectionMicrovolts,
+                underVoltageErrorMicrovolts: frame.underVoltageErrorMicrovolts,
+                underVoltageWarningMicrovolts: frame.underVoltageWarningMicrovolts,
+                underVoltageLessCriticalWindowMilliseconds:
+                  frame.underVoltageLessCriticalWindowMilliseconds,
+                temperatureProtectionKelvin: frame.temperatureProtectionKelvin,
+                temperatureErrorKelvin: frame.temperatureErrorKelvin,
+                temperatureWarningKelvin: frame.temperatureWarningKelvin)))
         }
         count += 1
       }

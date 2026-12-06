@@ -11,7 +11,7 @@ enum Section34ConformanceAndPerformanceAudit {
             .docAttribute("audit-status", "gap")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35657. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35657. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "34491-35657")
@@ -19,8 +19,8 @@ enum Section34ConformanceAndPerformanceAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 17360 (the changes of 17337, 17339, 17343, 17346, 17353, 17355
+        DocMarkdown(#"""
+        Folded at 17360 (the changes of 17337, 17339, 17343, 17346, 17353, 17355
           and 17360; read, not run), §34.1. `platform-tests.sh` now runs 28 driver
           host suites including virtio and tvgpu, 66 kernel primitive/platform/file-
           system package suites and the existing 17 nested kernel, TRFS-reference,
@@ -34,10 +34,11 @@ enum Section34ConformanceAndPerformanceAudit {
           probe contract change. No accepted §34 suite, physical-machine row or
           performance gate is claimed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16204 (the changes of 16162, 16168, 16169, 16173, 16187, 16189,
+        DocMarkdown(#"""
+        Folded at 16204 (the changes of 16162, 16168, 16169, 16173, 16187, 16189,
           16198 and 16202; read, not run), §34. Platform testing now wires every
           portable profile gate and execution probe it can reach, reports missing
           emulators, missing watchdog tools and the probes' own exit-77 host limitation
@@ -49,10 +50,11 @@ enum Section34ConformanceAndPerformanceAudit {
           No new accepted §34 suite, physical-machine row or performance gate is
           claimed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the conformance changes of the interval; read, not run),
+        DocMarkdown(#"""
+        Folded at 16161 (the conformance changes of the interval; read, not run),
           §34.1. The interval adds exact edge oracles for launch/job, vector state,
           thread-control blocks and call observers; target probes for x64 and rv64
           user-mode system-call entry; hard-lockup and CPU bring-up composition
@@ -65,10 +67,11 @@ enum Section34ConformanceAndPerformanceAudit {
           result or performance gate has been accepted on a reference ISA and the
           release-blocking conformance rows still stand. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15879 (the change of 15879, FZ-046 and FZ-047; read, not
+        DocMarkdown(#"""
+        Folded at 15879 (the change of 15879, FZ-046 and FZ-047; read, not
           run), §34.1. The central decision log now defines what the TRFS
           journal and system-call-dispatch fuzz targets are required to mean:
           the former treats anchors, recovery, operation ordering and power-cut
@@ -80,10 +83,11 @@ enum Section34ConformanceAndPerformanceAudit {
           nor supplies the missing three-architecture passing suites. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the changes of 15727, 15744, 15747, 15750, 15756,
+        DocMarkdown(#"""
+        Folded at 15783 (the changes of 15727, 15744, 15747, 15750, 15756,
           15757 and 15773; read, not run), §34.1. Scale evidence now sustains
           every allocated object kind at 2,048 instances per kind — 61,440 live
           objects behind handles in one table — with exact kind lookup,
@@ -101,10 +105,11 @@ enum Section34ConformanceAndPerformanceAudit {
           evidence: no section-34 suite passes on aarch64, x64 and rv64 targets,
           so the section's Gap status is unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the changes of 15639, 15673, 15677, 15692, 15695
+        DocMarkdown(#"""
+        Folded at 15710 (the changes of 15639, 15673, 15677, 15692, 15695
           and 15707; read, not run). The hosted conformance adds the system-call
           dispatcher case (`SystemCallSuite.swift`), the user-copy case
           (`UserCopySuite.swift`), IPC and time cases (15692) and aligned
@@ -115,10 +120,11 @@ enum Section34ConformanceAndPerformanceAudit {
           host-side evidence: the §34 gate's reference-device suites and
           Linux-comparison measurements stand unmet. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15604 (the changes of 15582, 15587 and 15594; read, not
+        DocMarkdown(#"""
+        Folded at 15604 (the changes of 15582, 15587 and 15594; read, not
           run). The hosted conformance registry gains the channel-message suite
           (the §16 entry: `ChannelMessageSuite.swift`, wired at
           `tarwin-arch-hosted/conformance/Sources/HostedConformance/Registry.swift:27`);
@@ -132,20 +138,22 @@ enum Section34ConformanceAndPerformanceAudit {
           guest-harness evidence: the §34 gate's reference-device suites and
           Linux-comparison measurements stand unmet. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15580 (the change of 15561; read, not run). Every subsystem
+        DocMarkdown(#"""
+        Folded at 15580 (the change of 15561; read, not run). Every subsystem
           test target is now wired into the host conformance registry
           (`conformance/Sources/HostSuites/Registry.swift`), so the host suites
           enumerate the subsystem evidence rather than a hand-picked subset.
           Host-side evidence only; the reference-device gate stands unmet. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15526 (the changes of 15461, 15462, 15463, 15481, 15501,
+        DocMarkdown(#"""
+        Folded at 15526 (the changes of 15461, 15462, 15463, 15481, 15501,
           15523, 15451 and 15503; read, not run). The conformance guest's
           remaining finite suites now capture strict behavior health
           (`conformance/guest/Sources/GuestCases/BehaviorHealth.swift`) and the
@@ -162,10 +170,11 @@ enum Section34ConformanceAndPerformanceAudit {
           §34 gate's reference-device suites and Linux-comparison measurements
           stand unmet. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15432 (the changes of 15332, 15333, 15345 and 15402; read,
+        DocMarkdown(#"""
+        Folded at 15432 (the changes of 15332, 15333, 15345 and 15402; read,
           not run). Hosted IPC conformance now drives production ring ordering,
           capacity, idle notifications, wrong-side refusal, hostile cursors and
           completion-port/channel response-deadline-cancellation-close exactly
@@ -177,10 +186,11 @@ enum Section34ConformanceAndPerformanceAudit {
           on-target acceptance keys, physical-fleet evidence or Linux performance
           gate landed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15365 (the change of 15302; read, not run). Hosted
+        DocMarkdown(#"""
+        Folded at 15365 (the change of 15302; read, not run). Hosted
           scheduling conformance now covers priority inheritance/donation through
           every wait channel, transitive propagation, work-interval accounting,
           placement and preemption-budget behavior on fresh hosted CPUs
@@ -190,10 +200,11 @@ enum Section34ConformanceAndPerformanceAudit {
           acceptance gap and missing Linux performance gate are unchanged. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15319 (the change of 15265; read, not run). Massive-scale
+        DocMarkdown(#"""
+        Folded at 15319 (the change of 15265; read, not run). Massive-scale
           conformance is useful additional §34 development evidence: it exercises
           sustained §32 populations and reuse/churn behavior rather than constant
           boundary pins (`conformance/scale/README.md:1` to `:29`, the suites
@@ -202,10 +213,11 @@ enum Section34ConformanceAndPerformanceAudit {
           conformance suites on aarch64, x64 and rv64, and no Linux performance
           comparison changed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the changes of 15130, 15180, 15183 and 15199; read,
+        DocMarkdown(#"""
+        Folded at 15225 (the changes of 15130, 15180, 15183 and 15199; read,
           not run). `platform-tests.sh` now names the complete x64/rv64 execution
           probe set, including memory routines, context switch, control flow,
           guest entry, live translation, preemption, IPI, shootdown, kernel-debug,
@@ -229,10 +241,11 @@ enum Section34ConformanceAndPerformanceAudit {
           because no complete suite passes on the three target architectures and
           no performance gate is measured against Linux.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14964 (the change of 14949; read, not run): the acceptance
+        DocMarkdown(#"""
+        Folded at 14964 (the change of 14949; read, not run): the acceptance
           catalog's required-result keys now cover the behavior-health rows the
           collection seals — boot/update, QEMU-suite, security, storage and time
           health — so an archive missing a health row its case list implies is
@@ -241,10 +254,11 @@ enum Section34ConformanceAndPerformanceAudit {
           join between the case catalog and the AC-047/AC-048 health shape; the
           standing suite gaps are unchanged. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14905 (the changes of 14797, 14801, 14804 and 14822; read,
+        DocMarkdown(#"""
+        Folded at 14905 (the changes of 14797, 14801, 14804 and 14822; read,
           nothing run here: the machine's Cairn daemon was killed by other agents'
           recovery scripts whenever a build was attempted, so no suite was
           started): the fuzz harness gains `endpoint-create` (FZ-044; section 21);
@@ -264,10 +278,11 @@ enum Section34ConformanceAndPerformanceAudit {
           comparison gate or composed-kernel user-space boot exists. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14593 (the changes of 14571 and 14572, SE-067 and AR-072;
+        DocMarkdown(#"""
+        Folded at 14593 (the changes of 14571 and 14572, SE-067 and AR-072;
           read, neither QEMU script run here): the conformance guest now has a
           Security case, `security.capability-only`, scored by
           `conformance/check-security-guest.sh`, and the rv64 kernel-debug SMP
@@ -279,10 +294,11 @@ enum Section34ConformanceAndPerformanceAudit {
           no reference-device suite, Linux comparison gate or composed-kernel
           user-space boot exists. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14570 (the change of 14526, LD-154; read, not run): the
+        DocMarkdown(#"""
+        Folded at 14570 (the change of 14526, LD-154; read, not run): the
           conformance guest's Loader and code-signing cases now judge a signed
           native image of the machine the guest boots on. On aarch64 that remains
           the loader interoperability boot set's signed initial process; on x64 and
@@ -297,26 +313,28 @@ enum Section34ConformanceAndPerformanceAudit {
           pager for page-in, and does not make the QEMU guest the reference-device
           or composed-kernel suite §34 requires. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
+        DocMarkdown(#"""
+        Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
           run here, 3 passed; the rest read, not run): the QEMU guest harness now
           preflights `nice`, `timeout` and the architecture's emulator before
           building, exits 2 for missing harness tools, and the host-suite registry
           marks the QEMU guest scripts as timeout-using. These changes make absent
           harness evidence distinct from a failed kernel assertion. The fuzz
           harness gains `channel-wire` (FZ-042), its 41st target at 14096, with
-          seed, hostile-path and mutation tests passing here. Standing gaps:
+          seed, hostile-path and mutation tests passing here. **Standing gaps:**
           the target is host evidence over package products, not continuous
           coverage-guided fuzzing on the three kernel targets; no reference-device
           suite, Linux comparison gate or composed-kernel user-space boot exists.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
+        DocMarkdown(#"""
+        Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
           the section 6 validation tests now cover combined case-target evidence
           and stale-boundary failure through the production validator
           (`conformance/e2e/Tests/BootChainEvidenceTests/ValidationPlanTests.swift`),
@@ -327,10 +345,11 @@ enum Section34ConformanceAndPerformanceAudit {
           None was run here, and none is the missing reference-device conformance
           suite or a composed-kernel boot to user space. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
+        DocMarkdown(#"""
+        Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
           13721; read except the targeted fuzz tests noted in section 23):
           conformance bookkeeping now expects allocator, loader and boot
           behavior captures in the QEMU suite, tracks `powerSleep`, and relates
@@ -342,10 +361,11 @@ enum Section34ConformanceAndPerformanceAudit {
           advances; the system-exit and virtio transmit-header defects remain open
           and no e2e matrix or composed kernel ran. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
+        DocMarkdown(#"""
+        Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
           read except the two `CounterTrack` tests noted in section 28): the x64
           platform stand-in is now owner-built, virtio-net receive TSO has driver
           tests, Perfetto counter interning has behavior and scale tests, hosted
@@ -356,10 +376,11 @@ enum Section34ConformanceAndPerformanceAudit {
           open. The hosted event-queue change is test-harness performance hygiene,
           not kernel evidence. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13659 (the changes of 13586, 13610, 13618 and 13624; read, not
+        DocMarkdown(#"""
+        Folded at 13659 (the changes of 13586, 13610, 13618 and 13624; read, not
           run): the conformance registry now names the aarch64 SME state probe, the
           probes guest carries `probes.overhead`, and the scheduling guest carries
           native `time.clock-page` and `time.timer-deadlines`; the section 6 matrix
@@ -370,26 +391,28 @@ enum Section34ConformanceAndPerformanceAudit {
           cases are QEMU guest evidence rather than proof of a production timer
           composition. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the changes of 13401, 13450, 13467, 13503, 13507,
+        DocMarkdown(#"""
+        Folded at 13568 (the changes of 13401, 13450, 13467, 13503, 13507,
           13537 and 13567; read, not run), §34.1 and §34.6. The section 6 matrix is
           now a single validator over boot-boundary boots, tarboot handoff and slot
           scenarios, soft reboot and recovery scenarios, with tree-snapshot tests
           proving boundary recording, output shapes, the KVM preference and exact
           recovery outcomes. The TRFS block-volume guest gained x64 entry evidence,
-          and `svm-exit` joined the hypervisor fuzz corpus. Important negative
-          evidence: that fuzz target records the still-open defect
+          and `svm-exit` joined the hypervisor fuzz corpus. **Important negative
+          evidence:** that fuzz target records the still-open defect
           `exception-target-register-nonzero`; a fuzz target that has found a defect
           is evidence of the missing conformance, not a passed matrix row. The e2e
           matrix still has no freestanding kernel image or device workloads for most
           sections. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13072 (the changes of 12998, 13006, 13023 and 13072; read,
+        DocMarkdown(#"""
+        Folded at 13072 (the changes of 12998, 13006, 13023 and 13072; read,
           not run). The acceptance collector's strict behavior-evidence vocabulary
           now covers the allocator and signed-image loader cases: the shared
           checker (`conformance/Sources/Acceptance/BehaviorHealth.swift:9` to
@@ -403,16 +426,18 @@ enum Section34ConformanceAndPerformanceAudit {
           soft-reboot probe is not the production chain, and hot-plug evidence is
           still hosted or emulated rather than a device suite on target.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • The collection and checking harness exists (`conformance/`, see its
+        DocMarkdown(#"""
+        The collection and checking harness exists (`conformance/`, see its
           README). It states that host and QEMU results "are not … §34 suite passes".
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
+        DocMarkdown(#"""
+        §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
           QEMU machines the conformance guest (`conformance/guest`) runs, against
           the kernel packages: 18 of the 21 §32 limit cases
           (`conformance/check-limits-guest.sh`; 19 since 2737, which added
@@ -489,16 +514,17 @@ enum Section34ConformanceAndPerformanceAudit {
           (`channel-wire` the 41st); its open findings there are the HID usage
           ordering defect and the malformed-aarch64-system-exit defect, while the
           virtio transmit-header defect remains in the target's own known-issue
-          list. Gap: it is a host program
+          list. **Gap:** it is a host program
           over the packages' public products; its coverage signal is the behavior
           classes a target reports, not compiler edges (decision FZ-002); nothing
           here shows it running continuously or on the three kernel targets.
           §34.2: no gate has been measured against Linux.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2651, the end-to-end boot record: `conformance/e2e/run.sh --record`
+        DocMarkdown(#"""
+        At 2651, the end-to-end boot record: `conformance/e2e/run.sh --record`
           writes `conformance/e2e/boundaries.tsv`, one line a boot with the last
           stage reached and why it went no further. As recorded there: the
           composed kernel started directly reaches `kernel-bootstrap` on aarch64
@@ -512,16 +538,17 @@ enum Section34ConformanceAndPerformanceAudit {
           boot passes from Tarboot into a kernel that runs a process, which is
           what every suite of §34.2 needs. Not rerun here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2750 (the change of 2737, authored on 2630). The ring fuzzer holds
+        DocMarkdown(#"""
+        At 2750 (the change of 2737, authored on 2630). The ring fuzzer holds
           port rings to 64-byte records (`conformance/Sources/RingFuzz/Engine.swift`).
           The acceptance catalogue has one case a row of Appendix B, and
           `decisionCasesTrackTheNormativeAppendixBLog`
           (`conformance/tests/AcceptanceTests/SpecLedger.swift:452`) requires the
           set of `| TW-` rows of section 38 to equal the catalogue's.
-          Gap: it does not at 2750. The catalogue is
+          **Gap: it does not at 2750.** The catalogue is
           `(1...35)` (`conformance/Sources/Acceptance/Catalog.swift:77`);
           section 38 has 37 rows, TW-036 and TW-037 having landed at 2716, after
           the change was authored. Counted from the specification by script, not
@@ -531,10 +558,11 @@ enum Section34ConformanceAndPerformanceAudit {
           audit adds to Appendix B needs its case in the same change by the
           catalogue's owner; the audit does not edit `conformance/`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34 fuzzing at 2892 (FZ-016, FZ-017, folded at 2904): the fuzzer has a
+        DocMarkdown(#"""
+        §34 fuzzing at 2892 (FZ-016, FZ-017, folded at 2904): the fuzzer has a
           thirteenth target, `vmx-guest`
           (`conformance/fuzz/Sources/HypervisorFuzz/VMXGuestFuzz.swift`,
           `VMXGuestModel.swift`), which holds every VM entry of `VMXGuestCpu`
@@ -544,10 +572,11 @@ enum Section34ConformanceAndPerformanceAudit {
           defects found by the harness and not yet fixed at 2904; this audit
           did not replay the seeds.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 3525, the end-to-end boot record after the change of 3100 (read,
+        DocMarkdown(#"""
+        At 3525, the end-to-end boot record after the change of 3100 (read,
           not rerun): `boundaries.tsv` has 18 rows. The furthest boots are
           three on aarch64, all ending at `kernel-bootstrap` before
           `kernel-core`: the staged kernel (`:11`), tarboot's raw payload
@@ -559,10 +588,11 @@ enum Section34ConformanceAndPerformanceAudit {
           describe the tree (`x64 tarboot-uefi`, `x64 secure-uefi` and
           `rv64 soc-chain`, each `no-kernel-entry-path`): section 6 above.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34 fuzzing at 3633 (FZ-018, FZ-019, the change of 3610; tests
+        DocMarkdown(#"""
+        §34 fuzzing at 3633 (FZ-018, FZ-019, the change of 3610; tests
           run here, `FirmwareFuzzTests`, 4 passed with the one known issue): the fuzzer has fifteen targets. The two new ones are
           over `tarwin-device`'s firmware readers, which §19.1 has the kernel
           run on input from outside: `acpi`
@@ -579,10 +609,11 @@ enum Section34ConformanceAndPerformanceAudit {
           "of the system-call interface and of rings", the fuzzing §34.1 names;
           they are evidence for §19.1 on a host.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34 fuzzing at 4111 (FZ-020, the change of 3859; read, not run): the
+        DocMarkdown(#"""
+        §34 fuzzing at 4111 (FZ-020, the change of 3859; read, not run): the
           fuzzer gained the harnesses `hid` and `input-ring`
           (`conformance/fuzz/Sources/InputFuzz`), which judge `HIDInput`'s
           report-descriptor and report parsing against a reader of their own
@@ -590,10 +621,11 @@ enum Section34ConformanceAndPerformanceAudit {
           ring's records. No campaign length or finding is recorded for them
           here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34 fuzzing at 4400 (FZ-021, the change of 4349; read, not run): the
+        DocMarkdown(#"""
+        §34 fuzzing at 4400 (FZ-021, the change of 4349; read, not run): the
           fuzzer gained the harness `virtio-guest`
           (`conformance/fuzz/Sources/VirtioFuzz/`: `RingModel.swift`,
           `Transports.swift`, `Devices.swift`), which plays a dishonest virtio
@@ -608,10 +640,11 @@ enum Section34ConformanceAndPerformanceAudit {
           targets of 3633 it is not "of the system-call interface and of
           rings"; it is evidence for §25.2's untrusted device on a host.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 4484 (AC-038 and AC-039, the change of 4482; read, not
+        DocMarkdown(#"""
+        Folded at 4484 (AC-038 and AC-039, the change of 4482; read, not
           run). `boot.ab-fallback` of the Boot and update suite has a guest
           case (`conformance/guest/Sources/GuestCases/BootAndUpdate.swift`,
           `conformance/check-boot-guest.sh`): `TarwinBoot`'s slot selection,
@@ -626,16 +659,17 @@ enum Section34ConformanceAndPerformanceAudit {
           keeping with §1.4 rule 3 ("No placeholder, stub or hardcoded success
           counts as an implementation").
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 4943, the end-to-end boot record after the change of 4862 (read,
+        DocMarkdown(#"""
+        At 4943, the end-to-end boot record after the change of 4862 (read,
           not rerun; a rebuild of the rv64 kernel was started for this entry
           and stopped, the machine having 2 GiB of memory free).
           `conformance/e2e/boundaries.tsv` has 18 rows and no boot is further
           than at 3525: the three aarch64 boots of the composed kernel end at
           `kernel-bootstrap` before `kernel-core` (`:11`, `:12`, `:19`).
-          Gap, new (§8.3, §1.4 rule 3): every boot of the composed kernel
+          **Gap, new (§8.3, §1.4 rule 3):** every boot of the composed kernel
           on x64 and on rv64 is recorded as `kernel-composition-unbuildable`,
           having reached nothing (`:14`, `:15`, `:16`, `:17`, `:20`). The
           e2e README (`conformance/e2e/README.md:196` to `:207`) gives the
@@ -666,10 +700,11 @@ enum Section34ConformanceAndPerformanceAudit {
           stands: no recorded boot passes from tarboot into a kernel that runs
           a process.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 4943: section 38 of the specification has 44 rows after TW-044
+        DocMarkdown(#"""
+        At 4943: section 38 of the specification has 44 rows after TW-044
           and the acceptance catalogue's decision cases are `(1...39)`
           (`conformance/Sources/Acceptance/Catalog.swift:77`), so the
           expectation of `decisionCasesTrackTheNormativeAppendixBLog` the 2750
@@ -677,10 +712,11 @@ enum Section34ConformanceAndPerformanceAudit {
           files, not by running the test; the catalogue is its owner's to
           extend.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 5259 (AC-040, the change of 5216; read, not run: the check
+        DocMarkdown(#"""
+        Folded at 5259 (AC-040, the change of 5216; read, not run: the check
           boots QEMU machines). §34.1's System calls suite ("every call with
           valid and invalid arguments") has its first cases on target:
           `conformance/check-syscalls-guest.sh` boots the conformance guest on
@@ -693,7 +729,7 @@ enum Section34ConformanceAndPerformanceAudit {
           14 calls under each key (`Event.create`, `EventPair.create`,
           `Handle.close`, `closeMany`, `duplicate`, `info` and `replace`,
           `Object.signal`, `Object.wait`, `Process.current`, `Sync.requeue`,
-          `wait32`, `wait64` and `wake`). Gap, as recorded by the change:
+          `wait32`, `wait64` and `wake`). **Gap, as recorded by the change:**
           the other 162 calls of the table are served by no provider of the
           image and are reported `not-composed`, a failing outcome, so the
           suite's verdict is FAIL; the script fails only on a regression
@@ -702,7 +738,7 @@ enum Section34ConformanceAndPerformanceAudit {
           stays with `tarwin-syscall/tests/UserTrapProbe`), and the image is
           the conformance guest, not the composed kernel of
           `tessera/build/tarwin-kernel`.
-          Update (AC-041): the image now also composes the thread, process
+          **Update (AC-041):** the image now also composes the thread, process
           and job providers that need no image or address space, so 35 calls
           pass under each key: the 14 above and `Thread.create`, `start`, `id`,
           `current`, `setQos`, `setRealtime`, `kill`, `exit`, `yield`, `sleep`,
@@ -710,20 +746,20 @@ enum Section34ConformanceAndPerformanceAudit {
           `resume`, `Job.create`, `setPolicy`, `kill`, `freeze` and `thaw`
           (`Syscalls.swift`, `taskCallExecuted` and `taskCallRejected`; each
           scenario in a kernel of its own, the scheduler's side a recording
-          model). Gap: the other 146 calls of the 181-call table remain
+          model). **Gap:** the other 146 calls of the 181-call table remain
           `not-composed`, among them `Object.info`, `Object.setName`,
           `Process.create` and `Process.start` of sections 9 and 11; the
           acceptance inventory had fallen five stream calls behind the
           generated table, so the scoring test could not read a capture until
           it was brought level.
-          Update (AC-042, EX-163): `Object.info` and `Object.setName` are
+          **Update (AC-042, EX-163):** `Object.info` and `Object.setName` are
           composed, so 37 calls pass under each key and 144 remain
           `not-composed`. `Object.info` answers the `Job`, `Process` and
           `Thread` records from the task space
           (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskInfo.swift`);
           the scheduler's and memory package's figures in them come from the
           image's recording model, not from a scheduler or a memory manager.
-          Gap: no composition outside tests and this image conforms to
+          **Gap:** no composition outside tests and this image conforms to
           `TaskUsageMachine`, and nothing calls `KernelTaskSpace.setFootprint`,
           so in the linked kernel a job's `residentBytes` and its memory limit
           have no input yet.
@@ -732,8 +768,8 @@ enum Section34ConformanceAndPerformanceAudit {
           `conformance/guest/Sources/GuestCases/Syscalls.swift` and a test
           host only. The guest was not built or run here, so the counts of 37
           and 144 are the change's own.
-          Update at 7531 (the change of 7515, no decision row; read, not
-          run): the image also composes the port, signal-observer and timer
+          **Update at 7531 (the change of 7515, no decision row; read, not
+          run):** the image also composes the port, signal-observer and timer
           calls of `tarwin-ipc/kernel` (`TarwinIPCKernel`, with
           `TarwinIPCObservers`) over its port, observer and timer spaces, so
           46 calls pass under each key (`conformance/syscall-boundary.tsv` has
@@ -752,10 +788,11 @@ enum Section34ConformanceAndPerformanceAudit {
           model. The counts are the record's, compared here with the file at
           7514 by script: nine symbols added, none removed.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
+        DocMarkdown(#"""
+        §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
           fuzzer gained the harness `nvme-controller`
           (`conformance/fuzz/Sources/NvmeFuzz/NvmeControllerFuzz.swift:16`,
           `NvmeDevice.swift`, `NvmeSeeds.swift`; registered at
@@ -770,10 +807,11 @@ enum Section34ConformanceAndPerformanceAudit {
           §19.5's block records on a host; it is not fuzzing "of the
           system-call interface".
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34.1 at 5719 (the changes of 5684 and 5664; read, not run). The
+        DocMarkdown(#"""
+        §34.1 at 5719 (the changes of 5684 and 5664; read, not run). The
           conformance guest has a seventh Trace case, `trace.debug-dump`
           (`conformance/guest/Sources/GuestCases/TraceDump.swift:330`), run by
           its own script on the three QEMU machines with an NVMe, a virtio
@@ -786,10 +824,11 @@ enum Section34ConformanceAndPerformanceAudit {
           kernel, and the suite of section 19 still has no run on a booted
           kernel.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 6370 (the change of 6210; read, not run), §34.1. The
+        DocMarkdown(#"""
+        Folded at 6370 (the change of 6210; read, not run), §34.1. The
           host-suite registry (`conformance/Sources/HostSuites/Registry.swift`)
           went from 251 to 261 entries, 95 of them scripts. Added:
           `fuzz.nvme`, `fuzz.tvmm`, `memory.ports`, `power.hosted-clocks`,
@@ -803,16 +842,18 @@ enum Section34ConformanceAndPerformanceAudit {
           and probes of package code; the status of the section, no suite run
           on a booted kernel, does not change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 6700 (the changes of 6529 and 6642; 6529 read, not run),
+        DocMarkdown(#"""
+        Folded at 6700 (the changes of 6529 and 6642; 6529 read, not run),
           §34.1.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `conformance/e2e/run.sh` now works from its own directory
+        DocMarkdown(#"""
+        `conformance/e2e/run.sh` now works from its own directory
             (`:43`) and gives every verdict through one function that first
             checks the source tree is still there (`tree_held`, `:44`;
             `verdict`, `:50`): a run whose tree went away under it (a Cairn
@@ -825,10 +866,11 @@ enum Section34ConformanceAndPerformanceAudit {
             than of the boot. No row changed with 6529, and none was rerun
             here.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The host-suite registry has the same 261 entries; the entry of
+        DocMarkdown(#"""
+        The host-suite registry has the same 261 entries; the entry of
             `check-probes-guest.sh` now relates ten more cases
             (`conformance/Sources/HostSuites/Registry.swift:681` to `:687`),
             the on-target Probes cases recorded in section 27. With them the
@@ -836,16 +878,18 @@ enum Section34ConformanceAndPerformanceAudit {
             `probes.signed-native` and `probes.resource`; "overhead" still has
             no on-target case.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7069 (the changes of 6763, 7025 and 7059; read, the e2e
+        DocMarkdown(#"""
+        Folded at 7069 (the changes of 6763, 7025 and 7059; read, the e2e
           run not made here), §34.1.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ The host-suite registry
+        DocMarkdown(#"""
+        The host-suite registry
             (`conformance/Sources/HostSuites/Registry.swift`) has 262 entries,
             96 of them scripts: one more than at 6700, `probe.x64.idle-wait`
             (`:1081`, AX-056, section 26). Not registered, added since: the
@@ -856,10 +900,11 @@ enum Section34ConformanceAndPerformanceAudit {
             `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` are still not
             registered.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `conformance/e2e` (7025): the harness now reads a fifth stage word
+        DocMarkdown(#"""
+        `conformance/e2e` (7025): the harness now reads a fifth stage word
             of the kernel, `scheduled`, and boots tarboot's UEFI application
             on rv64 as well. Three rows of `boundaries.tsv` changed (compared
             with the file at 7024). aarch64 `secure-uefi` went from
@@ -874,34 +919,38 @@ enum Section34ConformanceAndPerformanceAudit {
             `soc-chain` keep their rows, and the stage they reach is now
             `scheduled` (`README.md:183`, `:196`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap, made visible by the record (§6.1, §19.1): the linked
+        DocMarkdown(#"""
+        **Gap, made visible by the record (§6.1, §19.1):** the linked
             aarch64 kernel goes one stage less far when it is booted the way
             §6.2 boots a UEFI platform than when it is entered with a device
             tree. The repair is the composition owner's (the interrupt
             controller from the ACPI MADT).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The record still says x64 and rv64 do not compose (the stack-depth
+        DocMarkdown(#"""
+        The record still says x64 and rv64 do not compose (the stack-depth
             check, `TARWIN-K0002`; `README.md:207`). Neither was built here.
             The aarch64 image was built here at 7069 and composes partially
             (section 8). No boot reaches `kernel-core`, and no conformance
             suite runs on a booted kernel: the status of the section does not
             change.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7266 (the changes of 7133 and 7244; read, not run), §34.1.
+        DocMarkdown(#"""
+        Folded at 7266 (the changes of 7133 and 7244; read, not run), §34.1.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ The fuzzer gained the harness `tvmm-migration` (FZ-026;
+        DocMarkdown(#"""
+        The fuzzer gained the harness `tvmm-migration` (FZ-026;
             `conformance/fuzz/Sources/TvmmFuzz/MigrationFuzz.swift:25`,
             `MigrationReference.swift`, `MigrationSeeds.swift`; registered at
             `Sources/FuzzTargets/Targets.swift:29`; three tests in
@@ -910,10 +959,11 @@ enum Section34ConformanceAndPerformanceAudit {
             monitor targets it is not fuzzing "of the system-call interface
             and of rings".
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The `pci-config` finding (`access-outside-configuration-space`) is
+        DocMarkdown(#"""
+        The `pci-config` finding (`access-outside-configuration-space`) is
             no longer listed: the defect was closed in `tarwin-device` at
             6268 (section 19, the entry folded at 6370) and the harness now
             follows it (`tests/FirmwareFuzzTests/FirmwareFuzzTests.swift:8`,
@@ -922,33 +972,37 @@ enum Section34ConformanceAndPerformanceAudit {
             are listed (`conformance/fuzz/README.md:73` to `:80`): four of
             `vmx-guest`, `hid`, `virtio-guest` and two of `tvmm-nat`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The host-suite registry still has 262 entries, 96 of them
+        DocMarkdown(#"""
+        The host-suite registry still has 262 entries, 96 of them
             scripts: the tests added by 7073, 7088, 7118, 7146 and 7253 run
             under entries that name their packages' test targets, and
             nothing was added for them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Update at 7724 (the changes of 7582 and 7714; read, not
-            run):
+        DocMarkdown(#"""
+        **Update at 7724 (the changes of 7582 and 7714; read, not
+            run):**
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-            ▪ The fuzz harness gains the target `tvmm-fs` (FZ-027), under
+        DocMarkdown(#"""
+        The fuzz harness gains the target `tvmm-fs` (FZ-027), under
               the registry entry `fuzz.tvmm`. Ten findings are now listed
               (`conformance/fuzz/README.md:74` to `:83`): the eight above and
               two of `tvmm-fs`, recorded in section 24. Like `tvmm-block` it
               is not fuzzing "of the system-call interface".
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ The host-suite registry has 269 entries, 98 of them scripts
+        DocMarkdown(#"""
+        The host-suite registry has 269 entries, 98 of them scripts
               (7714 added seven): `drivers.usb-audio`, `drivers.usb-serial`,
               `gpu.memory`, `scheduling.ports`, `scheduling.kernel`, and the
               probes `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` and
@@ -960,20 +1014,22 @@ enum Section34ConformanceAndPerformanceAudit {
               7551, 7561, 7622 and 7691 run under entries that name their
               packages' test targets.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ At 7798 the registry still has 269 entries (no change of 7725
+        DocMarkdown(#"""
+        At 7798 the registry still has 269 entries (no change of 7725
               to 7798 touched it). Not registered, added since: the tests of
               `drivers/usb-bluetooth` (7775); those of
               `tarwin-device/device-memory` still are not. The tests added by
               7753, 7770 and 7774 run under `loader.core`, the entry with the
               filter `TarwinUpdateTests`, and `device.core`.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ At 7912 the registry still has 269 entries. The conformance
+        DocMarkdown(#"""
+        At 7912 the registry still has 269 entries. The conformance
               guest gained the case `trace.stop-all` (7877, OB-072; section
               28), which `conformance/check-stop-guest.sh` runs with LLDB;
               the script is in no entry of the registry, so the catalogue's
@@ -981,10 +1037,11 @@ enum Section34ConformanceAndPerformanceAudit {
               that name it as a related case (`Registry.swift:471`, `:572`,
               `:1127`). `trace.release-no-debugger` has no guest case.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ At 8116 the registry still has 269 entries (no change of 7913
+        DocMarkdown(#"""
+        At 8116 the registry still has 269 entries (no change of 7913
               to 8116 touched it). Not registered, added since: the probes
               `tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh` and
               `UserTranslationsProbeX64/run.sh` (7913, 8086), beside the aarch64
@@ -1001,15 +1058,17 @@ enum Section34ConformanceAndPerformanceAudit {
               (the x64 and rv64 rows of the file are still
               `kernel-composition-unbuildable`), and it was read, not run here.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-        • Folded at 9032 (the changes of 8808 and 8848; read, not run).
+        DocMarkdown(#"""
+        Folded at 9032 (the changes of 8808 and 8848; read, not run).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ 8808: `conformance/e2e/boundaries.tsv` has 25 rows. The row
+        DocMarkdown(#"""
+        8808: `conformance/e2e/boundaries.tsv` has 25 rows. The row
             `x64 staged-kernel` records the composed x64 kernel entered at
             `kernel-entry` and stopped at `kernel-bootstrap` with the reasons
             `kernel-composition-partial` and `kernel-stopped-at-virtual-stage`:
@@ -1020,12 +1079,13 @@ enum Section34ConformanceAndPerformanceAudit {
             not evidence that the x64 image runs further on a processor the
             admission accepts, which no row has.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ 8848 (IP-081), §34.2 "IPC round trip (against futex, pipe and
+        DocMarkdown(#"""
+        8848 (IP-081), §34.2 "IPC round trip (against futex, pipe and
             Unix-socket ping-pong) | ≤ Linux". The two sides of the row now
-            exist (section 16's entry). What the gate still lacks: the
+            exist (section 16's entry). **What the gate still lacks:** the
             Tarwin side runs over a `RoundTripKernel` the tests and the
             kernel package's test host provide
             (`tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/RoundTripWorkloadTests.swift`),
@@ -1037,10 +1097,11 @@ enum Section34ConformanceAndPerformanceAudit {
             cheapest Linux workload, as the row states. The status of the
             section does not change.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The entries the changes of 8597 (GP-058, the doorbell case on
+        DocMarkdown(#"""
+        The entries the changes of 8597 (GP-058, the doorbell case on
             x64), 8827 (ST-070, the exFAT server, section 20), 8851 (GP-059,
             section 22), 8855 (LD-144, section 7), 9011 (MM-219, section 14)
             and 9013 (VM-057, section 24) wrote were found in place and
@@ -1054,10 +1115,11 @@ enum Section34ConformanceAndPerformanceAudit {
             and tests (searched every package and `tessera/build`), which
             those entries' own gap sentences say.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9418 (AC-044, the change of 9295; IP-083, 9414; the
+        DocMarkdown(#"""
+        Folded at 9418 (AC-044, the change of 9295; IP-083, 9414; the
           change of 9365; read, none run). §34.1: the on-target System calls
           suite gained the time and clock calls (the section 17 entry of the
           same date), and the host suite registry gained `TarwinIPCMemoryTests`
@@ -1066,20 +1128,22 @@ enum Section34ConformanceAndPerformanceAudit {
           only. No row of §34.1 or §34.2 changes status: the guest image and
           the end-to-end boots were not built or run here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 9598 (FZ-030, the change of 9525; HV-031 and VM-059,
+        DocMarkdown(#"""
+        Folded at 9598 (FZ-030, the change of 9525; HV-031 and VM-059,
           9537; read; `TvmmFuzzTests` and
           `HypervisorFuzzTests` of `conformance/fuzz` run here at 9598),
           §34.1's System calls row ("continuous coverage-guided fuzzing"). The harness gained the `gpu-memory` target
           (the section 22 entry of the same date).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Finding, the fuzz harness's owner's to fix: the harness fails
-            on main. `swift test --filter 'TvmmFuzzTests|HypervisorFuzzTests'`
+        DocMarkdown(#"""
+        **Finding, the fuzz harness's owner's to fix: the harness fails
+            on main.** `swift test --filter 'TvmmFuzzTests|HypervisorFuzzTests'`
             ended with 8 of 14 `TvmmFuzzTests` and 1 of 4
             `HypervisorFuzzTests` failing. Five failures are the harness not
             following a correction that landed:
@@ -1098,10 +1162,11 @@ enum Section34ConformanceAndPerformanceAudit {
             (`tvmm/Sources/TVMM/VsockSwitch.swift:401`), and `:53` reports
             the known `unnegotiated-kind-sent` as not recorded.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Not established here, `tvmm`'s owner's or the harness's: the
+        DocMarkdown(#"""
+        **Not established here, `tvmm`'s owner's or the harness's:** the
             two NAT tests (`TvmmNatFuzzTests.swift:11`, `:33`) report
             `frame-without-notice` (the model's rule at
             `NatGuestFuzz.swift:674`: after the engine said it had nothing,
@@ -1121,29 +1186,33 @@ enum Section34ConformanceAndPerformanceAudit {
             the model or the device is right in these two was not decided by
             this audit; §24.3 with Virtio 1.3 is what decides it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Stale text: the "Open findings" table of
+        DocMarkdown(#"""
+        **Stale text:** the "Open findings" table of
             `conformance/fuzz/README.md` (`:68`) still lists the four of
             `vmx-guest` (`:77` on), `unnegotiated-kind-sent` (`:87`) and
             `dma-before-driver-ok` (`:88`) as open.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ No row of §34.1 or §34.2 changes status.
+        DocMarkdown(#"""
+        No row of §34.1 or §34.2 changes status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9959 (DV-116 and GP-062; read, none of the guest runs
+        DocMarkdown(#"""
+        Folded at 9959 (DV-116 and GP-062; read, none of the guest runs
           made here), §34.1.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Devices row ("driver restart under load with fault injection"):
+        DocMarkdown(#"""
+        Devices row ("driver restart under load with fault injection"):
             the on-target case `device.restart-under-load` now exists
             (`conformance/check-device-restart-guest.sh`, registered at
             `conformance/Sources/HostSuites/Registry.swift:710`; the section
@@ -1154,20 +1223,22 @@ enum Section34ConformanceAndPerformanceAudit {
             the domain, reported by the SMMUv3) as new evidence beside
             `device.dma-isolation`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ GPU row: the case and script names are unchanged
+        DocMarkdown(#"""
+        GPU row: the case and script names are unchanged
             (`device.ember-paravirtual-gpu`, `check-gpu-guest.sh`); what they
             build is now `tarwin-gpu/kmetal-driver`
             (`conformance/guest/build.sh:102`, `:103`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The host-suite registry has 275 entries, 101 of them scripts
-            (counted by script at 9959). Finding, the conformance
-            package's owner's: nine packages under `tessera-packages/tarwin`
+        DocMarkdown(#"""
+        The host-suite registry has 275 entries, 101 of them scripts
+            (counted by script at 9959). **Finding, the conformance
+            package's owner's:** nine packages under `tessera-packages/tarwin`
             that have a test target are the `package:` of no entry:
             `drivers/usb-bluetooth`, `drivers/usb-typec`, `drivers/usb-video`,
             `libtessera/namespace-tests`, `tarboot/tests/SecureElement`,
@@ -1186,15 +1257,17 @@ enum Section34ConformanceAndPerformanceAudit {
             there. The x64 suites of AX-060 and AX-061 are covered by the
             package's entry (`platform.x64`, `:250`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ No row of §34.1 or §34.2 changes status.
+        DocMarkdown(#"""
+        No row of §34.1 or §34.2 changes status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ At 10241 (the changes of 10211 and 10233):
+        DocMarkdown(#"""
+        At 10241 (the changes of 10211 and 10233):
             `tarwin-mm/memory-kernel` has a test target
             (`TarwinMemoryKernelTests`, three suites) and a
             `check-embedded.sh`, and neither is in an entry of the host-suite
@@ -1206,10 +1279,11 @@ enum Section34ConformanceAndPerformanceAudit {
             are in `tarwin-device`'s own test target. No row of §34.1 or
             §34.2 changes status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ At 10557 (the changes of 10444 and 10471): the x64 and rv64
+        DocMarkdown(#"""
+        At 10557 (the changes of 10444 and 10471): the x64 and rv64
             kernel floating-point probes
             (`tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh`,
             `tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh`) are in
@@ -1220,10 +1294,11 @@ enum Section34ConformanceAndPerformanceAudit {
             `platform.rv64` and `platform.arch-hosted-machine` entries run. No row of §34.1 or §34.2 changes
             status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ At 11219 (the changes of 11157, 11187, 11189 and 11199; read;
+        DocMarkdown(#"""
+        At 11219 (the changes of 11157, 11187, 11189 and 11199; read;
             only `TvmmTpmFuzzTests` run here, 3 passed with five TPM
             failures recorded as a known issue): the target evidence of sections
             20 and 28 now exists, and the registration gaps are explicit. The
@@ -1243,10 +1318,11 @@ enum Section34ConformanceAndPerformanceAudit {
             but not as to a suite pass, real media or the reference-format
             case. No row of §34.1 or §34.2 changes status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ At 11264 (DV-119, the change of 11232; read, not run): the
+        DocMarkdown(#"""
+        At 11264 (DV-119, the change of 11232; read, not run): the
             Devices suite has an aarch64 target case
             `device.hotplug-removal` (`conformance/guest/Sources/GuestCases/DeviceHotPlug.swift`,
             `conformance/check-device-hotplug-guest.sh`): QEMU's PCIe root
@@ -1261,10 +1337,11 @@ enum Section34ConformanceAndPerformanceAudit {
             objects) were read against their sources in this round and stand.
             No row of §34.1 or §34.2 changes status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 11387 (QE-014 and the e2e change of 11354; read, the suite
+        DocMarkdown(#"""
+        Folded at 11387 (QE-014 and the e2e change of 11354; read, the suite
           not run), §34.1's boot-chain evidence. `conformance/e2e/run.sh` now
           builds and boots from an executable-bit-preserving local copy of the
           tree (`snapshot-tree.sh`) rather than depending on workspace metadata.
@@ -1275,16 +1352,17 @@ enum Section34ConformanceAndPerformanceAudit {
           tarboot UEFI rows reach `boot-services` and stop before firmware
           admission because no emulated x64 CPU has CET shadow stacks. On an x64
           host offering KVM, QE-014 makes the staged boots default to the host
-          processor, with `BOOT_X64_CPU` as the override. Gaps: the suite was
+          processor, with `BOOT_X64_CPU` as the override. **Gaps:** the suite was
           not run in this round; aarch64 and rv64 still stop at their recorded
           partial-composition boundaries, and x64 secure hardware admission has
           never been observed. These are recorded boundaries, not passing
           conformance.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12129 (the changes of 12020, 12043, 12071 and 12088; read,
+        DocMarkdown(#"""
+        Folded at 12129 (the changes of 12020, 12043, 12071 and 12088; read,
           no probe or fuzz target run), §34.1's evidence inventory. The
           host-suite registry now names `probe.rv64.speculation-entry`
           (`conformance/Sources/HostSuites/Registry.swift:1280`); the hardening
@@ -1299,10 +1377,11 @@ enum Section34ConformanceAndPerformanceAudit {
           this round; QEMU here is 6.2 where several probes require newer CPU
           features or machine support.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12537 (the changes of 12460, 12483, 12512 and 12530; registry
+        DocMarkdown(#"""
+        Folded at 12537 (the changes of 12460, 12483, 12512 and 12530; registry
           and fuzz target read, no host suite or fuzz run), the section's registry
           coverage. The registry now holds 295 entries (115 script entries), up
           from 274/104 at 12438. The memory additions are in it: `fuzz.memory` is
@@ -1326,10 +1405,11 @@ enum Section34ConformanceAndPerformanceAudit {
           drop every such probe. No count check or ordering validator exists.
           None of the added suites was run here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12584 (the changes of 12541, 12564, 12576 and 12581; registry
+        DocMarkdown(#"""
+        Folded at 12584 (the changes of 12541, 12564, 12576 and 12581; registry
           read, no suite run), the registry evidence. It now holds 317 entries
           (116 script entries) with no duplicated first name, against 295/115 at
           12537. The additions wire previously untracked subsystem test targets
@@ -1341,17 +1421,18 @@ enum Section34ConformanceAndPerformanceAudit {
           as `probe.x64.control-flow`. During the interval, 12541 and 12564
           transiently registered `probes.build`, `probes.kernel` and
           `trace.counter-kernel` twice; 12581 removed the duplicate entries, and
-          the direct check above finds no duplicated first name at 12584. Gaps
-          unchanged: duplicate-name hygiene is a registry fact, not target
+          the direct check above finds no duplicated first name at 12584. **Gaps
+          unchanged:** duplicate-name hygiene is a registry fact, not target
           evidence; nothing here ran; and the generated-script-count regression
           recorded above still stands because the x86 memory-protection and
           system-call-fixture script suites continue to share one native image
           with `probe.x64.guarded-control-flow`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12750 (the changes of 12660, 12663, 12702, 12731, 12747
+        DocMarkdown(#"""
+        Folded at 12750 (the changes of 12660, 12663, 12702, 12731, 12747
           and 12749; registry/boundary files read, no suite run), §34.1's
           target evidence. `conformance/syscall-boundary.tsv` now records 70
           valid-index calls, five more than at 12654: `crashSetReporter`,
@@ -1361,16 +1442,17 @@ enum Section34ConformanceAndPerformanceAudit {
           `power-wakelocks` fuzz target is registered; the aarch64 LPA2 probe
           accepts a selectable QEMU; and QE-020 records the exact x64 UEFI
           slot-scenario boundary (tarboot's boot-path test kernel has no x64
-          entry) rather than simulating it. Gaps: none of these target runs
+          entry) rather than simulating it. **Gaps:** none of these target runs
           was executed here, the x64 slot scenario is explicitly not evidence of
           a real chain yet, and a boundary row is coverage evidence rather than
           a passing section suite. The generated-script-count regression and
           missing target composition evidence above stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13079 (the changes of 13078 and 13079; files read, neither
+        DocMarkdown(#"""
+        Folded at 13079 (the changes of 13078 and 13079; files read, neither
           test nor fuzz target run), §34.1's negative-evidence inventory. FZ-038
           registers `image-paging` as a fuzz target with a named failure vocabulary
           for integrity geometry, acceptance and lifecycle disagreements, proof
@@ -1380,15 +1462,16 @@ enum Section34ConformanceAndPerformanceAudit {
           attention-button release, no-command/no-link slots and power-fault
           surprise removal through `PciHotPlugSlot` and the hosted machine model
           (`tarwin-arch-hosted/kernel-ports/Tests/TarwinArchHostedDeviceTests/HotPlugTests.swift:85`
-          to `:171`). Gaps: inventory entries and host tests are not target
+          to `:171`). **Gaps:** inventory entries and host tests are not target
           conformance passes; the reference-hardware suites and linked-kernel
           composition evidence remain absent, and nothing in this round changes
           the section's Gap status.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13119 (the changes of 13114, 13117, 13118 and 13119; files
+        DocMarkdown(#"""
+        Folded at 13119 (the changes of 13114, 13117, 13118 and 13119; files
           read, nothing run), §34's evidence inventory. The direct-switch benchmark
           now includes repeated-round-trip scale and 16-versus-4,096 parked-receiver
           comparisons (`tarwin-ipc/tests/TarwinIPCTests/DirectSwitchBenchmarkTests.swift:264`
@@ -1400,10 +1483,11 @@ enum Section34ConformanceAndPerformanceAudit {
           was run in this audit, no reference-hardware result exists, and the
           generated-suite and composition gaps already recorded stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13138, 13139, 13162 and 13173 (harness and test evidence;
+        DocMarkdown(#"""
+        Folded at 13138, 13139, 13162 and 13173 (harness and test evidence;
           only the last run here). The Secure Boot variable-store builder makes
           tarboot's UEFI QEMU evidence reproducible but was not executed. The two
           hosted PCI changes add power-fault recovery and real-state-machine
@@ -1419,10 +1503,11 @@ enum Section34ConformanceAndPerformanceAudit {
           Section 34 remains Gap: no section's conformance suite passes on
           aarch64, x64 and rv64.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13206, 13284 and 13306 (all read, none run), end-to-end
+        DocMarkdown(#"""
+        Folded at 13206, 13284 and 13306 (all read, none run), end-to-end
           harness reliability evidence for §34.1. `snapshot-tree.sh` can now copy
           a caller-named file or directory seed plus its package dependency closure
           rather than the whole boot tree; the soft-reboot, handoff and slot
@@ -1433,10 +1518,11 @@ enum Section34ConformanceAndPerformanceAudit {
           the documented processor features. These are harness correctness changes
           only; no end-to-end scenario was run here and no conformance row changes.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Run here for the change of 13267: `nice -n 10 sh
+        DocMarkdown(#"""
+        Run here for the change of 13267: `nice -n 10 sh
           tarwin-sched/tests/X64SMPSchedulingProbe/run.sh` (run from
           `tessera-packages/tarwin`) exited 0 and printed
           `X64-SMP-SCHEDULING`. It therefore passed the probe's own host-disturbance
@@ -1450,10 +1536,11 @@ enum Section34ConformanceAndPerformanceAudit {
           these are diagnostic signals rather than proof or refutation of §12.9.
           Section 34 remains Gap: no section suite passes on aarch64, x64 and rv64.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15123 (the conformance changes of 14611, 14672, 14745,
+        DocMarkdown(#"""
+        Folded at 15123 (the conformance changes of 14611, 14672, 14745,
           14754 and 14762; read, nothing run), §34.1's negative and finite-suite
           evidence. `net-filter` and `net-filter-chain` are registered fuzz
           targets with the exact failure vocabularies recorded in section 21.
@@ -1472,12 +1559,13 @@ enum Section34ConformanceAndPerformanceAudit {
           composition that now builds makes an unbuildable boundary stale until
           QEMU establishes the new one, and the partial marker must follow the
           composition outcome (`conformance/e2e/Sources/BootChainEvidence/CompositionConsistency.swift:1`
-          to `:64`; `check-composition-boundaries.sh`). Gaps: these are
+          to `:64`; `check-composition-boundaries.sh`). **Gaps:** these are
           harness correctness improvements only; no fuzz target, packetdrill
           corpus, QEMU guest, storage case or composition check was run here,
           and no section suite passes on aarch64, x64 and rv64. Section 34
           remains Gap.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }

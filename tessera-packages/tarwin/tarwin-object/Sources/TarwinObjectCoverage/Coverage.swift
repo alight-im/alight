@@ -5,9 +5,49 @@ import TarwinObject
 /// real allocation, handle-enforcement and observer paths and reports the
 /// exact outcome vocabulary of the acceptance definition.
 public enum ObjectCoveragePopulation {
-  public static let types: [UInt32] = Array(0...32)
+  /// Tarwin's implemented LibTessera numbering plus every Tessera-reserved
+  /// code through 255 and the first future-backend code. A population that
+  /// stopped at 32 could not distinguish a correct allocation refusal from a
+  /// code path that accidentally minted reserved or backend object types.
+  public static let types: [UInt32] = Array(0...256)
   public static let rights: [UInt32] = Array(0...15)
-  public static let signals: [UInt32] = Array(0...6) + Array(24...31)
+  /// The complete 32-bit signal numbering. Bits 7...15 are presently
+  /// unassigned per-object low bits, bits 16...23 are architecturally
+  /// reserved, and bits 24...31 are user signals; every row must still show
+  /// the exact acceptance or refusal behavior rather than disappearing from
+  /// the evidence population.
+  public static let signals: [UInt32] = Array(0...31)
+
+  /// The expected type row for the current implementation epoch. Type zero
+  /// is the defined absence-of-object marker; codes 1...16 and Tarwin's
+  /// 19...32 must allocate, while 17/18 and the not-yet-implemented Tessera
+  /// range 33...255 must refuse closed. Code 256 is outside both populations.
+  public static func expectedTypeOutcome(_ code: UInt32) -> String {
+    switch code {
+    case 0, 1...16, 19...32:
+      return "defined-pass"
+    case 17, 18, 33...255:
+      return "reserved-rejected"
+    default:
+      return "unknown-rejected"
+    }
+  }
+
+  /// The expected signal row. Defined bits must both observe through a kind
+  /// that defines them and refuse through a kind that does not. Unassigned
+  /// low bits and architecturally reserved bits must refuse closed.
+  public static func expectedSignalOutcome(_ bit: UInt32) -> String {
+    switch bit {
+    case 0...6, 24...31:
+      return "observed"
+    case 7...15:
+      return "undefined-rejected"
+    case 16...23:
+      return "reserved-rejected"
+    default:
+      return "unknown-rejected"
+    }
+  }
 }
 
 private func makeHeader(
@@ -58,7 +98,7 @@ private func typeCreationSucceeds(_ source: borrowing KoidSource, kind: UInt32) 
 public func objectTypeOutcome(_ source: borrowing KoidSource, code: UInt32) -> String {
   let created = typeCreationSucceeds(source, kind: code)
   switch code {
-  case 17, 18:
+  case 17, 18, 33...255:
     return created ? "reserved-accepted" : "reserved-rejected"
   case 0:
     return created ? "defined-allocated" : "defined-pass"
@@ -103,37 +143,106 @@ public func objectRightEnforced(bit: UInt32) -> Bool {
   return enforced
 }
 
-/// Exercise one signal through the object-owned observer mechanism, not just
-/// the atomic word. A one-shot observer must receive exactly the asserted bit.
-public func objectSignalObserved(bit: UInt32) -> Bool {
-  guard bit < 32 else { return false }
+private func objectSignalArm(
+  kind: UInt32, bit: UInt32, deliver: Bool
+) -> SignalObserverArm? {
+  guard bit < 32 else { return nil }
   let flag = UInt32(1) << bit
   let storage = UnsafeMutableBufferPointer<SignalObserver>.allocate(capacity: 1)
   storage.initialize(repeating: SignalObserver())
   let state = UnsafeMutablePointer<SignalObserverState>.allocate(capacity: 1)
   state.initialize(to: SignalObserverState())
-  defer {
+  guard let observers = SignalObserverSet(observers: storage, state: state) else {
     storage.deinitialize()
     storage.deallocate()
     state.deinitialize(count: 1)
     state.deallocate()
+    return nil
   }
-  guard let observers = SignalObserverSet(observers: storage, state: state) else { return false }
   let ids = KoidSource()
-  guard let object = makeHeader(ids, kind: TarwinKind.event, rights: 0xffff) else { return false }
-  defer { destroyHeader(object) }
+  guard let object = makeHeader(ids, kind: kind, rights: 0xffff) else {
+    storage.deinitialize()
+    storage.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+    return nil
+  }
 
   var posted: [UInt32] = []
   var portWord: UInt64 = 0x5150
-  return withUnsafePointer(to: &portWord) { port in
-    let rawPort = UnsafeRawPointer(port)
-    guard case .armed(_, delivered: false) = observers.arm(
-      signals: flag, mode: .once, port: rawPort, key: 7, currentSignals: 0,
+  let observed = withUnsafePointer(to: &portWord) { port -> SignalObserverArm? in
+    let arm = ObjectLifetime.armObserver(
+      header: object.pointee, observers: observers,
+      signals: flag, mode: .once, port: UnsafeRawPointer(port), key: 7,
       post: { posted.append($0.signals) })
-    else { return false }
+    guard deliver, case .armed(_, delivered: false) = arm else { return arm }
     _ = object.pointee.updateSignals(clear: 0, set: flag)
     observers.signalChanged(object.pointee.signals) { posted.append($0.signals) }
-    return posted == [flag]
+    return posted == [flag] ? arm : nil
+  }
+
+  if let observed, case .armed(let ticket, delivered: _) = observed {
+    _ = observers.cancel(ticket)
+  }
+  destroyHeader(object)
+  storage.deinitialize()
+  storage.deallocate()
+  state.deinitialize(count: 1)
+  state.deallocate()
+  return observed
+}
+
+/// Exercise one signal through the validated object-lifetime observer edge,
+/// not just the atomic word or the raw observer set. A one-shot observer must
+/// receive exactly the asserted bit on a kind whose vocabulary defines it.
+public func objectSignalObserved(kind: UInt32, bit: UInt32) -> Bool {
+  guard let arm = objectSignalArm(kind: kind, bit: bit, deliver: true) else { return false }
+  if case .armed = arm { return true }
+  return false
+}
+
+/// A mask outside one kind's signal vocabulary must be refused before any
+/// observer publication. Returning true means the invalid admission never
+/// existed, not merely that no signal happened to arrive.
+public func objectSignalRefused(kind: UInt32, bit: UInt32) -> Bool {
+  guard let arm = objectSignalArm(kind: kind, bit: bit, deliver: false) else { return false }
+  if case .invalid = arm { return true }
+  return false
+}
+
+private let coverageSignalKinds: [UInt32] = Array(1...16) + Array(19...32)
+
+private func firstSignalKind(defining flag: UInt32, _ expected: Bool) -> UInt32? {
+  coverageSignalKinds.first {
+    (TarwinObjectSignals.definedMask(kind: $0) & flag != 0) == expected
+  }
+}
+
+/// Produce the exact evidence row for one signal bit. For a defined bit the
+/// row is healthy only after both halves of the kind-specific vocabulary are
+/// exercised: admission and delivery on one defining kind, refusal on one
+/// non-defining kind. Bits 7...15 are currently unassigned low bits and bits
+/// 16...23 are architecturally reserved, so no defining kind may exist and a
+/// representative Event admission must fail closed.
+public func objectSignalOutcome(bit: UInt32) -> String {
+  guard bit < 32 else { return "unknown-rejected" }
+  let flag = UInt32(1) << bit
+  switch bit {
+  case 16...23:
+    guard firstSignalKind(defining: flag, true) == nil else { return "reserved-defined" }
+    return objectSignalRefused(kind: TarwinKind.event, bit: bit)
+      ? "reserved-rejected" : "reserved-accepted"
+  case 7...15:
+    guard firstSignalKind(defining: flag, true) == nil else { return "undefined-defined" }
+    return objectSignalRefused(kind: TarwinKind.event, bit: bit)
+      ? "undefined-rejected" : "undefined-accepted"
+  default:
+    guard let positive = firstSignalKind(defining: flag, true),
+      let negative = firstSignalKind(defining: flag, false)
+    else { return "vocabulary-incomplete" }
+    guard objectSignalObserved(kind: positive, bit: bit) else { return "not-observed" }
+    guard objectSignalRefused(kind: negative, bit: bit) else { return "foreign-kind-accepted" }
+    return "observed"
   }
 }
 
@@ -151,16 +260,18 @@ public struct ObjectCoverageReport: Sendable {
       rightOutcomes[bit] = objectRightEnforced(bit: bit) ? "enforced" : "not-enforced"
     }
     for bit in ObjectCoveragePopulation.signals {
-      signalOutcomes[bit] = objectSignalObserved(bit: bit) ? "observed" : "not-observed"
+      signalOutcomes[bit] = objectSignalOutcome(bit: bit)
     }
   }
 
   public var healthy: Bool {
     ObjectCoveragePopulation.types.allSatisfy {
-      typeOutcomes[$0] == ($0 == 17 || $0 == 18 ? "reserved-rejected" : "defined-pass")
+      typeOutcomes[$0] == ObjectCoveragePopulation.expectedTypeOutcome($0)
     }
       && ObjectCoveragePopulation.rights.allSatisfy { rightOutcomes[$0] == "enforced" }
-      && ObjectCoveragePopulation.signals.allSatisfy { signalOutcomes[$0] == "observed" }
+      && ObjectCoveragePopulation.signals.allSatisfy {
+        signalOutcomes[$0] == ObjectCoveragePopulation.expectedSignalOutcome($0)
+      }
   }
 
   public func render(collection: String, arch: String, build: String) -> String {

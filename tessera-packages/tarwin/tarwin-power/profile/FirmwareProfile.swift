@@ -116,3 +116,39 @@ public func firmwarePowerLinkProfile(
   }
   return total
 }
+
+// Instantiates the regulator suspend-state and coupling graph decoders. Their
+// caller-pinned scratch is deliberately part of the profile signature so the
+// Embedded object check covers the exact allocation-free scan, sort, graph
+// validation and atomic copy paths rather than only typechecking the public
+// declarations.
+public func firmwareRegulatorStateAndCouplingProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ states: UnsafeMutablePointer<DeviceTreeRegulatorSuspendState>, _ stateCount: Int,
+  _ stateDepth: UnsafeMutablePointer<DeviceTreeRegulatorSuspendScanFrame>,
+  _ couplings: UnsafeMutablePointer<DeviceTreeRegulatorCoupling>, _ couplingCount: Int,
+  _ couplingScratch: UnsafeMutablePointer<DeviceTreeRegulatorCoupling>,
+  _ couplingNodes: UnsafeMutablePointer<DeviceTreeRegulatorCouplingNode>,
+  _ couplingDepth: UnsafeMutablePointer<DeviceTreeRegulatorCouplingScanFrame>,
+  _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  var total = 0
+  if case .success(let count) = deviceTreeRegulatorSuspendStates(
+    tree,
+    into: UnsafeMutableBufferPointer(start: states, count: stateCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: stateDepth, count: depthCount))
+  {
+    total += count
+  }
+  if case .success(let count) = deviceTreeRegulatorCouplings(
+    tree,
+    into: UnsafeMutableBufferPointer(start: couplings, count: couplingCount),
+    scratchCouplings: UnsafeMutableBufferPointer(start: couplingScratch, count: couplingCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: couplingNodes, count: couplingCount),
+    scratchDepth: UnsafeMutableBufferPointer(start: couplingDepth, count: depthCount))
+  {
+    total += count
+  }
+  return total
+}

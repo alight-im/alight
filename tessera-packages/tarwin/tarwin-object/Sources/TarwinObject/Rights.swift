@@ -50,16 +50,29 @@ public enum TarwinObjectRights {
     }
   }
 
+  /// The exact initial rights of a `Thread.spawn` capability. This is a
+  /// type-specific replacement for the §3.3 default mask, not a narrowing of
+  /// it: the specification names exactly Wait | Inspect | Manage |
+  /// SetProperty | Duplicate and explains that Transfer is absent because
+  /// threads never cross processes. Read, Write and Signal are absent for the
+  /// same reason: they are simply not part of the thread creation grant.
+  public static let threadCreated: UInt64 =
+    TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage
+    | TarwinRights.setProperty | TarwinRights.duplicate
+
   /// Compute the default rights of a caller-created object of `kind`.
   /// `nodeFilesystemRightsAllowed` is the creation path's already-enforced
   /// entitlement evidence for the four Node filesystem extras; it is ignored
   /// for every other kind. Presence rights always exclude duplication and
   /// transfer so the specified unshareable capability cannot exist even by
-  /// default construction.
+  /// default construction. Thread creation is the other explicit exception:
+  /// its type-specific call contract replaces the generic default mask with
+  /// `threadCreated` exactly.
   @_semantics("tarwin.context.any")
   public static func defaultCreatedRights(
     kind: UInt32, nodeFilesystemRightsAllowed: Bool
   ) -> UInt64 {
+    if kind == TarwinKind.thread { return threadCreated }
     var rights = TarwinRights.defaultCreated
     if kind == TarwinKind.memory { rights |= TarwinRights.map }
     if kind == TarwinKind.node && nodeFilesystemRightsAllowed {

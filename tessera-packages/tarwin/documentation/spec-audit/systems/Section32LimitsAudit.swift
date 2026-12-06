@@ -11,7 +11,7 @@ enum Section32LimitsAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34038–34236. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 34038–34236. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "34038-34236")
@@ -19,8 +19,8 @@ enum Section32LimitsAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 15432 (the change of 15402; read, not run). Massive-scale
+        DocMarkdown(#"""
+        Folded at 15432 (the change of 15402; read, not run). Massive-scale
           host evidence now covers 65,536 in-flight transferred handles across a
           full channel queue, the full 1,048,576-mapping population, hundreds of
           thousands of live object headers under churn, 1,048,576 accounted
@@ -30,10 +30,11 @@ enum Section32LimitsAudit {
           component evidence; composed-kernel behavior at those populations is
           still unproven. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15319 (the change of 15265, AC-048; read, not run). The new
+        DocMarkdown(#"""
+        Folded at 15319 (the change of 15265, AC-048; read, not run). The new
           massive-scale package sustains §32 populations rather than only testing
           admission boundaries: full 65,536 and 1,048,576 handle tables, full
           channel/port/timer populations, 8,192 resident threads, 4,096 mappings,
@@ -45,10 +46,11 @@ enum Section32LimitsAudit {
           kernel sustaining those populations or the §32 interaction of limits
           with real object lifetime, memory and scheduling. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
+        DocMarkdown(#"""
+        Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
           channel queue, ring entries, CPUs in the scheduler and the allocator
           (see §14), probe budget. Threads per process: default and policy ceiling
           `tarwin-object/Sources/TarwinObject/JobTree.swift` (`ThreadLayout`), applied
@@ -57,10 +59,11 @@ enum Section32LimitsAudit {
           (`JobPolicyWire.limits`, EX-130), enforced at thread admission
           `tarwin-object/Sources/TarwinObject/ProcessExecution.swift` (`join`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Row by row at 2464. CPUs:
+        DocMarkdown(#"""
+        Row by row at 2464. CPUs:
           `tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:182`,
           `PlacementBoard.swift:42`. Physical memory:
           `tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`. Processes,
@@ -78,26 +81,29 @@ enum Section32LimitsAudit {
           `tarwin-hv/Sources/TarwinHV/Guest.swift:84`, `:246`. Probe budget and
           map capacity: `tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • "Mappings per process | 1,048,576": closed at 2635 (MM-195).
+        DocMarkdown(#"""
+        "Mappings per process | 1,048,576": closed at 2635 (MM-195).
           `maximumMappingsPerProcess`
           (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:158`) bounds the
           mapping-record storage an address space is given; `UserAddressSpace.init`
           refuses more (`:177`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gaps: "NUMA nodes | 64": no NUMA code in any kernel package (only the
+        DocMarkdown(#"""
+        **Gaps:** "NUMA nodes | 64": no NUMA code in any kernel package (only the
           conformance catalogue key, the host-suite registry entry and the guest's
           limit table, `conformance/guest/Sources/GuestCases/Limits.swift`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 4484 (AC-037, the change of 4482; read, not run):
+        DocMarkdown(#"""
+        Folded at 4484 (AC-037, the change of 4482; read, not run):
           `limits.mappings` has a guest case
           (`conformance/guest/Sources/GuestCases/Limits.swift`,
           `conformance/check-limits-guest.sh`) that finds the most mapping
@@ -108,10 +114,11 @@ enum Section32LimitsAudit {
           machine directly; no kernel image with a process is involved. NUMA
           nodes remain the one row without a case.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read row by row, caller by caller, at 8320 (read, nothing run).
+        DocMarkdown(#"""
+        Re-read row by row, caller by caller, at 8320 (read, nothing run).
           "Caller" is a source outside tests, benchmarks and the conformance
           guest. The linked kernel (`tessera/build/tarwin-kernel`) composes one
           processor (`Sources/TarwinKernel/MemoryStage.swift:61`,
@@ -119,10 +126,11 @@ enum Section32LimitsAudit {
           the hosted kernel (`tessera/build/tarwin-hosted`) is the one
           composition with processes.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
+        DocMarkdown(#"""
+        "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
             (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:181`,
             enforced at `:283`), `SchedulerPlacementBoard`
             (`PlacementBoard.swift:42`, `:51`), the topology
@@ -131,19 +139,21 @@ enum Section32LimitsAudit {
             and the allocator (`tarwin-mm/Sources/TarwinMM/AllocatorStructure.swift:42`,
             `BuddySet.swift:58`, `KernelHeap.swift:37`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Physical memory | 2^52 bytes": present.
+        DocMarkdown(#"""
+        "Physical memory | 2^52 bytes": present.
             `physicalMemoryAddressLimit`
             (`tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`) is checked
             for every entry of a map (`:66`, `validPhysicalMemoryMap` `:76`) and
             for the direct map's blocks (`KernelAddressSpace.swift:382`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Processes (system) | 1,048,576": present as the ceiling of a job
+        DocMarkdown(#"""
+        "Processes (system) | 1,048,576": present as the ceiling of a job
             policy, in two places that agree:
             `tarwin-object/Sources/TarwinObject/JobTree.swift:41` with
             `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:67`,
@@ -151,38 +161,42 @@ enum Section32LimitsAudit {
             (counted at `:391`, `addProcess` `:438`). The system's count is the
             root job's; no source keeps a count apart from the job tree.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Threads per process": present. `ThreadLayout`
+        DocMarkdown(#"""
+        "Threads per process": present. `ThreadLayout`
             (`JobTree.swift:63`, `:64`; the default applied at `:75`), enforced
             at `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:548`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Handles per process": present. `HandleLayout`
+        DocMarkdown(#"""
+        "Handles per process": present. `HandleLayout`
             (`tarwin-object/Sources/TarwinObject/Handle.swift:2`, `:3`; the
             default applied at `JobTree.swift:80`), the table's storage bound
             at `HandleTable.swift:187`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Channel message | 65,536 bytes and 64 handles": present.
+        DocMarkdown(#"""
+        "Channel message | 65,536 bytes and 64 handles": present.
             `channelMessageFits`
             (`tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:105`), called by
             the queue (`TarwinIPCChannels/ChannelQueue.swift:112`, `:148`,
             `:220`) and by ring submissions (`PortSubmissions.swift:243`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Channel queue | 1,024 messages by default, 65,536 by option":
+        DocMarkdown(#"""
+        "Channel queue | 1,024 messages by default, 65,536 by option":
             the upper bound is present (`ChannelQueue.maxMessages`,
             `ChannelQueue.swift:46`, enforced at `:79` and at
             `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelChannelSpace.swift:144`).
-            Gap, stands (section 16's entry, "default 1,024 messages"):
+            **Gap, stands** (section 16's entry, "default 1,024 messages"):
             `ChannelQueue.defaultMessages` (`:45`) is read by the conformance
             guest (`conformance/guest/Sources/GuestCases/Limits.swift:273`) and
             by tests only. A `KernelChannelSpace` gives every channel the one
@@ -190,31 +204,35 @@ enum Section32LimitsAudit {
             channel 1,024 messages because its creator stated nothing, and no
             create call carries the option that selects a deeper queue.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Port pending user packets | 65,536": present
+        DocMarkdown(#"""
+        "Port pending user packets | 65,536": present
             (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:161`,
             `PortCredits.swift:11`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Ring entries | 64 to 65,536, powers of two": present
+        DocMarkdown(#"""
+        "Ring entries | 64 to 65,536, powers of two": present
             (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; the port call at
             `TarwinIPCObservers/PortCalls.swift:249`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Mappings per process" and "Memory object size | 2^46 bytes":
+        DocMarkdown(#"""
+        "Mappings per process" and "Memory object size | 2^46 bytes":
             present (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:157`,
             `:180`; `MemoryObject.swift:35`, `:405`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap, new: "Timers per process | 65,536". No source counts the
+        DocMarkdown(#"""
+        **Gap, new: "Timers per process | 65,536".** No source counts the
             timers of a process. The bound the entry cited,
             `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:148`, is the
             storage bound of one deadline queue, and the queue's one
@@ -243,10 +261,11 @@ enum Section32LimitsAudit {
             fails for a count `storageBytes` sized. What the row counts is
             open question 40.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap, new: "Virtual machines per process | 64". No source
+        DocMarkdown(#"""
+        **Gap, new: "Virtual machines per process | 64".** No source
             counts the machines of a process. `admitGuest`
             (`tarwin-hv/Sources/TarwinHV/Guest.swift:78`, the limit at `:84`)
             refuses at a count its caller passes, and its callers are tests
@@ -259,10 +278,11 @@ enum Section32LimitsAudit {
             (`tvmm/Sources/TVMMLinux/KvmGate.swift:252`), counts nothing and
             answers `limit` only when KVM itself refuses.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Virtual CPUs per machine | 512": the constant is present and
+        DocMarkdown(#"""
+        "Virtual CPUs per machine | 512": the constant is present and
             `admitVcpu` (`Guest.swift:247`) has the same callers as
             `admitGuest`: tests and the guest case (`Limits.swift:572`). The
             in-kernel interrupt controller is sized for 512
@@ -270,20 +290,22 @@ enum Section32LimitsAudit {
             refuses index 512 itself (`KvmGate.swift:429`). Mechanism without
             a kernel caller, as section 23 records.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "Probe worst-case instructions" and "Probe map capacity": present
+        DocMarkdown(#"""
+        "Probe worst-case instructions" and "Probe map capacity": present
             (`tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`; checked
             at `Artifact.swift:119`, `:191`, `HookPoint.swift:111`, `:174`,
             `Runtime.swift:62`, `Hash.swift:32`, `Profile.swift:66`, and by
             the probe compiler, `compiler/Sources/ProbeAnalysis/Analyze.swift:199`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "NUMA nodes | 64": Gap, narrowed at 8396 and standing in the
-            kernel (AH-063, the changes of 8347 and 8370; read).
+        DocMarkdown(#"""
+        "NUMA nodes | 64": **Gap, narrowed at 8396 and standing in the
+            kernel** (AH-063, the changes of 8347 and 8370; read).
             The hosted machine can now state nodes:
             `HostedMemoryNodeTopology`
             (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MemoryNodes.swift:29`)
@@ -302,6 +324,7 @@ enum Section32LimitsAudit {
             sixty-fifth. The row still has no guest case
             (`Limits.swift:17`), and AC-028 stands for it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
     }

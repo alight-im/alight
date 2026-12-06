@@ -11,7 +11,7 @@ enum Section23HypervisorAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 26799–27341. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 26799–27341. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "26799-27341")
@@ -19,8 +19,8 @@ enum Section23HypervisorAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 16161 (the change of 16142; read, not run), §23.6. Nested entry
+        DocMarkdown(#"""
+        Folded at 16161 (the change of 16142; read, not run), §23.6. Nested entry
           reflection semantics are corrected at the instruction boundary: a reflected
           inner exit completes the guest hypervisor's `enterGuest`, an outer-consumed
           exit does not, and outer machine work is not counted as outer guest
@@ -29,10 +29,11 @@ enum Section23HypervisorAudit {
           TVISA engine only; no hardware nested virtualization port ran. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15879 (the change of 15824, HV-034; read, not run), §23.6.
+        DocMarkdown(#"""
+        Folded at 15879 (the change of 15824, HV-034; read, not run), §23.6.
           `tarwin-hv/nested` now implements one architecture-neutral
           trap-and-redirect nested-virtualization contract. A guest hypervisor's
           inner vCPU is a validated 4/16 KiB little-endian register page;
@@ -50,20 +51,22 @@ enum Section23HypervisorAudit {
           booted hypervisor yet runs this engine through FEAT_NV2, VMCS
           shadowing, nested SVM or nested H. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15640; read, not run), §23.
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15640; read, not run), §23.
           `tarwin-hv` now rejects malformed AArch64 trap syndromes in the
           hypercall and system-exit paths rather than decoding them into
           behavior (`tarwin-hv/Sources/TarwinHV/Hypercall.swift`,
           `SystemExit.swift`), with the fuzz corpus recording the defect class
           (`conformance/fuzz/README.md`). Host tests only. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13729 (the change of 13717, HV-033; `SVMExitFuzzTests` run
+        DocMarkdown(#"""
+        Folded at 13729 (the change of 13717, HV-033; `SVMExitFuzzTests` run
           here, 2 passed): vCPU register-set calls now
           ask the backing whether the architecture and wired slots offer the set
           before validating or pinning the caller's buffer, so unsupported-feature
@@ -75,10 +78,11 @@ enum Section23HypervisorAudit {
           The `system-exit` defect `arm-malformed-esr-accepted` remains open. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13693 (the change of 13686, FZ-040; read, not run): the
+        DocMarkdown(#"""
+        Folded at 13693 (the change of 13686, FZ-040; read, not run): the
           `system-exit` fuzz target mutates aarch64 ESR syndromes and rv64
           virtual-instruction trap state against an independent decode oracle,
           including HVC immediates and RES0 bits, WFI/WFE interrupt shapes, MSR/MRS
@@ -89,10 +93,11 @@ enum Section23HypervisorAudit {
           (`conformance/fuzz/README.md:90`). This is negative conformance evidence,
           not a passed row. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the change of 13401, FZ-039; read, not run): the
+        DocMarkdown(#"""
+        Folded at 13568 (the change of 13401, FZ-039; read, not run): the
           `svm-exit` fuzz target mutates raw AMD #VMEXIT codes, information words,
           registers, MSR policy, decode-assist bytes and VMRUN quarantine state
           against an independent architectural oracle. Its first landing exposed and
@@ -104,27 +109,30 @@ enum Section23HypervisorAudit {
           is a failing-closed gap in implementation evidence, not a waiver. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §23.1: creation is refused without the entitlement or the resource
+        DocMarkdown(#"""
+        §23.1: creation is refused without the entitlement or the resource
           (`tarwin-hv/Sources/TarwinHV/Guest.swift:78`, `admitGuest`); the
           entitlement is read from the signed set at
           `tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:349`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §23.3 `dirtyLog`: bitmap `DirtyLog.swift`, ring `DirtyRing.swift`.
+        DocMarkdown(#"""
+        §23.3 `dirtyLog`: bitmap `DirtyLog.swift`, ring `DirtyRing.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §23.6, read at 2456 ("on hardware with FEAT_NV2, VMCS shadowing or
+        DocMarkdown(#"""
+        §23.6, read at 2456 ("on hardware with FEAT_NV2, VMCS shadowing or
           nested SVM, or the RISC-V nested H facilities, `configuration.nested`
           exposes virtualization to the guest; elsewhere it is unavailable";
           "Arm CCA realms, AMD SEV-SNP and Intel TDX, behind
-          `configuration.confidential`"): Gap. Only the admission exists:
+          `configuration.confidential`"): **Gap.** Only the admission exists:
           `admitGuest` refuses `nested` or `confidential` when the host's
           `GuestCapabilities` (`Guest.swift:50`) lacks them, and requires
           attestation and separate support for the combination (HV-002). The
@@ -140,20 +148,22 @@ enum Section23HypervisorAudit {
           composition has to build the capabilities from the CPU for that to be
           what happens.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
+        DocMarkdown(#"""
+        §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
           ten exit kinds `tarwin-hv/Sources/TarwinHV/Guest.swift:150`.
           A vCPU stopped at a wait exit is re-entered only when its controller has
           an interrupt; `run` sleeps meanwhile (`Guest.swift`
           `begin(_:interruptPending:)`, `Native.swift` `runIdleAwareCpu`, HV-023).
           No architecture run path calls it yet: the probes still use `runCpu`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
+        DocMarkdown(#"""
+        §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
           `VMXControls.swift:18`. §23.5: `Assignment.swift:16`.
           Nested page tables for NPT `GuestRadixTables.swift:4`.
           SVM host mode: VMCB layout, admission, control area, ASID pool, exit
@@ -184,10 +194,11 @@ enum Section23HypervisorAudit {
           To verify: `VMXGuestCpu` on a VMX processor with a real guest; nothing has
           executed it outside host tests.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gaps: nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
+        DocMarkdown(#"""
+        **Gaps:** nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
           yet (its stage-two probes still carry their own entry stubs); aarch64 has
           no guest-entry routine in its architecture package; GICv4.1 direct injection
           (`GICv4.swift:1`: capability gate, vPE identifiers, VMAPP/VMAPTI/VMOVI/VMOVP
@@ -199,10 +210,11 @@ enum Section23HypervisorAudit {
           TS-105), but no kernel composition forwards them to it yet;
           §23.8 targets are unmeasured.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2620 (HV-026, VM-043, landed at 2605), §23.2 and §23.3 on x64:
+        DocMarkdown(#"""
+        At 2620 (HV-026, VM-043, landed at 2605), §23.2 and §23.3 on x64:
           `VMXGuestCpu` has now run on a VMX processor. `tarwin-hv/tests/VMXMachine`
           is a bare-metal Embedded Swift image that is the whole kernel of one
           QEMU/KVM machine with nested VMX and runs the package's stage-two
@@ -222,10 +234,11 @@ enum Section23HypervisorAudit {
           (`tessera/build/tarwin-kernel/README.md:59`), and no linked kernel
           calls the hypervisor. SVM, aarch64 and rv64 have no such run.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • HV-028, §23.3 `getRegisters`/`setRegisters` on x64: sets 4 (extended
+        DocMarkdown(#"""
+        HV-028, §23.3 `getRegisters`/`setRegisters` on x64: sets 4 (extended
           processor state), 5 (the in-kernel local APIC) and 6 (the XSAVE image)
           complete the context of a stopped vCPU, so that §24.4 snapshots and
           migration have something to carry. Layout and validation
@@ -235,17 +248,18 @@ enum Section23HypervisorAudit {
           call routing `tarwin-hv/Sources/TarwinHVCalls/IntegerCalls.swift`
           (`transferContextState`). Proven by host tests only
           (`tests/TarwinHVCallTests/IntegerCallTests.swift`,
-          `tests/TarwinHVTests/VMXGuestCpuTests.swift`). Gaps: the VMX machine
+          `tests/TarwinHVTests/VMXGuestCpuTests.swift`). **Gaps:** the VMX machine
           monitor does not carry these sets (its mailbox payload is 64 words), so
           no real processor has had a context restored through this code; no
           kernel composition implements the hook; aarch64 and rv64 have no
           equivalent sets (system registers, GIC/AIA state, vector state), and SVM
           has no run path to capture from.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Read at 2973, clause by clause, caller by caller. The kernel profile
+        DocMarkdown(#"""
+        Read at 2973, clause by clause, caller by caller. The kernel profile
           first: `tarwin-hv/check-profile.sh` was run here at 2916 (before HV-028
           landed) and passes on
           `aarch64-none-none-elf`, `x86_64-unknown-none-elf` and
@@ -253,12 +267,13 @@ enum Section23HypervisorAudit {
           -no-allocations`, Embedded Swift), so HV-027's statement holds and
           `tessera/build/tarwin-kernel/README.md:59`, which still lists
           `TarwinHV` as not compiling there, is out of date. The rest of the
-          read found the following, each a Gap unless said otherwise.
+          read found the following, each a **Gap** unless said otherwise.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §23.3, the calls. `VirtualMachineCalls`
+        DocMarkdown(#"""
+        §23.3, the calls. `VirtualMachineCalls`
             (`tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:113`) and
             `IntegerRegisterCalls` (`IntegerCalls.swift:74`) decode the eleven
             numbered calls (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151`
@@ -273,10 +288,11 @@ enum Section23HypervisorAudit {
             composes them, so every hypervisor call from a process is refused as
             unknown.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.1 ("Creating virtual machines requires the entitlement
+        DocMarkdown(#"""
+        §23.1 ("Creating virtual machines requires the entitlement
             `tessera.hypervisor` (VMMs, the Android subsystem, developer tools)
             or the `Hypervisor` resource."):
             the decision `virtualMachineCreationPermitted`
@@ -285,10 +301,11 @@ enum Section23HypervisorAudit {
             answer as booleans that only tests and the conformance guest
             (`conformance/guest/Sources/GuestCases/Limits.swift:424`) supply.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
+        DocMarkdown(#"""
+        §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
             host mode on x64, and in HS-mode on rv64."): on aarch64 the linked
             kernel does enter the VHE host regime and checks the read-back
             (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:94`
@@ -300,10 +317,11 @@ enum Section23HypervisorAudit {
             `hedeleg` or `hideleg` (`tarwin-arch-rv64/Sources/TarwinArchRv64/GuestEntry.swift:33`
             leaves `hgatp` to its caller).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.2 ("One guest CPU, run by the thread that created it"):
+        DocMarkdown(#"""
+        §23.2 ("One guest CPU, run by the thread that created it"):
             `VirtualCpuState` refuses another thread (`Guest.swift:176`, `:206`) -
             mechanism. `admitVcpu` (`Guest.swift`) bounds a machine at §32's 512
             virtual CPUs and by nothing else (HV-029): it no longer refuses a
@@ -312,10 +330,11 @@ enum Section23HypervisorAudit {
             §23.8's density target presumes. §24.2's "Up to the host's count" is
             tvmm's, not the kernel's.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
+        DocMarkdown(#"""
+        §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
             run."): `GuestExit` (`Guest.swift:149`) names the ten kinds and the
             exit record carries them (`ExitWire.swift`, twelve words). `.reset`
             is produced by nothing. `.shutdown` is produced on x64 only
@@ -332,18 +351,20 @@ enum Section23HypervisorAudit {
             `admitAssignment` (`Guest.swift:105`) have no caller outside the
             package and its tests.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
+        DocMarkdown(#"""
+        §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
             the call returns the bitmap only, at most 64 words a call
             (`MachineCalls.swift:92`, `:222`). The ring of decision HV-011
             (`DirtyRing.swift`) is reached by no call and by no run path.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
+        DocMarkdown(#"""
+        §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
             on x64 the sets are now the complete context of a stopped virtual CPU
             (HV-028, landed at 2933, entry above; `IntegerCalls.swift:127` to
             `:137`). On aarch64 and rv64 they remain integer, program and
@@ -354,10 +375,11 @@ enum Section23HypervisorAudit {
             (incremental, using TRFS clones), restore, live migration between
             hosts") has to save. Open question 22.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
+        DocMarkdown(#"""
+        §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
             and scaling"): the VMX run path writes the TSC offset
             (`VMXGuestCpu.swift:441`) and neither TSC scaling nor APICv or posted
             interrupts; `X64TscScaling` (`SVMHost.swift:262`) is used inside that
@@ -365,19 +387,21 @@ enum Section23HypervisorAudit {
             (`GuestInterruptFile.swift`), the virtual timers and `GuestClock`
             have no caller outside the package and its tests.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
+        DocMarkdown(#"""
+        §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
             resource or a DeviceKit grant"): `Assignment.swift:14` orders the
             steps over five closures (reserve the stopped device, install nested
             translation, route posted interrupts, map isolated, enable); nothing
             in `tarwin-device` or an architecture package supplies them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
+        DocMarkdown(#"""
+        §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
             (virtio and the paravirtual GPU), the paravirtual clock, steal-time
             accounting and paravirtual spin and yield hints."): the guest side is
             `Paravirtual.swift` (`HypervisorPresence` `:462`, `ParavirtualClock`
@@ -401,25 +425,27 @@ enum Section23HypervisorAudit {
             stands (no scheduler, lock, clock or watchdog code of Tarwin
             consumes a paravirtual record on the host or on a target).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
+        DocMarkdown(#"""
+        §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
             LibTessera's versioning."): `tarwin-update/Sources/TarwinUpdate/Versioning.swift:316`
             and `:325` hold the version comparison; `tessera/roadmap/16-libtessera.md`
             has no hypervisor domain. `libtessera/Sources/LibTesseraNative/Hypervisor.swift`
             now has the domain (one typed method per §23.3 operation, typed exits,
             chunked dirty log; LT-025 to LT-028), run against `TarwinHVCalls` in
             `libtessera/Tests/LibTesseraNativeTests/HypervisorKernelTests.swift`.
-            Gap: tvmm still reaches the calls through its own
+            **Gap:** tvmm still reaches the calls through its own
             `NativeHypervisor`, not through the domain, and the points of open
             question 22 (guest exceptions, dirty ring, further register sets)
             have no call for the domain to offer.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • §23.4 with §5.1 and §18.2 at 4354 (AH-047, folded at 4400; read,
+        DocMarkdown(#"""
+        §23.4 with §5.1 and §18.2 at 4354 (AH-047, folded at 4400; read,
           tests not run). The hosted virtualization hardware can inject
           directly: a `HostedVirtualizationUnit` made with `hasDirectInjection`
           gives a guest CPU a `HostedGuestInterruptFile`
@@ -429,17 +455,18 @@ enum Section23HypervisorAudit {
           is not resident raises its doorbell line; and a message vector can be
           remapped to a file (`routeMessageVector(slot:_:toGuest:interrupt:)`,
           `:258`), so an assigned device's interrupt reaches the guest without
-          interrupting a CPU. Gap that remains: no source outside
+          interrupting a CPU. **Gap that remains:** no source outside
           `tarwin-arch-hosted` and its tests names the file, the doorbell or the
           remapping (searched in every package and `tessera/build`). The posted
           interrupt, AVIC, GICv4.1 and AIA code of `tarwin-hv` and the "route
           posted interrupts" step of `Assignment.swift` are still not run
           against it, and the gaps of §23.4 and §23.5 above stand as written.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 5259 (the change of 5206; read, tests not run; it records
+        DocMarkdown(#"""
+        Folded at 5259 (the change of 5206; read, tests not run; it records
           no decision). The hosted machine now models §23.5's translation:
           `assign(device:to:)`
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/DeviceAssignment.swift:247`)
@@ -450,7 +477,7 @@ enum Section23HypervisorAudit {
           domain or assigned, never both; `invalidateGuestStage` (`:349`,
           `:361`) and `invalidateStageTwo` (`:377`, `:391`) drop cached nested
           translations and `staleAssignedTranslationCount` (`:401`) counts
-          those left. Gap: nothing of the hypervisor uses it. `assign(device:to:)`,
+          those left. **Gap:** nothing of the hypervisor uses it. `assign(device:to:)`,
           `bindGuestStage` and the invalidations are named by no source outside
           `tarwin-arch-hosted` and its `DeviceAssignmentTests`: `tarwin-hv`'s
           hosted port answers the call by appending the slot's name to a list
@@ -459,10 +486,11 @@ enum Section23HypervisorAudit {
           by nothing, so what the entries above record of §23.5 stands, with
           the model that closure would drive now present.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 6370 (AH-055 and AH-056, the change of 6289; read,
+        DocMarkdown(#"""
+        Folded at 6370 (AH-055 and AH-056, the change of 6289; read,
           `ConfidentialGuestTests` and `NestedVirtualizationTests` run: 14
           passed), §23.6. The hosted machine now models both optional
           features. Confidential guests: `HostedConfidentialGuest`
@@ -474,7 +502,7 @@ enum Section23HypervisorAudit {
           model of FEAT_NV2: `setNestedVirtualization(_:registerPage:)`
           (`Virtualization.swift:707`) redirects the guest's hypervisor
           registers to a page and its guest entry leaves with
-          `HostedGuestExit.nestedEntry` (`:366`). Gap that stands: no
+          `HostedGuestExit.nestedEntry` (`:366`). **Gap that stands:** no
           source outside `tarwin-arch-hosted` and its tests names
           `makeConfidentialGuest`, `setNestedVirtualization`, `nestedEntry` or
           `HostedConfidentialGuest`. `tarwin-hv` still has only the admission
@@ -485,20 +513,22 @@ enum Section23HypervisorAudit {
           reports available to the guest"). The entry above stands, with a
           machine the missing code could be tested on.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 6700, clause by clause, caller by caller (last re-read at
+        DocMarkdown(#"""
+        Re-read at 6700, clause by clause, caller by caller (last re-read at
           2973; `vmxRunPathExitBenchmark` run here, see §23.8 below; the other
           tests not run). The searches of the entries above were repeated in
           the sources of every package and of `tessera/build`, outside tests.
           The section's status does not change: the mechanisms are in
           `tarwin-hv`, and no kernel runs a guest.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Closed since 2973, a correction of the entries above: the
+        DocMarkdown(#"""
+        Closed since 2973, a correction of the entries above: the
             composition's README no longer lists `TarwinHV` as not compiling in
             the kernel profile (`tessera/build/tarwin-kernel/README.md:88` to
             `:91` names `TarwinNet` as the one module left), and the kernel
@@ -507,10 +537,11 @@ enum Section23HypervisorAudit {
             source of the kernel composition imports either, so the link keeps
             none of it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Closed in part, the first of the Gaps above ("nothing in
+        DocMarkdown(#"""
+        Closed in part, the first of the **Gaps** above ("nothing in
             `tarwin-hv` calls the x64 or rv64 guest-entry routines yet"): the
             VMX machine monitor enters guests through the architecture
             package's `tarwin_x64_vmx_run`
@@ -525,10 +556,11 @@ enum Section23HypervisorAudit {
             (no symbol of `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S`
             enters a guest).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3, the calls. Gap, stands. The conformers of
+        DocMarkdown(#"""
+        §23.3, the calls. **Gap, stands.** The conformers of
             `VirtualMachineCallContext` (`MachineCalls.swift:29`) and
             `RegisterCallContext` (`IntegerCalls.swift:8`) are the fuzzer's
             `MachineRecorder`
@@ -544,10 +576,11 @@ enum Section23HypervisorAudit {
             (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151` to
             `:161`) are refused as unknown by every kernel that boots.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3 ("CPU feature set"), new since 2973: on x64 the create
+        DocMarkdown(#"""
+        §23.3 ("CPU feature set"), new since 2973: on x64 the create
             call's feature word is the set of feature groups `X64GuestFeatures`
             (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:9`; HV-030,
             recorded in section 24), which `X64GuestCpuid` and `VMXGuestCpu`
@@ -557,11 +590,12 @@ enum Section23HypervisorAudit {
             shown whatever the run path of that architecture will pass through,
             and there is no such run path to say what that is.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
-            `Hypervisor` resource"). Gap, stands:
+        DocMarkdown(#"""
+        §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
+            `Hypervisor` resource"). **Gap, stands:**
             `virtualMachineCreationPermitted`
             (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift:21`)
             is still called by nothing; `admitGuest`, `admitVcpu` and
@@ -570,10 +604,11 @@ enum Section23HypervisorAudit {
             (`conformance/guest/Sources/GuestCases/Limits.swift:558`, `:563`,
             `:572`), which passes the permission as a constant.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
+        DocMarkdown(#"""
+        §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
             Stands as written: the linked kernel enters the VHE host regime on
             aarch64 and checks the read-back
             (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:69`
@@ -584,10 +619,11 @@ enum Section23HypervisorAudit {
             (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:1878`), and
             nothing writes `hgatp`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3, the exits. Stands: `.reset` is produced by nothing
+        DocMarkdown(#"""
+        §23.3, the exits. Stands: `.reset` is produced by nothing
             (`ExitWire.swift:19` encodes it, `ProgramState.swift:66` accepts
             it); `.shutdown` on x64 only (`SVMHost.swift:454`,
             `VMXGuestCpu.swift:1010`); `armSystemExit` and `rvSystemExit`
@@ -597,10 +633,11 @@ enum Section23HypervisorAudit {
             exception the VMM asked to see" has no way to be asked (open
             question 22).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
+        DocMarkdown(#"""
+        §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
             `X64TscScaling`, `GuestClock`, the virtual timers of aarch64 and
             rv64 (`ArmVirtualTimer.swift`, `RVVirtualTimer.swift`), the AIA
             guest interrupt file and `Assignment` (`Assignment.swift:5`) are
@@ -612,42 +649,46 @@ enum Section23HypervisorAudit {
             direct-injection, confidential and nested models (entries of 4354,
             5259 and 6370 above) still named only inside `tarwin-arch-hosted`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.7. Gap, stands: `HypervisorPresence`, `ParavirtualClock`,
+        DocMarkdown(#"""
+        §23.7. **Gap, stands:** `HypervisorPresence`, `ParavirtualClock`,
             `StealTimeClock`, `StealTimeAccount`, `ParavirtualKick` and
             `paravirtualSpinStep` (`Paravirtual.swift:462`, `:24`, `:244`,
             `:144`, `:264`, `:540`) are named by no source outside `tarwin-hv`
             and its tests. No kernel that boots under QEMU or tvmm asks whether
             it is a guest.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
+        DocMarkdown(#"""
+        §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
             operation refused for a missing feature is made from an `HvError`
             or a `VirtualObjectCreateOutcome`
             (`tarwin-trace/observe/Sources/TarwinObserveSites/SecurityDiagnostics.swift:75`,
             `:82`). `TarwinObserveSites` is imported by its tests only, so no
             refusal of §23.6 is reported by a kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §33 rule 5. Gap, stands: tvmm still reaches the calls through
+        DocMarkdown(#"""
+        §33 rule 5. **Gap, stands:** tvmm still reaches the calls through
             its own `TvmmNativeHypervisor`
             (`tvmm/Sources/TVMM/HypervisorCalls.swift:78`, made at
             `tvmm/Sources/TVMMLinux/HostMachine.swift:212`), not through
             LibTessera's hypervisor domain.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
+        DocMarkdown(#"""
+        §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
             "Hypercall handled in the kernel | ≤ 0.5 µs", "Guest CPU-bound
-            performance | ≥ 98% of bare metal"). Gap, with a first
-            measurement. One test measures an exit on Tarwin's run path:
+            performance | ≥ 98% of bare metal"). **Gap, with a first
+            measurement.** One test measures an exit on Tarwin's run path:
             `vmxRunPathExitBenchmark`
             (`tvmm/tests/TVMMTests/VmxMonitorGate.swift:33`) times a CPUID exit
             handled in the monitor and a port write that goes to the VMM and
@@ -671,19 +712,21 @@ enum Section23HypervisorAudit {
             guest CPU-bound performance, and SVM, aarch64 and rv64 have no
             measurement of any kind.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap, new (§8.1 rule 2): `TarwinHV` does not compile with
+        DocMarkdown(#"""
+        **Gap, new (§8.1 rule 2):** `TarwinHV` does not compile with
             `-no-allocations` since HV-030
             (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26`, `:50`);
             section 8 has the entry. The statement of the entry of 2973 that
             `check-profile.sh` passes is of 2916.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9598 (HV-031, the change of 9537; read,
+        DocMarkdown(#"""
+        Folded at 9598 (HV-031, the change of 9537; read,
           `VMXGuestCpuTests` and the `vmx-guest` fuzz tests run), §23.3. Four defects of the Intel run
           path that the `vmx-guest` fuzz target had listed as open are
           corrected in `tarwin-hv/Sources/TarwinHV/VMXGuestCpu.swift`: an NMI
@@ -697,32 +740,35 @@ enum Section23HypervisorAudit {
           nothing of NMI blocking, INIT or the records' alignment, so the row
           is where each is chosen, as §1.4 rule 1 asks.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Finding, the fuzz harness's owner's to fix: the harness still
+        DocMarkdown(#"""
+        **Finding, the fuzz harness's owner's to fix:** the harness still
             treats the four as open, so its test fails on main; section 34
             has the entry of this sequence.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 12129 (the change of 12102; read, tests not run), §23.4's
+        DocMarkdown(#"""
+        Folded at 12129 (the change of 12102; read, tests not run), §23.4's
           TSC scaling. The hosted virtualization unit now scales a guest CPU's
           counter by a fixed-point multiplier with 32 fractional bits before
           applying its virtual offset, in wrapping counter arithmetic
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Virtualization.swift:712`
           to `:724`). `setCounterScaling` refuses a zero multiplier, a machine
           built without the feature, a confidential guest whose construction is
-          closed, or a CPU while it runs (`:727` to `:739`). Gaps: this is
+          closed, or a CPU while it runs (`:727` to `:739`). **Gaps:** this is
           the hosted model's mechanism only. The hardware x64 implementations
           and the guest-capability composition gaps of §23 stand; no target
           hypervisor run used the scaling here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13119 (HV-032, the change of 13117; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 13119 (HV-032, the change of 13117; read, tests not run),
           §23.5's all-or-nothing device-assignment isolation. `Assignment.assign`
           (`tarwin-hv/Sources/TarwinHV/Assignment.swift:20` to `:83`) now unwinds a
           refused installation before answering: MMIO isolation, posted-interrupt
@@ -730,11 +776,12 @@ enum Section23HypervisorAudit {
           order. A teardown step that itself fails stops the sequence at exactly
           that partial state; the slot remains owned and never active so `release`
           or final object teardown can continue the same reverse-order teardown
-          (`:37` to `:57`). Gaps: the mechanism is host/package evidence, not a
+          (`:37` to `:57`). **Gaps:** the mechanism is host/package evidence, not a
           device assignment on hardware or a linked-kernel composition; §23.5's
           nested translation, posted-interrupt and MMIO isolation requirements
           remain unproven end to end.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }
