@@ -71,7 +71,7 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
 /// health field at a time while keeping the rest of the series well formed.
 func writePerformanceCapture(
   root: URL, ref: Reference, budget: Budget, system: String, trial: Int,
-  value: Int, collection: UUID, workload: String = "reference-workload",
+  value: Int, collection: UUID, workload: String? = nil,
   version: String = "1.0", configuration: String = String(repeating: "a", count: 64),
   compiler: String? = nil, statistic: String? = nil, independent: String = "yes",
   interference: String = "isolated", raw: String = "complete", samples: UInt64 = 128
@@ -92,7 +92,7 @@ func writePerformanceCapture(
     "system\t" + system,
     "build\t" + evidenceBuild(ref, system: system),
     "trial\t" + String(trial),
-    "workload\t" + workload,
+    "workload\t" + (workload ?? performanceRequiredWorkload(budget.name) ?? "reference-workload"),
     "workload-version\t" + version,
     "configuration\t" + configuration,
     "compiler\t" + compilerName,

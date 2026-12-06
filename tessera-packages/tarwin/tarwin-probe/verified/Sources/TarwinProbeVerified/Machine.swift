@@ -53,17 +53,20 @@ public struct VerifiedProbeMachine<
   public typealias Word = Base.Word
 
   public var base: Base
-  public var backing: Backing
+  /// The boot-pinned backing. It is referenced rather than owned because a
+  /// real backing store owns executable range reservations and must live for
+  /// the kernel's life; copying it would duplicate a destructive owner.
+  public let backing: UnsafePointer<Backing>
   public let verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>
 
   public init(
     base: Base,
     verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
-    backing: Backing
+    backing: UnsafePointer<Backing>
   ) {
     self.base = base
     unsafe self.verifier = verifier
-    self.backing = backing
+    unsafe self.backing = backing
   }
 
   // MARK: ProbeCallMachine
@@ -80,42 +83,42 @@ public struct VerifiedProbeMachine<
   }
 
   public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
-    let protection = unsafe backing.verifiedProbeStackProtection()
+    let protection = unsafe backing.pointee.verifiedProbeStackProtection()
     guard installProbeHelperVector(
       belowText: text, stackGuard: protection.guard, stackFailure: protection.failure),
       installedProbeHelperVectorIsExact(
         belowText: text, stackGuard: protection.guard, stackFailure: protection.failure),
       let vector = probeHelperVectorPage(belowText: text)
     else { return false }
-    guard unsafe backing.sealVerifiedProbeHelperVector(vector) else { return false }
-    guard unsafe backing.sealVerifiedProbeText(text) else {
-      unsafe backing.unsealVerifiedProbeHelperVector(vector)
+    guard unsafe backing.pointee.sealVerifiedProbeHelperVector(vector) else { return false }
+    guard unsafe backing.pointee.sealVerifiedProbeText(text) else {
+      unsafe backing.pointee.unsealVerifiedProbeHelperVector(vector)
       return false
     }
     return true
   }
 
   public func unsealProbeText(_ text: UnsafeMutableRawBufferPointer) {
-    unsafe backing.unsealVerifiedProbeText(text)
+    unsafe backing.pointee.unsealVerifiedProbeText(text)
     if let vector = probeHelperVectorPage(belowText: text) {
-      unsafe backing.unsealVerifiedProbeHelperVector(vector)
+      unsafe backing.pointee.unsealVerifiedProbeHelperVector(vector)
     }
   }
 
   public func pinProbeMap(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> ProbeMapMemory? {
-    unsafe backing.pinVerifiedProbeMap(memory, bytes: bytes)
+    unsafe backing.pointee.pinVerifiedProbeMap(memory, bytes: bytes)
   }
 
   public func unpinProbeMap(_ token: UInt64) {
-    backing.unpinVerifiedProbeMap(token)
+    unsafe backing.pointee.unpinVerifiedProbeMap(token)
   }
 
   public func probeMapKey() -> (UInt64, UInt64) {
-    backing.verifiedProbeMapKey()
+    unsafe backing.pointee.verifiedProbeMapKey()
   }
 
   public func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
-    backing.verifiedProbeInstructionMetersArmed(cpus: cpus)
+    unsafe backing.pointee.verifiedProbeInstructionMetersArmed(cpus: cpus)
   }
 
   // MARK: CallMachine forwarding

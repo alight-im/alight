@@ -185,6 +185,12 @@ or the registers the port reads (PW-076 to PW-078). `acpiPerformanceLimit`
 evaluates a processor's `_PPC` to the highest frequency firmware allows now,
 `acpiSchedulerPowerStates` gives the scheduler's firmware power states and
 `AcpiCollaborativeControl.firmwareCapacity` its CPPC capacity evidence.
+`AcpiPerformanceEventTable` routes processor `Notify` events with fixed
+node/CPU/cluster chains: Notify 0x80 re-reads `_PPC`, aggregates the lowest
+valid limit over a coordinated frequency cluster and invalidates the cluster
+input when firmware says the limit changed but no trustworthy replacement
+evaluates; Notify 0x81 through 0x85 keep their distinct idle, throttling and
+CPPC meanings for their owning compositions (PW-164).
 Malformed objects refuse the read with an `AcpiPerformanceFailure` (PW-079).
 A processor with `_CPC` alone has no energy model: CPPC states no power.
 The board's part stays what only it knows: what a register's address means
@@ -406,12 +412,20 @@ tarwin-sched to know about power accounting.
 above that actuator (PW-157). The platform still owns the governors,
 scheduler serialization and enforcement installation through
 `KernelFrequencyClusterAccess`; the composition centralizes the behavior
-that must not diverge: continuous service and thermal ceilings round down to
-the actuator's certified control points, a thermal or policy maximum no
-point can satisfy refuses before a write, enforcement evidence is positive
-only when the exact rounded request has converged on every CPU that must
-write it without a current refusal, and scheduler enforcement enters through
-the same access boundary. Its write-observing overloads are the
+that must not diverge: continuous service, firmware and thermal ceilings
+round down to the actuator's certified control points, a thermal or policy
+maximum no point can satisfy refuses before a write, enforcement evidence is
+positive only when the exact rounded request has converged on every CPU that
+must write it without a current refusal, and scheduler enforcement enters
+through the same access boundary. Firmware input is separate mandatory
+state: `firmwareFrequencyCeiling` installs or clears it independently of
+the service policy ceiling, rounds only the hardware request, and treats a
+ceiling no certified point can satisfy as installed but unprogrammable so
+the governor grants no new dispatch slice rather than running above a limit
+firmware withdrew. `invalidateFirmwareFrequencyCeiling` is the distinct
+input-lost state after a failed dynamic re-read: it neither clears firmware
+policy nor trusts the stale number, and dispatch remains closed until a
+valid ceiling arrives (PW-163). Its write-observing overloads are the
 energy-accounting boundary of §26.5: a synchronous request notifies the
 calling CPU's inout observer only after its register accepts,
 `applyPendingFrequency` notifies a CPU's observer only after its own register

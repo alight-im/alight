@@ -124,6 +124,23 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   /// Where the text of a canonical image begins (PR-016).
   static var textOffset: Int { 0x1000 }
 
+  /// Whether `storage` can hold `probeSlots` independent canonical probe
+  /// image slots. Every slot must begin on a page boundary because byte zero
+  /// of the resident image is later repurposed as the read-only helper-vector
+  /// page directly below the text load at `textOffset`. Equal page-multiple
+  /// slots preserve that invariant for every probe in the fixed pool rather
+  /// than only for slot zero.
+  public static func validImageStorage(
+    _ storage: UnsafeMutableRawBufferPointer, probeSlots: Int
+  ) -> Bool {
+    guard probeSlots > 0, let base = storage.baseAddress,
+      UInt(bitPattern: base) % 4096 == 0,
+      storage.count % probeSlots == 0
+    else { return false }
+    let slotBytes = storage.count / probeSlots
+    return slotBytes > textOffset && slotBytes % 4096 == 0
+  }
+
   public let objects: UnsafePointer<KernelObjectSpace>
   let koids: UnsafePointer<KoidSource>
   let resources: UnsafePointer<ResourceDirectory>
@@ -154,7 +171,11 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   /// probes attached at once; `bindings` and `locks` have 64 times that;
   /// `cells` has `cellBytes` for each of those, aligned to eight bytes;
   /// `images` is that many equal runs of whole pages, writable and not
-  /// executable. All are uninitialized storage the space alone touches.
+  /// executable. The image slab's base and every slot length are page
+  /// aligned, the invariant checked by `validImageStorage`, because the first
+  /// page of a resident canonical image becomes the read-only helper-vector
+  /// page below its executable load. All are uninitialized storage the space
+  /// alone touches.
   // Invariant: The caller's promises above, taken once.
   @_semantics("tarwin.context.any")
   public init?(
@@ -170,14 +191,13 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   ) {
     guard let records = unsafe ProbeSlab(records), let headers = unsafe ProbeSlab(headers),
       let loaded = unsafe ProbeSlab(loaded), let bindings = unsafe ProbeSlab(bindings),
-      let locks = unsafe ProbeSlab(locks), let cellBase = unsafe cells.baseAddress,
-      let imageBase = unsafe images.baseAddress
+      let locks = unsafe ProbeSlab(locks), let cellBase = unsafe cells.baseAddress
     else { return nil }
     let count = records.count
     guard headers.count == count, loaded.count == count, bindings.count == count * 64,
       locks.count == count * 64, unsafe cells.count >= count * 64 * Self.cellBytes,
       unsafe UInt(bitPattern: cellBase) % 8 == 0,
-      unsafe images.count % count == 0, unsafe images.count / count > Self.textOffset,
+      unsafe Self.validImageStorage(images, probeSlots: count),
       policy.cpus != 0,
       MemoryLayout<ProbeElementMap>.size <= Self.cellBytes,
       MemoryLayout<ProbeHashMap>.size <= Self.cellBytes,

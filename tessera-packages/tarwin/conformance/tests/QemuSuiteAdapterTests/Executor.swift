@@ -79,7 +79,7 @@ private func adapterFixture(
   let keys = ["ipc.channel", "hv.reject-nested", "hv.reject-confidential", "hv.vmx-ept"]
   let planText = keys.map { $0 + "\ttarwin\t1" }.joined(separator: "\n") + "\n"
   let id = UUID()
-  let definitionsText = "tarwin-conformance-definitions\tv5\t26.11.1\t" + id.uuidString + "\n"
+  let definitionsText = "tarwin-conformance-definitions\tv6\t26.11.1\t" + id.uuidString + "\n"
     + keys.map { "case\t" + $0 }.joined(separator: "\n") + "\n"
   let planURL = root.appendingPathComponent(serial + ".plan.tsv")
   try Data(planText.utf8).write(to: planURL)

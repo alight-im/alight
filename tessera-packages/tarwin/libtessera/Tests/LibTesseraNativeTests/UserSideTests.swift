@@ -243,6 +243,12 @@ import Testing
       try SystemProtocol.attachReply(
         bytes: UnsafeRawBufferPointer(rebasing: raw[..<replyLength]), transactionId: 10)
     }
+    // Even eight canonical-looking zero bytes after the empty schema are
+    // trailing input, not a valid empty reply.
+    refused {
+      try SystemProtocol.attachReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<(replyLength + 8)]), transactionId: 9)
+    }
   }
 
   // The broker can refuse attachment; the caller receives that error rather
@@ -265,6 +271,46 @@ import Testing
   } catch let error as TesseraError {
     #expect(error.code == .peerClosed)
   } catch { Issue.record("unexpected error \(error)") }
+}
+
+@Test func connectServiceRepliesAreExactlyOneHandleAndNoTrailingBytes() throws {
+  var reply = [UInt8](repeating: 0, count: 96)
+  var moved = [Handle](repeating: .invalid, count: 1)
+  let length = try reply.withUnsafeMutableBytes { raw in
+    try moved.withUnsafeMutableBufferPointer { slots in
+      var encoder = MessageEncoder(
+        bytes: raw, handles: slots,
+        header: MessageHeader(
+          transactionId: 17, ordinal: SystemProtocol.connectService, flags: [.response],
+          version: SystemProtocol.version))
+      encoder.put(handle: Handle(raw: 0x77))
+      return try encoder.finish()
+    }
+  }
+  #expect(moved[0].raw == 0x77)
+  try reply.withUnsafeBytes { raw in
+    let exact = UnsafeRawBufferPointer(rebasing: raw[..<length])
+    let one = [Handle(raw: 0x77)]
+    let got = try one.withUnsafeBufferPointer {
+      try SystemProtocol.connectServiceReply(bytes: exact, handles: $0, transactionId: 17)
+    }
+    #expect(got.raw == 0x77)
+    // The received-handle slice is exact. Empty capacity after it is not
+    // part of the schema and trailing message bytes are not ignorable.
+    let surplus = [Handle(raw: 0x77), Handle.invalid]
+    refused {
+      surplus.withUnsafeBufferPointer {
+        _ = try SystemProtocol.connectServiceReply(bytes: exact, handles: $0, transactionId: 17)
+      }
+    }
+    refused {
+      one.withUnsafeBufferPointer {
+        _ = try SystemProtocol.connectServiceReply(
+          bytes: UnsafeRawBufferPointer(rebasing: raw[..<(length + 8)]), handles: $0,
+          transactionId: 17)
+      }
+    }
+  }
 }
 
 @Test func serviceDiscoveryRoundTrips() throws {
@@ -303,6 +349,13 @@ import Testing
     }
   }
   #expect(listed == ["tessera.namespace", "tessera.debug needs tessera.debug.attach"])
+  refused {
+    try reply.withUnsafeBytes { raw in
+      try SystemProtocol.listServicesReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<(replyLength + 8)]), transactionId: 3
+      ) { _, _ in }
+    }
+  }
 
   // A service name is a wire String: Unicode is valid, malformed UTF-8 is
   // refused before a request is written or a reply is lent to the caller.

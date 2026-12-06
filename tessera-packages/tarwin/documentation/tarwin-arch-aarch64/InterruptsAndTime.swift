@@ -38,6 +38,20 @@ enum TarwinAarch64InterruptsTimeGuide {
         Kernel IPIs are architected SGIs with fixed meanings for reschedule, remote function call and stop. Their priority and target-list encoding are validated before one ICC_SGI1R write exists. Stop behavior is terminal and does not share ordering with an ordinary remote call merely because both travel through the same instruction.
         """#)
 
+        DocText("Private peripheral interrupts").docHeading(1).tocID("private-peripheral-interrupts")
+
+        DocText(#"""
+        PPIs are not small SPIs. They are per-CPU redistributor state in a linear private register file: ordinary PPIs occupy the low entries and extended PPIs continue after them, so the architectural INTID is never used directly as a register index. The private-line surface validates redistributor PPInum evidence before any access, treats malformed group or trigger readback as foreign ownership rather than as a writable reset value, and installs a line masked before assigning non-secure Group 1, priority and trigger.
+        """#)
+
+        DocText(#"""
+        Installation drains pre-ownership pending evidence once, before publication. Completion is deliberately different: it re-enables the line without clearing the controller latch because a new edge may have arrived while the driver-owned source was being serviced. Source quiescence belongs to the timer, PMU or statistical-profiling owner; the redistributor transition proves only controller delivery state. This separation is what lets the performance overflow line carry hard-lockup and profiling counter bits without pretending that one GIC interrupt identifier can distinguish them.
+        """#)
+
+        DocText(#"""
+        Firmware-described performance interrupts are admitted as exact bindings. The PMU overflow PPI uses the watchdog pseudo-NMI priority because the same architectural line can carry lockup evidence and counter-session overflow; the SPE buffer PPI uses the profiling priority and is accepted only in its level-sensitive form. Firmware polarity is retained as wire evidence, but it is not invented as a GIC trigger bit because ICFGR has no polarity encoding. A fixed bitmap allocation proves that performance, profiling and timer owners do not claim the same scarce PPI before any CPU's redistributor is written.
+        """#)
+
         DocText(#"""
         LPI configuration and pending tables are indexed by architectural interrupt identifier arithmetic. ITS command encodings are width-checked against GITS_TYPER before bytes are formed: device, event, collection and target fields are not clipped into silently different commands. GICv4.1 direct-injection commands are owned at the same layer because the virtual interrupt controller can only consume exact command evidence.
         """#)

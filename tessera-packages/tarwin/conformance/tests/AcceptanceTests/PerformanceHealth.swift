@@ -16,7 +16,7 @@ private func performanceFixture(
 
 private func writeSeries(
   root: URL, ref: Reference, budget: Budget, collection: UUID,
-  tarwin: Int, comparator: Int, workload: String = "reference-workload",
+  tarwin: Int, comparator: Int, workload: String? = nil,
   independent: String = "yes", raw: String = "complete"
 ) throws {
   let systems =
@@ -112,6 +112,48 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 }
 
+@Test func explicitlyNamedWorkloadsCannotBeSubstituted() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "fio.read4k.q1")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 96, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 96,
+    collection: collection, workload: "a-faster-storage-test")
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
+@Test func performanceEvidenceCannotClaimCompleteRawEvidenceWithNoRawBytes() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "switch")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+  let log = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
+    .appendingPathComponent("tarwin-1.log")
+  let text = try String(contentsOf: log, encoding: .utf8)
+  try text.replacingOccurrences(of: "raw workload observations follow", with: "")
+    .write(to: log, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+}
+
+@Test func percentilePerformanceEvidenceRequiresAMeasurableSamplePopulation() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "interactive.wake-p99-us")
+  defer { try? FileManager.default.removeItem(at: root) }
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+      collection: collection, samples: 99)
+  }
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+      collection: collection, samples: 100)
+  }
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+}
+
 @Test func physicalDefinitionsSealPerformanceMethodVocabulary() throws {
   let ref = try #require(reference("physical\taarch64\tboard\tt\tl\tyes\tno\tno"))
   let text = requiredDefinitions(ref, run: UUID())
@@ -119,6 +161,12 @@ private func writeSeries(
   #expect(rows.count == budgets(true).count)
   let interactive = try #require(rows.first { $0.contains("interactive.wake-p99-us") })
   #expect(interactive.contains("p99-under-load"))
+  #expect(interactive.contains("minimum-samples-100"))
+  let deadline = try #require(rows.first { $0.contains("deadline.release-p999-us") })
+  #expect(deadline.contains("minimum-samples-1000"))
   let spec = try #require(rows.first { $0.contains("spec2017.rate") })
   #expect(spec.contains("compiler-bound"))
+  #expect(spec.contains("spec-cpu-2017"))
+  let fio = try #require(rows.first { $0.contains("fio.read4k.q1") })
+  #expect(fio.contains("\tfio\t"))
 }

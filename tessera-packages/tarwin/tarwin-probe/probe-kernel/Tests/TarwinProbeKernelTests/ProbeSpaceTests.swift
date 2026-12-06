@@ -278,6 +278,29 @@ final class ProbeSpaceTests: XCTestCase {
     XCTAssertNotNil(hit(host, point))
   }
 
+  func testImageStorageMustGiveEverySlotAPageAlignedCanonicalVectorPage() {
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 32_768, alignment: 4096)
+    defer { storage.deallocate() }
+    XCTAssertTrue(KernelProbeSpace.validImageStorage(storage, probeSlots: 2))
+    XCTAssertFalse(KernelProbeSpace.validImageStorage(storage, probeSlots: 0))
+    XCTAssertTrue(
+      KernelProbeSpace.validImageStorage(
+        UnsafeMutableRawBufferPointer(rebasing: storage[0..<16_384]), probeSlots: 1))
+    XCTAssertFalse(
+      KernelProbeSpace.validImageStorage(
+        UnsafeMutableRawBufferPointer(rebasing: storage[0..<16_383]), probeSlots: 1))
+
+    // This slot length is not a whole number of pages, so a later slot of the
+    // same length would begin inside a page rather than on its boundary.
+    let straddling = UnsafeMutableRawBufferPointer.allocate(byteCount: 6_144, alignment: 4096)
+    defer { straddling.deallocate() }
+    XCTAssertFalse(KernelProbeSpace.validImageStorage(straddling, probeSlots: 1))
+
+    let misalignedBase = UnsafeMutableRawBufferPointer(
+      start: storage.baseAddress! + 1, count: 32_767)
+    XCTAssertFalse(KernelProbeSpace.validImageStorage(misalignedBase, probeSlots: 1))
+  }
+
   func testThePoolAndTheHandleTableBoundTheProbes() {
     let host = Host(probes: 2)
     var client = Client(host)

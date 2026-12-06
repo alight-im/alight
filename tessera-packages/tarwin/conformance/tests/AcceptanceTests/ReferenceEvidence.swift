@@ -98,11 +98,18 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno\tvmx"))
   let text = requiredDefinitions(ref, run: UUID())
   #expect(text.contains("reference-isa\tx64\tx64.v3\treference-isa-features\n"))
+  #expect(text.contains("reference-isa-backend\tvmx\n"))
+  #expect(text.contains("reference-isa-feature\tposted-interrupts\tpresent\n"))
+  #expect(!text.contains("reference-isa-feature\tavic\tpresent\n"))
   let row = try #require(
     text.components(separatedBy: "\n").first { $0.hasPrefix("reference-evidence\t") })
   #expect(row.contains("tarwin-reference-evidence"))
   for artifact in referenceEvidenceArtifacts {
     #expect(row.contains(artifact.role))
+    #expect(
+      text.contains(
+        "reference-artifact\t" + artifact.role + "\t" + artifact.file
+          + "\tregular-nonempty\t67108864\n"))
   }
 }
 

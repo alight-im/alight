@@ -94,7 +94,7 @@ func qemuSuiteDefinitionsCollection(_ text: String) -> UUID? {
   guard let first = text.components(separatedBy: "\n").first else { return nil }
   let fields = first.components(separatedBy: "\t")
   guard fields.count == 4,
-    fields[0] == "tarwin-conformance-definitions", fields[1] == "v5", fields[2] == "26.11.1",
+    fields[0] == "tarwin-conformance-definitions", fields[1] == "v6", fields[2] == "26.11.1",
     let id = UUID(uuidString: fields[3]), fields[3] == id.uuidString
   else { return nil }
   return id

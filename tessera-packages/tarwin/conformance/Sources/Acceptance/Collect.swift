@@ -75,7 +75,7 @@ func samples(_ ref: Reference) -> [Sample] {
 // They are data input, not evidence: collection seals their exact bytes so a
 // definition cannot be weakened before, during or after the run.
 func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
-  var lines = ["tarwin-conformance-definitions\tv5\t26.11.1\t" + run.uuidString]
+  var lines = ["tarwin-conformance-definitions\tv6\t26.11.1\t" + run.uuidString]
   let keys = ref.target == .physical ? requiredCases(ref) + [roleKey] : requiredCases(ref)
   for key in keys { lines.append("case\t" + key) }
   let required = Set(keys)
@@ -208,6 +208,20 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
         "reference-evidence", "tarwin-reference-evidence", "v1",
         referenceEvidenceArtifacts.map { $0.role }.joined(separator: ","),
       ].joined(separator: "\t"))
+    for artifact in referenceEvidenceArtifacts {
+      lines.append(
+        [
+          "reference-artifact", artifact.role, artifact.file, "regular-nonempty",
+          String(referenceEvidenceArtifactMaximumBytes),
+        ]
+          .joined(separator: "\t"))
+    }
+    if let backend = ref.backend {
+      lines.append(["reference-isa-backend", backend].joined(separator: "\t"))
+    }
+    for feature in referenceISAFeatures(arch: ref.arch, backend: ref.backend) {
+      lines.append(["reference-isa-feature", feature, "present"].joined(separator: "\t"))
+    }
     for budget in budgets(ref.battery) {
       lines.append(
         [
@@ -248,7 +262,7 @@ private func receipt(_ root: String, _ ref: Reference, _ run: UUID) -> Data? {
   guard let definitions = readExactDefinitions(root, ref, run: run),
     let hashes = captureHashes(root, ref, plan)
   else { return nil }
-  var data = Data(("v5\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
+  var data = Data(("v6\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
   data.append(definitions)
   data.append(hashes)
   return data

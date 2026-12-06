@@ -21,9 +21,11 @@ struct PerformanceHealth: Equatable {
   func healthy(key: String) -> Bool {
     let compilerPairConsistent = (compiler == "-") == (compilerOptions == "-")
     let compilerBound = compiler != "-" && compilerOptions != "-"
-    return samples > 0 && independent && isolated && rawComplete
+    let requiredWorkload = performanceRequiredWorkload(key)
+    return samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
+      && (requiredWorkload == nil || workload == requiredWorkload)
   }
 }
 
@@ -36,6 +38,33 @@ func performanceStatistic(_ key: String) -> String {
   case "deadline.release-p999-us": return "p999-under-load"
   default: return "measurement"
   }
+}
+
+/// The least sample population from which the statistic of one trial can be
+/// what it claims to be. A 99th percentile cannot be measured from fewer
+/// than one hundred independent observations, nor a 99.9th percentile from
+/// fewer than one thousand; reporting one anyway is a method failure even
+/// when its number meets the budget.
+func performanceMinimumSamples(_ key: String) -> UInt64 {
+  switch performanceStatistic(key) {
+  case "p99-under-load": return 100
+  case "p999-under-load": return 1_000
+  default: return 1
+  }
+}
+
+/// The workload identity §34.2 names explicitly. Other rows are harness
+/// measurements whose implementation belongs to the laboratory adapter, so
+/// they bind a consistent adapter-chosen identity across the series instead;
+/// these rows are not open to substitution because fio, iperf3, netperf,
+/// SPEC CPU and SwiftPM are part of the normative benchmark itself.
+func performanceRequiredWorkload(_ key: String) -> String? {
+  if key.hasPrefix("fio.") { return "fio" }
+  if key == "iperf3.tcp" { return "iperf3" }
+  if key == "netperf.tcp_rr" { return "netperf" }
+  if key.hasPrefix("spec2017.") { return "spec-cpu-2017" }
+  if key == "swiftpm.tarwin-corpus" { return "swiftpm" }
+  return nil
 }
 
 /// Workloads for which the toolchain is part of the comparison. SPEC is
@@ -51,6 +80,8 @@ func performanceEvidenceRow(_ budget: Budget) -> String {
     "performance-evidence", budget.name, "tarwin-performance-health", "v1",
     performanceStatistic(budget.name),
     performanceCompilerBound(budget.name) ? "compiler-bound" : "compiler-not-bound",
+    performanceRequiredWorkload(budget.name) ?? "adapter-selected-workload",
+    "minimum-samples-" + String(performanceMinimumSamples(budget.name)),
   ].joined(separator: "\t")
 }
 
@@ -89,7 +120,7 @@ func performanceHealth(
   defer { try? handle.close() }
   guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty else { return nil }
   let marker = Data("end\ttarwin-performance-health\n".utf8)
-  guard let end = data.range(of: marker),
+  guard let end = data.range(of: marker), end.upperBound < data.endIndex,
     let text = String(data: data.prefix(end.upperBound), encoding: .utf8)
   else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()

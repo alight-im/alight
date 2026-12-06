@@ -59,7 +59,7 @@ for key in "$@"; do
     planned=$((planned + 1))
 done
 collection=5C1F0D1E-8A43-4A57-9D55-0F2F6B1C7A10
-printf 'tarwin-conformance-definitions\tv5\t26.11.1\t%s\n' "$collection" > "$work/definitions.tsv"
+printf 'tarwin-conformance-definitions\tv6\t26.11.1\t%s\n' "$collection" > "$work/definitions.tsv"
 
 x64accel=${TARWIN_QEMU_X64_ACCEL:-}
 if [ -z "$x64accel" ]; then

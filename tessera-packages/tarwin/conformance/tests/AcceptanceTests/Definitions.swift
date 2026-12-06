@@ -172,7 +172,7 @@ import Testing
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tyes\tno\tno\tvmx"))
   let id = UUID()
   let text = requiredDefinitions(ref, run: id)
-  #expect(text.hasPrefix("tarwin-conformance-definitions\tv5\t26.11.1\t" + id.uuidString + "\n"))
+  #expect(text.hasPrefix("tarwin-conformance-definitions\tv6\t26.11.1\t" + id.uuidString + "\n"))
   for decision in decisionCases { #expect(text.contains("case\t" + decision + "\n")) }
   #expect(text.contains("limit\tlimits.vcpus\tmaximum\t512\t-\tvirtual-cpus-per-machine\n"))
   #expect(text.contains("budget\tfault.anon\tlinux\t1.05\tlower-is-better\tmicroseconds\t10\n"))

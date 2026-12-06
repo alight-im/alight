@@ -4,10 +4,8 @@ import DocKit
 /// accelerator subsystem, including the KMetal driver boundary and the
 /// MosaicDisplay version 1 paravirtual presentation profile.
 ///
-/// Converted and expanded from `tarwin-gpu/MosaicDisplay.md` and the package's
-/// inline contract documentation. The markdown original remains canonical
-/// until the DocKit pipeline renders this tree end-to-end; do not delete it
-/// yet.
+/// This page is the conceptual documentation; implementation details and exact
+/// API contracts are carried inline on the package surfaces it names.
 @DocPage(title: "Tarwin GPU and acceleration", path: "tarwin/gpu")
 enum GpuAndAccelerationGuide {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -73,6 +71,26 @@ enum GpuAndAccelerationGuide {
 
         DocText(#"""
         This ownership rule is the important difference between a ring and a queue. Copying a command out of the ring is acceptance into driver ownership, and every accepted command must receive success or failure exactly once. The fixed record capacity is a negotiated admission bound: when every record is active or retaining completion evidence, the next command stays ringed as honest backpressure. It is not consumed, dropped or completed speculatively.
+        """#)
+
+        DocText("Explicit command queues and destruction").docHeading(1).tocID("command-queues")
+
+        DocText(#"""
+        Ring transport is not the command-queue object contract. `KMetalCommandQueueTable` publishes explicit queue generations bound to one authenticated process, adapter, context and epoch, one nonzero family engine, exact admitted operation classes, fixed priority and an optional nonzero trusted work interval. Priority and engine have no mutation operation. Replacing either means draining one generation and publishing another, so priority changes never reorder work the device already consumed. Realtime priority requires the driver's current realtime scheduling authority at creation and again whenever a use begins; a GPU operation bit is not scheduler authority.
+        """#)
+
+        DocText(#"""
+        Closing a command queue ends admission immediately but does not release device ownership. The table then walks the section 22.8 rule 7 teardown order as positive family evidence: stop notification, stop interrupts, stop device consumption, drain GPU access, drain CPU access and invalidate device/IOMMU mappings. A completed step is never repolled for that generation and later evidence is not consumed behind an incomplete earlier step. GPU drain cannot honestly complete while execution uses remain counted. The generation is released only after mapping invalidation, and only then may queue memory leave or be reused; stale references fail under generation comparison rather than resolving into replacement storage.
+        """#)
+
+        DocText("Fault reports and recovery evidence").docHeading(1).tocID("fault-reports")
+
+        DocText(#"""
+        `KMetalFaultReport` is the privacy-preserving diagnostic shape for memory faults, command errors, firmware faults, hangs, transport corruption, reset, removal, power loss and protection failure. It carries the narrowest honest scope, adapter identity, context and queue where known, queue-local command serial only for command scope, fault kind, address class and recovery possibility. It has no surface for command bytes, pixel or backing memory, register dumps, host pointers or a raw fault address. Zero is an honestly unknown identity, never a null object wildcard.
+        """#)
+
+        DocText(#"""
+        Identity shape is scope-dependent. A command report must know context, queue and nonzero serial. A queue report must know context and queue but cannot pretend one command was exact. A context report must know its context and cannot name a serial. Engine and device reports cannot name a serial, though they may carry context or queue identities the hardware honestly knows. Fixed report storage retains reports oldest first and refuses overflow rather than overwriting unreported evidence; widening or merging independent faults is a recovery decision, not something report transport may guess.
         """#)
 
         DocText("Presentation and compositor ownership").docHeading(1).tocID("presentation")

@@ -86,15 +86,25 @@ public struct ClusterGovernor: ~Copyable {
   /// policy, for example low-power mode), or zero for none. It only ever
   /// lowers what the thermal band allows.
   public private(set) var policyCeilingHz: UInt64 = 0
+  /// Firmware's present frequency ceiling for this cluster, or zero for
+  /// none. ACPI `_PPC` and platform firmware equivalents are dynamic input:
+  /// they are independent of the power service's policy ceiling and lower
+  /// even the nominal thermal maximum while they are in force.
+  public private(set) var firmwareCeilingHz: UInt64 = 0
+  /// Whether `firmwareCeilingHz` is current firmware evidence. False is not
+  /// a high ceiling: firmware said the input changed but its replacement
+  /// could not be evaluated, so the governor must not admit new work on
+  /// stale evidence.
+  public private(set) var firmwareCeilingValid = true
   private var start: UInt64, last: UInt64, lowUsed: UInt64 = 0, initiatedUsed: UInt64 = 0
   public init(limits: ClusterThermalLimits, now: UInt64) {
     self.limits = limits
     start = now
     last = now
   }
-  /// Program the lower of the band's certified maximum and the policy
-  /// ceiling. A refused actuator leaves `maximumHz` zero, which denies new
-  /// dispatch slices.
+  /// Program the lower of the band's certified maximum, the policy ceiling
+  /// and valid firmware input. A refused actuator leaves `maximumHz` zero,
+  /// which denies new dispatch slices.
   private mutating func program(_ programMaximum: (UInt64) -> Bool) -> Bool {
     var hz: UInt64
     switch band {
@@ -104,6 +114,8 @@ public struct ClusterGovernor: ~Copyable {
     case .critical: hz = limits.critical
     }
     if policyCeilingHz != 0, policyCeilingHz < hz { hz = policyCeilingHz }
+    if firmwareCeilingHz != 0, firmwareCeilingHz < hz { hz = firmwareCeilingHz }
+    if !firmwareCeilingValid { hz = 0 }
     maximumHz = 0
     guard programMaximum(hz) else { return false }
     maximumHz = hz
@@ -117,6 +129,33 @@ public struct ClusterGovernor: ~Copyable {
     _ hz: UInt64, programMaximum: (UInt64) -> Bool
   ) -> Bool {
     policyCeilingHz = hz
+    return program(programMaximum)
+  }
+
+  /// Set or clear (zero) firmware's present ceiling and reprogram the
+  /// actuator for the band already in force. Unlike a service policy value,
+  /// this ceiling is machine evidence the kernel may not override. A write
+  /// the actuator refuses therefore leaves `maximumHz` zero, which denies
+  /// new dispatch slices, rather than silently keeping a frequency firmware
+  /// has withdrawn.
+  public mutating func setFirmwareCeiling(
+    _ hz: UInt64, programMaximum: (UInt64) -> Bool
+  ) -> Bool {
+    firmwareCeilingHz = hz
+    firmwareCeilingValid = true
+    return program(programMaximum)
+  }
+
+  /// Mark firmware's dynamic ceiling input lost after firmware reported a
+  /// change whose replacement could not be evaluated. The last number is
+  /// retained for audit but no longer constrains by itself: the mandatory
+  /// input is unknown, so programming is asked for frequency zero, which a
+  /// certified performance actuator cannot satisfy. A later
+  /// `setFirmwareCeiling` is the only way input becomes valid again.
+  public mutating func invalidateFirmwareCeiling(
+    programMaximum: (UInt64) -> Bool
+  ) -> Bool {
+    firmwareCeilingValid = false
     return program(programMaximum)
   }
 

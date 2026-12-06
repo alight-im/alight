@@ -32,6 +32,10 @@ enum ThermalFrequencyGuide {
         Frequency hardware has its own validity contract. Actuation is complete only after programming reports success and positive convergence evidence shows the hardware reached the programmed ceiling. In-force evaluation first uses hardware state; after proven convergence it may use the cheaper frequency-only path. Scheduler publication, PowerInfo revision and pressure fan-out remain ordered under the thermal lock so observers cannot see enforcement before the state that caused it.
         """#)
 
+        DocText(#"""
+        Dynamic firmware limits are a third ceiling beside the thermal band and the power service's policy ceiling. ACPI `_PPC` supplies the present firmware limit; the governor stores it separately because clearing service policy must not clear machine evidence, and clearing firmware must not change service policy. Processor `Notify` 0x80 re-reads `_PPC`; because a `_PSD` domain is one frequency decision, the enforced ACPI input is the lowest valid limit among the cluster's members. The composition keeps the continuous limit as scheduler state but asks the actuator for the greatest certified control point not above it. If no certified point satisfies the limit, the limit remains installed and no new dispatch slice is admitted. If firmware says the input changed but its re-read fails, the input is invalid rather than cleared or trusted stale: dispatch remains closed until a valid read. Silently staying at the old frequency would run above firmware's constraint, while inventing an uncertified lower write would lie to the hardware contract.
+        """#)
+
         DocText("What the package deliberately does not decide").docHeading(1).tocID("not-policy")
 
         DocText(#"""
