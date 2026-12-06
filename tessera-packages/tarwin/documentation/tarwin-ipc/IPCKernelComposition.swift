@@ -55,6 +55,10 @@ enum IPCKernelComposition {
         The calls outstanding on a channel end live in `KernelCallSpace`: an end holds a call table from a fixed pool only while it has calls in flight, so the pool is sized by the ends calling at once, not by the channels that exist, and the table is found from the end's index, never searched for. `KernelCallRouting` joins the space to the ports: every operation on a pair looks, before it lets go of the pair's lock, for a reply at the head of an end with calls outstanding and for an end that was shut, and the port-enter context carries out the call endings of its port. `AsyncCallBenchmarkTests` measures a call made, answered and collected with 16 and with 16,384 other channels and ports open, each of those channels with a call outstanding, and fails when the second costs more.
         """#)
 
+        DocText(#"""
+        A dedicated polling CPU uses that same channel ring context, but composing it has machine-specific pieces: the polling thread runs in no user address space, while the parked channel operation must capture and write the submitting service's memory. `KernelRingChannelComposition` is the reusable production `RingPollChannels` implementation. Its `KernelRingPollComposition` supplies only the two decisions IPC cannot make — user-memory access for the pinned process state and the copy-on-write transfer owner — plus the kernel-wide channel space and optional call routing. The adapter then performs the structural wiring once: the polling thread's `KernelChannelContext`, the process's handle-retirement path, matching transfer ownership and identical asynchronous-call routing in both the channel namespace and ring context. The ring polling tests compose through this adapter rather than a duplicate test-only conformer, so their behavioral and scale evidence covers the production path a linked kernel uses.
+        """#)
+
         DocText("The machine's object-lifecycle routing").docHeading(1).tocID("lifecycle-routing")
 
         DocText(#"""

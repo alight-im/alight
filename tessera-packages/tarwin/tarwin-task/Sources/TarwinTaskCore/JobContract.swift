@@ -1064,12 +1064,16 @@ public struct JobTable: ~Copyable {
 
   /// Atomically replace one reservation along the owning job and every
   /// ancestor. Validation happens before any counter changes, so a failed
-  /// replacement leaves the old charge exact rather than half-debited.
+  /// replacement leaves the old charge exact rather than half-debited. A
+  /// terminal job may shrink an existing charge because that is teardown of
+  /// already-acquired bandwidth, but it may never enlarge one: enlargement is
+  /// new realtime acquisition and terminal standing must refuse it.
   @discardableResult
   public mutating func replaceRealtime(
     in job: UInt64, old: UInt64, with request: UInt64
   ) -> Bool {
     guard old != 0, request != 0, request <= 1_000_000_000, contains(job),
+      request <= old || !isTerminal(job),
       realtimeReplacementAllows(job, removing: old, adding: request)
     else { return false }
     _ = ancestors(of: job) { i in

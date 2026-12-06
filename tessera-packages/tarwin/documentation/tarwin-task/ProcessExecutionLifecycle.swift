@@ -9,6 +9,22 @@ enum ProcessExecutionLifecycleGuide {
         `ProcessExecutionLifecycle` is the fixed-storage owner that makes Tarwin's thread and process termination rules one state machine rather than adjacent counters. The object system still owns handles and rights, the memory manager still owns address-space teardown, and the scheduler still owns dispatch. This composition owns the narrower fact those systems must agree on: which generationed execution slots are live members of the process, which claimant first ended the process, and when the process is quiescent enough for termination effects to begin.
         """#)
 
+        DocText("Immutable process launch state").docHeading(1).tocID("immutable-process-launch-state")
+
+        DocText(#"""
+        The lifecycle is created for one already validated `ProcessLaunchContract` and keeps that contract for its whole lifetime. Thread start and restore therefore do not accept a fresh process value at every call: they compose machine state from the same ISA, identity, keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range admitted at process creation. A mismatched main thread fails construction before publication, and an additional thread whose contract or runtime names another ISA is refused before job width or process membership is consumed. This closes the otherwise subtle edge where a lifecycle numbered as one process could install control-flow state validated for another.
+        """#)
+
+        DocText("Process information as fixed truth").docHeading(1).tocID("process-information-as-fixed-truth")
+
+        DocText(#"""
+        `information` is the complete semantic record behind version-one LibTessera `ProcessInfo`. Process, job and application identity, the main-process bit, start time, visible state, first-claimant exit code and termination reason, cumulative CPU time and live execution population are derived from fixed lifecycle state rather than copied into a parallel object-information record. Live-thread count includes created, running, blocked and stopping members because those threads still own machine state; an ended slot awaiting kernel-stack or shadow-stack teardown is terminated execution and no longer counts.
+        """#)
+
+        DocText(#"""
+        Handle and memory facts remain owned by the object and memory systems. The lifecycle starts with the specification's exact initial state — one bootstrap-channel handle and the loaded-image memory publication supplied at construction — then accepts current-count and current-byte publications as level state. The close-handles termination effect is the final handle cut-off and the release-memory effect is the final memory cut-off: once either commits, stale publications are refused and the information record reads zero for that resource even if the owning system has no later publication edge. This preserves exact information through the ordered teardown sequence without scanning handle tables, memory maps or retired thread backing.
+        """#)
+
         DocText("Atomic thread admission").docHeading(1).tocID("atomic-thread-admission")
 
         DocText(#"""
@@ -19,6 +35,20 @@ enum ProcessExecutionLifecycleGuide {
         The composition validates the job width first, increments process membership, and then admits the execution slot. If execution admission refuses the identifier or machine state, the membership increment is rolled back inside the same serialized operation. A failed creation therefore consumes neither a visible process thread nor later admission width. This is rollback of unpublished creation state, not a death claim and not an observer-visible thread lifetime.
         """#)
 
+
+        DocText("Deadline reservations belong to execution generations").docHeading(1).tocID("deadline-reservations-belong-to-execution-generations")
+
+        DocText(#"""
+        `setThreadRealtime` validates the public budget/period/deadline shape kernel-side, requires realtime entitlement evidence, proves the exact generationed token is still schedulable, and charges the rounded-up reservation fraction through the job ancestry before installing it in the execution slot. Replacement uses one job-accounting exchange so lowering or raising a reservation cannot temporarily leak or double-charge bandwidth; a refusal leaves both the old registry reservation and the job totals untouched. Successful installation requests deadline scheduling class exactly because realtime ownership and ordinary QoS ownership are different scheduling domains.
+        """#)
+
+        DocText(#"""
+        The release edge is equally causal. Voluntary exit, exception termination, kill completion, whole-process condemnation and unpublished creation rollback first make the execution generation unable to consume the reserved bandwidth, then debit exactly that reservation from the process's job ancestry. The registry retains no live realtime contract on an ended slot, so generation reuse cannot inherit another thread's entitlement, while the lifecycle drains the aggregate pending release through `JobTable` in the same end operation. Terminal job standing remains failure evidence rather than a route that silently leaks accounting.
+        """#)
+
+        DocText(#"""
+        Execution end is not the only release path. LibTessera permits the system to revoke realtime admission under thermal pressure, dropping the thread to `UserInteractive` with the drop visible through `Thread.info`. `revokeThreadRealtime` is that inverse edge: the power or thermal owner selects the threads, and this composition serializes removal of the generationed contract, the QoS drop and the exact once-only job ancestry debit so no interleaving can observe reserved bandwidth whose execution state already reads as ordinary QoS, or the reverse. The thread survives with its generation and machine state, so revocation is distinguished from execution end in both directions: stopping or ended generations are refused because kill/end authority already owns their release, a thread without a reservation reports that fact rather than a repeatable success, and a revoked thread may later reinstall through the ordinary entitled admission path because thermal withdrawal is not a permanent denial.
+        """#)
 
         DocText("Process suspension as one level").docHeading(1).tocID("process-suspension-as-one-level")
 
@@ -80,13 +110,13 @@ enum ProcessExecutionLifecycleGuide {
         DocText("Scale boundary").docHeading(1).tocID("scale-boundary")
 
         DocText(#"""
-        The composition adds no allocation and no scan beyond the execution registry it owns. Admission is expected-logarithmic in the process's own resident thread identifiers through the registry treap. Process condemnation is proportional to the member threads it must condemn because the specification genuinely requires one stop edge per member; it never scans empty backing slots or unrelated processes. Teardown remains a bounded FIFO drain with generationed retirement, and the scale test exercises a 4,096-thread process through admission, whole-process condemnation and exact retirement.
+        The composition adds no allocation and no scan beyond the execution registry it owns. Admission is expected-logarithmic in the process's own resident thread identifiers through the registry treap. Process information copies only fixed per-process fields and is included in the 1,024-member scale gate. Realtime install and release use fixed per-slot ownership plus aggregate per-process pending totals, so a whole-process reservation release never scans retired backing beyond the member condemnation the process already owes. Process condemnation is proportional to the member threads it must condemn because the specification genuinely requires one stop edge per member; it never scans empty backing slots or unrelated processes. Teardown remains a bounded FIFO drain with generationed retirement, and the scale tests exercise a 4,096-thread process through admission, whole-process condemnation and exact retirement plus 1,024 realtime reservations through install, condemnation and exact release.
         """#)
 
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Host tests prove the state machine's behavioral edges: admission rollback, job-width refusal, Manage-authorized process suspension and its interaction with freeze and terminal standing, process CPU preservation across retirement and overflow refusal, safe-point ownership, first-cause termination, no effects before quiescence, ordered effect commit and large-member sweeps. They do not by themselves wire the owner into tarwin-object handle lifetime, the native syscall providers, the scheduler or architecture trap entry. Those compositions consume this package boundary; the contract here is the exact execution ordering they must preserve.
+        Host tests prove the state machine's behavioral edges: immutable launch/ISA pairing, complete process-information identity and resource cut-offs, first-claimant termination-reason publication, admission rollback, job-width refusal, exact realtime admission/replacement/refusal and release at exit or process death, Manage-authorized process suspension and its interaction with freeze and terminal standing, process CPU preservation across retirement and overflow refusal, safe-point ownership, first-cause termination, no effects before quiescence, ordered effect commit and large-member sweeps. They do not by themselves wire the owner into tarwin-object handle lifetime, the native syscall providers, the scheduler or architecture trap entry. Those compositions consume this package boundary; the contract here is the exact execution ordering and information truth they must preserve.
         """#)
     }
 }

@@ -236,5 +236,23 @@ enum DecisionsConversionIntegrity {
         DocText(#"""
         The round-15 strict render gate, using the freshly rebuilt compiler, passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,215 flat nodes, 9,512 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
         """#)
+
+        DocText("Round-16 full-catalog exact-cover verification").docHeading(2).tocID("round-16-full-catalog-exact-cover-verification")
+
+        DocText(#"""
+        Round 16 synced the workspace cleanly through main sequence 24094 with both markdown source digests unchanged, then repeated the independent exact-cover audit without using the conversion generator. All 6,242 source-derived sections across the 3,100 row pages occurred exactly and in page order in their provenance-named rows after the documented whitespace normalisation and table-escape decoding; reverse coverage left no non-table residue, and filename digests and provenance had zero errors. The preservation shape was counted rather than sampled: 3,029 separate Decision and Reason pairs, 71 combined decision-and-rationale rows, 35 specification-reference sections, 8 evidence-reference sections, 65 rejected-alternative sections, 3 ledger-status sections and 2 additional-implementation-rationale sections. Embedded test and benchmark references therefore remain byte-exact within whichever source-derived decision, reason or combined cell carries them, while references carried by additional columns remain under their own headings.
+        """#)
+
+        DocText(#"""
+        The same round newly compared the complete compiled renderer catalog, rather than only the nine mission-critical TJ pages or the Swift sources. For every one of the 3,100 row pages, the sequence of compiled nodes carrying the markdown format attribute equalled that page's source-derived payloads byte-for-byte and in order: 6,242 sections compared, 6,242 equal, with no missing or extra source-cell node. Both catalogue lookup indexes contained all 3,152 pages with exact inverse mappings, and all identifiers, paths and titles remained unique. The normalized bundle and renderer catalog were also compared as coordinated artifacts: their 3,152 unit/page sequences were in the same order and every compiled flat-node array was identical, with zero bundle diagnostics.
+        """#)
+
+        DocText(#"""
+        The full renderer surface audit also left sampling behind. Every one of the 6,242 source-derived sections had a sectioned search document at its stable page and anchor in the compiled search artifact; every row-page URL occurred exactly once in the agent-facing `llms.txt` inventory; and all 49 shard-navigation pages linked their 3,100 row pages exactly once in markdown-ledger source order. This covers every decision, reason, specification reference, evidence reference, rejected alternative, ledger-status note and additional rationale section across the whole conversion, including the test and benchmark references embedded in source cells.
+        """#)
+
+        DocText(#"""
+        The round-16 strict render gate, using the freshly rebuilt compiler, passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,220 flat nodes, 9,513 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
     }
 }

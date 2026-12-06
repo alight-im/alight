@@ -141,6 +141,33 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertFalse(consumption.tokenConsumed)
   }
 
+  /// A losing timer can consume the wake's token before the owner performs
+  /// the edge queue's owner-side consumption. The fixed slot is still occupied
+  /// in that interval, so an independent unpark cannot queue behind it and
+  /// remains a token for the successor park. Owner-side consumption must
+  /// release only the edge slot; consuming that successor token would erase a
+  /// notification and make the next park sleep despite the unpark.
+  func testConsumptionAfterLosingTimeoutDoesNotStealSuccessorUnparkToken() throws {
+    let rig = ParkerRig()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(rig.parker.pointee.unpark { wakes.append($0) }.woken, 1)
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .notified(tokenConsumed: true))
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+
+    let successorPublication = rig.parker.pointee.unpark { _ in }
+    XCTAssertFalse(successorPublication.tokenWasPresent)
+    XCTAssertEqual(successorPublication.woken, 0)
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(consumption.edge, .consumed(wakes[0].snapshot))
+    XCTAssertFalse(consumption.tokenConsumed)
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+    XCTAssertEqual(rig.parker.pointee.park(thread: 7, context: 8), .notified)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
   func testParkTimedOutBeforeInsertionHasNoTicket() {
     let rig = ParkerRig()
     XCTAssertEqual(

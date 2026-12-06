@@ -347,6 +347,126 @@ public protocol RingPollChannels {
     -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
 }
 
+/// The machine-specific pieces of a production ring-channel polling
+/// composition.
+///
+/// A conforming composition owns the two decisions IPC cannot make for a
+/// kernel: how the polling thread reaches the submitting process's user
+/// memory, and which copy-on-write transfer owner a channel operation uses.
+/// Everything structural — the pinned channel space, retirement routing and
+/// the optional asynchronous `Channel.call` routing — is supplied once here
+/// and composed for every ring turn by `KernelRingChannelComposition`.
+///
+/// Both factory methods run on the polling thread before a turn locks the
+/// port. They therefore must construct a value over storage already pinned
+/// for the composition; they may not allocate, take a lock the ring turn
+/// would also take, or translate user memory eagerly. In particular the
+/// memory value only has to be capable of capturing and writing the process's
+/// ranges when the parked operation later runs; it is not a snapshot of the
+/// address space.
+public protocol KernelRingPollComposition {
+  /// The machine the kernel's polling threads run.
+  associatedtype M: PortCallMachine
+  /// User-memory access for the process whose rings are being polled.
+  associatedtype Memory: ChannelUserInput & ChannelUserOutput
+  /// The composition's copy-on-write transfer owner, or its copy-only
+  /// refusal implementation when the kernel has no memory-manager transfer
+  /// path.
+  associatedtype Transfers: ChannelPageTransfers
+
+  /// The kernel-wide pinned channel space ring operations use.
+  var channels: UnsafePointer<KernelChannelSpace> { get }
+  /// The kernel-wide asynchronous `Channel.call` routing, or nil in a
+  /// composition without asynchronous calls. This is the same routing object
+  /// threaded channel contexts receive; giving a different one here would
+  /// split one transaction namespace in two.
+  var routing: KernelCallRouting? { get }
+
+  /// Construct the transfer owner for channel operations of `calls`.
+  ///
+  /// The returned value is copied into the channel namespace and into the
+  /// ring context, exactly as `Port.enter` compositions copy their transfer
+  /// owner. It must therefore be a handle to shared pinned owner state, not
+  /// independent ownership of the same capture.
+  func transfers(for calls: KernelCallContext<M>) -> Transfers
+
+  /// Construct user-memory access for `process` as reached from a dedicated
+  /// polling thread running `machine`.
+  ///
+  /// `process` is the pinned state of the ring owner and is referenced for
+  /// the whole pass. Implementations normally carry an address-space or
+  /// memory-manager handle in the returned value and resolve addresses only
+  /// inside the channel input/output methods, where faulting and sleeping
+  /// are allowed.
+  func memory(
+    for process: UnsafeMutablePointer<ProcessCallState>, machine: M
+  ) -> Memory
+}
+
+/// Production composition of `RingPollChannels` over a kernel's channel
+/// space.
+///
+/// Before this adapter every kernel, and even the kernel test host, had to
+/// duplicate the subtle polling-context wiring: make a `KernelChannelContext`
+/// over the polling thread's machine, copy the call routing into both the
+/// channel namespace and the ring context, retire channel-held references
+/// through the process's handle-table writer, and use one transfer owner in
+/// both places. A mistake in any of those steps either sends asynchronous
+/// replies to the backend rather than the transaction table or releases
+/// channel state outside the lifecycle rules. The adapter makes the correct
+/// composition the reusable production path while leaving machine-specific
+/// memory and transfer construction to `KernelRingPollComposition`.
+///
+/// The adapter stores no turn state and allocates nothing. Its `ringPorts`
+/// is constant-time in the number of channels, ports, processes and pending
+/// operations.
+@safe
+public struct KernelRingChannelComposition<C: KernelRingPollComposition>: RingPollChannels {
+  public typealias M = C.M
+  public typealias Space = KernelChannelContext<C.M, C.Transfers>
+  public typealias Memory = C.Memory
+  public typealias Lifecycle = KernelRetirement<C.M>
+  public typealias Transfers = C.Transfers
+
+  /// The machine-specific composition values and factories.
+  public let composition: C
+
+  /// Store the composition. Its pinned channel space and routing must remain
+  /// the kernel-wide instances for the life of every poller using the
+  /// adapter.
+  @_semantics("tarwin.context.any")
+  public init(composition: C) {
+    self.composition = composition
+  }
+
+  /// Compose exactly the context `Port.enter` would use for the ring owner,
+  /// but with the polling thread's machine and user-memory access.
+  ///
+  /// `KernelRingChannelPoller` calls this when a pass first pins a process
+  /// and again whenever the CPU is reassigned. No locks are held here. The
+  /// context is value state owned by that pass; channel and port storage all
+  /// remain in their pinned spaces.
+  // Invariant: `composition.channels` is the pinned kernel channel space the
+  // composition promised, and the returned transfer owner shares its pinned
+  // owner state rather than duplicating ownership.
+  @_semantics("tarwin.context.any")
+  public func ringPorts(_ ports: KernelPortContext<M>)
+    -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
+  {
+    var channels = unsafe KernelChannelContext(
+      calls: ports.calls, channels: composition.channels,
+      transfers: composition.transfers(for: ports.calls))
+    channels.routing = composition.routing
+    var context = KernelRingPortContext(
+      ports: ports, space: channels,
+      memory: composition.memory(for: ports.calls.process, machine: ports.calls.machine),
+      lifecycle: channels.retirement(),
+      transfers: composition.transfers(for: ports.calls))
+    if let routing = composition.routing { context.join(routing) }
+    return context
+  }
+}
+
 /// A dedicated CPU's polling loop in a kernel whose rings carry channel
 /// operations (Tarwin §10.5 rule 2, §16.1). As `KernelRingPoller`, and each
 /// turn parks the `Channel.write`, `Channel.read` and joined `Channel.call`

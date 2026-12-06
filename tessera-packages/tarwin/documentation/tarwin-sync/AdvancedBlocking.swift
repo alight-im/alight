@@ -18,6 +18,10 @@ enum AdvancedBlocking {
         """#)
 
         DocText(#"""
+        The token itself carries a publication generation beside its present bit. Unpark freezes that generation into the edge wake snapshot. Owner-side wake consumption and a losing timeout or cancellation consume exactly the snapshot's generation, never merely “the token currently present.” This distinction matters because the fixed edge slot remains occupied until owner consumption: an independent unpark published in that interval is evidence for the successor park. Consuming it as though it belonged to the old wake would erase a notification and make the successor park sleep despite the unpark.
+        """#)
+
+        DocText(#"""
         Sleeping locks need an additional discipline on top of a generic park token. A stale coalesced token may mean “this thread was once ready”; it does not mean “this mutex handoff belongs to this thread.” The blocking machine protocols therefore require `.woken` to be matched to the exact ticket being parked. Implementations may use `ThreadParker` internally, but they must correlate primitive wake evidence with that ticket before reporting `.woken` for a sleeping-lock acquisition.
         """#)
 

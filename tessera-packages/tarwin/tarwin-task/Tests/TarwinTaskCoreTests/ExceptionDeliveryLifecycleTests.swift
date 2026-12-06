@@ -73,8 +73,12 @@ private func withExceptionLifecycle<T>(
   return try storage.withUnsafeMutableBufferPointer { buffer in
     guard var lifecycle = ProcessExecutionLifecycle(
       threadStorage: buffer,
-      process: 44,
+      launch: exceptionLaunch(),
       job: 2,
+      isMain: false,
+      startTime: 0,
+      initialResidentBytes: 0,
+      initialMappedBytes: 0,
       mainThreadID: 1,
       mainThreadContract: exceptionThread(id: 1),
       mainThreadRuntime: exceptionRuntime(id: 1))
@@ -100,7 +104,7 @@ private func withExceptionJobs<T>(
 private func startExceptionThread(
   _ lifecycle: inout ProcessExecutionLifecycle, _ token: ThreadExecutionToken
 ) -> Bool {
-  if case .started = lifecycle.startThread(token, process: exceptionLaunch()) {
+  if case .started = lifecycle.startThread(token) {
     return true
   }
   return false
@@ -141,7 +145,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { channel, _ in
@@ -170,7 +174,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: nil,
           resources: exceptionResources(),
           deliver: { channel, _ in channel == 10 ? .terminateThread : .unavailable },
@@ -220,7 +224,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           sendCrashReport: { reported in
@@ -300,7 +304,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { channel, _ in
@@ -344,7 +348,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: old,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: nil,
           resources: exceptionResources(),
           deliver: { channel, _ in channel == 10 ? .terminateThread : .unavailable },
@@ -382,7 +386,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { _, _ in
@@ -402,7 +406,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: missing,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { _, _ in
@@ -419,7 +423,7 @@ private func withExceptionMessage<T>(
 
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
       #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
-      guard case .claimed = lifecycle.terminate(.processExit, terminationCode: 77, resources: exceptionResources()) else {
+      guard case .claimed = lifecycle.terminate(.processExit, terminationCode: 77, resources: exceptionResources(), jobs: &jobs) else {
         Issue.record("process exit claim failed")
         return
       }
@@ -428,7 +432,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { _, _ in
@@ -448,7 +452,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: stale,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { _, _ in .resumeThread },
@@ -471,7 +475,7 @@ private func withExceptionMessage<T>(
         lifecycle.deliverException(
           message,
           faulting: lifecycle.mainThread,
-          jobs: jobs,
+          jobs: &jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
           deliver: { _, _ in
@@ -514,7 +518,7 @@ private func withExceptionMessage<T>(
             framePointer: framePointer,
             registers: registerBuffer,
             backtraceStorage: backtraceBuffer,
-            jobs: jobs,
+            jobs: &jobs,
             systemCrashHandler: nil,
             resources: exceptionResources(),
             readWord: { memory[$0] },
@@ -554,7 +558,7 @@ private func withExceptionMessage<T>(
             framePointer: 0x8004,
             registers: registerBuffer,
             backtraceStorage: backtraceBuffer,
-            jobs: jobs,
+            jobs: &jobs,
             systemCrashHandler: nil,
             resources: exceptionResources(),
             readWord: { _ in
@@ -597,7 +601,7 @@ private func withExceptionMessage<T>(
             framePointer: 0,
             registers: registerBuffer,
             backtraceStorage: backtraceBuffer,
-            jobs: jobs,
+            jobs: &jobs,
             systemCrashHandler: 50,
             resources: exceptionResources(),
             readWord: { _ in 0 },
@@ -676,7 +680,7 @@ private func withExceptionMessage<T>(
           lifecycle.deliverException(
             message,
             faulting: lifecycle.mainThread,
-            jobs: jobs,
+            jobs: &jobs,
             systemCrashHandler: nil,
             resources: exceptionResources(),
             deliver: { channel, _ in
@@ -690,6 +694,40 @@ private func withExceptionMessage<T>(
       #expect(lastOutcome == .threadResumed(channel: 99))
       #expect(deliveries == 10)
       #expect(lifecycle.isTerminated == false)
+    }
+  }
+}
+
+@Test func exceptionThreadTerminationReleasesRealtimeReservation() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      guard case .installed(let contract) = lifecycle.setThreadRealtime(
+        of: lifecycle.mainThread, period: 10_000_000, computation: 1_000_000,
+        constraint: 1_000_000, realtimeEntitled: true, jobs: &jobs)
+      else {
+        Issue.record("realtime installation before exception termination failed")
+        return
+      }
+      #expect(jobs.realtimeUsedPpb(for: 2) == contract.reservationPpb)
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      let outcome = withExceptionMessage { message in
+        lifecycle.deliverException(
+          message,
+          faulting: lifecycle.mainThread,
+          jobs: &jobs,
+          systemCrashHandler: nil,
+          resources: exceptionResources(),
+          deliver: { channel, _ in channel == 10 ? .terminateThread : .unavailable },
+          recordCrashReport: { _ in false })
+      }
+      guard case .some(.threadTerminated(_, let processTermination)) = outcome else {
+        Issue.record("exception handler did not terminate the realtime thread")
+        return
+      }
+      #expect(processTermination?.reason == .lastThreadExited)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 0)
+      #expect(jobs.realtimeUsedPpb(for: 1) == 0)
     }
   }
 }
