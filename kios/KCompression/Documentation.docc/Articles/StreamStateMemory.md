@@ -27,6 +27,6 @@ For the LZ4, zlib and LZFSE-family algorithms the word at offset 12 is the effec
 
 For the LZVN family the word is a variant constant: encode 0x900 → 0x100100, encode 0x901 → 0x90100, decode either → 0x80100.
 
-`compression_stream_get_state_size` reads the stream's state pointer: nil state → 0; size-recording algorithms → the word at offset 12; anything else, LZVN included, → 0. `compression_stream_is_state_valid` takes the state memory pointer itself and returns 1 when the pointer is non-null, the operation word is 0 or 1 and the magic matches — pure memory validation regardless of provenance.
+`compression_stream_get_state_size` reads the stream's state pointer: nil state → 0; size-recording algorithms → the word at offset 12; anything else, LZVN included, → 0. `compression_stream_is_state_valid` takes the state memory pointer itself and returns 1 when the pointer is non-null, the operation word is 0 or 1 and the magic matches — pure memory-shape validation.
 
 `compression_stream_get_encode_state_size` reports 295228 (0x100), 2257368 / 1637848 / 2157368 (LZFSE variants), 1048832 (0x900), 590080 (0x901), else 0; decode sizes are 295228, 459080, 1620288 and 524544 for the same families.

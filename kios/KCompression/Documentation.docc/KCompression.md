@@ -31,3 +31,4 @@ The authoritative contract is the package's `SPEC.md`. Parity suites compare bot
 
 - ``KCompressionCodec``
 - <doc:CodecEntryPoints>
+- <doc:AlgorithmFamiliesAndPrivateCodecs>

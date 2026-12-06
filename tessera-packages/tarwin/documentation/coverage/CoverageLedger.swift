@@ -3,8 +3,9 @@ import DocKit
 /// Requirement-by-requirement Tarwin evidence ledger and release-status caveat.
 ///
 /// Converted from `tessera-packages/tarwin/docs/coverage.md` lines 1-23.
-/// The markdown original remains the canonical ledger until the DocKit pipeline
-/// renders this tree end-to-end; do not delete it yet.
+/// The strict DocKit pipeline renders this tree end-to-end. The markdown
+/// original remains the input ledger for later evidence updates pending the
+/// separate tree-wide markdown-retirement migration; do not delete it here.
 @DocPage(title: "Tarwin 26.11.1 coverage", path: "tarwin/coverage")
 enum TarwinCoverageLedger {
     static let content: [DocNode] = DocContentBuilder.build {

@@ -14,7 +14,7 @@ enum CoverageEvidenceClasses {
         DocMarkdown("Purpose and extraction rule").docHeading(1).tocID("purpose-and-extraction-rule")
 
         DocMarkdown(#"""
-        Tarwin evidence is classified by what it does not prove. The coverage ledger states that classification sentence by sentence: bullets in the sequence supplements close with an explicit statement of the evidence class and the acceptance gate the evidence does not reach. This page indexes those terminal classification sentences verbatim so a reader can survey the evidence classes without folding one class into another. The extraction rule is mechanical: a sentence is indexed when it is the final sentence of a supplement bullet, joins an evidence-class word to an explicit negative and begins with a classification subject, meaning a pronoun subject such as "This", "These", "It", "They", "Both", "All of this" or "None of this", or a subject of the form "The … evidence" or "The supplemental …". Sentences declaring what a supplement does not list are scope boilerplate rather than evidence classification and are not indexed. Sentences are grouped under a stable acceptance-boundary navigation lattice rather than reclassified: a sentence naming several gates appears once, and its verbatim wording, not its section heading, governs which gates it names. Section headings are navigation labels, not evidence classifications. Each sentence is followed by its source supplement range in parentheses; those parentheses are navigation metadata, not source text. Each indexed node also carries `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines`. Those attributes are navigation provenance rather than `tarwin.coverage.source-lines`, because the node quotes the terminal sentence rather than the whole attributed bullet. If the same sentence closes bullets in several supplements it appears once for each source range, so the count audits supplement instances rather than deduplicating reused boilerplate. Classification statements inside paragraphs, the requirement table and the closing evidence sections are not indexed here and remain canonical in their own pages.
+        Tarwin evidence is classified by what it does and does not prove. The coverage ledger states that classification sentence by sentence: bullets in the sequence supplements often close with an explicit statement of the evidence class, the evidence boundary or the acceptance gate the evidence does not reach. This page indexes those terminal classification sentences verbatim so a reader can survey the evidence classes without folding one class into another. The extraction rule is: a sentence is indexed when it is the final sentence of a supplement bullet and its own predication explicitly assigns an evidence class or states an evidence boundary. That includes direct hosted, host, simulation, composition, package, compile, transport, discovery, harness or scale evidence classifications; explicit non-evidence or missing `not run` evidence; and statements that evidence is not, never, only, rather than, outside or does not prove a named acceptance, trust, behaviour or contract. When that classification is a trailing clause the whole final sentence is still quoted verbatim, preserving its leading implementation context rather than clipping the sentence. Sentences that merely narrate implementation, use a prefix such as `Memory evidence:` as a topic label or describe mechanism success without such a classification are not indexed. Sentences declaring what a supplement does not list are scope boilerplate rather than evidence classification and are not indexed. Positive class sentences are indexed when the final sentence's own predication assigns the class, even when they name no further negative gate; they never weaken stronger caveats in the same bullet. Sentences are grouped under a stable acceptance-boundary navigation lattice rather than reclassified: a sentence naming several gates appears once, and its verbatim wording, not its section heading, governs which gates it names. Section headings are navigation labels, not evidence classifications. Each sentence is followed by its source supplement range in parentheses; those parentheses are navigation metadata, not source text. Each indexed node also carries `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines`. Those attributes are navigation provenance rather than `tarwin.coverage.source-lines`, because the node quotes the terminal sentence rather than the whole attributed bullet. If the same sentence closes bullets in several supplements it appears once for each source range, so the count audits supplement instances rather than deduplicating reused boilerplate. Classification statements inside paragraphs, the requirement table and the closing evidence sections are not indexed here and remain canonical in their own pages.
         """#)
 
         DocMarkdown(#"""
@@ -24,8 +24,34 @@ enum CoverageEvidenceClasses {
         DocMarkdown("Index completeness").docHeading(1).tocID("index-completeness")
 
         DocMarkdown(#"""
-        At this conversion the index carries 99 verbatim classification-sentence instances from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
+        At this conversion the index carries 123 verbatim classification-sentence instances from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
         """#)
+
+        DocMarkdown("Development evidence class statements").docHeading(1).tocID("development-evidence-class-statements")
+
+        DocMarkdown(#"""
+        These sentences directly assign hosted, host, simulation, composition, packaging or transport evidence classes. They are indexed because the final sentence itself makes the classification; they do not claim additional acceptance and never weaken the stronger negative caveats elsewhere in the same bullet or ledger.
+        """#)
+
+        DocMarkdown(#"""
+        TRB1 is transport inventory evidence only; installation trust still comes solely from the signed train and recovery boot set inside `release/`. (sequences 19105–19160).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "19105-19160").docAttribute("tarwin.coverage.evidence-bullet", "8").docAttribute("tarwin.coverage.evidence-bullet-lines", "105-113")
+
+        DocMarkdown(#"""
+        All remain host/simulation or composition evidence unless a QEMU row is named. (sequences 19053–19104).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "19053-19104").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "187-207")
+
+        DocMarkdown(#"""
+        These are host-side packaging facts. (sequences 18996–19021).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18996-19021").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "505-515")
+
+        DocMarkdown(#"""
+        These remain hosted development facts. (sequences 18863–18946).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18863-18946").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "739-748")
+
+        DocMarkdown(#"""
+        This is host composition evidence. (sequences 18716–18788).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18716-18788").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "1108-1115")
 
         DocMarkdown("Not native or reference-ISA acceptance").docHeading(1).tocID("not-native-or-reference-isa-acceptance")
 
@@ -64,6 +90,10 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         This is macOS user-mode scheduler-hint evidence, not native scheduler acceptance. (sequences 18820–18862).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18820-18862").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "848-856")
+
+        DocMarkdown(#"""
+        `SuiteExecutionTests` executes all six keys, so the macOS hosted-conformance package gate includes them; their captures remain hosted user-mode evidence and never native aarch64/x64/rv64 acceptance. (sequences 18820–18862).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18820-18862").docAttribute("tarwin.coverage.evidence-bullet", "8").docAttribute("tarwin.coverage.evidence-bullet-lines", "903-914")
 
         DocMarkdown(#"""
         This remains macOS development evidence, not guest application I/O or native storage acceptance. (sequences 18820–18862).
@@ -325,6 +355,18 @@ enum CoverageEvidenceClasses {
         These are composition and freestanding-compile facts, not linked-kernel boot evidence. (sequences 18649–18715).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18649-18715").docAttribute("tarwin.coverage.evidence-bullet", "1").docAttribute("tarwin.coverage.evidence-bullet-lines", "1175-1188")
 
+        DocMarkdown(#"""
+        The lifecycle target now has an embedded-profile compile gate for aarch64, x64 and rv64 (TA-023, copied centrally); this is freestanding compile evidence, not linked-kernel boot evidence. (sequences 18573–18648).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18573-18648").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "1296-1310")
+
+        DocMarkdown(#"""
+        The probe machine publishes no translations for those mappings, so this is bookkeeping and system-call-boundary evidence, not evidence that dereferenced translations execute correctly. (sequences 18540–18572).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18540-18572").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "1445-1453")
+
+        DocMarkdown(#"""
+        The per-train image cache has direct identity, eviction, saturation, stale-release and scale evidence; this strengthens section 7.2 mechanism evidence but does not prove a signed kernel boot to user space. (sequences 18102–18264).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18102-18264").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "2080-2095")
+
         DocMarkdown("Not interoperability results").docHeading(1).tocID("not-interoperability-results")
 
         DocMarkdown(#"""
@@ -344,6 +386,10 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         These sentences separate composition and development gates from release and suite acceptance.
         """#)
+
+        DocMarkdown(#"""
+        None of this changes the memory, lifecycle or scheduler acceptance boundaries. (sequences 18947–18995).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18947-18995").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "573-595")
 
         DocMarkdown(#"""
         The supplemental `hosted.syscall.*` row remains outside acceptance traceability, and every row is hosted development evidence rather than three-ISA acceptance. (sequences 18863–18946).
@@ -366,12 +412,28 @@ enum CoverageEvidenceClasses {
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18716-18788").docAttribute("tarwin.coverage.evidence-bullet", "9").docAttribute("tarwin.coverage.evidence-bullet-lines", "1144-1157")
 
         DocMarkdown(#"""
+        Split-phase and kernel-gate benchmarks measure port-set and outstanding-authorization populations for scan regressions; these are hosted scale evidence, not the release performance gate. (sequences 18573–18648).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18573-18648").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "1340-1354")
+
+        DocMarkdown(#"""
+        The x64 performance-counter probe is now wired into the host-suite registry as `probe.trace.x64-counters`; it remains absent from `platform-tests.sh`, so root-gate evidence still covers only the aarch64 and rv64 counter probes directly. (sequences 18540–18572).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18540-18572").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "1454-1465")
+
+        DocMarkdown(#"""
         These are fixed-storage/no-scan scale guards, not the release performance gate. (sequences 18540–18572).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18540-18572").docAttribute("tarwin.coverage.evidence-bullet", "7").docAttribute("tarwin.coverage.evidence-bullet-lines", "1482-1488")
 
         DocMarkdown(#"""
         These are host scale guards for the fixed-storage/no-scan contract, not the release performance gate. (sequences 18487–18509).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18487-18509").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "1636-1642")
+
+        DocMarkdown(#"""
+        The macOS release disk-image work of 18334 is already folded in §36 below: it is canonical transport evidence only, not a seventh inventoried release artifact or installation trust. (sequences 18293–18364).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18293-18364").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "1908-1919")
+
+        DocMarkdown(#"""
+        Harness wiring does not itself mean every probe ran on every host; missing equipment remains `not run` evidence. (sequences 18293–18364).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18293-18364").docAttribute("tarwin.coverage.evidence-bullet", "7").docAttribute("tarwin.coverage.evidence-bullet-lines", "1920-1935")
 
         DocMarkdown(#"""
         These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17966–17985).
@@ -384,6 +446,10 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17900–17942).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "17900-17942").docAttribute("tarwin.coverage.evidence-bullet", "3").docAttribute("tarwin.coverage.evidence-bullet-lines", "2516-2531")
+
+        DocMarkdown(#"""
+        An intermediate expansion of the driver test loop was corrected in the same fold because `drivers/rtc`, `drivers/usb` and the nested KMetal address/fence test graphs still conflict with the train's macOS 26 floor; no additional driver-suite evidence is claimed. (sequences 17880–17899).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "17880-17899").docAttribute("tarwin.coverage.evidence-bullet", "1").docAttribute("tarwin.coverage.evidence-bullet-lines", "2539-2555")
 
         DocMarkdown(#"""
         These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17880–17899).
@@ -404,6 +470,10 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         These remain development and host/emulator gates, not release acceptance evidence. (sequences 17697–17815).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "17697-17815").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "2773-2783")
+
+        DocMarkdown(#"""
+        Train release discovery gains canonical TRC1 catalogs whose entries are derived from exact TRM1 bytes, canonicalized across trains and architectures, atomically emitted and reproducible through `catalogcheck`; those catalogs are discovery evidence, not installation trust. (sequences 17645–17696).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "17645-17696").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "2806-2815")
 
         DocMarkdown(#"""
         These remain development and host/emulator gates, not release acceptance evidence. (sequences 17645–17696).
@@ -436,8 +506,16 @@ enum CoverageEvidenceClasses {
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "19053-19104").docAttribute("tarwin.coverage.evidence-bullet", "12").docAttribute("tarwin.coverage.evidence-bullet-lines", "287-292")
 
         DocMarkdown(#"""
+        A measured-boot test correction makes missing handoff publication exact failure evidence: the exclusivity check now records the missing publication after the inout event access has ended rather than never reporting it from inside the closure, so a silent handoff can no longer pass as exclusive. (sequences 18996–19021).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18996-19021").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "516-539")
+
+        DocMarkdown(#"""
         This keeps asynchronous notification and later `qThreadStopInfo` evidence the same without manufacturing a trap on every CPU. (sequences 18947–18995).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18947-18995").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "608-615")
+
+        DocMarkdown(#"""
+        The virtio-net TAP segmentation tests are now sized to the link MTU, keeping the already documented TCP/IPv4 and TCP/IPv6 large-send evidence about real link behavior rather than an accidental fixture size. (sequences 18947–18995).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18947-18995").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "630-658")
 
         DocMarkdown(#"""
         These are harness wiring corrections, not new machine contracts. (sequences 18947–18995).
@@ -448,8 +526,24 @@ enum CoverageEvidenceClasses {
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18863-18946").docAttribute("tarwin.coverage.evidence-bullet", "9").docAttribute("tarwin.coverage.evidence-bullet-lines", "813-821")
 
         DocMarkdown(#"""
+        The panic inspector hex renderer compile repair restores that existing evidence without changing its contract. (sequences 18649–18715).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18649-18715").docAttribute("tarwin.coverage.evidence-bullet", "7").docAttribute("tarwin.coverage.evidence-bullet-lines", "1246-1252")
+
+        DocMarkdown(#"""
+        Boot-set verification now uses bounded bulk file reads when copying authenticated native-image member extents into contiguous ELF-verification storage; the copy remains only the member extent and truncation refuses the artifact rather than producing evidence over substitute bytes. (sequences 18649–18715).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18649-18715").docAttribute("tarwin.coverage.evidence-bullet", "9").docAttribute("tarwin.coverage.evidence-bullet-lines", "1258-1270")
+
+        DocMarkdown(#"""
         These are validation supply-chain and cost controls, not machine behavior evidence. (sequences 18573–18648).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18573-18648").docAttribute("tarwin.coverage.evidence-bullet", "7").docAttribute("tarwin.coverage.evidence-bullet-lines", "1368-1382")
+
+        DocMarkdown(#"""
+        Repository release validation also runs its filters in release configuration so debug-only behavior cannot stand in for optimized release artifacts. (sequences 18540–18572).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18540-18572").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "1466-1481")
+
+        DocMarkdown(#"""
+        The conformance build repair for the tarboot SoC placement `pageSize` parameter is harness integrity only, not new machine behavior. (sequences 18510–18539).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18510-18539").docAttribute("tarwin.coverage.evidence-bullet", "1").docAttribute("tarwin.coverage.evidence-bullet-lines", "1498-1516")
 
         DocMarkdown(#"""
         These changes improve evidence selection and reproducibility accounting; they are not machine behavior evidence. (sequences 18510–18539).
@@ -458,6 +552,14 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         This is validation-infrastructure resilience, not machine behavior evidence. (sequences 18487–18509).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18487-18509").docAttribute("tarwin.coverage.evidence-bullet", "7").docAttribute("tarwin.coverage.evidence-bullet-lines", "1668-1677")
+
+        DocMarkdown(#"""
+        LibTessera target-probe dispatch was reshaped to avoid a coroutine access allocation and unbalanced mutating-access chain; this restores allocation-free embedded compilation evidence without changing call ownership semantics. (sequences 18293–18364).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18293-18364").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "1842-1858")
+
+        DocMarkdown(#"""
+        The platform gate now boots the x64 processor-admission probe beside the other embedded probes, the x64 user control-flow probe executes real CET state across the syscall-entry and IRET user-return objects in QEMU with incapable emulators reported as explicit non-evidence, and the tarwin-power nested packages normalized their test layout to lowercase `tests` directories with no behavior change. (sequences 17900–17942).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "17900-17942").docAttribute("tarwin.coverage.evidence-bullet", "1").docAttribute("tarwin.coverage.evidence-bullet-lines", "2478-2499")
 
     }
 }

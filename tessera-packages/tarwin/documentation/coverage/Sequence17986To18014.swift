@@ -3,8 +3,9 @@ import DocKit
 /// Landed Tarwin evidence supplement for 17986–18014.
 ///
 /// Converted from `tessera-packages/tarwin/docs/coverage.md` lines 2287-2335.
-/// The markdown original remains the canonical ledger until the DocKit pipeline
-/// renders this tree end-to-end; do not delete it yet.
+/// The strict DocKit pipeline renders this tree end-to-end. The markdown
+/// original remains the input ledger for later evidence updates pending the
+/// separate tree-wide markdown-retirement migration; do not delete it here.
 @DocPage(title: "Tarwin coverage sequences 17986–18014", path: "tarwin/coverage/sequences-17986-18014")
 enum CoverageSequence17986To18014 {
     static let content: [DocNode] = DocContentBuilder.build {
