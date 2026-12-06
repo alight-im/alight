@@ -36,7 +36,7 @@ enum PowerArchitectureGuide {
         DocText("Failure shape").docHeading(1).tocID("failure-shape")
 
         DocText(#"""
-        Every transition distinguishes pre-effect refusal from a point of no return. Sleep and shutdown suspend devices dependent before provider and resume the completed prefix in reverse order. Thermal input fails closed: missing, stale, future or contradictory input yields Critical rather than dropping the constraint. Frequency hardware needs positive convergence evidence before the machine relies on the cheaper frequency-only enforcement step. Energy that cannot be modelled or settled is reported as unmodelled or as a gap, never as zero cost.
+        Every transition distinguishes pre-effect refusal from a point of no return. Sleep and shutdown suspend devices dependent before provider and resume the completed prefix in reverse order. Thermal input fails closed: missing, stale, future or contradictory input yields Critical rather than dropping the constraint. Firmware frequency input is likewise mandatory and independent of service policy; if no certified control point can satisfy it, dispatch is denied rather than left running above firmware's limit. Frequency hardware needs positive convergence evidence before the machine relies on the cheaper frequency-only enforcement step. Energy that cannot be modelled or settled is reported as unmodelled or as a gap, never as zero cost.
         """#)
 
         DocText(#"""

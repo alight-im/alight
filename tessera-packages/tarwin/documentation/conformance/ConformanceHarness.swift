@@ -23,7 +23,7 @@ enum ConformanceHarness {
         DocText("Collection invariants").docHeading(1).tocID("collection-invariants")
 
         DocText(#"""
-        The inventory is copied into the collection manifest in canonical order. Each reference receives exact machine-readable definitions rather than a prose copy of the tables: case keys, object and syscall populations, relocation outcomes, diagnostic responses, section 32 limits, continuous-fuzz mutation surfaces, trace bounds, reference-evidence roles and performance method vocabulary. After a clean adapter exit the controller writes a receipt containing the collection identifier, inventory row, exact definitions and SHA-256 hashes of every planned result, raw capture and reference artifact. Scoring recomputes that receipt before reading verdicts.
+        The inventory is copied into the collection manifest in canonical order. Each reference receives exact machine-readable definitions rather than a prose copy of the tables: case keys, object and syscall populations, relocation outcomes, diagnostic responses, section 32 limits, continuous-fuzz mutation surfaces, trace bounds, reference-evidence roles, exact artifact paths and bounds, exact reference-ISA feature rows and performance method vocabulary including canonical workload identities and minimum percentile sample populations. After a clean adapter exit the controller writes a receipt containing the collection identifier, inventory row, exact definitions and SHA-256 hashes of every planned result, raw capture and reference artifact. Scoring recomputes that receipt before reading verdicts.
         """#)
 
         DocText(#"""

@@ -128,6 +128,75 @@ public struct KernelFrequencyComposition<
     return applied ? .applied : .actuatorRefused
   }
 
+  /// Install firmware's present frequency ceiling once the composition has
+  /// read its Boot clock as `now`. `apply` is expected to be the governor's
+  /// firmware-ceiling operation, not the power service's policy operation:
+  /// the two ceilings are independent and the lower one wins. Firmware input
+  /// is a continuous ceiling, so the actuator request is rounded down inside
+  /// the governor's programming closure exactly as thermal input is.
+  ///
+  /// Unlike a service ceiling, an unsatisfiable firmware ceiling cannot be
+  /// rejected and forgotten: firmware has withdrawn every frequency the
+  /// actuator can certify. The ceiling is still installed and the programming
+  /// closure refuses, leaving the governor with no positive `maximumHz`;
+  /// `.unsatisfiable` reports that fail-closed state. Zero clears the
+  /// ceiling and reprograms the lower of the thermal and policy maxima.
+  // Invariant: `actuator` is the pinned actuator; the access supplies the
+  // exclusive governor borrow required by `apply`.
+  public func firmwareFrequencyCeiling(
+    cluster: UInt32, hertz: UInt64, now: UInt64,
+    apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
+  ) -> PowerFrequencyCeilingApplication {
+    var observer = NoFrequencyWriteObserver()
+    return firmwareFrequencyCeiling(
+      cluster: cluster, hertz: hertz, now: now, observer: &observer, apply: apply)
+  }
+
+  /// `firmwareFrequencyCeiling` with `observer` as the exact energy
+  /// accounting boundary of any accepted frequency write.
+  public func firmwareFrequencyCeiling<Observer: FrequencyWriteObserver>(
+    cluster: UInt32, hertz: UInt64, now: UInt64,
+    observer: inout Observer,
+    apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
+  ) -> PowerFrequencyCeilingApplication {
+    guard hasCluster(cluster) else { return .noSuchCluster }
+    let lowestSatisfying = unsafe actuator.pointee.controlPointFrequency(
+      cluster: cluster, notAbove: hertz)
+    let satisfiable = hertz == 0 || lowestSatisfying != nil
+    let result = access.withGovernor(cluster: cluster) { governor in
+      apply(&governor, hertz) { maximum in
+        guard satisfiable else { return false }
+        return programMaximum(cluster: cluster, maximum: maximum, now: now, observer: &observer)
+      }
+    }
+    guard let applied = result else { return .noSuchCluster }
+    if !satisfiable { return .unsatisfiable }
+    return applied ? .applied : .actuatorRefused
+  }
+
+  /// Mark firmware frequency input lost once the composition has read its
+  /// Boot clock as `now`. This is the dynamic-input failure half of
+  /// `firmwareFrequencyCeiling`: retaining the last number would treat stale
+  /// evidence as current, while clearing it would say firmware had no limit.
+  /// The governor is mutated under the same cluster access; its programming
+  /// request is zero, which a certified positive-frequency actuator cannot
+  /// satisfy, so the normal result is `.unsatisfiable` with no hardware write
+  /// and no energy boundary. A later valid ceiling re-enables input.
+  public func invalidateFirmwareFrequencyCeiling(
+    cluster: UInt32, now: UInt64,
+    apply: (inout ClusterGovernor, (UInt64) -> Bool) -> Bool
+  ) -> PowerFrequencyCeilingApplication {
+    guard hasCluster(cluster) else { return .noSuchCluster }
+    let result = access.withGovernor(cluster: cluster) { governor in
+      var observer = NoFrequencyWriteObserver()
+      return apply(&governor) { maximum in
+        programMaximum(cluster: cluster, maximum: maximum, now: now, observer: &observer)
+      }
+    }
+    guard let applied = result else { return .noSuchCluster }
+    return applied ? .applied : .unsatisfiable
+  }
+
   /// The machine's `powerThermalProgramFrequency` implementation once it
   /// has read its Boot clock as `now`. The governor commits its logical
   /// ceiling through `apply`; the actuator request made for that ceiling is

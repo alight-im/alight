@@ -394,6 +394,136 @@ final class FrequencyCompositionTests: XCTestCase {
     XCTAssertEqual(hardware.observer.cpus, [0, 1])
   }
 
+  func testFirmwareCeilingRoundsDownIndependentlyAndClearsWithoutClearingPolicy() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    XCTAssertNotNil(program(fixture, band: .nominal, now: 120))
+    XCTAssertEqual(fixture.actuatorPointer.pointee.applyPending(cpu: 1), .applied)
+
+    var firmwareValue: UInt64?
+    let firmware = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 121
+    ) { governor, ceiling, programMaximum in
+      firmwareValue = ceiling
+      return governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(firmware, .applied)
+    XCTAssertEqual(firmwareValue, 1_700_000_000)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 1_700_000_000)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 1_700_000_000)
+    XCTAssertEqual(fixture.port.value(0), 15, "the hardware is asked for the certified point below the ceiling")
+
+    let policy = fixture.composition.frequencyCeiling(
+      cluster: 0, hertz: 1_100_000_000, now: 122
+    ) { governor, ceiling, programMaximum in
+      governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(policy, .applied)
+    XCTAssertEqual(fixture.access.governors[0].policyCeilingHz, 1_000_000_000)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 1_700_000_000)
+    XCTAssertEqual(fixture.port.value(0), 10)
+
+    let cleared = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 0, now: 123
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(cleared, .applied)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 0)
+    XCTAssertEqual(fixture.access.governors[0].policyCeilingHz, 1_000_000_000)
+    XCTAssertEqual(fixture.port.value(0), 10, "clearing firmware did not clear the service ceiling")
+  }
+
+  func testUnsatisfiableFirmwareCeilingIsInstalledFailClosed() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    XCTAssertNotNil(program(fixture, band: .nominal, now: 130))
+    XCTAssertEqual(fixture.port.value(0), 20)
+
+    let result = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 400_000_000, now: 131
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+
+    XCTAssertEqual(result, .unsatisfiable)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 400_000_000)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 0)
+    XCTAssertEqual(
+      fixture.access.governors[0].reserve(.interactive, now: 132, wanted: 1), 0,
+      "the scheduler is denied work rather than allowed above firmware's ceiling")
+    XCTAssertEqual(fixture.port.value(0), 20, "no uncertified low-frequency write was invented")
+
+    let cleared = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 0, now: 133
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(cleared, .applied)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 2_000_000_000)
+    XCTAssertEqual(fixture.port.value(0), 20)
+  }
+
+  func testInvalidatedFirmwareInputIsNeitherAStaleCeilingNorAClearedOne() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    XCTAssertNotNil(program(fixture, band: .nominal, now: 135))
+    let installed = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 136
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(installed, .applied)
+    XCTAssertEqual(fixture.port.value(0), 15)
+
+    let invalidated = fixture.composition.invalidateFirmwareFrequencyCeiling(
+      cluster: 0, now: 137
+    ) { governor, programMaximum in
+      governor.invalidateFirmwareCeiling(programMaximum: programMaximum)
+    }
+
+    XCTAssertEqual(invalidated, .unsatisfiable)
+    XCTAssertFalse(fixture.access.governors[0].firmwareCeilingValid)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 1_700_000_000)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 0)
+    XCTAssertEqual(fixture.port.value(0), 15, "invalidation invents no hardware write")
+
+    let validAgain = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 1_000_000_000, now: 138
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(validAgain, .applied)
+    XCTAssertTrue(fixture.access.governors[0].firmwareCeilingValid)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 1_000_000_000)
+    XCTAssertEqual(fixture.port.value(0), 10)
+  }
+
+  func testFirmwareCeilingRefusalReportsTheEnergyBoundaryExactly() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    XCTAssertNotNil(program(fixture, band: .nominal, now: 139))
+    var observer = RecordingObserver()
+    fixture.port.refusing = [0]
+
+    let refused = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 140, observer: &observer
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+
+    XCTAssertEqual(refused, .actuatorRefused)
+    XCTAssertEqual(fixture.access.governors[0].firmwareCeilingHz, 1_700_000_000)
+    XCTAssertEqual(fixture.access.governors[0].maximumHz, 0)
+    XCTAssertEqual(observer.frequencies, [], "a refused firmware write is not a frequency boundary")
+
+    fixture.port.refusing = []
+    let applied = fixture.composition.firmwareFrequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 141, observer: &observer
+    ) { governor, ceiling, programMaximum in
+      governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(applied, .applied)
+    XCTAssertEqual(observer.cpus, [0])
+    XCTAssertEqual(observer.frequencies, [1_500_000_000])
+  }
+
   private func measurePolicyCeiling(cpuCount: Int) -> Double {
     guard let fixture = FrequencyFixture(cpuCount: cpuCount) else {
       XCTFail("the frequency fixture could not be built")

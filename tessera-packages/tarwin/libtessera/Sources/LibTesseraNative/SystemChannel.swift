@@ -82,13 +82,17 @@ public enum SystemProtocol {
   }
 
   /// The Channel to the service. `NotEntitled` and `NotFound` arrive as the
-  /// thrown error.
+  /// thrown error. The reply is exact: one handle, no trailing body bytes.
+  /// `handles` is therefore the received-handle slice, not the capacity of
+  /// the caller's receive storage.
   public static func connectServiceReply(
     bytes: UnsafeRawBufferPointer, handles: UnsafeBufferPointer<Handle>, transactionId: UInt64
   ) throws(TesseraError) -> Handle {
     var d = try MessageDecoder(bytes: bytes, handles: handles)
     try openReply(&d, ordinal: connectService, id: transactionId)
+    guard handles.count == 1 else { throw TesseraError(.invalidArgument) }
     guard let channel = try d.getHandle() else { throw TesseraError(.invalidArgument) }
+    try d.finish()
     return channel
   }
 
@@ -98,13 +102,16 @@ public enum SystemProtocol {
   {
     var d = try MessageDecoder(bytes: bytes)
     try openReply(&d, ordinal: attach, id: transactionId)
+    try d.finish()
   }
 
+  /// Validates the empty answer to `ackLifecycle`.
   public static func ackLifecycleReply(bytes: UnsafeRawBufferPointer, transactionId: UInt64)
     throws(TesseraError)
   {
     var d = try MessageDecoder(bytes: bytes)
     try openReply(&d, ordinal: ackLifecycle, id: transactionId)
+    try d.finish()
   }
 
   /// Calls `body` with each service's name and the entitlement it needs.
@@ -121,6 +128,8 @@ public enum SystemProtocol {
       let entitlement = try d.getPresence() ? try d.getString() : nil
       body(name, entitlement)
     }
+    try d.endVector()
+    try d.finish()
   }
 
   // MARK: Canonical event production
@@ -313,6 +322,154 @@ public enum SystemProtocol {
       timeChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
     e.putFixed(bytes: record)
     return try e.finish()
+  }
+}
+
+extension LibTessera {
+  /// Sends one already encoded System request through the blocking
+  /// request-reply transport. `encodedBytes` is the exact encoded length, so
+  /// `request` may be a larger scratch buffer without putting its unused
+  /// bytes on the wire.
+  @inline(__always)
+  private mutating func systemRoundTrip(
+    _ system: Handle, request: UnsafeMutableRawBufferPointer, encodedBytes: Int,
+    response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(
+      start: nil, count: 0),
+    deadline: UInt64, transactions: borrowing TransactionIds
+  ) throws(TesseraError) -> MessageDecoder {
+    guard encodedBytes >= MessageHeader.byteCount, encodedBytes <= request.count else {
+      throw TesseraError(.invalidArgument)
+    }
+    return try channelRequest(
+      system,
+      request: UnsafeMutableRawBufferPointer(rebasing: request[..<encodedBytes]),
+      response: response, responseHandles: responseHandles, deadline: deadline,
+      transactions: transactions)
+  }
+
+  /// Subscribes this System channel to events (`System/attach`). The request
+  /// and reply use the caller's scratch storage; no storage is retained after
+  /// the call returns.
+  public mutating func systemAttach(
+    _ system: Handle, request: UnsafeMutableRawBufferPointer,
+    response: UnsafeMutableRawBufferPointer, deadline: UInt64,
+    transactions: borrowing TransactionIds
+  ) throws(TesseraError) {
+    let length = try SystemProtocol.encodeAttach(into: request)
+    let reply = try systemRoundTrip(
+      system, request: request, encodedBytes: length, response: response, deadline: deadline,
+      transactions: transactions)
+    try SystemProtocol.attachReply(
+      bytes: reply.bytes, transactionId: reply.header.transactionId)
+  }
+
+  /// Acknowledges a lifecycle event that carried `needsAck`. A late or
+  /// malformed broker answer is surfaced exactly as the transport or strict
+  /// reply contract reports it; the acknowledgement is never treated as
+  /// delivered because submission merely succeeded.
+  public mutating func systemAckLifecycle(
+    _ system: Handle, sequence: UInt64, request: UnsafeMutableRawBufferPointer,
+    response: UnsafeMutableRawBufferPointer, deadline: UInt64,
+    transactions: borrowing TransactionIds
+  ) throws(TesseraError) {
+    let length = try SystemProtocol.encodeAckLifecycle(sequence: sequence, into: request)
+    let reply = try systemRoundTrip(
+      system, request: request, encodedBytes: length, response: response, deadline: deadline,
+      transactions: transactions)
+    try SystemProtocol.ackLifecycleReply(
+      bytes: reply.bytes, transactionId: reply.header.transactionId)
+  }
+
+  /// Connects to a named service through the System channel. The returned
+  /// handle is the service end's peer Channel, already installed by the
+  /// reply. If a malformed broker moves more than the one handle the schema
+  /// permits, the surplus handles are closed before the reply is refused so
+  /// accepting the malformed message cannot leak them.
+  public mutating func serviceConnect(
+    _ system: Handle, name: UnsafeRawBufferPointer,
+    request: UnsafeMutableRawBufferPointer, response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<Handle>, deadline: UInt64,
+    transactions: borrowing TransactionIds
+  ) throws(TesseraError) -> Handle {
+    let length = try SystemProtocol.encodeConnectService(name: name, into: request)
+    let reply = try systemRoundTrip(
+      system, request: request, encodedBytes: length, response: response,
+      responseHandles: responseHandles, deadline: deadline, transactions: transactions)
+    if reply.handles.count > 1 {
+      for handle in reply.handles.dropFirst() where handle.isValid { try? handleClose(handle) }
+    }
+    return try SystemProtocol.connectServiceReply(
+      bytes: reply.bytes, handles: reply.handles,
+      transactionId: reply.header.transactionId)
+  }
+
+  /// Lists the services the broker publishes, invoking `body` for each
+  /// borrowing name and optional required-entitlement name in wire order.
+  /// The views borrow `response` and are valid only until that storage is
+  /// reused. The complete vector and message must decode exactly; truncation,
+  /// nonzero padding, malformed UTF-8 and trailing bytes are refusals.
+  public mutating func systemListServices(
+    _ system: Handle, request: UnsafeMutableRawBufferPointer,
+    response: UnsafeMutableRawBufferPointer, deadline: UInt64,
+    transactions: borrowing TransactionIds,
+    body: (_ name: UnsafeRawBufferPointer, _ entitlement: UnsafeRawBufferPointer?) -> Void
+  ) throws(TesseraError) {
+    let length = try SystemProtocol.encodeListServices(into: request)
+    let reply = try systemRoundTrip(
+      system, request: request, encodedBytes: length, response: response, deadline: deadline,
+      transactions: transactions)
+    try SystemProtocol.listServicesReply(
+      bytes: reply.bytes, transactionId: reply.header.transactionId, body)
+  }
+
+  /// The fixed-record `serviceList` surface of LibTessera.md section 25:
+  /// one 160-byte record per service, name at offset 0 in a 96-byte field
+  /// and required entitlement at offset 96 in a 64-byte field, both zero
+  /// padded. Returns the record count. When `out` is too small nothing is
+  /// written and `bufferTooSmall` carries the byte count the complete list
+  /// needs.
+  ///
+  /// Overlong names are represented exactly as the fixed format represents
+  /// them elsewhere in LibTessera: their first field-width bytes, with the
+  /// rest of the zeroed field acting as padding. The broker's own service
+  /// names are bounded by the format, so this is a malformed-peer recovery
+  /// rule rather than the normal path.
+  public mutating func serviceList(
+    _ system: Handle, out: UnsafeMutableRawBufferPointer,
+    request: UnsafeMutableRawBufferPointer, response: UnsafeMutableRawBufferPointer,
+    deadline: UInt64, transactions: borrowing TransactionIds
+  ) throws(TesseraError) -> Int {
+    let length = try SystemProtocol.encodeListServices(into: request)
+    let reply = try systemRoundTrip(
+      system, request: request, encodedBytes: length, response: response, deadline: deadline,
+      transactions: transactions)
+    var count = 0
+    try SystemProtocol.listServicesReply(
+      bytes: reply.bytes, transactionId: reply.header.transactionId
+    ) { _, _ in count += 1 }
+    let product = count.multipliedReportingOverflow(by: 160)
+    guard !product.overflow else { throw TesseraError(.outOfRange) }
+    guard product.partialValue <= out.count else {
+      throw TesseraError(.bufferTooSmall, detail: UInt64(product.partialValue))
+    }
+    for index in 0..<product.partialValue { out[index] = 0 }
+    guard product.partialValue != 0, let base = out.baseAddress else { return 0 }
+    func copyTruncating(_ source: UnsafeRawBufferPointer, at offset: Int, room: Int) {
+      let length = min(source.count, room)
+      guard length != 0 else { return }
+      UnsafeMutableRawBufferPointer(start: base.advanced(by: offset), count: length).copyMemory(
+        from: UnsafeRawBufferPointer(rebasing: source[..<length]))
+    }
+    var index = 0
+    try SystemProtocol.listServicesReply(
+      bytes: reply.bytes, transactionId: reply.header.transactionId
+    ) { name, entitlement in
+      copyTruncating(name, at: index * 160, room: 96)
+      if let entitlement { copyTruncating(entitlement, at: index * 160 + 96, room: 64) }
+      index += 1
+    }
+    return count
   }
 }
 

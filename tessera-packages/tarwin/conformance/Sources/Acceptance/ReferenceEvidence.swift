@@ -15,6 +15,11 @@ let referenceEvidenceArtifacts: [(role: String, file: String)] = [
   ("compiler-options", "compiler-options.txt"),
 ]
 
+/// Maximum byte count of one bounded review artifact. The same value is
+/// sealed in v6 definitions so the laboratory adapter knows the archival
+/// contract before collection starts.
+let referenceEvidenceArtifactMaximumBytes = 64 * 1024 * 1024
+
 /// The TVISA target a reference architecture must implement (§5.1). Binding
 /// this target in the evidence record prevents an aarch64, x64 or rv64 row
 /// from becoming interchangeable laboratory provenance.
@@ -101,7 +106,7 @@ private func regularNonSymlink(_ url: URL, maximum: Int) -> Bool {
 /// machines; a measured boot log that does not fit is truncated evidence and
 /// cannot satisfy the binding.
 func referenceArtifactExists(_ url: URL) -> Bool {
-  regularNonSymlink(url, maximum: 64 * 1024 * 1024)
+  regularNonSymlink(url, maximum: referenceEvidenceArtifactMaximumBytes)
 }
 
 /// Parses and validates the canonical reference-evidence record. The record

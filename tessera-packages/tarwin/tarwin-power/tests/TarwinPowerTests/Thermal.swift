@@ -92,6 +92,55 @@ final class ThermalTests: XCTestCase {
     XCTAssertEqual(governor.maximumHz, 1000)
   }
 
+  func testFirmwareCeilingIsIndependentMandatoryAndFailClosed() {
+    var governor = ClusterGovernor(limits: limits, now: 0)
+    var programmed: [UInt64] = []
+    XCTAssertTrue(
+      governor.refresh(zones: [z(20)], skin: nil, handheld: false, fresh: true) {
+        programmed.append($0)
+        return $0 == 3000
+      })
+    XCTAssertEqual(governor.maximumHz, 3000)
+
+    // Service policy and firmware are separate ceilings: the lower one wins,
+    // and clearing one never clears the other.
+    XCTAssertTrue(governor.setPolicyCeiling(2_200) { programmed.append($0); return $0 == 2_200 })
+    XCTAssertTrue(governor.setFirmwareCeiling(1_500) { programmed.append($0); return $0 == 1_500 })
+    XCTAssertEqual(governor.maximumHz, 1_500)
+    XCTAssertEqual(governor.policyCeilingHz, 2_200)
+    XCTAssertEqual(governor.firmwareCeilingHz, 1_500)
+    XCTAssertTrue(governor.setPolicyCeiling(0) { programmed.append($0); return $0 == 1_500 })
+    XCTAssertEqual(governor.maximumHz, 1_500)
+    XCTAssertTrue(governor.setFirmwareCeiling(0) { programmed.append($0); return $0 == 3000 })
+    XCTAssertEqual(governor.maximumHz, 3000)
+    XCTAssertEqual(programmed, [3000, 2_200, 1_500, 1_500, 3000])
+
+    // A firmware ceiling whose write fails is retained as mandatory input;
+    // the governor denies new slices rather than running above it.
+    XCTAssertFalse(governor.setFirmwareCeiling(1_000) { _ in false })
+    XCTAssertEqual(governor.firmwareCeilingHz, 1_000)
+    XCTAssertEqual(governor.maximumHz, 0)
+    XCTAssertEqual(governor.reserve(.interactive, now: 1, wanted: 1), 0)
+    XCTAssertTrue(governor.setFirmwareCeiling(1_000) { $0 == 1_000 })
+    XCTAssertEqual(governor.maximumHz, 1_000)
+    XCTAssertEqual(governor.reserve(.interactive, now: 1, wanted: 1), 1)
+
+    // Losing dynamic firmware input is not clearing it and is not evidence
+    // that the old number still holds. The next valid read is the only way
+    // back onto the machine.
+    var invalidRequest: UInt64?
+    XCTAssertFalse(governor.invalidateFirmwareCeiling { invalidRequest = $0; return false })
+    XCTAssertEqual(invalidRequest, 0)
+    XCTAssertFalse(governor.firmwareCeilingValid)
+    XCTAssertEqual(governor.firmwareCeilingHz, 1_000)
+    XCTAssertEqual(governor.maximumHz, 0)
+    XCTAssertEqual(governor.reserve(.interactive, now: 2, wanted: 1), 0)
+    XCTAssertTrue(governor.setFirmwareCeiling(1_500) { $0 == 1_500 })
+    XCTAssertTrue(governor.firmwareCeilingValid)
+    XCTAssertEqual(governor.maximumHz, 1_500)
+    XCTAssertEqual(governor.reserve(.interactive, now: 2, wanted: 1), 1)
+  }
+
   func testSchedulerPolicyEscalatesInSpecOrderAndProtectsInteractiveWork() {
     for band in [ThermalBand.nominal, .fair] {
       let policy = thermalThrottlePolicy(for: band, limits: limits)
