@@ -52,6 +52,10 @@ enum TarwinBlockArchitecture {
         Draining control records is deliberately bounded. The caller chooses the budget, receives the count, stop reason and producer-notification evidence, and pays cost only for records actually consumed. This keeps control ingestion proportional to control traffic rather than to the number of registered devices or the length of earlier health history.
         """#)
 
+        DocText(#"""
+        Data rings receive the same treatment in the kernel composition. `BlockKernelRingPair` binds one hardware queue number to the request and completion endpoints constructed from one ring mapping. Publication is a bounded pass that leaves unwritten work pending at capacity; completion consumption is a bounded pass that consumes hostile malformed or stale records exactly once without letting them mutate scheduler truth. Hardware-queue fanout therefore remains a property of the ring attachment rather than a convention repeated at every endpoint call.
+        """#)
+
         DocText("Scheduling and quality of service").docHeading(1).tocID("scheduling")
 
         DocText(#"""

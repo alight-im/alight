@@ -36,7 +36,7 @@ enum TarwinParavirtualTimekeeping {
         DocText("Forward and inverse conversion").docHeading(1).tocID("conversion")
 
         DocText(#"""
-        The x64 scaling record converts a counter delta into nanoseconds with fixed-point arithmetic. Tarwin implements that conversion in the format's exact modular form, including wrapping at a published anchor. Deadline programming needs the inverse: the minimum counter delta whose forward conversion reaches the requested nanosecond instant. A truncated inverse would fire early and an over-rounded inverse would fire late, so the inverse carries exactness evidence instead of hiding either error.
+        The x64 scaling record converts a counter delta into nanoseconds with fixed-point arithmetic. Tarwin implements that conversion in the format's exact modular form, including wrapping at a published anchor. Deadline programming needs the inverse: the minimum counter delta whose forward conversion reaches the requested nanosecond instant. A truncated inverse would fire early and an over-rounded inverse would fire late, so the inverse carries exactness evidence instead of hiding either error. Its core division is bounded three-limb base-2^32 division with native word operations, so the hot comparator path neither scans bits nor depends on compiler-runtime 128-bit division unavailable to a freestanding kernel.
         """#)
 
         DocText(#"""
@@ -45,6 +45,20 @@ enum TarwinParavirtualTimekeeping {
 
         DocText(#"""
         The rational tick rate published by the record is exact evidence. An integer frequency exists only when the rational is exactly integral; rounding it would manufacture drift the host never published. Consumers that cannot represent the rational must refuse or use the conversion/inverse pair, never silently substitute a nearby frequency.
+        """#)
+
+        DocText("Synthetic clock composition").docHeading(1).tocID("synthetic-clock")
+
+        DocText(#"""
+        Tarwin's ordinary clock machinery represents the counter as an integral frequency. A paravirtual scale that is not exactly integral therefore cannot be passed to it as hertz. The composition boundary instead uses a synthetic counter whose tick is one nanosecond of paravirtual system time. Inside the clock this makes conversion exact; all fixed-point complexity stays at the machine boundary, where each counter read pairs the architectural counter with an unchanged scaling-record epoch.
+        """#)
+
+        DocText(#"""
+        Synthetic counter words are system time plus one, reserving zero as fail-closed no-evidence on hardware surfaces whose read contract cannot return an optional. Bootstrapping requires both machine-stability facts, and an initial UTC seed is accepted only when its raw counter and system-time sample are exactly the snapshot used as the clock origin. The UTC composition can therefore read the wall-clock record against a supplied snapshot rather than forcing a second, later counter sample. This prevents a UTC base computed in one scale epoch or at one counter instant from being paired with another.
+        """#)
+
+        DocText(#"""
+        The deep comparator boundary performs the inverse transformation. It receives a synthetic nanosecond compare from the tickless lane, rereads the scale/counter pair, and programs the underlying x64 comparator with the minimum raw counter word whose forward conversion reaches the target. If a host reanchor has already reached the target, the sampled counter is programmed for immediate delivery rather than dropping the timer. Torn, unstable or unrepresentable evidence refuses the operation and makes the clock unreadable instead of inventing time.
         """#)
 
         DocText("Steal time and preemption").docHeading(1).tocID("steal-time")

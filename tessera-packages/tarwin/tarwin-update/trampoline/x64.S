@@ -10,9 +10,9 @@
  * loaded images and the boot information block (writeX64IdentityRoot).  It
  * leaves the CPU in the kernel entry state of section 6.6: long mode, paging
  * on with that identity map, interrupts disabled, rdi = physical address of
- * the boot information block.  Control-flow enforcement, process-context
- * identifiers and global translations belong to the old kernel and are
- * turned off; the new kernel enables its own.
+ * the boot information block.  Control-flow enforcement, supervisor access
+ * protections, process-context identifiers and global translations belong
+ * to the old kernel and are turned off; the new kernel enables its own.
  *
  * The code is position independent and uses no stack or data, so the kernel
  * copies [tarwin_soft_reboot_trampoline, tarwin_soft_reboot_trampoline_end)
@@ -28,9 +28,16 @@ tarwin_soft_reboot_trampoline:
     cli
     cld
     mov %cr4, %rax
-    /* CET (23), PCIDE (17) and PGE (7) off; dropping PGE flushes global
+    /* CET (23), SMEP (20), SMAP (21), UMIP (11), PCIDE (17) and PGE (7)
+     * off. The first four are security controls section 6.7 has the entered
+     * kernel install and prove itself; dropping PGE also flushes global
      * translations, which the root switch below would keep. */
-    and $0xffffffffff7dff7f, %rax
+    btr $23, %rax
+    btr $21, %rax
+    btr $20, %rax
+    btr $17, %rax
+    btr $11, %rax
+    btr $7, %rax
     mov %rax, %cr4
     mov %rdx, %cr3
     mov %rdi, %rax

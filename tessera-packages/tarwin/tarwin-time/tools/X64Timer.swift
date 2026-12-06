@@ -43,7 +43,8 @@ if !CommandLine.arguments.dropFirst().contains("kernel") {
 // spelling above for tarboot probes; these symbols are the scheduler-time
 // interface linked into Tarwin after invariant-TSC and TSC-deadline CPUID
 // admission. RDTSC is bracketed by LFENCE so the sample is ordered against
-// time-page reads, and IA32_TSC_DEADLINE (0x6e0) is zero to disarm.
+// time-page reads, IA32_TSC_DEADLINE (0x6e0) is zero to disarm, and the
+// exported load barrier orders host-published pvclock record copies.
 print("""
 define i64 @tarwin_x64_tsc_ticks() {
   %r = call {i32,i32} asm sideeffect "lfence; rdtsc; lfence", "={ax},={dx},~{memory}"()
@@ -66,6 +67,11 @@ define void @tarwin_x64_tsc_deadline(i64 %v) {
 
 define void @tarwin_x64_tsc_disarm() {
   call void asm sideeffect "mfence; wrmsr", "{ax},{dx},{cx},~{memory}"(i32 0,i32 0,i32 1760)
+  ret void
+}
+
+define void @tarwin_x64_load_barrier() {
+  call void asm sideeffect "lfence", "~{memory}"()
   ret void
 }
 """)

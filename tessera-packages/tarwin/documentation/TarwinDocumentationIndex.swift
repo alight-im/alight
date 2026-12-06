@@ -223,6 +223,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Decision ledger conversion integrity (`tarwin/decisions/conversion-integrity`) — `decisions/DecisionsConversionIntegrity.swift`.
+        """#)
+
+        DocText(#"""
         Additive row shards: `decisions/aa` (76 pages); `decisions/ac` (45 pages); `decisions/ah` (86 pages); `decisions/ar` (78 pages); `decisions/ax` (73 pages); `decisions/bo` (148 pages); `decisions/br` (1 page); `decisions/dg` (1 page); `decisions/dv` (162 pages); `decisions/e2e` (4 pages); `decisions/en` (2 pages); `decisions/ev` (1 page); `decisions/ex` (217 pages); `decisions/fz` (47 pages); `decisions/gp` (84 pages); `decisions/hk` (24 pages); `decisions/hs` (17 pages); `decisions/hv` (37 pages); `decisions/im` (59 pages); `decisions/ip` (101 pages); `decisions/jt` (7 pages); `decisions/kc` (28 pages); `decisions/ld` (156 pages); `decisions/lt` (69 pages); `decisions/mm` (242 pages); `decisions/net` (127 pages); `decisions/ob` (128 pages); `decisions/oh` (1 page); `decisions/pd` (134 pages); `decisions/pn` (73 pages); `decisions/po` (1 page); `decisions/pr` (62 pages); `decisions/pt` (3 pages); `decisions/pw` (151 pages); `decisions/qe` (21 pages); `decisions/rc` (28 pages); `decisions/rv` (5 pages); `decisions/se` (87 pages); `decisions/st` (87 pages); `decisions/sw` (1 page); `decisions/sy` (30 pages); `decisions/ta` (24 pages); `decisions/tcp` (1 page); `decisions/th` (5 pages); `decisions/tj` (9 pages); `decisions/tl` (5 pages); `decisions/ts` (194 pages); `decisions/up` (79 pages); `decisions/vm` (79 pages).
         """#)
 
@@ -230,6 +234,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin specification audit — foundation (`tarwin/spec-audit/foundation`) — `spec-audit/foundation/FoundationSpecAuditIndex.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin foundation specification audit verification (`tarwin/spec-audit/foundation/conversion-verification`) — `spec-audit/foundation/FoundationSpecAuditConversionVerification.swift`.
         """#)
 
         DocText(#"""
@@ -541,7 +549,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Tarwin release packaging validation (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.
+        packaging (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText("libtessera pages").docHeading(2).tocID("catalogue-libtessera")
@@ -690,6 +698,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         x64 native-probe machine boundary (`tarwin/arch-x64/native-probes`) — `tarwin-arch-x64/X64NativeProbeGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 counters, stop stacks and translation evidence (`tarwin/arch-x64/counters-stacks-evidence`) — `tarwin-arch-x64/X64CounterStacksEvidenceGuide.swift`.
         """#)
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
@@ -881,6 +893,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Critical-service supervision (`tarwin/panic/critical-services`) — `tarwin-panic/CriticalServiceSupervision.swift`.
+        """#)
+
+        DocText(#"""
         Tarwin recovery operations (`tarwin/panic/recovery`) — `tarwin-panic/RecoveryOperations.swift`.
         """#)
 
@@ -942,6 +958,10 @@ enum TarwinDocumentationIndex {
         Tarwin scheduler ports and validation (`tarwin/sched/ports-validation`) — `tarwin-sched/PortsValidation.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin scheduler idle ports (`tarwin/sched/idle-ports`) — `tarwin-sched/IdlePorts.swift`.
+        """#)
+
         DocText("Security").docHeading(2).tocID("catalogue-tarwin-security")
 
         DocText(#"""
@@ -984,6 +1004,14 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Process execution lifecycle (`tarwin/task/process-execution-lifecycle`) — `tarwin-task/ProcessExecutionLifecycle.swift`.
+        """#)
+
+        DocText(#"""
+        Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.
+        """#)
+
+        DocText(#"""
+        Job freeze execution (`tarwin/task/job-freeze-execution`) — `tarwin-task/JobFreezeExecution.swift`.
         """#)
 
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
@@ -1095,43 +1123,43 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `docs/validation.md` — converted to `validation/ValidationGuide.swift` as page `tarwin/validation`. Conversion note: markdown tables are unfolded into per-row labelled text nodes because the DocKit core table surface is not yet landed; markdown links keep their visible labels and parenthesized targets in prose because the flat surface does not yet carry inline links.
+        `docs/validation.md` — converted to `validation/ValidationGuide.swift` as page `tarwin/validation`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including tables, links, bullets and command blocks.
         """#)
 
         DocText(#"""
-        `conformance/README.md` — converted to `validation/AcceptanceConformance.swift` as page `tarwin/validation/acceptance`. Conversion note: command examples and machine-readable row formats are code nodes, tables are unfolded into labelled rows and the visible text of links is preserved with parenthesized targets.
+        `conformance/README.md` — converted to `validation/AcceptanceConformance.swift` as page `tarwin/validation/acceptance`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including the v6 receipt, reference-evidence, performance-health and machine-readable row contracts.
         """#)
 
         DocText(#"""
-        `conformance/fuzz/README.md` — converted to `validation/MalformedInputHarnesses.swift` as page `tarwin/validation/malformed-input-harnesses`. Conversion note: the large target/surface/oracle tables are unfolded row by row with column labels rather than compressed.
+        `conformance/fuzz/README.md` — converted to `validation/MalformedInputHarnesses.swift` as page `tarwin/validation/malformed-input-harnesses`. Conversion note: the first heading is the page title and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including the large target, surface, package and oracle tables.
         """#)
 
         DocText(#"""
-        `conformance/guest/README.md` — converted to `validation/ConformanceGuest.swift` as page `tarwin/validation/conformance-guest`. Conversion note: build and check commands are code nodes, nested suite detail remains explicit ordered text and tables are unfolded row by row.
+        `conformance/guest/README.md` — converted to `validation/ConformanceGuest.swift` as page `tarwin/validation/conformance-guest`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including nested suite detail and tables.
         """#)
 
         DocText(#"""
-        `conformance/hosted-e2e/README.md` — converted to `validation/HostedIOAcceptance.swift` as page `tarwin/validation/hosted-io-acceptance`. Conversion note: command examples are code nodes and every preflight, witness and failure-boundary paragraph is carried over.
+        `conformance/hosted-e2e/README.md` — converted to `validation/HostedIOAcceptance.swift` as page `tarwin/validation/hosted-io-acceptance`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes.
         """#)
 
         DocText(#"""
-        `conformance/scale/README.md` — converted to `validation/MassiveScaleConformance.swift` as page `tarwin/validation/massive-scale-conformance`. Conversion note: the sustained-population table is unfolded row by row so every population and exactness requirement remains present.
+        `conformance/scale/README.md` — converted to `validation/MassiveScaleConformance.swift` as page `tarwin/validation/massive-scale-conformance`. Conversion note: the first heading is the page title and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including the sustained-population table.
         """#)
 
         DocText(#"""
-        `conformance/tarwind-hosted/README.md` — converted to `validation/HostedCompositionChecks.swift` as page `tarwin/validation/hosted-composition-checks`. Conversion note: the hosted-case/suite table is unfolded row by row and the hosted-evidence warning is preserved.
+        `conformance/tarwind-hosted/README.md` — converted to `validation/HostedCompositionChecks.swift` as page `tarwin/validation/hosted-composition-checks`. Conversion note: the first heading is the page title and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including the hosted-case/suite table and hosted-evidence warning.
         """#)
 
         DocText(#"""
-        `tarwin-arch-hosted/conformance/README.md` — converted to `validation/HostedConformanceExecution.swift` as page `tarwin/validation/hosted-conformance-execution`. Conversion note: runner commands, capture formats, outcome tables and machine requirements are represented as code and flat text nodes without dropping their ordering.
+        `tarwin-arch-hosted/conformance/README.md` — converted to `validation/HostedConformanceExecution.swift` as page `tarwin/validation/hosted-conformance-execution`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including runner commands, capture formats, outcome tables and machine requirements.
         """#)
 
         DocText(#"""
-        `conformance/e2e/README.md` — converted to `package-owned/EndToEndBootValidation.swift` as page `tarwin/boot/end-to-end-validation`. Conversion note: the stages table is unfolded into per-row text nodes because the DocKit core table surface is not yet landed; numbered and nested list structure is preserved as explicit flat text, indented command examples are code nodes and the generated boundary ledger `boundaries.tsv` remains harness data outside the documentation conversion.
+        `conformance/e2e/README.md` — converted to `package-owned/EndToEndBootValidation.swift` as page `tarwin/boot/end-to-end-validation`. Conversion note: the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including the stages table, numbered and nested lists and command examples. The generated boundary ledger `boundaries.tsv` remains harness data outside the documentation conversion.
         """#)
 
         DocText(#"""
-        `packaging/README.md` — converted twice and intentionally reconciled rather than deduplicated by dropping either lane. `package-owned/ReleasePackaging.swift` is this lane's exact full-fidelity operator conversion at page `tarwin/release-packaging`; the landed `packaging` shard presents the same source as the subsystem-oriented pages `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`. Conversion note: in the exact operator conversion command blocks are code nodes, bullets remain explicit flat text and the library inventory is preserved in full rather than compressed into a summary.
+        `packaging/README.md` — converted twice and intentionally reconciled rather than deduplicated by dropping either lane. `package-owned/ReleasePackaging.swift` is this lane's exact full-fidelity operator conversion at page `tarwin/release-packaging`; the landed `packaging` shard presents the same source as the subsystem-oriented pages `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`. Conversion note: in the exact operator conversion the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including command blocks, bullets and the complete library inventory.
         """#)
 
         DocText("Package-owned validation probe conversions").docHeading(2).tocID("conversion-package-owned-validation")
@@ -1237,6 +1265,7 @@ enum TarwinDocumentationIndex {
         - `tarwin-gpu/README.md`
         - `tarwin-gpu/kmetal-driver/README.md`
         - `tarwin-image/README.md`
+        - `tarwin-ipc/README.md`
         - `tarwin-ipc/ring-memory/README.md`
         - `tarwin-loader/IMAGE-WIRE.md`
         - `tarwin-loader/INTEGRITY.md`

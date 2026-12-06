@@ -46,35 +46,35 @@ public struct ParavirtualCounterDeadline: Equatable, Sendable {
   }
 }
 
-// Exact 128-by-32 long division. The divisor is the record's 32-bit
-// multiplier, so the running remainder stays below 2^33 and one subtraction
-// per bit is exact; the loop is bounded, branch-light and allocation-free.
-// The full 128-bit quotient is returned so callers can distinguish a result
-// that fits the counter domain from one that is out of range evidence.
+// Exact division of `nanoseconds * 2^32` by the record's 32-bit multiplier.
+// The dividend is a three-limb base-2^32 number: the high and low halves of
+// the nanosecond word followed by a zero limb. Because the divisor is 32
+// bits, the running remainder is below 2^32, so concatenating it with the
+// next 32-bit limb never overflows a machine word. Three native word
+// divisions therefore replace a 128-step bitwise loop without invoking the
+// compiler runtime's 128-bit division helpers (which freestanding kernel
+// images do not link). `quotientHigh` is the quotient limb at bit 64 and
+// remains nonzero precisely when the inverse leaves the UInt64 counter
+// domain; the two lower limbs form `quotientLow`.
 @_semantics("tarwin.context.any")
-private func divide128By32(
-  high: UInt64, low: UInt64, divisor: UInt32
+private func divideNanosecondsTimes2Pow32By32(
+  _ nanoseconds: UInt64, divisor: UInt32
 ) -> (quotientHigh: UInt64, quotientLow: UInt64, remainder: UInt64) {
-  var remainder: UInt64 = 0
-  var quotientHigh: UInt64 = 0
-  var quotientLow: UInt64 = 0
   let divisor64 = UInt64(divisor)
-  var index = 127
-  while index >= 0 {
-    let bit: UInt64 =
-      index >= 64 ? (high >> UInt64(index - 64)) & 1 : (low >> UInt64(index)) & 1
-    remainder = (remainder << 1) | bit
-    if remainder >= divisor64 {
-      remainder -= divisor64
-      if index >= 64 {
-        quotientHigh |= 1 << UInt64(index - 64)
-      } else {
-        quotientLow |= 1 << UInt64(index)
-      }
-    }
-    index -= 1
-  }
-  return (quotientHigh, quotientLow, remainder)
+
+  let limbHigh = nanoseconds >> 32
+  let quotientHigh = limbHigh / divisor64
+  var remainder = limbHigh % divisor64
+
+  let middleDividend = (remainder << 32) | (nanoseconds & 0xffff_ffff)
+  let quotientMiddle = middleDividend / divisor64
+  remainder = middleDividend % divisor64
+
+  let lowDividend = remainder << 32
+  let quotientLow = lowDividend / divisor64
+  remainder = lowDividend % divisor64
+
+  return (quotientHigh, quotientMiddle << 32 | quotientLow, remainder)
 }
 
 /// The forward conversion of one counter delta without any anchor, in the
@@ -110,9 +110,10 @@ public func paravirtualClockInverseDelta(
   guard sample.multiplier != 0, sample.shift >= -31, sample.shift <= 31 else { return nil }
   if nanoseconds == 0 { return ParavirtualInverseDelta(counterDelta: 0, exact: true) }
 
-  // nanoseconds * 2^32 as a 128-bit dividend, divided by the multiplier.
-  let division = divide128By32(
-    high: nanoseconds >> 32, low: nanoseconds << 32, divisor: sample.multiplier)
+  // nanoseconds * 2^32 divided exactly by the multiplier. The divisor's
+  // nonzero proof above is part of the validated scale contract.
+  let division = divideNanosecondsTimes2Pow32By32(
+    nanoseconds, divisor: sample.multiplier)
   guard division.quotientHigh == 0 else { return nil }
   var minimumScaled = division.quotientLow
   if division.remainder != 0 {

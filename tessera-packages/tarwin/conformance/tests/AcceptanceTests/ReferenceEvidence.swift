@@ -61,19 +61,54 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   defer { try? FileManager.default.removeItem(at: root) }
   let artifact = root.appendingPathComponent("board/reference/reference-isa-features.tsv")
   let exact = try String(contentsOf: artifact, encoding: .utf8)
-  #expect(exact == requiredReferenceISAFeatureEvidence(ref: ref, collection: collection))
+  #expect(
+    exact == requiredReferenceISAFeatureEvidence(ref: ref, collection: collection, logicalCPUs: 8))
   #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
 
   try exact.replacingOccurrences(of: "feature\tfeat-vhe\tpresent", with: "feature\tfeat-vhe\tabsent")
     .write(to: artifact, atomically: true, encoding: .utf8)
   #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
 
-  try exact.replacingOccurrences(of: "feature\tfeat-vhe\tpresent\n", with: "")
+  try exact.replacingOccurrences(of: "feature\tfeat-vhe\tpresent\t8\t8\n", with: "")
     .write(to: artifact, atomically: true, encoding: .utf8)
   #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
 
   try exact.write(to: artifact, atomically: true, encoding: .utf8)
   #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+}
+
+@Test func referenceISAFeaturesRequireTheWholeLogicalCPUPopulation() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let artifact = root.appendingPathComponent("board/reference/reference-isa-features.tsv")
+  let exact = try String(contentsOf: artifact, encoding: .utf8)
+  #expect(exact.contains("logical-cpus\t8\n"))
+  #expect(exact.contains("feature\tfeat-vhe\tpresent\t8\t8\n"))
+  #expect(validReferenceISAFeatureEvidence(exact, ref: ref, collection: collection))
+
+  let partial = exact.replacingOccurrences(
+    of: "feature\tfeat-vhe\tpresent\t8\t8", with: "feature\tfeat-vhe\tpresent\t7\t8")
+  #expect(!validReferenceISAFeatureEvidence(partial, ref: ref, collection: collection))
+  try partial.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  for count in ["0", "4097", "08", "not-a-count"] {
+    let malformed = exact.replacingOccurrences(
+      of: "logical-cpus\t8", with: "logical-cpus\t" + count)
+    #expect(!validReferenceISAFeatureEvidence(malformed, ref: ref, collection: collection))
+  }
+  let v1 = exact.replacingOccurrences(
+    of: "tarwin-reference-isa-features\tv2", with: "tarwin-reference-isa-features\tv1")
+  #expect(!validReferenceISAFeatureEvidence(v1, ref: ref, collection: collection))
+
+  let atLimit = requiredReferenceISAFeatureEvidence(
+    ref: ref, collection: collection, logicalCPUs: referenceMaximumLogicalCPUs)
+  #expect(validReferenceISAFeatureEvidence(atLimit, ref: ref, collection: collection))
+  for cpus in [0, referenceMaximumLogicalCPUs + 1] {
+    let outside = requiredReferenceISAFeatureEvidence(
+      ref: ref, collection: collection, logicalCPUs: cpus)
+    #expect(!validReferenceISAFeatureEvidence(outside, ref: ref, collection: collection))
+  }
 }
 
 @Test func x64ReferenceISAEvidenceUsesTheDeclaredBackendExactly() throws {
@@ -97,10 +132,11 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
 @Test func physicalDefinitionsSealTheReferenceEvidencePopulation() throws {
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tno\tno\tvmx"))
   let text = requiredDefinitions(ref, run: UUID())
-  #expect(text.contains("reference-isa\tx64\tx64.v3\treference-isa-features\n"))
+  #expect(text.contains("reference-isa\tx64\tx64.v3\treference-isa-features\tv2\tlogical-cpus-required\n"))
+  #expect(text.contains("reference-isa-cpus\tlogical-cpus\tdecimal-positive\tmaximum\t4096\n"))
   #expect(text.contains("reference-isa-backend\tvmx\n"))
-  #expect(text.contains("reference-isa-feature\tposted-interrupts\tpresent\n"))
-  #expect(!text.contains("reference-isa-feature\tavic\tpresent\n"))
+  #expect(text.contains("reference-isa-feature\tposted-interrupts\tpresent\tall-cores\n"))
+  #expect(!text.contains("reference-isa-feature\tavic\tpresent\tall-cores\n"))
   let row = try #require(
     text.components(separatedBy: "\n").first { $0.hasPrefix("reference-evidence\t") })
   #expect(row.contains("tarwin-reference-evidence"))

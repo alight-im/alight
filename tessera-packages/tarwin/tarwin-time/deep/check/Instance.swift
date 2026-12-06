@@ -16,6 +16,14 @@ struct DeepCheckHardware: DeepDeadlineTimerHardware {
   mutating func cancelDeadline() { deepCheckCancel() }
 }
 
+struct DeepCheckParavirtualPort: DeepParavirtualX64Port {
+  let clockRecord: UnsafeRawPointer
+  let hypervisor: ParavirtualHypervisor
+
+  func readRawCounter() -> UInt64 { deepCheckCounter() }
+  func memoryBarrier() {}
+}
+
 // Instantiate the guest-side paravirtual registration/discovery compositions
 // with heap allocation disabled. The architecture hypercall/MSR operations are
 // represented by pure closures here; the compile proves the package-boundary
@@ -35,6 +43,26 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
       stable: true),
     counter: 1_100, systemTime: 5_100, machineStable: true)
   if snapshot.counterDeadline(systemTime: 5_300)?.counter == 1_300 { seen += 32 }
+  if ParavirtualSystemClockBootstrap(snapshot: snapshot) != nil { seen += 64 }
+  if let record = UnsafeRawPointer(bitPattern: 4_096) {
+    let port = DeepCheckParavirtualPort(clockRecord: record, hypervisor: hypervisor)
+    if var adapter = unsafe DeepParavirtualX64TimerHardware(
+      port: port, architectural: DeepCheckHardware())
+    {
+      seen &+= adapter.readCounter() & 1
+      if adapter.programDeadline(5_300) { seen += 128 }
+      adapter.cancelDeadline()
+    }
+    #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+      if var concrete = unsafe DeepParavirtualX64TimerHardware<
+        DeepX64ParavirtualPort, DeepX64TscDeadlineHardware
+      >(clockRecord: record, hypervisor: hypervisor) {
+        seen &+= concrete.readCounter() & 1
+        if concrete.programDeadline(5_300) { seen += 256 }
+        concrete.cancelDeadline()
+      }
+    #endif
+  }
   if let system = X64ParavirtualRegistration.systemTime(
     address: 0x9000, physicalBits: 48, hypervisor: hypervisor)
   {

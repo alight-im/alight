@@ -30,7 +30,9 @@ enum SILOrigin: Equatable {
 
 struct SILValue: Equatable {
   var origin: SILOrigin
-  /// The value passed through a conversion to a non-escaping function type.
+  /// Whether the value's function type at this point in the dataflow is
+  /// non-escaping. This is a fact about the use, not by itself proof that the
+  /// caller supplied the body under the checked non-escaping closure rule.
   var noEscape: Bool
   /// Whether the SSA value is a function value rather than the direct
   /// `function_ref`, `witness_method` or `class_method` SSA value of a call
@@ -45,6 +47,16 @@ struct SILValue: Equatable {
   /// value lets the context check follow it without guessing through the
   /// compiler-generated thunk's parameter.
   var captures: [SILValue] = []
+  /// Whether this is representationally the same function object as an
+  /// entry-block parameter whose own SIL type was `@noescape`. Representation
+  /// and ownership conversions preserve the fact; a partial application does
+  /// not, because the object being applied is then the compiler-formed partial
+  /// application rather than the caller-supplied parameter itself. This is
+  /// deliberately stronger than `noEscape`: `convert_escape_to_noescape` can
+  /// make an escaping parameter's type non-escaping inside one body, but it
+  /// cannot retroactively make the caller supply that body under the checked
+  /// non-escaping closure rule.
+  var isDeclaredNonEscapingParameter = false
   /// When a function value is applied, the provenance it had before erasure.
   /// Context discipline still treats the application as indirect; this fact
   /// is for the closed-world recursion graph, where a locally formed value
@@ -60,6 +72,7 @@ struct SILValue: Equatable {
   static func == (left: SILValue, right: SILValue) -> Bool {
     left.origin == right.origin && left.noEscape == right.noEscape
       && left.isFunctionValue == right.isFunctionValue && left.captures == right.captures
+      && left.isDeclaredNonEscapingParameter == right.isDeclaredNonEscapingParameter
       && left.indirectOrigin == right.indirectOrigin
   }
 }
@@ -406,6 +419,7 @@ struct SILParser {
         if firstBlock {
           for parameter in SILParser.blockParameters(in: text) {
             var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
+            value.isDeclaredNonEscapingParameter = parameter.noEscape
             value.provenanceID = parameter.id
             values[parameter.id] = value
           }
@@ -744,6 +758,11 @@ struct SILParser {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
       value.isFunctionValue = true
+      // The partial application is a new compiler-formed function object,
+      // not representationally the parameter itself. Even when it captures a
+      // declared non-escaping parameter, applying it first enters a thunk
+      // whose treatment of that capture is outside the caller-side proof.
+      value.isDeclaredNonEscapingParameter = false
       if text.find("@noescape", from: opcodeEnd) != nil || text.find("[on_stack]", from: opcodeEnd) != nil
       {
         value.noEscape = true
@@ -761,6 +780,7 @@ struct SILParser {
       var callee = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
       if callee.isFunctionValue {
         var indirect = SILValue(origin: .unknown, noEscape: callee.noEscape)
+        indirect.isDeclaredNonEscapingParameter = callee.isDeclaredNonEscapingParameter
         indirect.indirectOrigin = callee.origin
         indirect.captures = callee.captures
         callee = indirect

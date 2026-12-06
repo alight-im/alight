@@ -127,3 +127,61 @@ public struct PerfettoPerformanceSampleSeries: ~Copyable {
     return .progress
   }
 }
+
+/// One canonical per-session performance-sample ring exported as one Perfetto
+/// sample track.
+///
+/// This is the transport/export join: `PerformanceSampleServiceRing` copies
+/// the variable-length record into stable private memory and freezes shared
+/// tail movement behind delivery, while `PerfettoPerformanceSampleSeries`
+/// owns validation, declaration ordering and timestamp monotonicity. Output
+/// backpressure therefore leaves the sample in the ring for an identical
+/// retry, and malformed evidence is neither exported nor skipped.
+public struct PerfettoPerformanceSampleRing: ~Copyable {
+  private var ring: PerformanceSampleServiceRing
+  private var series: PerfettoPerformanceSampleSeries
+
+  public var track: UInt64 { series.track }
+  public var consumed: UInt64 { ring.drain.consumed }
+  public var lost: UInt64 { ring.view.lost }
+
+  /// Take `mapping` as one canonical sample ring and allocate its export
+  /// track from the service's one allocator. Nil when either the transport
+  /// or the export-series declaration cannot be established.
+  public init?(
+    mapping: UnsafeMutableRawBufferPointer,
+    allocator: inout PerfettoTrackAllocator,
+    label: String
+  ) {
+    guard let ring = PerformanceSampleServiceRing(mapping: mapping),
+      let series = PerfettoPerformanceSampleSeries(allocator: &allocator, label: label)
+    else { return nil }
+    self.ring = ring
+    self.series = series
+  }
+
+  /// Export at most one sample record. The ring's shared byte tail moves
+  /// only after the declaration (when needed) and complete sample packet are
+  /// both accepted by `sink`.
+  public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
+    var malformed = false
+    let result = ring.step { length, byte in
+      switch series.step(length: length, byte: byte, sink: sink) {
+      case .progress:
+        return true
+      case .invalid:
+        malformed = true
+        return false
+      case .backpressure, .empty:
+        return false
+      }
+    }
+    if malformed { return .invalid }
+    switch result {
+    case .empty: return .empty
+    case .progress: return .progress
+    case .backpressure: return .backpressure
+    case .invalid: return .invalid
+    }
+  }
+}

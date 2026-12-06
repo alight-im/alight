@@ -28,6 +28,8 @@ enum TarwinMemoryManagementGuide {
 
         DocText(#"""
         The reverse index is fixed-capacity and exact-chain. It answers which consumers translate one backing page and which backing pages one consumer translates without scanning unrelated mappings. Capacity is reserved before a translation owner publishes and committed only after publication succeeds. Removal after unmap, protect or teardown forgets exactly the consumer relations in the affected virtual range. A continuing veneer over already initialized records lets the fault director and translation decorator share one serialized index; constructing a second index would make revocation enumerate an empty or partial consumer set while live translations remained reachable.
+
+        `KernelMemorySpace.directedPageFault` is the production synchronous CPU-fault composition of that coordination. It begins from the serialized mapping/backing snapshot, drains translation revocation in fixed quanta, performs demand-zero, copy, pager, decompression and swap-in backing completion through the memory owner, and publishes through the generation-qualified bridge. Device publication remains separate until an IOMMU operation can prove exactly which device translation went live; treating CPU evidence as device proof would silently lose that authority boundary.
         """#)
 
         DocText(#"""
@@ -37,7 +39,7 @@ enum TarwinMemoryManagementGuide {
         DocText("Compression, swap and reclaim").docHeading(1).tocID("reclaim")
 
         DocText(#"""
-        Compression is backing migration with identity preservation. LZ4 is the foreground reclaim codec because latency matters; zstd recompression is background maintenance because density matters. Compressed blocks carry age, checksum, slot and generation evidence. Moving a block during shard evacuation preserves its identity, so object owners do not retarget and translations do not change. Swap is a further backing migration of the coldest compressed memory, protected by the boot swap key, nonce generation and slot ledger. Restoration consumes exactly the generation admitted by the fault.
+        Compression is backing migration with identity preservation. LZ4 is the foreground reclaim codec because latency matters; zstd recompression is background maintenance because density matters. Compressed blocks carry age, checksum, slot and generation evidence. Moving a block during shard evacuation preserves its identity, so object owners do not retarget and translations do not change. Swap is a further backing migration of the coldest compressed memory, protected by the boot swap key, nonce generation and slot ledger. Restoration consumes exactly the generation admitted by the fault. In the production directed CPU path, decompression and swap-in finish through the memory owner's backing-completion edge before the generation-qualified publication bridge writes the processor translation; bytes therefore never become visible through a table before the object has been retargeted to the restored resident frame.
         """#)
 
         DocText(#"""

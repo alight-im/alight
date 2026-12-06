@@ -79,3 +79,75 @@ private func benchmarkSampleBytes() -> (bytes: [UInt8], length: UInt64)? {
   // rescanning of exported samples from noise on the shared machine.
   #expect(last <= first * 5 + 20_000_000)
 }
+
+private final class BenchmarkExportSampleRing {
+  let buffer: UnsafeMutableRawBufferPointer
+  private var producer: PerformanceSampleRingProducer
+
+  init?(capacity: UInt64) {
+    guard let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity) else {
+      return nil
+    }
+    buffer = .allocate(byteCount: Int(bytes), alignment: 4096)
+    buffer.initializeMemory(as: UInt8.self, repeating: 0)
+    guard let memory = PerformanceSampleRingMemory(region: buffer, capacity: capacity)
+    else {
+      buffer.deallocate()
+      return nil
+    }
+    producer = PerformanceSampleRingProducer(memory: memory)
+  }
+
+  deinit { buffer.deallocate() }
+
+  func publish(_ sample: (bytes: [UInt8], length: UInt64)) -> PerformanceSampleRingWriteResult {
+    producer.publishRecord(cpu: 0, length: sample.length) { sample.bytes[Int($0)] }
+  }
+}
+
+/// Scale benchmark for the composed sample ring export. Each step performs
+/// the bounded circular copy, full canonical validation, chain formatting and
+/// one tail release. That cost must remain independent of ring capacity and
+/// export history.
+@Test func performanceSampleRingExportCostDoesNotGrowWithCapacityOrHistory() throws {
+  func cost(capacity: UInt64, history: Int) throws -> Double {
+    let ring = try #require(BenchmarkExportSampleRing(capacity: capacity))
+    var allocator = try #require(PerfettoTrackAllocator(firstTrack: 1, counterCapacity: 0))
+    guard
+      var exported = PerfettoPerformanceSampleRing(
+        mapping: ring.buffer, allocator: &allocator, label: "session"),
+      var sample = benchmarkSampleBytes()
+    else {
+      Issue.record("sample ring export benchmark did not initialize")
+      return .infinity
+    }
+    func publishAndExport(time: UInt64) -> Bool {
+      for byte in 0..<8 {
+        sample.bytes[8 + byte] = UInt8(truncatingIfNeeded: time >> UInt64(byte * 8))
+      }
+      guard ring.publish(sample) == .stored else { return false }
+      return exported.step(sink: { _ in true }) == .progress
+    }
+    for iteration in 0..<history {
+      #expect(publishAndExport(time: UInt64(iteration + 1)))
+    }
+    let batch = 512
+    var best = UInt64.max
+    var tick = UInt64(history)
+    for _ in 0..<4 {
+      let start = sampleBenchmarkNanoseconds()
+      for _ in 0..<batch {
+        tick += 1
+        #expect(publishAndExport(time: tick))
+      }
+      best = min(best, sampleBenchmarkNanoseconds() - start)
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let small = try cost(capacity: 4096, history: 0)
+  let large = try cost(capacity: 65_536, history: 20_000)
+  print(
+    "performance sample ring export: 4,096-byte ring \(small) ns/sample; 65,536-byte ring after 20,000 samples \(large) ns/sample")
+  #expect(large <= small * 8 + 20_000)
+}

@@ -35,6 +35,12 @@ enum TarwinDeepTimerArchitecture {
         UTC queues store wall-clock deadlines in UTC. Only the projected Boot window is published into a lane, so a step, slew or leap smear never rewrites timer objects. Clock transitions republish those projections before comparator repair. CPU-time queues are different: delivery is authoritative in consumed ThreadCpu or ProcessCpu time, while Monotonic is only the architectural retest that accounts for continuous execution. Missing accounting evidence is explicit uncertainty rather than withdrawal of a live deadline.
         """#)
 
+        DocText("Architectural comparator boundary").docHeading(1).tocID("comparator-boundary")
+
+        DocText(#"""
+        The lane speaks in the machine clock's counter domain and the architecture adapter owns translation. On x64 paravirtual machines that domain is synthetic nanoseconds because the host's scaling record is rational evidence, not necessarily an integral frequency. The adapter proves a stable scale/counter pair for every operation, turns a synthetic compare into the minimum raw counter whose forward conversion cannot fire early, and hands that word to the architectural comparator. The concrete x64 port uses the same LFENCE-bracketed TSC veneer as the direct comparator and an exported LFENCE load barrier for the versioned record copies. Torn or unstable evidence makes the clock unreadable and refuses programming; an already-reached reanchored target is programmed for immediate delivery rather than silently dropped.
+        """#)
+
         DocText("Mutation, migration and remote repair").docHeading(1).tocID("migration")
 
         DocText(#"""

@@ -20,6 +20,11 @@ let referenceEvidenceArtifacts: [(role: String, file: String)] = [
 /// contract before collection starts.
 let referenceEvidenceArtifactMaximumBytes = 64 * 1024 * 1024
 
+/// §32's machine-wide CPU maximum; the reference feature artifact uses it as
+/// the upper bound of a logical CPU population rather than inventing a second
+/// machine width.
+let referenceMaximumLogicalCPUs: UInt64 = 4096
+
 /// The TVISA target a reference architecture must implement (§5.1). Binding
 /// this target in the evidence record prevents an aarch64, x64 or rv64 row
 /// from becoming interchangeable laboratory provenance.
@@ -65,25 +70,79 @@ func referenceISAFeatures(arch: String, backend: String?) -> [String] {
   }
 }
 
-/// The exact canonical feature-inventory artifact for one reference. Keeping
-/// this artifact exact makes a missing facility machine-detectable instead of
-/// hiding it in a prose boot log; optional implementation detail remains
-/// review evidence in the board configuration and measured boot log.
-func requiredReferenceISAFeatureEvidence(ref: Reference, collection: UUID) -> String {
+/// Decimal integers in reference evidence are canonical: no leading zeroes,
+/// no sign and no floating-point conversion. CPU populations are small enough
+/// for exact decimal arithmetic; malformed or overflowing text is not evidence.
+private func referenceDecimal(_ text: String) -> UInt64? {
+  guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }),
+    text == "0" || !text.hasPrefix("0")
+  else { return nil }
+  var value: UInt64 = 0
+  for byte in text.utf8 {
+    let digit = UInt64(byte - 48)
+    let multiplied = value.multipliedReportingOverflow(by: 10)
+    if multiplied.overflow { return nil }
+    let added = multiplied.partialValue.addingReportingOverflow(digit)
+    if added.overflow { return nil }
+    value = added.partialValue
+  }
+  return value
+}
+
+/// The exact canonical feature-inventory artifact for one reference and logical
+/// CPU population. Keeping its rows exact makes a missing facility
+/// machine-detectable instead of hiding it in a prose boot log; optional
+/// implementation detail remains review evidence in the board configuration
+/// and measured boot log. §5.1 counts a mandatory feature as present only when
+/// every core has it, so every row carries the admitted CPU count twice: the
+/// population in which the feature was observed and the machine's whole logical
+/// CPU population. Equality is machine-checkable evidence; a partial row is a
+/// contradiction rather than a weaker pass.
+func requiredReferenceISAFeatureEvidence(
+  ref: Reference, collection: UUID, logicalCPUs: UInt64
+) -> String {
   var lines = [
-    "tarwin-reference-isa-features\tv1\t26.11.1",
+    "tarwin-reference-isa-features\tv2\t26.11.1",
     "collection\t" + collection.uuidString,
     "arch\t" + ref.arch,
     "isa-target\t" + referenceISATarget(ref.arch),
+    "logical-cpus\t" + String(logicalCPUs),
   ]
   if ref.arch == "x64", let backend = ref.backend {
     lines.append("virtualization-backend\t" + backend)
   }
   lines += referenceISAFeatures(arch: ref.arch, backend: ref.backend).map {
-    "feature\t" + $0 + "\tpresent"
+    "feature\t" + $0 + "\tpresent\t" + String(logicalCPUs) + "\t" + String(logicalCPUs)
   }
   lines.append("end\ttarwin-reference-isa-features")
   return lines.joined(separator: "\n") + "\n"
+}
+
+/// Validates the canonical feature inventory while extracting its claimed CPU
+/// population from the artifact itself. The controller cannot know how many
+/// logical processors a laboratory machine truly has; it can and does require
+/// one bounded positive population and exact all-core rows for every mandatory
+/// feature. The receipt then seals those bytes so the population reviewed is
+/// the population scored.
+func validReferenceISAFeatureEvidence(_ text: String, ref: Reference, collection: UUID) -> Bool {
+  guard text.hasSuffix("\n"), !text.contains("\r") else { return false }
+  var lines = text.components(separatedBy: "\n")
+  guard lines.last == "" else { return false }
+  lines.removeLast()
+  guard lines.count >= 7,
+    lines[0] == "tarwin-reference-isa-features\tv2\t26.11.1",
+    lines[1] == "collection\t" + collection.uuidString,
+    lines[2] == "arch\t" + ref.arch,
+    lines[3] == "isa-target\t" + referenceISATarget(ref.arch)
+  else { return false }
+  let cpuFields = lines[4].components(separatedBy: "\t")
+  guard cpuFields.count == 2, cpuFields[0] == "logical-cpus",
+    let logicalCPUs = referenceDecimal(cpuFields[1]),
+    logicalCPUs >= 1, logicalCPUs <= referenceMaximumLogicalCPUs
+  else { return false }
+  let canonical = requiredReferenceISAFeatureEvidence(
+    ref: ref, collection: collection, logicalCPUs: logicalCPUs)
+  return text == canonical
 }
 
 /// Paths below one reference serial directory that the collection receipt
@@ -144,5 +203,5 @@ func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> B
     }), let isaText = try? String(
       contentsOf: directory.appendingPathComponent("reference-isa-features.tsv"), encoding: .utf8)
   else { return false }
-  return isaText == requiredReferenceISAFeatureEvidence(ref: ref, collection: collection)
+  return validReferenceISAFeatureEvidence(isaText, ref: ref, collection: collection)
 }

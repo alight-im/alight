@@ -157,7 +157,7 @@ extension DeepCompareTimerHardware {
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_tsc_ticks")
   @_semantics("tarwin.context.any")
-  private func deepX64TscTicks() -> UInt64
+  func deepX64TscTicks() -> UInt64
   @_extern(c, "tarwin_x64_tsc_deadline")
   @_semantics("tarwin.context.any")
   private func deepX64TscDeadline(_ value: UInt64)

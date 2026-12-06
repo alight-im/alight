@@ -21,12 +21,14 @@ fi
 compile_module() {
     module=$1
     path=$2
+    shift 2
     "$queue" run "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout \
         -enable-experimental-feature Volatile \
+        "$@" \
         -enable-builtin-module \
         -I "$dir" -module-name "$module" \
         -emit-module -emit-module-path "$dir/$module.swiftmodule" \
@@ -53,6 +55,8 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
     compile_module TarwinIPCObservers tarwin-ipc/Sources/TarwinIPCObservers
     compile_module TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
+    compile_module TarwinDevice tarwin-device/Sources/TarwinDevice \
+        -enable-experimental-feature SuppressedAssociatedTypes
     compile_module TarwinObjectCalls tarwin-syscall/providers/Sources/TarwinObjectCalls
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls

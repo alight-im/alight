@@ -7,6 +7,27 @@ private func keyInline32(_ byte: UInt8) -> InlineArray<32, UInt8> {
   InlineArray<32, UInt8>(repeating: byte)
 }
 
+private func keyTestSHA256(_ input: [UInt8]) -> [UInt8] {
+  var output = [UInt8](repeating: 0, count: 32)
+  input.withUnsafeBytes { input in
+    output.withUnsafeMutableBytes { sha256(input, into: $0) }
+  }
+  return output
+}
+
+/// Independent RFC 2104 HMAC-SHA-256 used only by the test element. The
+/// production bridge is therefore checked through the mailbox wire and not
+/// by calling back into the keyring's own implementation.
+private func keyTestHMAC(key: [UInt8], message: [UInt8]) -> [UInt8] {
+  var innerPad = [UInt8](repeating: 0x36, count: 64)
+  var outerPad = [UInt8](repeating: 0x5c, count: 64)
+  for index in 0..<min(key.count, 64) {
+    innerPad[index] ^= key[index]
+    outerPad[index] ^= key[index]
+  }
+  return keyTestSHA256(outerPad + keyTestSHA256(innerPad + message))
+}
+
 private struct HeldSecureElementKey {
   var policies: [[UInt8]]
   var bytes: [UInt8]
@@ -24,6 +45,7 @@ private final class SecureElementKeyModelRegisters: SecureElementRegisters {
   private var length: UInt32 = 0
   private var buffer = [UInt8](repeating: 0, count: 256)
   private(set) var chain: [UInt8]
+  private let identifier: [UInt8]
   private var slots: [HeldSecureElementKey?]
   private var lockedSlots: [Bool]
   let slotBytes: UInt32 = 64
@@ -31,10 +53,13 @@ private final class SecureElementKeyModelRegisters: SecureElementRegisters {
   var lockFailing = false
   var lockTransportFailing = false
   var corruptUnsealAnswer = false
+  var refuseDeriveKey = false
   private(set) var commands: [SecureElementCommand] = []
+  private(set) var deriveKeyLabels: [[UInt8]] = []
 
-  init(chainByte: UInt8, slotCount: Int = 2) {
+  init(chainByte: UInt8, slotCount: Int = 2, identifierByte: UInt8 = 0x42) {
     chain = [UInt8](repeating: chainByte, count: 32)
+    identifier = [UInt8](repeating: identifierByte, count: 32)
     slots = [HeldSecureElementKey?](repeating: nil, count: slotCount)
     lockedSlots = [Bool](repeating: false, count: slotCount)
   }
@@ -179,6 +204,20 @@ private final class SecureElementKeyModelRegisters: SecureElementRegisters {
       }
       lockedSlots[Int(slotNumber)] = true
       answer(.done)
+    case .deriveKey:
+      guard operands.count <= 64 else {
+        answer(.malformed)
+        return
+      }
+      guard !refuseDeriveKey else {
+        answer(.locked)
+        return
+      }
+      deriveKeyLabels.append(operands)
+      answer(
+        .done,
+        body: keyTestHMAC(
+          key: identifier, message: Array("Tarwin DICE key 1".utf8) + operands))
     default:
       answer(.unknownCommand)
     }
@@ -526,6 +565,193 @@ final class SecureElementKeyTests: XCTestCase {
       XCTAssertEqual(equalPair, [UInt8](repeating: 4, count: 64))
     }
   }
+
+  func testHardwareRootLabelBindsClassHalfLengthAndExactContextDigest() {
+    let context = Array("volume/purpose/context".utf8) + [0, 1, 2, 3]
+    var label = [UInt8](repeating: 0xa5, count: secureElementRootKeyLabelBytes)
+    let written = context.withUnsafeBytes { contextBytes in
+      label.withUnsafeMutableBytes {
+        writeSecureElementRootKeyLabel(
+          keyClass: .storagePair, half: 1, context: contextBytes, into: $0)
+      }
+    }
+    XCTAssertTrue(written)
+    XCTAssertEqual(Array(label[0..<18]), Array("Tarwin root key v1".utf8))
+    XCTAssertEqual(label[18], KeyringKeyClass.storagePair.rawValue)
+    XCTAssertEqual(label[19], 1)
+    XCTAssertEqual(Array(label[20..<24]), [0, 0, 0, 0])
+    XCTAssertEqual(Array(label[24..<32]), [UInt8(context.count), 0, 0, 0, 0, 0, 0, 0])
+    XCTAssertEqual(Array(label[32..<64]), keyTestSHA256(context))
+
+    var wrongHalf = [UInt8](repeating: 0xa5, count: secureElementRootKeyLabelBytes)
+    XCTAssertFalse(
+      context.withUnsafeBytes { contextBytes in
+        wrongHalf.withUnsafeMutableBytes {
+          writeSecureElementRootKeyLabel(
+            keyClass: .authentication, half: 1, context: contextBytes, into: $0)
+        }
+      })
+    XCTAssertEqual(wrongHalf, [UInt8](repeating: 0xa5, count: secureElementRootKeyLabelBytes))
+
+    var aliased = [UInt8](repeating: 0x5a, count: 80)
+    let aliasedWrite = aliased.withUnsafeMutableBytes { storage in
+      writeSecureElementRootKeyLabel(
+        keyClass: .authentication, half: 0,
+        context: UnsafeRawBufferPointer(rebasing: storage[0..<32]),
+        into: UnsafeMutableRawBufferPointer(rebasing: storage[16..<80]))
+    }
+    XCTAssertFalse(aliasedWrite)
+    XCTAssertEqual(aliased, [UInt8](repeating: 0x5a, count: 80))
+  }
+
+  func testHardwareRootSigningKeyInstallsThroughRealMailboxAndMatchesIndependentDerivation() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x61, identifierByte: 0x29)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let context = Array("root signing context".utf8)
+        let reference = context.withUnsafeBytes { contextBytes in
+          installSecureElementRootKey(
+            secureElement: &element, keyring: &keyring, keyClass: .signing,
+            context: contextBytes, scratch: keyScratch)
+        }
+        let key = try XCTUnwrap(reference)
+        XCTAssertEqual(registers.deriveKeyLabels.count, 1)
+        var expectedLabel = [UInt8](repeating: 0, count: secureElementRootKeyLabelBytes)
+        XCTAssertTrue(
+          context.withUnsafeBytes { contextBytes in
+            expectedLabel.withUnsafeMutableBytes {
+              writeSecureElementRootKeyLabel(
+                keyClass: .signing, half: 0, context: contextBytes, into: $0)
+            }
+          })
+        XCTAssertEqual(registers.deriveKeyLabels[0], expectedLabel)
+
+        let expectedMaterial = keyTestHMAC(
+          key: [UInt8](repeating: 0x29, count: 32),
+          message: Array("Tarwin DICE key 1".utf8) + expectedLabel)
+        let expectedReference = try XCTUnwrap(
+          installSecureElementTestKey(&keyring, expectedMaterial, .signing))
+        var producedPublic = [UInt8](repeating: 0, count: 32)
+        var expectedPublic = [UInt8](repeating: 0, count: 32)
+        XCTAssertTrue(
+          producedPublic.withUnsafeMutableBytes { keyring.copyPublicKey(of: key, into: $0) })
+        XCTAssertTrue(
+          expectedPublic.withUnsafeMutableBytes {
+            keyring.copyPublicKey(of: expectedReference, into: $0)
+          })
+        XCTAssertEqual(producedPublic, expectedPublic)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(rebasing: keyScratch[0..<32])), [UInt8](repeating: 0, count: 32))
+      }
+    }
+  }
+
+  func testSecureElementFilesystemVolumeKeyDerivesIndependentHalvesAndErasesTransferStorage() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x72, identifierByte: 0x35)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let identity = try XCTUnwrap(
+          FilesystemVolumeIdentity(
+            partitionLow: 11, partitionHigh: 22, firstSector: 4096,
+            sectorCount: 8192, keyEpoch: 3))
+        let contextCapacity = filesystemVolumeKeyContextByteCount()
+        let contextStorage = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: contextCapacity, alignment: 8)
+        contextStorage.initializeMemory(as: UInt8.self, repeating: 0xcc)
+        defer {
+          contextStorage.initializeMemory(as: UInt8.self, repeating: 0)
+          contextStorage.deallocate()
+        }
+        let reference = deriveSecureElementFilesystemVolumeKey(
+          secureElement: &element, keyring: &keyring, identity: identity,
+          contextStorage: contextStorage, keyScratch: keyScratch)
+        let key = try XCTUnwrap(reference)
+        XCTAssertTrue(keyring.usable(key))
+        XCTAssertEqual(registers.deriveKeyLabels.count, 2)
+        XCTAssertEqual(registers.deriveKeyLabels[0][18], KeyringKeyClass.storagePair.rawValue)
+        XCTAssertEqual(registers.deriveKeyLabels[0][19], 0)
+        XCTAssertEqual(registers.deriveKeyLabels[1][18], KeyringKeyClass.storagePair.rawValue)
+        XCTAssertEqual(registers.deriveKeyLabels[1][19], 1)
+
+        var expectedContext = [UInt8](repeating: 0, count: contextCapacity)
+        let contextCount = try XCTUnwrap(
+          expectedContext.withUnsafeMutableBytes {
+            writeFilesystemVolumeKeyContext(identity, into: $0)
+          })
+        var firstLabel = [UInt8](repeating: 0, count: secureElementRootKeyLabelBytes)
+        var secondLabel = [UInt8](repeating: 0, count: secureElementRootKeyLabelBytes)
+        Array(expectedContext[0..<contextCount]).withUnsafeBytes { context in
+          firstLabel.withUnsafeMutableBytes { label in
+            XCTAssertTrue(
+              writeSecureElementRootKeyLabel(
+                keyClass: .storagePair, half: 0, context: context, into: label))
+          }
+          secondLabel.withUnsafeMutableBytes { label in
+            XCTAssertTrue(
+              writeSecureElementRootKeyLabel(
+                keyClass: .storagePair, half: 1, context: context, into: label))
+          }
+        }
+        XCTAssertEqual(registers.deriveKeyLabels[0], firstLabel)
+        XCTAssertEqual(registers.deriveKeyLabels[1], secondLabel)
+        let first = keyTestHMAC(
+          key: [UInt8](repeating: 0x35, count: 32),
+          message: Array("Tarwin DICE key 1".utf8) + firstLabel)
+        let second = keyTestHMAC(
+          key: [UInt8](repeating: 0x35, count: 32),
+          message: Array("Tarwin DICE key 1".utf8) + secondLabel)
+        let expectedMaterial = first + second
+        let pair = keyring.withStoragePair(key) { tweak, data in Array(tweak) + Array(data) }
+        XCTAssertEqual(pair, expectedMaterial)
+        XCTAssertEqual(
+          Array(UnsafeRawBufferPointer(rebasing: contextStorage[0..<contextCount])),
+          [UInt8](repeating: 0, count: contextCount))
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(rebasing: keyScratch[0..<64])), [UInt8](repeating: 0, count: 64))
+      }
+    }
+  }
+
+  func testHardwareRootFailureInstallsNothingAndBackingOverlapIsEraseNothing() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, backing in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x63)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let context = Array("failure context".utf8)
+        registers.refuseDeriveKey = true
+        let refused = context.withUnsafeBytes { contextBytes in
+          installSecureElementRootKey(
+            secureElement: &element, keyring: &keyring, keyClass: .authentication,
+            context: contextBytes, scratch: keyScratch)
+        }
+        XCTAssertNil(refused)
+        XCTAssertEqual(keyring.liveCount, 0)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(rebasing: keyScratch[0..<32])), [UInt8](repeating: 0, count: 32))
+
+        let backingBytes = UnsafeMutableRawBufferPointer(
+          start: UnsafeMutableRawPointer(backing.baseAddress!), count: 64)
+        let before = Array(UnsafeRawBufferPointer(backingBytes))
+        let overlapped = context.withUnsafeBytes { contextBytes in
+          installSecureElementRootKey(
+            secureElement: &element, keyring: &keyring, keyClass: .authentication,
+            context: contextBytes, scratch: backingBytes)
+        }
+        XCTAssertNil(overlapped)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(backingBytes)), before)
+
+        var aliasedStorage = [UInt8](repeating: 0x91, count: 80)
+        let aliased = aliasedStorage.withUnsafeMutableBytes { storage in
+          installSecureElementRootKey(
+            secureElement: &element, keyring: &keyring, keyClass: .authentication,
+            context: UnsafeRawBufferPointer(rebasing: storage[0..<32]),
+            scratch: UnsafeMutableRawBufferPointer(rebasing: storage[16..<80]))
+        }
+        XCTAssertNil(aliased)
+        XCTAssertEqual(aliasedStorage, [UInt8](repeating: 0x91, count: 80))
+        XCTAssertEqual(registers.commands, [.deriveKey])
+      }
+    }
+  }
 }
 
 final class SecureElementKeyBenchmarkTests: XCTestCase {
@@ -592,5 +818,48 @@ final class SecureElementKeyBenchmarkTests: XCTestCase {
     XCTAssertLessThan(
       occupiedCost, max(emptyCost * 8, 2_000_000),
       "1024 live keys must not slow one indexed secure-element key transfer")
+  }
+
+  /// Hardware-root derivation and keyring admission are fixed-shape indexed
+  /// operations. A full keyring must not turn installation into a scan.
+  func testHardwareRootInstallCostDoesNotGrowWithKeyringOccupancy() throws {
+    func measure(liveKeys: Int) throws -> UInt64 {
+      var slots = [KeyringSlot](repeating: KeyringSlot(), count: liveKeys + 8)
+      return try slots.withUnsafeMutableBufferPointer { storage in
+        var keyring = KernelKeyring(storage: storage)!
+        for index in 0..<liveKeys {
+          var material = [UInt8](repeating: UInt8(truncatingIfNeeded: index), count: 32)
+          XCTAssertNotNil(
+            material.withUnsafeMutableBytes {
+              keyring.install(material: $0, as: .authentication)
+            })
+        }
+        return try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          var samples: [UInt64] = []
+          for _ in 0..<8 {
+            let registers = SecureElementKeyModelRegisters(chainByte: 0x51)
+            var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+            let context = Array("benchmark hardware-root context".utf8)
+            let start = DispatchTime.now().uptimeNanoseconds
+            let reference = context.withUnsafeBytes { contextBytes in
+              installSecureElementRootKey(
+                secureElement: &element, keyring: &keyring, keyClass: .authentication,
+                context: contextBytes, scratch: keyScratch)
+            }
+            let cost = DispatchTime.now().uptimeNanoseconds - start
+            let installed = try XCTUnwrap(reference)
+            XCTAssertTrue(keyring.destroy(installed))
+            samples.append(cost)
+          }
+          return samples.min() ?? .max
+        }
+      }
+    }
+
+    let emptyCost = try measure(liveKeys: 8)
+    let occupiedCost = try measure(liveKeys: 1024)
+    XCTAssertLessThan(
+      occupiedCost, max(emptyCost * 8, 2_000_000),
+      "1024 live keys must not slow indexed hardware-root key installation")
   }
 }

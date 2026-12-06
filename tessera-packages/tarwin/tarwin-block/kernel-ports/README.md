@@ -28,6 +28,16 @@ rule 1: compiled with strict memory safety.
   entry before releasing the object reference, so no later lookup can race
   into a dying object, and the port space's destruction hook runs when that
   was the object's last reference.
+- `BlockKernelRingPair` is the kernel side of one hardware queue's A.4
+  request/completion pair. Constructing both endpoints from one
+  `IoRingMapping` binds that pair to its hardware queue number before the
+  driver runs: bounded request publication cannot send that queue's work
+  down another lane's endpoint, and bounded completion interpretation cannot
+  retire another lane's completions. A malformed, stale, forged or duplicate
+  completion is consumed exactly once but retires nothing, so hostile driver
+  data cannot become permanent backpressure or scheduler truth. Each drain
+  is an explicit budgeted turn and costs the records it transfers, never a
+  scan of queues or operation history.
 - `BlockKernelPortSpace` is the object-space boundary. `KernelPortSpace`
   satisfies it with the production lookups: open-port resolution under the
   port lock, retained-port revisits running the completion queue beneath
@@ -61,16 +71,24 @@ reservation carries that owner, a driver restart replays the stamped
 command byte-identically under the new epoch without reserving a second
 credit, a completion of the dead driver's epoch is refused, and the
 terminal packet returns through the exact retained port object.
-`CallMachineTests` composes `BlockKernelPortCallMachine` with a real kernel
-object space, a real object wait table and real object headers: a readiness
-publication readies exactly the `Object.wait` sleepers whose armed mask
-intersects the object's signal word and hands the exact object to observer
-delivery, ring traffic reaches the port machine's event hook without waking
-or signalling, and `wakeBlockPort` readies `Port.wait` sleepers by the port
-wait key in arming order bounded by the completion count — never a sleeper
-of another port's key, never a degenerate count. These are
-host compositions over the native objects; they do not boot a Tarwin
-kernel.
+`RingPairTests` composes the pair with real ring memory and both scheduler
+forms: a one-record publication budget leaves the second operation pending
+rather than dropping it, wire requests carry the same operation IDs the
+scheduler accepted, malformed and stale driver completions are consumed and
+rejected before a valid completion retires exactly its operation, duplicate
+completion evidence retires nothing, port-backed completion acceptance still
+leaves buffer retirement and the port packet to terminal release, and
+completion-drain cost per record does not grow when the live-operation slab
+grows from 256 to 1,024 slots. `CallMachineTests` composes
+`BlockKernelPortCallMachine` with a real kernel object space, a real object
+wait table and real object headers: a readiness publication readies exactly
+the `Object.wait` sleepers whose armed mask intersects the object's signal
+word and hands the exact object to observer delivery, ring traffic reaches
+the port machine's event hook without waking or signalling, and
+`wakeBlockPort` readies `Port.wait` sleepers by the port wait key in arming
+order bounded by the completion count — never a sleeper of another port's
+key, never a degenerate count. These are host compositions over the native
+objects; they do not boot a Tarwin kernel.
 
 `check-embedded.sh` compiles this module together with
 `TarwinBlockQosKernel`, the lifecycle-worker fanout `TarwinBlockQosLifecycle`
@@ -82,9 +100,10 @@ It is an object-only profile check; it does not link or boot a kernel.
 ## Boundary
 
 The package depends on the block scheduler and QoS enforcement for the
-operations it binds, on `tarwin-ipc` and its kernel object space for the
-port machinery, on `tarwin-object` for object lifetimes and on the syscall
-providers for the call-machine contract. Memory-object pinning remains the
+operations it binds, on `tarwin-device` for the A.4 ring-mapping owner, on
+`tarwin-ipc` and its kernel object space for the ring and port machinery,
+on `tarwin-object` for object lifetimes and on the syscall providers for
+the call-machine contract. Memory-object pinning remains the
 memory owner's provider boundary rather than block state. The composition
 chooses where its lock order permits block submission to enter the
 scheduler; serialization is the device owner's existing serialization of

@@ -156,7 +156,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   private let retired = Atomic<Int>(0)
 
   private let spaceRecords: MemorySlab<AddressSpaceRecord>
-  private let spaces: MemorySlab<UserAddressSpace>
+  let spaces: MemorySlab<UserAddressSpace>
   private let spaceFreeHead = Atomic<Int>(-1)
   private let spaceWorkHead = Atomic<Int>(-1)
   private let spaceScanHead = Atomic<Int>(-1)
@@ -758,7 +758,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// translation-editing entry resynchronizes it rather than treating it as
   /// part of the resident-page delta queue.
   @_semantics("tarwin.context.any")
-  private func syncTranslationTableMemory<T: KernelAddressTranslations>(
+  func syncTranslationTableMemory<T: KernelAddressTranslations>(
     slot: Int, translations: T
   ) {
     guard slot >= 0, slot < spaceRecords.count else { return }

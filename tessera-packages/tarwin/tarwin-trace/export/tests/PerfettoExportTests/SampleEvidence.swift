@@ -145,3 +145,102 @@ private func exportedSamplePacket(
   }) == .invalid)
   #expect(output.isEmpty && series.lastTime == 200)
 }
+
+/// Page-aligned canonical sample-ring storage and its noncopyable producer,
+/// hidden behind class forwarding methods for test-macro capture rules.
+private final class ExportTestSampleRing {
+  let buffer: UnsafeMutableRawBufferPointer
+  private var producer: PerformanceSampleRingProducer
+
+  init?(capacity: UInt64 = 4096) {
+    guard let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity) else {
+      return nil
+    }
+    buffer = .allocate(byteCount: Int(bytes), alignment: 4096)
+    buffer.initializeMemory(as: UInt8.self, repeating: 0xA5)
+    guard let memory = PerformanceSampleRingMemory(region: buffer, capacity: capacity)
+    else {
+      buffer.deallocate()
+      return nil
+    }
+    producer = PerformanceSampleRingProducer(memory: memory)
+  }
+
+  deinit { buffer.deallocate() }
+
+  func publish(_ sample: (bytes: [UInt8], length: UInt64)) -> PerformanceSampleRingWriteResult {
+    producer.publishRecord(cpu: 0, length: sample.length) { sample.bytes[Int($0)] }
+  }
+}
+
+@Test func performanceSampleRingExportJoinsTransportDeliveryToTheSampleSeries() throws {
+  let ring = try #require(ExportTestSampleRing())
+  let sample = try #require(makeSample(time: 100, target: 44))
+  #expect(ring.publish(sample) == .stored)
+  var allocator = try #require(PerfettoTrackAllocator(firstTrack: 20, counterCapacity: 2))
+  guard
+    var exported = PerfettoPerformanceSampleRing(
+      mapping: ring.buffer, allocator: &allocator, label: "session")
+  else {
+    Issue.record("sample ring export allocation failed")
+    return
+  }
+  var output: [[UInt8]] = []
+  #expect(
+    exported.step(sink: {
+      output.append($0)
+      return true
+    }) == .progress)
+  #expect(output.count == 2)
+  #expect(output[1] == exportedSamplePacket(track: exported.track, sample: sample))
+  #expect(exported.consumed == sample.length)
+  #expect(exported.step(sink: { _ in true }) == .empty)
+}
+
+@Test func performanceSampleRingExportBackpressureLeavesSharedEvidenceUnconsumed() throws {
+  let ring = try #require(ExportTestSampleRing())
+  let sample = try #require(makeSample(time: 100, target: 44))
+  #expect(ring.publish(sample) == .stored)
+  var allocator = try #require(PerfettoTrackAllocator(firstTrack: 20, counterCapacity: 2))
+  guard
+    var exported = PerfettoPerformanceSampleRing(
+      mapping: ring.buffer, allocator: &allocator, label: "session")
+  else {
+    Issue.record("sample ring export allocation failed")
+    return
+  }
+  #expect(exported.step(sink: { _ in false }) == .backpressure)
+  #expect(exported.consumed == 0)
+  var packets = 0
+  #expect(
+    exported.step(sink: { _ in
+      packets += 1
+      return true
+    }) == .progress)
+  #expect(packets == 2 && exported.consumed == sample.length)
+}
+
+@Test func performanceSampleRingExportRejectsSharedMutationInsteadOfSkippingIt() throws {
+  let ring = try #require(ExportTestSampleRing())
+  let sample = try #require(makeSample(time: 100, target: 44))
+  #expect(ring.publish(sample) == .stored)
+  // Damage one frame PC in shared memory after publication. The transport
+  // copy and full validation must reject it before export output exists.
+  ring.buffer[Int(PerformanceSampleRingLayout.recordsOffset + 24)] = 0
+  ring.buffer[Int(PerformanceSampleRingLayout.recordsOffset + 25)] = 0
+  var allocator = try #require(PerfettoTrackAllocator(firstTrack: 20, counterCapacity: 2))
+  guard
+    var exported = PerfettoPerformanceSampleRing(
+      mapping: ring.buffer, allocator: &allocator, label: "session")
+  else {
+    Issue.record("sample ring export allocation failed")
+    return
+  }
+  var output: [[UInt8]] = []
+  #expect(
+    exported.step(sink: {
+      output.append($0)
+      return true
+    }) == .invalid)
+  #expect(output.isEmpty && exported.consumed == 0)
+}

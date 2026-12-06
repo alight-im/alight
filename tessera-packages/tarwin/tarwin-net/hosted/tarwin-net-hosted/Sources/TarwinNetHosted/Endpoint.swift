@@ -228,6 +228,12 @@ public struct HostedDatagramReceiveMessage {
 public final class HostedSocketEndpoint: @unchecked Sendable {
   public enum Kind: Sendable, Equatable { case stream, listener, datagram }
   public let kind: Kind, app: String
+  /// QoS attribution of the creating thread at endpoint creation. Hosted
+  /// sockets cannot make the host network stack honor Tarwin's Background
+  /// service class by themselves, but tarwind's mediation and published
+  /// endpoint facts must preserve the same immutable attribution as the
+  /// native worker; accepted streams inherit their listener's attribution.
+  public let creatorBackground: Bool
   public let fd: Int32
   public let family: NetAddress.Family
   private let network: HostedNetwork
@@ -238,11 +244,12 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   private let byteCounts = Mutex((sent: UInt64(0), received: UInt64(0)))
 
   init(
-    kind: Kind, app: String, fd: Int32, family: NetAddress.Family, remote: NetAddress?,
-    network: HostedNetwork
+    kind: Kind, app: String, creatorBackground: Bool = false, fd: Int32,
+    family: NetAddress.Family, remote: NetAddress?, network: HostedNetwork
   ) {
     self.kind = kind
     self.app = app
+    self.creatorBackground = creatorBackground
     self.fd = fd
     self.family = family
     self.remote = remote
@@ -595,7 +602,8 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       }
       HostedNetwork.configure(c)
       return HostedSocketEndpoint(
-        kind: .stream, app: app, fd: c, family: peer.family, remote: peer, network: network)
+        kind: .stream, app: app, creatorBackground: creatorBackground, fd: c,
+        family: peer.family, remote: peer, network: network)
     }
   }
 
@@ -1047,10 +1055,12 @@ public final class HostedNetwork: @unchecked Sendable {
   /// `local` is the endpoint's pre-connect bind when supplied. It chooses
   /// source tuple only: unlike `listen`, a bound but unconnected stream
   /// admits no peer, so this remains client authority rather than server
-  /// authority.
-  public func connect(app: String, on local: NetAddress? = nil, to peer: NetAddress) throws
-    -> HostedSocketEndpoint
-  {
+  /// authority. `background` is the immutable QoS attribution of the
+  /// creating thread, recorded once rather than inferred per operation.
+  public func connect(
+    app: String, on local: NetAddress? = nil, to peer: NetAddress,
+    background: Bool = false
+  ) throws -> HostedSocketEndpoint {
     let wirePeer = peer.unmapped
     let wireLocal = local?.unmapped
     try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: wirePeer))
@@ -1089,12 +1099,16 @@ public final class HostedNetwork: @unchecked Sendable {
       throw NetError.host(e)
     }
     return HostedSocketEndpoint(
-      kind: .stream, app: app, fd: fd, family: wirePeer.family, remote: wirePeer, network: self)
+      kind: .stream, app: app, creatorBackground: background, fd: fd,
+      family: wirePeer.family, remote: wirePeer, network: self)
   }
 
-  public func listen(app: String, on local: NetAddress, backlog: Int32 = 128) throws
-    -> HostedSocketEndpoint
-  {
+  /// Start a TCP listener. `background` is the service endpoint's immutable
+  /// QoS attribution; streams accepted from it inherit that attribution,
+  /// exactly as native worker listener promotion inherits its listener's.
+  public func listen(
+    app: String, on local: NetAddress, backlog: Int32 = 128, background: Bool = false
+  ) throws -> HostedSocketEndpoint {
     try gate(NetFlow(app: app, proto: .tcp, direction: .listen, address: local))
     let fd = try socket(local.family, streamSocketType, app)
     var one: Int32 = 1
@@ -1106,7 +1120,8 @@ public final class HostedNetwork: @unchecked Sendable {
       throw NetError.host(e)
     }
     return HostedSocketEndpoint(
-      kind: .listener, app: app, fd: fd, family: local.family, remote: nil, network: self)
+      kind: .listener, app: app, creatorBackground: background, fd: fd,
+      family: local.family, remote: nil, network: self)
   }
 
   /// Configure and bind one datagram socket. The host requires SO_BROADCAST
@@ -1132,7 +1147,11 @@ public final class HostedNetwork: @unchecked Sendable {
 
   /// A UDP endpoint bound to `local` (port 0 picks one). Binding beyond
   /// loopback with a fixed port is a listen and needs `server`.
-  public func datagram(app: String, on local: NetAddress) throws -> HostedSocketEndpoint {
+  /// `background` is immutable creation-time QoS attribution, not a
+  /// per-datagram precedence mutable by the application.
+  public func datagram(
+    app: String, on local: NetAddress, background: Bool = false
+  ) throws -> HostedSocketEndpoint {
     let listening = local.port != 0 && !local.isLoopback
     if listening {
       try gate(NetFlow(app: app, proto: .udp, direction: .listen, address: local))
@@ -1142,7 +1161,8 @@ public final class HostedNetwork: @unchecked Sendable {
     let fd = try socket(local.family, datagramSocketType, app)
     try bindDatagramSocket(fd, local: local, app: app)
     return HostedSocketEndpoint(
-      kind: .datagram, app: app, fd: fd, family: local.family, remote: nil, network: self)
+      kind: .datagram, app: app, creatorBackground: background, fd: fd,
+      family: local.family, remote: nil, network: self)
   }
 
   /// A UDP endpoint whose peer is fixed by endpointConnect semantics. The
@@ -1150,10 +1170,12 @@ public final class HostedNetwork: @unchecked Sendable {
   /// to the peer, so binding a non-loopback local tuple does not become an
   /// unsolicited listen grant. Once connected the association admits the
   /// peer's replies even before the first payload emission, exactly as a
-  /// connected UDP endpoint's fixed peer does.
-  public func connectDatagram(app: String, on local: NetAddress? = nil, to peer: NetAddress) throws
-    -> HostedSocketEndpoint
-  {
+  /// connected UDP endpoint's fixed peer does. `background` is immutable
+  /// creation-time QoS attribution carried by every datagram operation.
+  public func connectDatagram(
+    app: String, on local: NetAddress? = nil, to peer: NetAddress,
+    background: Bool = false
+  ) throws -> HostedSocketEndpoint {
     let wirePeer = peer.unmapped
     let wireLocal = (local ?? .any(wirePeer.family)).unmapped
     try gate(NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
@@ -1172,6 +1194,7 @@ public final class HostedNetwork: @unchecked Sendable {
     }
     remember(app, wirePeer)
     return HostedSocketEndpoint(
-      kind: .datagram, app: app, fd: fd, family: wirePeer.family, remote: wirePeer, network: self)
+      kind: .datagram, app: app, creatorBackground: background, fd: fd,
+      family: wirePeer.family, remote: wirePeer, network: self)
   }
 }

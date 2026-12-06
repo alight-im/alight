@@ -29,6 +29,10 @@ enum TarwinTimeArchitecture {
         Processor admission then has to prove that the counter is one synchronized epoch across CPUs. The counter rendezvous brackets peer samples twice, requires forward progress and rejects answers outside the accepted span. Without that evidence a per-CPU comparator may still exist, but it is not part of one machine clock and must not be programmed as though it were.
         """#)
 
+        DocText(#"""
+        A paravirtual machine uses the same ownership rule even when the host publishes a fractional conversion. Its scaling record is not rounded into an integer frequency: machine-stable scale/counter snapshots feed a synthetic nanosecond counter, and the x64 deep adapter converts compare words back through the exact inverse in the scale epoch it just proved. Clock reads, UTC seeding and comparator programming therefore share one interpretation of host evidence instead of three approximations.
+        """#)
+
         DocText("Publication and the time page").docHeading(1).tocID("time-page")
 
         DocText(#"""

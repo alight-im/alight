@@ -3,7 +3,10 @@ import Foundation
 /// Machine-readable method evidence for one performance measurement. The
 /// numeric TSV row says what was measured; this prefix says whether the run
 /// was an independent, isolated sample whose workload, version, configuration
-/// and toolchain can be compared with the other rows in its budget series.
+/// and toolchain can be compared with the other rows in its budget series. Its
+/// execution identity is adapter-owned provenance for the one execution that
+/// produced the raw capture; uniqueness across the series is a cross-row
+/// method requirement rather than a per-row health bit.
 struct PerformanceHealth: Equatable {
   let workload: String
   let workloadVersion: String
@@ -11,6 +14,7 @@ struct PerformanceHealth: Equatable {
   let compiler: String
   let compilerOptions: String
   let statistic: String
+  let execution: String
   let samples: UInt64
   let independent: Bool
   let isolated: Bool
@@ -77,8 +81,8 @@ func performanceCompilerBound(_ key: String) -> Bool {
 
 func performanceEvidenceRow(_ budget: Budget) -> String {
   [
-    "performance-evidence", budget.name, "tarwin-performance-health", "v1",
-    performanceStatistic(budget.name),
+    "performance-evidence", budget.name, "tarwin-performance-health", "v2",
+    "unique-execution-required", performanceStatistic(budget.name),
     performanceCompilerBound(budget.name) ? "compiler-bound" : "compiler-not-bound",
     performanceRequiredWorkload(budget.name) ?? "adapter-selected-workload",
     "minimum-samples-" + String(performanceMinimumSamples(budget.name)),
@@ -106,9 +110,10 @@ private func lowerHexDigest(_ text: String) -> Bool {
 
 /// Parses the strict health prefix of one performance capture. Raw workload
 /// output may follow the terminator, but the header itself is exact: every
-/// field is present once, bound to the collection, machine, build, key,
-/// comparator system, trial and sealed unit. Unknown vocabulary is malformed
-/// evidence rather than a failed measurement method.
+/// field is present once in the sealed order, bound to the collection,
+/// machine, build, key, comparator system, trial, execution identity and
+/// sealed unit. Unknown or reordered vocabulary is malformed evidence rather
+/// than a failed measurement method.
 func performanceHealth(
   root: String, ref: Reference, key: String, system: String, trial: Int,
   unit: String, collection: UUID
@@ -124,26 +129,29 @@ func performanceHealth(
     let text = String(data: data.prefix(end.upperBound), encoding: .utf8)
   else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
-  guard lines.next() == "tarwin-performance-health\tv1\t26.11.1" else { return nil }
+  guard lines.next() == "tarwin-performance-health\tv2\t26.11.1" else { return nil }
 
+  let names = [
+    "collection", "key", "arch", "serial", "system", "build", "trial", "execution", "workload",
+    "workload-version", "configuration", "compiler", "compiler-options", "statistic",
+    "unit", "samples", "independent", "interference", "raw-evidence",
+  ]
   var singles: [String: String] = [:]
   var terminated = false
+  var position = 0
   while let line = lines.next() {
     if line == "end\ttarwin-performance-health" {
       terminated = true
       break
     }
+    guard position < names.count, line.hasPrefix(names[position] + "\t") else { return nil }
     let fields = line.components(separatedBy: "\t")
     guard fields.count == 2, singles[fields[0]] == nil else { return nil }
     singles[fields[0]] = fields[1]
+    position += 1
   }
-  guard terminated else { return nil }
+  guard terminated, position == names.count else { return nil }
 
-  let names = [
-    "collection", "key", "arch", "serial", "system", "build", "trial", "workload",
-    "workload-version", "configuration", "compiler", "compiler-options", "statistic",
-    "unit", "samples", "independent", "interference", "raw-evidence",
-  ]
   guard Set(singles.keys) == Set(names),
     singles["collection"] == collection.uuidString,
     singles["key"] == key,
@@ -152,6 +160,7 @@ func performanceHealth(
     singles["system"] == system,
     singles["build"] == evidenceBuild(ref, system: system),
     singles["trial"].flatMap(performanceDecimal) == UInt64(trial),
+    let execution = singles["execution"], safeID(execution),
     let workload = singles["workload"], safeID(workload),
     let workloadVersion = singles["workload-version"], safeID(workloadVersion),
     let configuration = singles["configuration"], lowerHexDigest(configuration),
@@ -170,7 +179,8 @@ func performanceHealth(
   return PerformanceHealth(
     workload: workload, workloadVersion: workloadVersion, configuration: configuration,
     compiler: compiler, compilerOptions: compilerOptions, statistic: statistic,
-    samples: samples, independent: independentText == "yes", isolated: interference == "isolated",
+    execution: execution, samples: samples, independent: independentText == "yes",
+    isolated: interference == "isolated",
     rawComplete: raw == "complete")
 }
 
@@ -185,4 +195,14 @@ func performanceSeriesConsistent(_ healths: [PerformanceHealth]) -> Bool {
       && $0.configuration == first.configuration && $0.compiler == first.compiler
       && $0.compilerOptions == first.compilerOptions
   }
+}
+
+/// Ten trials are independent evidence only when none of their execution
+/// identities is reused. The identifier is adapter-owned provenance, so this
+/// check cannot prove what happened in the laboratory; it does make copied or
+/// replayed samples machine-visible instead of letting ten identical rows
+/// masquerade as ten runs. Review uses the identities to inspect machine
+/// reservation and raw capture provenance.
+func performanceSeriesHasIndependentExecutions(_ healths: [PerformanceHealth]) -> Bool {
+  Set(healths.map(\.execution)).count == healths.count
 }
