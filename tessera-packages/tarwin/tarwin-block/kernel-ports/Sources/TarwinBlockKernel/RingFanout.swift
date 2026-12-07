@@ -26,23 +26,33 @@ public enum BlockKernelFanoutStop: Equatable {
 /// number of operations published across all visited lanes; `lanesVisited`
 /// is the exact bounded fanout cost. `payloadRefusals` counts lanes whose
 /// first ready operation could not resolve its current DMA shape; those
-/// operations remain pending and other lanes are still served.
+/// operations remain pending and other lanes are still served. When the
+/// device owner drains cancellation ingress as part of the same bounded turn,
+/// `cancellations` is the count consumed before publication and
+/// `cancellationMatches` the subset whose whole token still named live work;
+/// cancellation and publication together never exceed the caller's total
+/// operation budget.
 public struct BlockKernelFanoutPublishDrain: Equatable {
   public let count: UInt32
   public let lanesVisited: UInt32
   public let payloadRefusals: UInt32
   public let notifyPeer: Bool
   public let stop: BlockKernelFanoutStop
+  public let cancellations: UInt32
+  public let cancellationMatches: UInt32
 
   public init(
     count: UInt32, lanesVisited: UInt32, payloadRefusals: UInt32,
-    notifyPeer: Bool, stop: BlockKernelFanoutStop
+    notifyPeer: Bool, stop: BlockKernelFanoutStop, cancellations: UInt32 = 0,
+    cancellationMatches: UInt32 = 0
   ) {
     self.count = count
     self.lanesVisited = lanesVisited
     self.payloadRefusals = payloadRefusals
     self.notifyPeer = notifyPeer
     self.stop = stop
+    self.cancellations = cancellations
+    self.cancellationMatches = cancellationMatches
   }
 }
 
@@ -139,6 +149,7 @@ public struct BlockKernelRingSet: ~Copyable {
   /// deliberately proportional to the hardware-queue count; per-record
   /// drains are not.
   public mutating func setBusy(_ value: Bool) {
+    let pairs = unsafe self.pairs
     for index in pairs.indices { unsafe pairs[index].setBusy(value) }
   }
 

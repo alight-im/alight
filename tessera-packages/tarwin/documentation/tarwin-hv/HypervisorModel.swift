@@ -130,5 +130,9 @@ enum TarwinHypervisorModel {
         DocText(#"""
         Dirty memory is exposed to the typed syscall train as a little-endian bitmap of exact page order, with at most the bounded scratch-word capacity of the machine call. Internal ring or radix evidence may be richer, but the ABI contract remains bitmap-only; no user-visible object depends on a hardware-specific dirty format. Run exits carry the machine-independent reason plus a typed payload for MMIO, port I/O, hypercall or vector state. Architecture decoding may classify shutdown, reset, wait, cancellation and emulation failures, but malformed architectural syndromes are rejected rather than guessed.
         """#)
+
+        DocText(#"""
+        The §23.8 hot paths are fixed-cost evidence paths rather than queues that grow with runtime history. An x64 MMIO round trip's kernel half decodes the exact stopped MOV instruction, publishes one exit record and completes the serviced register; a kernel-handled x64 hypercall classifies the architectural trigger and answers the paravirtual operation without consulting prior exits. Scale benchmarks repeat both paths over hundreds of thousands of events and compare late batches with early batches, so long-running machines cannot accumulate hidden cost even though hosted tests cannot measure bare-metal entry latency itself.
+        """#)
     }
 }

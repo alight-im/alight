@@ -194,6 +194,30 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
     return true
   }
 
+  /// Publish retained completions without consuming a request record or
+  /// starting media work. This is the explicit completion-consumer wake path:
+  /// the media-start boundary is not even presented to the fanout, so a
+  /// completion drain cannot accidentally become admission merely because a
+  /// caller reused its ordinary service budgets. Lane order, lane count and
+  /// per-lane completion bounds are exactly those of a zero-request service
+  /// turn.
+  @discardableResult
+  public mutating func drainCompletions(
+    laneBudget: UInt32, perLaneCompletionBudget: UInt32
+  ) -> BlockDriverFanoutDrain {
+    drain(
+      laneBudget: laneBudget,
+      perLaneRequestBudget: 0,
+      perLaneCompletionBudget: perLaneCompletionBudget,
+      operationBudget: 0
+    ) { _, _ in
+      // Request admission is zero in this turn, so this boundary is
+      // unreachable. A definitive terminal answer is still the only honest
+      // value a mistaken future call could produce.
+      .completed(.media)
+    }
+  }
+
   /// Perform one bounded round-robin asynchronous service turn. The next call
   /// resumes after the last visited lane, so a continually busy lane cannot
   /// become the permanent head of the fanout. New-request budgets count

@@ -2,6 +2,15 @@ import TarwinBlockWire
 import TarwinIPC
 import TarwinIoCompletion
 
+/// Completion kind of a block operation reservation on a completion port.
+///
+/// The kind is ABI evidence shared by asynchronous kernel-mediated I/O
+/// completions. It is useful as a consistency check after a machine has
+/// already routed a cancellation report to a block device, but it is not
+/// routing authority by itself: other asynchronous backends may use the same
+/// completion kind for operations on their own objects.
+public let blockPortCompletionKind: UInt32 = 3
+
 /// Compatibility name for the unified fixed pending-operation slot.
 /// `BlockSlot` lives with the scheduler because scheduling and completion
 /// binding are one lifecycle; existing driver composition uses this name.
@@ -19,7 +28,9 @@ struct BlockReservation: ~Copyable {
     guard port != 0, ports.retainPort(port) else { return nil }
     var token: PortOperation?
     ports.withLockedPort(port) {
-      token = $0.reserve(object: object, key: key, kind: 3, owner: owner, attachment: operation)
+      token = $0.reserve(
+        object: object, key: key, kind: blockPortCompletionKind, owner: owner,
+        attachment: operation)
     }
     guard let token else {
       ports.releasePort(port)
@@ -60,6 +71,19 @@ public struct PortBlockQueue: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<BlockPortSlot>, blockBytes: UInt32
   private var stopped = false
   public var epoch: UInt64 { requests.epoch }
+
+  /// Whether any operation still occupies the fixed pending slab: scheduled
+  /// work, or terminal work whose pins and completion-port credit have not
+  /// yet been released. This is constant-time lifecycle evidence for device
+  /// removal and teardown, never a scan of the slab.
+  public var hasUnresolvedOperations: Bool {
+    requests.count != 0 || requests.firstTerminal >= 0
+  }
+
+  /// Whether at least one operation is waiting only for buffer retirement
+  /// and completion-port release. The device may have no scheduled work left;
+  /// terminal port state is still unresolved operation state.
+  public var hasTerminalOperations: Bool { requests.firstTerminal >= 0 }
   public init?(
     limits: BlockLimits, queueCount: UInt32, depth: UInt32,
     slots: UnsafeMutableBufferPointer<BlockPortSlot>

@@ -259,7 +259,7 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
     // Depth four with room on both rings: the fifth request is admission
     // backpressure behind full slots, and each slot stays occupied until its
     // completion evidence is on the wire rather than merely finished.
-    let outcome = withDataRing(count: 8) { mapping, _ in
+    let outcome = withDataRing { mapping, _ in
       withSlots(4) { slots in
         guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
           var kernelCompletions = mapping.endpoint(completion: true, producer: false),
@@ -315,44 +315,50 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
   }
 
   func testCompletionRingBackpressureRetainsOldestFirstOrder() {
-    // Completion ring capacity two with depth three: the third finish cannot
-    // publish until space returns, and it must not be overtaken or dropped.
-    let outcome = withDataRing(count: 2) { mapping, _ in
-      withSlots(3) { slots in
+    // The valid minimum ring has 64 entries. Depth 65 therefore creates real
+    // completion backpressure after the driver consumes the request ring in
+    // two turns; the 65th finish must be retained rather than dropped.
+    let outcome = withDataRing { mapping, _ in
+      withSlots(65) { slots in
         guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
           var kernelCompletions = mapping.endpoint(completion: true, producer: false),
           var driver = BlockDriverAsyncRingPair(
             queue: queue, epoch: epoch, mapping: mapping, slots: slots)
         else { fatalError("fresh async ring did not attach") }
-        for id: UInt64 in [31, 32, 33] {
+        for id: UInt64 in 1...64 {
           XCTAssertEqual(kernelRequests.push(flush(id).record()), .transferred(notifyPeer: false))
         }
         var tokens: [UInt32] = []
-        _ = driver.drain(requestBudget: 3, completionBudget: 0) { _, token in
+        _ = driver.drain(requestBudget: 64, completionBudget: 0) { _, token in
           tokens.append(token)
           return .accepted
         }
-        // Finish in the order 32, 31, 33 to make retention order nontrivial.
+        XCTAssertEqual(kernelRequests.push(flush(65).record()), .transferred(notifyPeer: false))
+        _ = driver.drain(requestBudget: 1, completionBudget: 0) { _, token in
+          tokens.append(token)
+          return .accepted
+        }
+        XCTAssertEqual(tokens.count, 65)
         XCTAssertTrue(driver.finish(token: tokens[1], status: .ok))
         XCTAssertTrue(driver.finish(token: tokens[0], status: .ok))
-        XCTAssertTrue(driver.finish(token: tokens[2], status: .media))
-        let first = driver.publishCompletions(budget: 8)
-        let fullRingStop = first.stop
-        let retainedIds = driver.retainedCompletionCount
-        let wireOne = popCompletion(&kernelCompletions)
-        let wireTwo = popCompletion(&kernelCompletions)
+        for index in 2..<65 { XCTAssertTrue(driver.finish(token: tokens[index], status: .ok)) }
+        let first = driver.publishCompletions(budget: 100)
+        var wireIDs: [UInt64] = []
+        while let completion = popCompletion(&kernelCompletions) { wireIDs.append(completion.id) }
+        let retained = driver.retainedCompletionCount
         let second = driver.publishCompletions(budget: 8)
-        let wireThree = popCompletion(&kernelCompletions)
-        return (first.completions, fullRingStop, retainedIds, wireOne, wireTwo, second, wireThree)
+        let last = popCompletion(&kernelCompletions)
+        return (first.completions, first.stop, retained, wireIDs, second.completions, last?.id)
       }
     }
-    XCTAssertEqual(outcome.0, 2)
+    XCTAssertEqual(outcome.0, 64)
     XCTAssertEqual(outcome.1, .completionCapacity)
     XCTAssertEqual(outcome.2, 1)
-    XCTAssertEqual(outcome.3, BlockCompletion(id: 32, epoch: epoch, queue: queue, status: .ok))
-    XCTAssertEqual(outcome.4, BlockCompletion(id: 31, epoch: epoch, queue: queue, status: .ok))
-    XCTAssertEqual(outcome.5.completions, 1)
-    XCTAssertEqual(outcome.6, BlockCompletion(id: 33, epoch: epoch, queue: queue, status: .media))
+    XCTAssertEqual(outcome.3.count, 64)
+    XCTAssertEqual(Array(outcome.3.prefix(2)), [2, 1])
+    XCTAssertFalse(outcome.3.contains(65))
+    XCTAssertEqual(outcome.4, 1)
+    XCTAssertEqual(outcome.5, 65)
   }
 
   func testMalformedStaleAndWrongQueueRequestsNeverOccupySlots() {

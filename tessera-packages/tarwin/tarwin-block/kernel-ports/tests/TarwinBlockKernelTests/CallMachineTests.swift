@@ -1,3 +1,4 @@
+import TarwinBlock
 import TarwinBlockKernel
 import TarwinCallKernel
 import TarwinIPC
@@ -37,6 +38,7 @@ private final class PortMachineRecording {
   var blocked: [Int] = []
   var portEvents: [PortQueueEvent] = []
   var signalKoids: [UInt64] = []
+  var cancellations: [(port: UInt64, source: UInt64, attachment: UInt64, kind: UInt32)] = []
 }
 
 /// An inert ring backend: the block call machine's event and wake paths never
@@ -134,7 +136,10 @@ private struct BlockFakePortMachine: PortCallMachine {
     -> InertRingBackend
   { InertRingBackend() }
   func portEvent(_ event: PortQueueEvent) { recording.portEvents.append(event) }
-  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
+  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    recording.cancellations.append(
+      (port: port, source: source, attachment: operation.attachment, kind: operation.kind))
+  }
   func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
 }
 
@@ -335,5 +340,77 @@ final class CallMachineTests: XCTestCase {
 
     machine.wakeBlockPort(fixture.koid, count: 1)
     XCTAssertEqual(fixture.recording.readied.map { $0.slot }, [0])
+  }
+
+  /// Cancellation routing is exact ownership rather than a completion-kind
+  /// broadcast: a registered block source enters fixed device ingress and is
+  /// consumed by the block branch, an unrouted source and a foreign kind are
+  /// left for the outer machine, and ingress overflow of an owned block
+  /// report is still consumed as fail-closed block evidence.
+  func testCancellationRoutingSeparatesBlockOwnershipFromMachineFallthrough() {
+    guard let fixture = CallMachineFixture() else {
+      XCTFail("fixture storage must initialize")
+      return
+    }
+    let portSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    portSlots.initialize(repeating: PortSlot())
+    let queueSlots = UnsafeMutableBufferPointer<BlockKernelCancellationSlot>.allocate(capacity: 1)
+    let queue = UnsafeMutablePointer<BlockKernelCancellationQueue>.allocate(capacity: 1)
+    queue.initialize(to: BlockKernelCancellationQueue(slots: queueSlots)!)
+    let routeSlots = UnsafeMutableBufferPointer<BlockKernelCancellationRouteSlot>.allocate(capacity: 1)
+    let routeBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 1)
+    let router = UnsafeMutablePointer<BlockKernelCancellationRouter>.allocate(capacity: 1)
+    router.initialize(to: BlockKernelCancellationRouter(slots: routeSlots, buckets: routeBuckets)!)
+    defer {
+      router.deinitialize(count: 1)
+      router.deallocate()
+      routeSlots.deinitialize()
+      routeSlots.deallocate()
+      routeBuckets.deinitialize()
+      routeBuckets.deallocate()
+      queue.deinitialize(count: 1)
+      queue.deallocate()
+      queueSlots.deinitialize()
+      queueSlots.deallocate()
+      portSlots.deinitialize()
+      portSlots.deallocate()
+    }
+    XCTAssertTrue(router.pointee.register(
+      source: 77, queue: BlockKernelCancellationHandle(UnsafePointer(queue))))
+
+    var port = CompletionPort(storage: portSlots)!
+    guard let first = port.reserve(
+      object: 77, key: 1, kind: blockPortCompletionKind, attachment: 101),
+      let second = port.reserve(
+        object: 77, key: 2, kind: blockPortCompletionKind, attachment: 102),
+      let foreign = port.reserve(object: 77, key: 3, kind: 2, attachment: 103),
+      let unroutedOperation = port.reserve(
+        object: 78, key: 4, kind: blockPortCompletionKind, attachment: 104)
+    else {
+      XCTFail("the fixture port refused its reservations")
+      return
+    }
+    let machine = BlockKernelPortCallMachine(
+      objects: UnsafePointer(fixture.objectSpace),
+      machine: BlockFakePortMachine(recording: fixture.recording),
+      cancellationRouter: UnsafePointer(router))
+
+    XCTAssertEqual(
+      machine.cancelBlockOperation(port: 7, source: 77, operation: first), .routed)
+    XCTAssertEqual(queue.pointee.pendingCount, 1)
+
+    XCTAssertEqual(
+      machine.cancelBlockOperation(port: 7, source: 77, operation: second), .refused)
+    XCTAssertEqual(queue.pointee.pendingCount, 1)
+    XCTAssertTrue(queue.pointee.didOverflow)
+
+    XCTAssertEqual(
+      machine.cancelBlockOperation(port: 7, source: 77, operation: foreign), .unrouted)
+    XCTAssertEqual(
+      machine.cancelBlockOperation(port: 7, source: 78, operation: unroutedOperation), .unrouted)
+    XCTAssertEqual(
+      fixture.machine().cancelBlockOperation(port: 7, source: 77, operation: first), .unrouted)
+    XCTAssertEqual(queue.pointee.pendingCount, 1)
+    XCTAssertTrue(fixture.recording.cancellations.isEmpty)
   }
 }

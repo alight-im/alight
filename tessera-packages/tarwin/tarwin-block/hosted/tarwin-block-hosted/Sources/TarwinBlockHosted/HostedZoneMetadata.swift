@@ -3,6 +3,7 @@ import Darwin
 #else
 import Glibc
 #endif
+import TarwinBlockWire
 
 /// Zone conditions kept by the hosted zoned-device model. They follow the
 /// active part of the zoned-block state machine: finishing is the command
@@ -53,9 +54,15 @@ struct HostedZoneRecord {
 /// validate and fails closed if neither copy of a zone does.
 ///
 /// Header block layout, little endian:
-/// - 0: magic u32 `TBZ1`, format version u32 1
+/// - 0: magic u32 `TBZ1`, format version u32 2
 /// - 8: blocks per zone u64, zone count u64
-/// - 24: CRC-32 of bytes [0, 24); the rest of the block is zero
+/// - 24: zone model u32 (`BlockZoneModel`); CRC-32 of bytes [0, 28) at 28;
+///   the rest of the block is zero
+///
+/// Version 1 headers predate the explicit model and mean `hostManaged`. They
+/// have their CRC over bytes [0, 24) and zero padding from byte 28. Version
+/// 2 is written for new images so reopening cannot silently turn a
+/// conventional-write-capable host-aware image into a host-managed one.
 ///
 /// Record layout, 64 bytes, little endian:
 /// - 0: magic u32 `TBZR`, format version u32 1
@@ -67,7 +74,8 @@ struct HostedZoneRecord {
 enum HostedZoneMetadata {
   static let magic: UInt32 = 0x315A_4254
   static let recordMagic: UInt32 = 0x525A_4254
-  static let version: UInt32 = 1
+  static let headerVersion: UInt32 = 2
+  static let recordVersion: UInt32 = 1
   static let headerBytes = 4096
   static let recordBytes = 64
   static let recordStride = 128
@@ -106,28 +114,47 @@ enum HostedZoneMetadata {
   }
 
   static func writeHeader(
-    into block: UnsafeMutableRawBufferPointer, zoneBlocks: UInt64, count: UInt64
+    into block: UnsafeMutableRawBufferPointer, zoneBlocks: UInt64, count: UInt64,
+    model: BlockZoneModel
   ) {
     if let base = block.baseAddress { memset(base, 0, block.count) }
     store32(block, 0, magic)
-    store32(block, 4, version)
+    store32(block, 4, headerVersion)
     store64(block, 8, zoneBlocks)
     store64(block, 16, count)
+    store32(block, 24, model.rawValue)
     store32(
-      block, 24,
-      HostedCRC32.checksum(UnsafeRawBufferPointer(start: block.baseAddress, count: 24)))
+      block, 28,
+      HostedCRC32.checksum(UnsafeRawBufferPointer(start: block.baseAddress, count: 28)))
   }
 
-  static func readHeader(_ block: UnsafeRawBufferPointer) -> (zoneBlocks: UInt64, count: UInt64)? {
-    guard block.count >= headerBytes, load32(block, 0) == magic, load32(block, 4) == version,
-      load32(block, 24) == HostedCRC32.checksum(
+  static func readHeader(
+    _ block: UnsafeRawBufferPointer
+  ) -> (zoneBlocks: UInt64, count: UInt64, model: BlockZoneModel)? {
+    guard block.count >= headerBytes, load32(block, 0) == magic else { return nil }
+    let version = load32(block, 4)
+    let model: BlockZoneModel
+    if version == 1 {
+      guard load32(block, 24) == HostedCRC32.checksum(
         UnsafeRawBufferPointer(start: block.baseAddress, count: 24))
-    else { return nil }
-    for index in 28..<headerBytes where block[index] != 0 { return nil }
+      else { return nil }
+      for index in 28..<headerBytes where block[index] != 0 { return nil }
+      model = .hostManaged
+    } else if version == headerVersion {
+      guard load32(block, 28) == HostedCRC32.checksum(
+        UnsafeRawBufferPointer(start: block.baseAddress, count: 28)),
+        let decoded = BlockZoneModel(rawValue: load32(block, 24)),
+        decoded == .hostManaged || decoded == .hostAware
+      else { return nil }
+      for index in 32..<headerBytes where block[index] != 0 { return nil }
+      model = decoded
+    } else {
+      return nil
+    }
     let zoneBlocks = load64(block, 8)
     let count = load64(block, 16)
     guard zoneBlocks != 0, count != 0 else { return nil }
-    return (zoneBlocks, count)
+    return (zoneBlocks, count, model)
   }
 
   static func writeRecord(
@@ -135,7 +162,7 @@ enum HostedZoneMetadata {
   ) {
     if let base = record.baseAddress { memset(base, 0, record.count) }
     store32(record, 0, recordMagic)
-    store32(record, 4, version)
+    store32(record, 4, recordVersion)
     store64(record, 8, zone)
     store64(record, 16, value.generation)
     store64(record, 24, value.writePointer)
@@ -152,7 +179,7 @@ enum HostedZoneMetadata {
     _ record: UnsafeRawBufferPointer, zone: UInt64, zoneLength: UInt64
   ) -> HostedZoneRecord? {
     guard record.count >= recordBytes, load32(record, 0) == recordMagic,
-      load32(record, 4) == version, load64(record, 8) == zone,
+      load32(record, 4) == recordVersion, load64(record, 8) == zone,
       load32(record, 36) == 0,
       load32(record, 56) == HostedCRC32.checksum(
         UnsafeRawBufferPointer(start: record.baseAddress, count: 56))

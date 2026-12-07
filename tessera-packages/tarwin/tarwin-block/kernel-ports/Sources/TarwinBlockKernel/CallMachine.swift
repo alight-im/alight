@@ -1,3 +1,4 @@
+import TarwinBlock
 import TarwinCallKernel
 import TarwinIPC
 import TarwinIPCObservers
@@ -17,15 +18,44 @@ import TarwinSync
 public struct BlockKernelPortCallMachine<Machine: PortCallMachine>: BlockKernelPortMachine {
   public var machine: Machine
   private let objects: UnsafePointer<KernelObjectSpace>
+  private let cancellationRouter: UnsafePointer<BlockKernelCancellationRouter>?
 
-  // Invariant: `objects` is the kernel's pinned object space and outlives
+  // Invariant: `objects` is the kernel's pinned object space and, when a
+  // router is supplied, the router is pinned kernel storage; both outlive
   // every use of this value.
-  public init(objects: UnsafePointer<KernelObjectSpace>, machine: consuming Machine) {
+  public init(
+    objects: UnsafePointer<KernelObjectSpace>, machine: consuming Machine,
+    cancellationRouter: UnsafePointer<BlockKernelCancellationRouter>? = nil
+  ) {
     unsafe self.objects = objects
     self.machine = machine
+    unsafe self.cancellationRouter = cancellationRouter
   }
 
   public func blockPortCPU() -> Int { machine.cpuSlot }
+
+  /// The production block ownership branch of a composed
+  /// `PortCallMachine.cancelOperation` implementation. `.routed` means the
+  /// exact report entered fixed device ingress; `.refused` means a live block
+  /// route owns the source but rejected malformed or overflowing evidence.
+  /// Both are terminal for the caller's branch: a consumed or failed block
+  /// cancellation must never also reach another backend. `.unrouted` is the
+  /// only answer for which the caller continues the kernel's ordinary
+  /// cancellation delivery and asynchronous-call wake handling; it covers a
+  /// machine composed without a cancellation router, a non-block completion
+  /// kind and a source object with no block route. This helper deliberately
+  /// does not perform that fallthrough itself: ordinary delivery is the
+  /// outer machine's single ownership point.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public func cancelBlockOperation(
+    port: UInt64, source: UInt64, operation: PortOperation
+  ) -> BlockKernelCancellationRouting {
+    guard operation.kind == blockPortCompletionKind,
+      let router = unsafe cancellationRouter
+    else { return .unrouted }
+    return unsafe router.pointee.routeOperation(port: port, source: source, operation: operation)
+  }
 
   /// Runs beneath the port lock through `PortObject.withQueue`. The IPC
   /// machine contract already requires this hook only to queue or publish

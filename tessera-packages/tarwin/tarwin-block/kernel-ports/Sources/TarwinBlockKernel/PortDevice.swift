@@ -76,8 +76,14 @@ public enum BlockKernelDeviceRemovalRejection: Equatable {
 /// drain evidence, advance the scheduler epoch and exchange the ring
 /// attachment. A failed drain leaves the composition stopped with the old
 /// attachment so the step can be retried without inventing a partial epoch.
-/// Removal follows the same drain-first rule and erases the control identity
-/// only after every live operation has been made terminal by the scheduler.
+/// Backend drain and completion acceptance are deliberately separate facts:
+/// an asynchronous backend is drained when every accepted token finished,
+/// while this scheduler has completed only the completion records it actually
+/// accepted from the old rings. Work whose completion never reached that
+/// acceptance boundary is replayed conservatively rather than inferred from
+/// the backend's drain. Removal follows the same drain-first rule and erases
+/// the control identity only after every live operation has been made
+/// terminal by the scheduler.
 @safe
 public struct BlockKernelPortDevice: ~Copyable {
   /// Stable nonzero device identity chosen by the control-plane composition.
@@ -89,16 +95,27 @@ public struct BlockKernelPortDevice: ~Copyable {
   public private(set) var driver: UInt64
   private var scheduler: PortBlockQueue
   private var rings: BlockKernelRingSet
+  private let cancellations: UnsafePointer<BlockKernelCancellationQueue>?
 
   /// Construct the data-plane attachment of an already registered device.
   /// Nil means the device is absent, its shape cannot construct the fixed
-  /// scheduler, or the supplied pinned pair storage is not exactly the
-  /// registered hardware-queue fanout. Nothing is registered or published as
-  /// a side effect.
+  /// scheduler, the supplied pinned pair storage is not exactly the
+  /// registered hardware-queue fanout, or an attached cancellation queue is
+  /// smaller than the pending-operation slab. Nothing is registered or
+  /// published as a side effect.
+  ///
+  /// A production client-operation attachment supplies a pinned cancellation
+  /// queue with at least one report slot for every scheduler slot. The queue
+  /// is optional only for compositions that deliberately expose no
+  /// kernel-mediated operation-handle cancellation; it is the fixed boundary
+  /// through which port-machine cancellation reports cross from the port's
+  /// lock domain into this device's serialization. The pointer is borrowed:
+  /// the queue remains caller-pinned for this attachment's lifetime.
   public init?(
     device: UInt64, control: borrowing BlockDeviceControl,
     slots: UnsafeMutableBufferPointer<BlockSlot>,
-    pairs: UnsafeMutableBufferPointer<BlockKernelRingPair>
+    pairs: UnsafeMutableBufferPointer<BlockKernelRingPair>,
+    cancellations: UnsafePointer<BlockKernelCancellationQueue>? = nil
   ) {
     guard device != 0,
       let driver = control.driver(for: device),
@@ -108,15 +125,30 @@ public struct BlockKernelPortDevice: ~Copyable {
       let rings = unsafe BlockKernelRingSet(
         queueCount: registration.queueCount, pairs: pairs)
     else { return nil }
+    if let cancellations = unsafe cancellations,
+      unsafe cancellations.pointee.capacity < slots.count
+    { return nil }
     self.device = device
     self.registration = registration
     self.driver = driver
     self.scheduler = scheduler
     self.rings = consume rings
+    unsafe self.cancellations = cancellations
   }
 
   /// The scheduler epoch currently accepted on completion records.
   public var epoch: UInt64 { scheduler.epoch }
+
+  /// Whether any scheduled or terminal operation still occupies the device
+  /// scheduler's fixed slab. Removal is not teardown-complete while this is
+  /// true: terminal operations can still hold DMA pins and completion-port
+  /// credit even after the control identity has been erased. The evidence is
+  /// maintained in the scheduler indexes and costs one comparison, not a scan.
+  public var hasUnresolvedOperations: Bool { scheduler.hasUnresolvedOperations }
+
+  /// Whether terminal operations are waiting for buffer retirement and
+  /// completion-port release.
+  public var hasTerminalOperations: Bool { scheduler.hasTerminalOperations }
 
   /// Set polling mode on every hardware lane. This is a boot or power-policy
   /// transition proportional to the registered queue count; record drains
@@ -128,9 +160,16 @@ public struct BlockKernelPortDevice: ~Copyable {
   /// Submit kernel-mediated client work through the production QoS and port
   /// boundary. The authenticated thread report is resolved and exactly the
   /// stamped command receives the scheduler slot and completion-port
-  /// reservation. Nil means the boundary had no authenticated thread; zero
-  /// inside the optional is the device's ordinary shape, capacity or
-  /// reservation refusal.
+  /// reservation. `object` is both the completion ordering identity and the
+  /// cancellation-routing source identity; production composition registers
+  /// it before exposing submissions that use it. Admission first settles at
+  /// most one copied cancellation.
+  /// That constant-time amortized step is part of the queue-capacity proof:
+  /// stale reports from operations that completed before settlement are
+  /// drained as replacement work is admitted, so a correctly serviced queue
+  /// sized to the pending slab is not exhausted merely by operation churn.
+  /// Nil means the boundary had no authenticated thread; zero inside the
+  /// optional is the device's ordinary shape, capacity or reservation refusal.
   public mutating func submitStamped<
     T: BlockQosThreading & ~Copyable, P: IoPorts & ~Copyable
   >(
@@ -138,7 +177,8 @@ public struct BlockKernelPortDevice: ~Copyable {
     object: UInt64, key: UInt64, owner: OperationHandle? = nil, port: UInt64,
     ports: inout P, threading: inout T
   ) -> UInt64? {
-    BlockQosSubmission.stamped(
+    _ = settleCancellations(budget: 1)
+    return BlockQosSubmission.stamped(
       &scheduler, command, requested: requested, object: object, key: key,
       owner: owner, port: port, ports: &ports, threading: &threading)
   }
@@ -152,25 +192,67 @@ public struct BlockKernelPortDevice: ~Copyable {
     object: UInt64, key: UInt64, owner: OperationHandle? = nil, port: UInt64,
     ports: inout P, threading: inout T
   ) -> UInt64? {
-    BlockQosSubmission.stamped(
+    _ = settleCancellations(budget: 1)
+    return BlockQosSubmission.stamped(
       &scheduler, command, object: object, key: key, owner: owner, port: port,
       ports: &ports, threading: &threading)
   }
 
+  /// The copyable handle through which the kernel machine routes cancellation
+  /// reports into this device's fixed ingress queue, when one was attached.
+  /// Copying the handle does not copy or re-home the queue. The composition
+  /// must register this handle in a `BlockKernelCancellationRouter` for every
+  /// source object it passes as `object` to mediated submission; otherwise
+  /// cancellation of that object's work correctly fails closed at the router
+  /// instead of guessing a device.
+  public var cancellationHandle: BlockKernelCancellationHandle? {
+    guard let cancellations = unsafe self.cancellations else { return nil }
+    return unsafe BlockKernelCancellationHandle(cancellations)
+  }
+
+  /// Settle copied cancellation reports in device serialization. This method
+  /// is intentionally separate from the machine callback: the callback only
+  /// copied a report under whatever port lock it inherited, while this method
+  /// applies exact whole-token scheduler cancellation here. Stale reports are
+  /// consumed once rather than retried after their operation completed.
+  @discardableResult
+  public mutating func settleCancellations(budget: UInt32) -> BlockKernelCancellationDrain {
+    guard let cancellations = unsafe self.cancellations else {
+      return BlockKernelCancellationDrain(count: 0, matched: 0, stop: .idle)
+    }
+    return unsafe cancellations.pointee.settle(device: &self, budget: budget)
+  }
+
   /// Publish ready operations through the registered multi-queue fanout.
-  /// The turn keeps the fanout's persistent lane round-robin order and its
-  /// lane, per-lane-record and total-record budgets. Payload resolution is
-  /// re-entered for every publication, so restart replay never inherits an
-  /// old driver instance's IOVA.
+  /// Before any lane is exposed to the driver, cancellation ingress is
+  /// settled from the same total operation budget. This ordering is load
+  /// bearing: a queued cancellation can never be overtaken by first
+  /// publication of the operation it cancels merely because the machine
+  /// callback could not enter the scheduler. Cancellation consumption plus
+  /// published operations never exceed `operationBudget`; when cancellation
+  /// consumes the whole budget the turn publishes nothing and reports
+  /// `.operationBudget` with the exact cancellation tally.
+  ///
+  /// The remaining ring pass keeps the fanout's persistent lane round-robin
+  /// order and its lane, per-lane-record and total-record budgets. Payload
+  /// resolution is re-entered for every publication, so restart replay never
+  /// inherits an old driver instance's IOVA.
   @discardableResult
   public mutating func drainRequests(
     laneBudget: UInt32, perLaneBudget: UInt32, operationBudget: UInt32,
     payload: (UInt64, UInt64) -> BlockPayload?,
     events: (BlockEvent) -> Void = { _ in }
   ) -> BlockKernelFanoutPublishDrain {
-    rings.drainRequests(
+    let settlement = settleCancellations(budget: operationBudget)
+    let remaining = operationBudget - settlement.count
+    let publication = rings.drainRequests(
       from: &scheduler, laneBudget: laneBudget, perLaneBudget: perLaneBudget,
-      operationBudget: operationBudget, payload: payload, events: events)
+      operationBudget: remaining, payload: payload, events: events)
+    return BlockKernelFanoutPublishDrain(
+      count: publication.count, lanesVisited: publication.lanesVisited,
+      payloadRefusals: publication.payloadRefusals,
+      notifyPeer: publication.notifyPeer, stop: publication.stop,
+      cancellations: settlement.count, cancellationMatches: settlement.matched)
   }
 
   /// Consume driver completions through the registered multi-queue fanout.

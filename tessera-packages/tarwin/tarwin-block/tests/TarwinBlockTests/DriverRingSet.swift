@@ -53,6 +53,27 @@ final class BlockDriverRingSetTests: XCTestCase {
     return BlockCompletion(record: raw)
   }
 
+  func testFanoutRejectsZeroRegisteredQueueDepth() {
+    let memory0 = makeLaneMemory()
+    let memory1 = makeLaneMemory()
+    let mapping0 = IoRingMapping(initializing: memory0, count: 64, stride: 64)!
+    let mapping1 = IoRingMapping(initializing: memory1, count: 64, stride: 64)!
+    let pairs = makePairs(mapping0, mapping1)
+    defer {
+      memory0.deallocate()
+      memory1.deallocate()
+      pairs.deinitialize()
+      pairs.deallocate()
+    }
+    // Optional move-only values cannot be passed through XCTest's generic
+    // autoclosure; pattern matching keeps the rejection check in move-only form.
+    var rejected = false
+    if case nil = BlockDriverRingSet(queueCount: 2, queueDepth: 0, epoch: epoch, pairs: pairs) {
+      rejected = true
+    }
+    XCTAssertTrue(rejected)
+  }
+
   func testFanoutVisitsLanesInPersistentRoundRobinOrder() {
     let memory0 = makeLaneMemory()
     let memory1 = makeLaneMemory()
@@ -69,7 +90,7 @@ final class BlockDriverRingSetTests: XCTestCase {
     var requests1 = mapping1.endpoint(completion: false, producer: true)!
     var replies0 = mapping0.endpoint(completion: true, producer: false)!
     var replies1 = mapping1.endpoint(completion: true, producer: false)!
-    var fanout = BlockDriverRingSet(queueCount: 2, epoch: epoch, pairs: pairs)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
 
     XCTAssertEqual(requests0.push(flush(11, queue: 0).record()), .transferred(notifyPeer: false))
     XCTAssertEqual(requests1.push(flush(12, queue: 1).record()), .transferred(notifyPeer: false))
@@ -121,7 +142,7 @@ final class BlockDriverRingSetTests: XCTestCase {
     var requests1 = mapping1.endpoint(completion: false, producer: true)!
     var replies0 = mapping0.endpoint(completion: true, producer: false)!
     var replies1 = mapping1.endpoint(completion: true, producer: false)!
-    var fanout = BlockDriverRingSet(queueCount: 2, epoch: epoch, pairs: pairs)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
 
     XCTAssertEqual(requests0.push(flush(21, queue: 0).record()), .transferred(notifyPeer: false))
     XCTAssertEqual(requests0.push(flush(22, queue: 0).record()), .transferred(notifyPeer: false))
@@ -160,7 +181,7 @@ final class BlockDriverRingSetTests: XCTestCase {
     var requests1 = mapping1.endpoint(completion: false, producer: true)!
     var replies0 = mapping0.endpoint(completion: true, producer: false)!
     var replies1 = mapping1.endpoint(completion: true, producer: false)!
-    var fanout = BlockDriverRingSet(queueCount: 2, epoch: epoch, pairs: pairs)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
 
     var malformed = flush(30, queue: 0).record()
     malformed.words[15] = 1
@@ -200,7 +221,7 @@ final class BlockDriverRingSetTests: XCTestCase {
     var requests1 = mapping1.endpoint(completion: false, producer: true)!
     var replies0 = mapping0.endpoint(completion: true, producer: false)!
     var replies1 = mapping1.endpoint(completion: true, producer: false)!
-    var fanout = BlockDriverRingSet(queueCount: 2, epoch: epoch, pairs: pairs)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
 
     for id: UInt64 in 1...64 {
       XCTAssertEqual(requests0.push(flush(id, queue: 0).record()), .transferred(notifyPeer: false))
@@ -211,7 +232,9 @@ final class BlockDriverRingSetTests: XCTestCase {
     _ = fanout.drain(laneBudget: 1, perLaneBudget: 1, operationBudget: 1) { _ in .ok }
 
     XCTAssertEqual(requests0.push(flush(100, queue: 0).record()), .transferred(notifyPeer: false))
-    XCTAssertEqual(requests1.push(flush(101, queue: 1).record()), .transferred(notifyPeer: false))
+    // The empty lane was visited and armed its idle flag; this push carries a
+    // real peer-notification edge rather than an accidental duplicate.
+    XCTAssertEqual(requests1.push(flush(101, queue: 1).record()), .transferred(notifyPeer: true))
     var mediaRuns: [UInt64] = []
     let crowded = fanout.drain(laneBudget: 2, perLaneBudget: 1, operationBudget: 2) { request in
       mediaRuns.append(request.id)
@@ -241,6 +264,79 @@ final class BlockDriverRingSetTests: XCTestCase {
       completions.last, BlockCompletion(id: 100, epoch: epoch, queue: 0, status: .media))
   }
 
+  func testCompletionOnlyDrainPublishesRetainedWorkWithoutConsumingRequests() {
+    let memory0 = makeLaneMemory()
+    let memory1 = makeLaneMemory()
+    let mapping0 = IoRingMapping(initializing: memory0, count: 64, stride: 64)!
+    let mapping1 = IoRingMapping(initializing: memory1, count: 64, stride: 64)!
+    let pairs = makePairs(mapping0, mapping1)
+    defer {
+      memory0.deallocate()
+      memory1.deallocate()
+      pairs.deinitialize()
+      pairs.deallocate()
+    }
+    var requests0 = mapping0.endpoint(completion: false, producer: true)!
+    var requests1 = mapping1.endpoint(completion: false, producer: true)!
+    var replies0 = mapping0.endpoint(completion: true, producer: false)!
+    var replies1 = mapping1.endpoint(completion: true, producer: false)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
+
+    for id: UInt64 in 1...64 {
+      XCTAssertEqual(requests0.push(flush(id, queue: 0).record()), .transferred(notifyPeer: false))
+    }
+    let fill = fanout.drain(laneBudget: 1, perLaneBudget: 64, operationBudget: 64) { _ in .ok }
+    XCTAssertEqual(fill.completions, 64)
+    // Visit lane one once so the next service round starts again at lane zero.
+    _ = fanout.drain(laneBudget: 1, perLaneBudget: 1, operationBudget: 1) { _ in .ok }
+
+    XCTAssertEqual(requests0.push(flush(100, queue: 0).record()), .transferred(notifyPeer: false))
+    // The empty lane was visited and armed its idle flag; this push carries a
+    // real peer-notification edge rather than an accidental duplicate.
+    XCTAssertEqual(requests1.push(flush(101, queue: 1).record()), .transferred(notifyPeer: true))
+    let crowded = fanout.drain(laneBudget: 2, perLaneBudget: 1, operationBudget: 2) { _ in .ok }
+    XCTAssertEqual(crowded.completions, 1)
+    XCTAssertEqual(crowded.pendingCompletionLanes, 1)
+    XCTAssertTrue(fanout.hasPendingCompletion)
+
+    // New media work is waiting behind the retained completion. Making one
+    // completion-ring slot free must not let a completion-only recovery turn
+    // consume it.
+    XCTAssertEqual(requests0.push(flush(102, queue: 0).record()), .transferred(notifyPeer: false))
+    XCTAssertNotNil(popCompletion(&replies0))
+    let completionOnly = fanout.drainCompletions(laneBudget: 2)
+    XCTAssertEqual(completionOnly.requests, 0)
+    XCTAssertEqual(completionOnly.served, 0)
+    XCTAssertEqual(completionOnly.completions, 1)
+    XCTAssertEqual(completionOnly.lanesVisited, 2)
+    XCTAssertEqual(completionOnly.pendingCompletionLanes, 0)
+    XCTAssertEqual(completionOnly.stop, .turnComplete)
+    XCTAssertFalse(fanout.hasPendingCompletion)
+
+    // The retained completion is the exact operation whose media finished
+    // behind backpressure, ordered after the completion records already on
+    // the lane's ring.
+    var completions: [BlockCompletion] = []
+    while let completion = popCompletion(&replies0) { completions.append(completion) }
+    XCTAssertEqual(completions.count, 64)
+    XCTAssertEqual(
+      completions.last, BlockCompletion(id: 100, epoch: epoch, queue: 0, status: .ok))
+
+    // The completion-only turn did not consume the waiting request: ordinary
+    // service admits it afterwards as exactly one new media operation.
+    var served: [UInt64] = []
+    let resumed = fanout.drain(laneBudget: 1, perLaneBudget: 1, operationBudget: 1) { request in
+      served.append(request.id)
+      return .media
+    }
+    XCTAssertEqual(resumed.requests, 1)
+    XCTAssertEqual(served, [102])
+    XCTAssertEqual(
+      popCompletion(&replies0), BlockCompletion(id: 102, epoch: epoch, queue: 0, status: .media))
+    XCTAssertEqual(
+      popCompletion(&replies1), BlockCompletion(id: 101, epoch: epoch, queue: 1, status: .ok))
+  }
+
   func testEndpointFaultStopsTheTurnWithExactLaneEvidence() {
     let memory0 = makeLaneMemory()
     let memory1 = makeLaneMemory()
@@ -255,7 +351,7 @@ final class BlockDriverRingSetTests: XCTestCase {
     }
     var requests0 = mapping0.endpoint(completion: false, producer: true)!
     var requests1 = mapping1.endpoint(completion: false, producer: true)!
-    var fanout = BlockDriverRingSet(queueCount: 2, epoch: epoch, pairs: pairs)!
+    var fanout = BlockDriverRingSet(queueCount: 2, queueDepth: 2, epoch: epoch, pairs: pairs)!
     XCTAssertEqual(requests0.push(flush(40, queue: 0).record()), .transferred(notifyPeer: false))
     XCTAssertEqual(requests1.push(flush(41, queue: 1).record()), .transferred(notifyPeer: false))
 
@@ -308,7 +404,7 @@ final class BlockDriverRingSetTests: XCTestCase {
         pairs.deallocate()
       }
       var fanout = BlockDriverRingSet(
-        queueCount: UInt32(laneCount), epoch: epoch, pairs: pairs)!
+        queueCount: UInt32(laneCount), queueDepth: 2, epoch: epoch, pairs: pairs)!
       var nextID: UInt64 = 1
 
       func batch(startLane: Int) -> UInt64 {
@@ -348,6 +444,100 @@ final class BlockDriverRingSetTests: XCTestCase {
     let narrow = measure(2)
     let wide = measure(32)
     print("driver fanout 8-request drains with 2/32 attached lanes: \(narrow)/\(wide) ns")
+    XCTAssertLessThan(Double(wide) / Double(max(1, narrow)), 8)
+  }
+
+  func testCompletionOnlyDrainCostFollowsVisitedLanesRatherThanAttachedQueueCount() {
+    func measure(_ laneCount: Int) -> UInt64 {
+      var memories: [UnsafeMutableRawBufferPointer] = []
+      var mappings: [IoRingMapping] = []
+      for _ in 0..<laneCount {
+        let memory = makeLaneMemory()
+        memories.append(memory)
+        mappings.append(IoRingMapping(initializing: memory, count: 64, stride: 64)!)
+      }
+      let pairs = UnsafeMutableBufferPointer<BlockDriverRingPair>.allocate(capacity: laneCount)
+      for index in 0..<laneCount {
+        precondition(
+          BlockDriverRingSet.initializePair(
+            at: index, into: pairs, queue: UInt32(index), epoch: epoch,
+            mapping: mappings[index]))
+      }
+      let producers = UnsafeMutableBufferPointer<RingEndpoint>.allocate(capacity: laneCount)
+      let consumers = UnsafeMutableBufferPointer<RingEndpoint>.allocate(capacity: laneCount)
+      for index in 0..<laneCount {
+        producers.initializeElement(
+          at: index, to: mappings[index].endpoint(completion: false, producer: true)!)
+        consumers.initializeElement(
+          at: index, to: mappings[index].endpoint(completion: true, producer: false)!)
+      }
+      defer {
+        for memory in memories { memory.deallocate() }
+        producers.deinitialize()
+        producers.deallocate()
+        consumers.deinitialize()
+        consumers.deallocate()
+        pairs.deinitialize()
+        pairs.deallocate()
+      }
+      var fanout = BlockDriverRingSet(
+        queueCount: UInt32(laneCount), queueDepth: 2, epoch: epoch, pairs: pairs)!
+      var nextID: UInt64 = 1
+
+      // Fill every lane's completion ring, then serve one further request on
+      // it. Every lane now retains exactly one completion behind permanent
+      // backpressure, so measuring the drain exercises the real retry path
+      // wherever the round-robin cursor starts.
+      for _ in 0..<laneCount {
+        for _ in 0..<64 {
+          let lane = Int((nextID - 1) % UInt64(laneCount))
+          XCTAssertEqual(
+            producers[lane].push(flush(nextID, queue: UInt32(lane)).record()),
+            .transferred(notifyPeer: false))
+          nextID += 1
+        }
+      }
+      for lane in 0..<laneCount {
+        let fill = fanout.drain(laneBudget: 1, perLaneBudget: 64, operationBudget: 64) { _ in .ok }
+        XCTAssertEqual(fill.completions, 64)
+        XCTAssertEqual(fill.lanesVisited, 1)
+        XCTAssertEqual(
+          producers[lane].push(flush(nextID, queue: UInt32(lane)).record()),
+          .transferred(notifyPeer: false))
+        nextID += 1
+      }
+      let retained = fanout.drain(
+        laneBudget: UInt32(laneCount), perLaneBudget: 1,
+        operationBudget: UInt32(laneCount)
+      ) { _ in .media }
+      XCTAssertEqual(retained.served, UInt32(laneCount))
+      XCTAssertEqual(retained.pendingCompletionLanes, UInt32(laneCount))
+
+      // One bounded retry is far below the host clock's useful resolution.
+      // Measure batches of identical retries and compare total batch cost;
+      // the lane count must not make the batch cost grow.
+      var sampled: BlockDriverFanoutDrain?
+      var best = UInt64.max
+      for _ in 0..<8 {
+        let start = driverFanoutMonotonicNanoseconds()
+        for _ in 0..<128 {
+          sampled = fanout.drainCompletions(laneBudget: 2)
+        }
+        best = min(best, driverFanoutMonotonicNanoseconds() - start)
+      }
+      guard let drain = sampled else {
+        XCTFail("completion-only measurement ran no drain")
+        return best
+      }
+      XCTAssertEqual(drain.lanesVisited, 2)
+      XCTAssertEqual(drain.completions, 0)
+      XCTAssertEqual(drain.completionCapacityLanes, 2)
+      return best
+    }
+
+    let narrow = measure(2)
+    let wide = measure(32)
+    print("driver completion-only drains with 2/32 attached lanes: \(narrow)/\(wide) ns")
     XCTAssertLessThan(Double(wide) / Double(max(1, narrow)), 8)
   }
 }

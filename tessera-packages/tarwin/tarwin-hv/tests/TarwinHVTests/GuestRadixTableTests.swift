@@ -170,7 +170,7 @@ private func radixClockNanoseconds() -> UInt64 {
     let batch = 400
     var times: [UInt64] = []
     var failures = 0
-    for round in 0..<10 {
+    for _ in 0..<10 {
       let start = radixClockNanoseconds()
       for iteration in 0..<batch {
         let changed = table.changePinnedPagePermissions(

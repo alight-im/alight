@@ -35,6 +35,15 @@ final class BlockRegistrationPropertyTests: XCTestCase {
     XCTAssertNil(makeLimits(zoneBlocks: 0, zoneModel: .hostAware))
   }
 
+  func testHostAwareZoneModelIsDistinctRegistrationEvidence() {
+    let hostAware = makeLimits(zoneBlocks: 8, zoneModel: .hostAware)!
+    let hostManaged = makeLimits(zoneBlocks: 8, zoneModel: .hostManaged)!
+    XCTAssertEqual(hostAware.zoneModel, .hostAware)
+    XCTAssertNotEqual(hostAware, hostManaged)
+    let registration = BlockDeviceRegistration(limits: hostAware, queueCount: 2, queueDepth: 4)!
+    XCTAssertEqual(BlockDeviceRegistration(record: registration.record()), registration)
+  }
+
   func testHealthReportRoundTripsExactEvidence() {
     let health = BlockDeviceHealth(
       generation: 7, wearMilliPercent: 42_500, temperatureMilliKelvin: 318_150,

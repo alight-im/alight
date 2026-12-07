@@ -100,6 +100,38 @@ final class BlockDeviceControlScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  private func enumerationPageCost(capacity: Int, pages: Int, budget: UInt32) -> UInt64 {
+    var slotStorage = (0..<capacity).map { _ in BlockDeviceControlSlot() }
+    var bucketStorage = [Int32](repeating: -1, count: capacity)
+    return slotStorage.withUnsafeMutableBufferPointer { slots in
+      bucketStorage.withUnsafeMutableBufferPointer { buckets in
+        var control = BlockDeviceControl(slots: slots, buckets: buckets)!
+        let shape = registration()
+        for index in 0..<32 {
+          _ = control.register(
+            device: UInt64(index + 1) * 65_537, driver: UInt64(index + 1) * 131_071,
+            registration: shape)
+        }
+        var evidence: UInt64 = 0
+        var best = UInt64.max
+        for _ in 0..<5 {
+          let start = Self.nanoseconds()
+          for round in 0..<pages {
+            guard
+              let page = control.enumerateRegistered(budget: budget, body: { entry in
+                evidence ^= entry.device &+ UInt64(round)
+              })
+            else { return UInt64.max }
+            if page.count != budget { evidence ^= 0x9e37 }
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+        if evidence == 0 { best &+= 1 }
+        return best
+      }
+    }
+  }
+
   func testControlLookupCostDoesNotScanTheRegisteredDeviceSet() {
     let lookups = 20_000
     let small = lookupCost(devices: 64, lookups: lookups)
@@ -117,6 +149,16 @@ final class BlockDeviceControlScaleBenchmarkTests: XCTestCase {
     print(
       "block control admission: \(small / UInt64(admissions)) ns with 64 devices, "
         + "\(large / UInt64(admissions)) ns with 4,096")
+    XCTAssertLessThanOrEqual(large, small * 4)
+  }
+
+  func testControlEnumerationPageCostDoesNotScanEmptyCapacity() {
+    let pages = 10_000
+    let small = enumerationPageCost(capacity: 64, pages: pages, budget: 16)
+    let large = enumerationPageCost(capacity: 4096, pages: pages, budget: 16)
+    print(
+      "block control enumeration page: \(small / UInt64(pages)) ns with capacity 64, "
+        + "\(large / UInt64(pages)) ns with capacity 4,096")
     XCTAssertLessThanOrEqual(large, small * 4)
   }
 }

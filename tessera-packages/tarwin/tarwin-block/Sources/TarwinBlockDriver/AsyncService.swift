@@ -8,11 +8,14 @@ import TarwinIPC
 /// accepted and their exact completions reach the old kernel rings.
 /// `drained` is the only state in which a replacement attachment may be
 /// installed; it is terminal for the old attachment rather than a second
-/// serving state.
+/// serving state. `removed` is the terminal no-replacement end of the same
+/// drain: the driver instance is over, so later service calls touch neither
+/// request nor completion ring memory and no replacement can be installed.
 public enum BlockDriverServicePhase: Equatable {
   case serving
   case draining
   case drained
+  case removed
 }
 
 /// The result of one bounded recovery drain.
@@ -23,12 +26,20 @@ public enum BlockDriverServicePhase: Equatable {
 /// Retained completions are opportunistically published while the old epoch
 /// remains attached, but they do not have to reach the wire before restart:
 /// once the kernel advances the epoch their records are stale and the
-/// scheduler replays any operation they had not already completed.
+/// scheduler replays any operation it had not already accepted. Publication
+/// to the old completion ring is not itself kernel acceptance; the restart
+/// composition must drain that ring before epoch exchange for every operation
+/// whose media effect it does not intend to replay conservatively.
 /// `endpointFault` means the old shared-memory endpoint contract is corrupt.
 public enum BlockDriverRecoveryDrain: Equatable {
   case serving
   case draining(inFlight: UInt32, retainedCompletions: UInt32)
   case drained
+  /// The drained attachment was terminally removed rather than preserved for
+  /// a replacement. This is exact lifecycle evidence, not a successful
+  /// recovery boundary: recovery is meaningless after removal because no new
+  /// epoch may be installed.
+  case removed
   case endpointFault(lane: UInt32, half: BlockDriverRingHalf, fault: BlockDriverRingFault)
 }
 
@@ -41,6 +52,10 @@ public enum BlockDriverReplacementRejection: Equatable {
   case notDrained
   case invalidEpoch
   case registrationChanged
+  /// The old attachment was terminally removed. Removal and replacement are
+  /// mutually exclusive endings of the same drain; a removed service must be
+  /// dropped with its driver instance rather than revived under a new epoch.
+  case removed
 }
 
 /// The driver-side recovery owner of one asynchronous multi-queue block
@@ -61,13 +76,15 @@ public enum BlockDriverReplacementRejection: Equatable {
 /// old rings are attached, but an unpublished retained completion is not a
 /// replacement blocker because epoch advancement makes it stale and leaves
 /// the scheduler free to replay the operation. Requests the old driver never
-/// consumed stay in
-/// the old request rings and are not media loss: the kernel scheduler still
-/// owns them as issued operations and replays them into the replacement
-/// epoch. Only after `drained` may `installReplacement` exchange the fanout.
-/// The replacement must serve the next epoch and the same hardware-queue
-/// count, the data-plane reflection of the control plane's unchanged-shape
-/// rule.
+/// consumed — or consumed only into the one fixed ring-head hold and never
+/// started on media — are not media loss: the kernel scheduler still owns
+/// them as issued operations and replays them into the replacement epoch.
+/// Only after `drained` may `installReplacement` exchange the fanout or
+/// `finishRemoval` end the instance without replacement. The replacement
+/// must serve the next epoch and the same hardware-queue count, the
+/// data-plane reflection of the control plane's unchanged-shape rule.
+/// Removal instead makes the drained lifecycle terminal: the service cannot
+/// be revived and its later entry points touch no ring memory.
 ///
 /// The value does not own ring memory, pair storage, slots or the media
 /// backend. Those remain caller-pinned for the whole driver-instance epoch.
@@ -78,6 +95,12 @@ public enum BlockDriverReplacementRejection: Equatable {
 @safe
 public struct BlockDriverAsyncService: ~Copyable {
   private var fanout: BlockDriverAsyncRingSet
+  /// Latched endpoint-failure evidence for the current attachment. Every
+  /// mutation of the private fanout passes through this service, and endpoint
+  /// faults are terminal once latched, so the service can preserve exact
+  /// evidence in fixed state instead of scanning lane memory on every query
+  /// or after ring ownership has begun teardown.
+  private var endpointFailure = false
   /// The lifecycle phase of the currently attached fanout.
   public private(set) var phase: BlockDriverServicePhase = .serving
 
@@ -104,41 +127,108 @@ public struct BlockDriverAsyncService: ~Copyable {
   /// drops them with the old fanout and the kernel replays the operations.
   public var unadmittedRequestTotal: UInt32 { fanout.unadmittedRequestTotal }
   /// Whether either endpoint of any lane has latched terminal wire evidence.
-  public var isFailed: Bool { fanout.isFailed }
+  /// This is fixed service evidence rather than a scan of the attached lanes,
+  /// so it remains safe and constant-cost even after terminal removal.
+  public var isFailed: Bool { endpointFailure }
+
+  /// Noncommitting evidence that admission has stopped and backend occupancy
+  /// is zero for device removal. This query deliberately touches no ring or
+  /// slot memory and does not alter the lifecycle: the device owner can pass
+  /// it as the kernel scheduler's drain proof, keep the driver retryable if
+  /// that scheduler transition refuses recovery, and call `finishRemoval`
+  /// only after the kernel side has made the same removal terminal. Unlike
+  /// replacement recovery, completion-ring corruption or retained completion
+  /// evidence is irrelevant here because the operations are being removed,
+  /// not replayed under a replacement epoch. The property remains exact after
+  /// removal because terminal removal implies the drain was already proved.
+  public var isRemovalDrained: Bool {
+    switch phase {
+    case .serving:
+      return false
+    case .draining:
+      return fanout.inFlightTotal == 0
+    case .drained, .removed:
+      return true
+    }
+  }
 
   /// Set polling mode on every attached lane. This is the fanout's boot or
-  /// power-policy transition, proportional to hardware-queue count.
+  /// power-policy transition, proportional to hardware-queue count. After
+  /// terminal removal it deliberately touches no endpoint memory: the device
+  /// owner may be in the teardown window in which ring ownership is being
+  /// revoked before this service value is dropped.
   public mutating func setBusy(_ value: Bool) {
+    guard phase != .removed else { return }
     fanout.setBusy(value)
   }
 
   /// Report a hardware completion on the current attachment. Recovery never
   /// invalidates tokens already accepted by the backend, so completion reports
-  /// remain exact in every phase. False is the pair's unknown, duplicate or
-  /// wrong-lane backend-confusion evidence.
+  /// remain exact while the instance is serving, draining or drained. After
+  /// terminal removal no backend completion is meaningful evidence: false is
+  /// returned without touching endpoint or slot memory. False is otherwise
+  /// the pair's unknown, duplicate or wrong-lane backend-confusion evidence.
   @discardableResult
   public mutating func finish(lane: UInt32, token: UInt32, status: BlockStatus) -> Bool {
-    fanout.finish(lane: lane, token: token, status: status)
+    guard phase != .removed else { return false }
+    return fanout.finish(lane: lane, token: token, status: status)
   }
 
   /// Perform one bounded service turn. In `serving` this is exactly the
   /// fanout's asynchronous service drain. In `draining` and `drained` the
-  /// request budget is forced to zero before the fanout is entered, so a
-  /// caller cannot accidentally admit new media work behind the recovery
-  /// boundary; retained completions are still retried.
+  /// fanout is entered through its completion-only boundary instead: no
+  /// request budget is merely zeroed and the media-start closure is not
+  /// carried underneath recovery at all, while retained completions are still
+  /// retried. In `removed` the turn
+  /// is inert and the fanout is not entered at all, because ring ownership may
+  /// already be in the device owner's teardown path.
   @discardableResult
   public mutating func drain(
     laneBudget: UInt32, perLaneRequestBudget: UInt32, perLaneCompletionBudget: UInt32,
     operationBudget: UInt32,
     start: (borrowing BlockRequest, UInt32) -> BlockDriverAsyncStart
   ) -> BlockDriverFanoutDrain {
-    let admitting = phase == .serving
-    return fanout.drain(
-      laneBudget: laneBudget,
-      perLaneRequestBudget: admitting ? perLaneRequestBudget : 0,
-      perLaneCompletionBudget: perLaneCompletionBudget,
-      operationBudget: admitting ? operationBudget : 0,
-      start: start)
+    guard phase != .removed else {
+      return BlockDriverFanoutDrain(stop: .removed)
+    }
+    let drain: BlockDriverFanoutDrain
+    if phase == .serving {
+      drain = fanout.drain(
+        laneBudget: laneBudget,
+        perLaneRequestBudget: perLaneRequestBudget,
+        perLaneCompletionBudget: perLaneCompletionBudget,
+        operationBudget: operationBudget,
+        start: start)
+    } else {
+      // Recovery service is not merely the ordinary boundary with zeroed
+      // budgets: once admission has stopped, the media-start closure is not
+      // carried into the fanout at all.
+      drain = fanout.drainCompletions(
+        laneBudget: laneBudget, perLaneCompletionBudget: perLaneCompletionBudget)
+    }
+    if case .endpointFault = drain.stop { endpointFailure = true }
+    return drain
+  }
+
+  /// Publish retained exactly-once completions without consuming a request
+  /// or starting media work. This is the completion-consumer wake path while
+  /// the service is serving: the fanout is entered with request admission
+  /// structurally absent rather than merely given a zero budget beside a live
+  /// media-start closure. The method does not change lifecycle state; after
+  /// `beginDrain`, ordinary service and `drainRecovery` remain the operations
+  /// that establish replacement or removal evidence. After terminal removal it
+  /// touches no endpoint memory and reports `.removed`.
+  @discardableResult
+  public mutating func drainCompletions(
+    laneBudget: UInt32, perLaneCompletionBudget: UInt32
+  ) -> BlockDriverFanoutDrain {
+    guard phase != .removed else {
+      return BlockDriverFanoutDrain(stop: .removed)
+    }
+    let drain = fanout.drainCompletions(
+      laneBudget: laneBudget, perLaneCompletionBudget: perLaneCompletionBudget)
+    if case .endpointFault = drain.stop { endpointFailure = true }
+    return drain
   }
 
   /// Stop admitting new media work and begin the exact drain required before
@@ -164,22 +254,16 @@ public struct BlockDriverAsyncService: ~Copyable {
       return .serving
     case .drained:
       return .drained
+    case .removed:
+      return .removed
     case .draining:
       break
     }
 
-    let drain = fanout.drain(
-      laneBudget: laneBudget,
-      perLaneRequestBudget: 0,
-      perLaneCompletionBudget: perLaneCompletionBudget,
-      operationBudget: 0
-    ) { _, _ in
-      // Request admission is zero in recovery, so this boundary is
-      // unreachable. A definitive terminal answer is still the only honest
-      // value a mistaken future call could produce.
-      .completed(.media)
-    }
+    let drain = fanout.drainCompletions(
+      laneBudget: laneBudget, perLaneCompletionBudget: perLaneCompletionBudget)
     if case .endpointFault(let lane, let half, let fault) = drain.stop {
+      endpointFailure = true
       return .endpointFault(lane: lane, half: half, fault: fault)
     }
     if fanout.inFlightTotal == 0 {
@@ -189,6 +273,36 @@ public struct BlockDriverAsyncService: ~Copyable {
     return .draining(
       inFlight: fanout.inFlightTotal,
       retainedCompletions: fanout.retainedCompletionTotal)
+  }
+
+  /// Terminally end this driver attachment for device removal. Removal must
+  /// prove the same backend occupancy drain as replacement — every token
+  /// hardware accepted has finished — but it must not be blocked by old-ring
+  /// completion publication or terminal endpoint corruption. Those records
+  /// belong to an epoch whose operations the kernel is about to finish as
+  /// removed. This operation therefore uses the fixed in-flight occupancy
+  /// witness directly: in `draining`, zero in-flight work is itself exact
+  /// drain evidence and enters `removed`; nonzero occupancy is false retryable
+  /// evidence. `serving` is always false because admission has not stopped.
+  /// Once removed the service cannot be revived: later service turns touch no
+  /// ring memory, hardware completions are refused as backend confusion and
+  /// `installReplacement` reports `.removed`. Calling this again after removal
+  /// is a harmless level-state retry.
+  @discardableResult
+  public mutating func finishRemoval() -> Bool {
+    switch phase {
+    case .removed:
+      return true
+    case .drained:
+      phase = .removed
+      return true
+    case .draining:
+      guard fanout.inFlightTotal == 0 else { return false }
+      phase = .removed
+      return true
+    case .serving:
+      return false
+    }
   }
 
   /// Install the replacement attachment after exact backend-drain evidence.
@@ -204,6 +318,7 @@ public struct BlockDriverAsyncService: ~Copyable {
   public mutating func installReplacement(
     _ replacement: consuming BlockDriverAsyncRingSet
   ) -> BlockDriverReplacementRejection? {
+    guard phase != .removed else { return .removed }
     guard phase == .drained else { return .notDrained }
     guard fanout.epoch != UInt64.max, replacement.epoch == fanout.epoch + 1 else {
       return .invalidEpoch
@@ -212,6 +327,7 @@ public struct BlockDriverAsyncService: ~Copyable {
       replacement.queueDepth == fanout.queueDepth
     else { return .registrationChanged }
     fanout = consume replacement
+    endpointFailure = false
     phase = .serving
     return nil
   }

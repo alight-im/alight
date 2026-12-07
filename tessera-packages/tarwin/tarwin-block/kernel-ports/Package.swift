@@ -24,6 +24,8 @@ let package = Package(
     .target(
       name: "TarwinBlockKernel",
       dependencies: [
+        .product(name: "TarwinBlock", package: "TarwinBlock"),
+        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
@@ -39,6 +41,7 @@ let package = Package(
       dependencies: [
         "TarwinBlockKernel",
         .product(name: "TarwinBlock", package: "TarwinBlock"),
+        .product(name: "TarwinBlockDriver", package: "TarwinBlock"),
         .product(name: "TarwinBlockWire", package: "TarwinBlock"),
         .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
         .product(name: "TarwinDevice", package: "tarwin-device"),

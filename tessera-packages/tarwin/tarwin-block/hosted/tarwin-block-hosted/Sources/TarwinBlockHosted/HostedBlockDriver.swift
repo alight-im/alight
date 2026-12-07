@@ -54,7 +54,7 @@ public final class HostedBlockDriver: @unchecked Sendable {
       physicalBlockBytes: UInt32(HostedBlockDevice.blockBytes),
       optimalTransferBlocks: min(128, device.blocks),
       writeCache: .writeBack,
-      zoneModel: device.zoneBlocks == 0 ? .none : .hostManaged,
+      zoneModel: device.zoneModel,
       inlineEncryption: .none, inlineKeySlots: 0)!
   }
 

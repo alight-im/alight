@@ -41,6 +41,11 @@ public final class HostedBlockDevice: @unchecked Sendable {
   /// of every zone is kept in the `<image>.zones` sidecar, never in the
   /// guest-visible medium.
   public let zoneBlocks: UInt64
+  /// The durable zoned-device model. `hostManaged` enforces exact sequential
+  /// write-pointer use; `hostAware` accepts conventional writes elsewhere in
+  /// a zone while keeping the same durable management state and sequential
+  /// pointer advancement for writes that do begin at the pointer.
+  public let zoneModel: BlockZoneModel
   private let fd: Int32
   private let journalFd: Int32
   private let zonesFd: Int32
@@ -60,7 +65,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
   private init(
     fd: Int32, path: String, blocks: UInt64, readOnly: Bool, atomicUnit: UInt32 = 0,
     journalFd: Int32 = -1, generation: UInt64 = 0, zoneBlocks: UInt64 = 0,
-    zonesFd: Int32 = -1, zones: [HostedZoneRecord] = []
+    zoneModel: BlockZoneModel = .none, zonesFd: Int32 = -1, zones: [HostedZoneRecord] = []
   ) {
     self.fd = fd
     self.path = path
@@ -68,6 +73,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
     self.readOnly = readOnly
     self.atomicUnit = atomicUnit
     self.zoneBlocks = zoneBlocks
+    self.zoneModel = zoneModel
     self.journalFd = journalFd
     self.zonesFd = zonesFd
     journalState = Mutex(generation)
@@ -102,15 +108,22 @@ public final class HostedBlockDevice: @unchecked Sendable {
   /// image that makes a unit-sized aligned write crash-atomic; the unit is
   /// a permanent property of the image. A nonzero `zoneBlocks` likewise
   /// creates the durable zone-state sidecar; the last zone may be short,
-  /// matching the wire's whole-zone shape rule.
+  /// matching the wire's whole-zone shape rule. A zoned image's model is a
+  /// permanent property too: omit `zoneModel` for the existing host-managed
+  /// sequential-write-required device, or explicitly choose `hostAware` for
+  /// one that accepts conventional writes away from the write pointer.
   public static func create(
-    path: String, blocks: UInt64, atomicUnit: UInt32 = 0, zoneBlocks: UInt64 = 0
+    path: String, blocks: UInt64, atomicUnit: UInt32 = 0, zoneBlocks: UInt64 = 0,
+    zoneModel: BlockZoneModel? = nil
   ) throws -> HostedBlockDevice {
+    let durableZoneModel = zoneBlocks == 0 ? BlockZoneModel.none : (zoneModel ?? .hostManaged)
     let zoneCount = zoneBlocks == 0 ? 0 : HostedZoneMetadata.count(blocks: blocks, zoneBlocks: zoneBlocks)
     guard blocks >= 4, blocks <= UInt64(Int64.max) / UInt64(blockBytes),
       atomicUnit == 0
         || (atomicUnit <= HostedAtomicJournal.maxUnitBlocks && UInt64(atomicUnit) <= blocks),
-      zoneBlocks == 0 || (zoneBlocks <= blocks && zoneCount != nil && zoneCount! <= maxZones)
+      zoneBlocks == 0 || (zoneBlocks <= blocks && zoneCount != nil && zoneCount! <= maxZones),
+      (zoneBlocks == 0) == (durableZoneModel == .none),
+      durableZoneModel != .none || zoneBlocks == 0
     else {
       throw HostedDiskError.badGeometry
     }
@@ -168,7 +181,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
     if zoneBlocks != 0, let count = zoneCount {
       do {
         let created = try createZoneMetadata(
-          forImage: path, zoneBlocks: zoneBlocks, count: count)
+          forImage: path, zoneBlocks: zoneBlocks, count: count, model: durableZoneModel)
         zonesFd = created.fd
         zones = created.zones
       } catch {
@@ -192,14 +205,15 @@ public final class HostedBlockDevice: @unchecked Sendable {
     }
     return HostedBlockDevice(
       fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: atomicUnit,
-      journalFd: journalFd, zoneBlocks: zoneBlocks, zonesFd: zonesFd, zones: zones)
+      journalFd: journalFd, zoneBlocks: zoneBlocks, zoneModel: durableZoneModel,
+      zonesFd: zonesFd, zones: zones)
   }
 
   /// Create and initialize the immutable geometry header plus both copies of
   /// every zone's first empty record. One sync covers creation; later record
   /// mutations carry their own sync before acknowledgement.
   private static func createZoneMetadata(
-    forImage image: String, zoneBlocks: UInt64, count: UInt64
+    forImage image: String, zoneBlocks: UInt64, count: UInt64, model: BlockZoneModel
   ) throws -> (fd: Int32, zones: [HostedZoneRecord]) {
     let path = HostedZoneMetadata.path(forImage: image)
     #if os(macOS)
@@ -220,7 +234,8 @@ public final class HostedBlockDevice: @unchecked Sendable {
     }
     let header = UnsafeMutableRawBufferPointer.allocate(
       byteCount: HostedZoneMetadata.headerBytes, alignment: 16)
-    HostedZoneMetadata.writeHeader(into: header, zoneBlocks: zoneBlocks, count: count)
+    HostedZoneMetadata.writeHeader(
+      into: header, zoneBlocks: zoneBlocks, count: count, model: model)
     let headerWritten = HostedAtomicJournal.writeFully(fd, .init(header), at: 0)
     header.deallocate()
     guard headerWritten else { try abandon(.io(errno)) }
@@ -251,7 +266,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
   /// does for atomic units.
   private static func openZoneMetadata(
     forImage image: String, blocks: UInt64, readOnly: Bool
-  ) throws -> (fd: Int32, zoneBlocks: UInt64, zones: [HostedZoneRecord]) {
+  ) throws -> (fd: Int32, zoneBlocks: UInt64, model: BlockZoneModel, zones: [HostedZoneRecord]) {
     let path = HostedZoneMetadata.path(forImage: image)
     #if os(macOS)
     let fd = Darwin.open(path, (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW)
@@ -260,7 +275,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
     #endif
     guard fd >= 0 else {
       let error = errno
-      if error == ENOENT || error == ENOTDIR { return (-1, 0, []) }
+      if error == ENOENT || error == ENOTDIR { return (-1, 0, .none, []) }
       throw HostedDiskError.io(error)
     }
     func fail(_ error: HostedDiskError) throws -> Never {
@@ -274,7 +289,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
     let header = UnsafeMutableRawBufferPointer.allocate(
       byteCount: HostedZoneMetadata.headerBytes, alignment: 16)
     let headerRead = HostedAtomicJournal.readFully(fd, header, at: 0)
-    var geometry: (zoneBlocks: UInt64, count: UInt64)?
+    var geometry: (zoneBlocks: UInt64, count: UInt64, model: BlockZoneModel)?
     if headerRead { geometry = HostedZoneMetadata.readHeader(.init(header)) }
     header.deallocate()
     guard let geometry,
@@ -311,7 +326,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
       }
       zones.append(selected)
     }
-    return (fd, geometry.zoneBlocks, zones)
+    return (fd, geometry.zoneBlocks, geometry.model, zones)
   }
 
   /// Opens an existing image. Its size must be a whole number of blocks.
@@ -334,7 +349,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
       throw HostedDiskError.badGeometry
     }
     let blocks = UInt64(st.st_size) / UInt64(blockBytes)
-    let zoneInfo: (fd: Int32, zoneBlocks: UInt64, zones: [HostedZoneRecord])
+    let zoneInfo: (fd: Int32, zoneBlocks: UInt64, model: BlockZoneModel, zones: [HostedZoneRecord])
     do {
       zoneInfo = try openZoneMetadata(forImage: path, blocks: blocks, readOnly: readOnly)
     } catch {
@@ -349,7 +364,8 @@ public final class HostedBlockDevice: @unchecked Sendable {
       // geometry without being able to mutate it.
       return HostedBlockDevice(
         fd: fd, path: path, blocks: blocks, readOnly: true,
-        zoneBlocks: zoneInfo.zoneBlocks, zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
+        zoneBlocks: zoneInfo.zoneBlocks, zoneModel: zoneInfo.model,
+        zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
     }
     let journalPath = HostedAtomicJournal.path(forImage: path)
     #if os(macOS)
@@ -362,7 +378,8 @@ public final class HostedBlockDevice: @unchecked Sendable {
       if error == ENOENT || error == ENOTDIR {
         return HostedBlockDevice(
           fd: fd, path: path, blocks: blocks, readOnly: false,
-          zoneBlocks: zoneInfo.zoneBlocks, zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
+          zoneBlocks: zoneInfo.zoneBlocks, zoneModel: zoneInfo.model,
+          zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
       }
       close(fd)
       if zoneInfo.fd >= 0 { close(zoneInfo.fd) }
@@ -455,7 +472,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
       return HostedBlockDevice(
         fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: unit,
         journalFd: journalFd, generation: generation, zoneBlocks: zoneInfo.zoneBlocks,
-        zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
+        zoneModel: zoneInfo.model, zonesFd: zoneInfo.fd, zones: zoneInfo.zones)
     } catch {
       close(fd)
       close(journalFd)
@@ -602,11 +619,15 @@ public final class HostedBlockDevice: @unchecked Sendable {
     }
   }
 
-  /// Decide how one write-like operation meets the target zone. A first
-  /// attempt starts exactly at the write pointer. A restart replay of an
-  /// already finished operation ends exactly at it and carries the same
-  /// scheduler identity under a new epoch; the persistent original identity
-  /// distinguishes that replay from an unrelated rewrite at the same edge.
+  /// Decide how one write-like operation meets the target zone. On a
+  /// host-managed device a first attempt starts exactly at the write pointer;
+  /// a restart replay of an already finished operation ends exactly at it and
+  /// carries the same scheduler identity under a new epoch. The persistent
+  /// original identity distinguishes that replay from an unrelated rewrite at
+  /// the same edge. A host-aware device instead admits conventional writes
+  /// anywhere in a zone, even when full: rewriting the same bytes is a valid
+  /// write there, so it needs no duplicate edge and never has to compare payloads
+  /// merely to avoid moving the pointer twice.
   public func zoneWriteIntent(
     lba: UInt64, count: UInt64, requestID: UInt64, epoch: UInt64
   ) -> HostedZoneWriteIntent {
@@ -614,9 +635,10 @@ public final class HostedBlockDevice: @unchecked Sendable {
     let zone = Int(location.zone)
     return zoneState.withLock { zones in
       guard zone < zones.count else { return .unsupported }
-      let pointer = zones[zone].writePointer
-      if pointer == location.offset { return .write }
       let record = zones[zone]
+      if zoneModel == .hostAware { return .write }
+      let pointer = record.writePointer
+      if pointer == location.offset { return .write }
       if pointer == location.offset + location.count, record.writeID == requestID,
         record.writeEpoch != epoch
       { return .duplicate }
@@ -639,12 +661,19 @@ public final class HostedBlockDevice: @unchecked Sendable {
       && Self.fullSync(zonesFd)
   }
 
-  /// Commit the write-pointer advance of a successful transfer. The image is
+  /// Commit the write-pointer effect of a successful transfer. The image is
   /// synchronized before the control record so the durable control plane can
   /// never say data was sequential-media truth while the data itself is not
   /// durable. That makes zoned writes stronger than ordinary writes (flush
   /// still exists for callers and for non-zoned images); correctness of the
   /// pointer depends on it.
+  ///
+  /// Host-managed writes must begin at the pointer and advance it. Host-aware
+  /// conventional writes may begin elsewhere: they open an empty or closed
+  /// zone implicitly, but only a write beginning exactly at the pointer
+  /// advances it. A replay of that sequential write begins behind the
+  /// advanced pointer and therefore remains an ordinary idempotent rewrite
+  /// rather than a second advance.
   public func finishZoneWrite(
     lba: UInt64, count: UInt64, requestID: UInt64, epoch: UInt64
   ) -> Bool {
@@ -654,15 +683,28 @@ public final class HostedBlockDevice: @unchecked Sendable {
     return zoneState.withLock { zones in
       guard zone < zones.count else { return false }
       let old = zones[zone]
-      guard old.writePointer == location.offset else { return false }
-      let end = location.offset + location.count
-      let condition: HostedZoneCondition =
-        end == location.length
-        ? .full
-        : old.condition == .explicitOpen ? .explicitOpen : .implicitOpen
+      if zoneModel == .hostManaged,
+        old.writePointer != location.offset || old.condition == .full
+      { return false }
+
+      let sequential = old.writePointer == location.offset
+      let end = sequential ? location.offset + location.count : old.writePointer
+      let condition: HostedZoneCondition
+      if sequential, end == location.length {
+        condition = .full
+      } else if old.condition == .full {
+        condition = .full
+      } else if old.condition == .explicitOpen {
+        condition = .explicitOpen
+      } else {
+        condition = .implicitOpen
+      }
+      let unchanged = condition == old.condition && end == old.writePointer
+      if unchanged { return true }
       let record = HostedZoneRecord(
         condition: condition, writePointer: end, generation: old.generation + 1,
-        writeID: requestID, writeEpoch: epoch)
+        writeID: sequential ? requestID : old.writeID,
+        writeEpoch: sequential ? epoch : old.writeEpoch)
       guard writeZoneRecord(location.zone, record: record) else { return false }
       zones[zone] = record
       return true

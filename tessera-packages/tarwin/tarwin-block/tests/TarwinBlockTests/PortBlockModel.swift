@@ -273,7 +273,7 @@ final class PortBlockModelTests: XCTestCase {
         // Release one terminal operation out of order by its id, or prove
         // that live and released work cannot be released again.
         let pick = random.next(3)
-        if pick == 0, let id = terminalOrder.first, terminalOrder.count > 1 {
+        if pick == 0, terminalOrder.count > 1 {
           let id = terminalOrder[random.next(terminalOrder.count)]
           XCTAssertTrue(
             queue.release(id: id, at: 11, ports: &ports, retireBuffers: { _ in true }),
@@ -301,6 +301,12 @@ final class PortBlockModelTests: XCTestCase {
         }
       }
       drainPorts(step: step)
+      XCTAssertEqual(
+        queue.hasUnresolvedOperations, operations.values.contains { !$0.released },
+        "seed \(seed) step \(step): unresolved-operation evidence disagrees with the model")
+      XCTAssertEqual(
+        queue.hasTerminalOperations, !terminalOrder.isEmpty,
+        "seed \(seed) step \(step): terminal-operation evidence disagrees with the model")
     }
 
     // Endgame: remove the device if it still lives, then drain every
@@ -337,6 +343,8 @@ final class PortBlockModelTests: XCTestCase {
       packetsSeen, operations.count,
       "seed \(seed): \(operations.count) operations produced \(packetsSeen) packets")
     XCTAssertEqual(ports.retained, 0, "seed \(seed): port credits leaked")
+    XCTAssertFalse(queue.hasUnresolvedOperations, "seed \(seed): scheduler still reports unresolved work")
+    XCTAssertFalse(queue.hasTerminalOperations, "seed \(seed): scheduler still reports terminal work")
     XCTAssertEqual(
       operations.values.count(where: { $0.released }), operations.count,
       "seed \(seed): unreleased operations remain")

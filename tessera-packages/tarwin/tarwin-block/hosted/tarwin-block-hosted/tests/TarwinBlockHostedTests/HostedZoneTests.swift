@@ -203,4 +203,103 @@ final class HostedZoneTests: XCTestCase {
       .ok, "zero replay at the same end pointer is idempotent")
     XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 2)
   }
+
+  func testHostAwareConventionalWritesPersistTheirModelAndPointerEffect() throws {
+    let path = dir + "/host-aware.img"
+    do {
+      let device = try HostedBlockDevice.create(
+        path: path, blocks: 8, zoneBlocks: 4, zoneModel: .hostAware)
+      let driver = HostedBlockDriver(device: device)
+      XCTAssertEqual(device.zoneModel, .hostAware)
+      XCTAssertEqual(driver.limits.zoneModel, .hostAware)
+      let rig = WriteRig.make(blocks: 1)
+      defer { rig.release() }
+
+      // A host-aware conventional write may begin away from the pointer. It
+      // implicitly opens the zone but does not move the pointer it did not use.
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 1, lba: 1, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(
+        device.zoneSnapshot(containing: 0),
+        HostedZoneState(condition: .implicitOpen, writePointer: 0))
+
+      // A write beginning at the pointer still advances exactly by its own
+      // length. This keeps sequential use of a host-aware device meaningful.
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 2, lba: 0, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(
+        device.zoneSnapshot(containing: 0),
+        HostedZoneState(condition: .implicitOpen, writePointer: 1))
+
+      // The replay is behind the advanced pointer. Host-aware media accepts
+      // it as an idempotent conventional rewrite rather than needing the
+      // host-managed byte-exact duplicate edge or moving the pointer twice.
+      XCTAssertEqual(
+        rig.serve(driver, rig.request(id: 2, lba: 0, blocks: 1, epoch: 2), blocks: 1), .ok)
+      XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 1)
+
+      // Closing is management state, not a write prohibition on a host-aware
+      // device: the next conventional write implicitly reopens the zone.
+      XCTAssertEqual(device.zone(0, count: 4, action: .close), .ok)
+      XCTAssertEqual(device.zoneSnapshot(containing: 0)?.condition, .closed)
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 3, lba: 2, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(
+        device.zoneSnapshot(containing: 0),
+        HostedZoneState(condition: .implicitOpen, writePointer: 1))
+
+      // Sequential writes still fill the zone. A host-aware full zone is not
+      // write-protected media: conventional rewrites remain valid, while the
+      // full condition and end pointer remain truthful zone-management state.
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 4, lba: 1, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 5, lba: 2, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 6, lba: 3, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(
+        device.zoneSnapshot(containing: 0),
+        HostedZoneState(condition: .full, writePointer: 4))
+      XCTAssertEqual(rig.serve(driver, rig.request(id: 7, lba: 0, blocks: 1), blocks: 1), .ok)
+      XCTAssertEqual(
+        device.zoneSnapshot(containing: 0),
+        HostedZoneState(condition: .full, writePointer: 4))
+    }
+
+    let reopened = try HostedBlockDevice.open(path: path)
+    XCTAssertEqual(reopened.zoneModel, .hostAware)
+    XCTAssertEqual(
+      reopened.zoneSnapshot(containing: 0),
+      HostedZoneState(condition: .full, writePointer: 4))
+    XCTAssertEqual(HostedBlockDriver(device: reopened).limits.zoneModel, .hostAware)
+  }
+
+  func testVersionOneZoneMetadataMeansHostManagedAndVersionTwoIsStrict() {
+    let header = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: HostedZoneMetadata.headerBytes, alignment: 16)
+    defer { header.deallocate() }
+    header.initializeMemory(as: UInt8.self, repeating: 0)
+    func put32(_ value: UInt32, at offset: Int) {
+      for byte in 0..<4 { header[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
+    }
+    func put64(_ value: UInt64, at offset: Int) {
+      for byte in 0..<8 { header[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
+    }
+
+    put32(HostedZoneMetadata.magic, at: 0)
+    put32(1, at: 4)
+    put64(4, at: 8)
+    put64(2, at: 16)
+    put32(
+      HostedCRC32.checksum(UnsafeRawBufferPointer(start: header.baseAddress, count: 24)), at: 24)
+    guard let legacy = HostedZoneMetadata.readHeader(.init(header)) else {
+      return XCTFail("version-one host-managed header rejected")
+    }
+    XCTAssertEqual(legacy.zoneBlocks, 4)
+    XCTAssertEqual(legacy.count, 2)
+    XCTAssertEqual(legacy.model, .hostManaged)
+
+    header.initializeMemory(as: UInt8.self, repeating: 0)
+    HostedZoneMetadata.writeHeader(into: header, zoneBlocks: 4, count: 2, model: .hostAware)
+    guard let current = HostedZoneMetadata.readHeader(.init(header)) else {
+      return XCTFail("version-two host-aware header rejected")
+    }
+    XCTAssertEqual(current.model, .hostAware)
+    header[40] = 1
+    XCTAssertNil(HostedZoneMetadata.readHeader(.init(header)), "reserved header bytes fail closed")
+  }
 }

@@ -128,4 +128,119 @@ final class BlockDeviceControlTests: XCTestCase {
     }
     XCTAssertTrue(outcome.0 && outcome.1 && outcome.2)
   }
+
+  func testEnumerationVisitsLiveRegistrationsInOrderWithCurrentEvidence() {
+    let outcome = withControl { control in
+      _ = control.register(device: 30, driver: 40, registration: registration(queues: 1))
+      _ = control.register(device: 10, driver: 20, registration: registration(queues: 2))
+      _ = control.register(device: 20, driver: 30, registration: registration(queues: 3))
+      _ = control.reportHealth(device: 10, driver: 20, health: health(4))
+      var devices: [UInt64] = []
+      var queues: [UInt32] = []
+      var healthGenerations: [UInt64?] = []
+      let page = control.enumerateRegistered(budget: 3) { entry in
+        devices.append(entry.device)
+        queues.append(entry.registration.queueCount)
+        healthGenerations.append(entry.health?.generation)
+      }
+      return (devices, queues, healthGenerations, page?.complete, page?.count)
+    }
+    XCTAssertTrue(
+      outcome.0 == [30, 10, 20] && outcome.1 == [1, 2, 3]
+        && outcome.2 == [nil, 4, nil] && outcome.3 == true && outcome.4 == 3)
+  }
+
+  func testBoundedEnumerationResumesExactlyAtTheNextRegistration() {
+    let outcome = withControl { control in
+      for device in [10, 11, 12, 13] as [UInt64] {
+        _ = control.register(
+          device: device, driver: device + 100, registration: registration())
+      }
+      var first: [UInt64] = []
+      var second: [UInt64] = []
+      guard let firstPage = control.enumerateRegistered(budget: 2, body: { first.append($0.device) })
+      else { return (first, second, UInt32(0), false, UInt32(0), false) }
+      guard
+        let secondPage = control.enumerateRegistered(
+          from: firstPage.cursor, budget: 4, body: { second.append($0.device) })
+      else { return (first, second, firstPage.count, firstPage.complete, 0, false) }
+      return (
+        first, second, firstPage.count, firstPage.complete,
+        secondPage.count, secondPage.complete)
+    }
+    XCTAssertTrue(
+      outcome.0 == [10, 11] && outcome.1 == [12, 13] && outcome.2 == 2
+        && outcome.3 == false && outcome.4 == 2 && outcome.5 == true)
+  }
+
+  func testEnumerationCursorSurvivesRemovalBehindIt() {
+    let outcome = withControl { control in
+      for device in [10, 11, 12] as [UInt64] {
+        _ = control.register(
+          device: device, driver: device + 100, registration: registration())
+      }
+      guard let firstPage = control.enumerateRegistered(budget: 1, body: { _ in }),
+        !firstPage.complete, control.remove(device: 10)
+      else { return false }
+      var devices: [UInt64] = []
+      guard
+        let secondPage = control.enumerateRegistered(
+          from: firstPage.cursor, budget: 3, body: { devices.append($0.device) })
+      else { return false }
+      return devices == [11, 12] && secondPage.complete
+    }
+    XCTAssertTrue(outcome)
+  }
+
+  func testEnumerationCursorFailsClosedWhenItsRegistrationIsReused() {
+    let outcome = withControl { control in
+      for device in [10, 11, 12] as [UInt64] {
+        _ = control.register(
+          device: device, driver: device + 100, registration: registration())
+      }
+      guard let firstPage = control.enumerateRegistered(budget: 1, body: { _ in }),
+        control.remove(device: 11)
+      else { return false }
+      _ = control.register(device: 20, driver: 120, registration: registration())
+      return control.enumerateRegistered(
+        from: firstPage.cursor, budget: 2, body: { _ in }) == nil
+    }
+    XCTAssertTrue(outcome)
+  }
+
+  func testEnumerationMatchesARandomRegistrationLifecycleModel() {
+    let outcome = withControl(capacity: 32) { control in
+      var expected: [UInt64] = []
+      var nextDevice: UInt64 = 100
+      var random: UInt64 = 0x243f_6a88_85a3_08d3
+      for step in 0..<400 {
+        random = random &* 6364136223846793005 &+ 1442695040888963407
+        if expected.isEmpty || (random >> 62) != 0 {
+          let device = nextDevice
+          nextDevice += 17
+          if control.register(
+            device: device, driver: device + 10_000, registration: registration()) == nil
+          { expected.append(device) }
+        } else {
+          let position = Int((random >> 16) % UInt64(expected.count))
+          let device = expected.remove(at: position)
+          if !control.remove(device: device) { return ([UInt64](), [UInt64]()) }
+        }
+        if step % 37 == 0, control.count != expected.count { return ([UInt64](), [UInt64]()) }
+      }
+
+      var actual: [UInt64] = []
+      var cursor = BlockDeviceControlCursor.start
+      for _ in 0..<40 {
+        guard
+          let page = control.enumerateRegistered(
+            from: cursor, budget: 3, body: { actual.append($0.device) })
+        else { return ([UInt64](), [UInt64]()) }
+        cursor = page.cursor
+        if page.complete { break }
+      }
+      return (expected, actual)
+    }
+    XCTAssertEqual(outcome.1, outcome.0)
+  }
 }

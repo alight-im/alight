@@ -4,6 +4,12 @@ import TarwinDevice
 import TarwinIPC
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 @testable import TarwinBlock
 
 /// Behavioral evidence for the driver side of the block control ring: exact
@@ -162,5 +168,87 @@ final class BlockControlWriterTests: XCTestCase {
     }
     XCTAssertEqual(corrupted.0.stop, .invalidPeer)
     XCTAssertTrue(corrupted.1)
+  }
+}
+
+/// Scale proof for control publication. A driver may report health often for
+/// years of device uptime, so one report/publish/consume turn must remain a
+/// constant-time function of the record being transferred, never a scan or
+/// compaction of the writer's or ring's history.
+final class BlockControlWriterScaleBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  private func registration() -> BlockDeviceRegistration {
+    let limits = BlockLimits(
+      capacity: 4096, blockBytes: 4096, maxVectors: 8, flush: true, fua: true,
+      discard: true, zero: true, readOnly: false)!
+    return BlockDeviceRegistration(limits: limits, queueCount: 1, queueDepth: 4)!
+  }
+
+  /// Drive the complete production handoff — health submission, bounded
+  /// writer drain and consumer record removal — through one real control
+  /// ring. The operation shape never changes while its generation history
+  /// grows; growth across the batches is therefore history-dependent cost,
+  /// not ordinary machine noise or a constant ring-cursor update.
+  func testHealthPublicationCostDoesNotGrowWithOperationHistory() {
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { memory.deallocate() }
+    guard let mapping = IoRingMapping(initializing: memory, count: 64, stride: 64),
+      let producer = mapping.endpoint(completion: false, producer: true),
+      var consumer = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("fresh control ring endpoints did not attach") }
+    var writer = BlockControlWriter(registration: registration(), ring: producer)
+
+    // Registration is one-time control-plane admission and is outside the
+    // measured steady-state health publication path.
+    XCTAssertEqual(writer.drain(budget: 1).count, 1)
+    var record = RingRecord()
+    guard case .transferred = consumer.pop(into: &record) else {
+      return XCTFail("the registration record did not transfer")
+    }
+
+    let iterations = 160_000
+    let batch = 20_000
+    var batchTimes: [UInt64] = []
+    var consumed = 0
+    var publicationFailures = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      let generation = UInt64(iteration + 1)
+      if !writer.reportHealth(
+        BlockDeviceHealth(
+          generation: generation, wearMilliPercent: 100, temperatureMilliKelvin: 300_000,
+          mediaErrors: 0, selfTest: .passed)!)
+      { publicationFailures += 1 }
+      if writer.drain(budget: 1).count != 1 { publicationFailures += 1 }
+      if case .transferred = consumer.pop(into: &record) {
+        consumed += 1
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+
+    XCTAssertEqual(publicationFailures, 0)
+    XCTAssertEqual(consumed, iterations)
+    XCTAssertEqual(writer.newestHealthGeneration, UInt64(iterations))
+    XCTAssertFalse(writer.hasPendingWork)
+    XCTAssertGreaterThanOrEqual(batchTimes.count, 8)
+    let window = max(1, batchTimes.count / 4)
+    guard let first = batchTimes.prefix(window).min(), let last = batchTimes.suffix(window).min()
+    else { return }
+    print(
+      "block control publication: \(Double(batchTimes.last!) / Double(batch)) ns per operation in the final batch"
+    )
+    print("block control publication batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "block control publication cost grew from \(first) to \(last) ns per batch over the run")
   }
 }

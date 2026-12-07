@@ -12,7 +12,75 @@ public struct BlockDeviceControlSlot {
   var healthDriver: UInt64 = 0
   var next: Int32 = -1
   var previous: Int32 = -1
+  /// Registration-order enumeration links. They are independent of the
+  /// hash chain so lookup stays indexed while discovery walks only live
+  /// registrations, never empty fixed storage.
+  var registrationPrevious: Int32 = -1
+  var registrationNext: Int32 = -1
+  /// Incarnation of the registration currently in this slot. A bounded
+  /// enumeration cursor names the next unconsumed slot together with this
+  /// value, so removal or reuse of exactly that registration invalidates
+  /// the cursor instead of silently skipping or repeating device evidence.
+  var registrationIncarnation: UInt64 = 0
   public init() {}
+}
+
+/// One live block-device registration entry exposed to bounded discovery.
+/// The registration is the immutable shape admitted by the control plane;
+/// health is the newest report admitted from the serving driver instance,
+/// when one exists. The entry is copied value evidence: mutating it cannot
+/// mutate the control directory.
+public struct BlockDeviceControlEntry: Equatable {
+  public let device: UInt64
+  public let driver: UInt64
+  public let registration: BlockDeviceRegistration
+  public let health: BlockDeviceHealth?
+
+  public init(
+    device: UInt64, driver: UInt64, registration: BlockDeviceRegistration,
+    health: BlockDeviceHealth?
+  ) {
+    self.device = device
+    self.driver = driver
+    self.registration = registration
+    self.health = health
+  }
+}
+
+/// Opaque bounded-enumeration position of `BlockDeviceControl`.
+/// `.start` begins with the oldest live registration. A cursor returned
+/// with `complete == false` names the next unconsumed registration and the
+/// incarnation it had when the page ended. If exactly that registration is
+/// removed or its slot is reused before enumeration resumes, the cursor is
+/// invalid and enumeration fails closed rather than manufacturing a total
+/// ordering across concurrent structural mutation. Removal of registrations
+/// behind the cursor does not invalidate it.
+public struct BlockDeviceControlCursor: Equatable, Sendable {
+  let slot: Int32
+  let incarnation: UInt64
+
+  public static let start = BlockDeviceControlCursor(slot: -1, incarnation: 0)
+  public static let end = BlockDeviceControlCursor(slot: -2, incarnation: 0)
+}
+
+/// The result of one bounded control-directory discovery page. `count` is
+/// the number of entries visited by the closure. `complete` means every
+/// registration reachable in registration order was visited; otherwise
+/// `cursor` resumes the page stream. Enumeration visits live chain links
+/// only: its cost is the entries emitted, not the capacity or empty slots
+/// of the fixed control table.
+public struct BlockDeviceControlEnumeration: Equatable {
+  public let count: UInt32
+  public let cursor: BlockDeviceControlCursor
+  public let complete: Bool
+
+  public init(
+    count: UInt32, cursor: BlockDeviceControlCursor, complete: Bool
+  ) {
+    self.count = count
+    self.cursor = cursor
+    self.complete = complete
+  }
 }
 
 /// Why control-plane mutation was refused. These are typed authority and
@@ -67,6 +135,12 @@ public struct BlockDeviceControl: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<BlockDeviceControlSlot>
   private let buckets: UnsafeMutableBufferPointer<Int32>
   private var vacantHead: Int32 = -1
+  /// Oldest and newest live registrations. Discovery follows this chain
+  /// rather than scanning the fixed slot table. Registration order is a
+  /// stable device-composition order, not a media or QoS ordering rule.
+  private var registrationHead: Int32 = -1
+  private var registrationTail: Int32 = -1
+  private var nextRegistrationIncarnation: UInt64 = 1
   public private(set) var count = 0
   /// Permanent boot-capacity evidence that a new device registration was
   /// refused for lack of fixed control storage. Later removals or successful
@@ -94,6 +168,9 @@ public struct BlockDeviceControl: ~Copyable {
       slots[index].healthDriver = 0
       slots[index].previous = -1
       slots[index].next = index + 1 < slots.count ? Int32(index + 1) : -1
+      slots[index].registrationPrevious = -1
+      slots[index].registrationNext = -1
+      slots[index].registrationIncarnation = 0
     }
     vacantHead = 0
   }
@@ -139,6 +216,62 @@ public struct BlockDeviceControl: ~Copyable {
     return slots[index].health
   }
 
+  /// Visit up to `budget` live registrations in registration order. Nil
+  /// means the supplied cursor does not name the exact live registration it
+  /// was minted for; the caller must restart at `.start` rather than treat
+  /// a structurally changed table as if a stable snapshot had existed. The
+  /// closure receives copied entry evidence and runs at most once per live
+  /// registration in this page. Passing `.end` is a valid empty page.
+  ///
+  /// This is the discovery boundary used by a kernel composition that must
+  /// answer block-device listing without walking fixed empty storage. The
+  /// directory itself remains noncopying and allocation-free: output sizing
+  /// and copying to a user buffer belong to that serialized caller, which
+  /// can bound each page independently.
+  @discardableResult
+  public func enumerateRegistered(
+    from cursor: BlockDeviceControlCursor = .start, budget: UInt32,
+    body: (BlockDeviceControlEntry) -> Void
+  ) -> BlockDeviceControlEnumeration? {
+    var at: Int32
+    if cursor == .start {
+      at = registrationHead
+    } else if cursor == .end {
+      return BlockDeviceControlEnumeration(count: 0, cursor: .end, complete: true)
+    } else {
+      guard cursor.slot >= 0, Int(cursor.slot) < slots.count else { return nil }
+      let index = Int(cursor.slot)
+      guard slots[index].device != 0,
+        slots[index].registrationIncarnation == cursor.incarnation
+      else { return nil }
+      at = cursor.slot
+    }
+
+    var visited: UInt32 = 0
+    while at >= 0, visited < budget {
+      let index = Int(at)
+      guard slots[index].device != 0,
+        let registration = slots[index].registration
+      else { return nil }
+      body(
+        BlockDeviceControlEntry(
+          device: slots[index].device, driver: slots[index].driver,
+          registration: registration, health: slots[index].health))
+      visited += 1
+      at = slots[index].registrationNext
+    }
+    guard at >= 0 else {
+      return BlockDeviceControlEnumeration(count: visited, cursor: .end, complete: true)
+    }
+    let next = Int(at)
+    guard slots[next].device != 0 else { return nil }
+    return BlockDeviceControlEnumeration(
+      count: visited,
+      cursor: BlockDeviceControlCursor(
+        slot: at, incarnation: slots[next].registrationIncarnation),
+      complete: false)
+  }
+
   /// Admit the first registration of a live device. The registration value
   /// has already been strictly decoded; this directory adds exact identity,
   /// uniqueness and fixed-capacity authority.
@@ -163,6 +296,17 @@ public struct BlockDeviceControl: ~Copyable {
     slots[index].healthDriver = 0
     slots[index].next = oldHead
     slots[index].previous = -1
+    slots[index].registrationIncarnation = nextRegistrationIncarnation
+    nextRegistrationIncarnation &+= 1
+    if nextRegistrationIncarnation == 0 { nextRegistrationIncarnation = 1 }
+    slots[index].registrationPrevious = registrationTail
+    slots[index].registrationNext = -1
+    if registrationTail >= 0 {
+      slots[Int(registrationTail)].registrationNext = Int32(index)
+    } else {
+      registrationHead = Int32(index)
+    }
+    registrationTail = Int32(index)
     if oldHead >= 0 { slots[Int(oldHead)].previous = Int32(index) }
     buckets[bucket] = Int32(index)
     count += 1
@@ -285,6 +429,21 @@ public struct BlockDeviceControl: ~Copyable {
     slots[index].health = nil
     slots[index].healthDriver = 0
     slots[index].previous = -1
+    let registrationNext = slots[index].registrationNext
+    let registrationPrevious = slots[index].registrationPrevious
+    if registrationPrevious >= 0 {
+      slots[Int(registrationPrevious)].registrationNext = registrationNext
+    } else {
+      registrationHead = registrationNext
+    }
+    if registrationNext >= 0 {
+      slots[Int(registrationNext)].registrationPrevious = registrationPrevious
+    } else {
+      registrationTail = registrationPrevious
+    }
+    slots[index].registrationPrevious = -1
+    slots[index].registrationNext = -1
+    slots[index].registrationIncarnation = 0
     slots[index].next = vacantHead
     vacantHead = Int32(index)
     count -= 1

@@ -9,9 +9,12 @@ import TarwinIPC
 /// at the next lane. `operationBudget` means the caller's total newly
 /// consumed request-record budget was spent. `endpointFault` carries exact
 /// lane, ring-half and endpoint evidence whose shared-memory cursors can no
-/// longer be interpreted.
+/// longer be interpreted. `removed` is never produced by the fanout itself:
+/// a lifecycle service uses it to report that terminal device removal made
+/// the turn inert before any endpoint memory was touched, distinguishing that
+/// exact state from a successful round-robin visit.
 public enum BlockDriverFanoutStop: Equatable {
-  case turnComplete, laneBudget, operationBudget
+  case turnComplete, laneBudget, operationBudget, removed
   case endpointFault(lane: UInt32, half: BlockDriverRingHalf, fault: BlockDriverRingFault)
 }
 
@@ -36,8 +39,9 @@ public struct BlockDriverFanoutDrain: Equatable {
   public let completionCapacityLanes: UInt32
   /// Lanes whose fixed operation storage was full when the turn reached them.
   /// Slot pressure is ordinary lane-local admission backpressure: valid work
-  /// remains unpublished in the request ring rather than consumed without a
-  /// hardware submission resource. Synchronous lanes never report it.
+  /// is not started on media without a hardware submission resource. An
+  /// asynchronous lane may hold exactly one consumed ring-head copy in fixed
+  /// handoff state; synchronous lanes never report this evidence.
   public let slotCapacityLanes: UInt32
   public let pendingCompletionLanes: UInt32
   public let notifyRequestPeer: Bool
@@ -98,6 +102,12 @@ public struct BlockDriverRingSet: ~Copyable {
   /// The one driver-instance epoch served by every lane. Replacement uses a
   /// fresh epoch and fresh pinned pairs rather than mutating this attachment.
   public let epoch: UInt64
+  /// The registered per-hardware-queue admission depth this driver instance
+  /// declared. Synchronous lanes do not use it as slot storage — their media
+  /// boundary completes before the next request is consumed — but it remains
+  /// immutable registered geometry so replacement cannot silently narrow or
+  /// widen the control-plane shape beneath the scheduler.
+  public let queueDepth: UInt32
   private let pairs: UnsafeMutableBufferPointer<BlockDriverRingPair>
   private var nextLane: UInt32 = 0
   /// Exact number of lanes retaining terminal completion evidence. The count
@@ -126,16 +136,17 @@ public struct BlockDriverRingSet: ~Copyable {
   }
 
   /// Construct the fanout owner over pinned, initialized pairs in exact
-  /// hardware-queue order. Nil when the shape is empty, the epoch is zero,
-  /// the pair count does not equal `queueCount`, a pair's queue is not its
-  /// position, or lanes disagree about the driver epoch. The pairs remain
-  /// owned by the caller; this value is their serialized fanout cursor owner,
-  /// not a second owner of ring memory.
+  /// hardware-queue order. Nil when the shape is empty, the epoch or declared
+  /// per-queue depth is zero, the pair count does not equal `queueCount`, a
+  /// pair's queue is not its position, or lanes disagree about the driver
+  /// epoch. The pairs remain owned by the caller; this value is their
+  /// serialized fanout cursor owner, not a second owner of ring memory.
   public init?(
-    queueCount: UInt32, epoch: UInt64,
+    queueCount: UInt32, queueDepth: UInt32, epoch: UInt64,
     pairs: UnsafeMutableBufferPointer<BlockDriverRingPair>
   ) {
-    guard queueCount != 0, epoch != 0, UInt64(queueCount) == UInt64(pairs.count)
+    guard queueCount != 0, queueDepth != 0, epoch != 0,
+      UInt64(queueCount) == UInt64(pairs.count)
     else { return nil }
     var retained: UInt32 = 0
     for index in pairs.indices {
@@ -145,6 +156,7 @@ public struct BlockDriverRingSet: ~Copyable {
     }
     self.queueCount = queueCount
     self.epoch = epoch
+    self.queueDepth = queueDepth
     unsafe self.pairs = pairs
     retainedCompletionCount = retained
   }
@@ -153,12 +165,14 @@ public struct BlockDriverRingSet: ~Copyable {
   /// queue shape. This is the production spelling: the driver does not
   /// transcribe `queueCount` into a second value that can disagree with the
   /// registration it published. Pair position and epoch validation remain the
-  /// same as `init(queueCount:epoch:pairs:)`.
+  /// same as `init(queueCount:queueDepth:epoch:pairs:)`.
   public init?(
     registration: BlockDeviceRegistration, epoch: UInt64,
     pairs: UnsafeMutableBufferPointer<BlockDriverRingPair>
   ) {
-    self.init(queueCount: registration.queueCount, epoch: epoch, pairs: pairs)
+    self.init(
+      queueCount: registration.queueCount, queueDepth: registration.queueDepth,
+      epoch: epoch, pairs: pairs)
   }
 
   /// Whether any lane retains terminal completion evidence not yet on its
@@ -187,13 +201,73 @@ public struct BlockDriverRingSet: ~Copyable {
     unsafe pairs[Int(lane)].drain(budget: budget, serve: serve)
   }
 
+  /// Perform one bounded round-robin completion-only turn. This is the
+  /// recovery and backpressure counterpart of `drain`: no request ring is
+  /// consumed and no media work starts, but every visited lane retries the
+  /// one terminal completion it may be retaining behind kernel completion
+  /// capacity. The same persistent lane cursor is used, so completion-only
+  /// recovery cannot make one full lane the permanent head of the fanout and
+  /// the next media-service turn resumes where this turn stopped.
+  ///
+  /// At most `laneBudget` lanes are visited. The result preserves exact wire
+  /// and endpoint evidence in the canonical fanout accounting: transferred
+  /// completion records, lanes still full, peer-notification obligation and
+  /// the first lane whose completion endpoint is terminally corrupt.
+  @discardableResult
+  public mutating func drainCompletions(laneBudget: UInt32) -> BlockDriverFanoutDrain {
+    var completions: UInt32 = 0
+    var lanesVisited: UInt32 = 0
+    var completionCapacityLanes: UInt32 = 0
+    var notifyCompletionPeer = false
+    var lane = nextLane
+
+    while lanesVisited < laneBudget, lanesVisited < queueCount {
+      let hadPendingCompletion = unsafe pairs[Int(lane)].hasPendingCompletion
+      let laneDrain = unsafe pairs[Int(lane)].publishPendingCompletion()
+      if hadPendingCompletion != laneDrain.hasPendingCompletion {
+        if laneDrain.hasPendingCompletion {
+          retainedCompletionCount += 1
+        } else {
+          retainedCompletionCount -= 1
+        }
+      }
+      lanesVisited += 1
+      completions += laneDrain.completions
+      notifyCompletionPeer = notifyCompletionPeer || laneDrain.notifyCompletionPeer
+      if laneDrain.stop == .completionCapacity { completionCapacityLanes += 1 }
+      if case .endpointFault(let half, let fault) = laneDrain.stop {
+        nextLane = lane + 1 == queueCount ? 0 : lane + 1
+        return BlockDriverFanoutDrain(
+          completions: completions, lanesVisited: lanesVisited,
+          completionCapacityLanes: completionCapacityLanes,
+          pendingCompletionLanes: retainedCompletionCount,
+          notifyCompletionPeer: notifyCompletionPeer,
+          stop: .endpointFault(lane: lane, half: half, fault: fault))
+      }
+      lane = lane + 1 == queueCount ? 0 : lane + 1
+    }
+    nextLane = lane
+
+    let stop: BlockDriverFanoutStop =
+      lanesVisited >= laneBudget && laneBudget < queueCount ? .laneBudget : .turnComplete
+    return BlockDriverFanoutDrain(
+      completions: completions, lanesVisited: lanesVisited,
+      completionCapacityLanes: completionCapacityLanes,
+      pendingCompletionLanes: retainedCompletionCount,
+      notifyCompletionPeer: notifyCompletionPeer,
+      stop: stop)
+  }
+
   /// Perform one bounded round-robin media service turn. The next call resumes
   /// after the last visited lane, so a continually busy lane cannot become the
   /// permanent head of the fanout. New-request budgets count consumed request
   /// records, including malformed records that are consumed without media
   /// service. Completion retry for a previously served operation is fixed
   /// exactly-once evidence and is always attempted before new media work on
-  /// its lane when that lane's new-request budget is nonzero.
+  /// its lane when that lane's new-request budget is nonzero. When recovery
+  /// must make completion progress without admitting any media work, use
+  /// `drainCompletions` rather than a zero operation budget here: zero is a
+  /// hard admission boundary and consumes no ring state at all.
   @discardableResult
   public mutating func drain(
     laneBudget: UInt32, perLaneBudget: UInt32, operationBudget: UInt32,
