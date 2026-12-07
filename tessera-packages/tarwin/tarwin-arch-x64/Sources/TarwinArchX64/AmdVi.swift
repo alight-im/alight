@@ -2,9 +2,9 @@
 /// §18.2). These types are the x64 architecture package's exact AMD IOMMU
 /// surface: feature interpretation, register images, device-table entries,
 /// host I/O page-table entries, interrupt-remapping entries, command-ring
-/// descriptors and event records. Unit discovery, memory ownership, command
-/// execution, domain lifetime, PASID policy and device-group recovery remain
-/// device-composition work.
+/// descriptors, event records and enhanced peripheral page-request records.
+/// Unit discovery, memory ownership, command execution, domain lifetime,
+/// PASID policy and device-group recovery remain device-composition work.
 ///
 /// AMD's disabled or invalid device-table state forwards transactions
 /// untranslated. Tarwin therefore uses the encodings here only as part of a
@@ -24,6 +24,7 @@ public enum X64AmdViRegister {
   public static let control: UInt32 = 0x18
   public static let features: UInt32 = 0x30
   public static let pageRequestLogBase: UInt32 = 0x38
+  public static let extendedFeatures2: UInt32 = 0x01a0
 
   public static let commandHead: UInt32 = 0x2000
   public static let commandTail: UInt32 = 0x2008
@@ -93,7 +94,10 @@ public struct X64AmdViFeatures: Equatable, Sendable {
   /// The number of meaningful PASID bits, zero when PASID translation is not
   /// usable for Tarwin's shared-addressing contract.
   public let pasidBits: UInt8
-  /// Whether the PASID table may have a second level.
+  /// Whether GLX evidence permits at least one intermediate PASID-table
+  /// level. This is a convenience summary only; `guestTableLevels` is the
+  /// exact architectural shape and distinguishes two-level from three-level
+  /// evidence.
   public let twoLevelPASIDTables: Bool
   /// Host I/O page-table depth encoding; value three is architectural
   /// reserved evidence and makes the whole feature image invalid.
@@ -127,7 +131,13 @@ public struct X64AmdViFeatures: Equatable, Sendable {
     twoLevelPASIDTables = guestTableLevels != 0
     let shared = pasidTranslation && pasidZeroRouting && guestIOTranslationSupport
       && guestTranslationSize <= 1
-    pasidBits = shared ? UInt8((rawValue >> 32) & 31) + 1 : 0
+    let pasidWidth = UInt8((rawValue >> 32) & 31) + 1
+    // PASID is architecturally twenty bits. A unit usable for Tarwin's
+    // shared-addressing contract cannot meaningfully enumerate a wider
+    // format; accepting it would let composition compare wire PASIDs against
+    // a width no AMD-Vi record can carry.
+    guard !shared || pasidWidth <= 20 else { return nil }
+    pasidBits = shared ? pasidWidth : 0
   }
 
   /// Whether the unit can serve Tarwin's enhanced nonzero-PASID page-request
@@ -137,6 +147,33 @@ public struct X64AmdViFeatures: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public var usableEnhancedPageRequests: Bool {
     pageRequests && pasidBits != 0 && enhancedPageRequests
+  }
+
+  /// Whether this unit's evidence admits one shared-addressing geometry.
+  /// PASID translation, PASID-zero routing and guest I/O protection are
+  /// already folded into `pasidBits`; this additionally requires the requested
+  /// width, enough GLX table levels and architectural evidence for the
+  /// selected processor-format depth. A unit reporting five-level input can
+  /// select either depth; four-level-only evidence cannot select five. The
+  /// caller still must prove that the process root being installed actually
+  /// has the selected depth and remains pinned for the context lifetime.
+  @_semantics("tarwin.context.any")
+  public func admitsSharedAddressing(
+    requiredPASIDBits: UInt8,
+    pasidTableLevels: UInt8,
+    guestPagingDepth: X64AmdViGuestPagingDepth
+  ) -> Bool {
+    guard pasidBits != 0, requiredPASIDBits >= 1, requiredPASIDBits <= pasidBits,
+      let minimumLevels = X64AmdViPasidSlots.minimumTableLevels(pasidBits: requiredPASIDBits),
+      pasidTableLevels >= minimumLevels,
+      pasidTableLevels <= guestTableLevels
+    else { return false }
+    switch guestPagingDepth {
+    case .fourLevel:
+      return guestTranslationSize <= 1
+    case .fiveLevel:
+      return guestTranslationSize == 1
+    }
   }
 
   /// Machine-wide intersection of feature evidence. Structural geometry is
@@ -167,43 +204,61 @@ public struct X64AmdViFeatures: Equatable, Sendable {
   }
 }
 
-/// Control-register fields Tarwin programs. Unrelated firmware fields are
-/// preserved by read-merge-write in composition; the constants here are the
-/// ownership-significant architectural bits.
-public enum X64AmdViControl {
-  public static let unitEnable: UInt64 = 1
-  public static let eventLogEnable: UInt64 = 1 << 2
-  public static let commandBufferEnable: UInt64 = 1 << 12
-  public static let pageRequestLogEnable: UInt64 = 1 << 13
-  public static let pageRequestInterruptEnable: UInt64 = 1 << 14
-  public static let pageRequestsEnable: UInt64 = 1 << 15
-  public static let guestTranslationEnable: UInt64 = 1 << 16
-  public static let guestAPICFormatEnable: UInt64 = 1 << 17
-  public static let interruptTableX2APICDestinations: UInt64 = UInt64(1) << 50
-  public static let timeoutMask: UInt64 = 7 << 5
-  /// Architectural timeout encoding for a one-second device invalidation
-  /// answer budget in the composition using this package.
-  public static let timeoutOneSecond: UInt64 = 4 << 5
+/// Decoded AMD-Vi extended-feature-register-two evidence. EFR2 is a separate
+/// architectural register from EFR; in particular it carries whether interrupt
+/// remapping tables may use the 2,048-entry form. Other EFR2 capabilities are
+/// deliberately not collapsed into Boolean ownership here because this package
+/// does not yet implement their machine objects. Reserved encodings of the
+/// interrupt-table scale field are malformed machine evidence.
+public struct X64AmdViExtendedFeatures2: Equatable, Sendable {
+  public let rawValue: UInt64
+  /// Architectural maximum interrupt-table entries admitted by this unit.
+  public let interruptTableEntries: UInt32
+  /// Largest valid architectural interrupt-table length field.
+  public let maximumInterruptTableIndexBits: UInt8
 
-  /// Dynamic state firmware may have left enabled. Tarwin never adopts such
-  /// state because it cannot prove ownership of the memory it names.
-  public static let firmwareDynamicState: UInt64 = unitEnable | eventLogEnable
-    | commandBufferEnable | pageRequestLogEnable | pageRequestInterruptEnable
-    | pageRequestsEnable | guestTranslationEnable
+  @_semantics("tarwin.context.any")
+  public init?(rawValue: UInt64) {
+    guard rawValue != .max else { return nil }
+    switch (rawValue >> 8) & 3 {
+    case 0:
+      interruptTableEntries = 512
+      maximumInterruptTableIndexBits = 9
+    case 1:
+      interruptTableEntries = 2048
+      maximumInterruptTableIndexBits = 11
+    default:
+      return nil
+    }
+    self.rawValue = rawValue
+  }
 
-  /// Both controls required for x2APIC-capable 128-bit interrupt entries.
-  public static let wideInterruptEntries: UInt64 = guestAPICFormatEnable
-    | interruptTableX2APICDestinations
-}
+  /// Machine-wide interrupt-table scale intersection. This is deliberately
+  /// not a whole-EFR2 bitwise intersection: other EFR2 fields are multi-bit
+  /// capabilities this architecture does not yet own, while the table scale
+  /// lattice is exactly legacy-or-2K and narrows to the smaller geometry.
+  @_semantics("tarwin.context.any")
+  public func maximumInterruptTableIndexBitsIntersected(
+    with other: Self
+  ) -> UInt8 {
+    min(maximumInterruptTableIndexBits, other.maximumInterruptTableIndexBits)
+  }
 
-/// Status-register bits consumed by exact command and event completion.
-public enum X64AmdViStatus {
-  public static let eventLogOverflow: UInt64 = 1
-  public static let eventLogRunning: UInt64 = 1 << 3
-  public static let commandBufferRunning: UInt64 = 1 << 4
-  public static let pageRequestOverflow: UInt64 = 1 << 5
-  public static let pageRequestInterruptStatus: UInt64 = 1 << 6
-  public static let pageRequestsRunning: UInt64 = 1 << 7
+  /// Whether this feature evidence and one exact control mode admit a table
+  /// length field. Reserved control mode values are never admissible. Legacy
+  /// length fields remain legal in 2K mode, while length fields above nine
+  /// require both EFR2 2K evidence and the control mode that makes the
+  /// message address/data geometry architectural.
+  @_semantics("tarwin.context.any")
+  public func admitsInterruptTableLength(
+    indexBits: UInt8,
+    control: X64AmdViControl
+  ) -> Bool {
+    let mode = control.interruptTableModeField
+    guard mode <= 1, indexBits <= maximumInterruptTableIndexBits else { return false }
+    if indexBits <= 9 { return mode == 0 || maximumInterruptTableIndexBits == 11 }
+    return mode == 1 && maximumInterruptTableIndexBits == 11
+  }
 }
 
 /// A validated AMD-Vi ring-base register image. AMD-Vi ring lengths are
@@ -253,6 +308,7 @@ public enum X64AmdViCommandKind: UInt8, Equatable, Sendable {
   case invalidateIOMMUPages = 3
   case invalidateDeviceCache = 4
   case invalidateInterruptTable = 5
+  case completePageRequest = 7
   case invalidateIOMMUAll = 8
 }
 
@@ -280,14 +336,19 @@ public struct X64AmdViCommand: Equatable, Sendable {
   public static let everythingAddress: UInt64 = 0x7fff_ffff_ffff_f000
 
   /// Completion wait. The hardware stores `value` at `address` after every
-  /// earlier command is complete. The architecture type validates only that
-  /// the target is a naturally aligned kernel-pinned structure address shape.
+  /// earlier command is complete. The target is an eight-byte physical store,
+  /// not a page-table base: it must be naturally aligned and its complete
+  /// eight-byte range must fit the architectural 52-bit command field. The
+  /// optional interrupt flag is architectural command evidence; whether the
+  /// unit may raise it remains controlled by control-register bit 4.
   @_semantics("tarwin.context.any")
-  public static func completionWait(store value: UInt64, at address: UInt64) -> Self? {
-    guard address != 0, address & 7 == 0,
-      x64AmdViStructureAddressValid(address & ~UInt64(4095), bytes: 4096)
+  public static func completionWait(
+    store value: UInt64, at address: UInt64, interrupt: Bool = false
+  ) -> Self? {
+    let limit = (UInt64(1) << 52) - 1
+    guard address != 0, address & 7 == 0, address <= limit, 7 <= limit - address
     else { return nil }
-    return Self(low: 1 << 60 | address | 1, high: value)
+    return Self(low: (UInt64(1) << 60) | address | 1 | (interrupt ? 2 : 0), high: value)
   }
 
   /// Invalidate one device-table entry.
@@ -396,6 +457,7 @@ public enum X64AmdViEventCode: UInt8, Equatable, Sendable {
   case translationFault = 2
   case deviceCacheInvalidationTimeout = 7
   case invalidDeviceRequest = 8
+  case invalidPageRequest = 9
 }
 
 /// One decoded AMD-Vi event record. `rawFirst` and `rawAddress` are retained
@@ -543,32 +605,132 @@ public struct X64AmdViHostDeviceBinding: Equatable, Sendable {
   }
 }
 
-/// Device-table words for a shared-addressing binding. In this form the
-/// device table has no host translation root of its own: requests carry PASIDs
-/// into processor-format context tables, while requests without a PASID are
-/// routed to PASID zero. The context-table pointer is split architecturally
-/// across both qwords; the serializer keeps those fragments together so a
-/// composition cannot update half of one machine pointer.
+/// One complete 256-bit host-translated AMD-Vi device-table entry. Word two
+/// is interrupt ownership rather than an optional neighbor object: a device
+/// binding that omits it is only half of the machine entry. Word three is
+/// reserved zero in Tarwin's supported non-confidential-computing form, so
+/// unknown state there is integrity evidence rather than carry-through data.
+public struct X64AmdViHostDeviceTableEntry: Equatable, Sendable {
+  public let word0: UInt64
+  public let word1: UInt64
+  public let word2: UInt64
+  public let word3: UInt64
+
+  /// The fail-closed cold entry: translation valid with no root or device
+  /// permission, domain control vacant, interrupt requests blocked and every
+  /// reserved high word zero.
+  public static let blocked = Self(
+    word0: X64AmdViHostDeviceBinding.blockedTranslation,
+    word1: 0,
+    word2: X64AmdViInterruptControl.blocked,
+    word3: 0)
+
+  @_semantics("tarwin.context.any")
+  private init(word0: UInt64, word1: UInt64, word2: UInt64, word3: UInt64) {
+    self.word0 = word0
+    self.word1 = word1
+    self.word2 = word2
+    self.word3 = word3
+  }
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    binding: X64AmdViHostDeviceBinding,
+    interruptControl: UInt64,
+    maximumInterruptIndexBits: UInt8 = 9
+  ) {
+    guard interruptControl == X64AmdViInterruptControl.blocked
+      || X64AmdViInterruptControl.decodeTableBinding(
+        interruptControl, maximumIndexBits: maximumInterruptIndexBits) != nil
+    else { return nil }
+    word0 = binding.translation
+    word1 = binding.control
+    word2 = interruptControl
+    word3 = 0
+  }
+
+  /// Decode only the exact complete host-entry shape this architecture
+  /// writes. Unknown high-word state, malformed interrupt ownership or any
+  /// inconsistent host translation fragment is integrity evidence, never an
+  /// ownership binding whose extra bits can be ignored.
+  @_semantics("tarwin.context.any")
+  public init?(
+    word0: UInt64,
+    word1: UInt64,
+    word2: UInt64,
+    word3: UInt64,
+    maximumInterruptIndexBits: UInt8 = 9
+  ) {
+    guard word3 == 0 else { return nil }
+    if word0 == Self.blocked.word0, word1 == 0, word2 == X64AmdViInterruptControl.blocked {
+      self = .blocked
+      return
+    }
+    let root = word0 & X64AmdViHostPageTableEntry.addressMask
+    guard let binding = X64AmdViHostDeviceBinding(
+      domain: UInt16(truncatingIfNeeded: word1),
+      root: root,
+      addressTranslationCache: word1 & (UInt64(1) << 32) != 0),
+      binding.translation == word0,
+      binding.control == word1,
+      let entry = Self(
+        binding: binding,
+        interruptControl: word2,
+        maximumInterruptIndexBits: maximumInterruptIndexBits)
+    else { return nil }
+    self = entry
+  }
+}
+
+/// The processor-format paging depth an AMD-Vi shared-addressing device
+/// table entry selects for every PASID context. AMD encodes the four-level
+/// form as zero and the five-level form as one in bits 54...55 of device-table
+/// word two. The encoding is carried separately from the PASID-table pointer
+/// because word two also carries interrupt-remapping ownership.
+public enum X64AmdViGuestPagingDepth: UInt64, Equatable, Sendable {
+  case fourLevel = 0
+  case fiveLevel = 1
+
+  @_semantics("tarwin.context.any")
+  public var deviceTableBits: UInt64 { rawValue << 54 }
+}
+
+/// Device-table words zero and one for a shared-addressing binding. In this
+/// form the device table has no host translation root of its own: requests
+/// carry PASIDs into processor-format context tables, while requests without
+/// a PASID are routed to PASID zero. The context-table pointer is split
+/// architecturally across both qwords; the serializer keeps those fragments
+/// together so a composition cannot update half of one machine pointer.
 public struct X64AmdViSharedDeviceBinding: Equatable, Sendable {
   /// Device-table word zero.
   public let translation: UInt64
   /// Device-table word one.
   public let control: UInt64
+  /// The architectural GLX value: zero is one table level, one is two and
+  /// two is three. Three is reserved machine evidence and is refused.
+  public let pasidTableLevels: UInt8
+  /// Processor-format paging depth applied to every selected PASID context.
+  public let guestPagingDepth: X64AmdViGuestPagingDepth
 
-  /// `contexts` is the first-level PASID context-table root. It must be one
-  /// pinned zero-filled page. `twoLevels` selects the architectural two-level
-  /// context-table form used for PASIDs above the first-level width. The
-  /// serializer does not decide PASID width or page-request policy; it only
-  /// preserves the exact machine encoding of facts composition proved.
+  /// `contexts` is the root PASID context-table page. It must be one pinned
+  /// zero-filled page. `pasidTableLevels` is the architectural GLX value, so
+  /// zero means the root directly holds context entries and each additional
+  /// level adds one nine-bit table level. The serializer does not decide
+  /// PASID width or page-request policy; it only preserves the exact machine
+  /// encoding of facts composition proved.
   @_semantics("tarwin.context.any")
   public init?(
     domain: UInt16,
     contextTableRoot contexts: UInt64,
     addressTranslationCache: Bool,
-    twoLevels: Bool
+    pasidTableLevels: UInt8,
+    guestPagingDepth: X64AmdViGuestPagingDepth
   ) {
-    guard domain != 0, x64AmdViStructureAddressValid(contexts, bytes: 4096)
+    guard domain != 0, pasidTableLevels <= 2,
+      x64AmdViStructureAddressValid(contexts, bytes: 4096)
     else { return nil }
+    self.pasidTableLevels = pasidTableLevels
+    self.guestPagingDepth = guestPagingDepth
     control = UInt64(domain)
       | (addressTranslationCache ? UInt64(1) << 32 : 0)
       | ((contexts >> 15) & 0xffff) << 16
@@ -576,7 +738,7 @@ public struct X64AmdViSharedDeviceBinding: Equatable, Sendable {
     translation = X64AmdViHostDeviceBinding.blockedTranslation
       | X64AmdViHostPageTableEntry.read | X64AmdViHostPageTableEntry.write
       | 1 << 55 | 1 << 54 | 1 << 52
-      | (twoLevels ? UInt64(1) << 56 : 0)
+      | UInt64(pasidTableLevels) << 56
       | ((contexts >> 12) & 7) << 58
   }
 
@@ -591,8 +753,96 @@ public struct X64AmdViSharedDeviceBinding: Equatable, Sendable {
     return low << 12 | middle << 15 | high << 31
   }
 
+  /// Device-table word two for one interrupt-control shape. The word is not
+  /// formed by bit-or at the call site: this validates that the interrupt
+  /// control is either Tarwin's blocked cold state or an exact table binding,
+  /// proves it does not already carry paging-depth bits, then places the
+  /// shared-addressing depth in its architectural field.
+  /// `maximumInterruptIndexBits` is intersected machine evidence: pass eleven
+  /// only when EFR2 admits the 2K form and the control image selects its
+  /// message geometry.
   @_semantics("tarwin.context.any")
-  public var usesTwoLevelTables: Bool { translation & (UInt64(1) << 56) != 0 }
+  public func deviceTableWord2(
+    interruptControl: UInt64,
+    maximumInterruptIndexBits: UInt8 = 9
+  ) -> UInt64? {
+    guard interruptControl == X64AmdViInterruptControl.blocked
+      || X64AmdViInterruptControl.decodeTableBinding(
+        interruptControl, maximumIndexBits: maximumInterruptIndexBits) != nil,
+      interruptControl & (UInt64(3) << 54) == 0
+    else { return nil }
+    return interruptControl | guestPagingDepth.deviceTableBits
+  }
+}
+
+/// One complete 256-bit shared-addressing device-table entry. AMD-Vi device
+/// table entries are four qwords, not two: word zero and word one carry the
+/// split PASID-table root and domain, word two combines interrupt ownership
+/// with processor-format paging depth, and word three is reserved zero in
+/// this Tarwin shape. Keeping the complete object together prevents a
+/// composition from publishing the PASID half while forgetting the paging
+/// depth or accidentally preserving unknown high-word state.
+public struct X64AmdViSharedDeviceTableEntry: Equatable, Sendable {
+  public let word0: UInt64
+  public let word1: UInt64
+  public let word2: UInt64
+  public let word3: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    binding: X64AmdViSharedDeviceBinding,
+    interruptControl: UInt64,
+    maximumInterruptIndexBits: UInt8 = 9
+  ) {
+    guard let word2 = binding.deviceTableWord2(
+      interruptControl: interruptControl, maximumInterruptIndexBits: maximumInterruptIndexBits)
+    else { return nil }
+    word0 = binding.translation
+    word1 = binding.control
+    self.word2 = word2
+    word3 = 0
+  }
+
+  /// Decode only the exact complete-entry shape this architecture writes.
+  /// Unknown word-three state, reserved GLX or guest-depth encodings and
+  /// malformed interrupt ownership are integrity evidence, not a binding.
+  @_semantics("tarwin.context.any")
+  public init?(
+    word0: UInt64,
+    word1: UInt64,
+    word2: UInt64,
+    word3: UInt64,
+    maximumInterruptIndexBits: UInt8 = 9
+  ) {
+    guard word3 == 0 else { return nil }
+    let low = (word0 >> 58) & 7
+    let middle = (word1 >> 16) & 0xffff
+    let high = (word1 >> 43) & 0x1f_ffff
+    let contextRoot = low << 12 | middle << 15 | high << 31
+    let levels = UInt8((word0 >> 56) & 3)
+    let depthBits = (word2 >> 54) & 3
+    let depth: X64AmdViGuestPagingDepth
+    switch depthBits {
+    case 0: depth = .fourLevel
+    case 1: depth = .fiveLevel
+    default: return nil
+    }
+    guard let binding = X64AmdViSharedDeviceBinding(
+      domain: UInt16(truncatingIfNeeded: word1),
+      contextTableRoot: contextRoot,
+      addressTranslationCache: word1 & (UInt64(1) << 32) != 0,
+      pasidTableLevels: levels,
+      guestPagingDepth: depth),
+      binding.translation == word0,
+      binding.control == word1,
+      let entry = Self(
+        binding: binding,
+        interruptControl: word2 & ~(UInt64(3) << 54),
+        maximumInterruptIndexBits: maximumInterruptIndexBits),
+      entry.word2 == word2
+    else { return nil }
+    self = entry
+  }
 }
 
 /// Decode the exact shared binding shape written by
@@ -605,11 +855,13 @@ public func x64AmdViSharedDeviceBindingMatches(
   domain: UInt16,
   contextTableRoot: UInt64,
   addressTranslationCache: Bool,
-  twoLevels: Bool
+  pasidTableLevels: UInt8,
+  guestPagingDepth: X64AmdViGuestPagingDepth
 ) -> Bool {
   guard let expected = X64AmdViSharedDeviceBinding(
     domain: domain, contextTableRoot: contextTableRoot,
-    addressTranslationCache: addressTranslationCache, twoLevels: twoLevels)
+    addressTranslationCache: addressTranslationCache,
+    pasidTableLevels: pasidTableLevels, guestPagingDepth: guestPagingDepth)
   else { return false }
   return translation == expected.translation && control == expected.control
 }
@@ -660,24 +912,36 @@ public enum X64AmdViInterruptControl {
   public static let blocked: UInt64 = 1
 
   /// Encode the interrupt-table binding of one device. `indexBits` is the
-  /// architectural table-size field; 2^indexBits entries exist, at most 512
-  /// because message-data bits 8...10 are the architectural interrupt-kind
-  /// field rather than additional position bits.
+  /// architectural table-size field; 2^indexBits entries exist. Legacy units
+  /// admit at most field value nine (512 entries). Units whose EFR2 evidence
+  /// selects the 2K form and whose control image selects that mode may pass
+  /// eleven; reserved intermediate machine evidence is never widened by this
+  /// serializer.
   @_semantics("tarwin.context.any")
-  public static func tableBinding(table: UInt64, indexBits: UInt8) -> UInt64? {
-    guard indexBits <= 9,
+  public static func tableBinding(
+    table: UInt64,
+    indexBits: UInt8,
+    maximumIndexBits: UInt8 = 9
+  ) -> UInt64? {
+    guard maximumIndexBits == 9 || maximumIndexBits == 11,
+      indexBits <= maximumIndexBits,
       x64AmdViStructureAddressValid(table, bytes: UInt64(16) << indexBits)
     else { return nil }
     return 1 | UInt64(indexBits) << 1 | table | 2 << 60
   }
 
-  /// Decode the exact table-binding shape. Any extra bit is malformed
-  /// evidence because it may alter delivery semantics.
+  /// Decode the exact table-binding shape admitted by one machine geometry.
+  /// Any extra bit is malformed evidence because it may alter delivery
+  /// semantics; omitting EFR2's 2K evidence keeps the legacy 512-entry cap.
   @_semantics("tarwin.context.any")
-  public static func decodeTableBinding(_ raw: UInt64) -> (table: UInt64, indexBits: UInt8)? {
+  public static func decodeTableBinding(
+    _ raw: UInt64,
+    maximumIndexBits: UInt8 = 9
+  ) -> (table: UInt64, indexBits: UInt8)? {
     let indexBits = UInt8((raw >> 1) & 0xf)
     let table = raw & X64AmdViHostPageTableEntry.addressMask
-    guard let expected = tableBinding(table: table, indexBits: indexBits), expected == raw
+    guard let expected = tableBinding(
+      table: table, indexBits: indexBits, maximumIndexBits: maximumIndexBits), expected == raw
     else { return nil }
     return (table, indexBits)
   }
@@ -723,9 +987,21 @@ public struct X64AmdViInterruptMessage: Equatable, Sendable {
   public let address: UInt64
   public let data: UInt32
 
+  /// In legacy mode positions use at most the nine low data bits. In the
+  /// architectural 2K mode the message address carries the destination-mode
+  /// bit even though the remapping entry owns the actual destination mode,
+  /// and positions may use eleven data bits. `largeTableMode` must therefore
+  /// come from intersected EFR2 plus control evidence, not merely from the
+  /// size of one table allocation.
   @_semantics("tarwin.context.any")
-  public init?(index: UInt32, messageCount: UInt32 = 1, tableEntries: UInt32) {
-    guard tableEntries != 0, tableEntries <= 512,
+  public init?(
+    index: UInt32,
+    messageCount: UInt32 = 1,
+    tableEntries: UInt32,
+    largeTableMode: Bool = false
+  ) {
+    let maximumEntries = largeTableMode ? UInt32(2048) : UInt32(512)
+    guard tableEntries != 0, tableEntries <= maximumEntries,
       tableEntries & (tableEntries - 1) == 0,
       messageCount != 0, messageCount <= 32,
       messageCount & (messageCount - 1) == 0,
@@ -733,7 +1009,7 @@ public struct X64AmdViInterruptMessage: Equatable, Sendable {
       index & (messageCount - 1) == 0,
       messageCount <= tableEntries - index
     else { return nil }
-    address = 0xfee0_0000
+    address = largeTableMode ? 0xfee0_0004 : 0xfee0_0000
     data = index
   }
 }
@@ -742,7 +1018,8 @@ public struct X64AmdViInterruptMessage: Equatable, Sendable {
 /// Production replacement of a live entry must use a single architectural
 /// sixteen-byte atomic store; this helper is for initially vacant table
 /// memory or for composition code whose memory primitive performs that exact
-/// store externally.
+/// store externally. `maximumEntries` is machine evidence, not allocation
+/// size: pass 2,048 only for intersected EFR2/control 2K geometry.
 // Invariant: Guards prove `index < capacity`, a non-nil base and sixteen
 // bytes at `index * 16`; both aligned little-endian words are stored inside
 // them. Ownership and atomicity of a live replacement remain the caller's
@@ -752,9 +1029,12 @@ public func x64WriteAmdViInterruptEntry(
   into table: UnsafeMutableRawBufferPointer,
   target: X64AmdViInterruptTarget,
   index: UInt32,
-  capacity: UInt32
+  capacity: UInt32,
+  maximumEntries: UInt32 = 512
 ) -> Bool {
-  guard index < capacity, capacity != 0, capacity <= 512, let base = table.baseAddress
+  guard maximumEntries == 512 || maximumEntries == 2048,
+    index < capacity, capacity != 0, capacity <= maximumEntries,
+    let base = table.baseAddress
   else { return false }
   let byteOffset = UInt64(index) * 16
   guard byteOffset <= UInt64(Int.max), table.count >= Int(byteOffset) + 16 else { return false }

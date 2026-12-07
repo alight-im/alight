@@ -211,4 +211,19 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/memory-type-probe.elf" | grep -E ' T probe_main$' >/dev/null
 llvm-nm "$out/memory-type-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
 
+# The context-switch probe is the production machine-context switch in pure
+# entry assembly: no Swift objects, so the measurement proves the whole
+# privileged switch path from its composition annotations alone.
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
+  "$here/ContextSwitchProbe/Boot.S" -o "$out/cswitch-Boot.o"
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
+  "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/cswitch-Entry.o"
+x64_swiftq_compile ld.lld -T "$here/ContextSwitchProbe/probe.ld" \
+  "$out/cswitch-Boot.o" "$out/cswitch-Entry.o" -o "$out/context-switch-probe.elf"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/cswitch.annotations"
+cat "$here/ContextSwitchProbe/stack-depth.annotations" >>"$out/cswitch.annotations"
+"$tool" "$out/context-switch-probe.elf" --annotations "$out/cswitch.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/context-switch-probe.elf" | grep -E ' T tarwin_x64_context_switch$' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

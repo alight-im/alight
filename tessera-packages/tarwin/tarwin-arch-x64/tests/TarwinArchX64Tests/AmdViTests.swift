@@ -25,6 +25,8 @@ import Testing
   #expect(X64AmdViFeatures(rawValue: .max) == nil)
   #expect(X64AmdViFeatures(rawValue: raw & ~(UInt64(1) << 6)) == nil)
   #expect(X64AmdViFeatures(rawValue: raw | 3 << 10) == nil)
+  let overwidePASID = (raw & ~(UInt64(31) << 32)) | (UInt64(20) << 32)
+  #expect(X64AmdViFeatures(rawValue: overwidePASID) == nil)
 }
 
 @Test func amdViFeatureIntersectionNarrowsWidthWithoutInventingShape() {
@@ -47,6 +49,39 @@ import Testing
     return
   }
   #expect(wide.intersected(with: altered) == nil)
+}
+
+@Test func amdViExtendedFeatures2DecodeInterruptTableScaleExactly() {
+  guard let legacy = X64AmdViExtendedFeatures2(rawValue: 0) else {
+    Issue.record("legacy EFR2 evidence was rejected")
+    return
+  }
+  #expect(legacy.interruptTableEntries == 512)
+  #expect(legacy.maximumInterruptTableIndexBits == 9)
+
+  guard let large = X64AmdViExtendedFeatures2(rawValue: UInt64(1) << 8) else {
+    Issue.record("2K EFR2 evidence was rejected")
+    return
+  }
+  #expect(large.interruptTableEntries == 2048)
+  #expect(large.maximumInterruptTableIndexBits == 11)
+
+  let legacyMode = X64AmdViControl(rawValue: 0)
+  let largeMode = X64AmdViControl(rawValue: X64AmdViControl.interruptTables2KMode)
+  let reservedMode = X64AmdViControl(rawValue: UInt64(2) << 43)
+  #expect(legacy.admitsInterruptTableLength(indexBits: 9, control: legacyMode))
+  #expect(!legacy.admitsInterruptTableLength(indexBits: 9, control: largeMode))
+  #expect(!legacy.admitsInterruptTableLength(indexBits: 8, control: reservedMode))
+  #expect(!large.admitsInterruptTableLength(indexBits: 11, control: legacyMode))
+  #expect(large.admitsInterruptTableLength(indexBits: 11, control: largeMode))
+  #expect(large.admitsInterruptTableLength(indexBits: 9, control: largeMode))
+  #expect(legacy.maximumInterruptTableIndexBitsIntersected(with: large) == 9)
+  #expect(large.maximumInterruptTableIndexBitsIntersected(with: large) == 11)
+
+  #expect(X64AmdViExtendedFeatures2(rawValue: UInt64(2) << 8) == nil)
+  #expect(X64AmdViExtendedFeatures2(rawValue: UInt64(3) << 8) == nil)
+  #expect(X64AmdViExtendedFeatures2(rawValue: .max) == nil)
+  #expect(X64AmdViRegister.extendedFeatures2 == 0x01a0)
 }
 
 @Test func amdViRingOffsetsAdvanceWrapAndRejectMalformedImages() {
@@ -97,6 +132,14 @@ import Testing
   #expect(X64AmdViCommand.completionWait(store: 77, at: 0x30_0004) == nil)
   #expect(X64AmdViCommand.completionWait(store: 77, at: 0x30_0001) == nil)
   #expect(X64AmdViCommand.completionWait(store: 77, at: 0) == nil)
+  let finalStore = (UInt64(1) << 52) - 8
+  #expect(X64AmdViCommand.completionWait(store: 77, at: finalStore) != nil)
+  #expect(X64AmdViCommand.completionWait(store: 77, at: finalStore + 8) == nil)
+  guard let interrupting = X64AmdViCommand.completionWait(store: 77, at: 0x30_0000, interrupt: true),
+    let plain = X64AmdViCommand.completionWait(store: 77, at: 0x30_0000)
+  else { return }
+  #expect(interrupting.low & 3 == 3)
+  #expect(plain.low & 3 == 1)
 }
 
 @Test func amdViEventDecodesPASIDDirectionAndInterruptEvidence() {
@@ -170,6 +213,32 @@ import Testing
       addressTranslationCache: false))
   #expect(X64AmdViHostDeviceBinding(domain: 0, root: root, addressTranslationCache: true) == nil)
   #expect(X64AmdViHostDeviceBinding(domain: 7, root: root | 1, addressTranslationCache: true) == nil)
+
+  guard let interrupt = X64AmdViInterruptControl.tableBinding(table: 0xa0_0000, indexBits: 8),
+    let complete = X64AmdViHostDeviceTableEntry(binding: binding, interruptControl: interrupt)
+  else {
+    Issue.record("valid complete host device-table entry was rejected")
+    return
+  }
+  #expect(complete.word0 == binding.translation)
+  #expect(complete.word1 == binding.control)
+  #expect(complete.word2 == interrupt)
+  #expect(complete.word3 == 0)
+  #expect(
+    X64AmdViHostDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1, word2: complete.word2, word3: 0) == complete)
+  #expect(
+    X64AmdViHostDeviceTableEntry(
+      word0: X64AmdViHostDeviceTableEntry.blocked.word0,
+      word1: X64AmdViHostDeviceTableEntry.blocked.word1,
+      word2: X64AmdViHostDeviceTableEntry.blocked.word2,
+      word3: 0) == X64AmdViHostDeviceTableEntry.blocked)
+  #expect(
+    X64AmdViHostDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1, word2: complete.word2, word3: 1) == nil)
+  #expect(
+    X64AmdViHostDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1, word2: complete.word2 | (1 << 5), word3: 0) == nil)
 }
 
 @Test func amdViInterruptControlAndTargetsRejectAmbiguousShapes() {
@@ -186,6 +255,24 @@ import Testing
   #expect(decoded.indexBits == 8)
   #expect(X64AmdViInterruptControl.decodeTableBinding(binding | (1 << 5)) == nil)
   #expect(X64AmdViInterruptControl.tableBinding(table: table, indexBits: 10) == nil)
+  guard let largeBinding = X64AmdViInterruptControl.tableBinding(
+    table: table, indexBits: 11, maximumIndexBits: 11)
+  else {
+    Issue.record("valid 2K interrupt-table binding was rejected")
+    return
+  }
+  guard let largeDecoded = X64AmdViInterruptControl.decodeTableBinding(
+    largeBinding, maximumIndexBits: 11)
+  else {
+    Issue.record("2K interrupt-table binding did not decode")
+    return
+  }
+  #expect(largeDecoded.table == table)
+  #expect(largeDecoded.indexBits == 11)
+  #expect(X64AmdViInterruptControl.decodeTableBinding(largeBinding) == nil)
+  #expect(
+    X64AmdViInterruptControl.tableBinding(
+      table: table, indexBits: 12, maximumIndexBits: 11) == nil)
 
   guard let target = X64AmdViInterruptTarget(vector: 0x40, destination: 0x123_4567) else {
     Issue.record("valid x2APIC interrupt target was rejected")
@@ -206,6 +293,20 @@ import Testing
   #expect(X64AmdViInterruptMessage(index: 4, messageCount: 4, tableEntries: 64) != nil)
   #expect(X64AmdViInterruptMessage(index: 30, messageCount: 4, tableEntries: 32) == nil)
   #expect(X64AmdViInterruptMessage(index: 0, tableEntries: 3) == nil)
+  #expect(X64AmdViInterruptMessage(index: 1024, tableEntries: 2048) == nil)
+  guard let largeMessage = X64AmdViInterruptMessage(
+    index: 1024, tableEntries: 2048, largeTableMode: true)
+  else {
+    Issue.record("valid 2K interrupt position message was rejected")
+    return
+  }
+  #expect(largeMessage.data == 1024)
+  #expect(largeMessage.address & 4 != 0)
+  guard let legacyMessage = X64AmdViInterruptMessage(index: 4, tableEntries: 64) else {
+    Issue.record("valid legacy interrupt position message was rejected")
+    return
+  }
+  #expect(legacyMessage.address & 4 == 0)
 
   guard let target = X64AmdViInterruptTarget(vector: 0x44, destination: 0x0102_0304) else {
     Issue.record("valid target was rejected")
@@ -219,32 +320,114 @@ import Testing
   let high = bytes.baseAddress!.load(fromByteOffset: 40, as: UInt64.self)
   #expect(X64AmdViInterruptTarget(low: low, high: high) == target)
   #expect(!x64WriteAmdViInterruptEntry(into: bytes, target: target, index: 32, capacity: 32))
+  #expect(
+    !x64WriteAmdViInterruptEntry(
+      into: bytes, target: target, index: 32, capacity: 32, maximumEntries: 1024))
+
+  let largeBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 2048 * 16, alignment: 16)
+  defer { largeBytes.deallocate() }
+  largeBytes.initializeMemory(as: UInt8.self, repeating: 0)
+  #expect(
+    x64WriteAmdViInterruptEntry(
+      into: largeBytes, target: target, index: 1024, capacity: 2048, maximumEntries: 2048))
+  #expect(
+    !x64WriteAmdViInterruptEntry(
+      into: largeBytes, target: target, index: 1025, capacity: 2048))
 }
 
-@Test func amdViSharedBindingPreservesSplitContextRootExactly() {
+@Test func amdViSharedBindingPreservesSplitRootAndCompletePagingShape() {
   let root = UInt64(0x000f_ffff_ffff_f000) - 0x1000
   guard let binding = X64AmdViSharedDeviceBinding(
-    domain: 9, contextTableRoot: root, addressTranslationCache: true, twoLevels: true)
+    domain: 9, contextTableRoot: root, addressTranslationCache: true,
+    pasidTableLevels: 2, guestPagingDepth: .fiveLevel)
   else {
     Issue.record("valid shared device binding was rejected")
     return
   }
   #expect(binding.contextTableRoot == root)
-  #expect(binding.usesTwoLevelTables)
+  #expect(binding.pasidTableLevels == 2)
+  #expect(binding.translation & (UInt64(3) << 56) == UInt64(2) << 56)
   #expect(
     x64AmdViSharedDeviceBindingMatches(
       translation: binding.translation, control: binding.control, domain: 9,
-      contextTableRoot: root, addressTranslationCache: true, twoLevels: true))
+      contextTableRoot: root, addressTranslationCache: true,
+      pasidTableLevels: 2, guestPagingDepth: .fiveLevel))
   #expect(
     !x64AmdViSharedDeviceBindingMatches(
       translation: binding.translation, control: binding.control, domain: 9,
-      contextTableRoot: root, addressTranslationCache: true, twoLevels: false))
+      contextTableRoot: root, addressTranslationCache: true,
+      pasidTableLevels: 1, guestPagingDepth: .fiveLevel))
+
+  let blockedWord = binding.deviceTableWord2(interruptControl: X64AmdViInterruptControl.blocked)
+  #expect(blockedWord == X64AmdViInterruptControl.blocked | (UInt64(1) << 54))
+  guard let interruptTable = X64AmdViInterruptControl.tableBinding(table: 0xa0_0000, indexBits: 8),
+    let combined = binding.deviceTableWord2(interruptControl: interruptTable)
+  else {
+    Issue.record("valid interrupt table binding could not carry guest paging depth")
+    return
+  }
+  #expect(combined & interruptTable == interruptTable)
+  #expect(combined & (UInt64(3) << 54) == UInt64(1) << 54)
+  #expect(binding.deviceTableWord2(interruptControl: interruptTable | (UInt64(1) << 54)) == nil)
+  #expect(binding.deviceTableWord2(interruptControl: interruptTable | (UInt64(1) << 5)) == nil)
+  guard let largeInterruptTable = X64AmdViInterruptControl.tableBinding(
+    table: 0xb0_0000, indexBits: 11, maximumIndexBits: 11)
+  else {
+    Issue.record("valid 2K interrupt binding for shared entry was rejected")
+    return
+  }
+  #expect(binding.deviceTableWord2(interruptControl: largeInterruptTable) == nil)
+  #expect(
+    binding.deviceTableWord2(
+      interruptControl: largeInterruptTable, maximumInterruptIndexBits: 11) != nil)
+
+  guard let complete = X64AmdViSharedDeviceTableEntry(
+    binding: binding, interruptControl: interruptTable)
+  else {
+    Issue.record("valid complete shared device-table entry was rejected")
+    return
+  }
+  #expect(complete.word0 == binding.translation)
+  #expect(complete.word1 == binding.control)
+  #expect(complete.word2 == combined)
+  #expect(complete.word3 == 0)
+  #expect(
+    X64AmdViSharedDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1, word2: complete.word2, word3: 0) == complete)
+  #expect(
+    X64AmdViSharedDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1, word2: complete.word2, word3: 1) == nil)
+  #expect(
+    X64AmdViSharedDeviceTableEntry(
+      word0: complete.word0, word1: complete.word1,
+      word2: (complete.word2 & ~(UInt64(3) << 54)) | (UInt64(2) << 54), word3: 0) == nil)
+  guard let largeComplete = X64AmdViSharedDeviceTableEntry(
+    binding: binding, interruptControl: largeInterruptTable, maximumInterruptIndexBits: 11)
+  else {
+    Issue.record("valid 2K complete shared entry was rejected")
+    return
+  }
+  #expect(
+    X64AmdViSharedDeviceTableEntry(
+      word0: largeComplete.word0, word1: largeComplete.word1,
+      word2: largeComplete.word2, word3: 0) == nil)
+  #expect(
+    X64AmdViSharedDeviceTableEntry(
+      word0: largeComplete.word0, word1: largeComplete.word1,
+      word2: largeComplete.word2, word3: 0, maximumInterruptIndexBits: 11) == largeComplete)
+
   #expect(
     X64AmdViSharedDeviceBinding(
-      domain: 0, contextTableRoot: root, addressTranslationCache: false, twoLevels: false) == nil)
+      domain: 0, contextTableRoot: root, addressTranslationCache: false,
+      pasidTableLevels: 0, guestPagingDepth: .fourLevel) == nil)
   #expect(
     X64AmdViSharedDeviceBinding(
-      domain: 9, contextTableRoot: root | 1, addressTranslationCache: false, twoLevels: false) == nil)
+      domain: 9, contextTableRoot: root | 1, addressTranslationCache: false,
+      pasidTableLevels: 0, guestPagingDepth: .fourLevel) == nil)
+  #expect(
+    X64AmdViSharedDeviceBinding(
+      domain: 9, contextTableRoot: root, addressTranslationCache: false,
+      pasidTableLevels: 3, guestPagingDepth: .fourLevel) == nil)
 }
 
 @Test func amdViHostAddressSlotsRoundTripAcrossThreeLevels() {
@@ -269,7 +452,14 @@ import Testing
     return
   }
   #expect(twoLevel.twoLevelPASIDTables)
+  #expect(twoLevel.guestTableLevels == 1)
   #expect(twoLevel.pasidBits == 1)
+
+  guard let threeLevel = X64AmdViFeatures(rawValue: base | UInt64(2) << 14) else {
+    Issue.record("valid three-level PASID-table evidence was rejected")
+    return
+  }
+  #expect(threeLevel.guestTableLevels == 2)
 
   guard let wideGuestInput = X64AmdViFeatures(rawValue: base | UInt64(2) << 12) else {
     Issue.record("valid guest translation-width evidence was rejected")
@@ -279,6 +469,41 @@ import Testing
   #expect(wideGuestInput.pasidBits == 0)
 
   #expect(X64AmdViFeatures(rawValue: base | UInt64(3) << 14) == nil)
+}
+
+@Test func amdViSharedAddressingAdmissionUsesWidthLevelsAndPagingDepthEvidence() {
+  let base = (UInt64(1) << 6) | (1 << 4) | (UInt64(1) << 37) | (UInt64(1) << 48)
+  guard let fourLevelUnit = X64AmdViFeatures(
+    rawValue: base | UInt64(9) << 32 | UInt64(2) << 14)
+  else {
+    Issue.record("valid shared-addressing feature evidence was rejected")
+    return
+  }
+  #expect(
+    fourLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 10, pasidTableLevels: 2, guestPagingDepth: .fourLevel))
+  #expect(
+    !fourLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 10, pasidTableLevels: 0, guestPagingDepth: .fourLevel))
+  #expect(
+    !fourLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 11, pasidTableLevels: 2, guestPagingDepth: .fourLevel))
+  #expect(
+    !fourLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 10, pasidTableLevels: 2, guestPagingDepth: .fiveLevel))
+
+  guard let fiveLevelUnit = X64AmdViFeatures(
+    rawValue: base | UInt64(9) << 32 | UInt64(2) << 14 | UInt64(1) << 12)
+  else {
+    Issue.record("valid five-level shared-addressing evidence was rejected")
+    return
+  }
+  #expect(
+    fiveLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 10, pasidTableLevels: 2, guestPagingDepth: .fiveLevel))
+  #expect(
+    fiveLevelUnit.admitsSharedAddressing(
+      requiredPASIDBits: 10, pasidTableLevels: 2, guestPagingDepth: .fourLevel))
 }
 
 @Test func amdViHostTranslationBuildsWalksAndQuarantinesDetachedFrames() {

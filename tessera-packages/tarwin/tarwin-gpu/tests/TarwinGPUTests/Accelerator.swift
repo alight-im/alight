@@ -472,6 +472,9 @@ final class GpuAcceleratorTests: XCTestCase {
       }
       guard let batch, scheduler.execute(batch) else { return XCTFail("execution rejected") }
       XCTAssertTrue(scheduler.beginQuiesce())
+      XCTAssertFalse(
+        scheduler.finishQuiesce(target: .off, executionStatePreserved: true),
+        "preserved execution state is never live across power removal")
       XCTAssertTrue(scheduler.finishQuiesce(target: .suspended, executionStatePreserved: true))
       XCTAssertEqual(scheduler.state(of: batch), .suspended)
       var events = 0

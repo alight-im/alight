@@ -6,24 +6,27 @@ import TarwinMM
 import TarwinObject
 import XCTest
 
-private let compositionDevice = UInt64(55)
-private let compositionEpoch = UInt64(9)
-private let compositionAdapter = UInt64(31)
-private let compositionAdapterFacts = GpuAdapterFacts(
+let compositionDevice = UInt64(55)
+let compositionEpoch = UInt64(9)
+let compositionAdapter = UInt64(31)
+let compositionAdapterFacts = GpuAdapterFacts(
   adapter: compositionAdapter, device: compositionDevice, slotEpoch: compositionEpoch,
   supportedOperations: GpuOperationClass.compute, capabilities: 0, replacing: false)!
-private let compositionBytes = UInt64(2 * testPageBytes)
-private let readWriteObjectAccess = KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite
+let compositionBytes = UInt64(2 * testPageBytes)
+let readWriteObjectAccess = KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite
 
-private func withCompositionAccountant(
+func withCompositionAccountant(
   useCapacity: Int = 64,
   aliasCapacity: Int = 64,
+  allocationCapacity: Int = 32,
+  bucketCapacity: Int = 64,
   _ body: (inout KMetalMemoryAccountant) -> Void
 ) {
-  var allocationSlots = [KMetalMemoryAllocationSlot](repeating: KMetalMemoryAllocationSlot(), count: 32)
+  var allocationSlots = [KMetalMemoryAllocationSlot](
+    repeating: KMetalMemoryAllocationSlot(), count: allocationCapacity)
   var aliasSlots = [KMetalMemoryAliasSlot](repeating: KMetalMemoryAliasSlot(), count: aliasCapacity)
   var useSlots = [KMetalMemoryUseSlot](repeating: KMetalMemoryUseSlot(), count: useCapacity)
-  var buckets = [Int32](repeating: -1, count: 64)
+  var buckets = [Int32](repeating: -1, count: bucketCapacity)
   allocationSlots.withUnsafeMutableBufferPointer { allocationSlots in
     aliasSlots.withUnsafeMutableBufferPointer { aliasSlots in
       useSlots.withUnsafeMutableBufferPointer { useSlots in
@@ -81,7 +84,7 @@ private func withChargedSystemComposition(
     var allocation = GpuAllocation(id: allocationID, bytes: compositionBytes, backing: .system)!
     XCTAssertTrue(
       footprint.charge(
-        &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+        &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
         tree: tree, retire: noRetire))
     let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32)
     let (memoryObject, memory) = harness.anonymous(pages: 3)
@@ -303,7 +306,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 142, bytes: compositionBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = UnsafeMutableBufferPointer<DeviceMemoryRecord>.allocate(capacity: 4)
@@ -374,7 +377,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 143, bytes: compositionBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = UnsafeMutableBufferPointer<DeviceMemoryRecord>.allocate(capacity: 4)
@@ -403,7 +406,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
         base: apertureBase, slotEpoch: compositionEpoch)
       else { return XCTFail("device memory object did not bind") }
 
-      withCompositionAccountant { accountant in
+      withCompositionAccountant(allocationCapacity: 128, bucketCapacity: 256) { accountant in
         guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
           allocation: allocation, backing: .deviceLocal(proof), adapter: compositionAdapterFacts,
           accountant: &accountant,
@@ -465,6 +468,19 @@ final class KMetalMemoryCompositionTests: XCTestCase {
               lease, table: &table, accountant: &accountant,
               unmapAndSynchronize: { _ in true }),
             "one CPU alias and one memory reference cannot drain twice")
+          var prematureCompletionPoll = false
+          XCTAssertEqual(
+            GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+              admission: admission, proof: proof, allocation: allocation,
+              accountant: &accountant,
+              chargeReleased: {
+                prematureCompletionPoll = true
+                return true
+              }),
+            .stillBound,
+            "charge completion never precedes physical-aperture unbinding")
+          XCTAssertFalse(prematureCompletionPoll)
+
           var drainedAllocation = UInt64(0)
           var chargeReleaseAsked = false
           let expectedAllocation = allocation.id
@@ -479,13 +495,110 @@ final class KMetalMemoryCompositionTests: XCTestCase {
               },
               chargeReleased: {
                 chargeReleaseAsked = true
-                return true
+                return false
               }),
-            .released)
+            .chargeDraining,
+            "a missing kernel charge release leaves bytes counted after unbind")
           XCTAssertEqual(drainedAllocation, allocation.id)
           XCTAssertTrue(chargeReleaseAsked,
             "the kernel charge question follows physical-aperture unbinding")
-          XCTAssertEqual(accountant.snapshot().totalBytes, 0)
+          XCTAssertFalse(allocation.hasDeviceMemoryBinding)
+          XCTAssertEqual(accountant.snapshot().totalBytes, compositionBytes)
+          XCTAssertEqual(accountant.snapshot().retiringBytes, compositionBytes)
+
+          var retryReleaseAsked = false
+          XCTAssertEqual(
+            GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+              admission: admission, proof: proof, allocation: allocation,
+              accountant: &accountant,
+              chargeReleased: {
+                retryReleaseAsked = true
+                return false
+              }),
+            .chargeDraining,
+            "the completion path retries exactly the outstanding kernel evidence")
+          XCTAssertTrue(retryReleaseAsked)
+          XCTAssertEqual(accountant.snapshot().totalBytes, compositionBytes)
+
+          // Completion retries are indexed generation-ticket operations: their
+          // cost must not grow when unrelated live allocations crowd the same
+          // accountant. The false charge answer keeps the target in its real
+          // draining state, so every timed iteration exercises validation and
+          // retirement rather than a cheap already-released refusal.
+          var fewBest = UInt64.max
+          for _ in 0..<6 {
+            let start = Self.nanoseconds()
+            for _ in 0..<32 {
+              guard GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+                admission: admission, proof: proof, allocation: allocation,
+                accountant: &accountant,
+                chargeReleased: { false }) == .chargeDraining
+              else { XCTFail("completion state changed during measurement"); return }
+            }
+            fewBest = min(fewBest, Self.nanoseconds() - start)
+          }
+          let few = Double(fewBest) / 32
+          for index in 0..<100 {
+            guard let filler = KMetalMemoryChargeProof(
+              allocation: UInt64(0x8000 + index), process: client.header.pointee.koid,
+              adapter: compositionAdapter, epoch: compositionEpoch,
+              charge: UInt64(0x1000 + index), bytes: UInt64(testPageBytes),
+              backing: .system),
+              accountant.admit(filler) != nil
+            else { XCTFail("unrelated allocation population refused"); return }
+          }
+          var manyBest = UInt64.max
+          for _ in 0..<6 {
+            let start = Self.nanoseconds()
+            for _ in 0..<32 {
+              guard GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+                admission: admission, proof: proof, allocation: allocation,
+                accountant: &accountant,
+                chargeReleased: { false }) == .chargeDraining
+              else { XCTFail("completion state changed during measurement"); return }
+            }
+            manyBest = min(manyBest, Self.nanoseconds() - start)
+          }
+          let many = Double(manyBest) / 32
+          print(
+            "device-local charge completion: \(few) ns beside one allocation, \(many) ns beside 101")
+          XCTAssertLessThan(many, few * 3 + 200)
+
+          // Positive charge-release evidence can already have retired the
+          // allocation owner: kernel footprint release is the terminal owner
+          // transition, not merely a boolean the accountant holds. Completion
+          // therefore has to use the exact admission/accountant process
+          // composition rather than demanding the optional live charged-process
+          // projection still exist.
+          let retiredAllocation = allocation.id
+          XCTAssertTrue(
+            footprint.release(
+              &allocation, nonGpu: client.member.fixedFootprint, tree: tree,
+              isRetired: { $0 == retiredAllocation }))
+          XCTAssertNil(allocation.chargedProcess)
+          XCTAssertEqual(allocation.chargedProcessIdentity?.id, client.member.id)
+
+          XCTAssertEqual(
+            GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+              admission: admission, proof: proof, allocation: allocation,
+              accountant: &accountant,
+              chargeReleased: { true }),
+            .released)
+          XCTAssertEqual(accountant.snapshot().totalBytes, UInt64(100 * testPageBytes))
+          XCTAssertEqual(accountant.snapshot().deviceLocalBytes, 0)
+          XCTAssertEqual(accountant.snapshot().retiringBytes, 0)
+
+          var releasedPoll = false
+          XCTAssertEqual(
+            GpuKMetalMemoryComposition.completeDeviceLocalChargeRetirement(
+              admission: admission, proof: proof, allocation: allocation,
+              accountant: &accountant,
+              chargeReleased: {
+                releasedPoll = true
+                return true
+              }),
+            .wrongComposition)
+          XCTAssertFalse(releasedPoll, "retirement is consumed exactly once")
         }
       }
     }
@@ -501,7 +614,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 144, bytes: compositionBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = UnsafeMutableBufferPointer<DeviceMemoryRecord>.allocate(capacity: 4)
@@ -636,7 +749,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 180, bytes: compositionBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(
         objects: 8, frames: 160, physicalPages: 8...150)

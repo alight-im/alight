@@ -26,35 +26,47 @@ private func withVideoCommandRig(
   operations: UInt64 = KMetalOperation.videoDecode | KMetalOperation.videoEncode
     | KMetalOperation.protected,
   _ body: (
-    inout KMetalVideoSessionTable, inout KMetalTextureTable, inout KMetalBufferTable,
+    inout KMetalVideoSessionTable, inout KMetalVideoObjectTable,
+    inout KMetalTextureTable, inout KMetalBufferTable,
     inout KMetalPipelineTable, inout KMetalAddressAllocator, inout KMetalContext,
     UnsafeMutableBufferPointer<KMetalCommandSlot>
   ) -> Void
 ) {
   var sessionSlots = [KMetalVideoSessionSlot](repeating: KMetalVideoSessionSlot(), count: 4)
+  var objectSlots = [KMetalVideoObjectSlot](repeating: KMetalVideoObjectSlot(), count: 32)
+  var objectSessionSlots = [KMetalVideoObjectSessionSlot](
+    repeating: KMetalVideoObjectSessionSlot(), count: 4)
   var textureSlots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 24)
-  var bufferSlots = [KMetalBufferSlot](repeating: KMetalBufferSlot(), count: 4)
+  var bufferSlots = [KMetalBufferSlot](repeating: KMetalBufferSlot(), count: 6)
   var pipelineSlots = [KMetalPipelineSlot](repeating: KMetalPipelineSlot(), count: 2)
-  var addressSlots = [KMetalAddressSlot](repeating: KMetalAddressSlot(), count: 6)
+  var addressSlots = [KMetalAddressSlot](repeating: KMetalAddressSlot(), count: 8)
   var commands = [KMetalCommandSlot](repeating: KMetalCommandSlot(), count: 6)
   sessionSlots.withUnsafeMutableBufferPointer { sessionSlots in
-    textureSlots.withUnsafeMutableBufferPointer { textureSlots in
-      bufferSlots.withUnsafeMutableBufferPointer { bufferSlots in
-        pipelineSlots.withUnsafeMutableBufferPointer { pipelineSlots in
-          addressSlots.withUnsafeMutableBufferPointer { addressSlots in
-            commands.withUnsafeMutableBufferPointer { commands in
-              guard
-                var sessions = KMetalVideoSessionTable(slots: sessionSlots),
-                var textures = KMetalTextureTable(slots: textureSlots),
-                var buffers = KMetalBufferTable(slots: bufferSlots),
-                var pipelines = KMetalPipelineTable(slots: pipelineSlots),
-                var space = KMetalAddressAllocator(
-                  base: 0x5100_0000_0000, bytes: 1 << 20, granuleBytes: 0x1000,
-                  slots: addressSlots),
-                var context = KMetalContext(
-                  process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
-              else { return XCTFail("setup refused") }
-              body(&sessions, &textures, &buffers, &pipelines, &space, &context, commands)
+    objectSlots.withUnsafeMutableBufferPointer { objectSlots in
+      objectSessionSlots.withUnsafeMutableBufferPointer { objectSessionSlots in
+        textureSlots.withUnsafeMutableBufferPointer { textureSlots in
+          bufferSlots.withUnsafeMutableBufferPointer { bufferSlots in
+            pipelineSlots.withUnsafeMutableBufferPointer { pipelineSlots in
+              addressSlots.withUnsafeMutableBufferPointer { addressSlots in
+                commands.withUnsafeMutableBufferPointer { commands in
+                  guard
+                    var sessions = KMetalVideoSessionTable(slots: sessionSlots),
+                    var objects = KMetalVideoObjectTable(
+                      slots: objectSlots, sessionSlots: objectSessionSlots),
+                    var textures = KMetalTextureTable(slots: textureSlots),
+                    var buffers = KMetalBufferTable(slots: bufferSlots),
+                    var pipelines = KMetalPipelineTable(slots: pipelineSlots),
+                    var space = KMetalAddressAllocator(
+                      base: 0x5100_0000_0000, bytes: 1 << 20, granuleBytes: 0x1000,
+                      slots: addressSlots),
+                    var context = KMetalContext(
+                      process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
+                  else { return XCTFail("setup refused") }
+                  body(
+                    &sessions, &objects, &textures, &buffers, &pipelines, &space,
+                    &context, commands)
+                }
+              }
             }
           }
         }
@@ -81,87 +93,146 @@ private func commandVideoBuffer(
   buffers.create(context: context, space: &space, binding: binding, bytes: bytes, access: access)
 }
 
+private func commandTextureObject(
+  _ objects: inout KMetalVideoObjectTable, session: KMetalVideoSession,
+  role: KMetalVideoObjectRole, texture: KMetalTexture,
+  context: borrowing KMetalContext, sessions: borrowing KMetalVideoSessionTable,
+  textures: inout KMetalTextureTable
+) -> KMetalVideoObject? {
+  objects.createTexture(
+    session: session, role: role, texture: texture, context: context,
+    sessions: sessions, textures: &textures)
+}
+
+private func commandBufferObject(
+  _ objects: inout KMetalVideoObjectTable, session: KMetalVideoSession,
+  role: KMetalVideoObjectRole, buffer: KMetalBuffer, protectedMemory: Bool = false,
+  context: borrowing KMetalContext, sessions: borrowing KMetalVideoSessionTable,
+  buffers: inout KMetalBufferTable
+) -> KMetalVideoObject? {
+  objects.createBuffer(
+    session: session, role: role, buffer: buffer, protectedMemory: protectedMemory,
+    context: context, sessions: sessions, buffers: &buffers)
+}
+
 private func decodeWithReferences(
   _ batch: inout KMetalCommandBuffer, session: KMetalVideoSession,
-  bitstream: KMetalBuffer, output: KMetalTexture, references: [KMetalTexture],
-  context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
-  textures: borrowing KMetalTextureTable, sessions: borrowing KMetalVideoSessionTable
+  bitstream: KMetalVideoObject, output: KMetalVideoObject,
+  references: [KMetalVideoObject], entropy: KMetalVideoObject? = nil,
+  reconstruction: KMetalVideoObject? = nil,
+  context: borrowing KMetalContext, sessions: borrowing KMetalVideoSessionTable,
+  objects: borrowing KMetalVideoObjectTable
 ) -> KMetalCommandRefusal? {
   references.withUnsafeBufferPointer {
     batch.decodeVideo(
       session: session, bitstream: bitstream, bitstreamOffset: 0x40, bitstreamBytes: 0x800,
-      output: output, references: $0,
-      context: context, buffers: buffers, textures: textures, sessions: sessions)
+      output: output, references: $0, entropyState: entropy, reconstruction: reconstruction,
+      context: context, sessions: sessions, objects: objects)
   }
 }
 
-/// Explicit video decode and encode commands: session resolution, exact
-/// object composition, protected boundary, commit revalidation and
-/// drain-gated lifetime of session, bitstream and frames (Tarwin.md
-/// sections 22.5, 22.6 and 22.11).
+/// Explicit video decode and encode commands: object-role resolution,
+/// protected boundary, commit revalidation and drain-gated lifetime of the
+/// session and every explicit object (Tarwin.md sections 22.5, 22.6 and
+/// 22.11).
 final class KMetalVideoCommandTests: XCTestCase {
   func testDecodeRecordsFrozenEvidenceAndDrainsEveryObject() {
-    withVideoCommandRig { sessions, textures, buffers, pipelines, space, context, commands in
+    withVideoCommandRig { sessions, objects, textures, buffers, pipelines, space, context, commands in
       guard
         let session = sessions.create(
           context: context, capability: commandVideoCapability(),
           descriptor: commandVideoDescriptor()),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let reference = commandVideoTexture(&textures, context: context, binding: 62),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
+        let outputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let referenceTexture = commandVideoTexture(&textures, context: context, binding: 62),
+        let reconstructionTexture = commandVideoTexture(&textures, context: context, binding: 63),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
+        let entropyBuffer = commandVideoBuffer(
+          &buffers, context: context, space: &space, binding: 52,
+          access: KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite),
+        let output = commandTextureObject(
+          &objects, session: session, role: .outputImage, texture: outputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let reference = commandTextureObject(
+          &objects, session: session, role: .referenceFrame, texture: referenceTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let reconstruction = commandTextureObject(
+          &objects, session: session, role: .reconstructionBuffer,
+          texture: reconstructionTexture, context: context, sessions: sessions,
+          textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: session, role: .bitstreamInput, buffer: bitstreamBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
+        let entropy = commandBufferObject(
+          &objects, session: session, role: .entropyState, buffer: entropyBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
       XCTAssertNil(decodeWithReferences(
         &batch, session: session, bitstream: bitstream, output: output,
-        references: [reference],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
+        references: [reference], entropy: entropy, reconstruction: reconstruction,
+        context: context, sessions: sessions, objects: objects))
 
-      let command = batch.command(0)
-      XCTAssertEqual(command?.kind, .videoDecode)
-      let operation = command?.videoOperation
-      XCTAssertEqual(operation?.session.ticket, session)
+      let operation = batch.command(0)?.videoOperation
+      XCTAssertEqual(batch.command(0)?.kind, .videoDecode)
       XCTAssertEqual(operation?.session.kind, .decode)
-      XCTAssertEqual(operation?.session.codec, 7)
-      XCTAssertEqual(operation?.session.referenceCapacity, 4)
-      XCTAssertEqual(operation?.session.outputFormat, 3)
-      XCTAssertEqual(operation?.bitstream.buffer, bitstream)
-      XCTAssertEqual(operation?.bitstream.binding, 51)
-      XCTAssertEqual(operation?.bitstream.offset, 0x40)
-      XCTAssertEqual(operation?.bitstream.bytes, 0x800)
+      XCTAssertEqual(operation?.bitstream.object.ticket, bitstream)
+      XCTAssertEqual(operation?.bitstream.object.role, .bitstreamInput)
+      XCTAssertEqual(operation?.bitstream.range.binding, 51)
+      XCTAssertEqual(operation?.bitstream.range.offset, 0x40)
+      XCTAssertEqual(operation?.bitstream.range.bytes, 0x800)
       XCTAssertEqual(operation?.output.ticket, output)
-      XCTAssertEqual(operation?.output.binding, 61)
       XCTAssertEqual(operation?.referenceCount, 1)
       XCTAssertEqual(operation?.reference(0)?.ticket, reference)
+      XCTAssertEqual(operation?.reconstruction?.ticket, reconstruction)
+      XCTAssertEqual(operation?.entropyState?.ticket, entropy)
       XCTAssertNil(operation?.reference(1))
 
       XCTAssertTrue(batch.commit(
         context: context, buffers: &buffers, textures: &textures, pipelines: &pipelines,
-        sessions: &sessions))
-      XCTAssertTrue(buffers.inUse(bitstream))
-      XCTAssertTrue(textures.inUse(output))
-      XCTAssertTrue(textures.inUse(reference))
+        sessions: &sessions, objects: &objects))
+      for object in [bitstream, output, reference, reconstruction, entropy] {
+        XCTAssertTrue(objects.inUse(object))
+      }
       XCTAssertTrue(sessions.inUse(session))
 
       XCTAssertEqual(
-        sessions.close(session, referencesDrained: { true }), .draining,
+        sessions.close(session, referencesDrained: { objects.referencesDrained(for: session) }),
+        .draining,
         "session memory left while submitted work still named it")
-      XCTAssertFalse(
-        textures.destroy(output, drained: { true }),
-        "output memory left while the submitted decode still named it")
+      XCTAssertEqual(
+        objects.close(
+          output, sessions: sessions, buffers: &buffers, textures: &textures,
+          referencesDrained: { true }),
+        .draining,
+        "output object memory left while the submitted decode still named it")
       XCTAssertTrue(batch.finish(
-        buffers: &buffers, textures: &textures, pipelines: &pipelines, sessions: &sessions))
-      XCTAssertFalse(buffers.inUse(bitstream))
-      XCTAssertFalse(textures.inUse(output))
-      XCTAssertFalse(textures.inUse(reference))
+        buffers: &buffers, textures: &textures, pipelines: &pipelines,
+        sessions: &sessions, objects: &objects))
+      for object in [bitstream, output, reference, reconstruction, entropy] {
+        XCTAssertFalse(objects.inUse(object))
+      }
       XCTAssertFalse(sessions.inUse(session))
-      XCTAssertEqual(sessions.close(session, referencesDrained: { true }), .released)
-      XCTAssertTrue(textures.destroy(output, drained: { true }))
+      XCTAssertEqual(
+        objects.close(
+          output, sessions: sessions, buffers: &buffers, textures: &textures,
+          referencesDrained: { true }),
+        .released)
+      for object in [bitstream, reference, reconstruction, entropy] {
+        XCTAssertEqual(
+          objects.close(
+            object, sessions: sessions, buffers: &buffers, textures: &textures,
+            referencesDrained: { true }),
+          .released)
+      }
+      XCTAssertEqual(
+        sessions.close(session, referencesDrained: { objects.referencesDrained(for: session) }),
+        .released)
     }
   }
 
-  func testEncodeValidatesItsOwnSessionKindAndDeviceWriteBitstream() {
-    withVideoCommandRig { sessions, textures, buffers, _, space, context, commands in
+  func testEncodeValidatesItsOwnSessionKindAndBitstreamDirection() {
+    withVideoCommandRig { sessions, objects, textures, buffers, _, space, context, commands in
       guard
         let decodeSession = sessions.create(
           context: context, capability: commandVideoCapability(),
@@ -169,127 +240,123 @@ final class KMetalVideoCommandTests: XCTestCase {
         let encodeSession = sessions.create(
           context: context, capability: commandVideoCapability(kind: .encode),
           descriptor: commandVideoDescriptor(kind: .encode)),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let input = commandVideoBuffer(&buffers, context: context, space: &space, binding: 51),
-        let sink = commandVideoBuffer(
+        let inputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let input = commandTextureObject(
+          &objects, session: encodeSession, role: .inputImage, texture: inputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let readBuffer = commandVideoBuffer(
+          &buffers, context: context, space: &space, binding: 51),
+        let writeBuffer = commandVideoBuffer(
           &buffers, context: context, space: &space, binding: 52,
           access: KMetalBufferAccess.deviceWrite),
+        let readOnlyOutput = commandBufferObject(
+          &objects, session: encodeSession, role: .bitstreamOutput, buffer: writeBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
-      func encode(
-        session: KMetalVideoSession, bitstream: KMetalBuffer
-      ) -> KMetalCommandRefusal? {
-        [KMetalTexture]().withUnsafeBufferPointer {
+      // A read-only buffer cannot even be admitted as bitstream output.
+      XCTAssertNil(commandBufferObject(
+        &objects, session: encodeSession, role: .bitstreamOutput, buffer: readBuffer,
+        context: context, sessions: sessions, buffers: &buffers))
+
+      func encode(session: KMetalVideoSession) -> KMetalCommandRefusal? {
+        [KMetalVideoObject]().withUnsafeBufferPointer {
           batch.encodeVideo(
-            session: session, bitstream: bitstream, bitstreamOffset: 0, bitstreamBytes: 0x100,
-            output: output, references: $0,
-            context: context, buffers: buffers, textures: textures, sessions: sessions)
+            session: session, bitstream: readOnlyOutput, bitstreamOffset: 0,
+            bitstreamBytes: 0x100, input: input, references: $0,
+            entropyState: nil, reconstruction: nil,
+            context: context, sessions: sessions, objects: objects)
         }
       }
 
       XCTAssertEqual(
-        encode(session: decodeSession, bitstream: sink), .invalidVideoOperation,
+        encode(session: decodeSession), .invalidVideoOperation,
         "an encode through a decode session is no encode at all")
       XCTAssertEqual(batch.commandCount, 0)
-
-      XCTAssertEqual(
-        encode(session: encodeSession, bitstream: input), .invalidRange,
-        "the encode's bitstream is written: read-only memory cannot hold it")
-
-      XCTAssertNil(encode(session: encodeSession, bitstream: sink))
+      XCTAssertNil(encode(session: encodeSession))
       XCTAssertEqual(batch.command(0)?.kind, .videoEncode)
       XCTAssertEqual(batch.command(0)?.videoOperation?.session.kind, .encode)
-      XCTAssertEqual(batch.command(0)?.videoOperation?.bitstream.binding, 52)
+      XCTAssertEqual(batch.command(0)?.videoOperation?.bitstream.range.binding, 52)
+      XCTAssertEqual(batch.command(0)?.videoOperation?.output.role, .inputImage)
     }
   }
 
-  func testEncodingRefusesWrongComposition() {
-    withVideoCommandRig { sessions, textures, buffers, _, space, context, commands in
+  func testEncodingRefusesWrongRolesSessionsAndOverlappingBindings() {
+    withVideoCommandRig { sessions, objects, textures, buffers, _, space, context, commands in
       guard
         let session = sessions.create(
           context: context, capability: commandVideoCapability(),
           descriptor: commandVideoDescriptor()),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let wrongFormat = commandVideoTexture(
-          &textures, context: context, binding: 63, format: 9),
-        let oversized = commandVideoTexture(
-          &textures, context: context, binding: 64, width: 2560),
-        let plainUsage = commandVideoTexture(
-          &textures, context: context, binding: 65,
-          usage: KMetalTextureUsage.videoReference | KMetalTextureUsage.protected),
-        let renderOnly = commandVideoTexture(
-          &textures, context: context, binding: 66, usage: KMetalTextureUsage.sharing),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
+        let otherSession = sessions.create(
+          context: context, capability: commandVideoCapability(),
+          descriptor: commandVideoDescriptor()),
+        let outputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let referenceTexture = commandVideoTexture(&textures, context: context, binding: 62),
+        let foreignTexture = commandVideoTexture(&textures, context: context, binding: 63),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
+        let output = commandTextureObject(
+          &objects, session: session, role: .outputImage, texture: outputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let reference = commandTextureObject(
+          &objects, session: session, role: .referenceFrame, texture: referenceTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let foreignOutput = commandTextureObject(
+          &objects, session: otherSession, role: .outputImage, texture: foreignTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: session, role: .bitstreamInput, buffer: bitstreamBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
       func attempt(
-        output: KMetalTexture, references: [KMetalTexture] = []
+        bitstream: KMetalVideoObject, output: KMetalVideoObject,
+        references: [KMetalVideoObject] = []
       ) -> KMetalCommandRefusal? {
         decodeWithReferences(
           &batch, session: session, bitstream: bitstream, output: output,
-          references: references,
-          context: context, buffers: buffers, textures: textures, sessions: sessions)
+          references: references, context: context, sessions: sessions, objects: objects)
       }
 
-      XCTAssertEqual(attempt(output: wrongFormat), .invalidVideoOperation)
-      XCTAssertEqual(attempt(output: oversized), .invalidVideoOperation)
+      XCTAssertEqual(attempt(bitstream: output, output: output), .invalidVideoOperation,
+        "an image admission is not bitstream evidence")
+      XCTAssertEqual(attempt(bitstream: bitstream, output: reference), .invalidVideoOperation,
+        "a reference admission is not the output image")
+      XCTAssertEqual(attempt(bitstream: bitstream, output: foreignOutput), .invalidVideoOperation,
+        "another session's object is not evidence in this one")
       XCTAssertEqual(
-        attempt(output: plainUsage), .invalidVideoOperation,
-        "protected memory never enters an unprotected session")
-      XCTAssertEqual(attempt(output: renderOnly), .invalidVideoOperation)
+        attempt(bitstream: bitstream, output: output, references: [output]),
+        .invalidVideoOperation, "the output cannot reference itself")
       XCTAssertEqual(
-        attempt(output: output, references: [output]), .invalidVideoOperation,
-        "the output cannot reference itself")
-      XCTAssertEqual(
-        attempt(output: output, references: [renderOnly]), .invalidVideoOperation)
+        attempt(bitstream: bitstream, output: output, references: [reference, reference]),
+        .overlapping, "two admissions cannot make one memory object two roles")
       XCTAssertEqual(batch.commandCount, 0)
-      XCTAssertNil(attempt(output: output))
+      XCTAssertNil(attempt(bitstream: bitstream, output: output, references: [reference]))
       XCTAssertEqual(batch.commandCount, 1)
     }
   }
 
-  func testReferenceCountIsBoundedByCapacityAndTheRecordLimit() {
-    withVideoCommandRig { sessions, textures, buffers, _, space, context, commands in
-      guard
-        let narrow = sessions.create(
-          context: context, capability: commandVideoCapability(),
-          descriptor: commandVideoDescriptor(referenceCapacity: 1)),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let first = commandVideoTexture(&textures, context: context, binding: 62),
-        let second = commandVideoTexture(&textures, context: context, binding: 63),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
-        var batch = KMetalCommandBuffer(context: context, slots: commands)
-      else { return XCTFail() }
-
-      XCTAssertEqual(
-        decodeWithReferences(
-          &batch, session: narrow, bitstream: bitstream, output: output,
-          references: [first, second],
-          context: context, buffers: buffers, textures: textures, sessions: sessions),
-        .invalidVideoOperation,
-        "more references than the session admitted are not one frame's objects")
-      XCTAssertNil(decodeWithReferences(
-        &batch, session: narrow, bitstream: bitstream, output: output, references: [first],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
-    }
-  }
-
-  func testSessionUnawareCommitAndFinishRefuseTheBatch() {
-    withVideoCommandRig { sessions, textures, buffers, pipelines, space, context, commands in
+  func testObjectUnawareCommitAndFinishRefuseTheBatch() {
+    withVideoCommandRig { sessions, objects, textures, buffers, pipelines, space, context, commands in
       guard
         let session = sessions.create(
           context: context, capability: commandVideoCapability(),
           descriptor: commandVideoDescriptor()),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
+        let outputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
+        let output = commandTextureObject(
+          &objects, session: session, role: .outputImage, texture: outputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: session, role: .bitstreamInput, buffer: bitstreamBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
       XCTAssertNil(decodeWithReferences(
         &batch, session: session, bitstream: bitstream, output: output, references: [],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
+        context: context, sessions: sessions, objects: objects))
 
       XCTAssertFalse(batch.commit(context: context, buffers: &buffers))
       XCTAssertFalse(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
@@ -298,89 +365,90 @@ final class KMetalVideoCommandTests: XCTestCase {
         context: context, buffers: &buffers, textures: &textures, pipelines: &pipelines))
       XCTAssertFalse(batch.committed)
       XCTAssertFalse(sessions.inUse(session))
+      XCTAssertFalse(objects.inUse(output))
       XCTAssertTrue(batch.commit(
         context: context, buffers: &buffers, textures: &textures, pipelines: &pipelines,
-        sessions: &sessions))
+        sessions: &sessions, objects: &objects))
       XCTAssertTrue(sessions.inUse(session))
+      XCTAssertTrue(objects.inUse(output))
       XCTAssertFalse(batch.finish(buffers: &buffers))
       XCTAssertFalse(batch.finish(buffers: &buffers, pipelines: &pipelines))
       XCTAssertFalse(batch.finish(buffers: &buffers, textures: &textures))
       XCTAssertFalse(batch.finish(buffers: &buffers, textures: &textures, pipelines: &pipelines))
       XCTAssertTrue(sessions.inUse(session))
       XCTAssertTrue(batch.finish(
-        buffers: &buffers, textures: &textures, pipelines: &pipelines, sessions: &sessions))
+        buffers: &buffers, textures: &textures, pipelines: &pipelines,
+        sessions: &sessions, objects: &objects))
       XCTAssertFalse(sessions.inUse(session))
+      XCTAssertFalse(objects.inUse(output))
     }
   }
 
-  func testAClosedSessionOrStoppedTextureRefusesCommitWithoutCountingAnything() {
-    withVideoCommandRig { sessions, textures, buffers, pipelines, space, context, commands in
+  func testAClosedSessionOrObjectRefusesCommitWithoutCountingAnything() {
+    withVideoCommandRig { sessions, objects, textures, buffers, pipelines, space, context, commands in
       guard
         let session = sessions.create(
           context: context, capability: commandVideoCapability(),
           descriptor: commandVideoDescriptor()),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let reference = commandVideoTexture(&textures, context: context, binding: 62),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
+        let outputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
+        let output = commandTextureObject(
+          &objects, session: session, role: .outputImage, texture: outputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: session, role: .bitstreamInput, buffer: bitstreamBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
       XCTAssertNil(decodeWithReferences(
-        &batch, session: session, bitstream: bitstream, output: output, references: [reference],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
-      XCTAssertEqual(sessions.close(session, referencesDrained: { true }), .released)
+        &batch, session: session, bitstream: bitstream, output: output, references: [],
+        context: context, sessions: sessions, objects: objects))
+      XCTAssertEqual(
+        objects.close(
+          output, sessions: sessions, buffers: &buffers, textures: &textures,
+          referencesDrained: { true }),
+        .released)
       XCTAssertFalse(batch.commit(
         context: context, buffers: &buffers, textures: &textures, pipelines: &pipelines,
-        sessions: &sessions))
-      XCTAssertFalse(buffers.inUse(bitstream))
-      XCTAssertFalse(textures.inUse(output))
+        sessions: &sessions, objects: &objects))
+      XCTAssertFalse(objects.inUse(bitstream))
+      XCTAssertFalse(sessions.inUse(session))
       XCTAssertFalse(batch.committed)
-      XCTAssertTrue(batch.discard())
-
-      guard var second = KMetalCommandBuffer(context: context, slots: commands),
-        let reopened = sessions.create(
-          context: context, capability: commandVideoCapability(),
-          descriptor: commandVideoDescriptor())
-      else { return XCTFail() }
-      XCTAssertNil(decodeWithReferences(
-        &second, session: reopened, bitstream: bitstream, output: output,
-        references: [reference],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
-      XCTAssertTrue(textures.destroy(reference, drained: { true }))
-      XCTAssertFalse(second.commit(
-        context: context, buffers: &buffers, textures: &textures, pipelines: &pipelines,
-        sessions: &sessions))
-      XCTAssertFalse(buffers.inUse(bitstream))
-      XCTAssertFalse(textures.inUse(output))
-      XCTAssertFalse(sessions.inUse(reopened))
     }
   }
 
   func testProtectedSessionsStayOnTheProtectedSide() {
-    withVideoCommandRig { sessions, textures, buffers, _, space, context, commands in
+    withVideoCommandRig { sessions, objects, textures, buffers, _, space, context, commands in
       guard
         let protectedSession = sessions.create(
           context: context, capability: commandVideoCapability(protectedPath: true),
           descriptor: commandVideoDescriptor(protected: true)),
-        let protectedOutput = commandVideoTexture(
+        let protectedTexture = commandVideoTexture(
           &textures, context: context, binding: 61,
           usage: KMetalTextureUsage.videoReference | KMetalTextureUsage.protected),
-        let plainOutput = commandVideoTexture(&textures, context: context, binding: 62),
-        let bitstream = commandVideoBuffer(&buffers, context: context, space: &space),
+        let plainTexture = commandVideoTexture(&textures, context: context, binding: 62),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
-      XCTAssertEqual(
-        decodeWithReferences(
-          &batch, session: protectedSession, bitstream: bitstream, output: plainOutput,
-          references: [],
-          context: context, buffers: buffers, textures: textures, sessions: sessions),
-        .invalidVideoOperation,
-        "a protected session never decodes into unprotected memory")
+      XCTAssertNil(commandTextureObject(
+        &objects, session: protectedSession, role: .outputImage, texture: plainTexture,
+        context: context, sessions: sessions, textures: &textures),
+        "unprotected memory entered a protected session")
+      guard
+        let output = commandTextureObject(
+          &objects, session: protectedSession, role: .outputImage,
+          texture: protectedTexture, context: context, sessions: sessions,
+          textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: protectedSession, role: .bitstreamInput,
+          buffer: bitstreamBuffer, protectedMemory: true,
+          context: context, sessions: sessions, buffers: &buffers)
+      else { return XCTFail("protected objects refused") }
       XCTAssertNil(decodeWithReferences(
-        &batch, session: protectedSession, bitstream: bitstream, output: protectedOutput,
-        references: [],
-        context: context, buffers: buffers, textures: textures, sessions: sessions))
+        &batch, session: protectedSession, bitstream: bitstream, output: output,
+        references: [], context: context, sessions: sessions, objects: objects))
       XCTAssertTrue(
         (batch.command(0)?.videoOperation?.output.usage ?? 0)
           & KMetalTextureUsage.protected != 0)
@@ -389,24 +457,30 @@ final class KMetalVideoCommandTests: XCTestCase {
 
   func testTheOperationClassIsAnsweredBeforeAnySessionFact() {
     withVideoCommandRig(operations: KMetalOperation.videoDecode) {
-      sessions, textures, buffers, _, space, context, commands in
+      sessions, objects, textures, buffers, _, space, context, commands in
       guard
         let decodeSession = sessions.create(
           context: context, capability: commandVideoCapability(),
           descriptor: commandVideoDescriptor()),
-        let output = commandVideoTexture(&textures, context: context, binding: 61),
-        let sink = commandVideoBuffer(
-          &buffers, context: context, space: &space,
-          access: KMetalBufferAccess.deviceWrite),
+        let outputTexture = commandVideoTexture(&textures, context: context, binding: 61),
+        let bitstreamBuffer = commandVideoBuffer(&buffers, context: context, space: &space),
+        let output = commandTextureObject(
+          &objects, session: decodeSession, role: .outputImage, texture: outputTexture,
+          context: context, sessions: sessions, textures: &textures),
+        let bitstream = commandBufferObject(
+          &objects, session: decodeSession, role: .bitstreamInput, buffer: bitstreamBuffer,
+          context: context, sessions: sessions, buffers: &buffers),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
       XCTAssertEqual(
-        [KMetalTexture]().withUnsafeBufferPointer {
+        [KMetalVideoObject]().withUnsafeBufferPointer {
           batch.encodeVideo(
-            session: decodeSession, bitstream: sink, bitstreamOffset: 0, bitstreamBytes: 0x100,
-            output: output, references: $0,
-            context: context, buffers: buffers, textures: textures, sessions: sessions)
+            session: decodeSession,
+            bitstream: bitstream, bitstreamOffset: 0, bitstreamBytes: 0x100,
+            input: output, references: $0,
+            entropyState: nil, reconstruction: nil,
+            context: context, sessions: sessions, objects: objects)
         },
         .missingOperationClass,
         "a context whose word denies the encode class encodes nothing, whatever the session")

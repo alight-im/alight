@@ -45,13 +45,13 @@ tarwin_x64_tdx_seamcall:
     mov 40(%rsi), %r11
     .byte 0x66, 0x0f, 0x01, 0xcf        /* seamcall */
     jc .Ltarwin_x64_seamcall_vmfailinvalid
-    pop %rsi
     mov %rcx, 0(%rsi)
     mov %rdx, 8(%rsi)
     mov %r8, 16(%rsi)
     mov %r9, 24(%rsi)
     mov %r10, 32(%rsi)
     mov %r11, 40(%rsi)
+    pop %rsi
     ret
 .Ltarwin_x64_seamcall_vmfailinvalid:
     pop %rsi

@@ -58,15 +58,17 @@ public struct GpuCounterProof: Equatable {
 
 /// Admission of performance-counter and profiling-stream access (Tarwin.md
 /// sections 22.6 and 22.10). Counters are device resources: a session exists
-/// only for a live context whose process currently holds the performance
-/// entitlement, and is scoped to that context only for sets the hardware
-/// attributes in isolation. A request the hardware cannot isolate is refused,
-/// never widened to the adapter. Storage is indexed by the context
-/// registry's slot index, one session per context, so open, read, close and
-/// the end of a context cost the same however many sessions exist. A slot is
-/// not reusable, by the same context or a later one in that context slot,
-/// until the driver reported the ended session's counter state reset or
-/// isolated.
+/// only for a live context admitted for the performance operation whose
+/// process currently holds the performance entitlement, and is scoped to that
+/// context only for sets the hardware attributes in isolation. A request the
+/// hardware cannot isolate is refused, never widened to the adapter. An
+/// adapter-wide session additionally requires the composition's fresh proof
+/// of the broader system-wide profiling authority because it can reveal other
+/// clients' activity. Storage is indexed by the context registry's slot
+/// index, one session per context, so open, read, close and the end of a
+/// context cost the same however many sessions exist. A slot is not reusable,
+/// by the same context or a later one in that context slot, until the driver
+/// reported the ended session's counter state reset or isolated.
 public struct GpuCounterRegistry: ~Copyable {
   private static let indexMask: UInt64 = 0xfff
   private static let maximumGeneration: UInt64 = (1 << 48) - 1
@@ -115,19 +117,24 @@ public struct GpuCounterRegistry: ~Copyable {
       scope: slot.adapterWide ? .adapter : .context, sets: slot.sets)
   }
 
-  /// Open the counter session of `context` over `sets`. The process must
-  /// currently hold the performance entitlement. A context-scoped session is
-  /// admitted only for sets the hardware isolates per context; an
-  /// adapter-wide session only for sets the adapter exposes. The capability
-  /// must describe the context's own adapter epoch.
+  /// Open the counter session of `context` over `sets`. The context must
+  /// carry the performance operation and its process must currently hold the
+  /// performance entitlement. A context-scoped session is admitted only for
+  /// sets the hardware isolates per context; an adapter-wide session only for
+  /// sets the adapter exposes and only with `adapterWideAuthority`, the
+  /// driver composition's fresh proof of the broader system-wide profiling
+  /// authority. The capability must describe the context's own adapter epoch.
   public mutating func open(
     context: GpuContextProof, capability: GpuCounterCapability, scope: GpuCounterScope,
-    sets: UInt64, client: borrowing ProcessExecution, tree: borrowing JobTree
+    sets: UInt64, adapterWideAuthority: Bool,
+    client: borrowing ProcessExecution, tree: borrowing JobTree
   ) -> GpuCounterProof? {
     let offered = scope == .context ? capability.contextSets : capability.adapterSets
     guard sets != 0, offered & sets == sets,
+      scope == .context || adapterWideAuthority,
       capability.adapter == context.adapter, capability.device == context.device,
       capability.slotEpoch == context.slotEpoch, context.process == client.member,
+      context.permits(GpuOperationClass.performance),
       GpuOperationClass.liveAndPermitted(
         GpuOperationClass.performance, client: client, tree: tree),
       let index = index(ofContext: context.context)
@@ -148,19 +155,24 @@ public struct GpuCounterRegistry: ~Copyable {
   }
 
   /// Resolve a session for one read of `sets`. The context must be the
-  /// session's own in its live epoch, and the process must still hold the
-  /// performance entitlement: a tightened job ceiling ends access to a
-  /// session that is still open.
+  /// session's own in its live epoch and still carry the performance
+  /// operation, and the process must still hold the performance entitlement:
+  /// a tightened job ceiling ends access to a session that is still open. An
+  /// adapter-wide read additionally repeats the broader profiling authority
+  /// proof rather than treating the open as continuing authority.
   public func proof(
     for ticket: UInt64, context: GpuContextProof, sets: UInt64,
+    adapterWideAuthority: Bool,
     client: borrowing ProcessExecution, tree: borrowing JobTree
   ) -> GpuCounterProof? {
     guard let index = unpack(ticket) else { return nil }
     let slot = slots[index]
     guard sets != 0, slot.sets & sets == sets,
+      !slot.adapterWide || adapterWideAuthority,
       slot.process == client.member, slot.process == context.process,
       slot.context == context.context, slot.device == context.device,
       slot.slotEpoch == context.slotEpoch,
+      context.permits(GpuOperationClass.performance),
       GpuOperationClass.liveAndPermitted(
         GpuOperationClass.performance, client: client, tree: tree)
     else { return nil }

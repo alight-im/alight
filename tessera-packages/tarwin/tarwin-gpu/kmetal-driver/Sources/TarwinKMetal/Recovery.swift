@@ -342,25 +342,17 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     }
   }
 
-  /// Begin a recovery from one validated fault report and the honest
-  /// hardware isolation scope the driver chose. `scope` is never narrower
-  /// than the report's `recoveryScope`; the hardware may always isolate
-  /// less than the report names, never more. `contextIndex` must name the
-  /// affected context for a context recovery and `engineIndex` the
-  /// affected engine for context and engine recoveries. `reconstructible`
-  /// is the family's evidence that hardware state can be rebuilt exactly;
-  /// it decides what clients are told, never whether they are told.
+  /// Whether ``begin`` would accept exactly these recovery facts now.
   ///
-  /// Nothing is failed and no drain is polled here: the stages run only
-  /// through `advance`, so a caller cannot skip the order by constructing
-  /// the recovery and forgetting it.
-  @discardableResult
-  public mutating func begin(
+  /// Compositions that also end an adapter epoch use this query before
+  /// performing that one-way epoch transition. The check is meaningful on
+  /// the same serialized owner immediately before ``begin``; it is not a
+  /// reservation and never substitutes for the mutation-time validation.
+  public func canBegin(
     scope requested: KMetalRecoveryScope,
     report: KMetalFaultReport,
     contextIndex: Int = -1,
-    engineIndex: Int = -1,
-    reconstructible: Bool
+    engineIndex: Int = -1
   ) -> Bool {
     guard state == .quiet else { return false }
     let honestFloor: KMetalRecoveryScope
@@ -376,6 +368,33 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     if requested != .device {
       guard engineIndex >= 0, engineIndex < engineHeads.count else { return false }
     }
+    return true
+  }
+
+  /// Begin a recovery from one validated fault report and the honest
+  /// hardware isolation scope the driver chose. `scope` is never narrower
+  /// than the report's `recoveryScope`; the hardware may always isolate
+  /// less than the report names, never more. `contextIndex` must name the
+  /// affected context for a context recovery and `engineIndex` the
+  /// affected engine for context and engine recoveries. `reconstructible`
+  /// is the family's evidence that hardware state can be rebuilt exactly;
+  /// it decides what clients are told, never whether they are told.
+  ///
+  /// Nothing is failed and no drain is polled here: the stages run only
+  /// through ``advance(failExecution:drainComplete:)``, so a caller cannot
+  /// skip the order by constructing the recovery and forgetting it.
+  @discardableResult
+  public mutating func begin(
+    scope requested: KMetalRecoveryScope,
+    report: KMetalFaultReport,
+    contextIndex: Int = -1,
+    engineIndex: Int = -1,
+    reconstructible: Bool
+  ) -> Bool {
+    guard canBegin(
+      scope: requested, report: report,
+      contextIndex: contextIndex, engineIndex: engineIndex)
+    else { return false }
     state = .recovering
     stage = .quarantine
     completedStages = 0
@@ -386,6 +405,25 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     generation &+= 1
     pendingFailures = 0
     indicationReconciled = false
+    return true
+  }
+
+  /// Whether ``escalate(to:contextIndex:engineIndex:reconstructible:)``
+  /// would accept exactly this wider scope now. Like ``canBegin`` this is
+  /// composition evidence on one serialized owner, not a reservation.
+  public func canEscalate(
+    to wider: KMetalRecoveryScope,
+    contextIndex: Int = -1,
+    engineIndex: Int = -1
+  ) -> Bool {
+    guard state == .recovering, let current = scope, wider.rawValue > current.rawValue
+    else { return false }
+    if wider == .context {
+      guard contextIndex >= 0, contextIndex < contextHeads.count else { return false }
+    }
+    if wider != .device {
+      guard engineIndex >= 0, engineIndex < engineHeads.count else { return false }
+    }
     return true
   }
 
@@ -401,14 +439,8 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     engineIndex: Int = -1,
     reconstructible: Bool
   ) -> Bool {
-    guard state == .recovering, let current = scope, wider.rawValue > current.rawValue
+    guard canEscalate(to: wider, contextIndex: contextIndex, engineIndex: engineIndex)
     else { return false }
-    if wider == .context {
-      guard contextIndex >= 0, contextIndex < contextHeads.count else { return false }
-    }
-    if wider != .device {
-      guard engineIndex >= 0, engineIndex < engineHeads.count else { return false }
-    }
     scope = wider
     stage = .quarantine
     completedStages = 0
@@ -587,8 +619,10 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
   /// closed. Closing clients withdraw their own obligation: a dead client
   /// cannot be told, and its drains do not hold the epoch hostage.
   public mutating func reconcileIndications() -> Bool {
-    guard state == .recovering, stage.rawValue >= KMetalRecoveryStage.drainGpu.rawValue
-    else { return false }
+    // Indication is its own stage in the section 22.10 order. Accepting
+    // reconciliation while a drain is still open would let one early hook
+    // call erase the ordering proof before the affected references are gone.
+    guard state == .recovering, stage == .indicate else { return false }
     indicationReconciled = true
     return true
   }
@@ -603,8 +637,10 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
 
   /// Finish the recovery. For an engine or device recovery the caller must
   /// already have rebound the adapter epoch — `freshEpoch` is the epoch it
-  /// bound, and the composition records it so work of the replacement
-  /// epoch is never confused with the drained generation. For a context
+  /// bound, required here so the terminal transition cannot be taken without
+  /// naming the exact replacement evidence. `KMetalAdapterEpoch` remains the
+  /// authoritative record of that replacement; the coordinator does not copy
+  /// capability or epoch facts into a second authority. For a context
   /// recovery `freshEpoch` is the continuing device epoch: the hardware
   /// context was replaced, the device epoch persists. Either way the
   /// rebind stage must have been reached and no execution of the drained
@@ -634,15 +670,16 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     return true
   }
 
-  /// Abandon the composition state after a device removal finished every
-  /// drain: the loss is terminal and terminal state has no rebind. This is
-  /// valid only in `.lost`; the registration storage itself is the
-  /// caller's to reuse once no execution of the dead device remains.
+  /// Reconcile the bookkeeping of a device removal after every drain and
+  /// indication finished. This clears the per-recovery cursors so the
+  /// caller can inspect or retire the remaining registrations, but it does
+  /// not make removal reversible: the coordinator remains `.lost` for the
+  /// dead device epoch. A replacement device is a replacement composition
+  /// with fresh storage and fresh epoch facts, never this terminal owner
+  /// being quietly reopened.
   public mutating func finishLoss() -> Bool {
     guard state == .lost else { return false }
-    state = .quiet
     scope = nil
-    removed = false
     stage = .quarantine
     targetContext = -1
     targetEngine = -1
@@ -650,5 +687,134 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     indicationReconciled = false
     completedStages = 0
     return true
+  }
+}
+
+/// The adapter-epoch half of engine and whole-device recovery.
+///
+/// `KMetalRecoveryCoordinator` deliberately cannot end or rebind a
+/// ``KMetalAdapterEpoch`` by itself: the epoch owner and the execution
+/// recovery owner are separate serialized objects in a driver service.
+/// These operations are the narrow composition that keeps their ordering
+/// honest. Ending the epoch is validated before the one-way transition,
+/// indications reconcile only when the epoch owner says every enrolled
+/// client obligation is gone, and rebind happens only after the recovery
+/// reached its rebind stage with no recovery-failed execution drain still
+/// outstanding. Context recovery is excluded deliberately: replacing one
+/// hardware context does not end the device epoch.
+public enum KMetalAdapterRecoveryComposition {
+  /// Begin an engine or device recovery and close admission into the
+  /// adapter epoch as one serialized decision. false performs neither
+  /// transition. The indication is reset only with positive exact
+  /// reconstruction evidence; otherwise clients are told the truth that
+  /// their device state is lost.
+  @discardableResult
+  public static func begin(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: inout KMetalAdapterEpoch,
+    scope: KMetalRecoveryScope,
+    report: KMetalFaultReport,
+    engineIndex: Int = -1,
+    reconstructible: Bool
+  ) -> Bool {
+    guard scope == .engine || scope == .device,
+      adapter.state == .live,
+      coordinator.canBegin(
+        scope: scope, report: report, engineIndex: engineIndex)
+    else { return false }
+    let indication: KMetalEpochIndication = reconstructible ? .reset : .deviceLost
+    // Both transition preconditions were checked above on this serialized
+    // composition. The order is still significant: clients lose admission
+    // before the recovery can publish failure/rebind evidence, so no new
+    // old-epoch work can slip between the two owners.
+    guard adapter.endEpoch(indication) else { return false }
+    return coordinator.begin(
+      scope: scope, report: report, engineIndex: engineIndex,
+      reconstructible: reconstructible)
+  }
+
+  /// Widen an engine or device recovery while keeping the client-visible
+  /// indication truthful. Widening the scope alone never softens a loss:
+  /// when reconstruction evidence is absent the epoch owner must advance
+  /// reset to loss as a new indication generation, so a client already told
+  /// "reset" is told the wider truth exactly once more. If the epoch is
+  /// already indicating loss, no second loss indication generation is made.
+  @discardableResult
+  public static func escalate(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: inout KMetalAdapterEpoch,
+    to wider: KMetalRecoveryScope,
+    engineIndex: Int = -1,
+    reconstructible: Bool
+  ) -> Bool {
+    guard wider == .engine || wider == .device,
+      coordinator.scope == .engine || coordinator.scope == .device,
+      adapter.state == .ending,
+      coordinator.canEscalate(to: wider, engineIndex: engineIndex)
+    else { return false }
+    if !reconstructible {
+      switch adapter.currentIndication {
+      case .reset?:
+        guard adapter.escalateToDeviceLoss() else { return false }
+      case .deviceLost?:
+        break
+      case nil:
+        return false
+      }
+    }
+    return coordinator.escalate(
+      to: wider, engineIndex: engineIndex, reconstructible: reconstructible)
+  }
+
+  /// Remove the device from both owners. Removal is terminal in each:
+  /// drains and indications still run, but neither owner can rebind this
+  /// epoch afterwards.
+  public static func removeDevice(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: inout KMetalAdapterEpoch
+  ) {
+    adapter.remove()
+    coordinator.removeDevice()
+  }
+
+  /// Reconcile indication delivery only after the adapter epoch owner
+  /// accounts for every enrolled client. Closing a client withdraws that
+  /// client's obligation in the epoch owner, so a dead client cannot hold
+  /// recovery open, but no open client may be skipped.
+  @discardableResult
+  public static func reconcileIndications(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: borrowing KMetalAdapterEpoch
+  ) -> Bool {
+    guard adapter.pendingIndications == 0,
+      coordinator.indicationState() == .indicating
+    else { return false }
+    return coordinator.reconcileIndications()
+  }
+
+  /// Rebind the adapter epoch and close the recovery bookkeeping in the
+  /// specification's order. The replacement facts must name the same
+  /// adapter and device with a strictly later epoch. false performs no
+  /// rebind and does not close the recovery. The adapter transition is
+  /// made only when every recovery drain and indication obligation has
+  /// already reached the coordinator's rebind stage.
+  @discardableResult
+  public static func finish(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: inout KMetalAdapterEpoch,
+    replacement: KMetalAdapterEpochFacts
+  ) -> Bool {
+    guard coordinator.scope == .engine || coordinator.scope == .device,
+      coordinator.currentStage == .rebind,
+      coordinator.outstandingDrains == 0,
+      adapter.state == .ending,
+      adapter.pendingIndications == 0,
+      !replacement.replacing,
+      replacement.adapter == adapter.facts.adapter,
+      replacement.device == adapter.facts.device,
+      replacement.epoch > adapter.facts.epoch
+    else { return false }
+    guard adapter.rebind(to: replacement) else { return false }
+    return coordinator.finish(freshEpoch: replacement.epoch)
   }
 }

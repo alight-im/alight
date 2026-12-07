@@ -153,12 +153,16 @@ public struct GpuShareRegistry: ~Copyable {
     guard allocation.id == allocationID, allocation.chargedProcess == process,
       offset < allocation.bytes, bytes <= allocation.bytes - offset
     else { return false }
-    if allocation.backing == .deviceLocal {
+    switch allocation.backing {
+    case .system:
+      return memoryObject == 0
+    case .deviceLocal:
       return allocation.deviceMemoryBase != nil
         && allocation.deviceMemoryObject == memoryObject
         && allocation.deviceMemoryDevice == device
+    case .firmwareResident:
+      return false
     }
-    return memoryObject == 0
   }
 
   /// Export an admitted resource with an explicit usage-rights subset. The

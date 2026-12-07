@@ -94,6 +94,9 @@ final class KMetalFirmwareTests: XCTestCase {
       XCTAssertNil(firmware.admit(
         memory: firmwareMemory(bytes: 2048), evidence: firmwareEvidence()))
       XCTAssertNil(firmware.admit(
+        memory: firmwareMemory(address: UInt64.max - 2047), evidence: firmwareEvidence()),
+        "a device-address extent that wraps admitted firmware memory")
+      XCTAssertNil(firmware.admit(
         memory: firmwareMemory(access: KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite),
         evidence: firmwareEvidence()))
       XCTAssertNil(firmware.admit(

@@ -173,13 +173,17 @@ public struct GpuResourceRegistry: ~Copyable {
     guard allocation.chargedProcess == context.process,
       offset < allocation.bytes, bytes <= allocation.bytes - offset
     else { return nil }
-    if allocation.backing == .deviceLocal {
+    switch allocation.backing {
+    case .system:
+      return 0
+    case .deviceLocal:
       guard allocation.deviceMemoryObject != nil, allocation.deviceMemoryBase != nil,
         allocation.deviceMemoryDevice == context.device
       else { return nil }
       return allocation.deviceMemoryObject
+    case .firmwareResident:
+      return nil
     }
-    return 0
   }
 
   private mutating func create(

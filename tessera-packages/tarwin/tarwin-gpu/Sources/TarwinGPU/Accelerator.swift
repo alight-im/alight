@@ -961,17 +961,19 @@ public struct GpuAcceleratorScheduler: ~Copyable {
   }
 
   /// Enter a low-power state. A live executing batch can cross the transition
-  /// only when the trusted family facts and the current firmware evidence both
-  /// say execution state was frozen exactly. Otherwise the driver must drain
-  /// or explicitly fail the work first. Formed but unexecuted batches are not
-  /// device state and remain isolated ownership records across the transition.
+  /// only into `.suspended`, and only when the trusted family facts and the
+  /// current firmware evidence both say execution state was frozen exactly.
+  /// `.off` has no execution context to resume, so live work must drain or be
+  /// explicitly failed before power removal. Formed but unexecuted batches are
+  /// not device state and remain isolated ownership records across the transition.
   public mutating func finishQuiesce(
     target: GpuAcceleratorPowerState, executionStatePreserved: Bool
   ) -> Bool {
     guard power == .quiescing, target == .suspended || target == .off else { return false }
     if activeExecution >= 0 {
       let index = Int(activeExecution)
-      guard facts.preservesExecutionState, executionStatePreserved,
+      guard target == .suspended,
+        facts.preservesExecutionState, executionStatePreserved,
         batches[index].phase == gpuAcceleratorBatchExecuting
       else { return false }
       batches[index].phase = gpuAcceleratorBatchSuspended

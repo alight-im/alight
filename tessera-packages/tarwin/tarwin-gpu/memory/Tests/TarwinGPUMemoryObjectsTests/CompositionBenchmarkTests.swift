@@ -29,7 +29,7 @@ final class CompositionBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 91, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(
         objects: population + 2, frames: 64, objectPages: 3)

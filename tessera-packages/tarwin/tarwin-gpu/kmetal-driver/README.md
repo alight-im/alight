@@ -433,8 +433,11 @@ and serial; unknown, duplicate or cross-owner evidence faults the batch rather
 than being retried or coalesced. Terminal events carry the validated
 publication and frozen program digest back exactly once. Reset draining,
 managed suspend/resume and terminal power loss distinguish `.reset`,
-`.faulted` and `.powerLost` while preserving positive completion evidence;
-in-place retry is never invented. Admission, completion, ordering and
+`.faulted` and `.powerLost` while preserving positive completion evidence.
+Live execution can enter suspension only when trusted family capability and
+current firmware evidence both prove exact preservation; power removal has
+no execution context to resume, so `.off` first requires drain or explicit
+failure. In-place retry is never invented. Admission, completion, ordering and
 retirement use fixed caller-owned direct-index/open-addressed storage rather
 than scans over retired history. Tests: `KMetalAcceleratorTests` and
 `KMetalAcceleratorScaleBenchmarkTests`.
@@ -502,26 +505,36 @@ each hardware counter once with its scope and the exact hardware fact of
 per-context attribution isolation (`KMetalCounterDevice` is the family's
 read and reset access), and at most one context holds it at a time. Opening
 validates the driver's proofs, never the client's request: any open needs a
-live context carrying the `performance` operation class, which it has only
-when the kernel's entitlement query admitted `tessera.kmetal.performance`;
-a context-scoped counter opens only when the hardware isolates attribution,
-since an unisolated one would report other clients' work; an adapter-wide
-counter opens only with the driver's proof of the broader profiling
+live freshly resolved context carrying the `performance` operation class,
+which it has only when the kernel's entitlement query admitted
+`tessera.kmetal.performance`; a context-scoped counter opens only when the
+hardware isolates attribution, since an unisolated one would report other
+clients' work; an adapter-wide counter opens only with the driver's proof of the broader profiling
 authority (the system-wide profiling authority of section 28), because it
-can reveal every client's activity. The table keeps no values — the device
-is the counter — and when a context's epoch ends every counter it held is
-reset through the device and the hold dies with the epoch, so no client
+can reveal every client's activity. Every read repeats the current
+performance-operation check, and an adapter-wide read repeats the broader
+authority proof rather than treating the open as continuing authority. The
+table keeps no values — the device is the counter — and when a context's
+epoch ends every counter it held is reset through the device and the hold dies with the epoch, so no client
 reads counter state another client's work produced; a counter the device
-does not reset is unregistered rather than reused with uncertain state.
-`open`, `read` and `close` are a direct index plus a generation; ending a
+does not reset is unregistered rather than reused with uncertain state;
+only a later explicit registration with fresh trusted hardware evidence can
+bring that family counter back. Family counter numbers resolve through
+caller-owned open-addressed index storage whose entries are never deleted,
+so reset failures do not accumulate tombstones across history. `open`,
+`read` and `close` are an indexed lookup plus a generation; ending a
 context walks the table once, bounded by the hardware counters that exist.
+Registration uses the same index and a constant-time free list rather than
+scanning existing counters.
 
 The package decision the rule leaves open: the broader profiling authority
-reaches the table as the `adapterWideAuthority` proof bit of `open`, which
-the driver answers from its own kernel query, because the seven GPU
-operation entitlements of section 25.4 name no adapter-wide class and the
-operation word a context carries is exactly those seven. Tests:
-`KMetalCounterTests`.
+reaches the table as the `adapterWideAuthority` proof bit of `open` and of
+every adapter-wide `read`, which the driver answers from its own kernel
+query, because the seven GPU operation entitlements of section 25.4 name no
+adapter-wide class and the operation word a context carries is exactly those seven. Tests:
+`KMetalCounterTests`; scale evidence: `KMetalCounterScaleBenchmarkTests`
+repeats open/read/close beside 1,024 registrations after thousands of
+failed resets and explicit re-registrations.
 
 ## Logging control
 

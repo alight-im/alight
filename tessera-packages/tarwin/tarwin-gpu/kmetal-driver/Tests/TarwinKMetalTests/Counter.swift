@@ -20,20 +20,33 @@ private final class CounterHarness: KMetalCounterDevice {
   }
 }
 
+private func withCounterDevice<Device: KMetalCounterDevice>(
+  capacity: Int = 8,
+  device: Device,
+  operations: UInt64 = KMetalOperation.render | KMetalOperation.performance,
+  _ body: (inout KMetalCounterTable<Device>, inout KMetalContext) -> Void
+) {
+  var counterSlots = [KMetalCounterSlot](repeating: KMetalCounterSlot(), count: capacity)
+  var indexSlots = [KMetalCounterIndexSlot](repeating: KMetalCounterIndexSlot(), count: capacity * 2)
+  counterSlots.withUnsafeMutableBufferPointer { counterSlots in
+    indexSlots.withUnsafeMutableBufferPointer { indexSlots in
+      guard var counters = KMetalCounterTable(
+        slots: counterSlots, index: indexSlots, device: device),
+        var context = KMetalContext(
+          process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
+      else { return XCTFail("setup refused") }
+      body(&counters, &context)
+    }
+  }
+}
+
 private func withCounters(
   capacity: Int = 8,
   operations: UInt64 = KMetalOperation.render | KMetalOperation.performance,
   _ body: (inout KMetalCounterTable<CounterHarness>, inout KMetalContext) -> Void
 ) {
-  var counterSlots = [KMetalCounterSlot](repeating: KMetalCounterSlot(), count: capacity)
-  counterSlots.withUnsafeMutableBufferPointer { counterSlots in
-    let harness = CounterHarness()
-    guard var counters = KMetalCounterTable(slots: counterSlots, device: harness),
-      var context = KMetalContext(
-        process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
-    else { return XCTFail("setup refused") }
-    body(&counters, &context)
-  }
+  withCounterDevice(
+    capacity: capacity, device: CounterHarness(), operations: operations, body)
 }
 
 /// Performance counters as device resources (Tarwin.md section 22.10 rule 3).
@@ -69,7 +82,10 @@ final class KMetalCounterTests: XCTestCase {
       // An adapter-wide counter opens only with the broader profiling
       // authority.
       XCTAssertNil(counters.open(counter: 3, context: context, adapterWideAuthority: false))
-      XCTAssertNotNil(counters.open(counter: 3, context: context, adapterWideAuthority: true))
+      guard let wide = counters.open(counter: 3, context: context, adapterWideAuthority: true)
+      else { return XCTFail("adapter-wide counter refused") }
+      XCTAssertNil(counters.read(wide, context: context, adapterWideAuthority: false))
+      XCTAssertNotNil(counters.read(wide, context: context, adapterWideAuthority: true))
       // An unregistered counter and an already held one do not open.
       XCTAssertNil(counters.open(counter: 9, context: context, adapterWideAuthority: true))
       XCTAssertNil(counters.open(counter: 3, context: context, adapterWideAuthority: true))
@@ -82,13 +98,17 @@ final class KMetalCounterTests: XCTestCase {
       guard let counter = counters.open(counter: 1, context: context, adapterWideAuthority: false)
       else { return XCTFail() }
       counters.withDevice { $0.values[1] = 77 }
-      XCTAssertEqual(counters.read(counter, context: context), 77)
+      XCTAssertEqual(counters.read(counter, context: context, adapterWideAuthority: false), 77)
       // Another context of the same epoch, and a stale epoch, read nothing.
       guard var other = KMetalContext(process: 5, adapter: 31, id: 45, epoch: 7, operations: KMetalOperation.performance)
       else { return XCTFail() }
-      XCTAssertNil(counters.read(counter, context: other))
+      XCTAssertNil(counters.read(counter, context: other, adapterWideAuthority: false))
+      guard var unprivileged = KMetalContext(
+        process: 5, adapter: 31, id: 44, epoch: 7, operations: KMetalOperation.render)
+      else { return XCTFail() }
+      XCTAssertNil(counters.read(counter, context: unprivileged, adapterWideAuthority: false))
       context.indicate(.reset)
-      XCTAssertNil(counters.read(counter, context: context))
+      XCTAssertNil(counters.read(counter, context: context, adapterWideAuthority: false))
     }
   }
 
@@ -109,7 +129,7 @@ final class KMetalCounterTests: XCTestCase {
       guard
         let again = counters.open(counter: 1, context: context, adapterWideAuthority: false)
       else { return XCTFail() }
-      XCTAssertEqual(counters.read(again, context: context), 0)
+      XCTAssertEqual(counters.read(again, context: context, adapterWideAuthority: false), 0)
     }
   }
 
@@ -149,6 +169,87 @@ final class KMetalCounterTests: XCTestCase {
       XCTAssertNil(counters.open(counter: 1, context: context, adapterWideAuthority: false))
       XCTAssertNil(counters.registration(of: 1))
       XCTAssertNotNil(counters.registration(of: 2))
+    }
+  }
+
+  func testAFailedCounterReentersOnlyThroughFreshExplicitRegistration() {
+    withCounters { counters, context in
+      registered(&counters)
+      counters.withDevice { $0.refuseReset = true }
+      guard let counter = counters.open(counter: 1, context: context, adapterWideAuthority: false)
+      else { return XCTFail() }
+      XCTAssertTrue(counters.close(counter))
+      XCTAssertNil(counters.registration(of: 1))
+
+      counters.withDevice { $0.refuseReset = false }
+      XCTAssertTrue(
+        counters.register(familyIndex: 1, scope: .context, contextIsolated: true),
+        "positive fresh hardware evidence could not replace dead registration state")
+      XCTAssertFalse(counters.isOpen(counter), "the reset failure resurrected a stale counter ticket")
+      guard let fresh = counters.open(counter: 1, context: context, adapterWideAuthority: false)
+      else { return XCTFail() }
+      XCTAssertTrue(counters.close(fresh))
+      XCTAssertTrue(
+        counters.register(familyIndex: 1, scope: .context, contextIsolated: true) == false,
+        "the live counter was registered twice")
+    }
+  }
+}
+
+private final class ScaleCounterDevice: KMetalCounterDevice {
+  var reads = 0
+  var resets = 0
+  var refuseReset = false
+
+  func readCounter(_ familyIndex: UInt64) -> UInt64? {
+    reads += 1
+    return 1
+  }
+
+  func resetCounter(_ familyIndex: UInt64) -> Bool {
+    resets += 1
+    return !refuseReset
+  }
+}
+
+/// Counter lookup is on the profiling path of a busy driver: it must stay
+/// proportional to the one named counter, not to how many hardware counters
+/// the adapter registered or how many generations retired.
+final class KMetalCounterScaleBenchmarkTests: XCTestCase {
+  func testOpenReadCloseCostDoesNotGrowWithRegisteredCounterCountOrHistory() {
+    withCounterDevice(capacity: 1024, device: ScaleCounterDevice()) { counters, context in
+      for family in 1...UInt64(1023) {
+        XCTAssertTrue(counters.register(familyIndex: family, scope: .context, contextIsolated: true))
+      }
+
+      // Retire and explicitly re-register the same uncertain counter many
+      // times before measuring. Its index entry is replaced in place, so this
+      // history neither consumes index cells nor lengthens later probes.
+      XCTAssertTrue(counters.register(familyIndex: 4096, scope: .context, contextIsolated: true))
+      for _ in 0..<2_048 {
+        counters.withDevice { $0.refuseReset = true }
+        guard let failed = counters.open(counter: 4096, context: context, adapterWideAuthority: false),
+          counters.close(failed)
+        else { return XCTFail("failed-reset history setup refused") }
+        counters.withDevice { $0.refuseReset = false }
+        guard counters.register(familyIndex: 4096, scope: .context, contextIsolated: true)
+        else { return XCTFail("failed-reset history setup could not re-register") }
+      }
+
+      var completed = 0
+      flat(
+        "kmetal counter open+read+close beside 1,024 registrations and 2,048 reset failures",
+        iterations: 40_000, batch: 4_000
+      ) { iteration in
+        let family = UInt64(iteration % 1023 + 1)
+        guard let counter = counters.open(counter: family, context: context, adapterWideAuthority: false),
+          counters.read(counter, context: context, adapterWideAuthority: false) == 1,
+          counters.close(counter)
+        else { return false }
+        completed += 1
+        return true
+      }
+      XCTAssertEqual(completed, 40_000)
     }
   }
 }

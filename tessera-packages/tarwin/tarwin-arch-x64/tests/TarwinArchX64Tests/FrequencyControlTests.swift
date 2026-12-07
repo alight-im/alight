@@ -41,6 +41,22 @@ private let amdFeatures = X64FrequencyControlFeatures(
   amdPStateControl: true,
   amdCollaborativePerformance: true)
 
+private let amdFloorFeatures = X64FrequencyControlFeatures(
+  speedStep: false,
+  hardwarePerformanceStates: false,
+  frequencyFeedbackCounters: true,
+  amdPStateControl: true,
+  amdCollaborativePerformance: true,
+  amdCollaborativePerformanceFloorPriority: true)
+
+private let amdBoostFeatures = X64FrequencyControlFeatures(
+  speedStep: false,
+  hardwarePerformanceStates: false,
+  frequencyFeedbackCounters: false,
+  amdPStateControl: true,
+  amdCollaborativePerformance: false,
+  amdCorePerformanceBoost: true)
+
 private func field(
   _ msr: UInt32,
   width: UInt8,
@@ -64,17 +80,22 @@ private func field(
   #expect(intel.hardwarePerformanceStates)
   #expect(intel.frequencyFeedbackCounters)
   #expect(!intel.amdPStateControl && !intel.amdCollaborativePerformance)
+  #expect(!intel.amdCollaborativePerformanceFloorPriority)
 
   let amd = X64FrequencyControlFeatures(
     vendor: .amd,
     leaf1ECX: 1 << 7,
     leaf6EAX: 1 << 7,
     leaf6ECX: 1,
-    powerEDX: 1 << 7,
+    powerEDX: (1 << 7) | (1 << 9) | (1 << 16),
     extendedEBX: 1 << 27)
   #expect(!amd.speedStep && !amd.hardwarePerformanceStates)
-  #expect(!amd.frequencyFeedbackCounters)
+  // APERF/MPERF feedback is architectural hardware-coordination evidence on
+  // both vendors; it is independent of the vendor-specific control registers.
+  #expect(amd.frequencyFeedbackCounters)
   #expect(amd.amdPStateControl && amd.amdCollaborativePerformance)
+  #expect(amd.amdCorePerformanceBoost)
+  #expect(amd.amdCollaborativePerformanceFloorPriority)
 
   let bare = X64FrequencyControlFeatures(
     vendor: .intel, leaf1ECX: 0, leaf6EAX: 0, leaf6ECX: 0, powerEDX: 0, extendedEBX: 0)
@@ -92,6 +113,11 @@ private func field(
   let both = complete.intersected(with: partial)
   #expect(both.speedStep && both.frequencyFeedbackCounters)
   #expect(!both.hardwarePerformanceStates)
+
+  #expect(amdFloorFeatures.intersected(with: amdFloorFeatures).amdCollaborativePerformanceFloorPriority)
+  #expect(!amdFloorFeatures.intersected(with: amdFeatures).amdCollaborativePerformanceFloorPriority)
+  #expect(amdBoostFeatures.intersected(with: amdBoostFeatures).amdCorePerformanceBoost)
+  #expect(!amdBoostFeatures.intersected(with: amdFeatures).amdCorePerformanceBoost)
 }
 
 @Test func onlyEnumeratedArchitecturalRequestRegistersAreAdmitted() throws {
@@ -111,6 +137,16 @@ private func field(
     X64FrequencyControlRegister(
       msr: X64FrequencyControlMSR.amdCollaborativePerformanceRequest,
       features: amdFeatures) == .amdCollaborativePerformanceRequest)
+  #expect(
+    X64FrequencyControlRegister(
+      msr: X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest,
+      features: amdFloorFeatures) == .amdCollaborativePerformanceFloorRequest)
+  // Floor priority is separate positive evidence: primary CPPC alone does not
+  // admit MSRC001_02B5.
+  #expect(
+    X64FrequencyControlRegister(
+      msr: X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest,
+      features: amdFeatures) == nil)
 
   // Vendor mismatches, status registers, measurement registers and unknown
   // addresses are never control destinations.
@@ -291,6 +327,37 @@ private func field(
   #expect(x64EnableSpeedStep(features: intelFeatures, registers: &deaf) == .publicationFailed)
 }
 
+@Test func amdCoreBoostUsesInvertedControlBitAndPreservesHardwareConfiguration() {
+  let bit = X64AMDCorePerformanceBoostControl.disableBit
+  var machine = FrequencyMachine(reset: [X64FrequencyControlMSR.amdHardwareConfiguration: 5])
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: false, features: amdBoostFeatures, registers: &machine) == .disabled)
+  #expect(machine.values[X64FrequencyControlMSR.amdHardwareConfiguration] == 5 | bit)
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: false, features: amdBoostFeatures, registers: &machine) == .alreadyDisabled)
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: true, features: amdBoostFeatures, registers: &machine) == .enabled)
+  #expect(machine.values[X64FrequencyControlMSR.amdHardwareConfiguration] == 5)
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: true, features: amdBoostFeatures, registers: &machine) == .alreadyEnabled)
+  #expect(machine.writes.count == 2)
+
+  var unavailable = FrequencyMachine()
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: false, features: intelFeatures, registers: &unavailable) == .unavailable)
+  #expect(unavailable.reads.isEmpty && unavailable.writes.isEmpty)
+
+  var deaf = FrequencyMachine(deaf: [X64FrequencyControlMSR.amdHardwareConfiguration])
+  #expect(
+    x64SetAMDCorePerformanceBoost(
+      enabled: false, features: amdBoostFeatures, registers: &deaf) == .publicationFailed)
+}
+
 @Test func hwpCapabilitiesAndRequestWordsRoundTripExactly() throws {
   let capabilities = try #require(
     X64HardwarePerformanceCapabilities(msr: 0x1220_2a40))
@@ -335,6 +402,149 @@ private func field(
       request, features: intelFeatures, registers: &deaf) == .publicationFailed)
 }
 
+@Test func amdCPPCCapabilitiesAndRequestWordsUseTheirArchitecturalByteOrder() throws {
+  let capabilities = try #require(
+    X64AMDCollaborativePerformanceCapabilities(msr: 0x07_402a_2012))
+  #expect(capabilities.lowestPerformance == 0x12)
+  #expect(capabilities.lowestNonlinearPerformance == 0x20)
+  #expect(capabilities.nominalPerformance == 0x2a)
+  #expect(capabilities.highestPerformance == 0x40)
+  #expect(capabilities.floorPerformanceCount == 7)
+  #expect(capabilities.hasUsablePerformanceScale)
+  let denseFloorCount = try #require(
+    X64AMDCollaborativePerformanceCapabilities(msr: 0xff_0000_0000 | 0x402a_2012))
+  #expect(denseFloorCount.floorPerformanceCount == 0xff)
+  #expect(X64AMDCollaborativePerformanceCapabilities(msr: UInt64(1) << 40) == nil)
+
+  let zeroScale = try #require(X64AMDCollaborativePerformanceCapabilities(msr: 0))
+  #expect(!zeroScale.hasUsablePerformanceScale)
+
+  let request = X64AMDCollaborativePerformanceRequest(
+    maximumPerformance: 0x40,
+    minimumPerformance: 0x12,
+    desiredPerformance: 0x2a,
+    energyPerformancePreference: 0x80)
+  // AMD orders these bytes differently from Intel HWP: maximum, minimum,
+  // desired, then energy-performance preference.
+  #expect(request.encoded == 0x802a_1240)
+  #expect(X64AMDCollaborativePerformanceRequest(msr: request.encoded) == request)
+}
+
+@Test func amdCPPCReadsArePositiveEvidenceOperations() throws {
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceCapabilities1: 0x07_402a_2012,
+    X64FrequencyControlMSR.amdCollaborativePerformanceRequest: 0xaa55_0000_802a_1240,
+  ])
+  let capabilities = try #require(
+    x64ReadAMDCollaborativePerformanceCapabilities(features: amdFeatures, registers: &machine))
+  #expect(capabilities.highestPerformance == 0x40)
+  #expect(
+    x64ReadAMDCollaborativePerformanceRequest(features: amdFeatures, registers: &machine)
+      == X64AMDCollaborativePerformanceRequest(
+        maximumPerformance: 0x40, minimumPerformance: 0x12,
+        desiredPerformance: 0x2a, energyPerformancePreference: 0x80))
+  #expect(
+    machine.reads == [
+      X64FrequencyControlMSR.amdCollaborativePerformanceCapabilities1,
+      X64FrequencyControlMSR.amdCollaborativePerformanceRequest,
+    ])
+
+  var unavailable = FrequencyMachine()
+  #expect(
+    x64ReadAMDCollaborativePerformanceCapabilities(features: intelFeatures, registers: &unavailable)
+      == nil)
+  #expect(
+    x64ReadAMDCollaborativePerformanceRequest(features: intelFeatures, registers: &unavailable)
+      == nil)
+  #expect(unavailable.reads.isEmpty)
+
+  var malformed = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceCapabilities1: UInt64(1) << 40
+  ])
+  #expect(
+    x64ReadAMDCollaborativePerformanceCapabilities(features: amdFeatures, registers: &malformed)
+      == nil)
+}
+
+@Test func amdCPPCFloorPublicationRequiresSeparateEvidenceAndPreservesUpperState() {
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest: 0xaa55_0000_00ff_ff01
+  ])
+  #expect(
+    x64WriteAMDCollaborativePerformanceFloor(
+      0x2a, features: amdFloorFeatures, registers: &machine) == .written)
+  #expect(
+    machine.values[X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest]
+      == 0xaa55_0000_00ff_ff2a)
+  #expect(
+    x64ReadAMDCollaborativePerformanceFloor(features: amdFloorFeatures, registers: &machine)
+      == 0x2a)
+
+  var noFloorEvidence = FrequencyMachine()
+  #expect(
+    x64WriteAMDCollaborativePerformanceFloor(
+      0x2a, features: amdFeatures, registers: &noFloorEvidence) == .unavailable)
+  #expect(
+    x64ReadAMDCollaborativePerformanceFloor(features: amdFeatures, registers: &noFloorEvidence)
+      == nil)
+  #expect(noFloorEvidence.reads.isEmpty && noFloorEvidence.writes.isEmpty)
+
+  var deaf = FrequencyMachine(deaf: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest
+  ])
+  #expect(
+    x64WriteAMDCollaborativePerformanceFloor(
+      0x2a, features: amdFloorFeatures, registers: &deaf) == .publicationFailed)
+}
+
+@Test func amdCPPCEnablementAndRequestPublicationAreExactlyProven() {
+  var enabled = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceEnable: 6,
+    X64FrequencyControlMSR.amdCollaborativePerformanceRequest: 0xaa55_0000_00ff_ff01,
+  ])
+  #expect(
+    x64EnableAMDCollaborativePerformance(features: amdFeatures, registers: &enabled)
+      == .enabled)
+  #expect(enabled.values[X64FrequencyControlMSR.amdCollaborativePerformanceEnable] == 7)
+  #expect(
+    x64EnableAMDCollaborativePerformance(features: amdFeatures, registers: &enabled)
+      == .alreadyEnabled)
+  #expect(enabled.writes.count == 1)
+
+  let request = X64AMDCollaborativePerformanceRequest(
+    maximumPerformance: 0x40, minimumPerformance: 0x12,
+    desiredPerformance: 0x2a, energyPerformancePreference: 0x80)
+  #expect(
+    x64WriteAMDCollaborativePerformanceRequest(
+      request, features: amdFeatures, registers: &enabled) == .written)
+  #expect(
+    enabled.values[X64FrequencyControlMSR.amdCollaborativePerformanceRequest]
+      == 0xaa55_0000_802a_1240)
+
+  var unavailable = FrequencyMachine()
+  #expect(
+    x64EnableAMDCollaborativePerformance(features: intelFeatures, registers: &unavailable)
+      == .unavailable)
+  #expect(
+    x64WriteAMDCollaborativePerformanceRequest(
+      request, features: intelFeatures, registers: &unavailable) == .unavailable)
+  #expect(unavailable.reads.isEmpty && unavailable.writes.isEmpty)
+
+  var deafEnable = FrequencyMachine(deaf: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceEnable
+  ])
+  #expect(
+    x64EnableAMDCollaborativePerformance(features: amdFeatures, registers: &deafEnable)
+      == .publicationFailed)
+
+  var deafRequest = FrequencyMachine(deaf: [
+    X64FrequencyControlMSR.amdCollaborativePerformanceRequest
+  ])
+  #expect(
+    x64WriteAMDCollaborativePerformanceRequest(
+      request, features: amdFeatures, registers: &deafRequest) == .publicationFailed)
+}
+
 @Test func frequencyCounterDeltasAndRatiosUseArchitecturalWrappingArithmetic() throws {
   let before = X64FrequencyCounterSnapshot(actual: .max - 9, reference: .max - 19)
   let after = X64FrequencyCounterSnapshot(actual: 6, reference: 9)
@@ -366,7 +576,7 @@ private func field(
       actualDelta: .max / 2 + 1, referenceDelta: 1, scale: 2) == nil)
   #expect(
     x64ScaledFrequencyRatio(
-      actualDelta: .max / 2, referenceDelta: 1, scale: 2) == .max - 1)
+      actualDelta: .max / 2, referenceDelta: 1, scale: 2) == UInt64.max - 1)
 }
 
 @Test func frequencyCounterReadRequiresPositiveEvidence() {

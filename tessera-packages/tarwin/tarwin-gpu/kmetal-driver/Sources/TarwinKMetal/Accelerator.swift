@@ -629,16 +629,19 @@ public struct KMetalAcceleratorScheduler: ~Copyable {
   }
 
   /// Enter a low-power state. Live execution can cross the transition only
-  /// when trusted family capabilities and current firmware evidence both say
-  /// its execution state was frozen bit-exactly. Otherwise the driver must
-  /// drain or explicitly fail the work first.
+  /// into `.suspended`, and only when trusted family capabilities and current
+  /// firmware evidence both say its execution state was frozen bit-exactly.
+  /// `.off` has no preserved execution context, so live work must drain or be
+  /// explicitly failed before power removal; otherwise the driver must keep
+  /// the transition open rather than silently dropping execution ownership.
   public mutating func finishQuiesce(
     target: KMetalAcceleratorPowerState, executionStatePreserved: Bool
   ) -> Bool {
     guard power == .quiescing, target == .suspended || target == .off else { return false }
     if activeExecution >= 0 {
       let index = Int(activeExecution)
-      guard facts.preservesExecutionState, executionStatePreserved,
+      guard target == .suspended,
+        facts.preservesExecutionState, executionStatePreserved,
         batches[index].phase == kmetalAcceleratorExecuting
       else { return false }
       batches[index].phase = kmetalAcceleratorSuspended

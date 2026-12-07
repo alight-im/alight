@@ -161,6 +161,17 @@ public struct KMetalMemoryAllocationDescription: Equatable {
   public let useCount: UInt32
 }
 
+/// The exact composition facts of one live external-use generation.
+/// Returning the allocation ticket rather than a restated allocation number
+/// lets a composition prove that a firmware, translation or mapping use is
+/// paired with the allocation it was created for before either side mutates.
+public struct KMetalMemoryUseDescription: Equatable {
+  public let allocation: KMetalMemoryAllocationTicket
+  public let kind: KMetalMemoryUseKind
+  public let protectedPath: Bool
+  public let cpuReadable: Bool
+}
+
 /// What an attempt to retire an allocation came to.
 public enum KMetalMemoryAllocationRelease: Equatable {
   /// Every alias and use drained, the kernel charge release succeeded, and
@@ -436,6 +447,25 @@ public struct KMetalMemoryAccountant: ~Copyable {
       raw: Self.ticket(generation: allocations[index].generation, index: index))
   }
 
+  /// Discard an admission that was never published and has no alias or use.
+  /// This is the rollback half of a cross-table composition operation: the
+  /// bytes leave the pressure ledger without asking for kernel charge-release
+  /// evidence because the kernel charge still belongs to the unpublished
+  /// allocation owner. It is not a retirement operation and is refused for a
+  /// retiring, referenced or stale allocation.
+  public mutating func discardAdmission(_ ticket: KMetalMemoryAllocationTicket) -> Bool {
+    guard let index = allocationIndex(ticket), let backing = backing(of: index),
+      !allocations[index].retiring,
+      allocations[index].aliasCount == 0, allocations[index].useCount == 0
+    else { return false }
+    let bytes = allocations[index].bytes
+    subtract(bytes, from: backing)
+    totalBytes -= bytes
+    if allocations[index].protected { protectedBytes -= bytes }
+    releaseAllocationSlot(index: index)
+    return true
+  }
+
   /// Resolve one exact live allocation generation. Retiring allocations
   /// still resolve: their bytes and drain state are honest pressure evidence
   /// even though they admit no new references.
@@ -605,6 +635,21 @@ public struct KMetalMemoryAccountant: ~Copyable {
     else { return false }
     return uses[unpacked.index].live
       && uses[unpacked.index].generation == unpacked.generation
+  }
+
+  /// Resolve one exact live external-use generation. Compositions use this
+  /// before paired mutations so one object's drain cannot consume another
+  /// allocation's reference; reading never mutates the ticket.
+  public func resolveUse(_ ticket: KMetalMemoryUseTicket) -> KMetalMemoryUseDescription? {
+    guard let unpacked = Self.unpack(ticket.raw, count: uses.count),
+      uses[unpacked.index].live,
+      uses[unpacked.index].generation == unpacked.generation,
+      let kind = KMetalMemoryUseKind(rawValue: uses[unpacked.index].kind)
+    else { return nil }
+    return KMetalMemoryUseDescription(
+      allocation: KMetalMemoryAllocationTicket(raw: uses[unpacked.index].allocationRaw),
+      kind: kind, protectedPath: uses[unpacked.index].protectedPath,
+      cpuReadable: uses[unpacked.index].cpuReadable)
   }
 
   /// End exactly one external-use generation. The ticket carries the

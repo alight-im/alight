@@ -384,7 +384,8 @@ public struct KMetalFirmwareController: ~Copyable {
   /// Admit one frozen verified image for this adapter epoch. Nothing is kept
   /// when the evidence, exact adapter identity or memory composition refuses;
   /// a refused admission writes no slot. The memory extent must be exactly
-  /// device-read, frozen and epoch-current.
+  /// device-read, frozen, epoch-current and non-wrapping in both allocation
+  /// offset and device address.
   public mutating func admit(
     memory: KMetalFirmwareMemoryProof, evidence: KMetalFirmwareEvidence
   ) -> KMetalFirmwareImage? {
@@ -397,7 +398,8 @@ public struct KMetalFirmwareController: ~Copyable {
       memory.allocation != 0, memory.translation != 0, memory.bytes == evidence.bytes,
       memory.access == KMetalBufferAccess.deviceRead, memory.frozen,
       memory.slotEpoch == adapter.epoch,
-      memory.offset <= UInt64.max - memory.bytes
+      memory.offset <= UInt64.max - memory.bytes,
+      memory.address <= UInt64.max - memory.bytes
     else { return nil }
     let index = Int(freeHead)
     guard slots[index].generation < Self.maximumGeneration else { return nil }
@@ -649,6 +651,41 @@ public struct KMetalFirmwareController: ~Copyable {
     }
     finishOperation()
     return .accepted
+  }
+
+  /// Discard an image admission before any start transaction or firmware
+  /// transaction could publish it to the device. This is the rollback half of
+  /// a memory-composition operation: admission itself only records immutable
+  /// image evidence in driver storage, so a composition that cannot acquire
+  /// the paired memory charge/reference can withdraw it without inventing
+  /// device-drain evidence. A started, active, pending, closed or stale image
+  /// is never discardable through this path.
+  public mutating func discardAdmission(_ image: KMetalFirmwareImage) -> Bool {
+    guard let index = imageIndex(held: image.raw), !slots[index].closed,
+      slots[index].uses == 0, activeImageRaw != image.raw,
+      pendingImageRaw != image.raw
+    else { return false }
+    let generation = slots[index].generation
+    slots[index] = KMetalFirmwareImageSlot()
+    slots[index].generation = generation
+    imageCount -= 1
+    if generation < Self.maximumGeneration {
+      slots[index].generation = generation + 1
+      slots[index].nextFree = freeHead
+      freeHead = Int32(index)
+    } else {
+      slots[index].nextFree = -1
+    }
+    return true
+  }
+
+  /// The number of start-transaction references whose positive device/IOMMU
+  /// drain is still outstanding for `image`, or nil for a stale image. This
+  /// is serialized composition evidence used before paired memory-reference
+  /// mutation; it is not client authority.
+  public func undrainedStartReferences(of image: KMetalFirmwareImage) -> UInt32? {
+    guard let index = imageIndex(held: image.raw) else { return nil }
+    return slots[index].uses
   }
 
   /// Record one positive device/IOMMU drain of a reference created by a start

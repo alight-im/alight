@@ -193,7 +193,7 @@ final class KMetalCaptureTests: XCTestCase {
       XCTAssertEqual(
         fourth.recordedCommand?.barrier?.visibility,
         KMetalVisibility.device | KMetalVisibility.resourceAlias)
-      XCTAssertNil(capture.record(session, at: 4))
+      XCTAssertNil(capture.record(session, at: 5))
       XCTAssertEqual(capture.facts(of: session)?.batches, 1)
       XCTAssertEqual(capture.facts(of: session)?.saturated, false)
     }

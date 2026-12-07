@@ -40,6 +40,20 @@ enum GpuContextsResourcesProgramsGuide {
         Resource admission composes the live context proof, the charged process allocation, the exact object-local extent, the device-local Memory object and device identity where applicable, the explicit usage capabilities and the operation-class authority as one step. Command validation then resolves the object again — same context, exact operation class, current entitlement intersection — and denies absent usage, foreign contexts, stale generations, removed objects and authority lost to a tightened ceiling. Scanout, rendering and blit usage require the render class; video reference use names decode or encode exactly; protected usage requires the protected class. Objects close to new work immediately at destruction while their memory, translation and execution uses drain behind exact completion evidence, so closing the last client reference never releases device memory early (section 22.6 rule 1).
         """#)
 
+        DocText("Video objects are explicit admissions").docHeading(1).tocID("video-objects")
+
+        DocText(#"""
+        Video decode and encode never treat codec state as ambient memory. A bitstream input is an explicit buffer admitted in the bitstream-input role with device-read access, and an encode bitstream output is admitted in the bitstream-output role with device-write access. Entropy state is an explicit buffer admitted with device-read and device-write access. Reference frames, reconstruction buffers, encoder input images and decoder output images are textures carrying the video-reference usage, dimensions inside the session's admitted resolution range and exactly the session's output format where they are output images. The family decides which of these explicit roles one codec operation needs; portable admission already refuses impossible storage kinds, missing device directions, wrong formats, foreign contexts, stale session generations and crossings of the protected boundary.
+        """#)
+
+        DocText(#"""
+        `KMetalVideoObjectTable` makes the lifetime of those roles exact. Admission resolves the live session and resource in one serialized composition, freezes the object facts as private evidence and retains the underlying buffer or texture before publication. Closing the client's resource reference therefore cannot free memory the session still names. Closing the video object ends resolution immediately, while the resource retention remains until submitted device work and the family's reference, reconstruction, entropy and firmware references have drained. Reference capacity counts open reference-frame admissions only: closing one releases capacity at once, but never releases memory early.
+        """#)
+
+        DocText(#"""
+        Session teardown is proportional to the work it owns. The table keeps intrusive per-session object links, so reset or session close visits exactly that session's live admissions and never scans unrelated objects or sessions. This matters at codec scale: reference frames and reconstruction state can number in the thousands, yet ending one session must remain bounded by that session's ownership and independent of driver history.
+        """#)
+
         DocText("Programs are frozen evidence").docHeading(1).tocID("programs")
 
         DocText(#"""

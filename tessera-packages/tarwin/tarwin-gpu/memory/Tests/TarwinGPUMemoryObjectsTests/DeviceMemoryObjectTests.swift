@@ -34,7 +34,7 @@ final class DeviceMemoryObjectTests: XCTestCase {
       var allocation = GpuAllocation(id: 31, bytes: objectBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = tableStorage()
@@ -215,7 +215,7 @@ final class DeviceMemoryObjectTests: XCTestCase {
       var allocation = GpuAllocation(id: 32, bytes: objectBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = tableStorage()
@@ -260,7 +260,7 @@ final class DeviceMemoryObjectTests: XCTestCase {
       var allocation = GpuAllocation(id: 33, bytes: objectBytes, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
       let storage = tableStorage()

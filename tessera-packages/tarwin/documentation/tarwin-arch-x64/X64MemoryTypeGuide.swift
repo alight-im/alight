@@ -50,7 +50,21 @@ enum X64MemoryTypeGuide {
         DocText("MTRRs remain separate evidence").docHeading(1).tocID("mtrrs-remain-separate")
 
         DocText(#"""
-        PAT publication proves what the leaf indices mean. It does not by itself prove the final effective memory type of every physical range, because memory-type range registers can override or combine with PAT behavior on x64. Tarwin keeps that as separate firmware/machine evidence. In particular, frame-buffer apertures, device registers and ordinary RAM ownership still come from the memory map and device inventory; the architecture port must not guess that a range is write-combining merely because its PAT index says WC.
+        PAT publication proves what the leaf indices mean. It does not by itself prove the final effective memory type of every physical range, because memory-type range registers (MTRRs) describe physical memory underneath the mapping. The architecture port now owns both halves of that evidence. IA32_MTRRCAP supplies the implemented variable-pair count, fixed-register support and write-combining support; IA32_MTRR_DEF_TYPE supplies the default type and the fixed/global enables; the eleven fixed images and validated variable base/mask pairs supply range types. The architecture boundary reads them only through exact helpers: control evidence is read in capability-then-default order after positive CPU admission, fixed images are read in architectural register order and exactly VCNT variable base/mask pairs are read into caller-owned storage. Variable pair contents are validated before the first publication write, so malformed machine evidence cannot leave a partially updated map. Tarwin decodes them exactly, including the architectural bitwise mask relation rather than a contiguous-range approximation. Reserved bits, reserved encodings, missing register pairs and counts beyond the package's fixed evidence storage bound are malformed evidence rather than inputs to be partially scanned.
+        """#)
+
+        DocText(#"""
+        Range resolution follows the architectural precedence exactly. Fixed ranges win only below one MiB and only when implemented and enabled. Identical variable overlaps are exact, UC dominates variable overlaps, and a write-through/write-back overlap resolves to write-through. Any other differing overlap is architectural undefined behavior, so Tarwin reports failure evidence instead of inventing a conservative answer. Disabled MTRRs make every physical address UC, while an enabled map falls back to the default type when no range matches. Frame-buffer apertures, device registers and ordinary RAM ownership still come from the memory map and device inventory; the architecture port must not guess that a range is write-combining merely because its PAT index says WC.
+        """#)
+
+        DocText("Effective types and multiprocessor consistency").docHeading(1).tocID("effective-types-and-consistency")
+
+        DocText(#"""
+        Effective memory type composition applies the complete architectural table for the MTRR type of the physical granule and the PAT type selected by the leaf, including every write-protected MTRR row. In Tarwin's ordinary rows, UC physical memory cannot be made cacheable except through a WC PAT request; WB RAM can be weakened to UC, WT or WC but remains WB only for a WB entry; WC from either side wins over cacheable WB/WT forms. UC- is a PAT encoding and never valid MTRR evidence, so presenting it as physical-range input remains fail-closed. When fixed ranges are implemented and enabled their exact images are mandatory inside the first MiB; above that domain an address answer need not inspect low-memory evidence. Large-page admission additionally requires one uniform MTRR type across every four-kilobyte granule, and processor admission compares exact raw control, fixed and variable images across CPUs because the architecture requires one identical machine map.
+        """#)
+
+        DocText(#"""
+        Reprogramming MTRRs remains outside this decoding surface. It requires interrupt control, cache disable/flush, TLB invalidation and coordinated multiprocessor serialization owned by boot composition. The architecture package supplies exact evidence and composition behavior; boot composition owns the machine-wide transition and live hardware validation.
         """#)
 
         DocText("Evidence ladder").docHeading(1).tocID("evidence-ladder")
@@ -60,3 +74,4 @@ enum X64MemoryTypeGuide {
         """#)
     }
 }
+

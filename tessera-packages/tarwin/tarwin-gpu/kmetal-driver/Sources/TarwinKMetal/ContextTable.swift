@@ -74,6 +74,10 @@ public struct KMetalAdapterEpoch: ~Copyable {
   public var epoch: UInt64 { facts.epoch }
   /// Contexts of the live enrollment still owed the current indication.
   public var pendingIndications: Int { pending }
+  /// The indication clients of the current end or loss transition are owed,
+  /// or nil while the epoch is live. This is evidence for the recovery
+  /// composition, never delivery authority by itself.
+  public var currentIndication: KMetalEpochIndication? { indication }
 
   /// End admission into this epoch. Every enrolled context becomes owed the
   /// indication; a context whose client reference closes first stops being

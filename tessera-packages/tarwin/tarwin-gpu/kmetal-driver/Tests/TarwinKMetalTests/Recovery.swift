@@ -184,6 +184,45 @@ private func recoveryReport(
     kind: .hang, addressClass: .none, recoveryPossible: true)!
 }
 
+private func adapterRecoveryFacts(epoch: UInt64) -> KMetalAdapterEpochFacts? {
+  KMetalAdapterEpochFacts(
+    adapter: 31, device: 41, epoch: epoch,
+    supportedOperations: KMetalOperation.all, capabilities: 0b11)
+}
+
+/// One adapter epoch, context table and recovery coordinator over fixed
+/// storage. This fixture tests the composition itself; execution failure is
+/// not needed because no executions are enrolled in it.
+private func withAdapterRecoveryComposition(
+  _ body: (inout KMetalRecoveryCoordinator, inout KMetalAdapterEpoch, inout KMetalContextTable) -> Void
+) {
+  var recoverySlots = [KMetalRecoveryExecutionSlot](
+    repeating: KMetalRecoveryExecutionSlot(), count: 16)
+  var hashHeads = [Int32](repeating: -1, count: 16)
+  var contextHeads = [Int32](repeating: -1, count: 4)
+  var engineHeads = [Int32](repeating: -1, count: 2)
+  var contextSlots = [KMetalContextSlot](repeating: KMetalContextSlot(), count: 4)
+  recoverySlots.withUnsafeMutableBufferPointer { recoverySlots in
+    hashHeads.withUnsafeMutableBufferPointer { hashHeads in
+      contextHeads.withUnsafeMutableBufferPointer { contextHeads in
+        engineHeads.withUnsafeMutableBufferPointer { engineHeads in
+          contextSlots.withUnsafeMutableBufferPointer { contextSlots in
+            guard
+              let facts = adapterRecoveryFacts(epoch: 7),
+              var coordinator = KMetalRecoveryCoordinator(
+                slots: recoverySlots, hashHeads: hashHeads,
+                contextHeads: contextHeads, engineHeads: engineHeads),
+              var adapter = KMetalAdapterEpoch(facts: facts),
+              var contexts = KMetalContextTable(slots: contextSlots)
+            else { return XCTFail("adapter recovery fixture refused") }
+            body(&coordinator, &adapter, &contexts)
+          }
+        }
+      }
+    }
+  }
+}
+
 /// The section 22.10 rule 1 recovery composition: exact scope selection,
 /// the one stage order, exactly-once timeline failure with positive
 /// evidence preserved, escalation that only widens, terminal removal and
@@ -462,6 +501,243 @@ final class KMetalRecoveryTests: XCTestCase {
         "a reset never signals success for work that did not finish")
     }
   }
+
+  func testIndicationReconciliationCannotOvertakeTheDrains() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9) != nil
+      else { return XCTFail() }
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      record.drainsOpen = [.drainGpu]
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .drainGpu)
+      XCTAssertFalse(
+        coordinator.reconcileIndications(),
+        "indication evidence was accepted before the GPU drain completed")
+      XCTAssertEqual(coordinator.indicationState(), .draining(.drainGpu))
+      record.drainsOpen = []
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertTrue(coordinator.reconcileIndications())
+      XCTAssertEqual(coordinator.indicationState(), .ready)
+    }
+  }
+
+  func testAdapterRecoveryCompositionOrdersEpochEndIndicationAndRebind() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let first = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        let second = contexts.create(
+          process: 6, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail("context creation refused") }
+
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .context,
+          report: recoveryReport(scope: .context, context: 44),
+          engineIndex: 0, reconstructible: true),
+        "a context recovery incorrectly ended the whole adapter epoch")
+      XCTAssertEqual(adapter.state, .live)
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .engine,
+          report: recoveryReport(scope: .device),
+          engineIndex: 0, reconstructible: true),
+        "a scope narrower than the fault report ended the epoch")
+      XCTAssertEqual(adapter.state, .live)
+
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .device,
+          report: recoveryReport(scope: .device), reconstructible: true))
+      XCTAssertEqual(adapter.state, .ending)
+      XCTAssertEqual(adapter.pendingIndications, 2)
+      XCTAssertTrue(coordinator.isRecovering)
+      XCTAssertEqual(coordinator.indication, .reset)
+      XCTAssertNil(
+        contexts.create(
+          process: 7, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        "the closing epoch admitted replacement work before recovery")
+
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter),
+        "rebind evidence overtook clients still owed reset indication")
+      XCTAssertEqual(contexts.indicate(first, adapter: &adapter), .reset)
+      XCTAssertEqual(adapter.pendingIndications, 1)
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertEqual(contexts.indicate(second, adapter: &adapter), .reset)
+      XCTAssertEqual(adapter.pendingIndications, 0)
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        .rebind)
+
+      guard let sameEpoch = adapterRecoveryFacts(epoch: 7),
+        let replacement = adapterRecoveryFacts(epoch: 8)
+      else { return XCTFail("facts fixture refused") }
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: &adapter, replacement: sameEpoch),
+        "a non-advancing epoch became the replacement")
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: &adapter, replacement: replacement))
+      XCTAssertEqual(adapter.state, .live)
+      XCTAssertEqual(adapter.epoch, 8)
+      XCTAssertFalse(coordinator.isRecovering)
+      XCTAssertNotNil(
+        contexts.create(
+          process: 7, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        "the rebound epoch did not admit a fresh context")
+    }
+  }
+
+  func testAdapterRecoveryEscalationWidensResetTruthToLossExactlyOnce() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let first = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        let second = contexts.create(
+          process: 6, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail() }
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .engine,
+          report: recoveryReport(scope: .engine), engineIndex: 0,
+          reconstructible: true))
+      XCTAssertEqual(adapter.currentIndication, .reset)
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.escalate(
+          coordinator: &coordinator, adapter: &adapter, to: .device,
+          reconstructible: false),
+        "containment failure did not widen the engine recovery")
+      XCTAssertEqual(coordinator.scope, .device)
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+      XCTAssertEqual(adapter.currentIndication, .deviceLost)
+      XCTAssertEqual(adapter.pendingIndications, 2)
+
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertEqual(contexts.indicate(first, adapter: &adapter), .deviceLost)
+      XCTAssertNil(
+        contexts.indicate(first, adapter: &adapter),
+        "the same loss indication generation was delivered twice")
+      XCTAssertEqual(contexts.indicate(second, adapter: &adapter), .deviceLost)
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        .rebind)
+      guard let replacement = adapterRecoveryFacts(epoch: 8) else { return XCTFail() }
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: &adapter, replacement: replacement))
+      XCTAssertEqual(adapter.state, .live)
+    }
+  }
+
+  func testAdapterRemovalCompositionIsTerminalInBothOwners() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let context = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail() }
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .engine,
+          report: recoveryReport(scope: .engine), engineIndex: 0,
+          reconstructible: true))
+      KMetalAdapterRecoveryComposition.removeDevice(
+        coordinator: &coordinator, adapter: &adapter)
+      XCTAssertEqual(adapter.state, .removed)
+      XCTAssertEqual(adapter.currentIndication, .deviceLost)
+      XCTAssertEqual(coordinator.scope, .device)
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertEqual(contexts.indicate(context, adapter: &adapter), .deviceLost)
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertNil(
+        coordinator.advance(
+          failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
+        "removal reached a rebind stage")
+      XCTAssertTrue(coordinator.isLost)
+      guard let replacement = adapterRecoveryFacts(epoch: 8) else { return XCTFail() }
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: &adapter, replacement: replacement),
+        "a replacement epoch rebound the removed device owner")
+      XCTAssertEqual(adapter.state, .removed)
+      XCTAssertTrue(coordinator.finishLoss())
+      XCTAssertTrue(coordinator.isLost)
+      XCTAssertEqual(adapter.state, .removed)
+    }
+  }
+
+  func testFinishedRemovalRemainsTerminal() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9) != nil
+      else { return XCTFail() }
+      coordinator.removeDevice()
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertTrue(coordinator.reconcileIndications())
+      XCTAssertNil(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record))
+      XCTAssertTrue(coordinator.finishLoss())
+      XCTAssertTrue(coordinator.isLost, "finishing loss reopened the dead device epoch")
+      XCTAssertFalse(
+        coordinator.begin(
+          scope: .device, report: recoveryReport(scope: .device), reconstructible: true),
+        "a finished removal accepted a later recovery as though the device could return")
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+    }
+  }
 }
 
 /// Recovery lifecycle cost: the composition is on no hot path, but its
@@ -469,6 +745,74 @@ final class KMetalRecoveryTests: XCTestCase {
 /// independent of retired-history depth, or a long-lived driver would slow
 /// under sustained reset rates.
 final class KMetalRecoveryScaleBenchmarkTests: XCTestCase {
+  func testAdapterRecoveryCompositionCostDoesNotGrowWithEpochDepth() {
+    var recoverySlots = [KMetalRecoveryExecutionSlot](
+      repeating: KMetalRecoveryExecutionSlot(), count: 8)
+    var hashHeads = [Int32](repeating: -1, count: 8)
+    var contextHeads = [Int32](repeating: -1, count: 2)
+    var engineHeads = [Int32](repeating: -1, count: 1)
+    recoverySlots.withUnsafeMutableBufferPointer { recoverySlots in
+      hashHeads.withUnsafeMutableBufferPointer { hashHeads in
+        contextHeads.withUnsafeMutableBufferPointer { contextHeads in
+          engineHeads.withUnsafeMutableBufferPointer { engineHeads in
+            guard
+              let facts = adapterRecoveryFacts(epoch: 7),
+              var coordinator = KMetalRecoveryCoordinator(
+                slots: recoverySlots, hashHeads: hashHeads,
+                contextHeads: contextHeads, engineHeads: engineHeads),
+              var adapter = KMetalAdapterEpoch(facts: facts)
+            else { return XCTFail() }
+            var times: [UInt64] = []
+            let iterations = 4_000, batch = 400
+            var start = recoveryNanoseconds()
+            for iteration in 0..<iterations {
+              let report = KMetalFaultReport(
+                scope: .device, adapter: 31, kind: .hang, addressClass: .none,
+                recoveryPossible: true)!
+              guard
+                KMetalAdapterRecoveryComposition.begin(
+                  coordinator: &coordinator, adapter: &adapter, scope: .device,
+                  report: report, reconstructible: true)
+              else { XCTFail("begin"); return }
+              var guard_ = 0
+              while true {
+                guard_ += 1
+                if guard_ > 20 { XCTFail("adapter recovery did not converge"); return }
+                let stage = coordinator.advance(
+                  failExecution: { _, _, _ in .failed }, drainComplete: { _ in true })
+                if stage == .indicate {
+                  guard
+                    KMetalAdapterRecoveryComposition.reconcileIndications(
+                      coordinator: &coordinator, adapter: adapter)
+                  else { XCTFail("indicate"); return }
+                }
+                if stage == .rebind { break }
+              }
+              guard
+                let replacement = adapterRecoveryFacts(epoch: UInt64(iteration &+ 8)),
+                KMetalAdapterRecoveryComposition.finish(
+                  coordinator: &coordinator, adapter: &adapter, replacement: replacement)
+              else { XCTFail("finish"); return }
+              if (iteration + 1) % batch == 0 {
+                let end = recoveryNanoseconds()
+                times.append(end - start)
+                start = end
+              }
+            }
+            let half = times.count / 2
+            guard let first = times[1..<half].min(), let second = times[half...].min() else {
+              return XCTFail()
+            }
+            print(
+              "kmetal adapter recovery composition: \(Double(second) / Double(batch)) ns; batches \(times)")
+            XCTAssertLessThanOrEqual(
+              second, first * 3, "adapter recovery composition grew from \(first) to \(second) ns")
+          }
+        }
+      }
+    }
+  }
+
   func testRecoveryLifecycleCostDoesNotGrowWithGenerations() {
     var slots = [KMetalRecoveryExecutionSlot](repeating: KMetalRecoveryExecutionSlot(), count: 64)
     var hashHeads = [Int32](repeating: -1, count: 64)

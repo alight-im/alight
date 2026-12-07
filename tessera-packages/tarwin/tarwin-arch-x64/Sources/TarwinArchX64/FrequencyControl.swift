@@ -48,12 +48,24 @@ public enum X64FrequencyControlMSR {
   public static let hardwarePerformanceRequest: UInt32 = 0x774
   /// IA32_HWP_STATUS.
   public static let hardwarePerformanceStatus: UInt32 = 0x777
+  /// AMD hardware configuration register.
+  public static let amdHardwareConfiguration: UInt32 = 0xc001_0015
   /// AMD P-state control.
   public static let amdPStateControl: UInt32 = 0xc001_0062
   /// AMD P-state status.
   public static let amdPStateStatus: UInt32 = 0xc001_0063
+  /// AMD collaborative performance capability report one.
+  public static let amdCollaborativePerformanceCapabilities1: UInt32 = 0xc001_02b0
+  /// AMD collaborative performance enable.
+  public static let amdCollaborativePerformanceEnable: UInt32 = 0xc001_02b1
+  /// AMD collaborative performance capability report two.
+  public static let amdCollaborativePerformanceCapabilities2: UInt32 = 0xc001_02b2
   /// AMD collaborative performance request.
   public static let amdCollaborativePerformanceRequest: UInt32 = 0xc001_02b3
+  /// AMD collaborative performance status.
+  public static let amdCollaborativePerformanceStatus: UInt32 = 0xc001_02b4
+  /// AMD collaborative performance floor request.
+  public static let amdCollaborativePerformanceFloorRequest: UInt32 = 0xc001_02b5
 }
 
 /// One x64 CPU's frequency-control CPUID evidence. Inputs are the CPU's own
@@ -66,14 +78,22 @@ public struct X64FrequencyControlFeatures: Equatable, Sendable {
   public let speedStep: Bool
   /// IA32_HWP_REQUEST exists on this logical processor.
   public let hardwarePerformanceStates: Bool
-  /// APERF/MPERF frequency-ratio feedback exists. At present this bit is
-  /// discovered from Intel's architectural power leaf; AMD effective-frequency
-  /// evidence is a separate architectural interface and is not inferred here.
+  /// APERF/MPERF frequency-ratio feedback exists. CPUID leaf six ECX bit zero
+  /// is the architectural hardware coordination-feedback indication on both
+  /// Intel and AMD families; it is not a writable-control indication.
   public let frequencyFeedbackCounters: Bool
   /// The AMD P-state control register exists.
   public let amdPStateControl: Bool
+  /// AMD core-performance boost can be controlled through HWCR.CpbDis. This
+  /// is enable/disable control evidence, not a frequency table or guarantee
+  /// that boost is currently effective.
+  public let amdCorePerformanceBoost: Bool
   /// The AMD collaborative performance request register exists.
   public let amdCollaborativePerformance: Bool
+  /// AMD's collaborative-performance floor-priority request register exists.
+  /// This is additional control evidence; it does not by itself establish the
+  /// primary collaborative-performance request register.
+  public let amdCollaborativePerformanceFloorPriority: Bool
 
   @_semantics("tarwin.context.any")
   public init(
@@ -81,13 +101,17 @@ public struct X64FrequencyControlFeatures: Equatable, Sendable {
     hardwarePerformanceStates: Bool,
     frequencyFeedbackCounters: Bool,
     amdPStateControl: Bool,
-    amdCollaborativePerformance: Bool
+    amdCollaborativePerformance: Bool,
+    amdCollaborativePerformanceFloorPriority: Bool = false,
+    amdCorePerformanceBoost: Bool = false
   ) {
     self.speedStep = speedStep
     self.hardwarePerformanceStates = hardwarePerformanceStates
     self.frequencyFeedbackCounters = frequencyFeedbackCounters
     self.amdPStateControl = amdPStateControl
+    self.amdCorePerformanceBoost = amdCorePerformanceBoost
     self.amdCollaborativePerformance = amdCollaborativePerformance
+    self.amdCollaborativePerformanceFloorPriority = amdCollaborativePerformanceFloorPriority
   }
 
   /// Decode this CPU's vendor-specific CPUID evidence. `powerEDX` is
@@ -114,9 +138,11 @@ public struct X64FrequencyControlFeatures: Equatable, Sendable {
       self.init(
         speedStep: false,
         hardwarePerformanceStates: false,
-        frequencyFeedbackCounters: false,
+        frequencyFeedbackCounters: leaf6ECX & 1 != 0,
         amdPStateControl: powerEDX & (1 << 7) != 0,
-        amdCollaborativePerformance: extendedEBX & (1 << 27) != 0)
+        amdCollaborativePerformance: extendedEBX & (1 << 27) != 0,
+        amdCollaborativePerformanceFloorPriority: powerEDX & (1 << 16) != 0,
+        amdCorePerformanceBoost: powerEDX & (1 << 9) != 0)
     }
   }
 
@@ -131,7 +157,10 @@ public struct X64FrequencyControlFeatures: Equatable, Sendable {
       hardwarePerformanceStates: hardwarePerformanceStates && other.hardwarePerformanceStates,
       frequencyFeedbackCounters: frequencyFeedbackCounters && other.frequencyFeedbackCounters,
       amdPStateControl: amdPStateControl && other.amdPStateControl,
-      amdCollaborativePerformance: amdCollaborativePerformance && other.amdCollaborativePerformance)
+      amdCollaborativePerformance: amdCollaborativePerformance && other.amdCollaborativePerformance,
+      amdCollaborativePerformanceFloorPriority:
+        amdCollaborativePerformanceFloorPriority && other.amdCollaborativePerformanceFloorPriority,
+      amdCorePerformanceBoost: amdCorePerformanceBoost && other.amdCorePerformanceBoost)
   }
 
   /// Whether any request mechanism exists. CPU frequency measurement remains
@@ -152,6 +181,7 @@ public enum X64FrequencyControlRegister: UInt8, Equatable, Sendable {
   case intelHardwarePerformanceRequest = 1
   case amdPStateControl = 2
   case amdCollaborativePerformanceRequest = 3
+  case amdCollaborativePerformanceFloorRequest = 4
 
   @_semantics("tarwin.context.any")
   public var msr: UInt32 {
@@ -162,6 +192,8 @@ public enum X64FrequencyControlRegister: UInt8, Equatable, Sendable {
     case .amdPStateControl: return X64FrequencyControlMSR.amdPStateControl
     case .amdCollaborativePerformanceRequest:
       return X64FrequencyControlMSR.amdCollaborativePerformanceRequest
+    case .amdCollaborativePerformanceFloorRequest:
+      return X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest
     }
   }
 
@@ -180,6 +212,10 @@ public enum X64FrequencyControlRegister: UInt8, Equatable, Sendable {
     case X64FrequencyControlMSR.amdCollaborativePerformanceRequest
     where features.amdCollaborativePerformance:
       self = .amdCollaborativePerformanceRequest
+    case X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest
+    where features.amdCollaborativePerformance
+      && features.amdCollaborativePerformanceFloorPriority:
+      self = .amdCollaborativePerformanceFloorRequest
     default:
       return nil
     }
@@ -388,6 +424,49 @@ public func x64EnableSpeedStep<R: X64FrequencyControlRegisters>(
   return after & X64SpeedStepControl.enableBit != 0 ? .enabled : .publicationFailed
 }
 
+/// AMD hardware-configuration bits owned by core-performance-boost control.
+public enum X64AMDCorePerformanceBoostControl {
+  /// HWCR bit 25, CpbDis. The architectural control is inverted: clear means
+  /// boost is enabled and set means boost is disabled.
+  public static let disableBit: UInt64 = 1 << 25
+}
+
+/// Exactly how an AMD core-performance-boost control transition ended.
+public enum X64AMDCorePerformanceBoostOutcome: Equatable, Sendable {
+  case alreadyEnabled
+  case enabled
+  case alreadyDisabled
+  case disabled
+  case unavailable
+  case publicationFailed
+}
+
+/// Enable or disable AMD core-performance boost on the calling CPU through
+/// HWCR.CpbDis. Positive CPUID evidence is required before either MSR access.
+/// Every unrelated hardware-configuration bit is preserved; readback proves
+/// only the inverted boost-control bit. The result is control publication,
+/// not evidence that the machine actually boosts under thermal, power or
+/// firmware constraints.
+@_semantics("tarwin.context.any")
+public func x64SetAMDCorePerformanceBoost<R: X64FrequencyControlRegisters>(
+  enabled: Bool,
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCorePerformanceBoostOutcome {
+  guard features.amdCorePerformanceBoost else { return .unavailable }
+  let msr = X64FrequencyControlMSR.amdHardwareConfiguration
+  let before = registers.readMSR(msr)
+  let bit = X64AMDCorePerformanceBoostControl.disableBit
+  let currentlyEnabled = before & bit == 0
+  if enabled && currentlyEnabled { return .alreadyEnabled }
+  if !enabled && !currentlyEnabled { return .alreadyDisabled }
+  let value = enabled ? before & ~bit : before | bit
+  registers.writeMSR(msr, value)
+  let published = registers.readMSR(msr) & bit == (enabled ? 0 : bit)
+  guard published else { return .publicationFailed }
+  return enabled ? .enabled : .disabled
+}
+
 /// Decoded IA32_HWP_CAPABILITIES. The four level bytes are machine facts;
 /// this type deliberately does not impose a policy ordering among them. Power
 /// composition compares them with certified `_CPC`/frequency evidence instead
@@ -478,6 +557,213 @@ public func x64WriteHardwarePerformanceRequest<R: X64FrequencyControlRegisters>(
   registers.writeMSR(X64FrequencyControlMSR.hardwarePerformanceRequest, value)
   let after = registers.readMSR(X64FrequencyControlMSR.hardwarePerformanceRequest)
   return after & 0xffff_ffff == value & 0xffff_ffff ? .written : .publicationFailed
+}
+
+/// Decoded MSRC001_02B0 (AMD CPPC capability report one). The four low bytes
+/// are machine performance-scale facts and bits 39...32 report how many floor
+/// performance entries the machine exposes. They are not frequencies and are
+/// deliberately not ordered or converted here: ACPI `_CPC`, scheduler capacity
+/// and power policy own that interpretation. Reserved bits above 39 make the
+/// image malformed machine evidence.
+public struct X64AMDCollaborativePerformanceCapabilities: Equatable, Sendable {
+  public let lowestPerformance: UInt8
+  public let lowestNonlinearPerformance: UInt8
+  public let nominalPerformance: UInt8
+  public let highestPerformance: UInt8
+  public let floorPerformanceCount: UInt8
+
+  /// Decode exactly the architectural capability fields. Nil means reserved
+  /// upper bits are nonzero. Zero-valued performance levels are preserved as
+  /// machine evidence rather than replaced by guesses; composition compares
+  /// them with firmware `_CPC` and refuses inconsistent machines there.
+  @_semantics("tarwin.context.any")
+  public init?(msr: UInt64) {
+    guard msr & 0xffff_ff00_0000_0000 == 0 else { return nil }
+    lowestPerformance = UInt8(msr & 0xff)
+    lowestNonlinearPerformance = UInt8((msr >> 8) & 0xff)
+    nominalPerformance = UInt8((msr >> 16) & 0xff)
+    highestPerformance = UInt8((msr >> 24) & 0xff)
+    floorPerformanceCount = UInt8((msr >> 32) & 0xff)
+  }
+
+  /// Whether the scale can describe a controlled CPU at all. This is only a
+  /// consistency predicate, not a frequency conversion or policy ordering:
+  /// nominal and highest performance must be nonzero and nominal must not
+  /// exceed highest.
+  @_semantics("tarwin.context.any")
+  public var hasUsablePerformanceScale: Bool {
+    nominalPerformance != 0 && highestPerformance != 0
+      && nominalPerformance <= highestPerformance
+  }
+}
+
+/// The four per-logical-processor byte fields of MSRC001_02B3, AMD's CPPC
+/// request register. Unlike Intel HWP's byte order, maximum performance is
+/// the first byte, minimum performance the second, desired performance the
+/// third and energy-performance preference the fourth. A desired level of
+/// zero is the architecture's autonomous-selection encoding. Whether zero is
+/// a meaningful minimum or maximum bound is firmware/profile evidence owned
+/// by power composition, so this type preserves all byte values exactly.
+public struct X64AMDCollaborativePerformanceRequest: Equatable, Sendable {
+  public let maximumPerformance: UInt8
+  public let minimumPerformance: UInt8
+  public let desiredPerformance: UInt8
+  public let energyPerformancePreference: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init(
+    maximumPerformance: UInt8,
+    minimumPerformance: UInt8,
+    desiredPerformance: UInt8,
+    energyPerformancePreference: UInt8
+  ) {
+    self.maximumPerformance = maximumPerformance
+    self.minimumPerformance = minimumPerformance
+    self.desiredPerformance = desiredPerformance
+    self.energyPerformancePreference = energyPerformancePreference
+  }
+
+  /// Decode the low 32 bits of an MSRC001_02B3 image.
+  @_semantics("tarwin.context.any")
+  public init(msr: UInt64) {
+    self.init(
+      maximumPerformance: UInt8(msr & 0xff),
+      minimumPerformance: UInt8((msr >> 8) & 0xff),
+      desiredPerformance: UInt8((msr >> 16) & 0xff),
+      energyPerformancePreference: UInt8((msr >> 24) & 0xff))
+  }
+
+  /// The exact low 32 request bits in AMD architectural order.
+  @_semantics("tarwin.context.any")
+  public var encoded: UInt64 {
+    UInt64(maximumPerformance)
+      | UInt64(minimumPerformance) << 8
+      | UInt64(desiredPerformance) << 16
+      | UInt64(energyPerformancePreference) << 24
+  }
+}
+
+/// Read MSRC001_02B0 on the calling CPU only after positive AMD CPPC evidence.
+/// Nil means either the mechanism is unavailable or the machine returned
+/// nonzero reserved bits. No fallback capability scale is synthesized.
+@_semantics("tarwin.context.any")
+public func x64ReadAMDCollaborativePerformanceCapabilities<
+  R: X64FrequencyControlRegisters
+>(
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCollaborativePerformanceCapabilities? {
+  guard features.amdCollaborativePerformance else { return nil }
+  return X64AMDCollaborativePerformanceCapabilities(
+    msr: registers.readMSR(X64FrequencyControlMSR.amdCollaborativePerformanceCapabilities1))
+}
+
+/// Read the current low 32 MSRC001_02B3 request fields on the calling CPU
+/// only after positive AMD CPPC evidence. Upper bits are implementation state
+/// and deliberately not returned as request facts.
+@_semantics("tarwin.context.any")
+public func x64ReadAMDCollaborativePerformanceRequest<R: X64FrequencyControlRegisters>(
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCollaborativePerformanceRequest? {
+  guard features.amdCollaborativePerformance else { return nil }
+  return X64AMDCollaborativePerformanceRequest(
+    msr: registers.readMSR(X64FrequencyControlMSR.amdCollaborativePerformanceRequest))
+}
+
+/// Read the low floor-performance byte of MSRC001_02B5 on the calling CPU.
+/// Both primary CPPC evidence and the separate floor-priority CPUID bit are
+/// required before the register exists as Tarwin evidence. Upper bits are
+/// implementation state and are not exposed as floor facts.
+@_semantics("tarwin.context.any")
+public func x64ReadAMDCollaborativePerformanceFloor<R: X64FrequencyControlRegisters>(
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> UInt8? {
+  guard features.amdCollaborativePerformance,
+    features.amdCollaborativePerformanceFloorPriority
+  else { return nil }
+  return UInt8(
+    registers.readMSR(X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest) & 0xff)
+}
+
+/// Exactly how an AMD CPPC request publication ended.
+public enum X64AMDCollaborativePerformanceWriteOutcome: Equatable, Sendable {
+  case written
+  case unavailable
+  case publicationFailed
+}
+
+/// Publish one MSRC001_02B3 request on the calling CPU. The low 32 bits are
+/// the architectural request; upper bits are preserved with read-merge-write
+/// because implementations may extend the register without those bits being
+/// Tarwin-owned policy. Publication is proven only for the request bits this
+/// operation wrote. No performance-level ordering, clamping or frequency
+/// conversion is invented here.
+@_semantics("tarwin.context.any")
+public func x64WriteAMDCollaborativePerformanceRequest<
+  R: X64FrequencyControlRegisters
+>(
+  _ request: X64AMDCollaborativePerformanceRequest,
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCollaborativePerformanceWriteOutcome {
+  guard features.amdCollaborativePerformance else { return .unavailable }
+  let msr = X64FrequencyControlMSR.amdCollaborativePerformanceRequest
+  let before = registers.readMSR(msr)
+  let value = before & 0xffff_ffff_0000_0000 | request.encoded
+  registers.writeMSR(msr, value)
+  let after = registers.readMSR(msr)
+  return after & 0xffff_ffff == value & 0xffff_ffff ? .written : .publicationFailed
+}
+
+/// Publish the low floor-performance byte of MSRC001_02B5 on the calling CPU.
+/// Both primary CPPC evidence and the separate floor-priority CPUID bit are
+/// required. The value is a performance-scale byte, not an index into the
+/// capability floor count and not a frequency; power composition owns that
+/// interpretation. Upper register bits are preserved and only the owned low
+/// byte is read back as publication evidence.
+@_semantics("tarwin.context.any")
+public func x64WriteAMDCollaborativePerformanceFloor<R: X64FrequencyControlRegisters>(
+  _ performance: UInt8,
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCollaborativePerformanceWriteOutcome {
+  guard features.amdCollaborativePerformance,
+    features.amdCollaborativePerformanceFloorPriority
+  else { return .unavailable }
+  let msr = X64FrequencyControlMSR.amdCollaborativePerformanceFloorRequest
+  let before = registers.readMSR(msr)
+  let value = before & 0xffff_ffff_ffff_ff00 | UInt64(performance)
+  registers.writeMSR(msr, value)
+  return registers.readMSR(msr) & 0xff == UInt64(performance) ? .written : .publicationFailed
+}
+
+/// Exactly how the AMD CPPC enable transition ended.
+public enum X64AMDCollaborativePerformanceEnableOutcome: Equatable, Sendable {
+  case alreadyEnabled
+  case enabled
+  case unavailable
+  case publicationFailed
+}
+
+/// Enable AMD collaborative performance control on the calling CPU by
+/// publishing bit zero of MSRC001_02B1. Positive CPUID evidence is required
+/// before either MSR access. Every unrelated enable-register bit is preserved
+/// and readback proves the owned enable bit. The operation does not publish a
+/// performance request: boot composition must first decode capabilities and
+/// firmware policy, then use the exact request surface.
+@_semantics("tarwin.context.any")
+public func x64EnableAMDCollaborativePerformance<R: X64FrequencyControlRegisters>(
+  features: X64FrequencyControlFeatures,
+  registers: inout R
+) -> X64AMDCollaborativePerformanceEnableOutcome {
+  guard features.amdCollaborativePerformance else { return .unavailable }
+  let msr = X64FrequencyControlMSR.amdCollaborativePerformanceEnable
+  let before = registers.readMSR(msr)
+  guard before & 1 == 0 else { return .alreadyEnabled }
+  registers.writeMSR(msr, before | 1)
+  return registers.readMSR(msr) & 1 != 0 ? .enabled : .publicationFailed
 }
 
 /// One APERF/MPERF snapshot. Both counters are free-running architectural

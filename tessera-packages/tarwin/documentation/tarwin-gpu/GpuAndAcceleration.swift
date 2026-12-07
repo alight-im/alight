@@ -66,7 +66,7 @@ enum GpuAndAccelerationGuide {
         """#)
 
         DocText(#"""
-        Accelerator power management is part of the same ownership contract. Quiescing closes new admission but allows already executing work to finish. Live execution may enter a suspended or off state only when the trusted family capability and the current firmware evidence both prove exact execution-state preservation; otherwise the work must drain or fail first. Resumption is valid only in the same device epoch. An epoch change, reset or power loss uses explicit recovery draining rather than in-place retry, so batching, firmware scheduling and power management preserve per-process memory and timeline isolation together.
+        Accelerator power management is part of the same ownership contract. Quiescing closes new admission but allows already executing work to finish. Live execution may enter suspension only when the trusted family capability and the current firmware evidence both prove exact execution-state preservation; power removal has no execution context to resume, so `.off` is reachable for live work only after that work drains or is explicitly failed. Resumption is valid only in the same device epoch. An epoch change, reset or power loss uses explicit recovery draining rather than in-place retry, so batching, firmware scheduling and power management preserve per-process memory and timeline isolation together.
         """#)
 
         DocText("Firmware and adapter power ownership").docHeading(1).tocID("firmware-power")
@@ -80,7 +80,7 @@ enum GpuAndAccelerationGuide {
         """#)
 
         DocText(#"""
-        Firmware image memory lifetime is independent of whether the image is currently executing. Every start transaction counts one device reference before the family may install state, including a start that is later refused. That count leaves only through positive device and IOMMU drain evidence. Closing an image ends new starts immediately but releases neither memory nor fixed slot storage while start references or translations remain. This keeps reset, power transition and driver teardown from turning a firmware unload into backing reuse while the device can still reach it.
+        Firmware image memory lifetime is independent of whether the image is currently executing. Every start transaction counts one device reference before the family may install state, including a start that is later refused. That count leaves only through positive device and IOMMU drain evidence. Closing an image ends new starts immediately but releases neither memory nor fixed slot storage while start references or translations remain. `GpuKMetalFirmwareMemoryComposition` pairs those controller references with the memory accountant's exact firmware uses, so admission rollback, start drain, image retirement and final charge release cannot diverge across the two owners. This keeps reset, power transition and driver teardown from turning a firmware unload into backing reuse while the device can still reach it.
         """#)
 
         DocText(#"""

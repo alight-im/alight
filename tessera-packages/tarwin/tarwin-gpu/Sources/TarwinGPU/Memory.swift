@@ -1,6 +1,10 @@
 import TarwinObject
 
-public enum GpuBacking: Equatable { case system, deviceLocal }
+/// The residence class of one unique allocation payload. Firmware-resident
+/// image memory is distinct because it is neither ordinary system memory nor
+/// the device-local aperture; it still charges once to the process on whose
+/// behalf the adapter image was admitted (Tarwin.md section 22.7 rule 1).
+public enum GpuBacking: Equatable { case system, deviceLocal, firmwareResident }
 
 /// Direction of device access to a pinned system-memory range. The values
 /// mirror the device package's DMA directions without making this package
@@ -109,7 +113,7 @@ public struct GpuAllocation: ~Copyable {
   fileprivate enum State: Equatable {
     case fresh
     case charged(ProcessKey)
-    case retired
+    case retired(ProcessKey)
   }
   fileprivate var state: State = .fresh
   /// The exact registered device-local physical object backing this unique
@@ -142,6 +146,41 @@ extension GpuAllocation {
   public var chargedProcess: ProcessKey? {
     guard case .charged(let process) = state else { return nil }
     return process
+  }
+
+  /// The process this allocation was charged to, including after terminal
+  /// footprint release retired the owner. This is composition identity
+  /// evidence, not permission to publish or use the allocation: admission
+  /// operations still require the live ``chargedProcess`` projection, while
+  /// terminal charge-completion evidence may legitimately arrive only after
+  /// the kernel footprint release has retired that projection.
+  public var chargedProcessIdentity: ProcessKey? {
+    switch state {
+    case .fresh: return nil
+    case .charged(let process), .retired(let process): return process
+    }
+  }
+
+  /// Whether any device-local aperture binding remains in the allocation
+  /// owner's authoritative state. All three fields are nil both before the
+  /// first bind and after `DeviceMemoryTable.unbindAllocation`; partial
+  /// disagreement is conservatively treated as still bound because only the
+  /// complete unbound state proves that physical-object reuse is divorced
+  /// from this allocation. System memory never has such a binding. The
+  /// predicate is terminal-lifetime evidence for composition, not permission
+  /// to publish: publication still requires the exact registered object.
+  public var hasDeviceMemoryBinding: Bool {
+    backing == .deviceLocal
+      && (deviceMemoryBase != nil || deviceMemoryObject != nil || deviceMemoryDevice != nil)
+  }
+
+  /// Whether the allocation is device-local memory completely bound to a
+  /// registered aperture object of `device`. Compositions outside the kernel
+  /// memory module use this exact projection instead of reading aperture
+  /// internals or trusting a driver-restated object identity.
+  public func deviceMemoryBindingMatches(device: UInt64) -> Bool {
+    backing == .deviceLocal && deviceMemoryBase != nil && deviceMemoryObject != nil
+      && deviceMemoryDevice == device
   }
 
   /// Validate the exact trusted Memory/DmaBuffer/IommuDomain composition
@@ -216,13 +255,13 @@ public struct GpuFootprint: ~Copyable {
     isRetired: (UInt64) -> Bool
   ) -> Bool {
     guard allocation.state == .charged(member), count != 0, used >= allocation.bytes,
-      allocation.backing == .system || allocation.deviceMemoryBase == nil,
+      allocation.backing == .system || !allocation.hasDeviceMemoryBinding,
       isRetired(allocation.id)
     else { return false }
     let next = used - allocation.bytes
     let (total, overflow) = nonGpu.addingReportingOverflow(next)
     guard !overflow, tree.resizeFootprint(member, to: total) else { return false }
-    allocation.state = .retired
+    allocation.state = .retired(member)
     used = next
     count -= 1
     return true

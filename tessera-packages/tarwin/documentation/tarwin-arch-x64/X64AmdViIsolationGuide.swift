@@ -16,7 +16,7 @@ enum X64AmdViIsolationGuide {
         """#)
 
         DocText(#"""
-        The architecture serializers preserve that distinction. A host DMA binding carries a nonzero domain, an aligned nonzero host table root and independent device read and write permission in the first device-table word, while the second word carries domain and address-translation-cache control evidence. Exact comparison is deliberate: undefined bits are not decoration and cannot be ignored when deciding whether the machine object still belongs to the owner that wrote it.
+        The architecture serializers preserve that distinction. A host DMA binding carries a nonzero domain, an aligned nonzero host table root and independent device read and write permission in the first device-table word, while the second word carries domain and address-translation-cache control evidence. The complete device-table object is still four qwords: word two is validated interrupt ownership and word three is reserved zero in Tarwin's supported form. Exact comparison is deliberate: undefined bits are not decoration and cannot be ignored when deciding whether the machine object still belongs to the owner that wrote it.
         """#)
 
         DocText("Host translation entries").docHeading(1).tocID("host-translations")
@@ -36,11 +36,63 @@ enum X64AmdViIsolationGuide {
         DocText("Shared-addressing bindings").docHeading(1).tocID("shared-addressing")
 
         DocText(#"""
-        A shared-addressing device binding is architecturally different from a host DMA binding. It has no host table root of its own: the device table points at PASID context tables, requests without a PASID are routed to PASID zero and nonzero PASIDs select processor-format address spaces. AMD splits the context-table pointer across both device-table qwords. The architecture serializer exposes the binding and reconstructs the root as one object, because publishing half of a split pointer would bind the device to memory that was never the proven table root.
+        A shared-addressing device binding is architecturally different from a host DMA binding. It has no host table root of its own: the device table points at PASID context tables, requests without a PASID are routed to PASID zero and nonzero PASIDs select processor-format address spaces. AMD splits the context-table pointer across device-table qwords zero and one. The architecture serializer exposes the binding and reconstructs the root as one object, because publishing half of a split pointer would bind the device to memory that was never the proven table root.
+        """#)
+
+        DocText(#"""
+        The binding is not complete without the rest of the device-table geometry. Its GLX field carries zero, one or two additional PASID-table levels rather than a Boolean, and device-table word two carries whether every selected PASID context is a four-level or five-level processor-format root. That word also carries interrupt-remapping ownership, so the architecture composes it only after validating the blocked or exact interrupt-table shape and proving that the paging-depth bits are not already occupied. Reserved GLX value three is malformed machine evidence, never a wider table format.
+        """#)
+
+        DocText(#"""
+        PASID context tables themselves have the same ownership discipline as host DMA tables. A present link or guest-CR3 entry is exactly a nonzero aligned structure address with the valid bit; a detached context preserves that address with the valid bit clear as quarantine evidence. The walker decomposes a PASID into fixed nine-bit levels, preflights the complete path and table capacity before insertion, refuses a process root that aliases the table arena, never overwrites an occupied or malformed cell and requires the exact detached root again before the PASID becomes vacant. PASID zero is representable because it is the domain-owned DMA space of requests that carry no PASID.
         """#)
 
         DocText(#"""
         Shared-addressing capability is conjunctive machine evidence: PASID translation, PASID-zero routing, guest I/O translation support and a supported guest translation width must all be present; privilege confinement of the selected processor-format tables remains separate composition evidence. Page-request service additionally requires enhanced records because the legacy format cannot carry the nonzero PASID and permission facts Tarwin needs. Nothing in the architecture encoding treats those features as interchangeable bits in a feature bitmap.
+        """#)
+
+        DocText("Enhanced page requests become strict fault evidence").docHeading(1).tocID("page-requests")
+
+        DocText(#"""
+        Enhanced peripheral page requests are sixteen-byte event-log records, but they are not ordinary faults. A page-service record carries a device identifier, a twenty-bit PASID split across two discontiguous fields, a nine-bit page-request group index, the last-in-group indication, access facts, user or supervisor evidence and the faulting guest address. Tarwin decodes the wire record first and keeps its raw qwords so unsupported evidence is not erased by interpretation.
+        """#)
+
+        DocText(#"""
+        Admission to shared virtual addressing is deliberately stricter than mere byte decoding. The record must be the enhanced page-service type, carry valid PASID and address evidence, have no reserved-format violation, contain no unknown flag bits, carry a page-aligned address, use a nonzero PASID inside intersected machine width and request at least one access. These rules do not grant memory access: they only prove that the record can be presented to process-fault service as the object it claims to be. Malformed records remain machine evidence and are never repaired into speculative faults.
+        """#)
+
+        DocText("Page responses complete groups exactly").docHeading(1).tocID("page-responses")
+
+        DocText(#"""
+        COMPLETE_PPR is architectural command-ring opcode seven. Its canonical Tarwin form correlates device, PASID and group index, carries the GN-form PASID-valid control and answers success, invalid request or response failure. Reserved command bits are part of the canonical shape and are rejected on decode: accepting a corrupted command as a completion would transfer ownership to a response the unit never meant to consume.
+        """#)
+
+        DocText(#"""
+        The correlation rule is exact because the PCI page-request protocol answers a group, not an individual translation attempt. Any response status may complete the same group, while a different device, PASID or group index cannot. Process-fault service owns the decision to populate translations, reject a process access or abandon a dead binding; the architecture command records only the machine answer and never manufactures that policy.
+        """#)
+
+        DocText(#"""
+        An INVALID_PPR_REQUEST event is separate evidence from the valid records in the PPR log. It preserves device, PASID and group correlation in enhanced-PPR positions but interprets its flag field with event meanings. A receive-format violation suppresses COMPLETE_PPR entirely. Otherwise the architecture can construct exactly the failure response hardware permits, correlating by PASID only when the event says PASID and guest-address evidence is valid and otherwise using the canonical GN-clear form with a zero PASID field.
+        """#)
+
+        DocText("Log cursors separate observation from machine ownership").docHeading(1).tocID("log-cursors")
+
+        DocText(#"""
+        Event and enhanced-PPR logs use byte-offset head and tail registers over fixed sixteen-byte records. Hardware owns tail production; software owns head consumption. Tarwin's log cursor validates every observed tail image for alignment and ring extent before changing state. It then distinguishes freshly observed pending records from records already consumed, so a repeated interrupt cannot make the same machine evidence move twice and a malformed register image cannot be laundered into progress.
+        """#)
+
+        DocText(#"""
+        Consumption returns the exact byte offset that composition must publish to the head register. Copying or decoding the record is a caller responsibility before that step. If the MMIO publication fails after the cursor advanced, the unit owner cannot reconstruct the prior ownership state by software alone and must repair or reset the ring rather than silently consuming the record again. The cursor is therefore an exact ownership state machine, not a ring-memory driver and not an overwrite-erratum policy.
+        """#)
+
+        DocText("Control and status images make enablement explicit").docHeading(1).tocID("control-status")
+
+        DocText(#"""
+        AMD-Vi enablement is not one bit. Event logging and interrupts, completion-wait interrupts, command execution, page-request logging, page-request interrupts, page-request translation, guest translation, guest-APIC-format interrupt entries, x2APIC interrupt control and enhanced page-request handling occupy distinct control bits. Tarwin's supported-profile control image clears the architectural bits it manages before rewriting them, preserves only narrow HyperTransport platform configuration and deliberately leaves unit enablement for the separate final write after tables and rings have been programmed. Unsupported dual-log, automatic-response, segmentation, virtual-IOMMU or must-be-zero state is rejected rather than silently preserved.
+        """#)
+
+        DocText(#"""
+        Enhanced records require more than feature-register evidence: control bit 45 enables enhanced peripheral page-request handling. A composition that allocates an enhanced PPR log but never sets that control has not enabled the record format it expects. Status bits are similarly exact machine evidence. Interrupt and overflow indications are write-one-to-clear bits, while event, command and page-request running bits tell composition whether the logs it enabled are actually running; a stopped command buffer after enablement is failure evidence, not silence.
         """#)
 
         DocText("Command descriptors are evidence, not completion").docHeading(1).tocID("commands")
@@ -50,7 +102,11 @@ enum X64AmdViIsolationGuide {
         """#)
 
         DocText(#"""
-        Enqueueing a descriptor is not evidence that anything was invalidated. Completion wait stores a value only after preceding commands have completed, and the unit owner must bind that value to the batch it issued. A timed-out or stopped ring leaves the outcome uncertain. The idempotent response is to keep quarantine in force and repeat the same invalidation batch after architectural recovery, not to release storage because memory writes succeeded.
+        Enqueueing a descriptor is not evidence that anything was invalidated. Completion wait stores a value only after preceding commands have completed, and the unit owner must bind that value to the batch it issued. Its interrupt flag is distinct architectural evidence from the completion-wait interrupt enable in the control register. A timed-out or stopped ring leaves the outcome uncertain. The idempotent response is to keep quarantine in force and repeat the same invalidation batch after architectural recovery, not to release storage because memory writes succeeded.
+        """#)
+
+        DocText(#"""
+        Command-ring production is the inverse ownership state machine of log consumption. Software owns tail and hardware owns head, while one nominal position must remain empty so full and empty do not alias. Tarwin's command cursor accepts only aligned in-range head observations, exposes no write position while full and advances tail only after the caller has written a complete descriptor. It returns the tail-register image composition must publish, but it does not perform MMIO. A failed tail publication after cursor advancement makes the executed prefix uncertain and belongs to the unit owner's recovery protocol, never to silent software rewind.
         """#)
 
         DocCode(#"""
@@ -75,7 +131,7 @@ enum X64AmdViIsolationGuide {
         """#)
 
         DocText(#"""
-        The interrupt-table binding validates its power-of-two entry count and contiguous physical extent. Positions are limited to at most 512 because nearby message-data bits carry the architectural interrupt-kind field. A multi-message MSI run must start aligned to its power-of-two count because the device replaces low data bits with its message number. MSI-X and direct pin attachments use one position each.
+        The interrupt-table binding validates its power-of-two entry count and contiguous physical extent. Legacy geometry admits at most 512 positions. Extended-feature register two may enumerate the architectural 2K form; composition must also select control-field value one before using it. In that mode the message address carries the architectural destination-mode bit even though the referenced remapping entry still owns actual destination behavior, and positions may use eleven data bits. A multi-message MSI run must start aligned to its power-of-two count because the device replaces low data bits with its message number. MSI-X and direct pin attachments use one position each.
         """#)
 
         DocText(#"""
@@ -85,11 +141,11 @@ enum X64AmdViIsolationGuide {
         DocText("Machine evidence and ownership boundaries").docHeading(1).tocID("evidence")
 
         DocText(#"""
-        Feature-register decoding is evidence admission, not capability aspiration. All-ones or malformed multi-bit depth fields are invalid. INVALIDATE_IOMMU_ALL is mandatory in the supported machine profile. Shared-addressing capability requires PASID translation, PASID-zero routing, guest privilege protection and suitable walk-depth evidence together; enhanced page-request service additionally requires the enhanced record format. Intersecting machine-wide evidence narrows PASID width but refuses differing table shapes rather than inventing a hybrid format neither unit reported.
+        Feature-register decoding is evidence admission, not capability aspiration. All-ones or malformed multi-bit depth fields are invalid, and a shared-addressing unit may not enumerate a PASID width beyond the architectural twenty-bit wire format. INVALIDATE_IOMMU_ALL is mandatory in the supported machine profile. Shared-addressing capability requires PASID translation, PASID-zero routing, guest privilege protection and suitable walk-depth evidence together; enhanced page-request service additionally requires the enhanced record format. The admission predicate separately requires that the selected GLX shape can represent the requested PASID width, that the unit enumerates at least that shape and that its GATS evidence covers the selected four-level or five-level processor-format depth. EFR2 supplies a separate interrupt-table scale fact, with reserved field values rejected rather than widened. Intersecting machine-wide evidence narrows PASID width but refuses differing table shapes rather than inventing a hybrid format neither unit reported.
         """#)
 
         DocText(#"""
-        Host tests prove serializer round trips, refusal before mutation, malformed-evidence rejection, ring offset behavior, PASID splitting, exact entry ownership and aligned interrupt-message runs. They do not prove hardware execution. QEMU or physical-machine probes remain separate evidence layers. Unit discovery through ACPI IVRS, memory ownership, command-ring execution, PASID policy, device-group recovery and page-request service belong to device composition and are intentionally outside these architectural serializers.
+        Host tests prove serializer round trips, complete GLX and guest-paging-depth placement, refusal before mutation, malformed-evidence rejection, ring offset behavior, PASID splitting across all architectural table depths, exact entry ownership, quarantined context retirement, constant-cost context operations across a populated table, EFR2 interrupt-table scale admission, exact 2K control/message selection and aligned interrupt-message runs. They do not prove hardware execution. QEMU or physical-machine probes remain separate evidence layers. Unit discovery through ACPI IVRS, memory ownership, command-ring execution, PASID policy, process-root pinning, device-group recovery and page-request service belong to device composition and are intentionally outside these architectural serializers.
         """#)
     }
 }

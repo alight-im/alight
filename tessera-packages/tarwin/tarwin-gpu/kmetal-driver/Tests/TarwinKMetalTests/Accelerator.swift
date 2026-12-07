@@ -298,6 +298,8 @@ final class KMetalAcceleratorTests: XCTestCase {
       XCTAssertTrue(scheduler.execute(batch))
       XCTAssertTrue(scheduler.beginQuiesce())
       XCTAssertFalse(scheduler.finishQuiesce(target: .suspended, executionStatePreserved: false))
+      XCTAssertFalse(scheduler.finishQuiesce(target: .off, executionStatePreserved: true),
+        "preserved execution state is never live across power removal")
       XCTAssertTrue(scheduler.finishQuiesce(target: .suspended, executionStatePreserved: true))
       XCTAssertEqual(scheduler.state(of: batch), .suspended)
       XCTAssertEqual(

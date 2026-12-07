@@ -31,13 +31,14 @@ private func cycleCost(open population: Int, batch: Int = 2000, batches: Int = 8
       for index in 0..<1025 {
         guard
           let context = contexts.create(
-            client: client, tree: tree, adapter: adapter, operations: GpuOperationClass.render)
+            client: client, tree: tree, adapter: adapter,
+            operations: GpuOperationClass.render | GpuOperationClass.performance)
         else { return }
         if index < population {
           guard
             counters.open(
               context: context, capability: capability, scope: .adapter, sets: 3,
-              client: client, tree: tree) != nil
+              adapterWideAuthority: true, client: client, tree: tree) != nil
           else { return }
         }
         last = context
@@ -49,9 +50,10 @@ private func cycleCost(open population: Int, batch: Int = 2000, batches: Int = 8
           guard
             let session = counters.open(
               context: context, capability: capability, scope: .context, sets: 1,
-              client: client, tree: tree),
+              adapterWideAuthority: true, client: client, tree: tree),
             counters.proof(
-              for: session.session, context: context, sets: 1, client: client, tree: tree) != nil,
+              for: session.session, context: context, sets: 1,
+              adapterWideAuthority: true, client: client, tree: tree) != nil,
             counters.endContext(context.context, isolated: { true })
           else { return best = nil }
         }

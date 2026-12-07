@@ -3,19 +3,58 @@ import TarwinKMetal
 import TarwinMM
 import TarwinObject
 
+/// Trusted memory-residence evidence for one verified firmware image. The
+/// memory proof itself is produced by the driver composition's memory owner;
+/// `backing` states where those frozen bytes are resident for pressure
+/// accounting, and `device` is the trusted registry device identity of the
+/// adapter slot epoch in the proof. Neither fact is restated from client or
+/// firmware memory.
+public struct GpuKMetalFirmwareImageBacking: Equatable {
+  public let memory: KMetalFirmwareMemoryProof
+  public let backing: GpuBacking
+  public let device: UInt64
+
+  public init?(memory: KMetalFirmwareMemoryProof, backing: GpuBacking, device: UInt64) {
+    guard device != 0, memory.allocation != 0, memory.translation != 0,
+      memory.bytes != 0, memory.access == KMetalBufferAccess.deviceRead,
+      memory.slotEpoch != 0, memory.frozen,
+      memory.offset <= UInt64.max - memory.bytes,
+      memory.address <= UInt64.max - memory.bytes
+    else { return nil }
+    self.memory = memory
+    self.backing = backing
+    self.device = device
+  }
+
+  public var allocation: UInt64 { memory.allocation }
+  public var bytes: UInt64 { memory.bytes }
+  public var slotEpoch: UInt64 { memory.slotEpoch }
+
+  /// The accountant backing class of the same residence fact.
+  public var memoryBacking: KMetalMemoryBacking {
+    switch backing {
+    case .system: return .system
+    case .deviceLocal: return .deviceLocal
+    case .firmwareResident: return .firmwareResident
+    }
+  }
+}
+
 /// The exact backing composition one charged allocation proved for one
 /// device epoch. Keeping the proof beside the memory-accountant admission is
 /// what prevents a driver from charging one Memory object and publishing a
-/// buffer over another object's bytes.
+/// buffer or firmware image over another object's bytes.
 public enum GpuKMetalMemoryBackingComposition: Equatable {
   case system(GpuSystemMemoryCompositionProof)
   case deviceLocal(GpuDeviceMemoryObjectProof)
+  case firmwareImage(GpuKMetalFirmwareImageBacking)
 
   /// Unique allocation identity the backing proof names.
   public var allocation: UInt64 {
     switch self {
     case .system(let proof): return proof.binding.allocation
     case .deviceLocal(let proof): return proof.allocation
+    case .firmwareImage(let proof): return proof.allocation
     }
   }
 
@@ -24,6 +63,7 @@ public enum GpuKMetalMemoryBackingComposition: Equatable {
     switch self {
     case .system(let proof): return proof.binding.bytes
     case .deviceLocal(let proof): return proof.bytes
+    case .firmwareImage(let proof): return proof.bytes
     }
   }
 
@@ -32,6 +72,7 @@ public enum GpuKMetalMemoryBackingComposition: Equatable {
     switch self {
     case .system(let proof): return proof.device
     case .deviceLocal(let proof): return proof.device
+    case .firmwareImage(let proof): return proof.device
     }
   }
 
@@ -40,6 +81,7 @@ public enum GpuKMetalMemoryBackingComposition: Equatable {
     switch self {
     case .system(let proof): return proof.slotEpoch
     case .deviceLocal(let proof): return proof.slotEpoch
+    case .firmwareImage(let proof): return proof.slotEpoch
     }
   }
 
@@ -48,6 +90,7 @@ public enum GpuKMetalMemoryBackingComposition: Equatable {
     switch self {
     case .system: return .system
     case .deviceLocal: return .deviceLocal
+    case .firmwareImage(let proof): return proof.memoryBacking
     }
   }
 }
@@ -227,6 +270,28 @@ public enum GpuKMetalDeviceLocalUnbindResult: Equatable {
   case unbindRefused
 }
 
+/// What completing the process-charge retirement of an already unbound
+/// device-local allocation came to. This is a distinct result because the
+/// aperture operation has already happened: there is no unbind left to retry,
+/// only exact drain and kernel charge-release evidence.
+public enum GpuKMetalDeviceLocalChargeCompletion: Equatable {
+  /// The kernel charge release succeeded and the allocation left the
+  /// pressure ledger.
+  case released
+  /// The allocation remains counted and closed to new references because
+  /// positive kernel charge-release evidence is still outstanding.
+  case chargeDraining
+  /// An object alias or external memory use appeared or remained before
+  /// completion; nothing was released.
+  case referencesOutstanding
+  /// The allocation still carries a device-memory aperture binding, so
+  /// charge completion would invert the required teardown order.
+  case stillBound
+  /// The admission, proof, allocation and accountant record are not one
+  /// exact live composition.
+  case wrongComposition
+}
+
 /// Composition between Tarwin's exact GPU memory proofs and KMetal's driver
 /// memory and buffer tables (Tarwin.md section 22.7 rules 1, 2 and 6).
 ///
@@ -262,6 +327,8 @@ public enum GpuKMetalMemoryComposition {
       guard allocation.backing == .system else { return nil }
     case .deviceLocal:
       guard allocation.backing == .deviceLocal else { return nil }
+    case .firmwareImage(let proof):
+      guard allocation.backing == proof.backing else { return nil }
     }
     return KMetalMemoryChargeProof(
       allocation: allocation.id, process: process.id, adapter: adapter.adapter,
@@ -292,6 +359,8 @@ public enum GpuKMetalMemoryComposition {
       guard allocation.backing == .system else { return .refused(.allocationMismatch) }
     case .deviceLocal:
       guard allocation.backing == .deviceLocal else { return .refused(.allocationMismatch) }
+    case .firmwareImage(let proof):
+      guard allocation.backing == proof.backing else { return .refused(.allocationMismatch) }
     }
     guard !adapter.replacing,
       adapter.adapter == accountant.adapter,
@@ -566,6 +635,63 @@ public enum GpuKMetalMemoryComposition {
     switch accountant.retire(admission.ticket, chargeReleased: chargeReleased) {
     case .released: return .released
     case .draining, .refused: return .chargeDraining
+    }
+  }
+
+  /// Complete charge retirement after ``unbindDeviceLocalAllocation`` removed
+  /// the aperture binding but positive kernel charge-release evidence was not
+  /// yet available. The allocation owner's authoritative unbound state is the
+  /// ordering proof: the proof carried by `admission` can exist only after
+  /// `DeviceMemoryTable.bindAllocation` bound this exact allocation, and only
+  /// its exact `unbindAllocation` can return those binding fields to nil. The
+  /// aperture registration itself is deliberately not requeried here. It may
+  /// have been unregistered or reused after the successful unbind while the
+  /// process charge remained outstanding, and either state is irrelevant to
+  /// the one remaining obligation — the kernel footprint charge of this allocation.
+  ///
+  /// `chargeReleased` is polled only after the admission, proof, process
+  /// composition, accountant generation, backing class, byte count,
+  /// zero-reference state and authoritative unbound state all validate. A
+  /// positive answer may itself be evidence that the kernel footprint release
+  /// already retired the allocation owner, so this operation must not require
+  /// the allocation's optional live charged-process projection to remain
+  /// present; the owner's terminal charged-process identity, admission and
+  /// accountant must still agree exactly. A false answer keeps the allocation
+  /// retiring, counted and closed to new references; a later positive answer
+  /// releases exactly those bytes once. The operation resolves the accountant
+  /// ticket through the same indexed generation path as every
+  /// other retirement operation, so its cost does not scan allocations or
+  /// retired history.
+  public static func completeDeviceLocalChargeRetirement(
+    admission: GpuKMetalMemoryAllocationAdmission,
+    proof: GpuDeviceMemoryObjectProof,
+    allocation: borrowing GpuAllocation,
+    accountant: inout KMetalMemoryAccountant,
+    chargeReleased: () -> Bool
+  ) -> GpuKMetalDeviceLocalChargeCompletion {
+    guard let description = accountant.resolve(admission.ticket),
+      let process = allocation.chargedProcessIdentity,
+      admission.backing == .deviceLocal(proof),
+      admission.charge.allocation == proof.allocation,
+      admission.charge.process == process.id,
+      admission.charge.epoch == proof.slotEpoch,
+      admission.charge.bytes == proof.bytes,
+      admission.charge.backing == .deviceLocal,
+      allocation.id == proof.allocation,
+      allocation.bytes == proof.bytes,
+      allocation.backing == .deviceLocal,
+      description.allocation == proof.allocation,
+      description.process == process.id,
+      description.bytes == proof.bytes,
+      description.backing == .deviceLocal
+    else { return .wrongComposition }
+    guard !allocation.hasDeviceMemoryBinding else { return .stillBound }
+    guard description.aliasCount == 0, description.useCount == 0
+    else { return .referencesOutstanding }
+    switch accountant.retire(admission.ticket, chargeReleased: chargeReleased) {
+    case .released: return .released
+    case .draining: return .chargeDraining
+    case .refused: return .wrongComposition
     }
   }
 

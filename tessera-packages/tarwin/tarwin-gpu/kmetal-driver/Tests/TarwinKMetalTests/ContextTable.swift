@@ -31,7 +31,8 @@ private func withContexts(
 /// lifetime (Tarwin.md sections 22.5 and 22.6).
 final class KMetalContextTableTests: XCTestCase {
   func testCreationComposesProcessEpochFeaturesAndEntitlements() {
-    withContexts { contexts, adapter in
+    withContexts(operations: KMetalOperation.render | KMetalOperation.compute) {
+      contexts, adapter in
       let operations = KMetalOperation.render | KMetalOperation.compute
       XCTAssertNil(
         contexts.create(

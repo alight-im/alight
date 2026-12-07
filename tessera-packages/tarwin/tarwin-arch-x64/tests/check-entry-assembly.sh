@@ -630,11 +630,21 @@ if text.count('endbr64') != 1:
     raise SystemExit('IntelTDX.o does not carry exactly one landing pad per entry')
 if not re.search(r'\bj(c|b)\b', text):
     raise SystemExit('SEAMCALL entry does not branch on VMfailInvalid carry evidence')
+write_positions = []
 for register, offset in (
     ('rcx', '0x0'), ('rdx', '0x8'), ('r8', '0x10'),
     ('r9', '0x18'), ('r10', '0x20'), ('r11', '0x28')):
     location = r'\(%rsi\)' if offset == '0x0' else offset + r'\(%rsi\)'
-    if not re.search(r'movq\s+%' + register + r',\s*' + location, text):
+    match = re.search(r'movq\s+%' + register + r',\s*' + location, text)
+    if not match:
         raise SystemExit('SEAMCALL entry does not write back ' + register)
+    write_positions.append(match.start())
+seamcall = text.index('66 0f 01 cf')
+restore = re.search(r'popq?\s+%rsi', text[seamcall:])
+if not restore:
+    raise SystemExit('SEAMCALL entry does not restore the caller register')
+restore = seamcall + restore.start()
+if not all(seamcall < position < restore for position in write_positions):
+    raise SystemExit('SEAMCALL output cells are not written before the register restore')
 CHECKTDX
 echo "x64 entry assembly: cross-assembled and link boundary checked"

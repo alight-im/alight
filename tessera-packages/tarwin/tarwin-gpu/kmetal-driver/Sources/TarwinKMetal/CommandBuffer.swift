@@ -432,14 +432,50 @@ public struct KMetalRecordedVideoSession: Equatable {
   }
 }
 
+/// One explicit video object frozen into a command. The admission ticket is
+/// retained for exact use counting while `description` is the private copy of
+/// the facts validated when the command was encoded. Commit must resolve the
+/// ticket to exactly these facts again; a numerical object ID alone is never
+/// enough evidence.
+public struct KMetalRecordedVideoObject: Equatable {
+  public let ticket: KMetalVideoObject
+  public let description: KMetalVideoObjectDescription
+
+  internal init(ticket: KMetalVideoObject, description: KMetalVideoObjectDescription) {
+    self.ticket = ticket
+    self.description = description
+  }
+
+  internal func matches(_ description: KMetalVideoObjectDescription) -> Bool {
+    self.description == description
+  }
+
+  public var binding: UInt64 { description.binding }
+  public var role: KMetalVideoObjectRole { description.role }
+  public var format: UInt32 { description.format }
+  public var usage: UInt64 { description.usage }
+}
+
+/// The bitstream object and exact byte extent one video operation uses.
+/// Decode names a bitstream-input object and reads the range; encode names a
+/// bitstream-output object and writes it.
+public struct KMetalRecordedVideoBitstream: Equatable {
+  public let object: KMetalRecordedVideoObject
+  public let range: KMetalBufferRange
+
+  internal init(object: KMetalRecordedVideoObject, range: KMetalBufferRange) {
+    self.object = object
+    self.range = range
+  }
+}
+
 /// One explicit video decode or encode operation (Tarwin.md section 22.11
-/// rule 1). The session, bitstream, output image and every reference frame
-/// are the explicit objects of the command, with exact lifetimes: the frozen
-/// session shape, the validated bitstream range, and the frozen texture
-/// evidence of the output and of each reference frame. Bitstream parsing,
-/// reconstruction and entropy state handling remain the family backend's
-/// command validation; the driver never scans ambient memory for headers or
-/// frames, so nothing beyond these objects is read or written.
+/// rule 1). The session, bitstream, output image, reference frames and any
+/// reconstruction or entropy state are explicit object admissions with exact
+/// lifetimes. Bitstream parsing, codec reference-list construction and the
+/// meaning of reconstruction or entropy state remain the family backend's
+/// validation; the driver never scans ambient memory for headers or frames,
+/// so nothing beyond these objects is read or written.
 ///
 /// The record holds at most `referenceLimit` reference frames, the most one
 /// frame's reference picture lists of the codecs this contract serves can
@@ -450,32 +486,38 @@ public struct KMetalRecordedVideoOperation {
   public static let referenceLimit = 16
 
   public let session: KMetalRecordedVideoSession
-  /// The validated bitstream range: device-read input of a decode,
-  /// device-write output of an encode.
-  public let bitstream: KMetalBufferRange
+  public let bitstream: KMetalRecordedVideoBitstream
   /// The output image: the reconstructed frame of a decode, the source
   /// frame of an encode.
-  public let output: KMetalRecordedTexture
+  public let output: KMetalRecordedVideoObject
   /// The reference frames the operation reads, in the order the client
   /// named them; entries past `referenceCount` are nil.
-  public let references: InlineArray<16, KMetalRecordedTexture?>
+  public let references: InlineArray<16, KMetalRecordedVideoObject?>
   public let referenceCount: Int
+  /// Optional explicit reconstruction state the family validated for this
+  /// command. Its presence or absence is never inferred from memory bytes.
+  public let reconstruction: KMetalRecordedVideoObject?
+  /// Optional explicit entropy state the family validated for this command.
+  public let entropyState: KMetalRecordedVideoObject?
 
   internal init(
-    session: KMetalRecordedVideoSession, bitstream: KMetalBufferRange,
-    output: KMetalRecordedTexture, references: InlineArray<16, KMetalRecordedTexture?>,
-    referenceCount: Int
+    session: KMetalRecordedVideoSession, bitstream: KMetalRecordedVideoBitstream,
+    output: KMetalRecordedVideoObject,
+    references: InlineArray<16, KMetalRecordedVideoObject?>, referenceCount: Int,
+    reconstruction: KMetalRecordedVideoObject?, entropyState: KMetalRecordedVideoObject?
   ) {
     self.session = session
     self.bitstream = bitstream
     self.output = output
     self.references = references
     self.referenceCount = referenceCount
+    self.reconstruction = reconstruction
+    self.entropyState = entropyState
   }
 
   /// The reference frame at `index`, or nil when the index is not below
   /// `referenceCount`.
-  public func reference(_ index: Int) -> KMetalRecordedTexture? {
+  public func reference(_ index: Int) -> KMetalRecordedVideoObject? {
     guard index >= 0, index < referenceCount else { return nil }
     return references[index]
   }
@@ -484,7 +526,8 @@ public struct KMetalRecordedVideoOperation {
 extension KMetalRecordedVideoOperation: Equatable {
   public static func == (a: Self, b: Self) -> Bool {
     guard a.session == b.session, a.bitstream == b.bitstream, a.output == b.output,
-      a.referenceCount == b.referenceCount
+      a.referenceCount == b.referenceCount, a.reconstruction == b.reconstruction,
+      a.entropyState == b.entropyState
     else { return false }
     for index in 0..<referenceLimit where a.references[index] != b.references[index] {
       return false
@@ -1530,45 +1573,46 @@ public struct KMetalCommandBuffer: ~Copyable {
     return nil
   }
 
-  private static func validateVideoTexture(
-    _ texture: KMetalTexture, session: KMetalVideoSessionDescription,
-    context: borrowing KMetalContext, textures: borrowing KMetalTextureTable
-  ) -> KMetalTextureDescription? {
-    guard let description = textures.resolve(texture, context: context),
-      description.permitsUsage(KMetalTextureUsage.videoReference)
+  /// Resolve one explicit object admission for one exact role of `session`.
+  /// The object table has already composed storage kind, memory direction,
+  /// dimensions, format, protectedness and reference capacity at admission;
+  /// encoding revalidates the live generation and then freezes the private
+  /// description. A ticket of another session, role, context or epoch is not
+  /// evidence even when its numeric identifier is plausible.
+  private static func validateVideoObject(
+    _ object: KMetalVideoObject, role: KMetalVideoObjectRole,
+    session: KMetalVideoSession, context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: borrowing KMetalVideoObjectTable
+  ) -> KMetalVideoObjectDescription? {
+    guard let description = objects.resolve(object, context: context, sessions: sessions),
+      description.session == session, description.role == role
     else { return nil }
-    let textureProtected = description.usage & KMetalTextureUsage.protected != 0
-    guard textureProtected == session.protected else { return nil }
     return description
   }
 
   /// Record one explicit video operation: the shared validation of
   /// `decodeVideo` and `encodeVideo` (Tarwin.md sections 22.5, 22.6 and
-  /// 22.11). Encoding resolves the session again against the live context
-  /// and epoch rather than trusting a client object number, requires the
-  /// session's own operation class in the context's current entitlement
-  /// word, and validates every explicit object: the output image resolves
-  /// in the same context with exact video-reference usage, the session's
-  /// output format, dimensions inside the session's resolution range and
-  /// memory on the session's side of the protected boundary; each reference
-  /// frame resolves with video-reference usage on the same side, is not the
-  /// output image, and their count never exceeds the session's admitted
-  /// reference capacity nor the record's reference limit; the bitstream is
-  /// a validated range of one buffer of the same context, device-read for a
-  /// decode and device-write for an encode, disjoint from the binding of
-  /// the output and of every reference frame. Bitstream contents, headers,
-  /// reference-list construction, reconstruction and entropy state remain
-  /// execution-time data and the family backend's validation; they are
-  /// neither copied nor trusted here. The bitstream composition of a
-  /// protected session, whose memory never leaves the protected path, is
-  /// the family backend's evidence, because a linear buffer carries no
-  /// protection fact in this contract.
+  /// 22.11). Encoding resolves the session and every object admission again
+  /// against the live context and epoch rather than trusting client object
+  /// numbers. The bitstream is a bitstream-input object with device-read
+  /// memory for decode or a bitstream-output object with device-write memory
+  /// for encode; the image endpoint is an output-image object for decode or
+  /// an input-image object for encode; references, reconstruction buffers
+  /// and entropy state carry their exact roles. The byte extent must lie
+  /// inside the admitted bitstream object without overflow, and bitstream
+  /// memory may not share a binding with image or codec-state memory the
+  /// operation also accesses. Bitstream contents, headers, reference-list
+  /// construction and the codec meaning of reconstruction and entropy state
+  /// remain execution-time data and the family backend's validation.
   private mutating func recordVideoOperation(
     kind: KMetalVideoSessionKind, session: KMetalVideoSession,
-    bitstream: KMetalBuffer, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
-    output: KMetalTexture, references: UnsafeBufferPointer<KMetalTexture>,
-    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
-    textures: borrowing KMetalTextureTable, sessions: borrowing KMetalVideoSessionTable
+    bitstream: KMetalVideoObject, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
+    image: KMetalVideoObject, references: UnsafeBufferPointer<KMetalVideoObject>,
+    entropyState: KMetalVideoObject?, reconstruction: KMetalVideoObject?,
+    context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: borrowing KMetalVideoObjectTable
   ) -> KMetalCommandRefusal? {
     if let refusal = admitsVideoWork(context, operation: kind.operation) { return refusal }
     guard let sessionDescription = sessions.resolve(session, context: context),
@@ -1577,39 +1621,83 @@ public struct KMetalCommandBuffer: ~Copyable {
     guard references.count <= KMetalRecordedVideoOperation.referenceLimit,
       references.count <= sessionDescription.referenceCapacity
     else { return .invalidVideoOperation }
+
+    let bitstreamRole = kind == .decode ? KMetalVideoObjectRole.bitstreamInput : .bitstreamOutput
+    let imageRole = kind == .decode ? KMetalVideoObjectRole.outputImage : .inputImage
     guard
-      let outputDescription = Self.validateVideoTexture(
-        output, session: sessionDescription, context: context, textures: textures),
-      outputDescription.format == sessionDescription.outputFormat,
-      outputDescription.width >= sessionDescription.minWidth,
-      outputDescription.width <= sessionDescription.maxWidth,
-      outputDescription.height >= sessionDescription.minHeight,
-      outputDescription.height <= sessionDescription.maxHeight
+      let bitstreamDescription = Self.validateVideoObject(
+        bitstream, role: bitstreamRole, session: session, context: context,
+        sessions: sessions, objects: objects),
+      let imageDescription = Self.validateVideoObject(
+        image, role: imageRole, session: session, context: context,
+        sessions: sessions, objects: objects)
     else { return .invalidVideoOperation }
-    var frames = InlineArray<16, KMetalRecordedTexture?>(repeating: nil)
-    for index in references.indices {
-      let texture = references[index]
-      guard texture != output,
-        let description = Self.validateVideoTexture(
-          texture, session: sessionDescription, context: context, textures: textures)
-      else { return .invalidVideoOperation }
-      frames[index] = KMetalRecordedTexture(ticket: texture, description: description)
-    }
-    let access = kind == .decode ? KMetalBufferAccess.deviceRead : KMetalBufferAccess.deviceWrite
-    guard
-      let range = buffers.range(
-        of: bitstream, offset: bitstreamOffset, bytes: bitstreamBytes,
-        access: access, context: context)
+    guard bitstreamBytes != 0, bitstreamOffset < bitstreamDescription.bytes,
+      bitstreamBytes <= bitstreamDescription.bytes - bitstreamOffset
     else { return .invalidRange }
-    guard range.binding != outputDescription.binding else { return .overlapping }
-    for index in references.indices {
-      if let frame = frames[index], frame.binding == range.binding { return .overlapping }
+    let address = bitstreamDescription.address.addingReportingOverflow(bitstreamOffset)
+    guard !address.overflow else { return .invalidRange }
+
+    // Every object binding of the frame is distinct. A write-through role
+    // can therefore never alias bitstream, reference, entropy,
+    // reconstruction or image memory, and even two read roles cannot hide an
+    // aliased object behind two admissions.
+    var bindings = InlineArray<20, UInt64>(repeating: 0)
+    var bindingCount = 0
+    func admitBinding(_ binding: UInt64) -> Bool {
+      for index in 0..<bindingCount where bindings[index] == binding { return false }
+      bindings[bindingCount] = binding
+      bindingCount += 1
+      return true
     }
+    guard admitBinding(bitstreamDescription.binding), admitBinding(imageDescription.binding)
+    else { return .overlapping }
+
+    var frames = InlineArray<16, KMetalRecordedVideoObject?>(repeating: nil)
+    for index in references.indices {
+      let reference = references[index]
+      guard reference != image,
+        let description = Self.validateVideoObject(
+          reference, role: .referenceFrame, session: session, context: context,
+          sessions: sessions, objects: objects)
+      else { return .invalidVideoOperation }
+      guard admitBinding(description.binding) else { return .overlapping }
+      frames[index] = KMetalRecordedVideoObject(ticket: reference, description: description)
+    }
+
+    var entropyRecord: KMetalRecordedVideoObject? = nil
+    if let entropyState {
+      guard
+        let description = Self.validateVideoObject(
+          entropyState, role: .entropyState, session: session, context: context,
+          sessions: sessions, objects: objects)
+      else { return .invalidVideoOperation }
+      guard admitBinding(description.binding) else { return .overlapping }
+      entropyRecord = KMetalRecordedVideoObject(ticket: entropyState, description: description)
+    }
+    var reconstructionRecord: KMetalRecordedVideoObject? = nil
+    if let reconstruction {
+      guard
+        let description = Self.validateVideoObject(
+          reconstruction, role: .reconstructionBuffer, session: session, context: context,
+          sessions: sessions, objects: objects)
+      else { return .invalidVideoOperation }
+      guard admitBinding(description.binding) else { return .overlapping }
+      reconstructionRecord = KMetalRecordedVideoObject(
+        ticket: reconstruction, description: description)
+    }
+
+    let bitstreamObject = KMetalRecordedVideoObject(
+      ticket: bitstream, description: bitstreamDescription)
+    let range = KMetalBufferRange(
+      buffer: bitstreamDescription.buffer, binding: bitstreamDescription.binding,
+      offset: bitstreamOffset, address: address.partialValue, bytes: bitstreamBytes)
     let operation = KMetalRecordedVideoOperation(
       session: KMetalRecordedVideoSession(ticket: session, description: sessionDescription),
-      bitstream: range,
-      output: KMetalRecordedTexture(ticket: output, description: outputDescription),
-      references: frames, referenceCount: references.count)
+      bitstream: KMetalRecordedVideoBitstream(object: bitstreamObject, range: range),
+      output: KMetalRecordedVideoObject(ticket: image, description: imageDescription),
+      references: frames, referenceCount: references.count,
+      reconstruction: reconstructionRecord, entropyState: entropyRecord)
     return record(
       kind: kind == .decode ? .videoDecode : .videoEncode,
       destination: Self.emptyRange(), source: nil, value: 0, videoOperation: operation)
@@ -1617,51 +1705,52 @@ public struct KMetalCommandBuffer: ~Copyable {
 
   /// Record the decode of one frame through `session` (Tarwin.md sections
   /// 22.5, 22.6 and 22.11 rule 1). The compressed bitstream is the exact
-  /// device-read range `bitstreamBytes` at `bitstreamOffset` of
-  /// `bitstream`; the reconstructed frame is written to the whole of
-  /// `output`; `references` names every reference frame the decode reads,
-  /// each an explicit texture of the same context with video-reference
-  /// usage. The output must carry the session's output format, dimensions
-  /// inside the session's resolution range and memory on the session's
-  /// side of the protected boundary; reference frames must sit on the same
-  /// side. Commit revalidates the session, the bitstream and every texture
-  /// against the live context and epoch and counts each exactly once, so
-  /// no object the device may still read or write can be reused; the
-  /// batch commits and finishes only through the session-aware forms.
+  /// device-read range `bitstreamBytes` at `bitstreamOffset` of the explicit
+  /// bitstream-input object; the reconstructed frame is written to the
+  /// explicit output-image object. `references` names every explicit
+  /// reference-frame object the decode reads. `entropyState` and
+  /// `reconstruction` are optional only because codec families differ in
+  /// whether they expose that state to a frame operation; when present they
+  /// must be explicit objects of their exact roles. Commit revalidates and
+  /// counts the session and every object admission exactly once.
   public mutating func decodeVideo(
     session: KMetalVideoSession,
-    bitstream: KMetalBuffer, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
-    output: KMetalTexture, references: UnsafeBufferPointer<KMetalTexture>,
-    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
-    textures: borrowing KMetalTextureTable, sessions: borrowing KMetalVideoSessionTable
+    bitstream: KMetalVideoObject, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
+    output: KMetalVideoObject, references: UnsafeBufferPointer<KMetalVideoObject>,
+    entropyState: KMetalVideoObject?, reconstruction: KMetalVideoObject?,
+    context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: borrowing KMetalVideoObjectTable
   ) -> KMetalCommandRefusal? {
     recordVideoOperation(
       kind: .decode, session: session,
       bitstream: bitstream, bitstreamOffset: bitstreamOffset, bitstreamBytes: bitstreamBytes,
-      output: output, references: references,
-      context: context, buffers: buffers, textures: textures, sessions: sessions)
+      image: output, references: references,
+      entropyState: entropyState, reconstruction: reconstruction,
+      context: context, sessions: sessions, objects: objects)
   }
 
   /// Record the encode of one frame through `session`. The source frame is
-  /// the whole of `output` — the image the encoder reads — with the same
-  /// format, resolution-range and protected-boundary validation as a
-  /// decode's output image; the compressed bitstream is written to the
-  /// exact device-write range `bitstreamBytes` at `bitstreamOffset` of
-  /// `bitstream`. `references` names every reference frame the encode
-  /// reads. The same context, session, disjointness, commit and drain
-  /// rules as `decodeVideo` apply.
+  /// the explicit input-image object `input`; the compressed bitstream is
+  /// written to the exact device-write range of the explicit
+  /// bitstream-output object. Reference, entropy and reconstruction objects
+  /// follow the same explicit admission rules as decode. Commit revalidates
+  /// and counts every admission exactly once.
   public mutating func encodeVideo(
     session: KMetalVideoSession,
-    bitstream: KMetalBuffer, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
-    output: KMetalTexture, references: UnsafeBufferPointer<KMetalTexture>,
-    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
-    textures: borrowing KMetalTextureTable, sessions: borrowing KMetalVideoSessionTable
+    bitstream: KMetalVideoObject, bitstreamOffset: UInt64, bitstreamBytes: UInt64,
+    input: KMetalVideoObject, references: UnsafeBufferPointer<KMetalVideoObject>,
+    entropyState: KMetalVideoObject?, reconstruction: KMetalVideoObject?,
+    context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: borrowing KMetalVideoObjectTable
   ) -> KMetalCommandRefusal? {
     recordVideoOperation(
       kind: .encode, session: session,
       bitstream: bitstream, bitstreamOffset: bitstreamOffset, bitstreamBytes: bitstreamBytes,
-      output: output, references: references,
-      context: context, buffers: buffers, textures: textures, sessions: sessions)
+      image: input, references: references,
+      entropyState: entropyState, reconstruction: reconstruction,
+      context: context, sessions: sessions, objects: objects)
   }
 
   private func recordsPipelineWork() -> Bool {
@@ -1959,10 +2048,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       return validateAcceleratorBufferUses(of: invocation, context: context, buffers: buffers)
     }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
-    if Self.isVideoWork(slot.kind) {
-      guard let operation = slot.videoOperation else { return false }
-      return buffers.resolve(operation.bitstream.buffer, context: context) != nil
-    }
+    if Self.isVideoWork(slot.kind) { return slot.videoOperation != nil }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.resolve(copy.buffer.buffer, context: context) != nil
@@ -2106,10 +2192,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       return beginAcceleratorBufferUses(of: invocation, context: context, buffers: &buffers)
     }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
-    if Self.isVideoWork(slot.kind) {
-      guard let operation = slot.videoOperation else { return false }
-      return buffers.beginUse(operation.bitstream.buffer, context: context)
-    }
+    if Self.isVideoWork(slot.kind) { return slot.videoOperation != nil }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.beginUse(copy.buffer.buffer, context: context)
@@ -2159,10 +2242,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       return
     }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return }
-    if Self.isVideoWork(slot.kind) {
-      if let operation = slot.videoOperation { buffers.endUse(operation.bitstream.buffer) }
-      return
-    }
+    if Self.isVideoWork(slot.kind) { return }
     if slot.kind == .bufferTextureCopy {
       if let copy = slot.bufferTextureCopy { buffers.endUse(copy.buffer.buffer) }
       return
@@ -2241,36 +2321,11 @@ public struct KMetalCommandBuffer: ~Copyable {
     }
   }
 
-  private static func validateVideoTextures(
-    of operation: KMetalRecordedVideoOperation, context: borrowing KMetalContext,
-    textures: borrowing KMetalTextureTable
-  ) -> Bool {
-    guard let output = textures.resolve(operation.output.ticket, context: context),
-      operation.output.matches(output),
-      output.permitsUsage(KMetalTextureUsage.videoReference)
-    else { return false }
-    let outputProtected = output.usage & KMetalTextureUsage.protected != 0
-    guard outputProtected == operation.session.protected else { return false }
-    for index in 0..<operation.referenceCount {
-      guard let frame = operation.references[index],
-        let description = textures.resolve(frame.ticket, context: context),
-        frame.matches(description),
-        description.permitsUsage(KMetalTextureUsage.videoReference)
-      else { return false }
-      let protected = description.usage & KMetalTextureUsage.protected != 0
-      guard protected == operation.session.protected else { return false }
-    }
-    return true
-  }
-
   private static func validateTextureUse(
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     textures: borrowing KMetalTextureTable
   ) -> Bool {
-    if Self.isVideoWork(slot.kind) {
-      guard let operation = slot.videoOperation else { return false }
-      return validateVideoTextures(of: operation, context: context, textures: textures)
-    }
+    if Self.isVideoWork(slot.kind) { return slot.videoOperation != nil }
     if slot.kind == .mipmapGeneration {
       guard let generation = slot.mipmapGeneration,
         let description = textures.resolve(generation.texture.ticket, context: context),
@@ -2305,34 +2360,45 @@ public struct KMetalCommandBuffer: ~Copyable {
       || destination.usage & KMetalTextureUsage.protected != 0
   }
 
-  private static func beginVideoTextureUses(
-    of operation: KMetalRecordedVideoOperation, textures: inout KMetalTextureTable
+  private static func beginTextureUse(
+    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) -> Bool {
-    guard textures.retain(operation.output.ticket) else { return false }
-    var counted = 0
-    while counted < operation.referenceCount {
-      guard let frame = operation.references[counted], textures.retain(frame.ticket)
-      else {
-        for rollback in 0..<counted {
-          if let reference = operation.references[rollback] {
-            textures.release(reference.ticket)
-          }
-        }
-        textures.release(operation.output.ticket)
-        return false
-      }
-      counted += 1
+    if Self.isVideoWork(slot.kind) { return slot.videoOperation != nil }
+    if slot.kind == .mipmapGeneration {
+      guard let generation = slot.mipmapGeneration else { return false }
+      return textures.retain(generation.texture.ticket)
+    }
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return false }
+      return textures.retain(copy.texture.ticket)
+    }
+    guard slot.kind == .textureCopy else { return true }
+    guard let copy = slot.textureCopy else { return false }
+    guard textures.retain(copy.source.ticket) else { return false }
+    guard textures.retain(copy.destination.ticket) else {
+      textures.release(copy.source.ticket)
+      return false
     }
     return true
   }
 
-  private static func endVideoTextureUses(
-    of operation: KMetalRecordedVideoOperation, textures: inout KMetalTextureTable
+  private static func endTextureUse(
+    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) {
-    for index in 0..<operation.referenceCount {
-      if let frame = operation.references[index] { textures.release(frame.ticket) }
+    if Self.isVideoWork(slot.kind) { return }
+    if slot.kind == .mipmapGeneration {
+      guard let generation = slot.mipmapGeneration else { return }
+      textures.release(generation.texture.ticket)
+      return
     }
-    textures.release(operation.output.ticket)
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return }
+      textures.release(copy.texture.ticket)
+      return
+    }
+    guard slot.kind == .textureCopy, let copy = slot.textureCopy else { return }
+    textures.release(copy.destination.ticket)
+    textures.release(copy.source.ticket)
   }
 
   private static func validateSessionUse(
@@ -2366,53 +2432,95 @@ public struct KMetalCommandBuffer: ~Copyable {
     sessions.endUse(operation.session.ticket)
   }
 
-  private static func beginTextureUse(
-    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
+  private static func videoObjectCount(of operation: KMetalRecordedVideoOperation) -> Int {
+    2 + operation.referenceCount + (operation.reconstruction == nil ? 0 : 1)
+      + (operation.entropyState == nil ? 0 : 1)
+  }
+
+  private static func videoObject(
+    at index: Int, of operation: KMetalRecordedVideoOperation
+  ) -> KMetalRecordedVideoObject? {
+    if index == 0 { return operation.bitstream.object }
+    if index == 1 { return operation.output }
+    let referenceIndex = index - 2
+    if referenceIndex >= 0, referenceIndex < operation.referenceCount {
+      return operation.references[referenceIndex]
+    }
+    var cursor = 2 + operation.referenceCount
+    if index == cursor { return operation.reconstruction }
+    if operation.reconstruction != nil { cursor += 1 }
+    if index == cursor { return operation.entropyState }
+    return nil
+  }
+
+  /// Revalidate every explicit object admission of one video command. The
+  /// frozen description must compare equal as a whole; a resolved object with
+  /// the right ticket but changed session, role, memory direction, format,
+  /// protectedness or extent is not the object the command encoded.
+  private static func validateVideoObjectUses(
+    of slot: KMetalCommandSlot, context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: borrowing KMetalVideoObjectTable
   ) -> Bool {
-    if Self.isVideoWork(slot.kind) {
-      guard let operation = slot.videoOperation else { return false }
-      return beginVideoTextureUses(of: operation, textures: &textures)
-    }
-    if slot.kind == .mipmapGeneration {
-      guard let generation = slot.mipmapGeneration else { return false }
-      return textures.retain(generation.texture.ticket)
-    }
-    if slot.kind == .bufferTextureCopy {
-      guard let copy = slot.bufferTextureCopy else { return false }
-      return textures.retain(copy.texture.ticket)
-    }
-    guard slot.kind == .textureCopy else { return true }
-    guard let copy = slot.textureCopy else { return false }
-    guard textures.retain(copy.source.ticket) else { return false }
-    guard textures.retain(copy.destination.ticket) else {
-      textures.release(copy.source.ticket)
-      return false
+    guard Self.isVideoWork(slot.kind) else { return true }
+    guard let operation = slot.videoOperation else { return false }
+    let total = videoObjectCount(of: operation)
+    for index in 0..<total {
+      guard let object = videoObject(at: index, of: operation),
+        let description = objects.resolve(object.ticket, context: context, sessions: sessions),
+        object.matches(description), description.session == operation.session.ticket
+      else { return false }
     }
     return true
   }
 
-  private static func endTextureUse(
-    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
+  private static func endVideoObjectUses(
+    of operation: KMetalRecordedVideoOperation, count: Int,
+    objects: inout KMetalVideoObjectTable
   ) {
-    if Self.isVideoWork(slot.kind) {
-      if let operation = slot.videoOperation {
-        endVideoTextureUses(of: operation, textures: &textures)
+    for index in 0..<count {
+      if let object = videoObject(at: index, of: operation) {
+        objects.endUse(object.ticket)
       }
-      return
     }
-    if slot.kind == .mipmapGeneration {
-      guard let generation = slot.mipmapGeneration else { return }
-      textures.release(generation.texture.ticket)
-      return
+  }
+
+  private static func beginVideoObjectUses(
+    of operation: KMetalRecordedVideoOperation, context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: inout KMetalVideoObjectTable
+  ) -> Bool {
+    let total = videoObjectCount(of: operation)
+    var counted = 0
+    while counted < total {
+      guard let object = videoObject(at: counted, of: operation),
+        objects.beginUse(object.ticket, context: context, sessions: sessions)
+      else {
+        endVideoObjectUses(of: operation, count: counted, objects: &objects)
+        return false
+      }
+      counted += 1
     }
-    if slot.kind == .bufferTextureCopy {
-      guard let copy = slot.bufferTextureCopy else { return }
-      textures.release(copy.texture.ticket)
-      return
-    }
-    guard slot.kind == .textureCopy, let copy = slot.textureCopy else { return }
-    textures.release(copy.destination.ticket)
-    textures.release(copy.source.ticket)
+    return true
+  }
+
+  private static func beginVideoObjectUse(
+    of slot: KMetalCommandSlot, context: borrowing KMetalContext,
+    sessions: borrowing KMetalVideoSessionTable,
+    objects: inout KMetalVideoObjectTable
+  ) -> Bool {
+    guard Self.isVideoWork(slot.kind) else { return true }
+    guard let operation = slot.videoOperation else { return false }
+    return beginVideoObjectUses(
+      of: operation, context: context, sessions: sessions, objects: &objects)
+  }
+
+  private static func endVideoObjectUse(
+    of slot: KMetalCommandSlot, objects: inout KMetalVideoObjectTable
+  ) {
+    guard Self.isVideoWork(slot.kind), let operation = slot.videoOperation else { return }
+    endVideoObjectUses(
+      of: operation, count: videoObjectCount(of: operation), objects: &objects)
   }
 
   /// Submit explicitly (Tarwin.md section 22.8 rule 1) a batch with no
@@ -2598,18 +2706,16 @@ public struct KMetalCommandBuffer: ~Copyable {
   /// Submit explicitly a batch that may contain video decode or encode
   /// operations beside any other work: the only form a batch containing
   /// video work commits through (Tarwin.md sections 22.8 rule 1 and
-  /// 22.11). Every object is revalidated against the live context and
-  /// epoch — the bitstream of each video operation, its output image and
-  /// reference frames with their exact frozen facts, and the session with
-  /// its exact frozen shape — then counted once per command that names it,
-  /// the session included, so a session closed while the batch is in
-  /// flight drains behind the device exactly as its textures do. False
+  /// 22.11). Every ordinary buffer, texture and pipeline, the session and
+  /// every explicit video object admission is revalidated against the live
+  /// context and epoch, then counted once per command that names it. False
   /// with nothing counted when any object stopped resolving; the batch is
   /// never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable,
     textures: inout KMetalTextureTable, pipelines: inout KMetalPipelineTable,
-    sessions: inout KMetalVideoSessionTable
+    sessions: inout KMetalVideoSessionTable,
+    objects: inout KMetalVideoObjectTable
   ) -> Bool {
     guard !committed, !finished, count != 0, admits(context) == nil else { return false }
     for index in 0..<count {
@@ -2618,7 +2724,9 @@ public struct KMetalCommandBuffer: ~Copyable {
         Self.validateBufferUses(of: slot, context: context, buffers: buffers),
         Self.validatePipelineUse(of: slot, context: context, pipelines: pipelines),
         Self.validateTextureUse(of: slot, context: context, textures: textures),
-        Self.validateSessionUse(of: slot, context: context, sessions: sessions)
+        Self.validateSessionUse(of: slot, context: context, sessions: sessions),
+        Self.validateVideoObjectUses(
+          of: slot, context: context, sessions: sessions, objects: objects)
       else { return false }
     }
     var counted = 0
@@ -2629,7 +2737,17 @@ public struct KMetalCommandBuffer: ~Copyable {
         if Self.beginTextureUse(of: slot, textures: &textures) {
           if Self.beginPipelineUse(of: slot, context: context, pipelines: &pipelines) {
             if Self.beginSessionUse(of: slot, context: context, sessions: &sessions) {
-              counted += 1
+              if Self.beginVideoObjectUse(
+                of: slot, context: context, sessions: sessions, objects: &objects)
+              {
+                counted += 1
+              } else {
+                Self.endSessionUse(of: slot, sessions: &sessions)
+                Self.endPipelineUse(of: slot, pipelines: &pipelines)
+                Self.endTextureUse(of: slot, textures: &textures)
+                Self.endBufferUses(of: slot, buffers: &buffers)
+                failed = true
+              }
             } else {
               Self.endPipelineUse(of: slot, pipelines: &pipelines)
               Self.endTextureUse(of: slot, textures: &textures)
@@ -2652,6 +2770,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     guard !failed else {
       for index in 0..<counted {
         let slot = slots[index]
+        Self.endVideoObjectUse(of: slot, objects: &objects)
         Self.endSessionUse(of: slot, sessions: &sessions)
         Self.endPipelineUse(of: slot, pipelines: &pipelines)
         Self.endTextureUse(of: slot, textures: &textures)
@@ -2744,18 +2863,20 @@ public struct KMetalCommandBuffer: ~Copyable {
     return true
   }
 
-  /// The executor's report for a batch committed through the session-aware
-  /// form: every buffer, texture, pipeline and video session use ends
-  /// exactly once, so a closed session's slot drains only when the device
-  /// no longer names it (Tarwin.md sections 22.6 rule 1 and 22.11).
+  /// The executor's report for a batch committed through the object-aware
+  /// video form: every ordinary object, video session and explicit video
+  /// object use ends exactly once, so closed admissions drain only when the
+  /// device no longer names them (Tarwin.md sections 22.6 rule 1 and 22.11).
   public mutating func finish(
     buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable,
-    pipelines: inout KMetalPipelineTable, sessions: inout KMetalVideoSessionTable
+    pipelines: inout KMetalPipelineTable, sessions: inout KMetalVideoSessionTable,
+    objects: inout KMetalVideoObjectTable
   ) -> Bool {
     guard committed, !finished, executionUses == 0 else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]
+      Self.endVideoObjectUse(of: slot, objects: &objects)
       Self.endSessionUse(of: slot, sessions: &sessions)
       Self.endPipelineUse(of: slot, pipelines: &pipelines)
       Self.endTextureUse(of: slot, textures: &textures)

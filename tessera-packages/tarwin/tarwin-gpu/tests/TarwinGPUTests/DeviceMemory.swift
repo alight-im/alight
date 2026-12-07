@@ -193,7 +193,7 @@ final class DeviceMemoryTests: XCTestCase {
       var allocation = GpuAllocation(id: 90, bytes: 0x2000, backing: .deviceLocal)!
       XCTAssertTrue(
         ledger.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let ids = KoidSource()
       let physical = gpuTestMemoryObject(ids)
@@ -276,12 +276,16 @@ final class DeviceMemoryTests: XCTestCase {
       XCTAssertTrue(table.unmapCpu(second, unmapAndSynchronize: synchronize))
       XCTAssertFalse(table.unregister(base: 0x14_0000, bytes: 0x2000))
       XCTAssertFalse(
-        ledger.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 90 }))
+        ledger.release(
+          &allocation, nonGpu: client.member.fixedFootprint, tree: tree,
+          isRetired: { $0 == 90 }))
       XCTAssertFalse(table.unbindAllocation(&allocation) { _ in false })
       XCTAssertTrue(table.unbindAllocation(&allocation) { $0 == 90 })
       XCTAssertTrue(table.unregister(base: 0x14_0000, bytes: 0x2000))
       XCTAssertTrue(
-        ledger.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 90 }))
+        ledger.release(
+          &allocation, nonGpu: client.member.fixedFootprint, tree: tree,
+          isRetired: { $0 == 90 }))
     }
   }
 

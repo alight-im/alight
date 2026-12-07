@@ -119,6 +119,11 @@ public struct KMetalVideoCapability: Equatable {
 /// generation of one table; it resolves only in the context that created it.
 public struct KMetalVideoSession: Equatable {
   internal let raw: UInt64
+
+  /// The fixed-capacity table index portion of the ticket. Generation
+  /// validation remains the session table's work; dependent object tables use
+  /// only this index for intrusive per-session ownership state.
+  internal var tableIndex: Int { Int(raw & ((1 << 20) - 1)) }
 }
 
 /// Caller-owned storage of one video session.
@@ -284,9 +289,9 @@ public struct KMetalVideoSessionTable: ~Copyable {
     return Self.description(of: slots[index])
   }
 
-  /// Whether `texture` may enter `session` as an explicit object of one
-  /// command — a bitstream input, reference frame, reconstruction buffer,
-  /// entropy state or output image (Tarwin.md section 22.11 rule 1). The
+  /// Whether `texture` may enter `session` as an explicit image object of
+  /// one command — a reference frame, reconstruction buffer, encoder input
+  /// image or decoder output image (Tarwin.md section 22.11 rule 1). The
   /// object must resolve in the session's own live context, carry the
   /// video-reference usage and sit on the correct side of the protected
   /// boundary: protected memory never enters an unprotected session and a

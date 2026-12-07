@@ -55,7 +55,7 @@ final class SystemMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 41, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32)
       let (memoryObject, memory) = harness.anonymous(pages: 3)
@@ -136,7 +136,7 @@ final class SystemMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 42, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32)
       let (memoryObject, memory) = harness.anonymous(pages: 3)
@@ -194,7 +194,7 @@ final class SystemMemoryCompositionTests: XCTestCase {
       var allocation = GpuAllocation(id: 43, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: noRetire))
       let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32)
       let (memoryObject, memory) = harness.anonymous(pages: 3)

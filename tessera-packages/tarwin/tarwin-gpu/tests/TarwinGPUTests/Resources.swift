@@ -163,9 +163,10 @@ final class GpuResourceTests: XCTestCase {
         return XCTFail("process handle rejected")
       }
       let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
-      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 3)
       var system = GpuAllocation(id: 71, bytes: 4096, backing: .system)!
       var local = GpuAllocation(id: 72, bytes: 4096, backing: .deviceLocal)!
+      var firmware = GpuAllocation(id: 79, bytes: 4096, backing: .firmwareResident)!
       XCTAssertTrue(
         footprint.charge(
           &system, client: client, name: name, driver: driver.reader,
@@ -173,6 +174,10 @@ final class GpuResourceTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &local, client: client, name: name, driver: driver.reader,
+          nonGpu: 0, tree: tree, retire: retire))
+      XCTAssertTrue(
+        footprint.charge(
+          &firmware, client: client, name: name, driver: driver.reader,
           nonGpu: 0, tree: tree, retire: retire))
       contextStorage(3) { contextSlots in
         resourceStorage(2) { resourceSlots in
@@ -209,6 +214,12 @@ final class GpuResourceTests: XCTestCase {
               usage: GpuResourceUsage.sharing, operations: GpuOperationClass.render,
               client: client, tree: tree),
             "device-local memory admitted before exact object binding")
+          XCTAssertNil(
+            resources.createBuffer(
+              context: first, allocation: firmware, offset: 0, bytes: 4096,
+              usage: GpuResourceUsage.sharing, operations: GpuOperationClass.render,
+              client: client, tree: tree),
+            "firmware-resident memory became an ordinary render resource")
           guard let aperture = GpuMemoryAperture(
             deviceBase: 0x10_0000, deviceBytes: 0x1000, pageBytes: 0x1000)
           else { return XCTFail("valid aperture rejected") }
@@ -264,7 +275,7 @@ final class GpuResourceTests: XCTestCase {
     let decode = kmetalBit(2)
     let protected = kmetalBit(4)
     let all = render | decode | protected
-    accounting(entitlements: all, executableEntitlements: all) {
+    accounting(entitlements: all, executableEntitlements: all, footprint: 32768) {
       client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail("process handle rejected")
