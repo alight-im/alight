@@ -19,9 +19,9 @@ final class HelperMaps {
   let frameStorage: UnsafeMutableRawBufferPointer
   let frames = UnsafeMutablePointer<ProbeHelperFrames>.allocate(capacity: 1)
 
-  init(hashCapacity: UInt64 = 64) {
+  init(hashCapacity: UInt64 = 64, ringElementBytes: Int = 24) {
     let hashBytes = Int(hashCapacity * ProbeHashMap.entryBytes)
-    storage = [16 * 4, 4 * 8 * 8, hashBytes, 64 * 24].map {
+    storage = [16 * 4, 4 * 8 * 8, hashBytes, 64 * ringElementBytes].map {
       UnsafeMutableRawBufferPointer.allocate(byteCount: $0, alignment: 8)
     }
     array.initialize(
@@ -36,7 +36,8 @@ final class HelperMaps {
       to: ProbeHashMap(capacity: hashCapacity, byteQuota: UInt64(hashBytes), slots: storage[2])!)
     ring.initialize(
       to: ProbeRingMap(
-        shape: .init(kind: .ring, capacity: 64, elementSize: 24), byteQuota: 64 * 24,
+        shape: .init(kind: .ring, capacity: 64, elementSize: UInt64(ringElementBytes)),
+        byteQuota: UInt64(64 * ringElementBytes),
         slots: storage[3])!)
     for index in 0..<4 { (locks + index).initialize(to: ProbeMapLock()) }
     head.initialize(to: Atomic(0))
@@ -100,6 +101,9 @@ final class TestFrame {
     -> UInt64
   {
     frame.ringEmit(map, words, a, b, c, d)
+  }
+  func ringEmitWide(_ map: UInt64, _ words: UInt64, _ word0: UInt64, _ word1: UInt64, _ word2: UInt64, _ word3: UInt64, _ word4: UInt64, _ word5: UInt64, _ word6: UInt64, _ word7: UInt64, _ word8: UInt64, _ word9: UInt64, _ word10: UInt64, _ word11: UInt64, _ word12: UInt64, _ word13: UInt64, _ word14: UInt64, _ word15: UInt64, _ word16: UInt64, _ word17: UInt64, _ word18: UInt64, _ word19: UInt64, _ word20: UInt64, _ word21: UInt64, _ word22: UInt64, _ word23: UInt64, _ word24: UInt64, _ word25: UInt64, _ word26: UInt64, _ word27: UInt64, _ word28: UInt64, _ word29: UInt64, _ word30: UInt64, _ word31: UInt64) -> UInt64 {
+    frame.ringEmitWide(map, words, word0, word1, word2, word3, word4, word5, word6, word7, word8, word9, word10, word11, word12, word13, word14, word15, word16, word17, word18, word19, word20, word21, word22, word23, word24, word25, word26, word27, word28, word29, word30, word31)
   }
   func packetRead(_ index: UInt64, _ width: UInt64) -> UInt64 { frame.packetRead(index, width) }
 }
@@ -307,6 +311,43 @@ final class TestExtents {
   clean = filter.faulted
   #expect(clean)
   #expect(maps.head.pointee.load(ordering: .relaxed) == emitted + 10)
+}
+
+
+@Test func wideRingEmitPublishesAComplete256ByteRecordAtomically() {
+  let maps = HelperMaps(ringElementBytes: 256)
+  let frame = maps.frame()
+  #expect(frame.ringEmitWide(3, 32, UInt64(0), UInt64(1), UInt64(2), UInt64(3), UInt64(4), UInt64(5), UInt64(6), UInt64(7), UInt64(8), UInt64(9), UInt64(10), UInt64(11), UInt64(12), UInt64(13), UInt64(14), UInt64(15), UInt64(16), UInt64(17), UInt64(18), UInt64(19), UInt64(20), UInt64(21), UInt64(22), UInt64(23), UInt64(24), UInt64(25), UInt64(26), UInt64(27), UInt64(28), UInt64(29), UInt64(30), UInt64(31)) == 1)
+  #expect(maps.head.pointee.load(ordering: .relaxed) == 1)
+  for index in 0..<32 {
+    #expect(maps.storage[3].loadUnaligned(fromByteOffset: index * 8, as: UInt64.self) == UInt64(index))
+  }
+  #expect(!frame.faulted)
+
+  let short = maps.frame()
+  #expect(short.ringEmitWide(3, 31, UInt64(0), UInt64(1), UInt64(2), UInt64(3), UInt64(4), UInt64(5), UInt64(6), UInt64(7), UInt64(8), UInt64(9), UInt64(10), UInt64(11), UInt64(12), UInt64(13), UInt64(14), UInt64(15), UInt64(16), UInt64(17), UInt64(18), UInt64(19), UInt64(20), UInt64(21), UInt64(22), UInt64(23), UInt64(24), UInt64(25), UInt64(26), UInt64(27), UInt64(28), UInt64(29), UInt64(30), UInt64(31)) == 0)
+  #expect(short.faulted)
+  #expect(maps.head.pointee.load(ordering: .relaxed) == 1)
+}
+
+@Test func ringEmissionUsesCeilingWordsForByteExactRecords() {
+  let maps = HelperMaps(ringElementBytes: 255)
+  let frame = maps.frame()
+  #expect(frame.ringEmitWide(3, 32, UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0x0001_0000_0000_0000)) == 1)
+  #expect(maps.head.pointee.load(ordering: .relaxed) == 1)
+  // Byte 254 is byte six of word 31; byte 255 is outside the fixed record and
+  // must remain the zeroed backing byte rather than receiving ignored data.
+  #expect(maps.storage[3][254] == 1)
+  #expect(maps.storage[3][255] == 0)
+  #expect(!frame.faulted)
+
+  let narrow = HelperMaps(ringElementBytes: 9)
+  let small = narrow.frame()
+  #expect(small.ringEmit(3, 2, 0x0807_0605_0403_0201, 0x0011_100f_0e0d_0c09, 0, 0) == 1)
+  #expect(narrow.storage[3][0] == 1)
+  #expect(narrow.storage[3][8] == 9)
+  #expect(narrow.storage[3][9] == 0)
+  #expect(!small.faulted)
 }
 
 @Test func packetReadIsBigEndianAndZeroPastTheEnd() {

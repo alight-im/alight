@@ -79,3 +79,33 @@ private func extentLookupCost(images: UInt64) -> Double {
   print("probe trap lookup: \(Int(small)) ns at 64 images, \(Int(large)) ns at 64,000")
   #expect(large < small * 8)
 }
+
+
+private func wideRingCost(recordBytes: Int) -> Double {
+  let maps = HelperMaps(ringElementBytes: recordBytes)
+  let frame = maps.frame()
+  let words = UInt64((recordBytes + 7) / 8)
+  let calls: UInt64 = 20_000
+  var best = Double.infinity
+  for _ in 0..<5 {
+    var accepted: UInt64 = 0
+    let start = nanoseconds()
+    for call in 0..<calls {
+      accepted &+= frame.ringEmitWide(3, words, call, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+      maps.tail.pointee.store(maps.head.pointee.load(ordering: .relaxed), ordering: .relaxed)
+    }
+    best = min(best, Double(nanoseconds() - start) / Double(calls))
+    #expect(accepted == calls)
+  }
+  return best
+}
+
+/// A wide ring record costs in proportion to the bytes copied: the maximum
+/// 256-byte record is thirty-two times the payload of an eight-byte record,
+/// not quadratic in the argument count or ring capacity.
+@Test func wideRingEmissionCostScalesLinearlyWithRecordBytes() {
+  let small = wideRingCost(recordBytes: 8)
+  let large = wideRingCost(recordBytes: 256)
+  print("probe wide ring emission: \(Int(small)) ns at 8 bytes, \(Int(large)) ns at 256")
+  #expect(large < small * 40)
+}

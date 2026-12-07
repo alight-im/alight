@@ -10,11 +10,11 @@ import TarwinProbe
 // Layout of the text:
 //
 //     0    entry veneer: the landing pad, then a jump to `tarwin_probe_entry`
-//     16   seven helper stubs of 16 bytes, in `ProbeHelper` order; each jumps
+//     16   eight helper stubs of 16 bytes, in `ProbeHelper` order; each jumps
 //          to the address in its slot of the helper vector below the text
-//     128  the stack-protector failure stub, which jumps to the failure entry
+//     144  the stack-protector failure stub, which jumps to the failure entry
 //          in the vector; compiler frame checks never name a load address
-//     144  the sections the entry reaches, in the order they are reached
+//     160  the sections the entry reaches, in the order they are reached
 
 public enum ProbeLinkRefusal: Equatable, Sendable {
   /// Not a little-endian ELF64 relocatable object for the architecture, or
@@ -71,6 +71,7 @@ extension ProbeHelper {
     case .hashErase: return "tarwin_probe_hash_erase"
     case .ringEmit: return "tarwin_probe_ring_emit"
     case .packetRead: return "tarwin_probe_packet_read"
+    case .ringEmitWide: return "tarwin_probe_ring_emit_wide"
     }
   }
 }
@@ -336,7 +337,7 @@ private struct Linker {
   /// synthetic stubs are positive text offsets; the vector is at negative
   /// offsets because it lies directly below the text. Signedness matters for
   /// the stack guard, whose compiler-generated frame checks load the guard
-  /// value itself from vector slot 7.
+  /// value itself from `ProbeHelperVector.guardSlot`.
   func address(_ symbol: Symbol) -> Int64? {
     if symbol.section == 0 {
       if let helper = helper(symbol) { return Int64(ProbeLinkLayout.stubOffset(helper)) }

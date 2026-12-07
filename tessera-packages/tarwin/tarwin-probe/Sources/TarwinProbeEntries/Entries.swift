@@ -52,6 +52,17 @@ public func tarwinProbeRingEmit(
   frame()?.pointee.ringEmit(map, words, first, second, third, fourth) ?? 0
 }
 
+
+/// The wide ring-emission helper entry. It is a distinct helper-vector slot
+/// so small records keep the narrow six-argument fast path while records up
+/// to the 256-byte ring maximum remain one atomic publication.
+@_cdecl("tarwin_probe_ring_emit_wide")
+public func tarwinProbeRingEmitWide(
+  _ map: UInt64, _ words: UInt64, _ word0: UInt64, _ word1: UInt64, _ word2: UInt64, _ word3: UInt64, _ word4: UInt64, _ word5: UInt64, _ word6: UInt64, _ word7: UInt64, _ word8: UInt64, _ word9: UInt64, _ word10: UInt64, _ word11: UInt64, _ word12: UInt64, _ word13: UInt64, _ word14: UInt64, _ word15: UInt64, _ word16: UInt64, _ word17: UInt64, _ word18: UInt64, _ word19: UInt64, _ word20: UInt64, _ word21: UInt64, _ word22: UInt64, _ word23: UInt64, _ word24: UInt64, _ word25: UInt64, _ word26: UInt64, _ word27: UInt64, _ word28: UInt64, _ word29: UInt64, _ word30: UInt64, _ word31: UInt64
+) -> UInt64 {
+  frame()?.pointee.ringEmitWide(map, words, word0, word1, word2, word3, word4, word5, word6, word7, word8, word9, word10, word11, word12, word13, word14, word15, word16, word17, word18, word19, word20, word21, word22, word23, word24, word25, word26, word27, word28, word29, word30, word31) ?? 0
+}
+
 @_cdecl("tarwin_probe_packet_read")
 public func tarwinProbePacketRead(_ index: UInt64, _ width: UInt64) -> UInt64 {
   frame()?.pointee.packetRead(index, width) ?? 0
@@ -82,6 +93,14 @@ public func probeHelperEntryAddress(_ helper: ProbeHelper) -> UInt64 {
     return UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
   case .packetRead:
     let entry: @convention(c) (UInt64, UInt64) -> UInt64 = tarwinProbePacketRead
+    return UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
+  case .ringEmitWide:
+    let entry: @convention(c) (
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+      UInt64, UInt64, UInt64, UInt64
+    ) -> UInt64 = tarwinProbeRingEmitWide
     return UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
   }
 }

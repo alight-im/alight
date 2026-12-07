@@ -75,6 +75,34 @@ import Testing
   #expect(refusals(result).contains(.helperArgument))
 }
 
+
+@Test func wideRingEmissionVerifiesOnlyWithTheRecordCeilingWordCount() {
+  let declaration = "declare i64 @tarwin_probe_ring_emit_wide(i64, i64" + String(repeating: ", i64", count: 32) + ")"
+  let arguments = "i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0"
+  let ring = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 256)
+  let good = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit_wide(i64 0, i64 32, \(arguments))\n  ret i64 0",
+    extra: declaration)
+  #expect(
+    cost(verifyProbeModule(good, hook: .tracepoint, maps: [ring], architecture: .aarch64)) != nil)
+
+  let short = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit_wide(i64 0, i64 31, \(arguments))\n  ret i64 0",
+    extra: declaration)
+  #expect(
+    refusals(verifyProbeModule(short, hook: .tracepoint, maps: [ring], architecture: .aarch64))
+      .contains(.helperArgument))
+
+  // Byte-exact records use the ceiling of their byte count over eight. A
+  // nine-byte record therefore needs the second word even though only its
+  // first byte is record content.
+  let partial = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 9)
+  let narrow = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit(i64 0, i64 2, i64 0, i64 0, i64 0, i64 0)\n  ret i64 0")
+  #expect(
+    cost(verifyProbeModule(narrow, hook: .tracepoint, maps: [partial], architecture: .aarch64)) != nil)
+}
+
 @Test func compiledProbesOutsideTheProfileAreRefusedForTheirReason() {
   let cases: [(String, ProbeRefusal)] = [
     ("unbounded.aarch64.ll", .unprovenLoop), ("rawpointer.aarch64.ll", .rawPointerConversion),

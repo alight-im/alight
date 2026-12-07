@@ -46,8 +46,9 @@ public func installProbeHelperVector(
 }
 
 /// Whether one helper-vector page is exactly the kernel-controlled vector:
-/// seven nonzero helper entries in slot order, the exact nonzero
-/// stack-protector guard and failure values in slots 7 and 8, little-endian,
+/// one nonzero entry for every helper in slot order, the exact nonzero
+/// stack-protector guard and failure values in `ProbeHelperVector.guardSlot`
+/// and `failureSlot`, little-endian,
 /// and zero in every later byte. The signed image never carries these addresses, so a
 /// nonzero byte outside the slots or a wrong/zero slot is evidence of memory
 /// corruption or incomplete installation, never a valid vector variation.

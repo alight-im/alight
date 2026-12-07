@@ -17,6 +17,9 @@ public enum ProbeHelper: UInt64, Sendable {
   case hashErase = 4
   case ringEmit = 5
   case packetRead = 6
+  /// The wide form of ring emission, carrying up to thirty-two words so one
+  /// atomic record can be as large as the 256-byte ring maximum.
+  case ringEmitWide = 7
 }
 
 // The list of helpers is an array, which the kernel image cannot hold; the
@@ -36,9 +39,9 @@ extension ProbeHelper: CaseIterable {}
 public enum ProbeHelperVector {
   public static let pageBytes: UInt64 = 0x1000
   public static let slotBytes: UInt64 = 8
-  public static let slots: UInt64 = 7
-  public static let guardSlot: UInt64 = 7
-  public static let failureSlot: UInt64 = 8
+  public static let slots: UInt64 = 8
+  public static let guardSlot: UInt64 = 8
+  public static let failureSlot: UInt64 = 9
 
   /// Distance from the first byte of the text back to slot `helper`.
   public static func distanceBelowText(_ helper: ProbeHelper) -> UInt64 {
@@ -363,21 +366,83 @@ public struct ProbeHelperFrame: ~Copyable {
     return reply.status == .removed ? 1 : 0
   }
 
-  /// One when the record of `words` words was written, zero when the ring
-  /// was full and the record was dropped.
+  /// One when a record of at most four words was written, zero when the
+  /// ring was full and the record was dropped. This narrow helper is the
+  /// low-overhead form for records of at most 32 bytes; wider records use
+  /// `ringEmitWide`.
   public mutating func ringEmit(
     _ map: UInt64, _ words: UInt64, _ first: UInt64, _ second: UInt64, _ third: UInt64,
     _ fourth: UInt64
   ) -> UInt64 {
-    guard words >= 1, words <= 4, let binding = binding(map),
+    guard words <= 4 else { return fault() }
+    return ringEmitWide(
+      map, words, first, second, third, fourth, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  }
+
+  /// One when the ring accepted the complete fixed-size record, zero when it
+  /// was full and dropped the record. `words` is the number of whole or
+  /// partial little-endian words needed for the ring's byte-exact record
+  /// size: one word covers bytes 0 through 7, two cover bytes 8 through 15
+  /// and so on, with bytes beyond the record ignored. The runtime validates
+  /// that relation before copying, copies only the record's exact byte count
+  /// while the map lock is held, and publishes the head only after the copy
+  /// is complete. A malformed size, wrong object or disallowed hook effect is
+  /// one bounded helper fault; it never publishes a torn or partial record.
+  ///
+  /// This wide entry carries thirty-two word arguments so one atomic record
+  /// can reach the ring format's 256-byte maximum. Every argument remains a
+  /// machine word; probe code still never names memory outside its stack,
+  /// constants and read-only context.
+  public mutating func ringEmitWide(
+    _ map: UInt64, _ words: UInt64, _ word0: UInt64, _ word1: UInt64, _ word2: UInt64, _ word3: UInt64, _ word4: UInt64, _ word5: UInt64, _ word6: UInt64, _ word7: UInt64, _ word8: UInt64, _ word9: UInt64, _ word10: UInt64, _ word11: UInt64, _ word12: UInt64, _ word13: UInt64, _ word14: UInt64, _ word15: UInt64, _ word16: UInt64, _ word17: UInt64, _ word18: UInt64, _ word19: UInt64, _ word20: UInt64, _ word21: UInt64, _ word22: UInt64, _ word23: UInt64, _ word24: UInt64, _ word25: UInt64, _ word26: UInt64, _ word27: UInt64, _ word28: UInt64, _ word29: UInt64, _ word30: UInt64, _ word31: UInt64
+  ) -> UInt64 {
+    func word(_ index: Int) -> UInt64 {
+      switch index {
+      case 0: return word0
+      case 1: return word1
+      case 2: return word2
+      case 3: return word3
+      case 4: return word4
+      case 5: return word5
+      case 6: return word6
+      case 7: return word7
+      case 8: return word8
+      case 9: return word9
+      case 10: return word10
+      case 11: return word11
+      case 12: return word12
+      case 13: return word13
+      case 14: return word14
+      case 15: return word15
+      case 16: return word16
+      case 17: return word17
+      case 18: return word18
+      case 19: return word19
+      case 20: return word20
+      case 21: return word21
+      case 22: return word22
+      case 23: return word23
+      case 24: return word24
+      case 25: return word25
+      case 26: return word26
+      case 27: return word27
+      case 28: return word28
+      case 29: return word29
+      case 30: return word30
+      case 31: return word31
+      default: return 0
+      }
+    }
+    guard words >= 1, words <= 32, let binding = binding(map),
       case .ring(let ring, let head, let tail) = binding.map,
-      effectAllowed(hook, .ringWrite), ring.pointee.recordBytes == Int(words) * 8,
+      effectAllowed(hook, .ringWrite), ring.pointee.recordBytes <= 256,
+      UInt64((ring.pointee.recordBytes + 7) / 8) == words,
       binding.lock.pointee.acquire(cpu: cpu)
     else { return fault() }
     let emitted = ring.pointee.emit(
-      hook: hook, bytes: Int(words) * 8, consumed: tail.pointee.load(ordering: .acquiring),
+      hook: hook, bytes: ring.pointee.recordBytes, consumed: tail.pointee.load(ordering: .acquiring),
       read: { index in
-        let word = index < 8 ? first : index < 16 ? second : index < 24 ? third : fourth
+        let word = word(index / 8)
         return UInt8((word >> (UInt64(index & 7) * 8)) & 255)
       },
       publish: { head.pointee.store($0, ordering: .releasing) })

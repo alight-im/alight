@@ -100,8 +100,8 @@ private let architectures: [ProbeArchitecture] = [.aarch64, .x64, .rv64]
 
 /// The compiler's two stack-protector symbols are not external load
 /// dependencies: the guard becomes a PC-relative load of the guard value in
-/// vector slot 7 below the text, and a failing check reaches the synthetic
-/// failure stub at offset 128 rather than an unresolved kernel symbol.
+/// the guard slot below the text, and a failing check reaches the synthetic
+/// failure stub after the helper stubs rather than an unresolved kernel symbol.
 @Test func stackProtectorRuntimeReferencesResolveThroughTheVector() {
   var builder = ObjectBuilder()
   builder.parts.append(

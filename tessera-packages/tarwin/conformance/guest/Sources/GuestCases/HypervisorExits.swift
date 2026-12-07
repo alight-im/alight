@@ -860,17 +860,566 @@ private func hypervisorRemoteShootdown(_ context: inout CaseContext) {
   }
 }
 
+private func hypervisorGuestDetect(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "guest-detect"
+  ) { checks in
+    // The guest detector consumes exactly the architectural answers the host
+    // side publishes. Bare metal and a foreign hypervisor never become a
+    // Tarwin detection merely because a paravirtual interface exists.
+    let presence = HypervisorPresence.x64 { leaf in
+      if leaf == 1 { return (0, 0, 1 << 31, 0) }
+      return X64HypervisorLeaves.cpuid(leaf: leaf) ?? (0, 0, 0, 0)
+    }
+    checks.expect(
+      presence?.tarwin == true && presence?.clock == true && presence?.stealTime == true
+        && presence?.kick == true && presence?.yield == true
+        && presence?.featureBase == X64HypervisorLeaves.compatibleBase,
+      "an x64 guest detects Tarwin through the host's published leaves")
+    checks.expect(
+      HypervisorPresence.x64(cpuid: { _ in (0x4000_0001, 1, 2, 3) }) == nil,
+      "the hypervisor-present bit is mandatory")
+    let foreign = HypervisorPresence.x64 { leaf in
+      switch leaf {
+      case 1: return (0, 0, 1 << 31, 0)
+      case 0x4000_0000: return (0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d)
+      case 0x4000_0001: return (1 << 5, 0, 0, 0)
+      default: return (0, 0, 0, 0)
+      }
+    }
+    checks.expect(
+      foreign?.tarwin == false && foreign?.stealTime == true && foreign?.kick == false,
+      "a foreign KVM-compatible interface is not Tarwin identity")
+
+    let arm = HypervisorPresence.arm { x0, x1 in
+      if let id = armVendorIdentity(x0: x0) {
+        return [UInt64(id[0]), UInt64(id[1]), UInt64(id[2]), UInt64(id[3])]
+      }
+      if case .complete(let r0, let r1) = armParavirtualCall(x0: x0, x1: x1, cpuCount: 1) {
+        return [r0, r1, 0, 0]
+      }
+      return [ParavirtualABI.smcccNotSupported, 0, 0, 0]
+    }
+    checks.expect(
+      arm?.tarwin == true && arm?.stealTime == true && arm?.kick == true
+        && arm?.yield == true,
+      "an aarch64 guest detects Tarwin through SMCCC identity and PV-time answers")
+    let rv = HypervisorPresence.rv { $0 == ParavirtualABI.sbiStealTime }
+    checks.expect(
+      !rv.tarwin && rv.stealTime && !rv.kick,
+      "an rv64 STA probe alone is not Tarwin identity")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorGuestSpinYield(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "guest-spin-yield"
+  ) { checks in
+    // A kick before the halt decision is counted, not lost at the edge. The
+    // first halt consumes it, and only the next decision may block.
+    var kick = ParavirtualKick()
+    let idle = kick.shouldHalt()
+    let first = kick.kick()
+    let duplicate = kick.kick()
+    let consumed = kick.shouldHalt()
+    let blocksAgain = kick.shouldHalt()
+    checks.expect(
+      idle && first && !duplicate && !consumed && blocksAgain,
+      "a paravirtual kick is remembered until its target consumes it")
+
+    // Kernel-handled hint calls stay out of the VMM on every architecture;
+    // invalid vCPU operands complete architecturally rather than becoming a
+    // foreign hypercall exit.
+    checks.expect(
+      x64ParavirtualCall(rax: 5, rbx: 0, rcx: 3, cpuCount: 4) == .kick(cpu: 3)
+        && x64ParavirtualCall(rax: 11, rbx: 2, rcx: 0, cpuCount: 4) == .yield(cpu: 2)
+        && armParavirtualCall(x0: 0xc600_0010, x1: 1, cpuCount: 2) == .kick(cpu: 1)
+        && armParavirtualCall(x0: 0xc600_0011, x1: 0, cpuCount: 2) == .yield(cpu: 0)
+        && rvParavirtualCall(
+          a7: ParavirtualABI.sbiTarwin, a6: 1, a0: 1, a1: 0, a2: 0,
+          cpuCount: 2, physicalBits: 41) == .yield(cpu: 1),
+      "kick and yield calls decode to their exact vCPU actions")
+    checks.expect(
+      x64ParavirtualCall(rax: 0x1234, rbx: 0, rcx: 0, cpuCount: 4) == .forward
+        && armParavirtualCall(x0: 0x8400_0003, x1: 0, cpuCount: 2) == .forward
+        && rvParavirtualCall(
+          a7: 0x10, a6: 0, a0: 0, a1: 0, a2: 0, cpuCount: 2, physicalBits: 41) == .forward,
+      "non-hint hypercalls remain VMM exits")
+
+    let host = HypervisorPresence.rv { $0 == ParavirtualABI.sbiTarwin }
+    checks.expect(
+      paravirtualSpinStep(
+        spins: 1_000_000, budget: 10, holder: 1, holderPreempted: true, presence: nil) == .spin
+        && paravirtualSpinStep(
+          spins: 0, budget: 10, holder: 1, holderPreempted: false, presence: host) == .spin
+        && paravirtualSpinStep(
+          spins: 0, budget: 10, holder: 1, holderPreempted: true, presence: host) == .yield(cpu: 1)
+        && paravirtualSpinStep(
+          spins: 10, budget: 10, holder: nil, holderPreempted: false, presence: host) == .halt,
+      "guest spinning yields only to a preempted holder and halts only after budget")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorGuestPvClock(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "guest-pv-clock"
+  ) { checks in
+    let record = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 64)
+    record.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+    defer { record.deallocate() }
+
+    checks.expect(
+      ParavirtualClock.read(record, barrier: {}) == nil,
+      "an unpublished clock record has no valid time")
+    guard let first = ParavirtualClock(
+      guestTscHz: 2_400_000_000, tscTimestamp: 5, systemTime: 9, stable: true)
+    else {
+      checks.fail("a representable pvclock frequency is admitted")
+      return
+    }
+    first.publish(to: record, barrier: {})
+    checks.expect(
+      ParavirtualClock.read(record, barrier: {}) == first,
+      "the guest reads exactly the published clock scale and anchor")
+    checks.expect(
+      first.nanoseconds(atGuestTsc: 5) == 9,
+      "the clock anchor reads as exactly its system-time offset")
+
+    guard let second = ParavirtualClock(
+      guestTscHz: 3_000_000_000, tscTimestamp: 50, systemTime: 90, stable: false)
+    else {
+      checks.fail("a second representable pvclock frequency is admitted")
+      return
+    }
+    var sawStableMidUpdate = false
+    second.publish(
+      to: record,
+      barrier: {
+        if ParavirtualClock.read(record, barrier: {}) != nil { sawStableMidUpdate = true }
+      })
+    checks.expect(
+      !sawStableMidUpdate && ParavirtualClock.read(record, barrier: {}) == second,
+      "a guest never reads a stable clock record mid-update")
+    checks.expect(
+      ParavirtualClock(guestTscHz: 0, tscTimestamp: 0, systemTime: 0, stable: true) == nil,
+      "a zero-frequency paravirtual clock is refused")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorGuestStealTime(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "guest-steal-time"
+  ) { checks in
+    var account = StealTimeAccount()
+    account.scheduled(at: 100)
+    account.descheduled(at: 200, runnable: true)
+    account.scheduled(at: 260)
+    checks.expect(
+      account.stolen == 60 && !account.preempted,
+      "only runnable time spent off the processor is stolen")
+    account.descheduled(at: 300, runnable: false)
+    account.becameRunnable(at: 500)
+    account.becameRunnable(at: 520)
+    account.scheduled(at: 530)
+    checks.expect(
+      account.stolen == 90,
+      "idle time is not stolen and a repeated wake does not restart the wait")
+
+    let record = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 64)
+    record.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+    defer { record.deallocate() }
+    for format in [StealTimeFormat.x64, .arm, .sbi] {
+      record.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+      checks.expect(
+        account.publish(to: record, format: format, barrier: {}),
+        "a well-formed steal-time record accepts its publication")
+      let read = StealTimeAccount.read(record, format: format, barrier: {})
+      checks.expect(
+        read?.stolen == 90 && read?.preempted == false,
+        "the guest reads the same steal total the host published")
+    }
+
+    var resumed = StealTimeAccount()
+    resumed.resume(from: 90)
+    resumed.descheduled(at: 600, runnable: true)
+    resumed.scheduled(at: 650)
+    checks.expect(
+      resumed.stolen == 140,
+      "restored steal time resumes from the guest-visible total rather than reversing")
+    record.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+    record.storeBytes(of: 1, toByteOffset: 4, as: UInt32.self)
+    checks.expect(
+      !resumed.publish(to: record, format: .sbi, barrier: {})
+        && !resumed.publish(to: record, format: .arm, barrier: {})
+        && record.load(fromByteOffset: 8, as: UInt64.self) == 0,
+      "guest-corrupted reserved fields disable publication rather than being overwritten")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorTimerOffset(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "timer-offset"
+  ) { checks in
+    // The guest clock begins at its host origin, scales exactly through the
+    // rational ratio and never rounds a comparator deadline early.
+    guard let clock = GuestClock(host: 1_000, guest: 5_000, numerator: 2, denominator: 3)
+    else {
+      checks.fail("a representable guest clock ratio is admitted")
+      return
+    }
+    checks.expect(
+      clock.ticks(at: 999) == nil && clock.ticks(at: 1_000) == 5_000
+        && clock.ticks(at: 1_150) == 5_100,
+      "guest ticks start at the origin and scale exactly")
+    checks.expect(
+      clock.hostDeadline(for: 4_999) == 1_000
+        && clock.hostDeadline(for: 5_001) == 1_002
+        && clock.hostDeadline(for: 5_002) == 1_003,
+      "host comparator deadlines round up rather than firing early")
+    checks.expect(
+      GuestClock(host: 0, guest: 0, numerator: 0, denominator: 1) == nil
+        && GuestClock(host: 0, guest: 0, numerator: 1, denominator: 0) == nil,
+      "zero rates and zero-ratio clock shapes are refused")
+
+    // A virtual timer interrupt is level-triggered: masking withdraws the
+    // line without erasing the level, a failed edge transition is retried and
+    // no duplicate edge is minted while the level is unchanged.
+    var comparator = GuestComparator(compare: 10, enabled: true, masked: false)
+    var line = false
+    var attempted = false
+    checks.expect(
+      comparator.update(at: 9) { value in attempted = true; line = value; return true }
+        && !attempted,
+      "a timer below its compare value raises no edge")
+    checks.expect(
+      comparator.update(at: 10) { value in line = value; return true } && line,
+      "reaching the compare value raises the timer line")
+    comparator.masked = true
+    checks.expect(
+      !comparator.update(at: 10) { _ in false },
+      "a failed mask transition is not acknowledged")
+    checks.expect(
+      comparator.update(at: 10) { value in line = value; return true } && !line,
+      "the pending mask transition is retried and withdraws the level")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorTscOffsetScale(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "tsc-offset-scale"
+  ) { checks in
+    // Both architectural fixed-point forms scale from the host counter, wrap
+    // at 64 bits and carry the architectural additive offset separately from
+    // the ratio.
+    guard var svm = X64TscScaling(hostHz: 1_000_000_000, guestHz: 2_000_000_000, encoding: .svm),
+      var vmx = X64TscScaling(hostHz: 1_000_000_000, guestHz: 2_000_000_000, encoding: .vmx)
+    else {
+      checks.fail("representable SVM and VMX TSC ratios are admitted")
+      return
+    }
+    checks.expect(
+      svm.guestTsc(atHost: 100) == 200 && vmx.guestTsc(atHost: 100) == 200,
+      "a two-to-one ratio doubles host ticks in both architectural encodings")
+    svm.setGuestTsc(1_000, atHost: 100)
+    vmx.setGuestTsc(1_000, atHost: 100)
+    checks.expect(
+      svm.guestTsc(atHost: 101) == 1_002 && vmx.guestTsc(atHost: 101) == 1_002,
+      "setting the guest clock chooses the offset at that host instant")
+    checks.expect(
+      svm.hostDeadline(forGuest: 1_003, now: 101) == 102
+        && vmx.hostDeadline(forGuest: 1_003, now: 101) == 102,
+      "a fractional guest deadline rounds up to the first host tick not before it")
+    checks.expect(
+      svm.hostDeadline(forGuest: 1_002, now: 101) == 101
+        && vmx.hostDeadline(forGuest: 1_002, now: 101) == 101,
+      "an already exact guest deadline needs no extra host tick")
+
+    // Zero frequencies are invalid. SVM additionally rejects ratios outside
+    // its MSR's reserved width while VMX's wider multiplier can represent
+    // them.
+    checks.expect(
+      X64TscScaling(hostHz: 0, guestHz: 1, encoding: .svm) == nil
+        && X64TscScaling(hostHz: 1, guestHz: 0, encoding: .vmx) == nil,
+      "zero host or guest frequency has no TSC scaling ratio")
+    let wide = X64TscScaling(hostHz: 1_000_000, guestHz: 512_000_000, encoding: .vmx)
+    checks.expect(
+      wide != nil && X64TscScaling(hostHz: 1_000_000, guestHz: 512_000_000, encoding: .svm) == nil,
+      "SVM reserved ratio bits are enforced without narrowing VMX")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorExitPortIO(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "exit-port-io"
+  ) { checks in
+    // VMX scalar OUT: the width is the access width, the data is masked out
+    // of RAX rather than carrying upper-lane residue, and an immediate port
+    // remains architectural metadata rather than a memory access.
+    let outQualification: UInt64 = 1 | 64 | (0x3f8 << 16)
+    guard let scalarOut = x64PortIOExit(
+      qualification: outQualification, rax: 0xffff_ffff_ffff_1234,
+      rcx: 0, memoryAddress: 0)
+    else {
+      checks.fail("a valid VMX scalar OUT decodes")
+      return
+    }
+    checks.expect(
+      scalarOut.reason == .portIo && scalarOut.write && scalarOut.width == 2
+        && scalarOut.data == 0x1234 && scalarOut.registerIndex == 0,
+      "scalar OUT carries the masked store datum without register authority")
+    checks.expect(
+      scalarOut.portIO?.port == 0x3f8 && scalarOut.portIO?.immediatePort == true
+        && scalarOut.portIO?.count == 1 && scalarOut.portIO?.memoryAddress == 0,
+      "scalar OUT carries its exact immediate port metadata")
+
+    // VMX repeated INS: the architectural count comes from RCX, input has no
+    // store datum, and the linear memory address travels only in the port
+    // metadata for the VMM's iteration.
+    let insQualification: UInt64 = 3 | 8 | 16 | 32 | (0x60 << 16)
+    guard let repeatedIns = x64PortIOExit(
+      qualification: insQualification, rax: 0, rcx: 0x1_0000_0003,
+      memoryAddress: 0x9000)
+    else {
+      checks.fail("a valid VMX repeated INS decodes")
+      return
+    }
+    checks.expect(
+      !repeatedIns.write && repeatedIns.width == 4 && repeatedIns.data == 0
+        && repeatedIns.portIO?.input == true && repeatedIns.portIO?.string == true
+        && repeatedIns.portIO?.repeated == true
+        && repeatedIns.portIO?.count == 0x1_0000_0003
+        && repeatedIns.portIO?.memoryAddress == 0x9000,
+      "repeated INS carries its exact count and memory operand")
+    checks.expect(
+      x64PortIOExit(
+        qualification: insQualification | 0x80, rax: 0, rcx: 1, memoryAddress: 0) == nil,
+      "reserved qualification bits are not port-I/O evidence")
+    checks.expect(
+      x64PortIOExit(
+        qualification: 16 | 64 | (1 << 16), rax: 0, rcx: 1, memoryAddress: 0) == nil,
+      "a string access cannot also be an immediate-port access")
+    checks.expect(
+      x64PortIOExit(
+        qualification: insQualification, rax: 0, rcx: 0, memoryAddress: 0x9000) == nil,
+      "a zero repeat count is not an architectural I/O exit")
+
+    // SVM reports the same architectural transaction through EXITINFO1. The
+    // one-hot size and address-size forms are validated exactly; malformed
+    // shapes quarantine the VMCB rather than becoming partial evidence.
+    let svmOut = svmPortIOExit(
+      info1: 0x03f8_0000 | (1 << 5) | (1 << 9), rax: 0x1234_5678, rcx: 0,
+      memoryAddress: 0)
+    checks.expect(
+      svmOut?.reason == .portIo && svmOut?.write == true && svmOut?.width == 2
+        && svmOut?.data == 0x5678 && svmOut?.portIO?.port == 0x3f8,
+      "SVM scalar OUT carries the same masked transaction")
+    checks.expect(
+      svmPortIOExit(
+        info1: (1 << 4) | (1 << 5) | (1 << 9), rax: 0, rcx: 0, memoryAddress: 0) == nil,
+      "a two-width SVM I/O encoding is refused")
+
+    // The fixed wire carries port metadata only in the port fields. It does
+    // not reuse the target-register word and it rejects metadata attached to
+    // another exit reason.
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: exitRecordWordCount)
+    words.initialize(repeating: 0xffff)
+    defer { words.deallocate() }
+    checks.expect(encodeExit(scalarOut, into: words), "a well-formed port exit encodes")
+    checks.expect(
+      words[0] == 2 && words[1] == 0x3f8 && words[2] == 2 && words[3] == 1
+        && words[4] == 0x1234 && words[5] == 0 && words[6] == 0x3f8
+        && words[7] == (2 | (1 << 11)) && words[8] == 1 && words[9] == 0
+        && words[10] == 0x1234,
+      "the port wire carries reason, transaction and port metadata exactly")
+    let wrongReason = ExitRecord(
+      reason: .mmio, address: 0x3f8, width: 2, write: true, data: 0x1234,
+      registerIndex: 0, portIO: scalarOut.portIO)
+    checks.expect(
+      !encodeExit(wrongReason, into: words),
+      "port metadata cannot attach to another exit kind")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorExitException(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "exit-exception"
+  ) { checks in
+    // The portable decoders deliberately return nil for synchronous traps
+    // they cannot classify as one of the §23.3 exits. Those traps stay in
+    // the architecture exception path rather than being guessed as MMIO,
+    // system-register, wait or hypercall evidence.
+    let unknownArm: UInt64 = (0x3f << 26) | (1 << 25)
+    checks.expect(
+      armSystemExit(
+        esr: unknownArm, interruptPending: false,
+        allow: { _, _ in true }, readGPR: { _ in 0 }) == nil,
+      "an unclassifiable aarch64 synchronous trap stays in the exception path")
+    checks.expect(
+      rvSystemExit(
+        cause: 22, hstatus: 0x180, pc: 0x2000, stval: 0x73,
+        interruptPending: false, fetch: { _ in nil },
+        allow: { _, _ in true }, readGPR: { _ in 0 }) == nil,
+      "an unknown rv64 SYSTEM operation stays in the exception path")
+
+    // SVM's public classifier is the production architectural boundary for
+    // intercepted x64 exceptions. #DE carries its vector and EXITINFO1 error
+    // data, while #PF carries the faulting linear address from EXITINFO2.
+    guard case .exit(let divide) = svmExit(
+      SVMExitState(code: SVMExitCode.exceptionBase, info1: 0x1234, info2: 0),
+      kernelHandles: { _, _ in false })
+    else {
+      checks.fail("an intercepted SVM #DE is an exception exit")
+      return
+    }
+    checks.expect(
+      divide.reason == .exception && divide.address == 0 && divide.data == 0x1234
+        && divide.registerIndex == 0,
+      "#DE carries its vector and error data without register authority")
+    guard case .exit(let pageFault) = svmExit(
+      SVMExitState(
+        code: SVMExitCode.exceptionBase + 14, info1: 2, info2: 0xdead_0000),
+      kernelHandles: { _, _ in false })
+    else {
+      checks.fail("an intercepted SVM #PF is an exception exit")
+      return
+    }
+    checks.expect(
+      pageFault.reason == .exception && pageFault.address == 14
+        && pageFault.data == 0xdead_0000 && pageFault.registerIndex == 0,
+      "#PF carries the faulting linear address as its exception data")
+    guard case .hostEvent = svmExit(
+      SVMExitState(code: SVMExitCode.exceptionBase + 18, info1: 0, info2: 0),
+      kernelHandles: { _, _ in false })
+    else {
+      checks.fail("machine check remains a host event")
+      return
+    }
+    guard case .failed = svmExit(
+      SVMExitState(code: SVMExitCode.exceptionBase + 32, info1: 0, info2: 0),
+      kernelHandles: { _, _ in false })
+    else {
+      checks.fail("a vector outside the architectural exception range is invalid")
+      return
+    }
+
+    // The fixed exit wire gives an exception no width, direction, register,
+    // port or hypercall metadata. A malformed record that tries to publish a
+    // target register is rejected rather than encoded ambiguously.
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: exitRecordWordCount)
+    words.initialize(repeating: 0xffff)
+    defer { words.deallocate() }
+    checks.expect(
+      encodeExit(pageFault, into: words),
+      "a well-formed exception exit encodes")
+    checks.expect(
+      words[0] == 6 && words[1] == 14 && words[2] == 0 && words[3] == 0
+        && words[4] == 0xdead_0000 && words[5] == 0 && words[6] == 0 && words[11] == 0,
+      "the exception wire carries only reason, vector and exception data")
+    let bad = ExitRecord(
+      reason: .exception, address: 14, width: 0, write: false, data: 0,
+      registerIndex: 9)
+    checks.expect(
+      !encodeExit(bad, into: words),
+      "an exception cannot publish a target register")
+    checks.completeSegment(0)
+  }
+}
+
+private func hypervisorExitDebug(_ context: inout CaseContext) {
+  measuredBehavior(
+    &context, rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health",
+    behavior: "exit-debug"
+  ) { checks in
+    // On SVM only #DB and #BP are debug exits. Other intercepted vectors are
+    // ordinary exceptions and #MC never becomes VMM debug evidence.
+    for vector: UInt64 in [1, 3] {
+      guard case .exit(let debug) = svmExit(
+        SVMExitState(code: SVMExitCode.exceptionBase + vector, info1: 0, info2: 0),
+        kernelHandles: { _, _ in false })
+      else {
+        checks.fail("an intercepted SVM debug vector reaches the VMM")
+        return
+      }
+      checks.expect(
+        debug.reason == .debug && debug.address == vector && debug.data == 0
+          && debug.registerIndex == 0,
+        "a debug exit carries its vector without exception data or register authority")
+    }
+    guard case .exit(let breakpoint) = svmExit(
+      SVMExitState(code: SVMExitCode.exceptionBase + 2, info1: 0, info2: 0),
+      kernelHandles: { _, _ in false })
+    else {
+      checks.fail("vector two remains an exception interception")
+      return
+    }
+    checks.expect(
+      breakpoint.reason == .exception,
+      "vector two is not reclassified as a debug exit")
+
+    // AArch64's BRK/debug exception class is not a system-register, WFI or
+    // hypercall decode; the production architecture run loop owns its debug
+    // classification rather than this decoder guessing one.
+    let armDebug: UInt64 = (0x3c << 26) | (1 << 25)
+    checks.expect(
+      armSystemExit(
+        esr: armDebug, interruptPending: false,
+        allow: { _, _ in true }, readGPR: { _ in 0 }) == nil,
+      "the aarch64 debug exception class stays out of system-exit decode")
+
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: exitRecordWordCount)
+    words.initialize(repeating: 0xffff)
+    defer { words.deallocate() }
+    let record = ExitRecord(
+      reason: .debug, address: 3, width: 0, write: false, data: 0, registerIndex: 0)
+    checks.expect(encodeExit(record, into: words), "a well-formed debug exit encodes")
+    checks.expect(
+      words[0] == 7 && words[1] == 3 && words[2] == 0 && words[3] == 0
+        && words[4] == 0 && words[5] == 0 && words[6] == 0 && words[11] == 0,
+      "the debug wire carries only its reason and vector")
+    let bad = ExitRecord(
+      reason: .debug, address: 1, width: 0, write: false, data: 0, registerIndex: 4)
+    checks.expect(
+      !encodeExit(bad, into: words),
+      "a debug exit cannot publish a target register")
+    checks.completeSegment(0)
+  }
+}
+
 /// Exit-decoding, register-access, interrupt-routing and translation
 /// revocation cases, registered beside the lifecycle cases of Hypervisor.swift.
 func hypervisorExitCases() -> [GuestCase] {
   [
     GuestCase("hv.register-sets", hypervisorRegisterSets),
     GuestCase("hv.interrupt-routing", hypervisorInterruptRouting),
+    GuestCase("hv.timer-offset", hypervisorTimerOffset),
+    GuestCase("hv.guest.detect", hypervisorGuestDetect),
+    GuestCase("hv.guest.pv-clock", hypervisorGuestPvClock),
+    GuestCase("hv.guest.steal-time", hypervisorGuestStealTime),
+    GuestCase("hv.guest.spin-yield", hypervisorGuestSpinYield),
     GuestCase("hv.remote-shootdown", hypervisorRemoteShootdown),
     GuestCase("hv.exit.mmio", hypervisorExitMMIO),
     GuestCase("hv.exit.hypercall", hypervisorExitHypercall),
     GuestCase("hv.exit.system-register", hypervisorExitSystemRegister),
     GuestCase("hv.exit.wait", hypervisorExitWait),
+    GuestCase("hv.exit.port-io", hypervisorExitPortIO),
+    GuestCase("hv.tsc-offset-scale", hypervisorTscOffsetScale),
+    GuestCase("hv.exit.exception", hypervisorExitException),
+    GuestCase("hv.exit.debug", hypervisorExitDebug),
     GuestCase("hv.exit.shutdown-reset", hypervisorExitShutdownReset),
   ]
 }

@@ -465,6 +465,55 @@ struct ProbeLowerer {
     }
   }
 
+  /// Integer-register words one argument occupies under the target's ordinary
+  /// procedural ABI. Probe values are words, pointers or small aggregates of
+  /// words; unsupported types contribute nothing here because they are refused
+  /// independently rather than admitted with an optimistic stack bound.
+  private func argumentRegisterWords(_ type: IRType) -> UInt64 {
+    switch module.resolved(type) {
+    case .void: return 0
+    case .pointer, .integer(_): return 1
+    case .structure(let fields, _):
+      var total: UInt64 = 0
+      for field in fields {
+        let (next, overflow) = total.addingReportingOverflow(argumentRegisterWords(field))
+        if overflow { return UInt64.max }
+        total = next
+      }
+      return total
+    default: return 0
+    }
+  }
+
+  /// Bytes a call leaves on the interrupted kernel stack while its callee is
+  /// active. The front end proves an IR-level frame bound, but that proof is
+  /// incomplete if it ignores arguments that do not fit in the target ABI's
+  /// integer registers: those bytes are emitted in the probe's frame even
+  /// though no IR `alloca` names them. x64's System V ABI has six integer
+  /// argument registers; AArch64 and RV64 have eight. Using the smaller
+  /// register count is conservative for Swift internal calls whose convention
+  /// may use more registers, and exact for the extern helper entry points.
+  private func outgoingArgumentBytes(_ types: [IRType]) -> UInt64 {
+    let registers: UInt64 = architecture == .x64 ? 6 : 8
+    var words: UInt64 = 0
+    for type in types {
+      let (next, overflow) = words.addingReportingOverflow(argumentRegisterWords(type))
+      if overflow { return UInt64.max }
+      words = next
+    }
+    guard words > registers else { return 0 }
+    let spilled = words - registers
+    let (bytes, overflow) = spilled.multipliedReportingOverflow(by: 8)
+    return overflow ? UInt64.max : bytes
+  }
+
+  /// Saturating addition of a call's outgoing argument bytes and the stack
+  /// need of the callee beneath them.
+  private func activeCallStack(outgoing: UInt64, callee: UInt64) -> UInt64 {
+    let (total, overflow) = outgoing.addingReportingOverflow(callee)
+    return overflow ? UInt64.max : total
+  }
+
   private mutating func judge(
     _ instruction: IRInstruction, _ block: Int, _ index: Int, _ analysis: inout FunctionAnalysis,
     _ load: inout UInt64, _ special: inout [Int], _ slots: inout UInt64,
@@ -595,7 +644,8 @@ struct ProbeLowerer {
           else { return refused(.memoryAccess) }
         }
       }
-      let need = stack[target] ?? 0
+      let outgoing = outgoingArgumentBytes(module.functions[target].parameterTypes)
+      let need = activeCallStack(outgoing: outgoing, callee: stack[target] ?? 0)
       if need > deepest { deepest = need }
       special.append(add(.directCall(root)))
       return
@@ -628,7 +678,7 @@ struct ProbeLowerer {
       return refused(.unsupported)
     }
     if name.hasPrefix("tarwin_probe_") {
-      return helper(name, instruction, block, &analysis, &special)
+      return helper(name, instruction, block, &analysis, &special, &deepest)
     }
     refused(.unresolvedCall)
   }
@@ -637,13 +687,15 @@ struct ProbeLowerer {
   /// is one 64-bit word.
   private mutating func helper(
     _ name: String, _ instruction: IRInstruction, _ block: Int,
-    _ analysis: inout FunctionAnalysis, _ special: inout [Int]
+    _ analysis: inout FunctionAnalysis, _ special: inout [Int], _ deepest: inout UInt64
   ) {
     let function = analysis.function
     func refused(_ refusal: ProbeRefusal) {
       special.append(refuse(refusal, function, instruction.line))
     }
     let operands = instruction.operands
+    let outgoing = outgoingArgumentBytes(instruction.operandTypes)
+    if outgoing > deepest { deepest = outgoing }
     for type in instruction.operandTypes where module.resolved(type) != .integer(64) {
       return refused(.helperArgument)
     }
@@ -674,10 +726,19 @@ struct ProbeLowerer {
       let operation: ProbeMapHelperOperation =
         erase ? .hashErase : name == "tarwin_probe_hash_insert" ? .hashInsert : .hashLookup
       special.append(add(.mapHelper(MapHelperAccess(map: Int(map), operation: operation))))
-    case "tarwin_probe_ring_emit":
-      guard operands.count == 6, word(true), let map = constant(0), let words = constant(1),
-        words >= 1, words <= 4, Int(map) >= maps.count || maps[Int(map)].elementSize == words * 8
+    case "tarwin_probe_ring_emit", "tarwin_probe_ring_emit_wide":
+      let wide = name == "tarwin_probe_ring_emit_wide"
+      let argumentCount = wide ? 34 : 6
+      let maximumWords = wide ? UInt64(32) : UInt64(4)
+      guard operands.count == argumentCount, word(true), let map = constant(0),
+        let words = constant(1), words >= 1, words <= maximumWords
       else { return refused(.helperArgument) }
+      if Int(map) < maps.count {
+        let recordBytes = maps[Int(map)].elementSize
+        guard recordBytes != 0, recordBytes <= maximumWords * 8,
+          (recordBytes + 7) / 8 == words
+        else { return refused(.helperArgument) }
+      }
       special.append(add(.mapHelper(MapHelperAccess(map: Int(map), operation: .ringEmit))))
     case "tarwin_probe_packet_read":
       guard operands.count == 2, word(true), let width = constant(1)

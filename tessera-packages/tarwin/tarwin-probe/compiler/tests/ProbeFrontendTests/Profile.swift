@@ -403,6 +403,85 @@ private func upCount(_ rounds: Int, step: Int = 1) -> [UInt8] {
   #expect(refusals(verify(slots(1 << 20))).contains(.stackBudget))
 }
 
+@Test func callArgumentsSpilledByTheTargetABIAreInsideTheStackBound() {
+  let manyParameters = (0..<10).map { "i64 %\($0)" }.joined(separator: ", ")
+  let manyArguments = (0..<10).map { "i64 \($0)" }.joined(separator: ", ")
+  let callee = """
+    define i64 @inner(\(manyParameters)) {
+    entry:
+      %slot = alloca [64 x i8]
+      ret i64 0
+    }
+    """
+  let aarch64Module = module(
+    "entry:\n  %word = call i64 @inner(\(manyArguments))\n  ret i64 0", extra: callee)
+  guard case .verified(_, let aarch64Lowering) = verifyProbeModule(
+    aarch64Module, hook: .tracepoint, architecture: .aarch64)
+  else {
+    Issue.record("a direct ten-argument aarch64 probe did not verify")
+    return
+  }
+  // AArch64 passes eight words in integer registers; two spill beside the
+  // callee's sixty-four-byte slot.
+  #expect(aarch64Lowering.stackBytes == 80)
+
+  let x64Module = module(
+    "entry:\n  %word = call i64 @inner(\(manyArguments))\n  ret i64 0",
+    extra: callee, triple: "x86_64-unknown-none-elf",
+    attributes: #"noredzone "target-features"="+cx8,-avx,-mmx,-sse,-sse2""#)
+  guard case .verified(_, let x64Lowering) = verifyProbeModule(
+    x64Module, hook: .tracepoint, architecture: .x64)
+  else {
+    Issue.record("a direct ten-argument x64 probe did not verify")
+    return
+  }
+  // x64's six argument registers spill four words, so the same source needs
+  // thirty-two bytes of outgoing argument stack there.
+  #expect(x64Lowering.stackBytes == 96)
+}
+
+@Test func wideRingEmissionsStackboundIncludesItsOutgoingArguments() {
+  let declaration = "declare i64 @tarwin_probe_ring_emit_wide(i64, i64"
+    + String(repeating: ", i64", count: 32) + ")"
+  let payload = (0..<32).map { _ in "i64 0" }.joined(separator: ", ")
+  let text = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit_wide(i64 0, i64 32, \(payload))\n  ret i64 0",
+    extra: declaration)
+  let ring = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 256)
+  guard case .verified(_, let aarch64Lowering) = verifyProbeModule(
+    text, hook: .tracepoint, maps: [ring], architecture: .aarch64)
+  else {
+    Issue.record("a wide aarch64 ring probe did not verify")
+    return
+  }
+  #expect(aarch64Lowering.stackBytes == 208)
+
+  let x64Text = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit_wide(i64 0, i64 32, \(payload))\n  ret i64 0",
+    extra: declaration, triple: "x86_64-unknown-none-elf",
+    attributes: #"noredzone "target-features"="+cx8,-avx,-mmx,-sse,-sse2""#)
+  guard case .verified(_, let x64Lowering) = verifyProbeModule(
+    x64Text, hook: .tracepoint, maps: [ring], architecture: .x64)
+  else {
+    Issue.record("a wide x64 ring probe did not verify")
+    return
+  }
+  #expect(x64Lowering.stackBytes == 224)
+  #expect(x64Lowering.stackBytes > aarch64Lowering.stackBytes)
+
+  let rv64Text = module(
+    "entry:\n  %written = call i64 @tarwin_probe_ring_emit_wide(i64 0, i64 32, \(payload))\n  ret i64 0",
+    extra: declaration, triple: "riscv64-none-none-eabi",
+    attributes: #""target-features"="+64bit,+m,-d,-f,-v,+experimental-zicfilp,+experimental-zicfiss""#)
+  guard case .verified(_, let rv64Lowering) = verifyProbeModule(
+    rv64Text, hook: .tracepoint, maps: [ring], architecture: .rv64)
+  else {
+    Issue.record("a wide rv64 ring probe did not verify")
+    return
+  }
+  #expect(rv64Lowering.stackBytes == aarch64Lowering.stackBytes)
+}
+
 @Test func whatTheProfileForbidsIsRefusedByName() {
   let cases: [(String, String, ProbeRefusal)] = [
     ("  call void asm \"nop\", \"\"()", "", .assembly),

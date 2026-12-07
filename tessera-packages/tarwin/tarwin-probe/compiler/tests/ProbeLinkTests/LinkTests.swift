@@ -158,6 +158,20 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
   #expect(refusal(linkProbeObject(builder.build(), architecture: .x64)) == .tooLarge)
 }
 
+
+@Test func theWideRingHelperResolvesToItsOwnVectorStub() throws {
+  var builder = chain(1)
+  builder.names.append(.init(name: "tarwin_probe_ring_emit_wide", part: nil))
+  builder.parts[0].relocations = [(5, 4, 2, -4)]
+  let linked = try #require(linked(linkProbeObject(builder.build(), architecture: .x64)))
+  let displacement = UInt64(linked.code[5]) | UInt64(linked.code[6]) << 8
+    | UInt64(linked.code[7]) << 16 | UInt64(linked.code[8]) << 24
+  // The x64 jump's program counter is text offset nine. Its target must be
+  // the eighth helper stub rather than the narrow ring helper's earlier stub.
+  #expect(displacement + 9 == ProbeLinkLayout.stubOffset(.ringEmitWide))
+  #expect(ProbeLinkLayout.stubOffset(.ringEmitWide) != ProbeLinkLayout.stubOffset(.ringEmit))
+}
+
 /// The linker reads objects from whoever asked for a compile: any damage to
 /// one ends in a result, never in a trap or a read outside the object.
 @Test func damagedObjectsEndInAResult() throws {

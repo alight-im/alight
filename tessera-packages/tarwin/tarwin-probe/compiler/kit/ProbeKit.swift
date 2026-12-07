@@ -31,6 +31,12 @@ func tarwinProbeRingEmit(
   _ fourth: UInt64
 ) -> UInt64
 
+
+@_extern(c, "tarwin_probe_ring_emit_wide")
+func tarwinProbeRingEmitWide(
+  _ map: UInt64, _ words: UInt64, _ word0: UInt64, _ word1: UInt64, _ word2: UInt64, _ word3: UInt64, _ word4: UInt64, _ word5: UInt64, _ word6: UInt64, _ word7: UInt64, _ word8: UInt64, _ word9: UInt64, _ word10: UInt64, _ word11: UInt64, _ word12: UInt64, _ word13: UInt64, _ word14: UInt64, _ word15: UInt64, _ word16: UInt64, _ word17: UInt64, _ word18: UInt64, _ word19: UInt64, _ word20: UInt64, _ word21: UInt64, _ word22: UInt64, _ word23: UInt64, _ word24: UInt64, _ word25: UInt64, _ word26: UInt64, _ word27: UInt64, _ word28: UInt64, _ word29: UInt64, _ word30: UInt64, _ word31: UInt64
+) -> UInt64
+
 @_extern(c, "tarwin_probe_packet_read")
 func tarwinProbePacketRead(_ index: UInt64, _ width: UInt64) -> UInt64
 
@@ -113,8 +119,10 @@ public struct ProbeHashMap {
 }
 
 /// Map `index` of the probe's declared maps, a ring of fixed-size records
-/// read by the tracing session. A record is one to four words and has to be
-/// the ring's whole element.
+/// read by the tracing session. A record is the ring's whole byte-exact
+/// element: the narrow overloads carry one to four words, while `emitWide`
+/// carries up to thirty-two whole or partial words for records through the
+/// 256-byte ring maximum.
 public struct ProbeRing {
   let index: UInt64
 
@@ -139,6 +147,18 @@ public struct ProbeRing {
   @inline(__always)
   public func emit(_ first: UInt64, _ second: UInt64, _ third: UInt64, _ fourth: UInt64) -> Bool {
     tarwinProbeRingEmit(index, 4, first, second, third, fourth) != 0
+  }
+
+  /// Emit one byte-exact ring record whose size needs `words` whole or
+  /// partial little-endian words, up to the format's thirty-two-word maximum.
+  /// Arguments after the record's last byte are ignored. The wide helper is
+  /// deliberately explicit: records of at most four words should use the
+  /// narrow overloads above, which carry fewer arguments at every hit.
+  @inline(__always)
+  public func emitWide(
+    words: UInt64, _ word0: UInt64, _ word1: UInt64, _ word2: UInt64, _ word3: UInt64, _ word4: UInt64, _ word5: UInt64, _ word6: UInt64, _ word7: UInt64, _ word8: UInt64, _ word9: UInt64, _ word10: UInt64, _ word11: UInt64, _ word12: UInt64, _ word13: UInt64, _ word14: UInt64, _ word15: UInt64, _ word16: UInt64, _ word17: UInt64, _ word18: UInt64, _ word19: UInt64, _ word20: UInt64, _ word21: UInt64, _ word22: UInt64, _ word23: UInt64, _ word24: UInt64, _ word25: UInt64, _ word26: UInt64, _ word27: UInt64, _ word28: UInt64, _ word29: UInt64, _ word30: UInt64, _ word31: UInt64
+  ) -> Bool {
+    tarwinProbeRingEmitWide(index, words, word0, word1, word2, word3, word4, word5, word6, word7, word8, word9, word10, word11, word12, word13, word14, word15, word16, word17, word18, word19, word20, word21, word22, word23, word24, word25, word26, word27, word28, word29, word30, word31) != 0
   }
 }
 
