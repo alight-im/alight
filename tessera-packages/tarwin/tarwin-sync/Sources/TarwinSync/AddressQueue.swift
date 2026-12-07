@@ -18,7 +18,7 @@ public struct AddressBucket: ~Copyable {
       // them inside the class; the class is validated against the others
       // when the first is taken.
       if second {
-        LockOrderDebug.hold(LockClass.waitBucket.raw)
+        LockOrderDebug.holdUnordered(LockClass.waitBucket.raw)
       } else {
         LockOrderDebug.acquire(LockClass.waitBucket.raw)
       }

@@ -231,6 +231,9 @@ private final class BlockingMachine:
   var gateMutexPark = false
   let mutexParked = DispatchSemaphore(value: 0)
   let mutexResume = DispatchSemaphore(value: 0)
+  var gateRwPark = false
+  let rwParked = DispatchSemaphore(value: 0)
+  let rwResume = DispatchSemaphore(value: 0)
   var gateEdgePark = false
   let edgeParked = DispatchSemaphore(value: 0)
   let edgeResume = DispatchSemaphore(value: 0)
@@ -260,12 +263,26 @@ private final class BlockingMachine:
 
   func parkRw(_ ticket: RwTicket, kind: RwWaitKind, deadline: UInt64) -> BlockingParkEnd {
     rwParks.append((ticket, kind))
+    events?.append("parkRw")
+    rwParked.signal()
+    if gateRwPark { rwResume.wait() }
     return nextEnd(&rwEnds)
   }
 
-  func wakeRw(_ wake: RwWake) { rwWakes.append(wake) }
-  func donateRw(_ donation: RwDonation) { rwDonations.append(donation) }
-  func publishRwInheritance(_ state: RwOwnerState) { rwPublications.append(state) }
+  func wakeRw(_ wake: RwWake) {
+    rwWakes.append(wake)
+    events?.append("wakeRw")
+  }
+
+  func donateRw(_ donation: RwDonation) {
+    rwDonations.append(donation)
+    events?.append("donateRw")
+  }
+
+  func publishRwInheritance(_ state: RwOwnerState) {
+    rwPublications.append(state)
+    events?.append("publishRw")
+  }
 
   func parkWait(_ ticket: WaitTicket, deadline: UInt64) -> BlockingParkEnd {
     waitParks.append(ticket)
@@ -412,6 +429,111 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
   }
 
+  /// The blocking adapter does not replace the mutex's architecture-shaped
+  /// adaptive phase. It passes the exact pause closure through before queue
+  /// admission, and the scheduler machine still sees only the resulting exact
+  /// ticket after that bounded non-sleeping phase.
+  func testMutexBlockingPassesArchitecturePauseThroughAdaptiveSpin() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    machine.mutexEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.mutex.lockBlocking(
+        thread: 1, context: 101, precedence: 5, ownerRunning: false,
+        machine: &machine), .acquired)
+
+    let budget = KernelMutex.adaptiveSpinLimit(ownerRunning: true)
+    var pauses = 0
+    XCTAssertEqual(
+      fixture.mutex.lockBlocking(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: { pauses += 1 }, deadline: 99, machine: &machine),
+      .timeout)
+    XCTAssertEqual(pauses, budget)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(machine.mutexDonations, [MutexDonation(owner: 1, context: 202, precedence: 9)])
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &machine), .unlocked)
+  }
+
+  /// Every paravirtual blocking entry preserves the same architectural
+  /// relaxation surface. Negative evidence consumes the pause budget without
+  /// manufacturing a yield; positive preemption evidence yields once without
+  /// burning pause budget. In the interrupt form both probe/yield and pause
+  /// stay before the masked primitive edge.
+  func testParavirtualMutexBlockingFormsPreservePauseYieldAndInterruptEdges() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    machine.mutexEnds = [.timeout, .timeout, .timeout]
+    XCTAssertEqual(
+      fixture.mutex.lockBlocking(
+        thread: 1, context: 101, precedence: 5, ownerRunning: false,
+        machine: &machine), .acquired)
+
+    let budget = KernelMutex.adaptiveSpinLimit(ownerRunning: true)
+    var runningPauses = 0
+    var runningYields = 0
+    XCTAssertEqual(
+      fixture.mutex.lockBlockingParavirtualYield(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: { runningPauses += 1 }, deadline: 99, machine: &machine,
+        paravirtualOwner: { _ in
+          MutexParavirtualOwnerEvidence(cpu: 7, preempted: false)
+        },
+        yieldToOwner: { _ in runningYields += 1 }),
+      .timeout)
+    XCTAssertEqual(runningPauses, budget)
+    XCTAssertEqual(runningYields, 0)
+
+    var preemptedPauses = 0
+    var yields: [UInt64] = []
+    XCTAssertEqual(
+      fixture.mutex.lockBlockingParavirtualYield(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: { preemptedPauses += 1 }, deadline: 99, machine: &machine,
+        paravirtualOwner: { _ in
+          MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+        },
+        yieldToOwner: { cpu in yields.append(cpu) }),
+      .timeout)
+    XCTAssertEqual(preemptedPauses, 0)
+    XCTAssertEqual(yields, [7])
+
+    let events = EventLog()
+    machine.events = events
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { value in
+      events.append("restore:\(value)")
+    }
+    var interruptSamples = 0
+    XCTAssertEqual(
+      fixture.mutex.lockBlockingParavirtualYieldInterrupts(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: {
+          if events.values.isEmpty { events.append("pause") }
+        },
+        deadline: 99, machine: &machine,
+        mask: mask, restore: restore,
+        paravirtualOwner: { _ in
+          interruptSamples += 1
+          return MutexParavirtualOwnerEvidence(cpu: 7, preempted: interruptSamples != 1)
+        },
+        yieldToOwner: { _ in events.append("yield") }),
+      .timeout)
+
+    XCTAssertEqual(events.values, [
+      "pause", "yield", "mask:1", "restore:1",
+      "donateMutex", "parkMutex",
+      "mask:2", "publishMutex", "restore:2",
+    ])
+    XCTAssertEqual(machine.mutexParks.count, 3)
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &machine), .unlocked)
+  }
+
   /// This is the decisive ownership race: admission has queued thread 2, but
   /// the owner hands the mutex to it before the parking machine can answer
   /// timeout. Cancellation then must fail and the blocking result must be
@@ -441,6 +563,8 @@ final class BlockingLocksTests: XCTestCase {
     guard case .handedOff(let handoff) = fixture.mutex.unlock(thread: 1) else {
       return XCTFail("owner did not hand off to the parked waiter")
     }
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(handoff.ticket, machine.mutexParks[0])
     XCTAssertEqual(handoff.thread, 2)
     machine.mutexResume.signal()
     XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
@@ -474,7 +598,7 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 1, machine: &machine), .handedOff)
     XCTAssertEqual(machine.rwWakes, [
       RwWake(
-        kind: .read, thread: 3, context: 303,
+        ticket: machine.rwParks[1].0, kind: .read, thread: 3, context: 303,
         inheritedContext: 303, inheritedPrecedence: 6)
     ])
     XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
@@ -538,6 +662,170 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(machine.rwWakes.last?.kind, .read)
     XCTAssertEqual(machine.rwWakes.last?.thread, 3)
     XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
+  }
+
+  /// Immediate blocking upgrade is continuous ownership and therefore never
+  /// parks. The machine receives the exact post-conversion inheritance
+  /// publication, after which the caller is released as a writer.
+  func testRwUpgradeBlockingImmediateConversionNeverParks() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine), .acquired)
+    guard case .queued = fixture.lock.writeLock(thread: 2, context: 202, precedence: 8)
+    else { return XCTFail("writer did not queue") }
+
+    XCTAssertEqual(
+      fixture.lock.upgradeReadBlocking(thread: 1, machine: &machine), .acquired)
+    XCTAssertTrue(machine.rwParks.isEmpty)
+    XCTAssertEqual(machine.rwPublications.last,
+      RwOwnerState(
+        thread: 1, context: 101, basePrecedence: 4,
+        inheritedContext: 202, inheritedPrecedence: 8))
+    XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 1, machine: &machine), .handedOff)
+    XCTAssertEqual(machine.rwWakes.last?.thread, 2)
+    XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 2, machine: &machine), .unlocked)
+  }
+
+  /// Conversion timeout retracts only the conversion ticket. It is not loss
+  /// of the ownership with which the thread entered upgrade: the caller can
+  /// still release as a reader, and the machine observes the inheritance
+  /// restoration generated by cancellation.
+  func testRwUpgradeBlockingTimeoutRetainsReadOwnership() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    machine.rwEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine), .acquired)
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 2, context: 202, precedence: 5, machine: &machine), .acquired)
+
+    XCTAssertEqual(
+      fixture.lock.upgradeReadBlocking(
+        thread: 1, deadline: 33, machine: &machine), .timeout)
+    XCTAssertEqual(machine.rwParks.map(\.1), [.write])
+    XCTAssertEqual(machine.rwPublications.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.rwPublications.map(\.inheritedPrecedence), [4, 5])
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 1, machine: &machine), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 2, machine: &machine), .unlocked)
+  }
+
+  /// Scheduler cancellation has the same conversion-specific ownership rule
+  /// as timeout: it retracts the conversion ticket when it wins and leaves
+  /// the caller's active read ownership releasable through the read path.
+  func testRwUpgradeBlockingCancellationRetainsReadOwnership() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    machine.rwEnds = [.cancelled]
+    XCTAssertEqual(fixture.lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+    XCTAssertEqual(fixture.lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+    XCTAssertEqual(
+      fixture.lock.upgradeReadBlocking(thread: 1, machine: &machine), .cancelled)
+    XCTAssertEqual(machine.rwParks.map(\.1), [.write])
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 1, machine: &machine), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 2, machine: &machine), .unlocked)
+  }
+
+  /// Interrupt-safe conversion masks only primitive admission and
+  /// cancellation edges. Donation and inheritance publication are inside the
+  /// corresponding masks because the primitive serializes them there, while
+  /// the scheduler park is outside both mask/restore pairs.
+  func testRwUpgradeBlockingInterruptsMaskPrimitiveEdgesButNotPark() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    machine.rwEnds = [.timeout]
+    let events = EventLog()
+    machine.events = events
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { value in
+      events.append("restore:\(value)")
+    }
+    XCTAssertEqual(fixture.lock.readLock(thread: 1, context: 101, precedence: 9), .acquired)
+    XCTAssertEqual(fixture.lock.readLock(thread: 2, context: 202, precedence: 4), .acquired)
+
+    XCTAssertEqual(
+      fixture.lock.upgradeReadBlockingInterrupts(
+        thread: 1, deadline: 44, machine: &machine,
+        mask: mask, restore: restore),
+      .timeout)
+    XCTAssertEqual(events.values, [
+      "mask:1", "donateRw", "restore:1",
+      "parkRw",
+      "mask:2", "publishRw", "publishRw", "restore:2",
+    ])
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 1), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 2), .unlocked)
+  }
+
+  /// The blocking adapter preserves the primitive's deadlock refusal as a
+  /// first-class outcome rather than collapsing it into invalid input or
+  /// contention a caller cannot distinguish.
+  func testRwUpgradeBlockingReportsCompetingConversionExactly() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine), .acquired)
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 2, context: 202, precedence: 5, machine: &machine), .acquired)
+    var ticket: RwTicket?
+    guard case .queued(let queued) = fixture.lock.upgradeRead(thread: 1)
+    else { return XCTFail("first conversion did not queue") }
+    ticket = queued
+
+    XCTAssertEqual(
+      fixture.lock.upgradeReadBlocking(thread: 2, machine: &machine),
+      .upgradeContended)
+    XCTAssertTrue(machine.rwParks.isEmpty)
+    XCTAssertTrue(fixture.lock.cancel(ticket!))
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 1, machine: &machine), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 2, machine: &machine), .unlocked)
+  }
+
+  /// A real scheduler-edge conversion race: the upgrading thread is already
+  /// parked when its final peer releases. The release forwards write wake
+  /// evidence for exactly the parked conversion ticket, and the resumed
+  /// adapter finishes as the continuous writer rather than re-acquiring.
+  func testRwUpgradeBlockingRacesPeerDrainAcrossSchedulerEdge() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    machine.gateRwPark = true
+    machine.rwEnds = [.woken]
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine), .acquired)
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 2, context: 202, precedence: 5, machine: &machine), .acquired)
+
+    let result = ResultBox<BlockingUpgradeEnd>()
+    let group = DispatchGroup()
+    let sharedMachine = machine
+    DispatchQueue.global().async(group: group) {
+      var machine = sharedMachine
+      result.store(fixture.lock.upgradeReadBlocking(thread: 1, machine: &machine))
+    }
+    XCTAssertEqual(machine.rwParked.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(machine.rwParks.map(\.1), [.write])
+
+    var mainMachine = machine
+    XCTAssertEqual(
+      fixture.lock.unlockReadBlocking(thread: 2, machine: &mainMachine), .handedOff)
+    XCTAssertEqual(machine.rwWakes.last?.ticket, machine.rwParks[0].0)
+    XCTAssertEqual(machine.rwWakes.last?.kind, .write)
+    machine.rwResume.signal()
+    XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(result.load(), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 1, machine: &mainMachine), .unlocked)
   }
 
   func testRwWriterGrantAndCancellationPreserveWriterPreference() throws {

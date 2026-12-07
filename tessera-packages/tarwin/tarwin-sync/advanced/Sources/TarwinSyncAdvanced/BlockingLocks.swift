@@ -38,6 +38,27 @@ public enum BlockingAcquireEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of a blocking read-to-write conversion.
+///
+/// Unlike an acquisition timeout, conversion timeout or cancellation is not
+/// loss of the caller's original ownership: when either case is returned the
+/// exact conversion ticket was retracted and the caller still owns the lock
+/// as a reader. `.acquired` means conversion won — immediately, through wake
+/// evidence, or through a cancellation race the primitive had already won —
+/// and the caller now owns the writer side.
+public enum BlockingUpgradeEnd: Equatable, Sendable {
+  case acquired
+  case timeout
+  case cancelled
+  /// The primitive's fixed waiter storage had no slot for the conversion.
+  case full
+  /// Another active reader already had a conversion queued. Queueing this one
+  /// too would create the two-reader upgrade deadlock; no state changed.
+  case upgradeContended
+  /// The caller was not an active reader or repeated its own conversion.
+  case invalid
+}
+
 /// Completion of a blocking wait-queue admission.
 public enum BlockingWaitEnd: Equatable, Sendable {
   /// The queue's wake edge won. Where admission used an exclusion predicate,
@@ -220,12 +241,13 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingAcquireEnd {
     let admission = lock(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning)
+      ownerRunning: ownerRunning, pause: pause)
     return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
   }
 
@@ -238,6 +260,7 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
@@ -245,7 +268,7 @@ extension KernelMutex {
   ) -> BlockingAcquireEnd {
     let admission = lockInterrupts(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, mask: mask, restore: restore)
+      ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
       admission, deadline: deadline, machine: &machine,
       mask: mask, restore: restore)
@@ -259,13 +282,14 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> BlockingAcquireEnd {
     let admission = lockParavirtual(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner)
+      ownerRunning: ownerRunning, pause: pause, paravirtualOwner: paravirtualOwner)
     return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
   }
 
@@ -276,6 +300,7 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
@@ -284,7 +309,7 @@ extension KernelMutex {
   ) -> BlockingAcquireEnd {
     let admission = lockParavirtualInterrupts(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, mask: mask, restore: restore,
+      ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore,
       paravirtualOwner: paravirtualOwner)
     return finishBlockingAdmissionInterrupts(
       admission, deadline: deadline, machine: &machine,
@@ -300,6 +325,7 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     paravirtualOwner: MutexParavirtualOwnerProbe,
@@ -307,7 +333,7 @@ extension KernelMutex {
   ) -> BlockingAcquireEnd {
     let admission = lockParavirtualYield(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
+      ownerRunning: ownerRunning, pause: pause, paravirtualOwner: paravirtualOwner,
       yieldToOwner: yieldToOwner)
     return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
   }
@@ -319,6 +345,7 @@ extension KernelMutex {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
@@ -328,7 +355,7 @@ extension KernelMutex {
   ) -> BlockingAcquireEnd {
     let admission = lockParavirtualYieldInterrupts(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, mask: mask, restore: restore,
+      ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore,
       paravirtualOwner: paravirtualOwner, yieldToOwner: yieldToOwner)
     return finishBlockingAdmissionInterrupts(
       admission, deadline: deadline, machine: &machine,
@@ -524,6 +551,112 @@ extension KernelRwLock {
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
       admission, kind: .write, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingUpgrade<M: RwLockBlockingMachine>(
+    _ result: RwUpgradeResult,
+    deadline: UInt64,
+    machine: inout M
+  ) -> BlockingUpgradeEnd {
+    switch result {
+    case .upgraded: return .acquired
+    case .full: return .full
+    case .upgradeContended: return .upgradeContended
+    case .invalid: return .invalid
+    case .queued(let ticket):
+      switch machine.parkRw(ticket, kind: .write, deadline: deadline) {
+      case .woken:
+        return .acquired
+      case .timeout:
+        let removed = cancel(
+          ticket,
+          wake: { wake in machine.wakeRw(wake) },
+          publishInheritance: { state in machine.publishRwInheritance(state) })
+        return removed ? .timeout : .acquired
+      case .cancelled:
+        let removed = cancel(
+          ticket,
+          wake: { wake in machine.wakeRw(wake) },
+          publishInheritance: { state in machine.publishRwInheritance(state) })
+        return removed ? .cancelled : .acquired
+      }
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingUpgradeInterrupts<M: RwLockBlockingMachine>(
+    _ result: RwUpgradeResult,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingUpgradeEnd {
+    switch result {
+    case .upgraded: return .acquired
+    case .full: return .full
+    case .upgradeContended: return .upgradeContended
+    case .invalid: return .invalid
+    case .queued(let ticket):
+      switch machine.parkRw(ticket, kind: .write, deadline: deadline) {
+      case .woken:
+        return .acquired
+      case .timeout:
+        let removed = cancelInterrupts(
+          ticket,
+          wake: { wake in machine.wakeRw(wake) },
+          publishInheritance: { state in machine.publishRwInheritance(state) },
+          mask: mask, restore: restore)
+        return removed ? .timeout : .acquired
+      case .cancelled:
+        let removed = cancelInterrupts(
+          ticket,
+          wake: { wake in machine.wakeRw(wake) },
+          publishInheritance: { state in machine.publishRwInheritance(state) },
+          mask: mask, restore: restore)
+        return removed ? .cancelled : .acquired
+      }
+    }
+  }
+
+  /// Blocking read-to-write conversion. The caller keeps continuous ownership
+  /// throughout: immediate success is already the writer, a queued conversion
+  /// is parked as a writer-kind wait while its read ownership remains active,
+  /// and a winning timeout or cancellation retracts only the conversion so the
+  /// caller is still a reader. A conversion that beats the resuming edge is
+  /// reported as `.acquired` and cannot be revoked.
+  @_semantics("tarwin.context.any")
+  public borrowing func upgradeReadBlocking<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingUpgradeEnd {
+    let admission = upgradeRead(
+      thread: thread,
+      donate: { donation in machine.donateRw(donation) },
+      publishInheritance: { state in machine.publishRwInheritance(state) })
+    return finishBlockingUpgrade(admission, deadline: deadline, machine: &machine)
+  }
+
+  /// Interrupt-safe blocking conversion. The primitive's admission and later
+  /// cancellation resolution mask their state-gate sections exactly as in the
+  /// unqueued operation; the scheduler park itself remains outside the mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func upgradeReadBlockingInterrupts<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingUpgradeEnd {
+    let admission = upgradeReadInterrupts(
+      thread: thread,
+      donate: { donation in machine.donateRw(donation) },
+      publishInheritance: { state in machine.publishRwInheritance(state) },
+      mask: mask, restore: restore)
+    return finishBlockingUpgradeInterrupts(
+      admission, deadline: deadline, machine: &machine,
       mask: mask, restore: restore)
   }
 

@@ -56,7 +56,8 @@ public struct SystemsSpecAuditConverter {
     return inferred
   }
 
-  /// Render every §19–§35 section page from the rolling markdown ledger.
+  /// Render every §19–§35 section page and the shard index from the rolling
+  /// markdown ledger.
   ///
   /// When `repositoryOverride` is nil, the repository root is inferred by
   /// walking upward from the current directory until
@@ -101,6 +102,9 @@ public struct SystemsSpecAuditConverter {
 
     if let missing = missingSections.first {
       throw SystemsSpecAuditConversionError.missingSection(missing)
+    }
+    if let shardIndex = verifier.renderShardIndex(markdownLines: markdownLines, spans: spans) {
+      converted["SystemsSpecAuditIndex.swift"] = shardIndex
     }
     if !verifier.failureSummaries.isEmpty {
       throw SystemsSpecAuditConversionError.invalidLedger(verifier.failureSummaries)

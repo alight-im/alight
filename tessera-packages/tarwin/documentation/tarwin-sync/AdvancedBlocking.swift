@@ -3,12 +3,13 @@ import DocKit
 /// Conceptual contract for the advanced synchronization package: race-exact
 /// parking, two-phase edge waits, bounded sequence-lock reads, condition,
 /// once, semaphore, barrier, countdown-latch, resettable-event and dynamic
-/// work-group compositions and the scheduler-boundary blocking adapters.
+/// work-group and bounded-word-queue compositions and the scheduler-boundary
+/// blocking adapters.
 @DocPage(title: "Advanced Tarwin synchronization edges", path: "tarwin/sync/advanced")
 enum AdvancedBlocking {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, fixed-storage counting semaphores, reusable fixed-party barriers, dynamically registered phase barriers, one-use countdown latches, reusable auto-reset and manual-reset events, dynamically counted work groups, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
+        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, fixed-storage counting semaphores, reusable fixed-party barriers, dynamically registered phase barriers, one-use countdown latches, reusable auto-reset and manual-reset events, dynamically counted work groups, bounded blocking word queues with atomic caller-sized transfer batches, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
         """#)
 
         DocText("Parking is evidence, not a hint").docHeading(1).tocID("parking-evidence")
@@ -22,7 +23,7 @@ enum AdvancedBlocking {
         """#)
 
         DocText(#"""
-        Sleeping locks need an additional discipline on top of a generic park token. A stale coalesced token may mean “this thread was once ready”; it does not mean “this mutex handoff belongs to this thread.” The blocking machine protocols therefore require `.woken` to be matched to the exact ticket being parked. Implementations may use `ThreadParker` internally, but they must correlate primitive wake evidence with that ticket before reporting `.woken` for a sleeping-lock acquisition.
+        Sleeping locks need an additional discipline on top of a generic park token. A stale coalesced token may mean “this thread was once ready”; it does not mean “this mutex handoff belongs to this thread.” The blocking machine protocols therefore require `.woken` to be matched to the exact ticket being parked. `MutexHandoff` and `RwWake` carry that exact ticket beside the thread, context and frozen inheritance state, as do `WaitWake`, `EdgeWake` and `OnceWake`; thread identity is only scheduler routing evidence, never wait-generation identity. Implementations may use `ThreadParker` internally, but they must correlate primitive wake evidence with that ticket before reporting `.woken` for a sleeping-lock acquisition.
         """#)
 
         DocText("Blocking acquisition race").docHeading(1).tocID("blocking-acquisition")
@@ -69,6 +70,10 @@ enum AdvancedBlocking {
         `downgradeWriteBlocking` is deliberately not a parking operation. The converting owner remains continuously owned while `KernelRwLock` changes exclusive ownership into shared ownership inside one gate; the adapter only forwards recomputed inheritance publications and same-edge reader wake evidence. A queued writer keeps writer preference across that conversion, so readers behind it do not receive an unfair early batch merely because the converting owner became shared.
         """#)
 
+        DocText(#"""
+        `upgradeReadBlocking` is the one blocking conversion form in the reader-writer contract. Immediate sole-reader conversion never parks. A shared conversion commits a ticket and parks it with write-kind evidence, while the caller's original read ownership remains continuously owned. Timeout or cancellation therefore has a narrower meaning than acquisition timeout: winning cancellation retracts only the conversion request and the caller still owns the read side; failure to cancel means the final peer-drain edge had already converted ownership to write and the outcome is `.acquired`. Competing conversions are typed `.upgradeContended`, never queued into a circular reader deadlock.
+        """#)
+
         DocText("Counting semaphore edges").docHeading(1).tocID("counting-semaphores")
 
         DocText(#"""
@@ -96,6 +101,10 @@ enum AdvancedBlocking {
         """#)
 
         DocText(#"""
+        Producer completion often already arrives as a batch rather than as independent events. `countDownBatch` consumes the exact prefix needed by the latch as one serialized accounting edge, without admitting another producer or waiter between the events that reach the edge. It does not consume events beyond opening: those are the same extras repeated single count-down calls would reject, but the caller receives exact consumption evidence instead of losing them silently. The masked form uses one interrupt token pair for complete prefix accounting and FIFO release rather than one mask edge per event, so high-throughput fan-in does not scale gate or interrupt round trips linearly with machine batch size.
+        """#)
+
+        DocText(#"""
         Latch cancellation is intentionally different from barrier cancellation: a timed-out waiter removes only itself and never restores a count-down event. The count belongs to producers, not to the threads observing it. Exact ticket serials still make the completion race precise, so a waiter resumed by timeout after the final count-down reports `.open` rather than pretending the latch is unfinished. A latch has no dependency owner and therefore no priority-inheritance edge.
         """#)
 
@@ -117,6 +126,40 @@ enum AdvancedBlocking {
 
         DocText(#"""
         Reset is deliberately narrow: it clears only unconsumed latched state and never retracts committed waiters or revokes a transfer edge that already won. Event cancellation follows the same exactly-once rule as the other scheduler-boundary primitives. If cancellation removes the ticket, timeout or cancellation won; if it does not, the signal had already been transferred and the blocking adapter reports `.signaled`. Events have no dependency owner and therefore no priority-inheritance edge.
+        """#)
+
+        DocText("Bounded blocking word queues").docHeading(1).tocID("bounded-word-queues")
+
+        DocText(#"""
+        Lock-free word rings deliberately answer `.full` or `.empty` and leave policy to their caller. `KernelBoundedWordQueue` is the adjacent fixed-channel composition for streams whose correct policy is sleeping FIFO waiting. One outer accounting edge serializes circular occupancy, direct transfer and edge-wait admission, so a consumer can be queued only at zero occupancy and a producer only at capacity. Those invariants make waiting order the same as data-transfer order rather than a merely statistical fairness property.
+        """#)
+
+        DocText(#"""
+        Direct handoff is publication, not permission to retry. An enqueue reaching a queued consumer places the word directly in that consumer's frozen wake snapshot. A producer queued behind full storage retains its word beside its exact fixed ticket; the dequeue that frees a position copies that word into circular storage before publishing the producer wake. Unlike a semaphore pair around a circular buffer, the awakened producer does not race other producers for the position its grant already filled.
+        """#)
+
+        DocText(#"""
+        `tryEnqueueBatch` and `tryDequeueBatch` are the high-throughput nonblocking forms for peers that already have several pinned input words or output positions. They are not relaxed ordering operations. One batch is a single serialized accounting edge: enqueue consumes an exact input prefix and reports how much entered circular storage versus direct frozen consumer handoff; dequeue fills an exact output prefix in FIFO order and performs every oldest-producer transfer created by those removals before publishing each producer wake. A partial enqueue leaves the unaccepted suffix with the caller in original order, while positions beyond a partial dequeue output are not data. This removes one gate or interrupt-mask round trip per word without turning the channel into a semaphore-pair approximation.
+        """#)
+
+        DocText(#"""
+        Batch length is caller-selected because the primitive deliberately has no hidden batching or allocation buffer. Work and interrupt latency are proportional to the selected batch and independent of queue history. The interrupt forms perform one exact architecture mask/restore pair around the complete batch edge; kernel policy chooses the batch size when latency matters. These forms never admit a waiter by themselves: when a prefix cannot transfer or fit, waiting admission remains the explicit single-word sleeping operation.
+        """#)
+
+        DocText(#"""
+        Cancellation is therefore a precise data-transfer race. Retracting a still queued ticket means timeout or cancellation won. Failure means the word was already frozen for the consumer or inserted into circular storage for the producer. Owner-side wake consumption remains necessary before the fixed edge slot can be re-armed, so capacity pressure honestly includes unconsumed completions. The channel carries no priority inheritance because no single peer owns future publication or free space; a subsystem that knows which missing peer matters must express that scheduling dependency explicitly.
+        """#)
+
+        DocText(#"""
+        Close is the channel's monotonic teardown edge rather than a reset. It refuses future publication, preserves already circular words for exact draining and terminates every producer still waiting for space without publishing its retained word. A producer whose transfer won before close is never revoked. Consumers queued at the close edge receive exact close evidence, while consumers arriving after close drain remaining circular words and then observe terminal `.closed` rather than forming a sleep that can never finish.
+        """#)
+
+        DocText(#"""
+        Close evidence is typed beside each fixed waiter rather than encoded as a reserved word. Queue payloads may be any `UInt64`, including zero and `UInt64.max`, so treating one value as a close sentinel would silently corrupt the data contract. The per-slot transfer/close discriminator is frozen and consumed through the same exactly-once owner-side edge as the wake itself. Timeout or cancellation racing close therefore has one winner: retraction means the end won first, while typed `.closed` evidence means the close edge had already completed the wait.
+        """#)
+
+        DocText(#"""
+        Nonblocking forms use the same serialized fast paths without waiting admission. Their full, empty and closed answers are exact at the accounting edge and never bypass a waiting peer. Interrupt-safe forms mask only primitive accounting, including close's monotonic transition and the waiter terminations folded into it; scheduler parking remains outside the mask. Choose this queue when sleeping FIFO waiting is the desired semantics, and choose a lock-free ring when full or empty backpressure evidence is itself the desired result.
         """#)
 
         DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
@@ -144,7 +187,7 @@ enum AdvancedBlocking {
         DocText("Validation evidence").docHeading(1).tocID("validation-evidence")
 
         DocText(#"""
-        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence, semaphore overflow/FIFO grant accounting, barrier cancellation/generation reuse, dynamic registration/serial lifecycle, latch open/admission race exactness, resettable-event token/broadcast semantics, work-group batch/drainage exactness and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
+        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, continuous ownership downgrade/upgrade conversion including timeout or cancellation that retains read ownership and a parked conversion racing final peer drainage, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence, semaphore overflow/FIFO grant accounting, barrier cancellation/generation reuse, dynamic registration/serial lifecycle, latch open/admission race exactness and batch prefix-consumption parity, resettable-event token/broadcast semantics, work-group batch/drainage exactness, bounded-word-queue direct handoff/retained-producer transfer exactness, monotonic close/drain/typed-evidence races and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
         """#)
 
         DocText(#"""

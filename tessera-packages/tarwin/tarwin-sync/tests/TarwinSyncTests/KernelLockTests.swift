@@ -24,6 +24,13 @@ final class KernelLockTests: XCTestCase {
     withMutex { mutex in
       XCTAssertEqual(
         mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false), .acquired)
+      XCTAssertEqual(
+        mutex.ownerState(thread: 1),
+        MutexOwnerState(
+          thread: 1, context: 101, basePrecedence: 5,
+          inheritedContext: 101, inheritedPrecedence: 5))
+      XCTAssertNil(mutex.ownerState(thread: 2))
+      XCTAssertNil(mutex.ownerState(thread: 0))
 
       var ticket2: MutexTicket?
       var ticket3: MutexTicket?
@@ -44,6 +51,7 @@ final class KernelLockTests: XCTestCase {
 
       switch mutex.unlock(thread: 1) {
       case .handedOff(let handoff):
+        XCTAssertEqual(handoff.ticket, first)
         XCTAssertEqual(handoff.thread, 2)
         XCTAssertEqual(handoff.context, 202)
         XCTAssertEqual(handoff.inheritedPrecedence, 9)
@@ -54,6 +62,12 @@ final class KernelLockTests: XCTestCase {
       XCTAssertTrue(mutex.cancel(second))
       XCTAssertEqual(mutex.currentInheritedContext(), 202)
       XCTAssertEqual(mutex.currentInheritedPrecedence(), 5)
+      XCTAssertEqual(
+        mutex.ownerState(thread: 2),
+        MutexOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 202, inheritedPrecedence: 5))
+      XCTAssertNil(mutex.ownerState(thread: 1))
       XCTAssertEqual(mutex.unlock(thread: 1), .invalid)
       XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
     }
@@ -71,17 +85,24 @@ final class KernelLockTests: XCTestCase {
         tickets.append(ticket)
       }
       XCTAssertTrue(mutex.cancel(tickets[0]))
-      guard case .queued = mutex.lock(thread: 5, context: 503, precedence: 6, ownerRunning: false)
+      var fifthTicket: MutexTicket?
+      guard case .queued(let fifth, _) = mutex.lock(thread: 5, context: 503, precedence: 6, ownerRunning: false)
       else { return XCTFail("cancelled slot was not reusable") }
+      fifthTicket = fifth
+      XCTAssertNotEqual(fifth, tickets[0])
+      XCTAssertEqual(fifth.slot, tickets[0].slot)
 
       guard case .handedOff(let first) = mutex.unlock(thread: 1)
       else { return XCTFail("missing first handoff") }
+      XCTAssertEqual(first.ticket, tickets[1])
       XCTAssertEqual(first.thread, 3)
       guard case .handedOff(let second) = mutex.unlock(thread: 3)
       else { return XCTFail("missing second handoff") }
+      XCTAssertEqual(second.ticket, tickets[2])
       XCTAssertEqual(second.thread, 4)
       guard case .handedOff(let third) = mutex.unlock(thread: 4)
       else { return XCTFail("missing third handoff") }
+      XCTAssertEqual(third.ticket, fifthTicket!)
       XCTAssertEqual(third.thread, 5)
       XCTAssertEqual(mutex.unlock(thread: 5), .unlocked)
     }
@@ -125,6 +146,7 @@ final class KernelLockTests: XCTestCase {
       high = highTicket
       guard case .handedOff(let handoff) = mutex.unlock(thread: 1)
       else { return XCTFail("missing handoff") }
+      XCTAssertEqual(handoff.ticket, low!)
       XCTAssertEqual(handoff.thread, 2)
 
       var publications: [MutexOwnerState] = []
@@ -161,6 +183,7 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(mutex.tryLock(thread: 3, context: 303, precedence: 9), .contended)
       guard case .handedOff(let handoff) = mutex.unlock(thread: 1)
       else { return XCTFail("missing handoff") }
+      XCTAssertEqual(handoff.ticket, ticket)
       XCTAssertEqual(handoff.thread, 2)
       XCTAssertFalse(mutex.cancel(ticket))
       XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
@@ -345,8 +368,9 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
 
       var donations: [RwDonation] = []
+      var writerTicket: RwTicket?
       switch lock.writeLock(thread: 3, context: 303, precedence: 8, donate: { donations.append($0) }) {
-      case .queued: break
+      case .queued(let ticket): writerTicket = ticket
       default: XCTFail("writer did not queue")
       }
       XCTAssertEqual(donations, [
@@ -354,8 +378,9 @@ final class KernelLockTests: XCTestCase {
         RwDonation(owner: 2, context: 303, precedence: 8),
       ])
 
+      var readerTicket: RwTicket?
       switch lock.readLock(thread: 4, context: 404, precedence: 3) {
-      case .queued: break
+      case .queued(let ticket): readerTicket = ticket
       default: XCTFail("reader bypassed waiting writer")
       }
 
@@ -363,11 +388,11 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
       XCTAssertTrue(wakes.isEmpty)
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 8)])
+      XCTAssertEqual(wakes, [RwWake(ticket: writerTicket!, kind: .write, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 8)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 3)])
+      XCTAssertEqual(wakes, [RwWake(ticket: readerTicket!, kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 3)])
       XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
     }
   }
@@ -376,17 +401,21 @@ final class KernelLockTests: XCTestCase {
     withRwLock { lock in
       XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
       XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 4), .acquired)
-      guard case .queued = lock.readLock(thread: 3, context: 303, precedence: 4),
-        case .queued = lock.readLock(thread: 4, context: 404, precedence: 4)
+      var thirdTicket: RwTicket?
+      var fourthTicket: RwTicket?
+      guard case .queued(let third) = lock.readLock(thread: 3, context: 303, precedence: 4),
+        case .queued(let fourth) = lock.readLock(thread: 4, context: 404, precedence: 4)
       else { return XCTFail("readers did not wait for owner slots") }
+      thirdTicket = third
+      fourthTicket = fourth
 
       var wakes: [RwWake] = []
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
+      XCTAssertEqual(wakes, [RwWake(ticket: thirdTicket!, kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
       XCTAssertEqual(wakes, [
-        RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4),
-        RwWake(kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 4),
+        RwWake(ticket: thirdTicket!, kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4),
+        RwWake(ticket: fourthTicket!, kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 4),
       ])
       XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
@@ -401,13 +430,15 @@ final class KernelLockTests: XCTestCase {
       case .queued(let ticket): writerTicket = ticket
       default: return XCTFail("writer did not queue")
       }
-      guard case .queued = lock.readLock(thread: 3, context: 303, precedence: 4)
+      var readerTicket: RwTicket?
+      guard case .queued(let queuedReader) = lock.readLock(thread: 3, context: 303, precedence: 4)
       else { return XCTFail("reader did not queue behind writer") }
+      readerTicket = queuedReader
       guard let writerTicket else { return XCTFail("writer ticket missing") }
 
       var wakes: [RwWake] = []
       XCTAssertTrue(lock.cancel(writerTicket, wake: { wakes.append($0) }))
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
+      XCTAssertEqual(wakes, [RwWake(ticket: readerTicket!, kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
       XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
     }
@@ -465,7 +496,7 @@ final class KernelLockTests: XCTestCase {
       ])
       XCTAssertEqual(wakes, [
         RwWake(
-          kind: .read, thread: 4, context: 404,
+          ticket: readerTicket, kind: .read, thread: 4, context: 404,
           inheritedContext: 505, inheritedPrecedence: 8)
       ])
 
@@ -499,21 +530,25 @@ final class KernelLockTests: XCTestCase {
         tickets.append(ticket)
       }
       XCTAssertTrue(lock.cancel(tickets[0]))
-      guard case .queued = lock.writeLock(thread: 6, context: 603, precedence: 6)
+      var sixthTicket: RwTicket?
+      guard case .queued(let sixth) = lock.writeLock(thread: 6, context: 603, precedence: 6)
       else { return XCTFail("cancelled writer slot was not reusable") }
+      sixthTicket = sixth
+      XCTAssertNotEqual(sixth, tickets[0])
+      XCTAssertEqual(sixth.slot, tickets[0].slot)
 
       var wakes: [RwWake] = []
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 4, context: 403, inheritedContext: 403, inheritedPrecedence: 6)])
+      XCTAssertEqual(wakes, [RwWake(ticket: tickets[1], kind: .write, thread: 4, context: 403, inheritedContext: 403, inheritedPrecedence: 6)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 4, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 5, context: 503, inheritedContext: 503, inheritedPrecedence: 6)])
+      XCTAssertEqual(wakes, [RwWake(ticket: tickets[2], kind: .write, thread: 5, context: 503, inheritedContext: 503, inheritedPrecedence: 6)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 5, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 6, context: 603, inheritedContext: 603, inheritedPrecedence: 6)])
+      XCTAssertEqual(wakes, [RwWake(ticket: sixthTicket!, kind: .write, thread: 6, context: 603, inheritedContext: 603, inheritedPrecedence: 6)])
       XCTAssertEqual(lock.unlockWrite(thread: 6), .unlocked)
     }
   }
@@ -676,7 +711,7 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
       XCTAssertEqual(wakes, [
         RwWake(
-          kind: .write, thread: 2, context: 202,
+          ticket: writerTicket!, kind: .write, thread: 2, context: 202,
           inheritedContext: 303, inheritedPrecedence: 9)
       ])
       XCTAssertFalse(lock.cancel(writerTicket!))
@@ -685,7 +720,7 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.unlockWrite(thread: 2, wake: { wakes.append($0) }), .handedOff)
       XCTAssertEqual(wakes, [
         RwWake(
-          kind: .read, thread: 3, context: 303,
+          ticket: readerTicket!, kind: .read, thread: 3, context: 303,
           inheritedContext: 303, inheritedPrecedence: 9)
       ])
       XCTAssertFalse(lock.cancel(readerTicket!))
@@ -700,10 +735,12 @@ final class KernelLockTests: XCTestCase {
   func testRwDowngradeActivatesReaderBatchWithinFixedCapacity() {
     withRwLock { lock in
       XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
-      guard case .queued = lock.readLock(thread: 2, context: 202, precedence: 5),
+      var firstReaderTicket: RwTicket?
+      guard case .queued(let firstReader) = lock.readLock(thread: 2, context: 202, precedence: 5),
         case .queued = lock.readLock(thread: 3, context: 303, precedence: 6),
         case .queued = lock.readLock(thread: 4, context: 404, precedence: 8)
       else { return XCTFail("readers did not queue behind writer") }
+      firstReaderTicket = firstReader
 
       var events: [String] = []
       var wakes: [RwWake] = []
@@ -731,7 +768,7 @@ final class KernelLockTests: XCTestCase {
       ])
       XCTAssertEqual(wakes, [
         RwWake(
-          kind: .read, thread: 2, context: 202,
+          ticket: firstReaderTicket!, kind: .read, thread: 2, context: 202,
           inheritedContext: 404, inheritedPrecedence: 8)
       ])
 
@@ -816,6 +853,381 @@ final class KernelLockTests: XCTestCase {
 
     for thread in 1...UInt64(queuedReaders + 1) {
       XCTAssertEqual(lock.unlockRead(thread: thread), .unlocked)
+    }
+  }
+
+  /// Immediate upgrade is continuous ownership, not an unlock/relock pair:
+  /// it succeeds even with writers queued because those writers are only
+  /// admissions, publishes the exact post-conversion inheritance and then
+  /// releases through the writer path in ordinary FIFO order.
+  func testRwTryUpgradeConvertsSoleReaderAheadOfUngrantedWriters() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var writerTicket: RwTicket?
+      guard case .queued(let queuedWriter) = lock.writeLock(thread: 2, context: 202, precedence: 8)
+      else { return XCTFail("writer did not queue behind reader") }
+      writerTicket = queuedWriter
+
+      var publications: [RwOwnerState] = []
+      XCTAssertEqual(
+        lock.tryUpgradeRead(
+          thread: 1,
+          publishInheritance: { publications.append($0) }),
+        .upgraded)
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 202, inheritedPrecedence: 8)
+      ])
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 202, inheritedPrecedence: 8))
+      XCTAssertEqual(lock.unlockRead(thread: 1), .invalid)
+      XCTAssertEqual(lock.tryUpgradeRead(thread: 1), .invalid)
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockWrite(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          ticket: writerTicket!, kind: .write, thread: 2, context: 202,
+          inheritedContext: 202, inheritedPrecedence: 8)
+      ])
+      XCTAssertFalse(lock.cancel(writerTicket!))
+      XCTAssertEqual(lock.unlockWrite(thread: 2), .unlocked)
+    }
+  }
+
+  /// Downgrade and upgrade compose without an unlocked edge. A thread that
+  /// deliberately shared its writer ownership can become the sole reader and
+  /// convert back while earlier writer admissions remain queued behind the
+  /// continuous owner; it never occupies the reader and writer owner sets at
+  /// once.
+  func testRwDowngradeTryUpgradeRoundTripPreservesContinuousOwnership() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var writerTicket: RwTicket?
+      guard case .queued(let queuedWriter) = lock.writeLock(thread: 2, context: 202, precedence: 8)
+      else { return XCTFail("writer did not queue") }
+      writerTicket = queuedWriter
+      XCTAssertEqual(lock.downgradeWrite(thread: 1), .downgraded)
+      XCTAssertEqual(lock.ownerState(thread: 1)?.inheritedPrecedence, 8)
+
+      var publications: [RwOwnerState] = []
+      XCTAssertEqual(
+        lock.tryUpgradeRead(
+          thread: 1,
+          publishInheritance: { publications.append($0) }),
+        .upgraded)
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 202, inheritedPrecedence: 8)
+      ])
+      XCTAssertEqual(lock.unlockRead(thread: 1), .invalid)
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockWrite(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes.map(\.ticket), [writerTicket!])
+      XCTAssertEqual(wakes.map(\.thread), [2])
+      XCTAssertEqual(lock.unlockWrite(thread: 2), .unlocked)
+    }
+  }
+
+  /// The nonblocking fast path is exact: while another reader is active it
+  /// cannot manufacture exclusive ownership, consume waiter storage or
+  /// disturb either shared owner.
+  func testRwTryUpgradeRefusesSharedOwnershipWithoutMutation() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      var publications = 0
+      XCTAssertEqual(
+        lock.tryUpgradeRead(thread: 1, publishInheritance: { _ in publications += 1 }),
+        .contended)
+      XCTAssertEqual(publications, 0)
+      XCTAssertEqual(lock.ownerState(thread: 1)?.inheritedPrecedence, 4)
+      XCTAssertEqual(lock.ownerState(thread: 2)?.inheritedPrecedence, 5)
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 2), .unlocked)
+    }
+  }
+
+  /// A queued conversion remains a shared owner while it waits for every
+  /// other reader to drain. It donates only to those other owners, blocks
+  /// later readers as a writer-preference edge, converts ahead of ungranted
+  /// writers (which otherwise could never be reached) and carries its exact
+  /// ticket into write wake evidence.
+  func testRwQueuedUpgradeDrainsReadersAndConvertsBeforeWriters() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 9), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 4), .acquired)
+      var writerTicket: RwTicket?
+      guard case .queued(let queuedWriter) = lock.writeLock(thread: 3, context: 303, precedence: 8)
+      else { return XCTFail("writer did not queue") }
+      writerTicket = queuedWriter
+
+      var upgradeTicket: RwTicket?
+      var donations: [RwDonation] = []
+      switch lock.upgradeRead(
+        thread: 1,
+        donate: { donations.append($0) }) {
+      case .queued(let ticket): upgradeTicket = ticket
+      default: return XCTFail("upgrade did not queue")
+      }
+      XCTAssertEqual(donations, [RwDonation(owner: 2, context: 101, precedence: 9)])
+      XCTAssertEqual(lock.ownerState(thread: 1)?.inheritedPrecedence, 9)
+      XCTAssertEqual(lock.ownerState(thread: 2)?.inheritedContext, 101)
+      XCTAssertEqual(lock.unlockRead(thread: 1), .invalid)
+
+      var readerTicket: RwTicket?
+      guard case .queued(let queuedReader) = lock.readLock(thread: 4, context: 404, precedence: 7)
+      else { return XCTFail("new reader did not queue behind conversion") }
+      readerTicket = queuedReader
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          ticket: upgradeTicket!, kind: .write, thread: 1, context: 101,
+          inheritedContext: 101, inheritedPrecedence: 9)
+      ])
+      XCTAssertFalse(lock.cancel(upgradeTicket!))
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 9,
+          inheritedContext: 101, inheritedPrecedence: 9))
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          ticket: writerTicket!, kind: .write, thread: 3, context: 303,
+          inheritedContext: 303, inheritedPrecedence: 8)
+      ])
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          ticket: readerTicket!, kind: .read, thread: 4, context: 404,
+          inheritedContext: 404, inheritedPrecedence: 7)
+      ])
+      XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+    }
+  }
+
+  /// Two readers must never both wait for conversion while retaining read
+  /// ownership: the second admission is refused. Cancelling the first
+  /// conversion retracts only that request — the reader remains an owner —
+  /// after which another reader can make the same conversion attempt and win
+  /// when the remaining shared owner releases.
+  func testRwUpgradeCompetitionIsRefusedAndCancellationPreservesReadOwnership() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      var firstTicket: RwTicket?
+      guard case .queued(let first) = lock.upgradeRead(thread: 1)
+      else { return XCTFail("first upgrade did not queue") }
+      firstTicket = first
+      XCTAssertEqual(lock.upgradeRead(thread: 2), .upgradeContended)
+      XCTAssertEqual(lock.upgradeRead(thread: 1), .invalid)
+
+      var publications: [RwOwnerState] = []
+      XCTAssertTrue(lock.cancel(
+        firstTicket!,
+        publishInheritance: { publications.append($0) }))
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 101, inheritedPrecedence: 4),
+        RwOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 202, inheritedPrecedence: 5),
+      ])
+      XCTAssertEqual(lock.ownerState(thread: 1)?.inheritedPrecedence, 4)
+
+      var secondTicket: RwTicket?
+      guard case .queued(let second) = lock.upgradeRead(thread: 2)
+      else { return XCTFail("second upgrade did not queue after the first was cancelled") }
+      secondTicket = second
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes.map(\.ticket), [secondTicket!])
+      XCTAssertEqual(wakes.map(\.thread), [2])
+      XCTAssertEqual(lock.unlockWrite(thread: 2), .unlocked)
+    }
+  }
+
+  /// A conversion ticket is exact across fixed-slot reuse. Cancelling it and
+  /// admitting an ordinary writer over the same slot must not let the stale
+  /// conversion evidence retract that newer writer admission.
+  func testRwUpgradeTicketSerialProtectsCancelledSlotReuse() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      guard case .queued(let upgrade) = lock.upgradeRead(thread: 1)
+      else { return XCTFail("upgrade did not queue") }
+      XCTAssertTrue(lock.cancel(upgrade))
+
+      var writers: [RwTicket] = []
+      var reused = false
+      for thread: UInt64 in 3...6 {
+        guard case .queued(let writer) = lock.writeLock(
+          thread: thread, context: thread * 100, precedence: 6)
+        else { return XCTFail("writer \(thread) did not queue") }
+        reused = reused || writer.slot == upgrade.slot
+        writers.append(writer)
+      }
+      XCTAssertTrue(reused)
+      XCTAssertFalse(lock.cancel(upgrade))
+      for writer in writers { XCTAssertTrue(lock.cancel(writer)) }
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 2), .unlocked)
+    }
+  }
+
+  /// The previous test's final immediate-conversion path is exercised
+  /// explicitly so both forms are pinned: queued while peers exist, immediate
+  /// once they have drained.
+  func testRwUpgradeBecomesImmediateAfterPeerReleases() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      guard case .queued = lock.upgradeRead(thread: 1)
+      else { return XCTFail("upgrade did not queue while a peer was active") }
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes.map(\.thread), [1])
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.tryUpgradeRead(thread: 1), .upgraded)
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+    }
+  }
+
+  /// Cancelling a conversion reopens reader admission exactly as cancelling
+  /// the writer-preference edge does, while ownership publications include
+  /// the still-active converting reader and every reader activated in the
+  /// same gate edge. This fixture needs three active-owner slots, so it is
+  /// deliberately larger than the shared two-reader fixture.
+  func testRwUpgradeCancellationReadmitsQueuedReadersWithExactPublications() {
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 3)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 4)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock upgrade cancellation setup")
+    }
+
+    XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+    XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+    var upgradeTicket: RwTicket?
+    guard case .queued(let upgrade) = lock.upgradeRead(thread: 1)
+    else { return XCTFail("upgrade did not queue") }
+    upgradeTicket = upgrade
+    var readerTicket: RwTicket?
+    guard case .queued(let reader) = lock.readLock(thread: 3, context: 303, precedence: 6)
+    else { return XCTFail("reader did not queue behind conversion") }
+    readerTicket = reader
+
+    var wakes: [RwWake] = []
+    var publications: [RwOwnerState] = []
+    XCTAssertTrue(lock.cancel(
+      upgradeTicket!,
+      wake: { wakes.append($0) },
+      publishInheritance: { publications.append($0) }))
+    XCTAssertEqual(publications, [
+      RwOwnerState(
+        thread: 1, context: 101, basePrecedence: 4,
+        inheritedContext: 101, inheritedPrecedence: 4),
+      RwOwnerState(
+        thread: 2, context: 202, basePrecedence: 5,
+        inheritedContext: 202, inheritedPrecedence: 5),
+      RwOwnerState(
+        thread: 3, context: 303, basePrecedence: 6,
+        inheritedContext: 303, inheritedPrecedence: 6),
+    ])
+    XCTAssertEqual(wakes, [
+      RwWake(
+        ticket: readerTicket!, kind: .read, thread: 3, context: 303,
+        inheritedContext: 303, inheritedPrecedence: 6)
+    ])
+    XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+    XCTAssertEqual(lock.unlockRead(thread: 2), .unlocked)
+    XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+  }
+
+  /// Interrupt forms wrap exactly one conversion-admission state-gate edge.
+  /// The queued form restores before the scheduler would park, while the
+  /// sole-reader form converts without consuming a waiter.
+  func testRwUpgradeInterruptFormsRestoreExactTokens() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      var events: [String] = []
+      var ticket: RwTicket?
+      switch lock.upgradeReadInterrupts(
+        thread: 1,
+        mask: {
+          events.append("mask")
+          return 66
+        },
+        restore: { events.append("restore:\($0)") }) {
+      case .queued(let queued): ticket = queued
+      default: XCTFail("interrupt upgrade did not queue")
+      }
+      XCTAssertEqual(events, ["mask", "restore:66"])
+      guard let ticket else { return }
+      XCTAssertTrue(lock.cancel(ticket))
+      XCTAssertEqual(lock.unlockRead(thread: 2), .unlocked)
+
+      events.removeAll()
+      XCTAssertEqual(
+        lock.tryUpgradeReadInterrupts(
+          thread: 1,
+          mask: {
+            events.append("mask")
+            return 67
+          },
+          restore: { events.append("restore:\($0)") }),
+        .upgraded)
+      XCTAssertEqual(events, ["mask", "restore:67"])
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+    }
+  }
+
+  /// Conversion admission is capacity-exact: fixed waiter exhaustion is a
+  /// non-destructive `.full`, not silent loss or partial insertion. Once a
+  /// waiter slot is cancelled the same conversion can be admitted.
+  func testRwUpgradeReportsFixedWaiterExhaustionAtomically() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+      var tickets: [RwTicket] = []
+      for thread: UInt64 in [3, 4, 5, 6] {
+        guard case .queued(let ticket) = lock.writeLock(
+          thread: thread, context: thread * 100, precedence: 6)
+        else { return XCTFail("writer \(thread) did not queue") }
+        tickets.append(ticket)
+      }
+      XCTAssertEqual(lock.upgradeRead(thread: 1), .full)
+      XCTAssertEqual(lock.ownerState(thread: 1)?.inheritedPrecedence, 6)
+      XCTAssertTrue(lock.cancel(tickets[0]))
+      guard case .queued = lock.upgradeRead(thread: 1)
+      else { return XCTFail("upgrade did not queue after capacity was released") }
     }
   }
 

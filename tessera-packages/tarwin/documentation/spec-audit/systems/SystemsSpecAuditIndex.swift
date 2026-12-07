@@ -3,6 +3,7 @@ import DocKit
 /// Index of the systems portion of the Tarwin specification audit.
 ///
 /// This shard index is local to the §19–§35 conversion; the central documentation index is owned separately.
+/// Section statuses, catalogue links and status census metadata are regenerated mechanically by `convert-systems-spec-audit`.
 @DocPage(title: "Tarwin specification audit — systems", path: "tarwin/spec-audit/systems")
 enum SystemsSpecAuditIndex {
     static let content: [DocNode] = DocContentBuilder.build {

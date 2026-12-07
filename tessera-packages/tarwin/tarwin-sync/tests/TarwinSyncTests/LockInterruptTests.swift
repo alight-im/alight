@@ -63,6 +63,21 @@ final class LockInterruptTests: XCTestCase {
         .acquired)
       XCTAssertEqual(events, ["mask", "restore:11"])
 
+      events.removeAll()
+      XCTAssertEqual(
+        mutex.ownerStateInterrupts(
+          thread: 1,
+          mask: {
+            events.append("mask-owner")
+            return 17
+          },
+          restore: { token in events.append("restore-owner:\(token)") }),
+        MutexOwnerState(
+          thread: 1, context: 101, basePrecedence: 5,
+          inheritedContext: 101, inheritedPrecedence: 5))
+      XCTAssertEqual(events, ["mask-owner", "restore-owner:17"])
+      XCTAssertNil(mutex.ownerStateInterrupts(thread: 2, mask: { 0 }, restore: { _ in }))
+
       var queued: MutexTicket?
       switch mutex.lockInterrupts(
         thread: 2, context: 202, precedence: 8, ownerRunning: false,

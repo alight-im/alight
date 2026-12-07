@@ -134,6 +134,64 @@ final class EpochReclaimTests: XCTestCase {
     for p in nodes { p.deallocate() }
   }
 
+  /// Batch retirement is one FIFO publication of many privately owned nodes.
+  /// It must preserve staging order exactly and account every element once;
+  /// the fast batch link preparation must not become a second chain semantic.
+  func testRetireBatchPreservesFIFOOrderAndExactAccounting() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let nodes = (0..<12).map { _ in node() }
+    reclaimer.retire(nodes[0])
+    Array(nodes.dropFirst()).withUnsafeBufferPointer { reclaimer.retireBatch($0) }
+    XCTAssertEqual(reclaimer.outstandingCount, UInt64(nodes.count))
+    let report = reclaimer.report()
+    XCTAssertEqual(report.pendingCount, UInt64(nodes.count))
+    XCTAssertEqual(report.graceCount, 0)
+    XCTAssertEqual(report.readyCount, 0)
+
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    var rounds = 0
+    while reclaimer.outstandingCount != 0 && rounds < 24 {
+      _ = reclaimer.advance(limit: 5) { returned.append($0) }
+      rounds += 1
+    }
+    XCTAssertEqual(returned, nodes)
+    XCTAssertEqual(reclaimer.outstandingCount, 0)
+    for p in nodes { p.deallocate() }
+
+    let empty = UnsafeBufferPointer<UnsafeMutablePointer<EpochRetired>>(
+      start: nil, count: 0)
+    reclaimer.retireBatch(empty)
+    XCTAssertEqual(reclaimer.outstandingCount, 0)
+  }
+
+  /// Interrupt-safe batching links private nodes before masking, then uses
+  /// one masked constant-time append for the whole batch rather than one
+  /// interrupt edge per element.
+  func testRetireBatchInterruptsMasksOneAppendExactly() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let nodes = (0..<5).map { _ in node() }
+    var events: [String] = []
+    nodes.withUnsafeBufferPointer {
+      reclaimer.retireBatchInterrupts(
+        $0,
+        mask: {
+          events.append("mask")
+          return 92
+        },
+        restore: { events.append("restore:\($0)") })
+    }
+    XCTAssertEqual(events, ["mask", "restore:92"])
+    XCTAssertEqual(reclaimer.outstandingCount, UInt64(nodes.count))
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    for _ in 0..<12 where reclaimer.outstandingCount != 0 {
+      _ = reclaimer.advance(limit: 2) { returned.append($0) }
+    }
+    XCTAssertEqual(returned, nodes)
+    for p in nodes { p.deallocate() }
+  }
+
   /// Interrupt-safe retirement composes the caller's architecture token with
   /// the same intrusive FIFO retirement rather than inventing a second queue.
   func testInterruptRetireMasksBeforeGateAndRestoresExactToken() {

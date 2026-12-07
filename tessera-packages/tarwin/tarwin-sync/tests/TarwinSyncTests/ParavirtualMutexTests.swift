@@ -22,6 +22,155 @@ private func withMutex(_ body: (UnsafeMutablePointer<KernelMutex>) -> Void) {
 }
 
 final class ParavirtualMutexTests: XCTestCase {
+  /// The architectural adaptive phase is caller-shaped exactly like the
+  /// spinlock pause surfaces: an immediate acquisition does not pay even one
+  /// relaxation hint, while a contended running owner receives the complete
+  /// bounded hint sequence before sleeping admission.
+  func testArchitecturalAdaptiveSpinInvokesPauseOnlyWhileContended() {
+    withMutex { mutex in
+      var immediatePauses = 0
+      XCTAssertEqual(
+        mutex.pointee.lock(
+          thread: 1, context: 101, precedence: 5, ownerRunning: true,
+          pause: { immediatePauses += 1 }),
+        .acquired)
+      XCTAssertEqual(immediatePauses, 0)
+
+      let budget = KernelMutex.adaptiveSpinLimit(ownerRunning: true)
+      var pauses = 0
+      let result = mutex.pointee.lock(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: { pauses += 1 })
+      guard case .queued(let ticket, _) = result else {
+        return XCTFail("contended waiter did not queue: \(result)")
+      }
+      XCTAssertEqual(pauses, budget)
+      XCTAssertTrue(mutex.pointee.cancel(ticket))
+
+      pauses = 0
+      let stopped = mutex.pointee.lock(
+        thread: 2, context: 202, precedence: 9, ownerRunning: false,
+        pause: { pauses += 1 })
+      guard case .queued(let stoppedTicket, _) = stopped else {
+        return XCTFail("waiter with a stopped owner did not queue: \(stopped)")
+      }
+      XCTAssertEqual(pauses, 0)
+      XCTAssertTrue(mutex.pointee.cancel(stoppedTicket))
+      XCTAssertEqual(mutex.pointee.unlock(thread: 1), .unlocked)
+    }
+  }
+
+  /// A pause is outside every mutex gate, so release may happen inside the
+  /// architecture hint. The next owner-word sample observes that release and
+  /// acquisition completes through the ordinary fast path instead of
+  /// consuming the rest of the spin budget or queueing.
+  func testOwnerReleasedInsidePauseIsObservedBeforeQueueing() {
+    withMutex { mutex in
+      XCTAssertEqual(
+        mutex.pointee.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false),
+        .acquired)
+
+      var pauses = 0
+      let result = mutex.pointee.lock(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: {
+          pauses += 1
+          if pauses == 3 {
+            XCTAssertEqual(mutex.pointee.unlock(thread: 1), .unlocked)
+          }
+        })
+      XCTAssertEqual(result, .acquired)
+      XCTAssertEqual(pauses, 3)
+      XCTAssertEqual(mutex.pointee.unlock(thread: 2), .unlocked)
+    }
+  }
+
+  /// Architectural relaxation remains outside interrupt masking exactly as
+  /// the rest of adaptive spinning does; only the queue-gate admission edge
+  /// is masked.
+  func testInterruptAdaptiveSpinPausesBeforeMaskingTheStateGate() {
+    withMutex { mutex in
+      XCTAssertEqual(
+        mutex.pointee.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false),
+        .acquired)
+
+      var events: [String] = []
+      let result = mutex.pointee.lockInterrupts(
+        thread: 2, context: 202, precedence: 9, ownerRunning: true,
+        pause: {
+          if events.isEmpty { events.append("pause") }
+        },
+        mask: {
+          events.append("mask")
+          return 0x5A
+        },
+        restore: { token in
+          events.append(token == 0x5A ? "restore" : "wrong-token")
+        })
+      guard case .queued(let ticket, _) = result else {
+        return XCTFail("interrupt-form waiter did not queue: \(result)")
+      }
+      XCTAssertEqual(events, ["pause", "mask", "restore"])
+      XCTAssertTrue(mutex.pointee.cancel(ticket))
+    }
+  }
+
+  /// Negative or missing paravirtual evidence is still architectural
+  /// spinning, so it carries the caller's pause. Positive preemption evidence
+  /// is different: spinning cannot make progress, and neither the no-yield
+  /// form nor the bounded one-yield form may burn the pause budget before
+  /// sleeping admission.
+  func testParavirtualEvidenceControlsPauseShaping() {
+    withMutex { mutex in
+      XCTAssertEqual(
+        mutex.pointee.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false),
+        .acquired)
+
+      let budget = KernelMutex.adaptiveSpinLimit(ownerRunning: true)
+      var runningPauses = 0
+      let running = mutex.pointee.lockParavirtual(
+        thread: 2, context: 202, precedence: 6, ownerRunning: true,
+        pause: { runningPauses += 1 },
+        paravirtualOwner: { _ in
+          MutexParavirtualOwnerEvidence(cpu: 7, preempted: false)
+        })
+      guard case .queued(let runningTicket, _) = running else {
+        return XCTFail("waiter behind a running owner did not queue: \(running)")
+      }
+      XCTAssertEqual(runningPauses, budget)
+      XCTAssertTrue(mutex.pointee.cancel(runningTicket))
+
+      var preemptedPauses = 0
+      let preempted = mutex.pointee.lockParavirtual(
+        thread: 2, context: 202, precedence: 6, ownerRunning: true,
+        pause: { preemptedPauses += 1 },
+        paravirtualOwner: { _ in
+          MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+        })
+      guard case .queued(let preemptedTicket, _) = preempted else {
+        return XCTFail("waiter behind a preempted owner did not queue: \(preempted)")
+      }
+      XCTAssertEqual(preemptedPauses, 0)
+      XCTAssertTrue(mutex.pointee.cancel(preemptedTicket))
+
+      var yieldPauses = 0
+      var yields = 0
+      let yielded = mutex.pointee.lockParavirtualYield(
+        thread: 2, context: 202, precedence: 6, ownerRunning: true,
+        pause: { yieldPauses += 1 },
+        paravirtualOwner: { _ in
+          MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+        },
+        yieldToOwner: { _ in yields += 1 })
+      guard case .queued(let yieldedTicket, _) = yielded else {
+        return XCTFail("yielding waiter did not queue: \(yielded)")
+      }
+      XCTAssertEqual(yields, 1)
+      XCTAssertEqual(yieldPauses, 0)
+      XCTAssertTrue(mutex.pointee.cancel(yieldedTicket))
+    }
+  }
+
   /// A waiter behind a host-preempted owner cannot make progress by
   /// spinning. With directed-yield evidence it yields once to the owner's
   /// virtual CPU and then uses the sleeping-queue path when the owner is

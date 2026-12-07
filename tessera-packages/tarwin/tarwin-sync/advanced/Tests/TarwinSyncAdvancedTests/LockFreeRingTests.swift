@@ -179,6 +179,99 @@ final class LockFreeRingTests: XCTestCase {
     XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
   }
 
+  /// Single-producer batches consume an exact input prefix and become visible
+  /// through one producer-position publication. The residual input order and
+  /// every capacity edge are observable without inspecting private storage.
+  func testSpscEnqueueBatchConsumesExactPrefixAtCapacity() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 4))
+    XCTAssertEqual(fixture.ring.enqueue(10), .enqueued)
+    let input: [UInt64] = [11, 12, 13, 14]
+    let report = input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) }
+    XCTAssertEqual(report, KernelRingEnqueueBatchReport(accepted: 3, stop: .full))
+    XCTAssertEqual(fixture.ring.positions().outstanding, 4)
+
+    let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    XCTAssertEqual(
+      fixture.ring.enqueueBatch(empty),
+      KernelRingEnqueueBatchReport(accepted: 0, stop: .complete))
+
+    var output = [UInt64](repeating: .max, count: 5)
+    let drained = output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) }
+    XCTAssertEqual(drained, KernelRingDequeueBatchReport(dequeued: 4, stop: .empty))
+    XCTAssertEqual(Array(output.prefix(4)), [10, 11, 12, 13])
+    XCTAssertEqual(output[4], .max)
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// Drain batches publish every copied slot free together. This exercises
+  /// wraparound and proves that a producer cannot overwrite a value before
+  /// the consumer-side batch edge that releases its slot.
+  func testSpscDequeueBatchCopiesBeforeReleasingSlotsAcrossWraparound() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 4))
+    for round in UInt64(0)..<UInt64(64) {
+      let input = [round * 4, round * 4 + 1, round * 4 + 2, round * 4 + 3]
+      XCTAssertEqual(
+        input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) },
+        KernelRingEnqueueBatchReport(accepted: 4, stop: .complete))
+      var output = [UInt64](repeating: .max, count: 4)
+      XCTAssertEqual(
+        output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+        KernelRingDequeueBatchReport(dequeued: 4, stop: .complete))
+      XCTAssertEqual(output, input)
+    }
+    XCTAssertEqual(fixture.ring.positions().producer, fixture.ring.positions().consumer)
+  }
+
+  /// Concurrent batch transfer is still singular-owner SPSC behavior: every
+  /// generation is published once, copied once and never overwritten before
+  /// the consumer's copy. Batch boundaries deliberately differ on the two
+  /// sides so partial visibility would be caught by ordering or count loss.
+  func testSpscConcurrentBatchesDeliverEveryWordExactlyOnceAtScale() throws {
+    let operations = 20_000
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 64))
+    let recorder = WordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: 2) { role in
+      if role == 0 {
+        var next = 0
+        while next < operations {
+          let count = min(17, operations - next)
+          let input = (0..<count).map { UInt64(next + $0) }
+          let report = input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) }
+          next += report.accepted
+        }
+      } else {
+        var consumed = 0
+        var output = [UInt64](repeating: 0, count: 23)
+        while consumed < operations {
+          let report = output.withUnsafeMutableBufferPointer {
+            fixture.ring.dequeueBatch(into: $0)
+          }
+          for value in output.prefix(report.dequeued) { recorder.record(value) }
+          consumed += report.dequeued
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Batch turnover replaces one position publication per word with one per
+  /// caller-selected batch while retaining exactly-once ring ownership. The
+  /// benchmark catches accidental per-word fallback or scanning behavior.
+  func testSpscBatchTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 256))
+    let input = [UInt64](0..<256)
+    var output = [UInt64](repeating: 0, count: 256)
+    measure {
+      for _ in 0..<256 {
+        _ = input.withUnsafeBufferPointer { fixture.ring.enqueueBatch($0) }
+        _ = output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) }
+      }
+    }
+  }
+
   func testMpscFillDrainIsFifoWhenQuiescentAndFullEmptyAreNonDestructive() throws {
     let fixture = try XCTUnwrap(MpscRingFixture(capacity: 4))
     XCTAssertEqual(fixture.ring.dequeue(), .empty)
@@ -272,6 +365,203 @@ final class LockFreeRingTests: XCTestCase {
       fixture.ring.positions().producer,
       fixture.ring.positions().consumer,
       "every published generation must remain consumable exactly once; final drain=\(drained)")
+  }
+
+  /// Quiescent batch drainage copies the exact published prefix in position
+  /// order across wraparound. Output larger than the visible prefix stops
+  /// with `.empty` and leaves the remainder unwritten; output exactly tiled
+  /// to the batch size reports `.complete` even when the ring is drained,
+  /// because the batch cannot know emptiness it did not probe.
+  func testMpscDequeueBatchDrainsExactFifoPrefixAcrossWraparound() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
+    var produced = UInt64(0)
+    var expected = UInt64(0)
+    for _ in 0..<128 {
+      for _ in 0..<6 {
+        XCTAssertEqual(fixture.ring.enqueue(produced), .enqueued)
+        produced &+= 1
+      }
+      var output = [UInt64](repeating: .max, count: 4)
+      XCTAssertEqual(
+        output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+        KernelRingDequeueBatchReport(dequeued: 4, stop: .complete))
+      for value in output {
+        XCTAssertEqual(value, expected, "batch consumption must preserve position order")
+        expected &+= 1
+      }
+      var wide = [UInt64](repeating: .max, count: 8)
+      XCTAssertEqual(
+        wide.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+        KernelRingDequeueBatchReport(dequeued: 2, stop: .empty))
+      XCTAssertEqual(wide[0], expected)
+      XCTAssertEqual(wide[1], expected + 1)
+      XCTAssertEqual(wide[2], .max, "positions past the dequeued prefix are never written")
+      expected &+= 2
+    }
+    XCTAssertEqual(
+      fixture.ring.positions().producer, fixture.ring.positions().consumer)
+  }
+
+  /// A completely full ring drains its entire capacity as one batch in exact
+  /// position order, and the cells freed by that batch are reusable by the
+  /// next generation without losing ownership. This is the capacity edge of
+  /// the consumer-batch contract: outstanding equals capacity, so a batch
+  /// that confused full with empty would return nothing here.
+  func testMpscDequeueBatchDrainsAFullRingExactlyAcrossGenerations() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
+    var expected = UInt64(0)
+    for _ in 0..<64 {
+      for offset in UInt64(0)..<8 {
+        XCTAssertEqual(fixture.ring.enqueue(expected &+ offset), .enqueued)
+      }
+      XCTAssertEqual(fixture.ring.enqueue(.max), .full)
+      var output = [UInt64](repeating: .max, count: 8)
+      XCTAssertEqual(
+        output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+        KernelRingDequeueBatchReport(dequeued: 8, stop: .complete))
+      for value in output {
+        XCTAssertEqual(value, expected)
+        expected &+= 1
+      }
+    }
+    XCTAssertEqual(
+      fixture.ring.positions().producer, fixture.ring.positions().consumer)
+  }
+
+  /// A batch that finds nothing published consumes nothing and does not move
+  /// the consumer position; a zero-length output is trivially complete and
+  /// writes nothing. Both edges must be non-destructive because batch callers
+  /// use them inside drain loops that cannot distinguish a slow producer
+  /// from a permanently empty ring.
+  func testMpscDequeueBatchEmptyAndZeroOutputEdgesAreNonDestructive() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
+    var output = [UInt64](repeating: .max, count: 4)
+    XCTAssertEqual(
+      output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 0, stop: .empty))
+    XCTAssertEqual(output, [UInt64](repeating: .max, count: 4))
+    var empty = [UInt64]()
+    XCTAssertEqual(
+      empty.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 0, stop: .complete))
+    XCTAssertEqual(fixture.ring.positions().consumer, 0)
+    XCTAssertEqual(fixture.ring.enqueue(77), .enqueued)
+    XCTAssertEqual(
+      output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) },
+      KernelRingDequeueBatchReport(dequeued: 1, stop: .empty))
+    XCTAssertEqual(output[0], 77)
+  }
+
+  /// Concurrent producers interleave single-word publications against one
+  /// batched consumer. Exactly-once delivery is the batch contract: every
+  /// published generation is copied exactly once, never overwritten before
+  /// its copy and never skipped behind a pending generation. The consumer
+  /// batch size deliberately differs from the ring capacity so wraparound
+  /// boundaries fall inside batches.
+  func testMpscConcurrentProducersWithBatchedConsumerDeliverEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let perProducer = 4_096
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 64))
+    let recorder = WordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + 1) { index in
+      if index < producers {
+        let base = index * perProducer
+        for local in 0..<perProducer {
+          let value = UInt64(base + local)
+          while fixture.ring.enqueue(value) != .enqueued {}
+        }
+      } else {
+        var output = [UInt64](repeating: 0, count: 19)
+        while recorder.observedCount < operations {
+          let report = output.withUnsafeMutableBufferPointer {
+            fixture.ring.dequeueBatch(into: $0)
+          }
+          for value in output.prefix(report.dequeued) { recorder.record(value) }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Differential parity against an independent bounded-FIFO reference
+  /// model. Quiescently the ring must be indistinguishable from a plain
+  /// fixed-capacity queue through any interleaving of single and batch
+  /// operations: full and empty edges, exact FIFO values, batch counts and
+  /// stop evidence all agree operation for operation. The sequence is
+  /// deterministic so a divergence is a reproducible protocol violation,
+  /// never a flaky scheduling artifact.
+  func testMpscBatchAndSingleOperationsAgreeWithBoundedFifoReferenceModel() throws {
+    let capacity = 8
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: capacity))
+    var model = [UInt64]()
+    var lcg = UInt64(0x243F6A8885A308D3)
+    func random(_ bound: UInt64) -> UInt64 {
+      lcg = lcg &* 6364136223846793005 &+ 1442695040888963407
+      return (lcg >> 33) % bound
+    }
+    var nextValue = UInt64(0)
+    var output = [UInt64](repeating: .max, count: 12)
+
+    for step in 0..<20_000 {
+      switch random(3) {
+      case 0:
+        let result = fixture.ring.enqueue(nextValue)
+        if model.count == capacity {
+          XCTAssertEqual(result, .full, "step \(step): full edge must agree with the model")
+        } else {
+          XCTAssertEqual(result, .enqueued, "step \(step): enqueue must agree with the model")
+          model.append(nextValue)
+          nextValue &+= 1
+        }
+      case 1:
+        let result = fixture.ring.dequeue()
+        if let expected = model.first {
+          XCTAssertEqual(result, .value(expected), "step \(step): FIFO value must agree")
+          model.removeFirst()
+        } else {
+          XCTAssertEqual(result, .empty, "step \(step): empty edge must agree with the model")
+        }
+      default:
+        let width = Int(random(13))
+        let report = output.withUnsafeMutableBufferPointer {
+          fixture.ring.dequeueBatch(into: UnsafeMutableBufferPointer(
+            start: $0.baseAddress, count: width))
+        }
+        let expectedCount = min(width, model.count)
+        XCTAssertEqual(report.dequeued, expectedCount, "step \(step): batch count must agree")
+        for index in 0..<expectedCount {
+          XCTAssertEqual(output[index], model[index], "step \(step): batch order must agree")
+        }
+        XCTAssertEqual(
+          report.dequeued == width ? KernelRingBatchStop.complete : .empty,
+          report.stop, "step \(step): stop evidence must agree")
+        model.removeFirst(expectedCount)
+      }
+    }
+    XCTAssertEqual(
+      fixture.ring.positions().producer &- fixture.ring.positions().consumer,
+      UInt64(model.count))
+  }
+
+  /// Batch turnover replaces one consumer-position publication per word with
+  /// one per caller-selected batch while every cell generation edge remains
+  /// exact. The benchmark catches accidental per-word position writes,
+  /// scanning behavior or a fallback to repeated single-word consumption.
+  func testMpscBatchConsumerTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 256))
+    var output = [UInt64](repeating: 0, count: 256)
+    measure {
+      for round in UInt64(0)..<256 {
+        for offset in UInt64(0)..<256 {
+          while fixture.ring.enqueue(round &<< 8 | offset) != .enqueued {}
+        }
+        _ = output.withUnsafeMutableBufferPointer { fixture.ring.dequeueBatch(into: $0) }
+      }
+    }
   }
 
   func testMpmcFillDrainIsFifoWhenQuiescentAndFullEmptyAreNonDestructive() throws {

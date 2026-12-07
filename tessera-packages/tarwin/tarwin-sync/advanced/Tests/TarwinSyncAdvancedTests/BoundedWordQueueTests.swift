@@ -1,0 +1,1261 @@
+import Dispatch
+import XCTest
+
+@testable import TarwinSyncAdvanced
+
+/// Host pinning owner for the two edge queues adopted by one bounded queue.
+/// The reference object only keeps fixed storage alive; all synchronization
+/// state transitions belong to the noncopyable primitive.
+private final class BoundedWordQueueFixture: @unchecked Sendable {
+  let state: UnsafeMutablePointer<KernelBoundedWordQueueState>
+  let values: UnsafeMutableBufferPointer<UInt64>
+  let producerValues: UnsafeMutableBufferPointer<UInt64>
+  let producerPublications: UnsafeMutableBufferPointer<UInt8>
+  let consumerPublications: UnsafeMutableBufferPointer<UInt8>
+  let producerSleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
+  let producerHead: UnsafeMutablePointer<Int>
+  let producerTail: UnsafeMutablePointer<Int>
+  let consumerSleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
+  let consumerHead: UnsafeMutablePointer<Int>
+  let consumerTail: UnsafeMutablePointer<Int>
+  let queue: KernelBoundedWordQueue
+
+  init?(
+    capacity: Int,
+    producerWaiters: Int = 8,
+    consumerWaiters: Int = 8,
+    producerValueSlots: Int? = nil,
+    producerPublicationSlots: Int? = nil,
+    consumerPublicationSlots: Int? = nil
+  ) {
+    let state = UnsafeMutablePointer<KernelBoundedWordQueueState>.allocate(capacity: 1)
+    let values = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: capacity)
+    let producerSlots = producerValueSlots ?? producerWaiters
+    let producerValues = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: producerSlots)
+    let producerPublications = UnsafeMutableBufferPointer<UInt8>.allocate(
+      capacity: producerPublicationSlots ?? producerWaiters)
+    let consumerPublications = UnsafeMutableBufferPointer<UInt8>.allocate(
+      capacity: consumerPublicationSlots ?? consumerWaiters)
+    let producerSleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(
+      capacity: producerWaiters)
+    let producerHead = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let producerTail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let consumerSleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(
+      capacity: consumerWaiters)
+    let consumerHead = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let consumerTail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+
+    state.initialize(to: KernelBoundedWordQueueState())
+    values.initialize(repeating: 0)
+    producerValues.initialize(repeating: 0)
+    producerPublications.initialize(repeating: 0)
+    consumerPublications.initialize(repeating: 0)
+    if let base = producerSleepers.baseAddress {
+      for index in 0..<producerWaiters {
+        base.advanced(by: index).initialize(to: EdgeWaitSleeper())
+      }
+    }
+    if let base = consumerSleepers.baseAddress {
+      for index in 0..<consumerWaiters {
+        base.advanced(by: index).initialize(to: EdgeWaitSleeper())
+      }
+    }
+    producerHead.initialize(to: -1)
+    producerTail.initialize(to: -1)
+    consumerHead.initialize(to: -1)
+    consumerTail.initialize(to: -1)
+
+    func releaseStorage() {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      values.deinitialize()
+      values.deallocate()
+      producerValues.deinitialize()
+      producerValues.deallocate()
+      producerPublications.deinitialize()
+      producerPublications.deallocate()
+      consumerPublications.deinitialize()
+      consumerPublications.deallocate()
+      if let base = producerSleepers.baseAddress {
+        for index in 0..<producerWaiters { base.advanced(by: index).deinitialize(count: 1) }
+      }
+      producerSleepers.deallocate()
+      if let base = consumerSleepers.baseAddress {
+        for index in 0..<consumerWaiters { base.advanced(by: index).deinitialize(count: 1) }
+      }
+      consumerSleepers.deallocate()
+      producerHead.deinitialize(count: 1)
+      producerHead.deallocate()
+      producerTail.deinitialize(count: 1)
+      producerTail.deallocate()
+      consumerHead.deinitialize(count: 1)
+      consumerHead.deallocate()
+      consumerTail.deinitialize(count: 1)
+      consumerTail.deallocate()
+    }
+
+    guard let producerQueue = KernelEdgeWaitQueue(
+      sleepers: producerSleepers, head: producerHead, tail: producerTail),
+      let consumerQueue = KernelEdgeWaitQueue(
+        sleepers: consumerSleepers, head: consumerHead, tail: consumerTail),
+      let queue = KernelBoundedWordQueue(
+        state: state,
+        values: values,
+        producerValues: producerValues,
+        producerPublications: producerPublications,
+        consumerPublications: consumerPublications,
+        producerQueue: consume producerQueue,
+        consumerQueue: consume consumerQueue)
+    else {
+      releaseStorage()
+      return nil
+    }
+
+    self.state = state
+    self.values = values
+    self.producerValues = producerValues
+    self.producerPublications = producerPublications
+    self.consumerPublications = consumerPublications
+    self.producerSleepers = producerSleepers
+    self.producerHead = producerHead
+    self.producerTail = producerTail
+    self.consumerSleepers = consumerSleepers
+    self.consumerHead = consumerHead
+    self.consumerTail = consumerTail
+    self.queue = queue
+  }
+
+  deinit {
+    state.deinitialize(count: 1)
+    state.deallocate()
+    values.deinitialize()
+    values.deallocate()
+    producerValues.deinitialize()
+    producerValues.deallocate()
+    producerPublications.deinitialize()
+    producerPublications.deallocate()
+    consumerPublications.deinitialize()
+    consumerPublications.deallocate()
+    if let base = producerSleepers.baseAddress {
+      for index in producerSleepers.indices { base.advanced(by: index).deinitialize(count: 1) }
+    }
+    producerSleepers.deallocate()
+    if let base = consumerSleepers.baseAddress {
+      for index in consumerSleepers.indices { base.advanced(by: index).deinitialize(count: 1) }
+    }
+    consumerSleepers.deallocate()
+    producerHead.deinitialize(count: 1)
+    producerHead.deallocate()
+    producerTail.deinitialize(count: 1)
+    producerTail.deallocate()
+    consumerHead.deinitialize(count: 1)
+    consumerHead.deallocate()
+    consumerTail.deinitialize(count: 1)
+    consumerTail.deallocate()
+  }
+}
+
+private final class BoundedQueueMachine: EdgeWaitBlockingMachine, @unchecked Sendable {
+  var wakes: [EdgeWake] = []
+  var parks: [EdgeWaitTicket] = []
+  var parkEnds: [BlockingParkEnd] = []
+  var onPark: ((BoundedQueueMachine, EdgeWaitTicket) -> BlockingParkEnd)?
+
+  func parkEdgeWait(_ ticket: EdgeWaitTicket, deadline: UInt64) -> BlockingParkEnd {
+    parks.append(ticket)
+    if let onPark { return onPark(self, ticket) }
+    return parkEnds.isEmpty ? .woken : parkEnds.removeFirst()
+  }
+
+  func wakeEdgeWait(_ wake: EdgeWake) {
+    wakes.append(wake)
+  }
+}
+
+/// Exactly-once evidence recorder for concurrent bounded-queue turnover.
+private final class BoundedWordRecorder: @unchecked Sendable {
+  private let lock = NSLock()
+  private var counts: [Int]
+  private(set) var invalid = 0
+
+  init(expectedValues: Int) {
+    counts = Array(repeating: 0, count: expectedValues)
+  }
+
+  func record(_ value: UInt64) {
+    lock.lock()
+    if value < UInt64(counts.count) {
+      counts[Int(value)] += 1
+    } else {
+      invalid += 1
+    }
+    lock.unlock()
+  }
+
+  var observedCount: Int {
+    lock.lock()
+    let value = counts.reduce(0, +) + invalid
+    lock.unlock()
+    return value
+  }
+
+  func validateExactlyOnce(expectedValues: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return invalid == 0 && counts.count == expectedValues && counts.allSatisfy { $0 == 1 }
+  }
+}
+
+final class BoundedWordQueueTests: XCTestCase {
+  private func enqueuedTicket(
+    _ result: BoundedWordEnqueueResult
+  ) -> BoundedWordQueueTicket? {
+    if case .queued(let ticket) = result { return ticket }
+    return nil
+  }
+
+  private func dequeuedTicket(
+    _ result: BoundedWordDequeueResult
+  ) -> BoundedWordQueueTicket? {
+    if case .queued(let ticket) = result { return ticket }
+    return nil
+  }
+
+  func testStorageShapeValidationAndInvalidIdentity() throws {
+    XCTAssertNil(BoundedWordQueueFixture(capacity: 0))
+    XCTAssertNil(
+      BoundedWordQueueFixture(
+        capacity: 2, producerWaiters: 2, producerValueSlots: 1))
+    XCTAssertNil(
+      BoundedWordQueueFixture(
+        capacity: 2, producerWaiters: 2, producerPublicationSlots: 1))
+    XCTAssertNil(
+      BoundedWordQueueFixture(
+        capacity: 2, consumerWaiters: 2, consumerPublicationSlots: 1))
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 0, context: 1), .invalid)
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 0), .invalid)
+    XCTAssertEqual(fixture.queue.dequeue(thread: 0, context: 1), .invalid)
+    XCTAssertEqual(fixture.queue.dequeue(thread: 1, context: 0), .invalid)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  func testCircularFifoWrapAndFullEmptyAreNonDestructive() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+    XCTAssertEqual(fixture.queue.enqueue(10, thread: 1, context: 10), .stored)
+    XCTAssertEqual(fixture.queue.enqueue(11, thread: 1, context: 10), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(12), .full)
+    XCTAssertEqual(
+      fixture.queue.snapshot(),
+      KernelBoundedWordQueueSnapshot(
+        capacity: 2, occupancy: 2, queuedProducers: 0, queuedConsumers: 0))
+
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(10))
+    XCTAssertEqual(fixture.queue.enqueue(12, thread: 1, context: 10), .stored)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(11))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(12))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  func testQueuedConsumerReceivesDirectFrozenWordAndMustConsumeWake() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    guard case .queued(let ticket) = fixture.queue.dequeue(thread: 7, context: 70) else {
+      return XCTFail("consumer did not queue behind empty queue")
+    }
+    XCTAssertEqual(fixture.queue.snapshot().queuedConsumers, 1)
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.enqueue(0xCAFE, thread: 1, context: 10) { wakes.append($0) },
+      .transferred)
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertEqual(wakes[0].thread, 7)
+    XCTAssertEqual(wakes[0].context, 70)
+    XCTAssertEqual(wakes[0].snapshot, 0xCAFE)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+    XCTAssertEqual(fixture.queue.snapshot().queuedConsumers, 0)
+    XCTAssertEqual(fixture.queue.wakeEvidence(ticket), .transferred(0xCAFE))
+
+    XCTAssertEqual(fixture.queue.finish(ticket, as: .timeout), .alreadyWoken(.transferred(0xCAFE)))
+    XCTAssertEqual(fixture.queue.consumeWake(ticket), .consumed(.transferred(0xCAFE)))
+    XCTAssertEqual(fixture.queue.consumeWake(ticket), .alreadyConsumed)
+    XCTAssertNil(fixture.queue.wakeEvidence(ticket))
+  }
+
+  func testZeroAndMaximumWordsSurviveDirectHandoffAsTypedEvidence() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    guard case .queued(let zeroTicket) = fixture.queue.dequeue(thread: 8, context: 80) else {
+      return XCTFail("consumer did not queue")
+    }
+    XCTAssertEqual(fixture.queue.enqueue(0, thread: 1, context: 10), .transferred)
+    XCTAssertEqual(fixture.queue.consumeWake(zeroTicket), .consumed(.transferred(0)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+
+    guard case .queued(let maximumTicket) = fixture.queue.dequeue(thread: 8, context: 80) else {
+      return XCTFail("consumer did not requeue after consuming the zero wake")
+    }
+    XCTAssertEqual(fixture.queue.enqueue(.max, thread: 1, context: 10), .transferred)
+    XCTAssertEqual(
+      fixture.queue.wakeEvidence(maximumTicket), .transferred(.max))
+    XCTAssertEqual(
+      fixture.queue.consumeWake(maximumTicket), .consumed(.transferred(.max)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testQueuedProducerValueTransfersIntoFreedPositionBeforeWake() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    XCTAssertEqual(fixture.queue.enqueue(2, thread: 1, context: 10), .stored)
+    guard case .queued(let producer) = fixture.queue.enqueue(
+      99, thread: 9, context: 90)
+    else { return XCTFail("producer did not queue behind full storage") }
+    XCTAssertEqual(fixture.queue.snapshot().queuedProducers, 1)
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(fixture.queue.tryDequeue { wakes.append($0) }, .value(1))
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertEqual(wakes[0].thread, 9)
+    XCTAssertEqual(wakes[0].context, 90)
+
+    // The grant is not merely permission to retry: the retained producer word
+    // already occupies circular storage, so occupancy remains two after one
+    // removal from a full capacity-two queue.
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 2)
+    XCTAssertEqual(fixture.queue.snapshot().queuedProducers, 0)
+    XCTAssertEqual(fixture.queue.consumeWake(producer), .consumed(.transferred(2)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(2))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(99))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testProducerTransfersPreserveFifoOrder() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    var tickets: [BoundedWordQueueTicket] = []
+    for index in 0..<2 {
+      let value = UInt64(10 + index)
+      guard case .queued(let ticket) = fixture.queue.enqueue(
+        value, thread: UInt64(20 + index), context: UInt64(200 + index))
+      else { return XCTFail("producer \(index) did not queue") }
+      tickets.append(ticket)
+    }
+
+    var wakeOrder: [UInt64] = []
+    XCTAssertEqual(fixture.queue.tryDequeue { wakeOrder.append($0.thread) }, .value(1))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[0]), .consumed(.transferred(1)))
+    XCTAssertEqual(fixture.queue.tryDequeue { wakeOrder.append($0.thread) }, .value(10))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[1]), .consumed(.transferred(1)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(11))
+    XCTAssertEqual(wakeOrder, [20, 21])
+  }
+
+  func testProducerCancellationBeforeGrantDiscardsOnlyThatRetainedWord() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    guard case .queued(let cancelled) = fixture.queue.enqueue(
+      99, thread: 2, context: 20)
+    else { return XCTFail("first producer did not queue") }
+    guard case .queued(let surviving) = fixture.queue.enqueue(
+      77, thread: 3, context: 30)
+    else { return XCTFail("second producer did not queue") }
+
+    XCTAssertEqual(fixture.queue.finish(cancelled, as: .cancelled), .ended)
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(fixture.queue.tryDequeue { wakes.append($0) }, .value(1))
+    XCTAssertEqual(wakes.map(\.thread), [3])
+    XCTAssertEqual(fixture.queue.consumeWake(surviving), .consumed(.transferred(1)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(77))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testProducerGrantWinsBeforeLateTimeout() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    guard case .queued(let producer) = fixture.queue.enqueue(
+      55, thread: 5, context: 50)
+    else { return XCTFail("producer did not queue") }
+
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(1))
+    XCTAssertEqual(fixture.queue.finish(producer, as: .timeout), .alreadyWoken(.transferred(1)))
+    XCTAssertEqual(fixture.queue.consumeWake(producer), .consumed(.transferred(1)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(55))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testConsumerCancellationBeforePublicationDoesNotStealLaterWord() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    guard case .queued(let ticket) = fixture.queue.dequeue(thread: 4, context: 40) else {
+      return XCTFail("consumer did not queue")
+    }
+    XCTAssertEqual(fixture.queue.finish(ticket, as: .cancelled), .ended)
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.enqueue(33, thread: 1, context: 10) { wakes.append($0) },
+      .stored)
+    XCTAssertTrue(wakes.isEmpty)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(33))
+  }
+
+  func testUnconsumedConsumerWakeRetainsFixedWaitingStorage() throws {
+    let fixture = try XCTUnwrap(
+      BoundedWordQueueFixture(capacity: 1, consumerWaiters: 1))
+    guard case .queued(let first) = fixture.queue.dequeue(thread: 1, context: 10) else {
+      return XCTFail("consumer did not queue")
+    }
+    XCTAssertEqual(fixture.queue.enqueue(42, thread: 2, context: 20), .transferred)
+
+    XCTAssertEqual(
+      fixture.queue.dequeue(thread: 3, context: 30), .waitStorageFull)
+    XCTAssertEqual(fixture.queue.consumeWake(first), .consumed(.transferred(42)))
+    guard case .queued(let second) = fixture.queue.dequeue(thread: 3, context: 30) else {
+      return XCTFail("consumed fixed slot did not become reusable")
+    }
+    XCTAssertNotEqual(first, second)
+    XCTAssertEqual(fixture.queue.finish(second, as: .timeout), .ended)
+  }
+
+  func testCloseEmptyIsTerminalIdempotentAndNonDestructive() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(
+      fixture.queue.close(),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 0, closedProducers: 0, closedConsumers: 0)))
+    XCTAssertEqual(fixture.queue.close(), .alreadyClosed)
+    XCTAssertTrue(fixture.queue.snapshot().closed)
+    XCTAssertEqual(fixture.queue.tryEnqueue(1), .closed)
+    XCTAssertEqual(
+      fixture.queue.enqueue(1, thread: 1, context: 10), .closed)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+    XCTAssertEqual(fixture.queue.dequeue(thread: 2, context: 20), .closed)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  func testClosePreservesBufferedWordsForExactDrain() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.enqueue(10, thread: 1, context: 10), .stored)
+    XCTAssertEqual(fixture.queue.enqueue(11, thread: 1, context: 10), .stored)
+
+    XCTAssertEqual(
+      fixture.queue.close(),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 2, closedProducers: 0, closedConsumers: 0)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(10))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(11))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testCloseTerminatesQueuedProducersWithoutPublishingTheirWords() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    var tickets: [BoundedWordQueueTicket] = []
+    for index in 0..<2 {
+      guard case .queued(let ticket) = fixture.queue.enqueue(
+        UInt64(10 + index), thread: UInt64(2 + index), context: UInt64(20 + index))
+      else { return XCTFail("producer \(index) did not queue") }
+      tickets.append(ticket)
+    }
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.close { wakes.append($0) },
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 1, closedProducers: 2, closedConsumers: 0)))
+    XCTAssertEqual(wakes.map(\.thread), [2, 3])
+    XCTAssertEqual(fixture.queue.snapshot().queuedProducers, 0)
+    XCTAssertEqual(
+      fixture.queue.finish(tickets[0], as: .timeout),
+      .alreadyWoken(.closed))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[0]), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[1]), .consumed(.closed))
+
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(1))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testCloseTerminatesQueuedConsumersInFifoOrderWithTypedEvidence() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var tickets: [BoundedWordQueueTicket] = []
+    for index in 0..<2 {
+      guard case .queued(let ticket) = fixture.queue.dequeue(
+        thread: UInt64(4 + index), context: UInt64(40 + index))
+      else { return XCTFail("consumer \(index) did not queue") }
+      tickets.append(ticket)
+    }
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.close { wakes.append($0) },
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 0, closedProducers: 0, closedConsumers: 2)))
+    XCTAssertEqual(wakes.map(\.thread), [4, 5])
+    XCTAssertEqual(fixture.queue.wakeEvidence(tickets[0]), .closed)
+    XCTAssertEqual(
+      fixture.queue.finish(tickets[0], as: .timeout),
+      .alreadyWoken(.closed))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[0]), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.consumeWake(tickets[1]), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.dequeue(thread: 6, context: 60), .closed)
+  }
+
+  func testCloseDoesNotRevokeProducerTransferThatWonFirst() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+    guard case .queued(let producer) = fixture.queue.enqueue(
+      99, thread: 2, context: 20)
+    else { return XCTFail("producer did not queue") }
+
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(1))
+    XCTAssertEqual(
+      fixture.queue.close(),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 1, closedProducers: 0, closedConsumers: 0)))
+    XCTAssertEqual(
+      fixture.queue.finish(producer, as: .timeout),
+      .alreadyWoken(.transferred(1)))
+    XCTAssertEqual(fixture.queue.consumeWake(producer), .consumed(.transferred(1)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(99))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testCloseDoesNotOverwriteDirectConsumerTransferThatWonFirst() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    guard case .queued(let consumer) = fixture.queue.dequeue(thread: 4, context: 40) else {
+      return XCTFail("consumer did not queue")
+    }
+    var transferWakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.enqueue(77, thread: 1, context: 10) { transferWakes.append($0) },
+      .transferred)
+    XCTAssertEqual(transferWakes.count, 1)
+    XCTAssertEqual(
+      fixture.queue.close(),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 0, closedProducers: 0, closedConsumers: 0)))
+    XCTAssertEqual(
+      fixture.queue.finish(consumer, as: .cancelled),
+      .alreadyWoken(.transferred(77)))
+    XCTAssertEqual(fixture.queue.consumeWake(consumer), .consumed(.transferred(77)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testBlockingProducerCloseWinningBeforeTimeoutIsClosedNotTimeout() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(7, thread: 1, context: 10), .stored)
+    var machine = BoundedQueueMachine()
+    machine.onPark = { machine, _ in
+      _ = fixture.queue.close { wake in machine.wakeEdgeWait(wake) }
+      return .timeout
+    }
+
+    XCTAssertEqual(
+      fixture.queue.enqueueBlocking(
+        99, thread: 2, context: 20, deadline: 30, machine: &machine),
+      .closed)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(7))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testBlockingConsumerCloseWinningBeforeTimeoutIsClosedNotTimeout() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    machine.onPark = { machine, _ in
+      _ = fixture.queue.close { wake in machine.wakeEdgeWait(wake) }
+      return .timeout
+    }
+
+    XCTAssertEqual(
+      fixture.queue.dequeueBlocking(
+        thread: 2, context: 20, deadline: 30, machine: &machine),
+      .closed)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  func testBlockingOperationsAfterCloseReturnTerminalEvidenceWithoutParking() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(
+      fixture.queue.close(),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 0, closedProducers: 0, closedConsumers: 0)))
+    var machine = BoundedQueueMachine()
+    XCTAssertEqual(
+      fixture.queue.enqueueBlocking(
+        4, thread: 1, context: 10, deadline: 30, machine: &machine),
+      .closed)
+    XCTAssertEqual(
+      fixture.queue.dequeueBlocking(
+        thread: 2, context: 20, deadline: 30, machine: &machine),
+      .closed)
+    XCTAssertEqual(machine.parks.count, 0)
+    XCTAssertEqual(machine.wakes.count, 0)
+  }
+
+  func testCloseInterruptsMasksExactlyTheClosePublicationEdge() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    guard case .queued(let consumer) = fixture.queue.dequeue(thread: 4, context: 40) else {
+      return XCTFail("consumer did not queue")
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.closeInterrupts(
+        ready: { wakes.append($0) }, mask: mask, restore: restore),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 0, closedProducers: 0, closedConsumers: 1)))
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertEqual(
+      fixture.queue.consumeWakeInterrupts(consumer, mask: mask, restore: restore),
+      .consumed(.closed))
+    XCTAssertEqual(events, ["mask", "restore:91", "mask", "restore:91"])
+  }
+
+  func testBlockingConsumerTimeoutAndGrantBeforeTimeoutRace() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    machine.parkEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.queue.dequeueBlocking(
+        thread: 1, context: 10, deadline: 12, machine: &machine),
+      .timeout)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(fixture.queue.snapshot().queuedConsumers, 0)
+
+    machine.onPark = { machine, _ in
+      _ = fixture.queue.tryEnqueue(88) { wake in machine.wakeEdgeWait(wake) }
+      return .timeout
+    }
+    XCTAssertEqual(
+      fixture.queue.dequeueBlocking(
+        thread: 2, context: 20, deadline: 12, machine: &machine),
+      .value(88))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testBlockingProducerGrantDoesNotRequireRetryOrOvertakingRace() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.enqueue(7, thread: 1, context: 10), .stored)
+    var machine = BoundedQueueMachine()
+    machine.onPark = { machine, _ in
+      _ = fixture.queue.tryDequeue { wake in machine.wakeEdgeWait(wake) }
+      return .timeout
+    }
+
+    XCTAssertEqual(
+      fixture.queue.enqueueBlocking(
+        99, thread: 2, context: 20, deadline: 30, machine: &machine),
+      .enqueued)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(99))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  func testBlockingInterruptFormParksOutsideArchitectureMask() throws {
+    final class Probe: @unchecked Sendable {
+      var events: [String] = []
+    }
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    let probe = Probe()
+    func mask() -> UInt64 {
+      probe.events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      probe.events.append("restore:\(token)")
+    }
+    var machine = BoundedQueueMachine()
+    machine.onPark = { _, _ in
+      probe.events.append(
+        probe.events.last == "restore:91" ? "park-unmasked" : "park-masked")
+      return .timeout
+    }
+
+    XCTAssertEqual(
+      fixture.queue.dequeueBlockingInterrupts(
+        thread: 1, context: 10, deadline: 12,
+        machine: &machine, mask: mask, restore: restore),
+      .timeout)
+    XCTAssertTrue(probe.events.contains("park-unmasked"))
+    XCTAssertFalse(probe.events.contains("park-masked"))
+    XCTAssertEqual(probe.events.first, "mask")
+    XCTAssertEqual(probe.events.last, "restore:91")
+    XCTAssertEqual(fixture.queue.snapshot().queuedConsumers, 0)
+  }
+
+  func testInterruptFormsMaskExactlyAccountingEdges() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.queue.enqueueInterrupts(
+        1, thread: 1, context: 10, mask: mask, restore: restore),
+      .stored)
+    guard case .queued(let producer) = fixture.queue.enqueueInterrupts(
+      2, thread: 2, context: 20, mask: mask, restore: restore)
+    else { return XCTFail("producer did not queue") }
+    XCTAssertEqual(
+      fixture.queue.tryDequeueInterrupts(mask: mask, restore: restore),
+      .value(1))
+    XCTAssertEqual(
+      fixture.queue.finishInterrupts(
+        producer, as: .timeout, mask: mask, restore: restore),
+      .alreadyWoken(.transferred(1)))
+    XCTAssertEqual(
+      fixture.queue.consumeWakeInterrupts(producer, mask: mask, restore: restore),
+      .consumed(.transferred(1)))
+    XCTAssertEqual(
+      fixture.queue.snapshotInterrupts(mask: mask, restore: restore).occupancy,
+      1)
+    XCTAssertEqual(events, [
+      "mask", "restore:91",
+      "mask", "restore:91",
+      "mask", "restore:91",
+      "mask", "restore:91",
+      "mask", "restore:91",
+      "mask", "restore:91",
+    ])
+  }
+
+  /// Deterministic hostile-operation parity with an independent accounting
+  /// model. Every wake is consumed immediately here so the model's simple FIFO
+  /// populations represent usable fixed slots; the separate lifecycle tests
+  /// cover the deliberately retained unconsumed completions.
+  func testHostileOperationParityWithIndependentAccountingModel() throws {
+    let capacity = 4
+    let waiterSlots = 6
+    let fixture = try XCTUnwrap(
+      BoundedWordQueueFixture(
+        capacity: capacity,
+        producerWaiters: waiterSlots,
+        consumerWaiters: waiterSlots))
+    var buffer: [UInt64] = []
+    var modelProducers: [(id: Int, value: UInt64)] = []
+    var modelConsumers: [Int] = []
+    var producerTickets: [Int: (ticket: BoundedWordQueueTicket, value: UInt64)] = [:]
+    var consumerTickets: [Int: BoundedWordQueueTicket] = [:]
+    var nextIdentity = 1
+    var nextValue: UInt64 = 1
+    var sawDirectConsumerTransfer = false
+    var sawProducerTransfer = false
+    var sawProducerBackpressure = false
+    var sawConsumerAdmission = false
+    var random = UInt64(0x9E3779B97F4A7C15)
+
+    func draw() -> UInt64 {
+      random = random &* 6364136223846793005 &+ 1442695040888963407
+      return random >> 11
+    }
+
+    for _ in 0..<700 {
+      if draw() & 1 == 0 {
+        let identity = nextIdentity
+        nextIdentity += 1
+        let value = nextValue
+        nextValue = nextValue &+ 1
+        var wakes: [EdgeWake] = []
+        let result = fixture.queue.enqueue(
+          value, thread: UInt64(identity), context: UInt64(identity * 100)
+        ) { wakes.append($0) }
+
+        if !modelConsumers.isEmpty {
+          let consumer = modelConsumers.removeFirst()
+          XCTAssertEqual(result, .transferred)
+          XCTAssertEqual(wakes.count, 1)
+          XCTAssertEqual(wakes[0].thread, UInt64(consumer))
+          XCTAssertEqual(wakes[0].snapshot, value)
+          sawDirectConsumerTransfer = true
+          let ticket = try XCTUnwrap(consumerTickets.removeValue(forKey: consumer))
+          XCTAssertEqual(wakes[0].ticket, ticket.wait)
+          XCTAssertEqual(fixture.queue.consumeWake(ticket), .consumed(.transferred(value)))
+        } else if buffer.count < capacity {
+          XCTAssertEqual(result, .stored)
+          XCTAssertTrue(wakes.isEmpty)
+          buffer.append(value)
+        } else if modelProducers.count == waiterSlots {
+          XCTAssertEqual(result, .waitStorageFull)
+          XCTAssertTrue(wakes.isEmpty)
+          sawProducerBackpressure = true
+        } else {
+          guard case .queued(let ticket) = result else {
+            return XCTFail("model expected producer admission to queue")
+          }
+          XCTAssertTrue(wakes.isEmpty)
+          modelProducers.append((identity, value))
+          producerTickets[identity] = (ticket, value)
+        }
+      } else {
+        let identity = nextIdentity
+        nextIdentity += 1
+        var wakes: [EdgeWake] = []
+        let result = fixture.queue.dequeue(
+          thread: UInt64(identity), context: UInt64(identity * 100)
+        ) { wakes.append($0) }
+
+        if !buffer.isEmpty {
+          let expected = buffer.removeFirst()
+          XCTAssertEqual(result, .value(expected))
+          if !modelProducers.isEmpty {
+            let occupancyAfterRefill = buffer.count + 1
+            let producer = modelProducers.removeFirst()
+            buffer.append(producer.value)
+            XCTAssertEqual(wakes.count, 1)
+            XCTAssertEqual(wakes[0].thread, UInt64(producer.id))
+            let entry = try XCTUnwrap(producerTickets.removeValue(forKey: producer.id))
+            XCTAssertEqual(wakes[0].ticket, entry.ticket.wait)
+            XCTAssertEqual(
+              fixture.queue.consumeWake(entry.ticket),
+              .consumed(.transferred(UInt64(occupancyAfterRefill))))
+            sawProducerTransfer = true
+          } else {
+            XCTAssertTrue(wakes.isEmpty)
+          }
+        } else if modelConsumers.count == waiterSlots {
+          XCTAssertEqual(result, .waitStorageFull)
+          XCTAssertTrue(wakes.isEmpty)
+        } else {
+          guard case .queued(let ticket) = result else {
+            return XCTFail("model expected consumer admission to queue")
+          }
+          XCTAssertTrue(wakes.isEmpty)
+          modelConsumers.append(identity)
+          consumerTickets[identity] = ticket
+          sawConsumerAdmission = true
+        }
+      }
+
+      let snapshot = fixture.queue.snapshot()
+      XCTAssertEqual(snapshot.occupancy, buffer.count)
+      XCTAssertEqual(snapshot.queuedProducers, modelProducers.count)
+      XCTAssertEqual(snapshot.queuedConsumers, modelConsumers.count)
+    }
+    // Close is part of the same accounting model: queued unpublished producer
+    // words vanish, queued consumers receive terminal evidence, and circular
+    // contents remain draining in exact FIFO order.
+    var terminalWakes: [EdgeWake] = []
+    XCTAssertEqual(
+      fixture.queue.close { terminalWakes.append($0) },
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: buffer.count,
+        closedProducers: modelProducers.count,
+        closedConsumers: modelConsumers.count)))
+    XCTAssertEqual(terminalWakes.count, modelProducers.count + modelConsumers.count)
+    for producer in modelProducers {
+      let entry = try XCTUnwrap(producerTickets.removeValue(forKey: producer.id))
+      XCTAssertEqual(fixture.queue.consumeWake(entry.ticket), .consumed(.closed))
+    }
+    for consumer in modelConsumers {
+      let ticket = try XCTUnwrap(consumerTickets.removeValue(forKey: consumer))
+      XCTAssertEqual(fixture.queue.consumeWake(ticket), .consumed(.closed))
+    }
+    while !buffer.isEmpty {
+      let expected = buffer.removeFirst()
+      XCTAssertEqual(fixture.queue.tryDequeue(), .value(expected))
+    }
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+
+    XCTAssertTrue(sawDirectConsumerTransfer)
+    XCTAssertTrue(sawProducerTransfer)
+    XCTAssertTrue(sawProducerBackpressure)
+    XCTAssertTrue(sawConsumerAdmission)
+  }
+
+  /// A full circular edge accepts only the exact prefix that fits and leaves
+  /// the unpublished suffix owned by the caller. Draining then publishing a
+  /// second batch preserves FIFO order across both batches.
+  func testEnqueueAndDequeueBatchesUseExactPrefixesAndFifoOrder() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 3))
+    let first: [UInt64] = [1, 2, 3, 4, 5]
+    let firstReport = first.withUnsafeBufferPointer { input in
+      fixture.queue.tryEnqueueBatch(input)
+    }
+    XCTAssertEqual(
+      firstReport,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 3, stored: 3, transferred: 0, stop: .full))
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 3)
+
+    var firstOut = [UInt64](repeating: 0, count: 2)
+    let firstDrain = firstOut.withUnsafeMutableBufferPointer { output in
+      fixture.queue.tryDequeueBatch(into: output)
+    }
+    XCTAssertEqual(
+      firstDrain,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 2, producerTransfers: 0, stop: .complete))
+    XCTAssertEqual(firstOut, [1, 2])
+
+    let secondReport = first[3...].withUnsafeBufferPointer { input in
+      fixture.queue.tryEnqueueBatch(input)
+    }
+    XCTAssertEqual(
+      secondReport,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 2, stored: 2, transferred: 0, stop: .complete))
+
+    var finalOut = [UInt64](repeating: 0, count: 8)
+    let finalDrain = finalOut.withUnsafeMutableBufferPointer { output in
+      fixture.queue.tryDequeueBatch(into: output)
+    }
+    XCTAssertEqual(
+      finalDrain,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 3, producerTransfers: 0, stop: .empty))
+    XCTAssertEqual(Array(finalOut[..<finalDrain.dequeued]), [3, 4, 5])
+  }
+
+  /// Empty batches are complete no-ops rather than hidden probes of full or
+  /// closed state. They mutate neither occupancy nor wake state even when a
+  /// nonempty batch at the same instant would stop immediately.
+  func testEmptyBatchesAreCompleteNoOps() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.tryEnqueue(9), .stored)
+    XCTAssertEqual(fixture.queue.close(), .closed(KernelBoundedWordQueueCloseReport(
+      occupancy: 1, closedProducers: 0, closedConsumers: 0)))
+
+    let emptyInput = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    XCTAssertEqual(
+      fixture.queue.tryEnqueueBatch(emptyInput),
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 0, stored: 0, transferred: 0, stop: .complete))
+    let emptyOutput = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+    XCTAssertEqual(
+      fixture.queue.tryDequeueBatch(into: emptyOutput),
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 0, producerTransfers: 0, stop: .complete))
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+  }
+
+  /// Direct consumer handoffs in one batch occur in input order and freeze
+  /// each word as that consumer's exact wake snapshot. Once queued consumers
+  /// are satisfied, remaining input enters circular storage in the same edge.
+  func testEnqueueBatchDirectlyWakesConsumersBeforeCircularStorage() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    var consumerTickets: [BoundedWordQueueTicket] = []
+    for index in 1...2 {
+      guard case .queued(let ticket) = fixture.queue.dequeue(
+        thread: UInt64(index), context: UInt64(100 + index))
+      else { return XCTFail("consumer did not queue") }
+      consumerTickets.append(ticket)
+    }
+
+    var wakes: [EdgeWake] = []
+    let input: [UInt64] = [11, 12, 13]
+    let report = input.withUnsafeBufferPointer { words in
+      fixture.queue.tryEnqueueBatch(words) { wakes.append($0) }
+    }
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 3, stored: 1, transferred: 2, stop: .complete))
+    XCTAssertEqual(wakes.count, 2)
+    XCTAssertEqual(wakes.map(\.snapshot), [11, 12])
+    XCTAssertEqual(wakes.map(\.ticket.slot), consumerTickets.map { $0.wait.slot })
+
+    for (index, ticket) in consumerTickets.enumerated() {
+      XCTAssertEqual(
+        fixture.queue.consumeWake(ticket),
+        .consumed(.transferred(UInt64(11 + index))))
+    }
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(13))
+  }
+
+  /// Batch draining cannot overtake waiting producers: every removed value
+  /// immediately admits the oldest retained producer word before its exact
+  /// wake is published, and subsequent consumers see the transferred FIFO
+  /// suffix rather than the unreclaimed producer slots.
+  func testDequeueBatchTransfersQueuedProducersInFifoOrder() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(1), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(2), .stored)
+
+    var producerTickets: [BoundedWordQueueTicket] = []
+    for index in 3...4 {
+      guard case .queued(let ticket) = fixture.queue.enqueue(
+        UInt64(index), thread: UInt64(index), context: UInt64(100 + index))
+      else { return XCTFail("producer did not queue") }
+      producerTickets.append(ticket)
+    }
+
+    var wakes: [EdgeWake] = []
+    var output = [UInt64](repeating: 0, count: 2)
+    let report = output.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatch(into: destination) { wakes.append($0) }
+    }
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 2, producerTransfers: 2, stop: .complete))
+    XCTAssertEqual(output, [1, 2])
+    XCTAssertEqual(wakes.count, 2)
+    XCTAssertEqual(wakes.map(\.snapshot), [2, 2])
+    XCTAssertEqual(wakes.map(\.ticket.slot), producerTickets.map { $0.wait.slot })
+
+    for ticket in producerTickets {
+      XCTAssertEqual(fixture.queue.consumeWake(ticket), .consumed(.transferred(2)))
+    }
+
+    var transferred = [UInt64](repeating: 0, count: 4)
+    let drained = transferred.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatch(into: destination)
+    }
+    XCTAssertEqual(drained.dequeued, 2)
+    XCTAssertEqual(drained.producerTransfers, 0)
+    XCTAssertEqual(drained.stop, .empty)
+    XCTAssertEqual(Array(transferred[..<drained.dequeued]), [3, 4])
+  }
+
+  /// A batch without interleaving is behaviorally equivalent to the same
+  /// sequence of single-word operations on an independent reference queue.
+  /// This is parity of observable ownership transfer, not constant matching.
+  func testBatchTransferMatchesSingleOperationReference() throws {
+    let batch = try XCTUnwrap(BoundedWordQueueFixture(capacity: 5))
+    let reference = try XCTUnwrap(BoundedWordQueueFixture(capacity: 5))
+    let words: [UInt64] = [31, 32, 33, 34, 35]
+
+    let batchReport = words.withUnsafeBufferPointer { input in
+      batch.queue.tryEnqueueBatch(input)
+    }
+    XCTAssertEqual(batchReport.stop, .complete)
+    for word in words {
+      XCTAssertEqual(reference.queue.tryEnqueue(word), .stored)
+    }
+    XCTAssertEqual(batch.queue.snapshot(), reference.queue.snapshot())
+
+    var batchOut = [UInt64](repeating: 0, count: words.count)
+    let drained = batchOut.withUnsafeMutableBufferPointer { output in
+      batch.queue.tryDequeueBatch(into: output)
+    }
+    XCTAssertEqual(drained.dequeued, words.count)
+    var referenceOut: [UInt64] = []
+    for _ in words {
+      guard case .value(let word) = reference.queue.tryDequeue() else {
+        return XCTFail("reference queue lost a word")
+      }
+      referenceOut.append(word)
+    }
+    XCTAssertEqual(batchOut, referenceOut)
+    XCTAssertEqual(batch.queue.snapshot(), reference.queue.snapshot())
+  }
+
+  /// Batch interrupt forms perform one exact mask/restore pair around the
+  /// whole caller-selected edge. They do not re-enter architecture masking per
+  /// word and they restore the exact token accepted by the primitive gate.
+  func testBatchInterruptFormsMaskOnceAndRestoreExactTokens() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 8))
+    var events: [String] = []
+    var token = UInt64(0)
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { value in
+      events.append("restore:\(value)")
+    }
+
+    let input: [UInt64] = [41, 42, 43]
+    let enqueueReport = input.withUnsafeBufferPointer { words in
+      fixture.queue.tryEnqueueBatchInterrupts(words, mask: mask, restore: restore)
+    }
+    XCTAssertEqual(enqueueReport.accepted, 3)
+    var output = [UInt64](repeating: 0, count: 8)
+    let dequeueReport = output.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatchInterrupts(into: destination, mask: mask, restore: restore)
+    }
+    XCTAssertEqual(dequeueReport.dequeued, 3)
+    XCTAssertEqual(Array(output[..<3]), input)
+    XCTAssertEqual(events, ["mask:1", "restore:1", "mask:2", "restore:2"])
+  }
+
+  /// Close remains monotonic for batches: publication accepts nothing after
+  /// the edge, while circular words already owned by the queue drain exactly
+  /// before the terminal empty-closed evidence is reported.
+  func testBatchesRespectCloseWithoutDiscardingBufferedWords() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(51), .stored)
+    XCTAssertEqual(fixture.queue.close(), .closed(KernelBoundedWordQueueCloseReport(
+      occupancy: 1, closedProducers: 0, closedConsumers: 0)))
+
+    let input: [UInt64] = [52]
+    let enqueueReport = input.withUnsafeBufferPointer { words in
+      fixture.queue.tryEnqueueBatch(words)
+    }
+    XCTAssertEqual(
+      enqueueReport,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 0, stored: 0, transferred: 0, stop: .closed))
+
+    var output = [UInt64](repeating: 0, count: 4)
+    let firstDrain = output.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatch(into: destination)
+    }
+    XCTAssertEqual(firstDrain.dequeued, 1)
+    XCTAssertEqual(output[0], 51)
+    XCTAssertEqual(firstDrain.stop, .closed)
+    XCTAssertEqual(fixture.queue.close(), .alreadyClosed)
+  }
+
+  /// Batch turnover measures the optimized hot path at fixed input scale: one
+  /// accounting edge publishes a full circular batch and one drains it. This
+  /// catches accidental per-history scans while retaining exact FIFO behavior.
+  func testBatchTurnoverBenchmark() throws {
+    let capacity = 1024
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: capacity))
+    let input = (0..<capacity).map { UInt64($0) }
+    var output = [UInt64](repeating: 0, count: capacity)
+    measure {
+      input.withUnsafeBufferPointer { words in
+        let published = fixture.queue.tryEnqueueBatch(words)
+        XCTAssertEqual(published.stop, .complete)
+      }
+      output.withUnsafeMutableBufferPointer { destination in
+        let drained = fixture.queue.tryDequeueBatch(into: destination)
+        XCTAssertEqual(drained.dequeued, capacity)
+      }
+    }
+    XCTAssertEqual(output, input)
+  }
+
+  /// Concurrent turnover validates the behavioral contract rather than a
+  /// timing constant: every distinct word must be consumed exactly once, even
+  /// while producers see full edges and consumers see empty edges. The fixed
+  /// circular capacity deliberately stays small so both edges are hot.
+  func testConcurrentTransferDeliversEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let consumers = 4
+    let perProducer = 2_048
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 32))
+    let recorder = BoundedWordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + consumers) { index in
+      if index < producers {
+        let base = index * perProducer
+        for local in 0..<perProducer {
+          let value = UInt64(base + local)
+          while fixture.queue.tryEnqueue(value) == .full {}
+        }
+      } else {
+        while recorder.observedCount < operations {
+          if case .value(let value) = fixture.queue.tryDequeue() {
+            recorder.record(value)
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  /// Concurrent batch turnover exercises the same ownership contract as the
+  /// single-word scale test while repeatedly hitting partial-full edges.
+  /// Producer batches are republished from their exact unaccepted suffix;
+  /// consumer batches record only their exact filled prefix.
+  func testConcurrentBatchTransferDeliversEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let consumers = 4
+    let perProducer = 512
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 32))
+    let recorder = BoundedWordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + consumers) { index in
+      if index < producers {
+        let base = index * perProducer
+        var next = 0
+        while next < perProducer {
+          let end = min(next + 8, perProducer)
+          let words = (next..<end).map { UInt64(base + $0) }
+          let report = words.withUnsafeBufferPointer { input in
+            fixture.queue.tryEnqueueBatch(input)
+          }
+          if report.stop == .closed {
+            recorder.record(UInt64.max)
+            break
+          }
+          next += report.accepted
+        }
+      } else {
+        var output = [UInt64](repeating: 0, count: 16)
+        while recorder.observedCount < operations {
+          let report = output.withUnsafeMutableBufferPointer { destination in
+            fixture.queue.tryDequeueBatch(into: destination)
+          }
+          for position in 0..<report.dequeued {
+            recorder.record(output[position])
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  /// Closing is terminal work proportional to the bounded waiters it actually
+  /// terminates. The setup is linear for the same population, so a quadratic
+  /// close scan or accidental circular-buffer scan remains visible even though
+  /// fixed-storage construction is included in this host measurement.
+  func testCloseTerminationBenchmarkAtFixedWaiterScale() throws {
+    let waiters = 256
+    measure {
+      guard let fixture = BoundedWordQueueFixture(
+        capacity: 1, producerWaiters: waiters, consumerWaiters: 1)
+      else {
+        XCTFail("could not pin close benchmark storage")
+        return
+      }
+      XCTAssertEqual(fixture.queue.enqueue(1, thread: 1, context: 10), .stored)
+      for index in 0..<waiters {
+        guard case .queued = fixture.queue.enqueue(
+          UInt64(index + 2), thread: UInt64(index + 2), context: UInt64(index + 20))
+        else {
+          XCTFail("close benchmark producer did not queue")
+          return
+        }
+      }
+      guard case .closed(let report) = fixture.queue.close() else {
+        XCTFail("close benchmark did not perform the close edge")
+        return
+      }
+      XCTAssertEqual(report.closedProducers, waiters)
+    }
+  }
+
+  /// The uncontended hot path is one gate-protected circular store and one
+  /// removal. This benchmark catches accidental waiter scans or lock-free-ring
+  /// retry machinery entering the blocking primitive's empty/fast turnover.
+  func testUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1024))
+    measure {
+      for value in UInt64(0)..<UInt64(20_000) {
+        XCTAssertEqual(fixture.queue.tryEnqueue(value), .stored)
+        guard case .value(value) = fixture.queue.tryDequeue() else {
+          XCTFail("bounded queue turnover lost a value")
+          return
+        }
+      }
+    }
+  }
+}

@@ -17,7 +17,7 @@ enum SynchronizationArchitecture {
         DocText("Kernel locks").docHeading(1).tocID("kernel-locks")
 
         DocText(#"""
-        `KernelSpinLock` is the short-critical-section primitive. Acquisition is one FIFO ticket claim followed by reads of the owner word, so waiting threads neither collapse into an unrelated memory-location retry loop nor starve behind later arrivals. `tryLock` succeeds only when no earlier ticket is outstanding. Architectures compose their interrupt mask and restore operations around exactly one lock critical section; the lock does not invent a second meaning for the architecture token.
+        `KernelSpinLock` is the short-critical-section primitive. Acquisition is one FIFO ticket claim followed by reads of the owner word, so waiting threads neither collapse into an unrelated memory-location retry loop nor starve behind later arrivals. `tryLock` succeeds only when no earlier ticket is outstanding. The shaped acquisition forms let an architecture place its bounded non-sleeping relaxation hint inside that same FIFO wait without changing ticket order. Architectures compose their interrupt mask and restore operations around exactly one lock critical section; interrupt-safe try acquisition returns the exact token only after ownership succeeds and restores it without consuming a ticket on contention. The lock does not invent a second meaning for the architecture token.
         """#)
 
         DocText(#"""
@@ -25,7 +25,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. Every queued waiter whose precedence raises the current inheritance maximum publishes exact donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner.
+        `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. The spin carries the architecture's caller-supplied non-sleeping relaxation hint and resamples ownership after every invocation; it is absent on immediate acquisition, stopped-owner evidence and proven paravirtual preemption. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. Every queued waiter whose precedence raises the current inheritance maximum publishes exact donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner. `ownerState` is the scheduler's exact diagnostic or cancellation-adjacent snapshot of one owner's base and inherited state; because it is gate-serialized it is internally consistent, and because the mutex continues afterward it is evidence rather than ownership authority.
         """#)
 
         DocText(#"""
@@ -41,15 +41,23 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        `KernelRwLock.upgradeRead` is the inverse read-to-write conversion edge. It also never passes through unlocked ownership, but shared ownership makes waiting deadlock-prone: two readers each waiting for the other to leave could otherwise sleep forever. The primitive therefore admits at most one conversion at a time. A sole active reader converts immediately, even ahead of writers that have not been granted; with peer readers it occupies the head of the writer FIFO as conversion evidence while retaining its read ownership. Cancellation or timeout retracts only that conversion wait, never the original read ownership. When every peer reader has drained, the final release converts the retained ownership directly to writer ownership and emits the conversion ticket's exact write wake evidence. A competing conversion receives typed refusal rather than joining a circular wait.
+        """#)
+
+        DocText(#"""
         `KernelSeqLock` is the publication primitive for read-mostly data. Writers hold the write side exclusively and bracket publication with odd/even sequence values. Readers copy payload between two sequence samples and retry if the sequence changed or was odd. `KernelBoundedSeqLock` in the advanced package adds the caller-selected retry bound and locked fallback so a reader cannot starve indefinitely behind a stream of writers.
         """#)
 
         DocText(#"""
-        Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. `EpochReclaimer` keeps pending, grace-period and ready work in distinct intrusive chains and maintains their exact cardinalities incrementally, so a backpressure report is constant-time even when a large object population is waiting. `inspectLag` composes that backlog with the epoch domain's diagnostic scan. The scan is deliberately outside the reader fast path, visits exact participant slots and nested-read counts and rechecks the ticket after scanning; evidence from a grace period that completed during the scan is reported inactive rather than reused as a valid snapshot.
+        Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. `EpochReclaimer` keeps pending, grace-period and ready work in distinct intrusive chains and maintains their exact cardinalities incrementally, so a backpressure report is constant-time even when a large object population is waiting. Single retirement is one constant-time append; batch retirement links privately owned nodes in staging order outside the gate and then splices the completed chain with one constant-time append, preserving FIFO order without one gate round trip per object. `inspectLag` composes that backlog with the epoch domain's diagnostic scan. The scan is deliberately outside the reader fast path, visits exact participant slots and nested-read counts and rechecks the ticket after scanning; evidence from a grace period that completed during the scan is reported inactive rather than reused as a valid snapshot.
         """#)
 
         DocText(#"""
-        Fixed lock-free word rings cover evidence movement that has no executable owner and therefore no meaningful inheritance or cancellation edge. `KernelSpscWordRing` uses one-writer-per-side position ownership, `KernelMpscWordRing` lets many producers contend while one accountable drain owner consumes without a position compare-exchange, and `KernelMpmcWordRing` provides the general multi-producer/multi-consumer cell-generation protocol. All three use caller-pinned power-of-two storage, exact non-destructive full/empty outcomes and constant-time operations. Sleeping policy remains outside the rings: a composition that needs blocking makes that edge explicit through a wait queue rather than hiding scheduler state in interrupt-capable data transfer.
+        `KernelEpochPublication` is the word-sized publication edge normally paired with that reclaimer. It serializes writers, release-publishes one replacement word and queues exactly the replaced nonzero predecessor for deferred reclamation. Readers acquire the word only inside the epoch scope, so a value copied out as evidence is distinct from storage lifetime. Conditional publication compares its expectation inside the writer gate; mismatch, live-word republication and missing predecessor retirement evidence are typed atomic non-mutations rather than partial replacement. The primitive protects one word of indirection, not multiword transactional shape.
+        """#)
+
+        DocText(#"""
+        Fixed lock-free word rings cover evidence movement that has no executable owner and therefore no meaningful inheritance or cancellation edge. `KernelSpscWordRing` uses one-writer-per-side position ownership, `KernelMpscWordRing` lets many producers contend while one accountable drain owner consumes without a position compare-exchange, and `KernelMpmcWordRing` provides the general multi-producer/multi-consumer cell-generation protocol. All three use caller-pinned power-of-two storage, exact non-destructive full/empty outcomes and constant-time operations. `KernelBoundedWordQueue` is the separate blocking fixed-channel composition: one accounting edge serializes circular capacity, direct consumer handoff, retained producer transfer and exact-ticket FIFO waiting, so an awakened producer never has to race again for the position its grant already filled. The separation keeps sleeping ownership out of interrupt-capable rings while keeping capacity/backpressure policy out of the blocking queue's data contract.
         """#)
 
         DocText("Wait queues and completion").docHeading(1).tocID("wait-queues")
@@ -59,7 +67,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, fixed-party and dynamically registered phase barriers, latch, resettable event and dynamically counted work group. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion, permanent completion and signal transfer cannot be revoked by a losing cancellation edge.
+        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, fixed-party and dynamically registered phase barriers, latch, resettable event, dynamically counted work group and bounded word queue. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake, completion or data transfer even though its scheduler edge was timeout. Ownership, edge-wake completion, permanent completion and signal or data transfer cannot be revoked by a losing cancellation edge.
         """#)
 
         DocText(#"""
@@ -83,7 +91,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        `KernelLatch` is the one-use countdown fan-in. Count-down events are producer evidence rather than thread ownership; the final event permanently opens the latch and releases the committed FIFO batch in the same gate edge, while later waits complete immediately. Cancellation of a waiter never restores producer count. Like semaphores and barriers, latches have no single dependency owner and no priority-inheritance edge.
+        `KernelLatch` is the one-use countdown fan-in. Count-down events are producer evidence rather than thread ownership; the final event permanently opens the latch and releases the committed FIFO batch in the same gate edge, while later waits complete immediately. Producer-sized countdown batches consume exactly the prefix needed by the latch in one accounting edge, reject post-open events with exact consumption evidence and use one interrupt token pair for the complete masked batch. Cancellation of a waiter never restores producer count. Like semaphores and barriers, latches have no single dependency owner and no priority-inheritance edge.
         """#)
 
         DocText(#"""
@@ -92,6 +100,10 @@ enum SynchronizationArchitecture {
 
         DocText(#"""
         `KernelEvent` is the resettable signaling composition. Its signal state and embedded FIFO are serialized as one edge. Manual-reset mode broadcasts one set to the complete committed batch and remains visible until explicit reset; auto-reset mode transfers one signal to the oldest waiter or, with no waiter, latches exactly one token. Republishing a latched event is idempotent rather than a covert counting semaphore, and reset never retracts committed waiters or revokes transfer edges that already won. Events likewise have no dependency owner and no priority-inheritance edge.
+        """#)
+
+        DocText(#"""
+        `KernelBoundedWordQueue` is the fixed FIFO word channel for streams whose correct full or empty behavior is to sleep. A queued consumer receives a new word directly as frozen wake evidence without that word entering circular storage. A queued producer retains its word beside its exact ticket; the dequeue that frees space inserts that word before publishing the producer wake. Cancellation is therefore a precise data-transfer race rather than a queue-length race: retracting a live ticket wins before transfer, while failure means the word was already frozen for the consumer or published into circular storage for the producer. Close is the monotonic teardown edge: it refuses future sends, terminates unpublished producer waits and unsatisfied consumer waits with typed close evidence, and preserves already transferred circular words for exact draining. Because payload words are arbitrary, close is per-slot typed evidence rather than a reserved data value. Nonblocking enqueue/dequeue batches serialize each caller-selected input or output prefix as one accounting edge for high-throughput machine streams, preserving the same FIFO and direct-transfer rules while replacing one gate or interrupt-mask round trip per word with one per batch. The channel has no single dependency owner and no priority-inheritance edge.
         """#)
 
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")
@@ -103,7 +115,7 @@ enum SynchronizationArchitecture {
         DocText("Lock-order validation").docHeading(1).tocID("lock-order")
 
         DocText(#"""
-        Debug lock-order validation records directed class edges in a dense fixed matrix and maintains a bounded held-lock stack per context. Entering an edge already present is a no-op. Entering an edge that reaches an already held class is a cycle and names the held and acquiring classes. The validator also has explicit depth and invalid evidence rather than silently dropping validation when fixed storage fills. The package's advanced depth/witness surface explains a cycle as a walk over the recorded class graph for diagnostics and tests.
+        Debug lock-order validation records directed class edges in a dense fixed matrix and maintains a bounded held-lock stack per context. Entering an edge already present is a no-op. Entering an edge that reaches an already held class is a cycle and names the held and acquiring classes. Successful try acquisition is validated after ownership succeeds and before its critical section: it cannot already be a deadlock because it never waited, but once held it constrains later blocking acquisition exactly like a waited edge. The validator also has explicit depth and invalid evidence rather than silently dropping validation when fixed storage fills. The package's advanced depth/witness surface explains a cycle as a walk over the recorded class graph for diagnostics and tests. Classes name synchronization roles rather than implementation reuse: `KernelOnce`'s execution-generation gate therefore has its own class even though its FIFO shape resembles a wait queue.
         """#)
 
         DocText(#"""

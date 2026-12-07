@@ -17,6 +17,10 @@ let package = Package(
       // validate their order (`LockOrderDebug`).
       swiftSettings: [
         .strictMemorySafety(), .define("TARWIN_LOCK_ORDER", .when(configuration: .debug)),
+        // The sequence lock's publication and validation fences are compiler
+        // builtins, as in kcore; every kernel-profile compile of this module
+        // already passes the same flag.
+        .unsafeFlags(["-enable-builtin-module"]),
       ]),
     .target(
       name: "TarwinSyncObjects",

@@ -30,6 +30,11 @@ private final class Order: @unchecked Sendable {
     validator.enter(context: context, class: c)
   }
   func exit(context: Int, class c: Int) -> Bool { validator.exit(context: context, class: c) }
+  func hold(context: Int, class c: Int) -> LockOrderEntry { validator.hold(context: context, class: c) }
+  func holdUnordered(context: Int, class c: Int) -> Bool {
+    validator.holdUnordered(context: context, class: c)
+  }
+  func leave(context: Int, class c: Int) -> Bool { validator.leave(context: context, class: c) }
   func heldDepth(context: Int) -> Int? { validator.heldDepth(context: context) }
   func hasEdge(outer: Int, nested: Int) -> Bool { validator.hasEdge(outer: outer, nested: nested) }
 
@@ -71,6 +76,52 @@ final class LockOrderTests: XCTestCase {
     XCTAssertEqual(order.enter(context: 1, class: 0), .invalid)
     XCTAssertEqual(order.enter(context: 0, class: 3), .invalid)
     XCTAssertNil(order.heldDepth(context: -1))
+  }
+
+  /// Successful try-lock `hold` events record their nesting edges, so a later
+  /// blocking-form acquisition of a class already held below them reaches the
+  /// cycle through the recorded chain rather than becoming a special case.
+  func testReacquiringClassHeldThroughTryAcquisitionsIsCycle() {
+    let order = Order(classes: 3, contexts: 1, depth: 4)
+    XCTAssertEqual(order.hold(context: 0, class: 0), .entered)
+    XCTAssertEqual(order.hold(context: 0, class: 1), .entered)
+    XCTAssertEqual(order.enter(context: 0, class: 0), .cycle(held: 1, acquiring: 0))
+    XCTAssertTrue(order.leave(context: 0, class: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 0))
+  }
+
+  /// Composition-proven instances of one class (the requeue bucket pair) can
+  /// occupy two depths without inventing a meaningless same-class matrix edge,
+  /// while acquisitions below them still use the class as their outer order.
+  func testCompositionProvenSameClassNestingHoldsDepthWithoutASelfEdge() {
+    let order = Order(classes: 2, contexts: 1, depth: 4)
+    XCTAssertEqual(order.enter(context: 0, class: 0), .entered)
+    XCTAssertTrue(order.holdUnordered(context: 0, class: 0))
+    XCTAssertEqual(order.heldDepth(context: 0), 2)
+    XCTAssertFalse(order.hasEdge(outer: 0, nested: 0))
+    XCTAssertEqual(order.enter(context: 0, class: 1), .entered)
+    XCTAssertTrue(order.hasEdge(outer: 0, nested: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 0))
+    XCTAssertTrue(order.leave(context: 0, class: 0))
+    XCTAssertEqual(order.heldDepth(context: 0), 0)
+  }
+
+  /// Try acquisitions are still real nesting order once they succeed. Their
+  /// edges must participate in transitive reachability: otherwise a chain of
+  /// successful tries followed by one blocking acquisition can hide the path
+  /// that makes the blocking acquisition cyclic.
+  func testTryAcquisitionEdgesParticipateInTransitiveCycleValidation() {
+    let order = Order(classes: 3, contexts: 2, depth: 4)
+    XCTAssertEqual(order.hold(context: 0, class: 0), .entered)
+    XCTAssertEqual(order.hold(context: 0, class: 1), .entered)
+    XCTAssertEqual(order.enter(context: 1, class: 2), .entered)
+    XCTAssertEqual(order.enter(context: 1, class: 0), .entered)
+    XCTAssertTrue(order.exit(context: 1, class: 0))
+    XCTAssertTrue(order.exit(context: 1, class: 2))
+    XCTAssertEqual(order.enter(context: 0, class: 2), .cycle(held: 1, acquiring: 2))
+    XCTAssertTrue(order.leave(context: 0, class: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 0))
   }
 
   /// A cycle is found however long the recorded path is and whichever
@@ -149,6 +200,32 @@ final class LockOrderTests: XCTestCase {
           let start = (context &+ round) % (classes - depth)
           for level in 0..<depth {
             ok = ok && order.enter(context: context, class: start + level) == .entered
+          }
+          for level in (0..<depth).reversed() {
+            ok = ok && order.exit(context: context, class: start + level)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(ok)
+  }
+
+  /// Successful try acquisitions use the same fixed-depth held-stack and
+  /// recorded-edge hot path as waited acquisitions once ownership has
+  /// succeeded. Rotate enough contexts, classes and rounds that the matrix is
+  /// warm while the private stacks still turn over completely.
+  func testRecordedTryHoldBenchmarkAcrossThousandsOfContexts() {
+    let classes = 1024
+    let contexts = 4096
+    let depth = 8
+    let order = Order(classes: classes, contexts: contexts, depth: depth)
+    var ok = true
+    measure {
+      for round in 0..<32 {
+        for context in 0..<contexts {
+          let start = (context &+ round) % (classes - depth)
+          for level in 0..<depth {
+            ok = ok && order.hold(context: context, class: start + level) == .entered
           }
           for level in (0..<depth).reversed() {
             ok = ok && order.exit(context: context, class: start + level)

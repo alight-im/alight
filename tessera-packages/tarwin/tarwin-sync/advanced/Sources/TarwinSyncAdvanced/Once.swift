@@ -206,7 +206,7 @@ public enum OnceConsumeResult: Equatable {
 /// no blocking transition itself. Interrupt-safe forms mask exactly the queue
 /// gate; the scheduler park remains outside the architecture mask.
 public struct KernelOnce: ~Copyable {
-  private let gate = KernelSpinLock(class: .waitQueueState)
+  private let gate = KernelSpinLock(class: .onceState)
   private let waiters: AdvancedPinnedSlab<OnceWaiter>
   private let queue: AdvancedPinnedCell<OnceQueueState>
 

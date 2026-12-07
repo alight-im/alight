@@ -60,6 +60,25 @@ public enum LatchCountDownResult: Equatable {
   case alreadyOpen
 }
 
+/// Result of one atomically serialized batch of count-down events.
+///
+/// `consumed` is the exact prefix of the batch needed by the latch. When the
+/// batch crosses the open edge, events after that edge are not consumed,
+/// exactly as repeated single count-down calls would be `.alreadyOpen`; unlike
+/// repeated calls, no wait admission or other producer can interleave between
+/// the events that reach the edge.
+public enum LatchCountDownBatchResult: Equatable {
+  /// The whole batch was consumed and the latch remains closed.
+  case counted(consumed: UInt32, remaining: UInt64)
+  /// A prefix of the batch consumed the final count and permanently opened
+  /// the latch. `releases` is the exact FIFO release population.
+  case opened(consumed: UInt32, releases: UInt32)
+  /// The latch had already opened. No batch event was consumed.
+  case alreadyOpen
+  /// The batch count was zero. Nothing changed.
+  case invalid
+}
+
 /// Gate-consistent diagnostic snapshot of one countdown latch.
 public struct KernelLatchSnapshot: Equatable, Sendable {
   /// Immutable number of count-down events required to open.
@@ -212,6 +231,65 @@ public struct KernelLatch: ~Copyable {
   ) -> LatchCountDownResult {
     let ticket = gate.lockInterrupts(mask: mask)
     let result = countDownCritical(release: release)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the outer gate. A batch is exactly the prefix semantics of
+  // repeated count-down events, serialized as one edge: consume no more than
+  // the remaining count and open at most once.
+  @_semantics("tarwin.context.any")
+  private borrowing func countDownBatchCritical(
+    count: UInt32,
+    release: (WaitWake) -> Void
+  ) -> LatchCountDownBatchResult {
+    guard count != 0 else { return .invalid }
+    let remaining = state.pointee.remaining
+    guard remaining != 0 else { return .alreadyOpen }
+    let consumed64 = remaining < UInt64(count) ? remaining : UInt64(count)
+    let consumed = UInt32(truncatingIfNeeded: consumed64)
+    state.pointee.remaining = remaining - consumed64
+    guard state.pointee.remaining == 0 else {
+      return .counted(consumed: consumed, remaining: state.pointee.remaining)
+    }
+    let releases = queue.wake(count: .max, ready: release)
+    return .opened(consumed: consumed, releases: releases)
+  }
+
+  /// Consume a caller-selected batch of count-down events as one serialized
+  /// edge. The batch is exact prefix semantics rather than a loop inside the
+  /// gate: if it crosses the open edge, `consumed` stops at the final required
+  /// event and later events are unneeded. No waiter or other producer can
+  /// interleave between the events that reach the edge, and the complete FIFO
+  /// release batch is published once. Use this when machine completion already
+  /// arrives in fixed batches; independent single events should continue to
+  /// use `countDown` so their producers serialize independently.
+  ///
+  /// `release` has the same bounded non-sleeping fixed-work contract as the
+  /// single-event operation.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBatch(
+    count: UInt32,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> LatchCountDownBatchResult {
+    gate.lock()
+    let result = countDownBatchCritical(count: count, release: release)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe batch count-down. Prefix consumption, permanent opening
+  /// and the complete FIFO release batch occur in one architecture-masked
+  /// outer-gate edge rather than one mask/count pair per event.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBatchInterrupts(
+    count: UInt32,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> LatchCountDownBatchResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = countDownBatchCritical(count: count, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
   }

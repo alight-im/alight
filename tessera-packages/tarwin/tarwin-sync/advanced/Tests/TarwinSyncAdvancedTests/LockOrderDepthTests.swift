@@ -75,6 +75,29 @@ final class LockOrderDepthTests: XCTestCase {
     XCTAssertEqual(Array(path.prefix(5)), [4, 1, 2, 3, 4])
   }
 
+  /// Successful try acquisition records real nesting edges, so diagnostic
+  /// witness reconstruction can walk through them exactly as through edges
+  /// recorded by waiting acquisitions.
+  func testWitnessWalksAnEdgeRecordedBySuccessfulTryHolds() {
+    let rig = ValidatorRig(classes: 4)
+    XCTAssertEqual(rig.validator.hold(context: 0, class: 1), .entered)
+    XCTAssertEqual(rig.validator.hold(context: 0, class: 2), .entered)
+    XCTAssertTrue(rig.validator.leave(context: 0, class: 2))
+    XCTAssertTrue(rig.validator.leave(context: 0, class: 1))
+    rig.record(context: 1, outer: 2, nested: 3)
+    XCTAssertEqual(rig.validator.enter(context: 2, class: 3), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 2, class: 1), .cycle(held: 3, acquiring: 1))
+
+    let scratch = word16(12)
+    let path = word16(5)
+    defer { scratch.deallocate(); path.deallocate() }
+    XCTAssertEqual(
+      LockOrderDepth.witnessCycle(
+        validator: rig.validator, held: 3, acquiring: 1, scratch: scratch, path: path),
+      .witness(nodes: 4))
+    XCTAssertEqual(Array(path.prefix(4)), [3, 1, 2, 3])
+  }
+
   func testWitnessForSelfCycleIsTwoEntries() {
     let rig = ValidatorRig(classes: 3)
     XCTAssertEqual(rig.validator.enter(context: 0, class: 2), .entered)

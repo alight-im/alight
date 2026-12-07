@@ -256,6 +256,21 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     releaseReservation(ticket)
   }
 
+  /// Retire a never-published failed start. Every target mailbox request was
+  /// already made visible before the architecture operation that failed, so
+  /// leaving it in place would make a later target CPU perform invalidation
+  /// work for a generation the memory owner was told did not start. Cancel
+  /// the exact ticket in every captured mailbox before releasing the ticket
+  /// reservation; target acknowledgment races remain harmless because the
+  /// stale completion word can never satisfy the retry's newer ticket.
+  @_semantics("tarwin.context.any")
+  private func cancelUnpublished(_ ticket: UInt64, targetCount: Int) {
+    for position in 0..<targetCount {
+      cpus[targetScratch[position]].mailbox.cancelRequest(ticket)
+    }
+    releaseReservation(ticket)
+  }
+
   @_semantics("tarwin.context.any")
   private func publishActive(ticket: UInt64, targetCount: Int) {
     // The scratch entries were written under the gate before the hardware
@@ -335,7 +350,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
     if remoteTargets != 0 && broadcastAvailable {
       guard broadcastInvalidate(ticket) else {
-        abandonUnpublished(ticket)
+        cancelUnpublished(ticket, targetCount: targetCount)
         return .finished(.failed)
       }
       // The broadcast contract is synchronous completion evidence for every
@@ -351,7 +366,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
     if initiatingTarget {
       guard localInvalidate(ticket) else {
-        abandonUnpublished(ticket)
+        cancelUnpublished(ticket, targetCount: targetCount)
         return .finished(.failed)
       }
       // The mailbox was already published, so this acknowledgment cannot be
@@ -364,7 +379,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
         let cpu = targetScratch[position]
         guard cpu != initiatingCpu else { continue }
         guard sendIpi(cpu, ticket) else {
-          abandonUnpublished(ticket)
+          cancelUnpublished(ticket, targetCount: targetCount)
           return .finished(.failed)
         }
       }

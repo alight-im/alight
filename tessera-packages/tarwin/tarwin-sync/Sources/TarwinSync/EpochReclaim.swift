@@ -66,12 +66,15 @@ public enum EpochReclaimLagReport: Equatable, Sendable {
 /// and the writer sees it. Nothing is ever freed early, and nothing is
 /// allocated.
 ///
-/// The gate is a plain spinlock held for constant work in `retire` and for at
-/// most `limit` link reads in `advance`. A composition whose retirement or
+/// The gate is a plain spinlock held for constant work in `retire` or one
+/// prelinked `retireBatch` splice and for at most `limit` link reads in
+/// `advance`. Batch linking itself happens before the gate while the nodes are
+/// still private to their owner. A composition whose retirement or
 /// advancement can run both in interrupt context and below it uses
-/// `retireInterrupts` or `advanceInterrupts`: masking only around the outer
-/// call is easy to miss, and entering the gate unmasked lets an interrupt on
-/// the same CPU spin on a lock its interrupted victim already holds.
+/// `retireInterrupts`, `retireBatchInterrupts` or `advanceInterrupts`:
+/// masking only around the outer call is easy to miss, and entering the gate
+/// unmasked lets an interrupt on the same CPU spin on a lock its interrupted
+/// victim already holds.
 @safe
 public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
   /// Readers enter this domain (`domain.withRead(slot:)`, with their CPU's
@@ -157,6 +160,77 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     unsafe node.pointee.next = nil
     let ticket = gate.lockInterrupts(mask: mask)
     unsafe enqueueRetired(node)
+    gate.unlockInterrupts(ticket, restore: restore)
+  }
+
+  // Link a privately owned batch outside the gate. The caller's staging
+  // buffer is read-only evidence; ownership transfers node by node, in buffer
+  // order, when the batch is appended. Every element must be distinct and
+  // exclusively transferrable, just as with repeated `retire` calls.
+  // Invariant: every node named by `nodes` is valid and untouched by its old
+  // owner during this call; the links written here are private until the
+  // caller appends the batch under the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func linkRetiredBatch(
+    _ nodes: UnsafeBufferPointer<UnsafeMutablePointer<EpochRetired>>
+  ) -> (first: UnsafeMutablePointer<EpochRetired>, last: UnsafeMutablePointer<EpochRetired>, count: UInt64)? {
+    guard let first = unsafe nodes.first, let last = unsafe nodes.last else { return nil }
+    for index in nodes.indices {
+      let node = unsafe nodes[index]
+      unsafe node.pointee.next = index + 1 == nodes.count ? nil : nodes[index + 1]
+    }
+    return unsafe (first, last, UInt64(nodes.count))
+  }
+
+  // Caller holds the gate. Append a batch already linked in retirement order.
+  // The gate edge is constant-time because the order and terminal nil link
+  // were prepared while the nodes were still private to the caller.
+  // Invariant: as `enqueueRetired`, for every node in the batch.
+  @_semantics("tarwin.context.any")
+  private borrowing func enqueueRetiredBatch(
+    first: UnsafeMutablePointer<EpochRetired>,
+    last: UnsafeMutablePointer<EpochRetired>,
+    count: UInt64
+  ) {
+    if let tail = unsafe pendingTail.load(ordering: .relaxed) {
+      unsafe tail.pointee.next = first
+    } else {
+      unsafe pendingHead.store(first, ordering: .relaxed)
+    }
+    unsafe pendingTail.store(last, ordering: .relaxed)
+    pendingCount.wrappingAdd(count, ordering: .relaxed)
+    outstanding.wrappingAdd(count, ordering: .relaxed)
+  }
+
+  /// Queue a batch of already unreachable nodes in buffer order. The batch
+  /// is linked while private to the caller and appended with one gate
+  /// acquisition, so a replacement of a table or tree does not pay one gate
+  /// round trip per node. `nodes` is only staging evidence for the call; use
+  /// fixed caller storage for it in kernel compositions. Its elements must be
+  /// distinct. An empty batch is a no-op.
+  // Invariant: as `retire`, for every distinct element of `nodes`.
+  @_semantics("tarwin.context.any")
+  public borrowing func retireBatch(
+    _ nodes: UnsafeBufferPointer<UnsafeMutablePointer<EpochRetired>>
+  ) {
+    guard let batch = unsafe linkRetiredBatch(nodes) else { return }
+    gate.lock()
+    unsafe enqueueRetiredBatch(first: batch.first, last: batch.last, count: batch.count)
+    gate.unlock()
+  }
+
+  /// Interrupt-safe batch retirement. The caller's mask is taken once around
+  /// the constant-time append, after batch linking has completed and before
+  /// the gate; the exact token is restored immediately after gate release.
+  // Invariant: as `retireBatch`.
+  @_semantics("tarwin.context.any")
+  public borrowing func retireBatchInterrupts(
+    _ nodes: UnsafeBufferPointer<UnsafeMutablePointer<EpochRetired>>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) {
+    guard let batch = unsafe linkRetiredBatch(nodes) else { return }
+    let ticket = gate.lockInterrupts(mask: mask)
+    unsafe enqueueRetiredBatch(first: batch.first, last: batch.last, count: batch.count)
     gate.unlockInterrupts(ticket, restore: restore)
   }
 

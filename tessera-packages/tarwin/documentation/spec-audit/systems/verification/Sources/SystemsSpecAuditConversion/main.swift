@@ -3,7 +3,7 @@ import SystemsSpecAuditVerificationCore
 
 func printUsage() {
   print("usage: convert-systems-spec-audit [--repo <repository-root>] [--check|--write]")
-  print("Checks or regenerates the §19–§35 systems specification-audit DocKit pages.")
+  print("Checks or regenerates the §19–§35 systems specification-audit DocKit pages and shard index.")
   print("The default mode is --check.")
 }
 

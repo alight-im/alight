@@ -63,6 +63,47 @@ public struct KernelRingPositions: Equatable, Sendable {
   }
 }
 
+/// Why a fixed-ring batch stopped consuming input or filling output.
+public enum KernelRingBatchStop: Equatable, Sendable {
+  /// Every caller-supplied position was used. For a dequeue batch this means
+  /// the output capacity was filled, not that the ring became empty.
+  case complete
+  /// Input words remain because every fixed slot was live at the batch's
+  /// admission sample.
+  case full
+  /// Output positions remain because no published value existed at the
+  /// batch's admission sample or the published prefix was exhausted.
+  case empty
+}
+
+/// Exact accounting for one single-producer publication batch.
+public struct KernelRingEnqueueBatchReport: Equatable, Sendable {
+  /// Input prefix length published by the batch. Positions at and after this
+  /// index remain the caller's unpublished words in original order.
+  public let accepted: Int
+  public let stop: KernelRingBatchStop
+
+  @_semantics("tarwin.context.any")
+  public init(accepted: Int, stop: KernelRingBatchStop) {
+    self.accepted = accepted
+    self.stop = stop
+  }
+}
+
+/// Exact accounting for one single-consumer drainage batch.
+public struct KernelRingDequeueBatchReport: Equatable, Sendable {
+  /// Output prefix length filled by the batch. Values occupy positions
+  /// `0..<dequeued` in ring FIFO order; later positions were not written.
+  public let dequeued: Int
+  public let stop: KernelRingBatchStop
+
+  @_semantics("tarwin.context.any")
+  public init(dequeued: Int, stop: KernelRingBatchStop) {
+    self.dequeued = dequeued
+    self.stop = stop
+  }
+}
+
 /// Bounded single-producer/single-consumer word ring in caller-pinned storage.
 ///
 /// This is the specialized ring for exactly one publication context and
@@ -149,6 +190,71 @@ public struct KernelSpscWordRing: ~Copyable, Sendable {
     let value = values[Int(consumer & mask)]
     consumerPosition.store(consumer &+ 1, ordering: .releasing)
     return .value(value)
+  }
+
+  /// Publish a caller-selected input prefix as one producer-side batch. The
+  /// singular producer computes free capacity once, copies exactly the words
+  /// that fit and publishes the whole prefix with one release-position edge.
+  /// A consumer can never observe a middle of the batch before its final
+  /// position publication. `.full` means the admission sample had no free
+  /// slot; a partial report means positions from `accepted` onward remain
+  /// unpublished caller input even if the consumer concurrently frees space
+  /// after the admission sample. The input storage must be initialized and
+  /// pinned for the call and must not alias the ring's value storage.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueBatch(
+    _ input: UnsafeBufferPointer<UInt64>
+  ) -> KernelRingEnqueueBatchReport {
+    guard input.count != 0 else {
+      return KernelRingEnqueueBatchReport(accepted: 0, stop: .complete)
+    }
+    let producer = producerPosition.load(ordering: .relaxed)
+    let consumer = consumerPosition.load(ordering: .acquiring)
+    let outstanding = producer &- consumer
+    let used = outstanding > UInt64(values.count) ? UInt64(values.count) : outstanding
+    let available = UInt64(values.count) - used
+    let accepted = min(input.count, Int(available))
+    for offset in 0..<accepted {
+      values[Int((producer &+ UInt64(offset)) & mask)] = unsafe input[offset]
+    }
+    if accepted != 0 {
+      producerPosition.store(producer &+ UInt64(accepted), ordering: .releasing)
+    }
+    return KernelRingEnqueueBatchReport(
+      accepted: accepted,
+      stop: accepted == input.count ? .complete : .full)
+  }
+
+  /// Drain a caller-selected output prefix as one consumer-side batch. The
+  /// singular consumer copies every value visible at its admission sample
+  /// before publishing all their slots free with one release-position edge.
+  /// A producer cannot overwrite any copied value before that publication.
+  /// Values concurrently published after the sample are not skipped: they
+  /// remain for a later operation, while `.empty` means no value was visible
+  /// at the sample edge. The output storage must be initialized or assignable
+  /// raw memory pinned for the call and must not alias the ring's value
+  /// storage.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeueBatch(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> KernelRingDequeueBatchReport {
+    guard output.count != 0 else {
+      return KernelRingDequeueBatchReport(dequeued: 0, stop: .complete)
+    }
+    let consumer = consumerPosition.load(ordering: .relaxed)
+    let producer = producerPosition.load(ordering: .acquiring)
+    let visible64 = producer &- consumer
+    let visible = visible64 > UInt64(values.count) ? values.count : Int(visible64)
+    let dequeued = min(output.count, visible)
+    for offset in 0..<dequeued {
+      unsafe output[offset] = values[Int((consumer &+ UInt64(offset)) & mask)]
+    }
+    if dequeued != 0 {
+      consumerPosition.store(consumer &+ UInt64(dequeued), ordering: .releasing)
+    }
+    return KernelRingDequeueBatchReport(
+      dequeued: dequeued,
+      stop: dequeued == output.count ? .complete : .empty)
   }
 
   /// Independently loaded producer and consumer positions for diagnostics.
@@ -282,6 +388,55 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
       position &+ UInt64(cells.count), ordering: .releasing)
     consumerPosition.store(position &+ 1, ordering: .relaxed)
     return .value(value)
+  }
+
+  /// Drain a caller-selected output prefix as one consumer-side batch.
+  ///
+  /// The singular consumer walks the contiguously published generation prefix
+  /// from its own position, copies each payload before releasing that cell's
+  /// free sequence and advances the consumer position once for the whole
+  /// batch. The walk stops at the first cell whose exact occupied generation
+  /// is not yet published: a producer that has claimed but not yet published
+  /// the next position ends the batch exactly as a genuinely empty ring does,
+  /// and the batch never skips or advances beyond that pending generation.
+  /// `.complete` means the output capacity was filled, not that the ring was
+  /// drained; `.empty` means the contiguous published prefix was shorter than
+  /// the output, including the zero-length case at an empty or
+  /// publication-pending edge. The output storage must be initialized or
+  /// assignable memory pinned for the call and must not alias the ring's
+  /// cells.
+  ///
+  /// No producer batch exists for this ring. Positions are claimed one at a
+  /// time because a lock-free producer cannot validate the free generation of
+  /// several cells before claiming them, so multi-position contiguity is not
+  /// a lock-free property this ring can offer. Consumer batching is sound
+  /// precisely because the consumer position has one writer and consumption
+  /// is ordered after publication rather than before it.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeueBatch(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> KernelRingDequeueBatchReport {
+    guard output.count != 0 else {
+      return KernelRingDequeueBatchReport(dequeued: 0, stop: .complete)
+    }
+    var position = consumerPosition.load(ordering: .relaxed)
+    var dequeued = 0
+    while dequeued < output.count {
+      let index = Int(position & mask)
+      let sequence = cells[index].sequence.load(ordering: .acquiring)
+      guard sequence == position &+ 1 else { break }
+      unsafe output[dequeued] = cells[index].value
+      cells[index].sequence.store(
+        position &+ UInt64(cells.count), ordering: .releasing)
+      position &+= 1
+      dequeued += 1
+    }
+    if dequeued != 0 {
+      consumerPosition.store(position, ordering: .relaxed)
+    }
+    return KernelRingDequeueBatchReport(
+      dequeued: dequeued,
+      stop: dequeued == output.count ? .complete : .empty)
   }
 
   /// Independently loaded producer and consumer positions for diagnostics.

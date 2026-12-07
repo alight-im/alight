@@ -79,7 +79,10 @@ public typealias MutexParavirtualYield = (UInt64) -> Void
 /// Snapshot of the sole mutex owner's base and inherited scheduling state.
 /// Cancellation or timeout of a waiter can lower the inheritance maximum;
 /// the scheduler uses this exact post-mutation state to restore or replace
-/// the donation without sampling later unrelated lock state.
+/// the donation without sampling later unrelated lock state. The same record
+/// is returned by `KernelMutex.ownerState` when a scheduler or diagnostic
+/// boundary needs one internally consistent owner sample rather than separate
+/// base and inheritance observations.
 public struct MutexOwnerState: Equatable, Sendable {
   public let thread: UInt64
   public let context: UInt64
@@ -119,10 +122,26 @@ public enum MutexTryAcquireResult: Equatable, Sendable {
 }
 
 public struct MutexHandoff: Equatable, Sendable {
+  /// Exactly-once admission whose ownership transfer this wake completes.
+  /// The scheduler matches this ticket before answering `.woken`; a timeout
+  /// generation can therefore never consume the handoff of a successor wait.
+  public let ticket: MutexTicket
   public let thread: UInt64
   public let context: UInt64
   public let inheritedContext: UInt64
   public let inheritedPrecedence: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(
+    ticket: MutexTicket, thread: UInt64, context: UInt64,
+    inheritedContext: UInt64, inheritedPrecedence: UInt32
+  ) {
+    self.ticket = ticket
+    self.thread = thread
+    self.context = context
+    self.inheritedContext = inheritedContext
+    self.inheritedPrecedence = inheritedPrecedence
+  }
 }
 
 public enum MutexUnlockResult: Equatable {
@@ -343,9 +362,9 @@ public struct KernelMutex: ~Copyable {
   /// Try to acquire without adaptive spinning or queueing. Success publishes
   /// the caller as owner exactly as `lock`'s immediate acquisition does;
   /// contention leaves every waiter and the owner word untouched. In a debug
-  /// lock-order image a successful try is recorded as held but records no
-  /// order edge, because an acquisition that never waits cannot close a
-  /// cycle (SY-024). `thread` and `context` follow `lock`'s validation.
+  /// lock-order image a successful try is validated and recorded as held
+  /// nesting order before its critical section; a failed try records nothing.
+  /// `thread` and `context` follow `lock`'s validation.
   @_semantics("tarwin.context.any")
   public borrowing func tryLock(
     thread: UInt64, context: UInt64, precedence: UInt32
@@ -378,10 +397,17 @@ public struct KernelMutex: ~Copyable {
     return result
   }
 
+  /// Bounded architectural spinning. `pause` is the caller's exact
+  /// non-sleeping relaxation hint (for example the architecture pause
+  /// instruction); it runs only while ownership still exists and spin budget
+  /// remains, never on immediate acquisition and never as a hidden scheduler
+  /// yield. The owner word is sampled again after every hint, so a release
+  /// during the hint terminates the adaptive phase at the next iteration.
   @_semantics("tarwin.context.any")
-  private borrowing func adaptiveSpinArchitectural(ownerRunning: Bool) {
+  private borrowing func adaptiveSpinArchitectural(ownerRunning: Bool, pause: () -> Void) {
     var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
     while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
+      pause()
       spins -= 1
     }
   }
@@ -407,7 +433,8 @@ public struct KernelMutex: ~Copyable {
     ownerRunning: Bool,
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield,
-    yieldAvailable: Bool
+    yieldAvailable: Bool,
+    pause: () -> Void
   ) {
     var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
     var yieldUsed = false
@@ -423,17 +450,19 @@ public struct KernelMutex: ~Copyable {
           continue
         }
       }
+      pause()
       spins -= 1
     }
   }
 
   @_semantics("tarwin.context.any")
   public borrowing func lock(
-    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {}
   ) -> MutexAcquireResult {
     let admission = admissionOrder(thread: thread, context: context)
     guard admission.valid else { return .invalid }
-    adaptiveSpinArchitectural(ownerRunning: ownerRunning)
+    adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext)
@@ -446,13 +475,14 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func lockParavirtual(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {},
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> MutexAcquireResult {
     let admission = admissionOrder(thread: thread, context: context)
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
-      yieldToOwner: { _ in }, yieldAvailable: false)
+      yieldToOwner: { _ in }, yieldAvailable: false, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext)
@@ -464,6 +494,7 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func lockParavirtualYield(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {},
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield
   ) -> MutexAcquireResult {
@@ -471,7 +502,7 @@ public struct KernelMutex: ~Copyable {
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
-      yieldToOwner: yieldToOwner, yieldAvailable: true)
+      yieldToOwner: yieldToOwner, yieldAvailable: true, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext)
@@ -489,11 +520,12 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func lockInterrupts(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexAcquireResult {
     let admission = admissionOrder(thread: thread, context: context)
     guard admission.valid else { return .invalid }
-    adaptiveSpinArchitectural(ownerRunning: ownerRunning)
+    adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext, mask: mask, restore: restore)
@@ -504,6 +536,7 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func lockParavirtualInterrupts(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void,
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> MutexAcquireResult {
@@ -511,7 +544,7 @@ public struct KernelMutex: ~Copyable {
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
-      yieldToOwner: { _ in }, yieldAvailable: false)
+      yieldToOwner: { _ in }, yieldAvailable: false, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext, mask: mask, restore: restore)
@@ -523,6 +556,7 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func lockParavirtualYieldInterrupts(
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void,
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield
@@ -531,7 +565,7 @@ public struct KernelMutex: ~Copyable {
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
-      yieldToOwner: yieldToOwner, yieldAvailable: true)
+      yieldToOwner: yieldToOwner, yieldAvailable: true, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
       orderContext: admission.orderContext, mask: mask, restore: restore)
@@ -765,6 +799,7 @@ public struct KernelMutex: ~Copyable {
     ownerBasePrecedence.store(next.precedence, ordering: .releasing)
     recomputeInheritedLocked()
     let handoff = MutexHandoff(
+      ticket: MutexTicket(slot: slot, serial: next.serial),
       thread: next.thread, context: next.context,
       inheritedContext: inheritedContext.load(ordering: .acquiring),
       inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring))
@@ -801,6 +836,48 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func currentOwner() -> UInt64 {
     owner()
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func ownerStateCritical(thread: UInt64) -> MutexOwnerState? {
+    waitForPublication()
+    guard thread != 0, owner() == thread else { return nil }
+    return MutexOwnerState(
+      thread: thread,
+      context: ownerBaseContext.load(ordering: .acquiring),
+      basePrecedence: ownerBasePrecedence.load(ordering: .acquiring),
+      inheritedContext: inheritedContext.load(ordering: .acquiring),
+      inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring))
+  }
+
+  /// Snapshot the sole owner's base and inherited scheduling state. The
+  /// snapshot is the exact gate-serialized state after any ownership
+  /// publication edge completes; it can become stale immediately after the
+  /// gate is released, so callers use it as scheduler evidence rather than as
+  /// a substitute for ownership. Nil means `thread` is not the current owner.
+  @_semantics("tarwin.context.any")
+  public borrowing func ownerState(thread: UInt64) -> MutexOwnerState? {
+    gate.lock()
+    let state = ownerStateCritical(thread: thread)
+    gate.unlock()
+    return state
+  }
+
+  /// Interrupt-safe owner-state snapshot. Publication completion and all
+  /// mutable base/inheritance reads remain inside the caller's mask because a
+  /// concurrent interrupt-driven cancellation or handoff mutates the same
+  /// scheduling state.
+  @_semantics("tarwin.context.any")
+  public borrowing func ownerStateInterrupts(
+    thread: UInt64,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> MutexOwnerState? {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let state = ownerStateCritical(thread: thread)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return state
   }
 
   @_semantics("tarwin.context.any")

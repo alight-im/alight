@@ -182,6 +182,60 @@ final class RwLockPerformanceTests: XCTestCase {
     XCTAssertGreaterThan(publications, 0)
   }
 
+  /// Conversion admission and cancellation stay bounded even when the writer
+  /// inheritance heap and FIFO are populated. The repeatedly requeued
+  /// conversion preserves the converting thread's read ownership throughout;
+  /// this benchmark therefore measures the exact intrusive unlink/reinsert,
+  /// heap membership and owner publication work a timed-out scheduler retry
+  /// would perform at the fixed-table boundary.
+  func testUpgradeCancellationBenchmarkWithPopulatedWriterQueue() {
+    let readersCapacity = 2
+    let waitersCapacity = 16
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: readersCapacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: waitersCapacity)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock upgrade benchmark setup")
+    }
+    XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+    XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+    for offset in 0..<(waitersCapacity - 1) {
+      let thread = UInt64(10 + offset)
+      guard case .queued = lock.writeLock(
+        thread: thread, context: thread * 100, precedence: UInt32(6 + (offset & 3)))
+      else { return XCTFail("writer \(thread) did not queue") }
+    }
+
+    var failed = false
+    var publications = 0
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<1024 {
+          guard case .queued(let ticket) = lockPointer.pointee.upgradeRead(thread: 1),
+            lockPointer.pointee.cancel(
+              ticket, publishInheritance: { _ in publications &+= 1 })
+          else {
+            failed = true
+            break
+          }
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(publications, 0)
+  }
+
   /// Uncontended nonblocking reader and writer acquisition are the hot paths
   /// for callers that cannot sleep. They exercise the same fixed owner
   /// records as sleeping fast paths without allocating or scanning waiters.

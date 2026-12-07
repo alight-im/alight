@@ -670,6 +670,14 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     return wakeSnapshotLocked(ticket)
   }
 
+  /// Immutable number of fixed waiter slots supplied at initialization.
+  /// Compositions use this shape to size parallel per-slot evidence storage;
+  /// occupancy remains `queuedCount`'s separate live answer.
+  @_semantics("tarwin.context.any")
+  public borrowing func capacity() -> Int {
+    sleepers.count
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func queuedCount() -> Int {
     queuedTotal.load(ordering: .acquiring)

@@ -339,6 +339,82 @@ final class QueuedSpinLockTests: XCTestCase {
     XCTAssertEqual(restored, token)
   }
 
+  /// Caller-shaped waiting is an edge only behind an earlier owner. Immediate
+  /// acquisition and empty-tail release must not pay or observe a pause at
+  /// all; contention must keep FIFO ownership while the architecture hint is
+  /// active in the local-node wait.
+  func testShapedAcquisitionPauseRunsOnlyBehindEarlierOwner() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let immediatePauses = Atomic<Int>(0)
+    let immediate = try acquire(fixture.lock.lock(node: 0, pause: {
+      immediatePauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+    }))
+    XCTAssertEqual(immediatePauses.load(ordering: .sequentiallyConsistent), 0)
+
+    let waitingPauses = Atomic<Int>(0)
+    let entered = Atomic<Bool>(false)
+    let acquired = Atomic<Bool>(false)
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async {
+      defer { group.leave() }
+      guard case .acquired(let ticket) = fixture.lock.lock(node: 1, pause: {
+        waitingPauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      }) else {
+        XCTFail("shaped contended acquisition failed")
+        return
+      }
+      entered.store(true, ordering: .sequentiallyConsistent)
+      acquired.store(true, ordering: .sequentiallyConsistent)
+      XCTAssertEqual(fixture.lock.unlock(ticket), .released)
+    }
+
+    let deadline = Date().addingTimeInterval(2)
+    while waitingPauses.load(ordering: .sequentiallyConsistent) == 0, Date() < deadline {}
+    XCTAssertGreaterThan(waitingPauses.load(ordering: .sequentiallyConsistent), 0)
+    XCTAssertFalse(entered.load(ordering: .sequentiallyConsistent))
+    XCTAssertEqual(fixture.lock.unlock(immediate), .released)
+    XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+    XCTAssertTrue(acquired.load(ordering: .sequentiallyConsistent))
+  }
+
+  /// The release pause is scoped to the successor-link window. Retiring an
+  /// unlinked tail is the hot empty-release edge and must never invoke it,
+  /// while the interrupt-carrying shaped forms still preserve exact mask and
+  /// restore ownership ordering.
+  func testShapedReleaseAndInterruptFormsPreserveEmptyEdgeAndTokens() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    let releasePauses = Atomic<Int>(0)
+    let token = UInt64(0xC3)
+    var events: [String] = []
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    guard case .acquired(let interruptTicket) = fixture.lock.lockInterrupts(
+      node: 0,
+      mask: {
+        events.append("mask")
+        return token
+      },
+      pause: {
+        releasePauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      },
+      restore: restore
+    ) else {
+      return XCTFail("uncontended shaped interrupt acquisition failed")
+    }
+    XCTAssertEqual(
+      fixture.lock.unlockInterrupts(
+        interruptTicket,
+        pause: {
+          releasePauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        },
+        restore: restore),
+      .released)
+    XCTAssertEqual(events, ["mask", "restore:\(token)"])
+    XCTAssertEqual(releasePauses.load(ordering: .sequentiallyConsistent), 0)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
   /// The uncontended hot path is one tail exchange plus one tail retirement;
   /// it must not scan capacity or take another gate. This benchmark exists to
   /// catch a regression toward capacity-shaped or allocation-shaped work.

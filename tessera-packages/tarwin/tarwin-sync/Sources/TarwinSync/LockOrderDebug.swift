@@ -73,6 +73,19 @@ public struct LockClass: Equatable, Sendable {
   public static var workGroupState: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(13) }
   }
+
+  /// Outer accounting gate of a bounded blocking word queue. Its private edge
+  /// queues nest below it, so every operation enters classes in one order.
+  public static var blockingWordQueueState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(14) }
+  }
+
+  /// The execution-generation gate of a `KernelOnce`. It is distinct from a
+  /// generic wait queue because initialization, abandonment, queued executor
+  /// handoff and exact grant consumption all serialize inside that one edge.
+  public static var onceState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(15) }
+  }
 }
 
 /// The debug image's lock-order validation (Tarwin §15.1). An image compiled
@@ -82,8 +95,9 @@ public struct LockClass: Equatable, Sendable {
 /// calling context (a thread's slot, or a CPU's interrupt level; negative
 /// while there is none yet) and the function that writes the
 /// `TARWIN-P0004` panic record. A class taken in an order that closes a
-/// cycle stops the kernel before the lock is entered. Without the flag the
-/// locks carry no class and none of this is compiled into them.
+/// cycle stops the kernel before the acquisition's critical section is
+/// entered. Without the flag the locks carry no class and none of this is
+/// compiled into them.
 public enum LockOrderDebug {
   #if TARWIN_LOCK_ORDER
     private static let validator = Atomic<UInt>(0)
@@ -182,13 +196,37 @@ public enum LockOrderDebug {
       preconditionFailure()
     }
 
-    /// After a try-lock succeeded: the class is held, but a lock that is
-    /// never waited for cannot close a cycle, so no order is recorded.
+    /// After a try-lock succeeded, before its critical section: the class is
+    /// held and its nesting order is validated. The successful try did not
+    /// wait, so a violation still cannot already be a deadlock; panic before
+    /// the caller enters the forbidden critical section.
     // Invariant: `current` returned the installed, pinned validator.
     @_semantics("tarwin.context.any")
     static func hold(_ lockClass: UInt16) {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return }
-      guard unsafe validator.pointee.hold(context: context, class: Int(lockClass)) else {
+      switch unsafe validator.pointee.hold(context: context, class: Int(lockClass)) {
+      case .entered: return
+      case .cycle(let held, let acquiring):
+        // Invariant: The report word was stored by `install` from a function
+        // of this type before the validator word that made `hold` validate.
+        let report = unsafe unsafeBitCast(
+          report.load(ordering: .acquiring), to: (@convention(c) (Int, Int) -> Void).self)
+        report(held, acquiring)
+      case .depthExceeded, .invalid: break
+      }
+      preconditionFailure()
+    }
+
+    /// Hold one instance inside another instance of the same class where the
+    /// composition itself proves the instance order (`AddressQueue` requeue's
+    /// lower-index bucket first). No class edge exists to record for a class
+    /// inside itself, but the second instance still occupies held-stack depth
+    /// and constrains every acquisition below it through the outer class.
+    // Invariant: `current` returned the installed, pinned validator.
+    @_semantics("tarwin.context.any")
+    static func holdUnordered(_ lockClass: UInt16) {
+      guard lockClass != 0, let (validator, context) = unsafe current() else { return }
+      guard unsafe validator.pointee.holdUnordered(context: context, class: Int(lockClass)) else {
         preconditionFailure()
       }
     }

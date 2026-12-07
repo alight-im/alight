@@ -268,6 +268,109 @@ final class TranslationShootdownTests: XCTestCase {
     XCTAssertEqual(shootdown.completion(), .idle)
   }
 
+  /// A failed start returns no ticket to the caller, so leaving its target
+  /// mailboxes servable would make later CPUs do work for a generation the
+  /// memory owner was told never began. The unpublished reservation therefore
+  /// withdraws the exact ticket before admitting the repair generation.
+  func testFailedIpiStartWithdrawsUnpublishedTargetRequestsBeforeRetry() {
+    let fixture = ShootdownFixture(4)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [0, 1, 2]
+    var delivered: [(cpu: Int, ticket: UInt64)] = []
+    let failed = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { cpu, ticket in
+          delivered.append((cpu, ticket))
+          return cpu == 1
+        })
+    }
+    XCTAssertEqual(failed, .failed)
+    XCTAssertEqual(delivered.map(\.cpu), [1, 2])
+    guard let ticket = delivered.first?.ticket else { return XCTFail("no ticket") }
+    for cpu in [0, 1, 2] {
+      XCTAssertEqual(fixture.requested(cpu), ticket + 1)
+      var spuriousInvalidations = 0
+      XCTAssertEqual(
+        shootdown.serveTarget(on: cpu, invalidate: { _ in
+          spuriousInvalidations += 1
+          return true
+        }), .none)
+      XCTAssertEqual(spuriousInvalidations, 0)
+    }
+    XCTAssertEqual(shootdown.completion(), .idle)
+
+    let retry = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let retryTicket) = retry else {
+      XCTFail("retry \(retry)")
+      return
+    }
+    XCTAssertGreaterThan(retryTicket, ticket)
+    XCTAssertEqual(fixture.requested(2), retryTicket)
+    XCTAssertFalse(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertTrue(fixture.acknowledge(1, ticket: retryTicket))
+    XCTAssertTrue(fixture.acknowledge(2, ticket: retryTicket))
+    XCTAssertEqual(shootdown.completion(), .complete(retryTicket))
+  }
+
+  /// The broadcast failure edge is the same unpublished-start contract even
+  /// though no individual IPI was accepted: publication into target mailboxes
+  /// happened first and must be withdrawn exactly.
+  func testFailedBroadcastStartWithdrawsEveryUnpublishedTargetRequest() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [0, 2]
+    var broadcastTicket: UInt64?
+    let failed = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: true,
+        broadcastInvalidate: { ticket in
+          broadcastTicket = ticket
+          return false
+        },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    XCTAssertEqual(failed, .failed)
+    guard let ticket = broadcastTicket else { return XCTFail("broadcast not attempted") }
+    XCTAssertEqual(fixture.requested(0), ticket + 1)
+    XCTAssertEqual(fixture.requested(2), ticket + 1)
+    var spuriousInvalidations = 0
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        spuriousInvalidations += 1
+        return true
+      }), .none)
+    XCTAssertEqual(spuriousInvalidations, 0)
+    XCTAssertEqual(shootdown.completion(), .idle)
+  }
+
   func testExplicitTargetsAreCopiedAndCompletionFollowsThem() {
     let fixture = ShootdownFixture(6)
     defer { fixture.deallocate() }
@@ -732,22 +835,27 @@ final class TranslationShootdownTests: XCTestCase {
       return
     }
     let targets = [2]
-    let abandoned = targets.withUnsafeBufferPointer { targetBuffer in
+    let started = targets.withUnsafeBufferPointer { targetBuffer in
       unsafe shootdown.begin(
         initiatingCpu: 0,
         targets: targetBuffer,
         broadcastAvailable: false,
         broadcastInvalidate: { _ in true },
         localInvalidate: { _ in true },
-        sendIpi: { _, _ in false })
+        sendIpi: { _, _ in true })
     }
-    XCTAssertEqual(abandoned, .failed)
-    let abandonedTicket = fixture.requested(2)
-    XCTAssertEqual(abandonedTicket & 1, 1)
+    guard case .pending(let abandonedTicket) = started else {
+      XCTFail("start \(started)")
+      return
+    }
+    XCTAssertEqual(fixture.requested(2), abandonedTicket)
 
     var retry: TranslationShootdownStart?
     let outcome = shootdown.serveTarget(on: 2) { serviceTicket in
       guard serviceTicket == abandonedTicket else { return true }
+      XCTAssertEqual(
+        shootdown.abandon(),
+        .abandoned(ticket: abandonedTicket, unacknowledged: 1))
       retry = targets.withUnsafeBufferPointer { targetBuffer in
         unsafe shootdown.begin(
           initiatingCpu: 0,

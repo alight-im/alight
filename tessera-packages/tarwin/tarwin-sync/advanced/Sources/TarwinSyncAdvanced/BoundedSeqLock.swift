@@ -1,3 +1,4 @@
+import Builtin
 import Synchronization
 import TarwinSync
 
@@ -114,10 +115,20 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   /// writer-gate acquisition.
   @_semantics("tarwin.context.any")
   public borrowing func writeBegin() {
-    writerGate.lock()
+    writeBegin(pause: {})
+  }
+
+  /// Begin the serialized write with the caller's architecture relaxation
+  /// hint in a contended writer-gate wait. The hint never changes FIFO writer
+  /// order or the odd/even publication protocol, and it is not invoked when
+  /// the gate is immediately free.
+  @_semantics("tarwin.context.any")
+  public borrowing func writeBegin(pause: () -> Void) {
+    writerGate.lock(pause: pause)
     let value = sequence.load(ordering: .acquiring)
     assert(value & 1 == 0)
     sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
+    Builtin.fence_acqrel()
   }
 
   /// End the serialized write section. Publication of the even sequence is
@@ -134,7 +145,17 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
 
   @_semantics("tarwin.context.any")
   public borrowing func withWrite<R: ~Copyable>(_ body: () throws -> R) rethrows -> R {
-    writeBegin()
+    try withWrite(pause: {}, body)
+  }
+
+  /// Scoped write using the architecture relaxation hint only while writer
+  /// admission waits behind an earlier writer. The protected body itself is
+  /// unchanged and remains paired across throwing execution.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWrite<R: ~Copyable>(
+    pause: () -> Void, _ body: () throws -> R
+  ) rethrows -> R {
+    writeBegin(pause: pause)
     defer { writeEnd() }
     return try body()
   }
@@ -144,10 +165,21 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   /// and supplies the matching restore to `writeEndInterrupts`.
   @_semantics("tarwin.context.any")
   public borrowing func writeBeginInterrupts(mask: () -> UInt64) -> SpinInterruptTicket {
-    let ticket = writerGate.lockInterrupts(mask: mask)
+    writeBeginInterrupts(mask: mask, pause: {})
+  }
+
+  /// Interrupt-masking writer entry with the architecture relaxation hint in
+  /// the masked writer-gate wait. The hint must follow the same bounded
+  /// non-sleeping masked-context contract as `KernelSpinLock`.
+  @_semantics("tarwin.context.any")
+  public borrowing func writeBeginInterrupts(
+    mask: () -> UInt64, pause: () -> Void
+  ) -> SpinInterruptTicket {
+    let ticket = writerGate.lockInterrupts(mask: mask, pause: pause)
     let value = sequence.load(ordering: .acquiring)
     assert(value & 1 == 0)
     sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
+    Builtin.fence_acqrel()
     return ticket
   }
 
@@ -171,7 +203,11 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
 
   @_semantics("tarwin.context.any")
   public borrowing func readValidate(_ begin: UInt64) -> Bool {
-    begin & 1 == 0 && sequence.load(ordering: .acquiring) == begin
+    // Same validation edge as `KernelSeqLock.readValidate`: the payload
+    // copies must stay ahead of this load, which no load ordering alone can
+    // promise. The fence is the two-way edge.
+    Builtin.fence_seqcst()
+    return begin & 1 == 0 && sequence.load(ordering: .acquiring) == begin
   }
 
   /// The current raw sequence. This is diagnostic-only; synchronization uses
@@ -194,7 +230,17 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   /// spin on a lock its interrupted victim already holds.
   @_semantics("tarwin.context.any")
   public borrowing func withReaderExclusion<R: ~Copyable>(_ body: () -> R) -> R {
-    writerGate.lock()
+    withReaderExclusion(pause: {}, body)
+  }
+
+  /// Writer-excluding reader fallback with the architecture relaxation hint
+  /// in a contended gate wait. The hint never changes the fallback's writer
+  /// serialization or turns it into a fair sleeping lock.
+  @_semantics("tarwin.context.any")
+  public borrowing func withReaderExclusion<R: ~Copyable>(
+    pause: () -> Void, _ body: () -> R
+  ) -> R {
+    writerGate.lock(pause: pause)
     defer { writerGate.unlock() }
     return body()
   }
@@ -207,7 +253,18 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   public borrowing func withReaderExclusionInterrupts<R: ~Copyable>(
     mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () -> R
   ) -> R {
-    let ticket = writerGate.lockInterrupts(mask: mask)
+    withReaderExclusionInterrupts(mask: mask, pause: {}, restore: restore, body)
+  }
+
+  /// Interrupt-masking reader exclusion with the architecture relaxation hint
+  /// in the masked gate wait. The fast sequence path remains entirely outside
+  /// this operation and keeps its lock-free no-mask shape.
+  @_semantics("tarwin.context.any")
+  public borrowing func withReaderExclusionInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, pause: () -> Void, restore: (UInt64) -> Void,
+    _ body: () -> R
+  ) -> R {
+    let ticket = writerGate.lockInterrupts(mask: mask, pause: pause)
     defer { writerGate.unlockInterrupts(ticket, restore: restore) }
     return body()
   }
@@ -220,6 +277,17 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   public borrowing func read<Value: Sendable>(
     retryLimit: UInt32, copy body: () -> Value
   ) -> SeqLockRead<Value> {
+    read(retryLimit: retryLimit, gatePause: {}, copy: body)
+  }
+
+  /// Bounded read whose terminal writer-excluding fallback uses the caller's
+  /// architecture relaxation hint if the gate is contended. The hint is
+  /// independent of retry-loss backoff, never runs in the sequence fast path
+  /// and never changes the retry count or fallback ordering.
+  @_semantics("tarwin.context.any")
+  public borrowing func read<Value: Sendable>(
+    retryLimit: UInt32, gatePause: () -> Void, copy body: () -> Value
+  ) -> SeqLockRead<Value> {
     var retries: UInt32 = 0
     while retries < retryLimit {
       if let begin = readBegin() {
@@ -231,7 +299,7 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       retries &+= 1
     }
 
-    return withReaderExclusion {
+    return withReaderExclusion(pause: gatePause) {
       let begin = sequence.load(ordering: .acquiring)
       // The gate serializes every writer. writeEnd publishes even before it
       // releases the gate, so an odd sequence here would violate the writer
@@ -256,6 +324,21 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     mask: () -> UInt64, restore: (UInt64) -> Void,
     copy body: () -> Value
   ) -> SeqLockRead<Value> {
+    readInterrupts(
+      retryLimit: retryLimit, gatePause: {}, mask: mask, restore: restore,
+      copy: body)
+  }
+
+  /// Interrupt-safe bounded read whose terminal writer-excluding fallback
+  /// carries the architecture relaxation hint inside the exact mask lifetime.
+  /// Interrupt masking remains terminal-only; the sequence fast path neither
+  /// masks nor invokes the gate hint.
+  @_semantics("tarwin.context.any")
+  public borrowing func readInterrupts<Value: Sendable>(
+    retryLimit: UInt32, gatePause: () -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
     var retries: UInt32 = 0
     while retries < retryLimit {
       if let begin = readBegin() {
@@ -267,7 +350,9 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       retries &+= 1
     }
 
-    return withReaderExclusionInterrupts(mask: mask, restore: restore) {
+    return withReaderExclusionInterrupts(
+      mask: mask, pause: gatePause, restore: restore
+    ) {
       let begin = sequence.load(ordering: .acquiring)
       assert(begin & 1 == 0)
       let value = body()
@@ -288,6 +373,25 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     mask: () -> UInt64, restore: (UInt64) -> Void,
     copy body: () -> Value
   ) -> SeqLockRead<Value> {
+    readInterrupts(
+      retryLimit: retryLimit, backoff: maximumInvocations, pause: pause,
+      gatePause: {}, mask: mask, restore: restore, copy: body)
+  }
+
+  /// Interrupt-masked bounded read with separate shaping for its two distinct
+  /// waits: `pause` shapes losses of the lock-free sequence retry loop, while
+  /// `gatePause` shapes only the terminal writer-gate exclusion wait. Keeping
+  /// the ports separate prevents retry policy from becoming lock-admission
+  /// policy or vice versa.
+  @_semantics("tarwin.context.any")
+  public borrowing func readInterrupts<Value: Sendable>(
+    retryLimit: UInt32,
+    backoff maximumInvocations: UInt32,
+    pause: (UInt32) -> Void,
+    gatePause: () -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
     var retries: UInt32 = 0
     var backoff = SeqLockRetryBackoff(maximumInvocations: maximumInvocations)
     while retries < retryLimit {
@@ -301,7 +405,9 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       if retries < retryLimit { backoff.pause(pause) }
     }
 
-    return withReaderExclusionInterrupts(mask: mask, restore: restore) {
+    return withReaderExclusionInterrupts(
+      mask: mask, pause: gatePause, restore: restore
+    ) {
       let begin = sequence.load(ordering: .acquiring)
       assert(begin & 1 == 0)
       let value = body()
@@ -322,6 +428,23 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     pause: (UInt32) -> Void,
     copy body: () -> Value
   ) -> SeqLockRead<Value> {
+    read(
+      retryLimit: retryLimit, backoff: maximumInvocations, pause: pause,
+      gatePause: {}, copy: body)
+  }
+
+  /// Bounded read with separate shaping for sequence-loss backoff and the
+  /// terminal writer-gate fallback. `pause` is invoked only between lost
+  /// sequence attempts; `gatePause` is invoked only while admission to the
+  /// fallback gate waits behind a writer. Neither port runs on the fast path.
+  @_semantics("tarwin.context.any")
+  public borrowing func read<Value: Sendable>(
+    retryLimit: UInt32,
+    backoff maximumInvocations: UInt32,
+    pause: (UInt32) -> Void,
+    gatePause: () -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
     var retries: UInt32 = 0
     var backoff = SeqLockRetryBackoff(maximumInvocations: maximumInvocations)
     while retries < retryLimit {
@@ -335,7 +458,7 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       if retries < retryLimit { backoff.pause(pause) }
     }
 
-    return withReaderExclusion {
+    return withReaderExclusion(pause: gatePause) {
       let begin = sequence.load(ordering: .acquiring)
       assert(begin & 1 == 0)
       let value = body()

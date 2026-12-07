@@ -21,11 +21,15 @@ public enum LockOrderEntry: Equatable, Sendable {
 }
 
 /// Debug lock-order validation (Tarwin §15.1). Edges are outer lock class ->
-/// nested lock class. Acquisition is atomic with validation: a cycle is not
-/// recorded and the caller panics before entering the lock. Release is
-/// required in exact reverse nesting order, the safest interpretation left
-/// open by the spec. Taking a class that the context already holds is a cycle
-/// of length one and is refused like any other.
+/// nested lock class. Validation is atomic with use of the acquisition: a
+/// cycle is not recorded and the caller panics before entering the critical
+/// section. Releasing through
+/// `leave` may remove a class from wherever it is held because release order
+/// cannot itself deadlock; `exit` remains the strict innermost-release form
+/// for compositions that want that discipline. Taking a class that the
+/// context already holds is self-deadlock evidence and is refused like any
+/// other cycle. Successful try-lock `hold` entries record the same nesting
+/// edges, because every held class constrains later blocking acquisitions.
 ///
 /// A context is whatever can hold locks on its own: a thread, or a CPU's
 /// interrupt level. The code running in a context enters and exits for it, so
@@ -35,11 +39,11 @@ public enum LockOrderEntry: Equatable, Sendable {
 /// entry before the waiter can be made runnable again.
 ///
 /// An acquisition whose order is already recorded reads one matrix cell and
-/// touches the context's own stack; it takes no lock and its cost does not
-/// depend on how many classes or contexts exist. Only the first time a pair
-/// of classes nests does the validator take its gate and search the graph, and
-/// there are at most `classCount * classCount` such first times in the life
-/// of an image.
+/// writes the context's private stack; it takes no lock and its cost does not
+/// depend on how many classes, contexts or unrelated recorded edges exist.
+/// Only the first time a pair of classes nests does the validator take its
+/// gate and search the graph, and there are at most `classCount * classCount`
+/// such first times in the life of an image.
 public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   private let gate = KernelSpinLock()
   private let edges: PinnedSlab<LockOrderEdge>
@@ -163,11 +167,25 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   }
 
   /// The context holds `lockClass` without having waited for it (a try-lock
-  /// that succeeded): it becomes the innermost held class, so what is taken
-  /// inside it is ordered after it, but no order is recorded for it. False
-  /// when the context or class is out of range or the stack is full.
+  /// that succeeded). Success is still real nesting order: it is validated
+  /// and recorded exactly like `enter`, because every held class constrains
+  /// later blocking acquisitions even though the successful try itself did
+  /// not wait. The caller performs this after the atomic try succeeds and
+  /// before entering the critical section, so a violation cannot already be
+  /// a deadlock.
   @_semantics("tarwin.context.any")
-  public borrowing func hold(context: Int, class lockClass: Int) -> Bool {
+  public borrowing func hold(context: Int, class lockClass: Int) -> LockOrderEntry {
+    enter(context: context, class: lockClass)
+  }
+
+  /// Hold a class inside another instance of the same class when the
+  /// composition proves instance order outside the class matrix. This is
+  /// module-internal because it intentionally records no edge; public lock
+  /// try acquisition must use `hold` so successful ownership participates in
+  /// order validation. False when the context or class is out of range or the
+  /// stack is full.
+  @_semantics("tarwin.context.any")
+  borrowing func holdUnordered(context: Int, class lockClass: Int) -> Bool {
     guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
       return false
     }

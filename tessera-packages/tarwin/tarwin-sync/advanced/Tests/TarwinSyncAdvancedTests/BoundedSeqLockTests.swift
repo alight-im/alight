@@ -216,6 +216,80 @@ final class BoundedSeqLockTests: XCTestCase {
     XCTAssertEqual(read.retries, 0)
   }
 
+  /// Writer and reader-fallback gates share the same shaped waiting edge:
+  /// immediate ownership never pays the hint, a waiter behind an owner does,
+  /// and the gate still serializes the fallback copy against publication.
+  func testShapedWriterAndReaderExclusionPauseOnlyBehindOwner() {
+    let shared = SharedPair()
+    let immediatePauses = Atomic<Int>(0)
+    shared.lock.writeBegin(pause: {
+      immediatePauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+    })
+    XCTAssertEqual(immediatePauses.load(ordering: .sequentiallyConsistent), 0)
+
+    let waitingPauses = Atomic<Int>(0)
+    let copied = Atomic<Bool>(false)
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async {
+      defer { group.leave() }
+      let read = shared.lock.read(
+        retryLimit: 0,
+        gatePause: {
+          waitingPauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        },
+        copy: {
+          shared.first.load(ordering: .acquiring)
+        })
+      XCTAssertEqual(read.value, 0)
+      XCTAssertEqual(read.path, .locked)
+      copied.store(true, ordering: .sequentiallyConsistent)
+    }
+
+    let deadline = Date().addingTimeInterval(2)
+    while waitingPauses.load(ordering: .sequentiallyConsistent) == 0, Date() < deadline {}
+    XCTAssertGreaterThan(waitingPauses.load(ordering: .sequentiallyConsistent), 0)
+    XCTAssertFalse(copied.load(ordering: .sequentiallyConsistent))
+    shared.lock.writeEnd()
+    XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+    XCTAssertTrue(copied.load(ordering: .sequentiallyConsistent))
+  }
+
+  /// The shaped interrupt forms preserve exact token pairing while immediate
+  /// acquisition still never invokes the architecture hint.
+  func testShapedInterruptFormsPairExactTokenAndDoNotPauseImmediately() {
+    let lock = KernelBoundedSeqLock()
+    let pauses = Atomic<Int>(0)
+    var events: [String] = []
+    let ticket = lock.writeBeginInterrupts(
+      mask: {
+        events.append("mask")
+        return 121
+      },
+      pause: {
+        pauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      })
+    lock.writeEndInterrupts(ticket) { events.append("restore:\($0)") }
+    XCTAssertEqual(events, ["mask", "restore:121"])
+    XCTAssertEqual(pauses.load(ordering: .sequentiallyConsistent), 0)
+    XCTAssertEqual(lock.rawSequence(), 2)
+
+    var readerEvents: [String] = []
+    let value = lock.withReaderExclusionInterrupts(
+      mask: {
+        readerEvents.append("mask")
+        return 122
+      },
+      pause: {
+        pauses.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      },
+      restore: { readerEvents.append("restore:\($0)") }
+    ) { 8 }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(readerEvents, ["mask", "restore:122"])
+    XCTAssertEqual(pauses.load(ordering: .sequentiallyConsistent), 0)
+  }
+
   /// The uncontended fast read must stay a sequence read even as the retry
   /// bound varies; fallback is an exception after writer losses.
   func testUncontendedReadBenchmark() {

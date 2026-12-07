@@ -36,6 +36,10 @@ enum QueuedSpinLocks {
         """#)
 
         DocText(#"""
+        Both bounded waiting windows can carry the architecture composition's relaxation hint. Acquisition invokes the hint only after linking behind an earlier owner; immediate empty-tail acquisition does not pay a pause instruction or a closure-shaped policy hook. Release invokes it only while waiting for that already committed successor's link publication; empty-tail retirement and an already visible successor do not. The shaped interrupt forms execute the hint with interrupts masked, so the contract is deliberately narrow: a bounded non-sleeping machine hint such as `pause`, `yield` or the exact no-op on an architecture without one, never scheduler blocking and never code that can enter another lock. Hinting changes energy and cache pressure, not FIFO order, ownership identity or interrupt tokens.
+        """#)
+
+        DocText(#"""
         This is still a spinlock. FIFO order does not mean a stopped CPU makes progress, and the primitive does not inherit priority, sleep or donate a scheduling context. If a missing owner is a thread dependency, the correct primitive is `KernelMutex` or another sleeping primitive. The MCS lock belongs below that layer: short sections where blocking machinery would cost more than the protected work and where interrupt discipline is already explicit.
         """#)
 
@@ -62,7 +66,7 @@ enum QueuedSpinLocks {
         DocText("Validation evidence").docHeading(1).tocID("validation")
 
         DocText(#"""
-        The host tests prove the behavioral contract rather than implementation constants: invalid indexes are refused, overlapping node use is non-destructive evidence that records no lock-order edge, failed try acquisition retires its node completely, stale tickets cannot release reused nodes, racing copies of one ticket have exactly one release winner, deterministic queue formation hands ownership in exact FIFO order, interrupt tokens survive only successful admission and are restored on failure, and concurrent workers never overlap critical sections at fixed-node scale. Benchmarks cover uncontended turnover and contended turnover so the hot path remains constant-time rather than scanning the node population.
+        The host tests prove the behavioral contract rather than implementation constants: invalid indexes are refused, overlapping node use is non-destructive evidence that records no lock-order edge, failed try acquisition retires its node completely, stale tickets cannot release reused nodes, racing copies of one ticket have exactly one release winner, deterministic queue formation hands ownership in exact FIFO order, acquisition pauses run only behind an earlier owner while empty-edge release never invokes its successor-link hint, interrupt tokens survive only successful admission and are restored on failure, and concurrent workers never overlap critical sections at fixed-node scale. Benchmarks cover uncontended turnover and contended turnover so the hot path remains constant-time rather than scanning the node population.
         """#)
 
         DocText(#"""

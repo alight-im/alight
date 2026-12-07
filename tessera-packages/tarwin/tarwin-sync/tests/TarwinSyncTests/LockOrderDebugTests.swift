@@ -215,9 +215,10 @@ final class LockOrderDebugTests: XCTestCase {
     }
   }
 
-  /// A successful MCS try acquisition is a held-class event rather than a
-  /// false waiting edge, matching the ticket spinlock's SY-024 behavior.
-  func testAClassedMcsTryLockIsHeldButNotOrdered() throws {
+  /// A successful MCS try acquisition is a held-class event and records the
+  /// same nesting edge as a waited acquisition, because later blocking
+  /// acquisitions are constrained by every held class.
+  func testAClassedMcsTryLockIsHeldAndOrdered() throws {
     try XCTSkipUnless(LockOrderDebug.compiled)
     let installed = Installed()
     withClassedMcsLock(LockClass(54)) { outer in
@@ -229,7 +230,7 @@ final class LockOrderDebugTests: XCTestCase {
           return XCTFail("inner MCS try acquisition failed")
         }
         XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
-        XCTAssertFalse(installed.validator.pointee.hasEdge(outer: 54, nested: 55))
+        XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 54, nested: 55))
         XCTAssertEqual(inner.unlock(innerTicket), .released)
         XCTAssertEqual(outer.unlock(outerTicket), .released)
         XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
@@ -237,24 +238,23 @@ final class LockOrderDebugTests: XCTestCase {
     }
   }
 
-  /// A try-lock never waits, so succeeding out of order is no violation; what
-  /// is then waited for inside it is ordered after it.
-  func testATryLockIsHeldButNotOrdered() throws {
+  /// A successful try-lock is held and ordered before its critical section.
+  /// A failed try consumes no held-stack entry or order edge.
+  func testATryLockIsHeldAndOrdered() throws {
     try XCTSkipUnless(LockOrderDebug.compiled)
     let installed = Installed()
     let first = KernelSpinLock(class: LockClass(30))
     let second = KernelSpinLock(class: LockClass(31))
     let third = KernelSpinLock(class: LockClass(32))
-    first.withLock { second.withLock {} }
-    second.lock()
-    XCTAssertTrue(first.tryLock())
-    XCTAssertFalse(first.tryLock())
+    first.lock()
+    XCTAssertTrue(second.tryLock())
+    XCTAssertFalse(second.tryLock())
     XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
-    XCTAssertFalse(installed.validator.pointee.hasEdge(outer: 31, nested: 30))
+    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 30, nested: 31))
     third.withLock {}
-    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 30, nested: 32))
-    first.unlock()
+    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 31, nested: 32))
     second.unlock()
+    first.unlock()
     XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
   }
 
@@ -404,6 +404,41 @@ final class LockOrderDebugTests: XCTestCase {
       XCTAssertEqual(lock.unlockWrite(thread: 2), .unlocked)
       XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
       becomeContext(0)
+    }
+  }
+
+  /// Read-to-write conversion is continuous ownership in the order validator:
+  /// queueing it must not add a second held class, cancellation must not
+  /// release the read ownership that remains, and the winning conversion must
+  /// already be represented by the original read acquisition in the converting
+  /// context. The peer's independent read ownership still enters and leaves in
+  /// its own context.
+  func testSleepingRwLockUpgradeIsContinuousOrderOwnership() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedRwLock(LockClass(45)) { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 1), .acquired)
+      becomeContext(1)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 1), .acquired)
+      becomeContext(0)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 1)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 1)
+
+      guard case .queued(let first) = lock.upgradeRead(thread: 1)
+      else { return XCTFail("first conversion did not queue") }
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 1)
+      XCTAssertTrue(lock.cancel(first))
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 1)
+
+      guard case .queued = lock.upgradeRead(thread: 1)
+      else { return XCTFail("second conversion did not queue") }
+      becomeContext(1)
+      XCTAssertEqual(lock.unlockRead(thread: 2), .handedOff)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 1)
+      becomeContext(0)
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
     }
   }
 

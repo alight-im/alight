@@ -353,4 +353,167 @@ final class LatchTests: XCTestCase {
       fixture.latch.snapshot(),
       KernelLatchSnapshot(count: 1, remaining: 0, queued: 0))
   }
+
+  /// A batch is atomic prefix consumption, not a convenience loop that can
+  /// stop halfway or open repeatedly. Events beyond the open edge are exact
+  /// extras, and the already committed FIFO release batch is published once.
+  func testCountDownBatchConsumesExactPrefixAndOpensOnce() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 5))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 100 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+
+    XCTAssertEqual(
+      fixture.latch.countDownBatch(count: 3),
+      .counted(consumed: 3, remaining: 2))
+    var wakes: [WaitWake] = []
+    XCTAssertEqual(
+      fixture.latch.countDownBatch(count: 4, release: { wakes.append($0) }),
+      .opened(consumed: 2, releases: 2))
+    XCTAssertEqual(wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(fixture.latch.countDownBatch(count: 7), .alreadyOpen)
+    XCTAssertEqual(fixture.latch.countDownBatch(count: 0), .invalid)
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 5, remaining: 0, queued: 0))
+    XCTAssertEqual(fixture.latch.wait(thread: 3, context: 103), .open)
+  }
+
+  /// Mixed single and batch countdowns behave exactly as an independent
+  /// prefix-consumption reference model over the same operation sequence.
+  /// The comparison is behavioral: remaining count, open edge, release count
+  /// and post-open rejection all agree rather than merely matching a constant.
+  func testCountDownBatchParityWithIndependentSingleEventModel() throws {
+    let initial: UInt64 = 113
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 3, count: initial))
+    for thread in UInt64(1)...UInt64(3) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 200 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var modelRemaining = initial
+    var modelOpen = false
+    var modelReleases: UInt32 = 0
+    var actualReleases: UInt32 = 0
+    var seed: UInt64 = 0x9E37_79B9
+
+    while !modelOpen {
+      seed = seed &* 6_364_136_223_846_793_005 &+ 1
+      let batch = UInt32((seed >> 32) % 9) + 1
+      let before = modelRemaining
+      var wakes: UInt32 = 0
+      let result = fixture.latch.countDownBatch(
+        count: batch,
+        release: { _ in wakes += 1 })
+      let consumed = UInt32(truncatingIfNeeded: min(UInt64(batch), before))
+      modelRemaining = before - UInt64(consumed)
+      if modelRemaining == 0 {
+        modelOpen = true
+        modelReleases = 3
+        guard case .opened(let actualConsumed, let releases) = result else {
+          return XCTFail("model opened but batch did not: \(result)")
+        }
+        XCTAssertEqual(actualConsumed, consumed)
+        actualReleases = releases
+      } else {
+        XCTAssertEqual(result, .counted(consumed: consumed, remaining: modelRemaining))
+      }
+    }
+
+    XCTAssertEqual(actualReleases, modelReleases)
+    XCTAssertEqual(fixture.latch.countDown(), .alreadyOpen)
+    XCTAssertEqual(fixture.latch.countDownBatch(count: 1), .alreadyOpen)
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: initial, remaining: 0, queued: 0))
+  }
+
+  /// The masked batch form uses one architecture token pair for the complete
+  /// accounting and release edge, rather than one pair for every event in the
+  /// producer batch.
+  func testCountDownBatchInterruptsMaskOneCompleteBatchEdge() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 3))
+    guard case .queued = fixture.latch.wait(thread: 1, context: 101) else {
+      return XCTFail("wait did not queue")
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.latch.countDownBatchInterrupts(
+        count: 5, mask: mask, restore: restore),
+      .opened(consumed: 3, releases: 1))
+    XCTAssertEqual(events, ["mask", "restore:91"])
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 3, remaining: 0, queued: 0))
+  }
+
+  /// Batch countdown is the high-throughput fan-in edge: fixed producer
+  /// batches cost one outer accounting edge per batch rather than one per
+  /// event, while remaining below the opening edge for repeatable measurement.
+  func testCountDownBatchTurnoverBenchmarkAtFixedBatchScale() throws {
+    let batchCount = 64
+    let fixture = try XCTUnwrap(
+      LatchFixture(capacity: 1, count: UInt64(batchCount) * 1_000_000))
+    measure {
+      for _ in 0..<256 {
+        guard case .counted = fixture.latch.countDownBatch(count: UInt32(batchCount)) else {
+          XCTFail("batch countdown unexpectedly reached the open edge")
+          return
+        }
+      }
+    }
+    XCTAssertNotEqual(fixture.latch.snapshot().remaining, 0)
+  }
+
+  func testCountDownAdmissionBenchmarkAtFixedStorageScale() throws {
+    // A latch is single-use, so the producer hot edge is measured below the
+    // opening count: every operation is the full counted fan-in edge rather
+    // than the cheaper post-open rejection.
+    let fanIn = 256
+    let fixture = try XCTUnwrap(
+      LatchFixture(capacity: 1, count: UInt64(fanIn) * 1_000_000))
+    measure {
+      for _ in 0..<fanIn {
+        XCTAssertNotEqual(fixture.latch.countDown(), .alreadyOpen)
+      }
+    }
+  }
+
+  func testWaitAdmissionCancellationTurnoverBenchmarkAtFixedStorageScale() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 1))
+    guard case .queued(let initial) = fixture.latch.wait(thread: 1, context: 10) else {
+      return XCTFail("initial wait did not queue")
+    }
+    var ticket = initial
+    var failed = false
+    measure {
+      for round in 0..<256 {
+        guard fixture.latch.cancel(ticket) else {
+          failed = true
+          continue
+        }
+        guard case .queued(let replacement) = fixture.latch.wait(
+          thread: 1, context: UInt64(20_000 + round))
+        else {
+          failed = true
+          continue
+        }
+        ticket = replacement
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 1, remaining: 1, queued: 1))
+  }
 }

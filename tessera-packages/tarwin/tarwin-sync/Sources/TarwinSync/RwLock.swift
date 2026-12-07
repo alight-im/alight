@@ -11,6 +11,13 @@ public struct RwWaiter {
   fileprivate var inheritedPrecedence: UInt32 = 0
   fileprivate var serial: UInt64 = 0
   fileprivate var queued = false
+  /// Whether this writer-chain node is the read-to-write conversion of an
+  /// active reader rather than a new exclusive acquisition. Exactly one such
+  /// node may exist and it is kept at the writer head: it already owns a share,
+  /// so putting newer or older writer admissions ahead of it would deadlock
+  /// conversion while violating no writer's ownership because none has been
+  /// handed the lock yet.
+  fileprivate var upgrading = false
   // A waiter belongs to either the reader chain or the writer chain, never
   // both, so one intrusive link pair can serve the two kind-specific FIFOs.
   fileprivate var next = -1
@@ -51,6 +58,11 @@ public struct RwReader {
   fileprivate var indexRight = -1
   fileprivate var indexParent = -1
   fileprivate var indexPriority: UInt64 = 0
+  /// The exactly-once queued admission whose grant activated this reader.
+  /// Immediate acquisitions and write downgrades have none because no wake is
+  /// published for them. The record is fixed storage and is cleared with the
+  /// rest of the owner record when the reader releases.
+  fileprivate var wakeTicket: RwTicket?
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -71,6 +83,11 @@ public struct RwLockState {
   fileprivate var readTail = -1
   fileprivate var writeHead = -1
   fileprivate var writeTail = -1
+  /// Active reader whose write conversion is queued, or zero. The reader
+  /// remains an owner while queued; cancellation retracts only the conversion
+  /// request, and successful conversion removes the reader and activates the
+  /// writer in one state-gate edge.
+  fileprivate var upgradeThread: UInt64 = 0
   fileprivate var waiterHeapCount = 0
   @_semantics("tarwin.context.any")
   public init() {}
@@ -102,7 +119,41 @@ public enum RwTryAcquireResult: Equatable, Sendable {
   case invalid
 }
 
+/// Result of read-to-write conversion admission.
+///
+/// `.upgraded` means the caller was the sole active reader and became the
+/// writer without an intervening unlocked edge. `.queued` means the caller
+/// remains an active reader while its conversion waits for every other active
+/// reader to release; its exact ticket is woken with write ownership after
+/// that drainage. `.upgradeContended` means another reader already has a
+/// conversion queued. Queueing a second conversion would deadlock because
+/// both readers would remain owners while each waited for the other, so the
+/// caller must instead release read ownership and use ordinary writer
+/// admission. `.full` is fixed waiter-storage exhaustion and `.invalid` means
+/// the caller is not an active reader (or repeated its own queued conversion).
+public enum RwUpgradeResult: Equatable {
+  case upgraded
+  case queued(RwTicket)
+  case upgradeContended
+  case full
+  case invalid
+}
+
+/// Result of a nonblocking read-to-write conversion attempt. The conversion
+/// succeeds only while the caller is the sole active reader; otherwise it
+/// leaves ownership and every queue untouched.
+public enum RwTryUpgradeResult: Equatable, Sendable {
+  case upgraded
+  case contended
+  case invalid
+}
+
 public struct RwWake: Equatable, Sendable {
+  /// Exactly-once admission whose owner activation this wake completes.
+  /// Scheduler matching is by this ticket, not merely by thread identity, so
+  /// a handoff that loses a timeout race cannot be mistaken for a successor
+  /// admission over the same fixed waiter slot.
+  public let ticket: RwTicket
   public let kind: RwWaitKind
   public let thread: UInt64
   public let context: UInt64
@@ -115,9 +166,10 @@ public struct RwWake: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   public init(
-    kind: RwWaitKind, thread: UInt64, context: UInt64,
+    ticket: RwTicket, kind: RwWaitKind, thread: UInt64, context: UInt64,
     inheritedContext: UInt64, inheritedPrecedence: UInt32
   ) {
+    self.ticket = ticket
     self.kind = kind
     self.thread = thread
     self.context = context
@@ -160,7 +212,11 @@ public struct RwOwnerState: Equatable, Sendable {
 /// queued, new readers queue behind it. Write ownership is handed to the
 /// earliest writer; with no writers every queued reader that fits in the
 /// reader-owner slots is made ready together. Waiter precedence is inherited
-/// by the owners that block it.
+/// by the owners that block it. Ownership conversion is continuous in both
+/// directions: a writer can downgrade to a reader without an unlocked edge,
+/// and at most one reader can upgrade toward write ownership while retaining
+/// its share; competing upgrades are refused because two retained reader
+/// shares would otherwise wait on each other forever.
 ///
 /// Acquisition is a thread-context operation, but timeout, cancellation and
 /// ownership evidence can be interrupt-driven. Where interrupt context can
@@ -326,13 +382,15 @@ public struct KernelRwLock: ~Copyable {
   @_semantics("tarwin.context.any")
   private func activateReader(
     _ slot: Int, thread: UInt64, context: UInt64, precedence: UInt32,
-    inheritedContext: UInt64, inheritedPrecedence: UInt32
+    inheritedContext: UInt64, inheritedPrecedence: UInt32,
+    wakeTicket: RwTicket? = nil
   ) {
     readers[slot].thread = thread
     readers[slot].context = context
     readers[slot].precedence = precedence
     readers[slot].inheritedContext = inheritedContext
     readers[slot].inheritedPrecedence = inheritedPrecedence
+    readers[slot].wakeTicket = wakeTicket
     readers[slot].active = true
     readerIndexInsert(slot, thread: thread)
     let tail = state.pointee.activeReaderTail
@@ -493,8 +551,28 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
+  /// Insert a conversion request ahead of every queued writer. This is not
+  /// writer starvation: ownership is already held in shared form by the
+  /// upgrading reader, while queued writers are only admissions. If they were
+  /// allowed ahead of the conversion they would wait forever on that still
+  /// active reader, so conversion must be the first writer-chain edge.
   @_semantics("tarwin.context.any")
-  private func unlinkWaiter(_ slot: Int) -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
+  private func insertUpgradeWaiter(_ slot: Int) {
+    let oldHead = state.pointee.writeHead
+    waiters[slot].previous = -1
+    waiters[slot].next = oldHead
+    if oldHead == -1 {
+      state.pointee.writeTail = slot
+    } else {
+      waiters[oldHead].previous = slot
+    }
+    state.pointee.writeHead = slot
+  }
+
+  @_semantics("tarwin.context.any")
+  private func unlinkWaiter(
+    _ slot: Int
+  ) -> (ticket: RwTicket, thread: UInt64, context: UInt64, precedence: UInt32)? {
     guard waiters.indices.contains(slot), waiters[slot].queued else { return nil }
     let kind = waiters[slot].kind
     let previous = waiters[slot].previous
@@ -508,7 +586,10 @@ public struct KernelRwLock: ~Copyable {
       if next == -1 { state.pointee.writeTail = previous } else { waiters[next].previous = previous }
     }
     heapRemove(slot)
-    let result = (waiters[slot].thread, waiters[slot].context, waiters[slot].precedence)
+    let result = (
+      RwTicket(slot: slot, serial: waiters[slot].serial),
+      waiters[slot].thread, waiters[slot].context, waiters[slot].precedence
+    )
     retireWaiterSlot(slot)
     return result
   }
@@ -535,12 +616,40 @@ public struct KernelRwLock: ~Copyable {
     return .queued(RwTicket(slot: slot, serial: waiters[slot].serial))
   }
 
+  /// Queue one active reader's conversion to write ownership. The caller's
+  /// base scheduling state comes from its owner record, not from a second
+  /// user-supplied copy: conversion cannot change the identity or base context
+  /// of the ownership it converts. The reader stays active until drainage;
+  /// cancellation removes only this writer-chain request.
+  @_semantics("tarwin.context.any")
+  private func enqueueUpgrade(
+    readerSlot: Int, thread: UInt64
+  ) -> RwUpgradeResult {
+    guard let slot = takeFreeWaiterSlot() else { return .full }
+    guard waiters[slot].serial != .max else { return .full }
+    waiters[slot].serial += 1
+    waiters[slot].kind = .write
+    waiters[slot].thread = thread
+    waiters[slot].context = readers[readerSlot].context
+    waiters[slot].precedence = readers[readerSlot].precedence
+    waiters[slot].inheritedPrecedence = readers[readerSlot].precedence
+    waiters[slot].queued = true
+    waiters[slot].upgrading = true
+    insertUpgradeWaiter(slot)
+    heapInsert(slot)
+    state.pointee.upgradeThread = thread
+    return .queued(RwTicket(slot: slot, serial: waiters[slot].serial))
+  }
+
   @_semantics("tarwin.context.any")
   private func donateToOwners(
-    precedence: UInt32, context: UInt64, donate: (RwDonation) -> Void
+    precedence: UInt32, context: UInt64, excluding: UInt64 = 0,
+    donate: (RwDonation) -> Void
   ) {
     if state.pointee.writerThread != 0 {
-      if precedence > state.pointee.writerInheritedPrecedence {
+      if state.pointee.writerThread != excluding,
+        precedence > state.pointee.writerInheritedPrecedence
+      {
         state.pointee.writerInheritedContext = context
         state.pointee.writerInheritedPrecedence = precedence
         donate(RwDonation(owner: state.pointee.writerThread, context: context, precedence: precedence))
@@ -550,7 +659,9 @@ public struct KernelRwLock: ~Copyable {
     var current = state.pointee.activeReaderHead
     while current != -1 {
       let next = readers[current].activeNext
-      if precedence > readers[current].inheritedPrecedence {
+      if readers[current].thread != excluding,
+        precedence > readers[current].inheritedPrecedence
+      {
         readers[current].inheritedContext = context
         readers[current].inheritedPrecedence = precedence
         donate(RwDonation(owner: readers[current].thread, context: context, precedence: precedence))
@@ -660,8 +771,8 @@ public struct KernelRwLock: ~Copyable {
   /// Try shared acquisition without queueing. Success activates one fixed
   /// reader-owner record exactly as `readLock`'s fast path. Contention or
   /// writer preference leaves every queue untouched. In a debug lock-order
-  /// image success is recorded as held but records no order edge because a
-  /// non-waiting acquisition cannot close a cycle (SY-024).
+  /// image success is validated and recorded as held nesting order before the
+  /// caller enters its critical section; a failed try records nothing.
   @_semantics("tarwin.context.any")
   public borrowing func tryReadLock(
     thread: UInt64, context: UInt64, precedence: UInt32
@@ -828,14 +939,108 @@ public struct KernelRwLock: ~Copyable {
     return result
   }
 
+  /// Convert this thread's active read ownership into write ownership.
+  ///
+  /// Conversion never passes through an unlocked state. If the caller is the
+  /// sole active reader it becomes the writer inside the state gate. If other
+  /// readers are active, the caller remains a reader and receives a writer
+  /// conversion ticket; the ticket is granted only after every other reader
+  /// releases. Because the caller still owns a share while waiting, only one
+  /// conversion may be queued: a second one would be the classic two-reader
+  /// upgrade deadlock. Another reader's attempt therefore fails as
+  /// `.upgradeContended` and must instead release before ordinary writer
+  /// admission.
+  ///
+  /// The conversion ticket is ordered ahead of queued writer admissions.
+  /// Those admissions have no ownership yet, while putting any of them ahead
+  /// of the conversion would deadlock it behind the converting reader itself.
+  /// Writer preference still applies to new readers: once conversion is
+  /// queued, later readers queue behind it.
+  ///
+  /// `donate` receives donation evidence for the other active readers when a
+  /// conversion queues. `publishInheritance` runs inside the gate for an
+  /// immediate conversion because no wake evidence exists on that path. In a
+  /// debug lock-order image conversion is continuous ownership: it is neither
+  /// a release nor a new acquisition edge.
   @_semantics("tarwin.context.any")
-  private func takeWriter() -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
+  public borrowing func upgradeRead(
+    thread: UInt64,
+    donate: (RwDonation) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in }
+  ) -> RwUpgradeResult {
+    guard thread != 0 else { return .invalid }
+    gate.lock()
+    let result = upgradeReadCritical(
+      thread: thread, donate: donate, publishInheritance: publishInheritance)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `upgradeRead`. Conversion admission, exact
+  /// owner-donation evidence and any immediate inheritance publication occur
+  /// inside the caller-supplied architecture mask around the state gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func upgradeReadInterrupts(
+    thread: UInt64,
+    donate: (RwDonation) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwUpgradeResult {
+    guard thread != 0 else { return .invalid }
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = upgradeReadCritical(
+      thread: thread, donate: donate, publishInheritance: publishInheritance)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  /// Convert read ownership to write ownership only when this thread is
+  /// already the sole active reader. No waiter is consumed. Conversion is
+  /// continuous ownership rather than a new admission, while every ungranted
+  /// writer or reader remains queued behind the new writer in its existing
+  /// order. On success `publishInheritance` receives the exact
+  /// post-conversion writer state inside the gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryUpgradeRead(
+    thread: UInt64,
+    publishInheritance: (RwOwnerState) -> Void = { _ in }
+  ) -> RwTryUpgradeResult {
+    guard thread != 0 else { return .invalid }
+    gate.lock()
+    let result = tryUpgradeReadCritical(
+      thread: thread, publishInheritance: publishInheritance)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `tryUpgradeRead`, masking exactly the ownership
+  /// test, conversion and inheritance publication state-gate section.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryUpgradeReadInterrupts(
+    thread: UInt64,
+    publishInheritance: (RwOwnerState) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwTryUpgradeResult {
+    guard thread != 0 else { return .invalid }
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = tryUpgradeReadCritical(
+      thread: thread, publishInheritance: publishInheritance)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  @_semantics("tarwin.context.any")
+  private func takeWriter() -> (
+    ticket: RwTicket, thread: UInt64, context: UInt64, precedence: UInt32
+  )? {
     guard state.pointee.writeHead != -1 else { return nil }
     return unlinkWaiter(state.pointee.writeHead)
   }
 
   @_semantics("tarwin.context.any")
-  private func takeReader() -> (thread: UInt64, context: UInt64, precedence: UInt32)? {
+  private func takeReader() -> (
+    ticket: RwTicket, thread: UInt64, context: UInt64, precedence: UInt32
+  )? {
     guard state.pointee.readHead != -1 else { return nil }
     return unlinkWaiter(state.pointee.readHead)
   }
@@ -853,6 +1058,103 @@ public struct KernelRwLock: ~Copyable {
       return (baseContext, basePrecedence)
     }
     return high
+  }
+
+  /// Convert the sole active reader record into writer ownership. The caller
+  /// holds the gate and, for a queued conversion, has already removed that
+  /// conversion's waiter node, so `inherited` sees exactly the waiters that
+  /// will remain blocked behind the new writer. No lock-order release or
+  /// acquisition edge exists here: ownership is continuous through conversion.
+  @_semantics("tarwin.context.any")
+  private func convertSoleReaderToWriter(_ slot: Int) -> RwOwnerState {
+    let thread = readers[slot].thread
+    let context = readers[slot].context
+    let precedence = readers[slot].precedence
+    deactivateReader(slot)
+    let inherited = inherited(baseContext: context, basePrecedence: precedence)
+    state.pointee.writerThread = thread
+    state.pointee.writerContext = context
+    state.pointee.writerPrecedence = precedence
+    state.pointee.writerInheritedContext = inherited.context
+    state.pointee.writerInheritedPrecedence = inherited.precedence
+    return RwOwnerState(
+      thread: thread, context: context, basePrecedence: precedence,
+      inheritedContext: inherited.context, inheritedPrecedence: inherited.precedence)
+  }
+
+  // Caller holds the gate. Immediate conversion is available only when the
+  // caller is the sole active reader. Otherwise admission queues at most one
+  // conversion, ahead of ungranted writer admissions but still behind no
+  // already active owner except the converting reader itself.
+  @_semantics("tarwin.context.any")
+  private borrowing func upgradeReadCritical(
+    thread: UInt64,
+    donate: (RwDonation) -> Void,
+    publishInheritance: (RwOwnerState) -> Void
+  ) -> RwUpgradeResult {
+    guard let readerSlot = readerIndex(thread) else { return .invalid }
+    if state.pointee.upgradeThread == thread { return .invalid }
+    guard state.pointee.upgradeThread == 0 else { return .upgradeContended }
+    if state.pointee.activeReaders == 1 {
+      let owner = convertSoleReaderToWriter(readerSlot)
+      publishInheritance(owner)
+      return .upgraded
+    }
+    let result = enqueueUpgrade(readerSlot: readerSlot, thread: thread)
+    if case .queued = result {
+      // The converting reader is not its own blocker: conversion waits for
+      // the other active readers to release. Donate exactly to those owners.
+      donateToOwners(
+        precedence: readers[readerSlot].precedence,
+        context: readers[readerSlot].context,
+        excluding: thread,
+        donate: donate)
+    }
+    return result
+  }
+
+  // Caller holds the gate. Nonblocking conversion never consumes waiter
+  // storage and never jumps ahead of other active readers; it is the exact
+  // sole-owner fast path of the sleeping conversion.
+  @_semantics("tarwin.context.any")
+  private borrowing func tryUpgradeReadCritical(
+    thread: UInt64,
+    publishInheritance: (RwOwnerState) -> Void
+  ) -> RwTryUpgradeResult {
+    guard let readerSlot = readerIndex(thread) else { return .invalid }
+    guard state.pointee.upgradeThread == 0, state.pointee.activeReaders == 1 else {
+      return .contended
+    }
+    let owner = convertSoleReaderToWriter(readerSlot)
+    publishInheritance(owner)
+    return .upgraded
+  }
+
+  /// Complete a queued conversion when every reader except the converting
+  /// owner has released. The conversion node is the writer head by invariant;
+  /// ownership changes from shared to exclusive inside this one gate edge and
+  /// the exact admission ticket is the wake evidence. No unlocked state is
+  /// visible to any admission.
+  @_semantics("tarwin.context.any")
+  private func grantUpgradeIfReady(wake: (RwWake) -> Void) -> Bool {
+    let thread = state.pointee.upgradeThread
+    guard thread != 0, state.pointee.activeReaders == 1,
+      let readerSlot = readerIndex(thread),
+      state.pointee.writeHead != -1
+    else { return false }
+    let head = state.pointee.writeHead
+    guard waiters[head].queued, waiters[head].upgrading,
+      waiters[head].thread == thread,
+      let writer = unlinkWaiter(head)
+    else { return false }
+    state.pointee.upgradeThread = 0
+    let owner = convertSoleReaderToWriter(readerSlot)
+    wake(RwWake(
+      ticket: writer.ticket, kind: .write,
+      thread: owner.thread, context: owner.context,
+      inheritedContext: owner.inheritedContext,
+      inheritedPrecedence: owner.inheritedPrecedence))
+    return true
   }
 
   @_semantics("tarwin.context.any")
@@ -877,7 +1179,8 @@ public struct KernelRwLock: ~Copyable {
       // any wake edge is published.
       activateReader(
         slot, thread: reader.thread, context: reader.context, precedence: reader.precedence,
-        inheritedContext: reader.context, inheritedPrecedence: reader.precedence)
+        inheritedContext: reader.context, inheritedPrecedence: reader.precedence,
+        wakeTicket: reader.ticket)
       granted = true
     }
     guard granted else { return false }
@@ -887,8 +1190,10 @@ public struct KernelRwLock: ~Copyable {
       : readers[activationBoundary].activeNext
     while current != -1 {
       let next = readers[current].activeNext
+      guard let ticket = readers[current].wakeTicket else { preconditionFailure() }
       wake(RwWake(
-        kind: .read, thread: readers[current].thread, context: readers[current].context,
+        ticket: ticket, kind: .read,
+        thread: readers[current].thread, context: readers[current].context,
         inheritedContext: readers[current].inheritedContext,
         inheritedPrecedence: readers[current].inheritedPrecedence))
       current = next
@@ -906,7 +1211,7 @@ public struct KernelRwLock: ~Copyable {
       state.pointee.writerInheritedContext = inherited.context
       state.pointee.writerInheritedPrecedence = inherited.precedence
       wake(RwWake(
-        kind: .write, thread: writer.thread, context: writer.context,
+        ticket: writer.ticket, kind: .write, thread: writer.thread, context: writer.context,
         inheritedContext: inherited.context, inheritedPrecedence: inherited.precedence))
       return .handedOff
     }
@@ -1044,11 +1349,20 @@ public struct KernelRwLock: ~Copyable {
   @_semantics("tarwin.context.any")
   private borrowing func unlockReadCritical(thread: UInt64, wake: (RwWake) -> Void) -> RwUnlockResult {
     guard let slot = readerIndex(thread) else { return .invalid }
+    // A reader with a live conversion ticket cannot silently abandon the
+    // shared half of that conversion. Timeout or cancellation must first
+    // retract the ticket inside this same gate; if retraction fails the
+    // conversion already won and the thread owns the writer side instead.
+    guard state.pointee.upgradeThread != thread else { return .invalid }
     deactivateReader(slot)
     #if TARWIN_LOCK_ORDER
       LockOrderDebug.release(lockClass)
     #endif
     if state.pointee.activeReaders == 0 { return grantAfterUnlock(wake: wake) }
+    // Conversion has precedence over capacity-driven reader admission here:
+    // once only the converting reader remains, making it the writer is the
+    // ownership edge the conversion ticket was already promised.
+    if grantUpgradeIfReady(wake: wake) { return .handedOff }
     // Owner-slot capacity is not a semantic reader limit. Once a slot frees,
     // admit queued readers immediately while no writer is waiting instead of
     // holding them behind unrelated active readers.
@@ -1126,14 +1440,25 @@ public struct KernelRwLock: ~Copyable {
       return false
     }
     let kind = waiters[ticket.slot].kind
+    let upgrading = waiters[ticket.slot].upgrading
     #if TARWIN_LOCK_ORDER
       let orderContext = waiters[ticket.slot].orderContext
     #endif
     _ = unlinkWaiter(ticket.slot)
+    if upgrading {
+      // The conversion request is gone, but its read ownership was never
+      // withdrawn. The thread remains an active reader and may release it
+      // normally once its scheduler edge resolves.
+      state.pointee.upgradeThread = 0
+    }
     #if TARWIN_LOCK_ORDER
       // The gate proved ownership was not handed to this waiter; remove its
       // acquisition before cancellation can make the sleeping thread run.
-      LockOrderDebug.release(lockClass, context: orderContext)
+      // Conversion is different: the class has been continuously held since
+      // read acquisition, so no separate queued acquisition entry exists.
+      if !upgrading {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
     #endif
     // Readers behind a cancelled writer were waiting only because writer
     // preference made them queue. A successful grant refreshes and publishes

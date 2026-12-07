@@ -22,6 +22,10 @@ private final class AddressBucketFairnessProbe: @unchecked Sendable {
   var order: [Int] = []
 }
 
+private final class PauseProbe: @unchecked Sendable {
+  let lock = KernelSpinLock()
+}
+
 private func ticketNextReaches(_ lock: borrowing KernelSpinLock, _ ticket: UInt64) -> Bool {
   for _ in 0..<1_000_000 {
     if lock.ticketSnapshot.next == ticket { return true }
@@ -132,6 +136,96 @@ final class SpinLockTests: XCTestCase {
       events.append(token == 0xA5 ? "restore" : "wrong token")
     }
     XCTAssertEqual(events, ["mask", "held", "restore"])
+  }
+
+  /// A contended shaped acquisition invokes the caller's pause only while an
+  /// earlier ticket owns the lock; immediate acquisition has no hidden pause.
+  func testPauseRunsOnlyWhileWaitingForAnEarlierTicket() {
+    let probe = PauseProbe()
+    var pauses = 0
+    probe.lock.lock(pause: { pauses += 1 })
+    XCTAssertEqual(pauses, 0)
+
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    let paused = Atomic<Int>(0)
+    DispatchQueue.global().async {
+      probe.lock.lock(pause: { paused.wrappingAdd(1, ordering: .relaxed) })
+      entered.signal()
+      _ = release.wait(timeout: .now() + 10)
+      probe.lock.unlock()
+      finished.signal()
+    }
+    XCTAssertTrue(ticketNextReaches(probe.lock, 2))
+    var spins = 0
+    while paused.load(ordering: .relaxed) == 0, spins < 1_000_000 { spins += 1 }
+    XCTAssertGreaterThan(paused.load(ordering: .relaxed), 0)
+    probe.lock.unlock()
+    XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
+    release.signal()
+    XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+  }
+
+  /// Interrupt-safe try acquisition carries the token only on success. A
+  /// contended try restores it immediately and leaves the ticket stream
+  /// untouched, while a later empty-queue try can still acquire.
+  func testTryLockInterruptsRestoresContendedTokenWithoutConsumingTicket() {
+    let lock = KernelSpinLock()
+    var events: [String] = []
+    var nextToken: UInt64 = 0
+    let mask: () -> UInt64 = {
+      nextToken += 1
+      events.append("mask:\(nextToken)")
+      return nextToken
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    lock.lock()
+    let ownerSnapshot = lock.ticketSnapshot
+    XCTAssertNil(lock.tryLockInterrupts(mask: mask, restore: restore))
+    XCTAssertEqual(events, ["mask:1", "restore:1"])
+    XCTAssertEqual(lock.ticketSnapshot.owner, ownerSnapshot.owner)
+    XCTAssertEqual(lock.ticketSnapshot.next, ownerSnapshot.next)
+    lock.unlock()
+
+    guard let ticket = lock.tryLockInterrupts(mask: mask, restore: restore) else {
+      XCTFail("the empty lock refused interrupt-safe try acquisition")
+      return
+    }
+    XCTAssertEqual(events, ["mask:1", "restore:1", "mask:2"])
+    lock.unlockInterrupts(ticket, restore: restore)
+    XCTAssertEqual(events, ["mask:1", "restore:1", "mask:2", "restore:2"])
+  }
+
+  /// The scoped interrupt forms keep the body, release and exact token
+  /// restore in order while the shaped overload preserves FIFO behavior.
+  func testScopedInterruptFormsBracketBodyAndRelease() {
+    let lock = KernelSpinLock()
+    var events: [String] = []
+    let mask: () -> UInt64 = {
+      events.append("mask")
+      return 77
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+    let value = lock.withLockInterrupts(mask: mask, restore: restore) {
+      events.append("body")
+      return 9
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, ["mask", "body", "restore:77"])
+
+    events.removeAll()
+    let shaped = lock.withLockInterrupts(
+      mask: mask,
+      pause: { events.append("pause") },
+      restore: restore
+    ) {
+      events.append("body")
+      return 11
+    }
+    XCTAssertEqual(shaped, 11)
+    XCTAssertEqual(events, ["mask", "body", "restore:77"])
   }
 
   func testUncontendedLockBenchmark() {

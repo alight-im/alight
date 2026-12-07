@@ -56,6 +56,60 @@ final class EpochPerformanceTests: XCTestCase {
     XCTAssertEqual(shared.total.load(ordering: .relaxed) % UInt64(threads * perThread), 0)
   }
 
+  /// Batch retirement is the replacement/teardown hot path for an epoch-protected
+  /// table. Keep thousands of nodes circulating through fixed-size staged
+  /// batches: linking is proportional to the batch while the gated append is
+  /// one constant-time chain splice, and handback recycles every node exactly
+  /// once for the next measurement iteration.
+  func testRetireBatchTurnoverBenchmarkAtScale() {
+    let slots = EpochSlots(4096)
+    var reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let capacity = 4096
+    let batchSize = 128
+    let nodes: [UnsafeMutablePointer<EpochRetired>] = (0..<capacity).map { _ in
+      let pointer = UnsafeMutablePointer<EpochRetired>.allocate(capacity: 1)
+      pointer.initialize(to: EpochRetired())
+      return pointer
+    }
+    defer {
+      for pointer in nodes {
+        pointer.deinitialize(count: 1)
+        pointer.deallocate()
+      }
+    }
+
+    var available = nodes
+    var failed = false
+    withUnsafeMutablePointer(to: &reclaimer) { reclaimerPointer in
+      measure {
+        var staging: [UnsafeMutablePointer<EpochRetired>] = []
+        staging.reserveCapacity(batchSize)
+        for _ in 0..<(capacity / batchSize) {
+          staging.removeAll(keepingCapacity: true)
+          for _ in 0..<batchSize {
+            guard let next = available.popLast() else {
+              failed = true
+              break
+            }
+            staging.append(next)
+          }
+          guard staging.count == batchSize else { continue }
+          staging.withUnsafeBufferPointer {
+            reclaimerPointer.pointee.retireBatch($0)
+          }
+          var rounds = 0
+          while reclaimerPointer.pointee.outstandingCount != 0 && rounds < 24 {
+            _ = reclaimerPointer.pointee.advance(limit: batchSize) { available.append($0) }
+            rounds += 1
+          }
+          if reclaimerPointer.pointee.outstandingCount != 0 { failed = true }
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertEqual(Set(available), Set(nodes))
+  }
+
   /// A grace period is one scan of the slots, whatever was retired.
   func testGracePeriodBenchmarkWithASlotForEveryCPU() {
     let slots = EpochSlots(4096)

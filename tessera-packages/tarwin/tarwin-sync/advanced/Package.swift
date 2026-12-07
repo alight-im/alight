@@ -6,7 +6,8 @@ import PackageDescription
 // handling, mutex/condition-variable composition, fixed-storage counting
 // semaphores, reusable fixed-party barriers, dynamically registered phase
 // barriers, countdown latches, dynamically counted work groups, resettable
-// events, exactly-once initialization, fixed lock-free word rings, requeue
+// events, exactly-once initialization, fixed lock-free word rings, bounded
+// blocking word queues with atomic caller-sized transfer batches, requeue
 // classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
@@ -22,7 +23,10 @@ let package = Package(
       name: "TarwinSyncAdvanced",
       dependencies: [.product(name: "TarwinSync", package: "TarwinSync")],
       swiftSettings: [
-        .strictMemorySafety(), .define("TARWIN_LOCK_ORDER", .when(configuration: .debug))
+        .strictMemorySafety(), .define("TARWIN_LOCK_ORDER", .when(configuration: .debug)),
+        // The bounded sequence lock's publication and validation fences are
+        // compiler builtins, as in kcore.
+        .unsafeFlags(["-enable-builtin-module"]),
       ]),
     .testTarget(
       name: "TarwinSyncAdvancedTests",

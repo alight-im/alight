@@ -158,9 +158,9 @@ public enum KernelMcsInterruptTryAcquireResult: Equatable, Sendable {
 ///
 /// In a debug lock-order image a classed instance participates in the same
 /// validation as `KernelSpinLock`: blocking-form acquisition records the
-/// order before waiting, successful try acquisition records held state without
-/// inventing a wait edge, and release removes the held class after ownership
-/// transfer or lock retirement.
+/// order before waiting, successful try acquisition records the same held
+/// nesting order before its critical section, and release removes the held
+/// class after ownership transfer or lock retirement.
 public struct KernelMcsSpinLock: ~Copyable, Sendable {
   /// Zero means empty; nonzero is one plus the tail node index. Encoding in
   /// one word keeps the queue-empty state distinguishable from node zero.
@@ -249,13 +249,15 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
 
   // Caller has claimed `node` and initialized it for acquisition.
   @_semantics("tarwin.context.any")
-  private borrowing func enqueueAndWait(node: Int, serial: UInt64) -> KernelMcsTicket {
+  private borrowing func enqueueAndWait(
+    node: Int, serial: UInt64, pause: () -> Void
+  ) -> KernelMcsTicket {
     let mine = encoded(node)
     let predecessor = tail.exchange(mine, ordering: .acquiringAndReleasing)
     if predecessor != 0 {
       let predecessorNode = Int(predecessor &- 1)
       nodes[predecessorNode].next.store(mine, ordering: .releasing)
-      while nodes[node].waiting.load(ordering: .acquiring) != 0 {}
+      while nodes[node].waiting.load(ordering: .acquiring) != 0 { pause() }
     }
     return KernelMcsTicket(node: node, serial: serial)
   }
@@ -266,6 +268,17 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
   /// `unlock` exactly once.
   @_semantics("tarwin.context.any")
   public borrowing func lock(node: Int) -> KernelMcsAcquireResult {
+    lock(node: node, pause: {})
+  }
+
+  /// Acquire with the caller's architecture relaxation hint in the local-node
+  /// waiting loop. `pause` runs only after this caller has linked behind an
+  /// earlier owner; it is never invoked for immediate empty-tail acquisition,
+  /// never changes FIFO order and must be bounded, non-sleeping and unable to
+  /// re-enter synchronization. Use the architecture's spin hint (`pause`,
+  /// `yield` or the exact machine no-op where none exists).
+  @_semantics("tarwin.context.any")
+  public borrowing func lock(node: Int, pause: () -> Void) -> KernelMcsAcquireResult {
     guard valid(node) else { return .invalid }
     guard let serial = claim(node) else { return .contextBusy }
     // A refused overlapping acquisition neither waits nor becomes held, so it
@@ -276,7 +289,7 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
       LockOrderDebug.acquire(lockClass)
     #endif
     arm(node)
-    return .acquired(enqueueAndWait(node: node, serial: serial))
+    return .acquired(enqueueAndWait(node: node, serial: serial, pause: pause))
   }
 
   /// Try to acquire without queueing or spinning. `.contended` means the
@@ -300,6 +313,15 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     return .acquired(KernelMcsTicket(node: node, serial: serial))
   }
 
+  /// Release the exact live ticket without a caller-shaped relaxation hint.
+  /// This is the small-section default; contended machine hot spots should use
+  /// `unlock(_:pause:)` so the successor-link wait carries the architecture's
+  /// spin hint as well.
+  @_semantics("tarwin.context.any")
+  public borrowing func unlock(_ ticket: KernelMcsTicket) -> KernelMcsReleaseResult {
+    unlock(ticket, pause: {})
+  }
+
   /// Release the exact live ticket. One atomic lifecycle transition first
   /// selects the releasing copy, so copied tickets raced by incorrect caller
   /// use cannot perform two handoffs: one observes `.released` and the others
@@ -308,8 +330,15 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
   /// compare-exchange retires the lock as empty. The node is not reusable
   /// until this operation returns, even though ownership may already have
   /// moved to the successor inside the first half of release.
+  ///
+  /// `pause` shapes only the bounded window in which a successor has claimed
+  /// the tail but has not yet published its link. It is never invoked when the
+  /// lock retires empty or a successor link is already visible, and it follows
+  /// the same bounded non-sleeping contract as acquisition's pause.
   @_semantics("tarwin.context.any")
-  public borrowing func unlock(_ ticket: KernelMcsTicket) -> KernelMcsReleaseResult {
+  public borrowing func unlock(
+    _ ticket: KernelMcsTicket, pause: () -> Void
+  ) -> KernelMcsReleaseResult {
     let node = ticket.node
     guard valid(node) else { return .invalid }
     // Enter the exclusive releasing state before touching queue ownership.
@@ -342,6 +371,7 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
       // wait here rather than falsely retiring the lock while it owns a
       // queue position.
       while successor == 0 {
+        pause()
         successor = nodes[node].next.load(ordering: .acquiring)
       }
     }
@@ -366,8 +396,22 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelMcsInterruptAcquireResult {
+    lockInterrupts(node: node, mask: mask, pause: {}, restore: restore)
+  }
+
+  /// Interrupt-safe acquisition with the architecture relaxation hint inside
+  /// the masked local-node waiting loop. The pause runs with interrupts masked
+  /// and must therefore be exactly the architecture's non-sleeping hint, never
+  /// a yield or callback that can re-enable interrupts or enter another lock.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockInterrupts(
+    node: Int,
+    mask: () -> UInt64,
+    pause: () -> Void,
+    restore: (UInt64) -> Void
+  ) -> KernelMcsInterruptAcquireResult {
     let token = mask()
-    switch lock(node: node) {
+    switch lock(node: node, pause: pause) {
     case .acquired(let ticket):
       return .acquired(KernelMcsInterruptTicket(ticket: ticket, token: token))
     case .contextBusy:
@@ -414,7 +458,20 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     _ interruptTicket: KernelMcsInterruptTicket,
     restore: (UInt64) -> Void
   ) -> KernelMcsReleaseResult {
-    let result = unlock(interruptTicket.ticket)
+    unlockInterrupts(interruptTicket, pause: {}, restore: restore)
+  }
+
+  /// Interrupt-carrying release with the architecture relaxation hint in the
+  /// successor-link publication window. The hint runs with interrupts masked
+  /// and follows the same non-sleeping contract as shaped acquisition; the
+  /// exact interrupt token is still restored only after the ownership edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func unlockInterrupts(
+    _ interruptTicket: KernelMcsInterruptTicket,
+    pause: () -> Void,
+    restore: (UInt64) -> Void
+  ) -> KernelMcsReleaseResult {
+    let result = unlock(interruptTicket.ticket, pause: pause)
     restore(interruptTicket.token)
     return result
   }

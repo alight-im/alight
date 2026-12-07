@@ -166,14 +166,16 @@ public struct SystemsSpecAuditVerifier {
       }
       var sections: [Int] = []
       var malformed = false
-      for part in list.split(separator: ",", omittingEmptySubsequences: false) {
-        guard let section = Int(part) else {
-          malformed = true
-          break
+      if !list.isEmpty {
+        for part in list.split(separator: ",", omittingEmptySubsequences: false) {
+          guard let section = Int(part) else {
+            malformed = true
+            break
+          }
+          sections.append(section)
         }
-        sections.append(section)
       }
-      if malformed || sections.isEmpty {
+      if malformed {
         fail("shard-index", "malformed audit-\(status)-sections census \(debug(list))")
         continue
       }
@@ -185,7 +187,11 @@ public struct SystemsSpecAuditVerifier {
   func statusSectionCensus(
     pageMetadata: [Int: (title: String?, docPath: String?, status: String?)]
   ) -> [String: [Int]] {
-    var census: [String: [Int]] = [:]
+    var census: [String: [Int]] = [
+      "mechanism": [],
+      "partial": [],
+      "gap": [],
+    ]
     for (number, metadata) in pageMetadata.sorted(by: { $0.key < $1.key }) {
       guard let status = metadata.status else { continue }
       census[status.lowercased(), default: []].append(number)
@@ -201,9 +207,9 @@ public struct SystemsSpecAuditVerifier {
           let partial = census["partial"],
           let gap = census["gap"] else { return nil }
     return "In this conversion the systems ledger has "
-      + "\(englishNumber(mechanism.count)) Mechanism \(sectionNoun(mechanism.count)) (\(sectionList(mechanism))), "
+      + "\(englishNumber(mechanism.count)) Mechanism \(sectionNoun(mechanism.count))\(parenthesisedSectionList(mechanism)), "
       + "\(englishNumber(partial.count)) Partial \(sectionNoun(partial.count)) and "
-      + "\(englishNumber(gap.count)) Gap \(sectionNoun(gap.count)) (\(sectionList(gap)))."
+      + "\(englishNumber(gap.count)) Gap \(sectionNoun(gap.count))\(parenthesisedSectionList(gap))."
   }
 
   func englishNumber(_ value: Int) -> String {
@@ -217,6 +223,10 @@ public struct SystemsSpecAuditVerifier {
 
   func sectionNoun(_ count: Int) -> String {
     count == 1 ? "section" : "sections"
+  }
+
+  func parenthesisedSectionList(_ sections: [Int]) -> String {
+    sections.isEmpty ? "" : " (\(sectionList(sections)))"
   }
 
   func sectionList(_ sections: [Int]) -> String {
@@ -440,6 +450,17 @@ public struct SystemsSpecAuditVerifier {
     }
     guard !digits.isEmpty, digits.count < rest.count else { return nil }
     return Int(digits)
+  }
+
+  /// Parse the title and status fields of a systems ledger section heading.
+  func sectionHeadingParts(_ heading: String) -> (titlePart: String, status: String)? {
+    guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
+      return nil
+    }
+    return (
+      titlePart: capture(headingMatch, 1, in: heading),
+      status: capture(headingMatch, 2, in: heading)
+    )
   }
 
   /// Extract every `DocMarkdown` payload block and its structural and provenance metadata.
@@ -784,12 +805,12 @@ public struct SystemsSpecAuditVerifier {
     }
 
     let heading = markdownLines[start - 1]
-    guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
+    guard let headingParts = sectionHeadingParts(heading) else {
       fail("render", "§\(number): unparseable markdown heading \(debug(heading))")
       return nil
     }
-    let titlePart = capture(headingMatch, 1, in: heading)
-    let status = capture(headingMatch, 2, in: heading)
+    let titlePart = headingParts.titlePart
+    let status = headingParts.status
     let body = Array(markdownLines[start..<end])
     let nodes = transformBody(body, firstSourceLine: start + 1)
     for node in nodes where node.level == -1 {
@@ -848,6 +869,124 @@ public struct SystemsSpecAuditVerifier {
 
     output.append("    }")
     output.append("}")
+    return output.joined(separator: "\n") + "\n"
+  }
+
+  /// Render the systems shard index in its canonical generated form.
+  ///
+  /// The fixed prose is part of the shard contract. Section titles, statuses,
+  /// canonical paths, catalogue links and the machine-readable status census
+  /// are derived from the same markdown headings as the section pages, so a
+  /// rolling-ledger status fold cannot leave the shard index behind.
+  mutating func renderShardIndex(
+    markdownLines: [String],
+    spans: [Int: (start: Int, end: Int)]
+  ) -> String? {
+    var sections: [(number: Int, titlePart: String, status: String, path: String)] = []
+    var statusCensus: [String: [Int]] = [
+      "mechanism": [],
+      "partial": [],
+      "gap": [],
+    ]
+
+    for number in Self.sectionFiles.keys.sorted() {
+      guard let span = spans[number] else {
+        fail("render-index", "§\(number): no markdown heading found")
+        return nil
+      }
+      let (start, end) = span
+      guard start >= 1, end >= start, end <= markdownLines.count else {
+        fail("render-index", "§\(number): invalid source span \(start)-\(end)")
+        return nil
+      }
+      let heading = markdownLines[start - 1]
+      guard let headingParts = sectionHeadingParts(heading) else {
+        fail("render-index", "§\(number): unparseable markdown heading \(debug(heading))")
+        return nil
+      }
+      let path = canonicalDocPath(sectionNumber: number, titlePart: headingParts.titlePart)
+      sections.append((
+        number: number,
+        titlePart: headingParts.titlePart,
+        status: headingParts.status,
+        path: path
+      ))
+      statusCensus[headingParts.status.lowercased(), default: []].append(number)
+    }
+
+    guard let statusSummary = expectedStatusSummary(statusCensus) else {
+      fail("render-index", "status census lacks mechanism, partial or gap metadata")
+      return nil
+    }
+    let mechanismSections = (statusCensus["mechanism"] ?? []).map { String($0) }.joined(separator: ",")
+    let partialSections = (statusCensus["partial"] ?? []).map { String($0) }.joined(separator: ",")
+    let gapSections = (statusCensus["gap"] ?? []).map { String($0) }.joined(separator: ",")
+
+    var output = [
+      "import DocKit",
+      "",
+      "/// Index of the systems portion of the Tarwin specification audit.",
+      "///",
+      "/// This shard index is local to the §19–§35 conversion; the central documentation index is owned separately.",
+      "/// Section statuses, catalogue links and status census metadata are regenerated mechanically by `convert-systems-spec-audit`.",
+      "@DocPage(title: \"Tarwin specification audit — systems\", path: \"tarwin/spec-audit/systems\")",
+      "enum SystemsSpecAuditIndex {",
+      "    static let content: [DocNode] = DocContentBuilder.build {",
+      "        DocText(#\"\"\"",
+      "        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, hard-wrapped evidence lines, list nesting, mechanism, partial or gap status, evidence citations and every unresolved gap. The seventeen section catalogue entries below are validated DocKit links whose visible text retains the exact section title, status and canonical path.",
+      "        \"\"\"#)",
+      "",
+      "        DocText(\"Conversion contract\").docHeading(1).tocID(\"conversion-contract\")",
+      "",
+      "        DocText(#\"\"\"",
+      "        Each of §19–§35 is one page. The page title carries the source section title and status; a separate leading status node keeps that state visible before the fidelity note. The ledger body then follows in source order. No requirement audit, mechanism assessment, partial-mechanism assessment, gap assessment, evidence citation or unresolved gap is summarised, reordered or omitted.",
+      "        \"\"\"#)",
+      "",
+      "        DocText(#\"\"\"",
+      "        The conversion invariant is line exact after only the structural flat-DocKit transformations documented on every page: markdown list indentation and dash markers become typed DocKit list levels, and parent-continuation indentation becomes `audit-continuation-level` metadata, while every inline code span, emphasis delimiter, link label and link target remains exact markdown source inside `DocMarkdown` nodes. Hard-wrapped evidence lines and uninterrupted continuation indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.",
+      "        \"\"\"#)",
+      "",
+      "        DocText(#\"\"\"",
+      "        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata, the fidelity note carries exact source-span metadata and an `audit-source-sha256` digest, every ledger bullet carries zero-based `audit-list-level` metadata beside its one-based typed DocKit list level, and every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.",
+      "        \"\"\"#)",
+      "",
+      "        DocText(\"Reading the ledger\").docHeading(1).tocID(\"reading-the-ledger\")",
+      "",
+      "        DocText(#\"\"\"",
+      "        \(statusSummary) A Mechanism status is not release acceptance: it means the section's rules exist as package code with host tests, while no linked kernel runs them on a target.",
+      "        \"\"\"#)",
+      "            .docAttribute(\"audit-mechanism-sections\", \"\(mechanismSections)\")",
+      "            .docAttribute(\"audit-partial-sections\", \"\(partialSections)\")",
+      "            .docAttribute(\"audit-gap-sections\", \"\(gapSections)\")",
+      "",
+      "        DocText(#\"\"\"",
+      "        Within each page every source bullet starts a `DocMarkdown` payload node in source scan order. Top-level audit entries have zero-based audit level `0` and typed DocKit list level `1`; first-level and second-level nested rows use audit levels `1` and `2` with typed list levels `2` and `3`. When a parent bullet resumes after nested rows, that resumed continuation block is a separate unlisted markdown node carrying `audit-continuation-level` metadata, so its parent relationship remains structural evidence without being misread as a new list item or normalised away as whitespace. Every one-based `audit-node-index` follows that source scan order and every `audit-node-source-lines` span points back to the bounding rolling-ledger lines, including continuation blocks. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.",
+      "        \"\"\"#)",
+      "",
+      "        DocText(\"Audit pages\").docHeading(1).tocID(\"audit-pages\")",
+      "",
+    ]
+
+    for section in sections {
+      let linkTitle = "§\(section.number) \(section.titlePart) — \(section.status). DocKit path `\(section.path)`."
+      output.append("        DocLink(")
+      output.append("            title: \"\(swiftStringLiteralContent(linkTitle))\",")
+      output.append("            destination: \"doc:\(section.path)\"")
+      output.append("        )")
+      output.append("")
+    }
+
+    output.append(contentsOf: [
+      "        DocText(\"Conversion verification\").docHeading(1).tocID(\"conversion-verification\")",
+      "",
+      "        DocLink(",
+      "            title: \"Tarwin systems specification audit verification. DocKit path `tarwin/spec-audit/systems/conversion-verification`.\",",
+      "            destination: \"doc:tarwin/spec-audit/systems/conversion-verification\"",
+      "        )",
+      "",
+      "    }",
+      "}",
+    ])
     return output.joined(separator: "\n") + "\n"
   }
 
@@ -1011,12 +1150,12 @@ public struct SystemsSpecAuditVerifier {
     }
 
     let heading = markdownLines[start - 1]
-    guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
+    guard let headingParts = sectionHeadingParts(heading) else {
       fail("provenance", "§\(number): unparseable markdown heading \(debug(heading))")
       return SectionCheckResult(markdownNodes: markdownNodes, payloadNodes: payload, title: nil, docPath: nil, status: nil)
     }
-    let titlePart = capture(headingMatch, 1, in: heading)
-    let status = capture(headingMatch, 2, in: heading)
+    let titlePart = headingParts.titlePart
+    let status = headingParts.status
     let wantedTitle = "§\(number) \(titlePart) — \(status)"
     let wantedDocPath = canonicalDocPath(sectionNumber: number, titlePart: titlePart)
     let pageMatch = firstMatch(pattern: ##"@DocPage\(title: "([^"]+)", path: "([^"]+)"\)"##, in: text)

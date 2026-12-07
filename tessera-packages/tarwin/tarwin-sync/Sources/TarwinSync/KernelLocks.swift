@@ -43,8 +43,18 @@ struct TicketSpin: ~Copyable, Sendable {
 
   @_semantics("tarwin.context.any")
   borrowing func lock() {
+    lock(pause: {})
+  }
+
+  /// FIFO acquisition with the caller's architecture relaxation hint in the
+  /// waiting loop. `pause` runs only after this caller already owns a ticket
+  /// and has observed that an earlier ticket owns the lock; it is never called
+  /// on the immediate acquisition path. It must be bounded, non-sleeping and
+  /// must not release interrupts or enter another synchronization primitive.
+  @_semantics("tarwin.context.any")
+  borrowing func lock(pause: () -> Void) {
     let ticket = claimTicket()
-    while ownerTicket.load(ordering: .acquiring) != ticket {}
+    while ownerTicket.load(ordering: .acquiring) != ticket { pause() }
   }
 
   /// Try-locking is valid only when the ticket queue is empty. Claiming the
@@ -118,6 +128,19 @@ public struct KernelSpinLock: ~Copyable, Sendable {
     tickets.lock()
   }
 
+  /// FIFO acquisition with the caller's architecture relaxation hint in the
+  /// waiting loop. The hint is not invoked when the ticket is immediately
+  /// owned, and it never changes FIFO order: it only shapes how this CPU
+  /// waits for earlier tickets. Use the architecture's bounded spin hint
+  /// (`pause`, `yield` or the exact machine no-op where none exists).
+  @_semantics("tarwin.context.any")
+  public borrowing func lock(pause: () -> Void) {
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.acquire(lockClass)
+    #endif
+    tickets.lock(pause: pause)
+  }
+
   /// Try-locking is valid only when the ticket queue is empty; the shared
   /// ticket mechanism refuses rather than consuming a ticket behind a waiter.
   @_semantics("tarwin.context.any")
@@ -139,8 +162,36 @@ public struct KernelSpinLock: ~Copyable, Sendable {
 
   @_semantics("tarwin.context.any")
   public borrowing func lockInterrupts(mask: () -> UInt64) -> SpinInterruptTicket {
+    lockInterrupts(mask: mask, pause: {})
+  }
+
+  /// Interrupt-masking FIFO acquisition with the architecture relaxation
+  /// hint inside the masked waiting loop. The mask is taken before the ticket
+  /// claim, so a same-CPU interrupt cannot enter between mask and claim; the
+  /// pause runs with interrupts masked and therefore must be exactly the
+  /// architecture's non-sleeping hint, never a yield that re-enables them.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockInterrupts(
+    mask: () -> UInt64, pause: () -> Void
+  ) -> SpinInterruptTicket {
     let token = mask()
-    lock()
+    lock(pause: pause)
+    return SpinInterruptTicket(token: token)
+  }
+
+  /// Interrupt-safe nonblocking acquisition. Success returns the exact mask
+  /// token that must accompany `unlockInterrupts`. Contention restores that
+  /// token before returning nil, consumes no ticket and cannot overtake a
+  /// queued waiter.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryLockInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> SpinInterruptTicket? {
+    let token = mask()
+    guard tryLock() else {
+      restore(token)
+      return nil
+    }
     return SpinInterruptTicket(token: token)
   }
 
@@ -154,6 +205,40 @@ public struct KernelSpinLock: ~Copyable, Sendable {
   public borrowing func withLock<R: ~Copyable>(_ body: () throws -> R) rethrows -> R {
     lock()
     defer { unlock() }
+    return try body()
+  }
+
+  /// Scoped FIFO acquisition using the caller's architecture relaxation
+  /// hint for any waiting it performs.
+  @_semantics("tarwin.context.any")
+  public borrowing func withLock<R: ~Copyable>(
+    pause: () -> Void, _ body: () throws -> R
+  ) rethrows -> R {
+    lock(pause: pause)
+    defer { unlock() }
+    return try body()
+  }
+
+  /// Scoped interrupt-safe acquisition. The body, release edge and exact
+  /// token restoration remain inside the architecture-masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func withLockInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () throws -> R
+  ) rethrows -> R {
+    let ticket = lockInterrupts(mask: mask)
+    defer { unlockInterrupts(ticket, restore: restore) }
+    return try body()
+  }
+
+  /// Scoped interrupt-safe acquisition with the architecture relaxation
+  /// hint in the masked FIFO waiting loop.
+  @_semantics("tarwin.context.any")
+  public borrowing func withLockInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, pause: () -> Void, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> R {
+    let ticket = lockInterrupts(mask: mask, pause: pause)
+    defer { unlockInterrupts(ticket, restore: restore) }
     return try body()
   }
 }

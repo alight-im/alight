@@ -346,11 +346,45 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
 
     let converted = try SystemsSpecAuditConverter().convert(repositoryOverride: temporaryRoot)
 
-    XCTAssertEqual(converted.count, 17)
+    XCTAssertEqual(converted.count, 18)
     XCTAssertTrue(
       converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("requirement 19") == true
         && converted["Section35DiagnosticsAudit.swift"]?.contains("requirement 35") == true
         && converted["Section35DiagnosticsAudit.swift"]?.contains("@DocPage(title: \"§35 Systems section — Partial\"") == true
+        && converted["SystemsSpecAuditIndex.swift"]?.contains("title: \"§35 Systems section — Partial. DocKit path `tarwin/spec-audit/systems/35-systems-section`.\"") == true
+        && converted["SystemsSpecAuditIndex.swift"]?.contains("audit-partial-sections\", \"19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35\"") == true
+    )
+  }
+
+  func testShardIndexRendererDerivesStatusesPathsAndCensusFromLedger() {
+    var markdownLines: [String] = []
+    var spans: [Int: (start: Int, end: Int)] = [:]
+    for number in 19...35 {
+      let status = number == 19 ? "Mechanism" : number == 20 ? "Gap" : "Partial"
+      spans[number] = (start: markdownLines.count + 1, end: markdownLines.count + 2)
+      markdownLines.append("### §\(number) Systems section — \(status)")
+      markdownLines.append("- requirement \(number)")
+    }
+    var verifier = SystemsSpecAuditVerifier()
+
+    let index = verifier.renderShardIndex(markdownLines: markdownLines, spans: spans)
+
+    let partialSections = (21...35).map { String($0) }.joined(separator: ",")
+    let census = [
+      "mechanism": [19],
+      "partial": Array(21...35),
+      "gap": [20],
+    ]
+    XCTAssertTrue(
+      index?.contains("regenerated mechanically by `convert-systems-spec-audit`") == true
+        && index?.contains(#"docAttribute("audit-mechanism-sections", "19")"#) == true
+        && index?.contains(#"docAttribute("audit-partial-sections", "\#(partialSections)")"#) == true
+        && index?.contains(#"docAttribute("audit-gap-sections", "20")"#) == true
+        && index?.contains(verifier.expectedStatusSummary(census) ?? "missing status summary") == true
+        && index?.contains("title: \"§19 Systems section — Mechanism. DocKit path `tarwin/spec-audit/systems/19-systems-section`.\"") == true
+        && index?.contains("title: \"§20 Systems section — Gap. DocKit path `tarwin/spec-audit/systems/20-systems-section`.\"") == true
+        && verifier.failures.isEmpty,
+      failureText(verifier)
     )
   }
 
@@ -364,7 +398,7 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
 
     let converted = try SystemsSpecAuditConverter().convert(repositoryOverride: temporaryRoot)
 
-    XCTAssertEqual(converted.count, 17)
+    XCTAssertEqual(converted.count, 18)
     XCTAssertTrue(
       converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("        DocMarkdown(##\"\"\"") == true
         && converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("        \"\"\"##)") == true
@@ -384,10 +418,10 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     let written = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
     let rewritten = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
 
-    XCTAssertEqual(written.updated, 17)
+    XCTAssertEqual(written.updated, 18)
     XCTAssertEqual(written.unchanged, 0)
     XCTAssertEqual(rewritten.updated, 0)
-    XCTAssertEqual(rewritten.unchanged, 17)
+    XCTAssertEqual(rewritten.unchanged, 18)
     let section35Path = (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift")
     XCTAssertEqual(
       try? String(contentsOfFile: section35Path, encoding: .utf8),
@@ -405,7 +439,7 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     measure {
       do {
         let converted = try converter.convert(repositoryOverride: temporaryRoot)
-        XCTAssertEqual(converted.count, 17)
+        XCTAssertEqual(converted.count, 18)
         XCTAssertTrue(
           converted["Section35DiagnosticsAudit.swift"]?.contains(
             "\"audit-node-index\", \"\(entriesPerSection)\""
@@ -633,6 +667,32 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     XCTAssertTrue(summary?.contains("one Gap section (§34)") == true)
     XCTAssertEqual(verifier.sectionList([26, 29, 33]), "§26, §29 and §33")
     XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testStatusSectionCensusRepresentsEmptyStatusBuckets() {
+    var verifier = SystemsSpecAuditVerifier()
+    let indexText = #"""
+        .docAttribute("audit-mechanism-sections", "")
+        .docAttribute("audit-partial-sections", "19,20")
+        .docAttribute("audit-gap-sections", "")
+    """#
+
+    let documented = verifier.extractStatusSectionCensus(indexText)
+    let actual = verifier.statusSectionCensus(pageMetadata: [
+      19: (title: "§19 Device access — Partial", docPath: "path/19", status: "Partial"),
+      20: (title: "§20 Storage — Partial", docPath: "path/20", status: "Partial"),
+    ])
+    let summary = verifier.expectedStatusSummary(actual)
+
+    XCTAssertEqual(documented, actual)
+    XCTAssertTrue(
+      summary?.contains("zero Mechanism sections,") == true
+        && summary?.contains("zero Gap sections.") == true
+        && summary?.contains("zero Mechanism sections (") == false
+        && summary?.contains("zero Gap sections (") == false
+        && verifier.failures.isEmpty,
+      failureText(verifier)
+    )
   }
 
   func testShardIndexCheckRejectsStatusCensusMismatch() throws {
