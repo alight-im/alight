@@ -153,24 +153,48 @@ public enum Control {
     case keepButWarn(String)
     /// Stop it and start a fresh one, for this reason.
     case replace(String)
+    /// Leave it running and fail this command, for this reason: replacing
+    /// it would put another install's build in charge of the machine.
+    case refuse(String)
   }
 
   /// Whether the daemon that answered `ping` serves this command line, given
   /// the config this command runs with and the `cairnd` beside it (its path
   /// and modification time, when found).
+  ///
+  /// `machineHome` is true when the command uses the machine's own Cairn
+  /// home (no `CAIRN_HOME`). There, a daemon running from an installed app
+  /// (`….app/Contents/…`) is replaced only by the `cairn` of that same app:
+  /// a `cairn` from a development build that replaced it would leave every
+  /// agent's workspaces served by a binary that may vanish (a scratch
+  /// folder). Such a command fails and says so. A daemon that is not an
+  /// installed app's (a stray development one) is replaced as usual, so the
+  /// installed `cairn` always takes the machine back.
   public static func verdict(
-    ping: JSONValue, config: ClientConfig, sibling: (path: String, modified: Double)?
+    ping: JSONValue, config: ClientConfig, sibling: (path: String, modified: Double)?,
+    machineHome: Bool = false
   ) -> DaemonVerdict {
     if ping["stopping"]?.boolean == true {
       return .replace("it is stopping")
     }
+    let running = ping["binary"]?.string
+    let foreign =
+      machineHome && running != sibling?.path
+      && (running?.contains(".app/Contents/") ?? false)
+    func replaceOrRefuse(_ reason: String) -> DaemonVerdict {
+      guard foreign, let running else { return .replace(reason) }
+      return .refuse(
+        "the machine's workspace daemon runs \(running) and \(reason); this cairn is "
+          + "from another install (\(sibling?.path ?? "unknown")) and will not replace it. "
+          + "Use the installed cairn, or set CAIRN_HOME to a separate home for this build")
+    }
     // A daemon of an older build would ignore what this command sends
     // (pathspecs, for one) and answer for the whole workspace.
     if ping["protocol"]?.unsignedInteger != Self.`protocol` {
-      return .replace("it speaks an older protocol")
+      return replaceOrRefuse("it speaks another protocol")
     }
     if ping["token"]?.string != fingerprint(config.token) {
-      return .replace("it is signed in with another token")
+      return replaceOrRefuse("it is signed in with another token")
     }
     // The same `cairnd` file rewritten since the daemon started: an update
     // installed a newer build. Another install's daemon is left alone.
@@ -187,6 +211,20 @@ public enum Control {
           + "run `cairn daemon restart` to start it with this configuration")
     }
     return .keep
+  }
+
+  /// The environment a daemon starts with. The machine's daemon (no
+  /// `CAIRN_HOME`) serves every command on the machine for days, so it takes
+  /// its server and token from `config.json` only: a `CAIRN_SERVER` or
+  /// `CAIRN_TOKEN` meant for the one command that happened to start it would
+  /// otherwise stay in charge (a development `127.0.0.1:8800` did, for days).
+  /// A daemon for a separate `CAIRN_HOME` is that setup's own and keeps them.
+  static func daemonEnvironment(_ environment: [String: String]) -> [String: String] {
+    guard environment["CAIRN_HOME"] == nil else { return environment }
+    var cleaned = environment
+    cleaned["CAIRN_SERVER"] = nil
+    cleaned["CAIRN_TOKEN"] = nil
+    return cleaned
   }
 
   /// The `cairnd` beside this executable and when it was last modified.
@@ -213,7 +251,13 @@ public enum Control {
         ping = nil
       }
       if let ping {
-        switch verdict(ping: ping, config: ClientConfig.load(), sibling: siblingDaemon()) {
+        let machineHome = ProcessInfo.processInfo.environment["CAIRN_HOME"] == nil
+        switch verdict(
+          ping: ping, config: ClientConfig.load(), sibling: siblingDaemon(),
+          machineHome: machineHome)
+        {
+        case .refuse(let reason):
+          throw ClientError(reason)
         case .keep:
           return info
         case .keepButWarn(let warning):
@@ -514,7 +558,7 @@ public enum Control {
     try addOpen(STDIN_FILENO, "/dev/null", O_RDONLY)
     try addOpen(STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND)
     try addOpen(STDERR_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND)
-    let environment = ProcessInfo.processInfo.environment
+    let environment = daemonEnvironment(ProcessInfo.processInfo.environment)
       .map { strdup("\($0.key)=\($0.value)") }
     defer {
       for pointer in environment { free(pointer) }
@@ -850,7 +894,11 @@ public actor Daemon {
   public init() throws {
     // Following the file, not a copy read once: a daemon runs for days,
     // and `cairn login` to another server must reach it without a restart.
-    let api = try ClientApi(following: FollowedConfig())
+    // The machine's daemon follows config.json only; see
+    // `Control.daemonEnvironment`.
+    let api = try ClientApi(
+      following: FollowedConfig(
+        environment: Control.daemonEnvironment(ProcessInfo.processInfo.environment)))
     self.api = api
     self.settings = { await api.settings() }
     do {

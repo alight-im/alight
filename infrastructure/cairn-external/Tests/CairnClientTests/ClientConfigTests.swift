@@ -52,9 +52,13 @@ private func tempHome(_ name: String) -> URL {
 
 @Test func testLoadDefaultsAndTrimsTrailingSlash() throws {
   let home = tempHome("defaults")
-  // No file at all: the default server fills in.
+  // No file at all: no server, never a development default; the client
+  // refuses to start instead.
   let loaded = ClientConfig.load(environment: ["CAIRN_HOME": home.path])
-  #expect(loaded.server == "http://127.0.0.1:8787")
+  #expect(loaded.server == "")
+  #expect(throws: ClientError.self) {
+    _ = try ClientApi(config: ClientConfig(server: loaded.server, token: "t"))
+  }
   #expect(loaded.token == "")
   // A trailing slash is trimmed, several of them too.
   let slashed = ClientConfig.load(environment: [

@@ -385,11 +385,9 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
 }
 
 @Test func testNoServerConfigured() async throws {
-  do {
+  // No server is never filled in with a default: the client refuses.
+  #expect(throws: ClientError.self) {
     _ = try ClientApi(config: ClientConfig(server: " , ", token: "t"))
-    Issue.record("init should have failed")
-  } catch let error as ClientError {
-    #expect(error.description == "no server configured")
   }
 }
 

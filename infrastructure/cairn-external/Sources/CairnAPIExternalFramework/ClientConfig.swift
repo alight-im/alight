@@ -168,8 +168,11 @@ public struct ClientConfig: Codable, Sendable, Equatable {
       .resolved(environment: environment)
   }
 
-  /// This config with the environment's overrides applied, the default
-  /// server filled in and trailing slashes dropped.
+  /// This config with the environment's overrides applied and trailing
+  /// slashes dropped. There is no built-in server: a missing or unreadable
+  /// `config.json` leaves it empty, and the client refuses to start
+  /// (`cairn login` names one), rather than quietly talking to a
+  /// development address while the saved server is ignored.
   private func resolved(environment: [String: String]) -> ClientConfig {
     var config = self
     if let server = environment["CAIRN_SERVER"] {
@@ -177,9 +180,6 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     }
     if let token = environment["CAIRN_TOKEN"] {
       config.token = token
-    }
-    if config.server.isEmpty {
-      config.server = "http://127.0.0.1:8787"
     }
     while config.server.hasSuffix("/") {
       config.server.removeLast()

@@ -141,6 +141,53 @@ struct DaemonVerdictTests {
     }
   }
 
+  @Test func theMachineDaemonOfAnotherInstallIsNeverReplacedByThisOne() {
+    // A development cairn (scratch build) meets the installed app's daemon
+    // of another protocol on the machine's home: it fails instead of
+    // putting its own scratch cairnd in charge of every workspace.
+    let installed = ping(["protocol": .number(13), "binary": .string("/apps/Cairn.app/Contents/MacOS/cairnd")])
+    guard case .refuse = Control.verdict(
+      ping: installed, config: config, sibling: ("/scratch/build/cairnd", 2_000), machineHome: true)
+    else {
+      Issue.record("a cairn from another install replaced the machine's daemon")
+      return
+    }
+    // The installed cairn beside it still replaces it, and a separate home
+    // (CAIRN_HOME) is that build's own to manage.
+    guard case .replace = Control.verdict(
+      ping: installed, config: config, sibling: ("/apps/Cairn.app/Contents/MacOS/cairnd", 2_000), machineHome: true),
+      case .replace = Control.verdict(
+        ping: installed, config: config, sibling: ("/scratch/build/cairnd", 2_000), machineHome: false),
+      // And the installed cairn takes the machine back from a stray
+      // development daemon.
+      case .replace = Control.verdict(
+        ping: ping(["protocol": .number(13), "binary": .string("/scratch/build/cairnd")]),
+        config: config, sibling: ("/apps/Cairn.app/Contents/MacOS/cairnd", 2_000), machineHome: true)
+    else {
+      Issue.record("the installed cairn, or a separate home, could not replace an old daemon")
+      return
+    }
+  }
+
+  @Test func theMachineDaemonNeverInheritsAServerOverride() {
+    let command = ["CAIRN_SERVER": "http://127.0.0.1:8800", "CAIRN_TOKEN": "dev", "PATH": "/bin"]
+    let machine = Control.daemonEnvironment(command)
+    #expect(machine["CAIRN_SERVER"] == nil && machine["CAIRN_TOKEN"] == nil)
+    #expect(machine["PATH"] == "/bin")
+    // The configured server is what such a daemon then uses.
+    let home = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-machine-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+    try? Data(#"{"server": "https://cairn.example", "token": "tok"}"#.utf8)
+      .write(to: home.appendingPathComponent("config.json"))
+    let followed = ClientConfig.load(homeDirectory: home, environment: machine)
+    #expect(followed.server == "https://cairn.example")
+    // A separate home is that setup's own: its overrides stay.
+    let separate = Control.daemonEnvironment(command.merging(["CAIRN_HOME": "/x"]) { a, _ in a })
+    #expect(separate["CAIRN_SERVER"] == "http://127.0.0.1:8800")
+  }
+
   @Test func aDaemonSignedInWithAnotherTokenIsReplaced() {
     guard case .replace = Control.verdict(
       ping: ping(["token": .string(Control.fingerprint("other"))]), config: config, sibling: nil)

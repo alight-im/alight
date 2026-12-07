@@ -113,10 +113,22 @@ struct ReplicationLogPosition: Sendable, Equatable {
 
 /// A peer-to-peer consensus or forwarding message.
 public enum ReplicationMessage: Sendable {
-  /// Requests a vote for a candidate's term and log position.
-  case vote(term: Number, candidate: String, lastIndex: Number, lastTerm: Number)
+  /// Requests a vote for a candidate's term and log position. A member that
+  /// heard from a leader within the election timeout refuses it without
+  /// adopting the term, unless `transfer` says the leader asked the
+  /// candidate to stand (``transfer(term:index:)``).
+  case vote(term: Number, candidate: String, lastIndex: Number, lastTerm: Number, transfer: Bool = false)
   /// Answers a vote request.
   case voted(term: Number, granted: Bool)
+  /// Asks whether the member would vote for the candidate in `term`, the
+  /// candidate's next term, without changing anyone's term or vote: a
+  /// candidate stands only once a majority would elect it, so a member cut
+  /// off or starved of time cannot inflate the group's term and depose a
+  /// working leader.
+  case preVote(term: Number, candidate: String, lastIndex: Number, lastTerm: Number)
+  /// Answers a pre-vote: `term` is the asked term when granted, else the
+  /// member's own.
+  case preVoted(term: Number, granted: Bool)
   /// Sends a leader's contiguous log suffix and commit index.
   case append(term: Number, leader: String, previousIndex: Number, previousTerm: Number, entries: [ReplicationEntry], commit: Number, live: [String])
   /// Answers an append request with the last accepted index.
@@ -136,10 +148,14 @@ public enum ReplicationMessage: Sendable {
   public func encodedValue() throws -> Data {
     let fields: [DocumentField]
     switch self {
-    case .vote(let term, let candidate, let lastIndex, let lastTerm):
-      fields = [DocumentField("type", .text("vote")), DocumentField("term", .number(term)), DocumentField("candidate", .text(candidate)), DocumentField("lastIndex", .number(lastIndex)), DocumentField("lastTerm", .number(lastTerm))]
+    case .vote(let term, let candidate, let lastIndex, let lastTerm, let transfer):
+      fields = [DocumentField("type", .text(transfer ? "transferVote" : "vote")), DocumentField("term", .number(term)), DocumentField("candidate", .text(candidate)), DocumentField("lastIndex", .number(lastIndex)), DocumentField("lastTerm", .number(lastTerm))]
     case .voted(let term, let granted):
       fields = [DocumentField("type", .text("voted")), DocumentField("term", .number(term)), DocumentField("granted", .bool(granted))]
+    case .preVote(let term, let candidate, let lastIndex, let lastTerm):
+      fields = [DocumentField("type", .text("preVote")), DocumentField("term", .number(term)), DocumentField("candidate", .text(candidate)), DocumentField("lastIndex", .number(lastIndex)), DocumentField("lastTerm", .number(lastTerm))]
+    case .preVoted(let term, let granted):
+      fields = [DocumentField("type", .text("preVoted")), DocumentField("term", .number(term)), DocumentField("granted", .bool(granted))]
     case .append(let term, let leader, let previousIndex, let previousTerm, let entries, let commit, let live):
       fields = [
         DocumentField("type", .text("append")), DocumentField("term", .number(term)), DocumentField("leader", .text(leader)),
@@ -177,12 +193,18 @@ public enum ReplicationMessage: Sendable {
       throw KwiftDBError.invalidEncoding("replication message is not a typed document")
     }
     switch type {
-    case "vote":
+    case "vote", "transferVote":
       try fields(document, ["type", "term", "candidate", "lastIndex", "lastTerm"])
-      return .vote(term: try number("term", document), candidate: try text("candidate", document), lastIndex: try number("lastIndex", document), lastTerm: try number("lastTerm", document))
+      return .vote(term: try number("term", document), candidate: try text("candidate", document), lastIndex: try number("lastIndex", document), lastTerm: try number("lastTerm", document), transfer: type == "transferVote")
     case "voted":
       try fields(document, ["type", "term", "granted"])
       return .voted(term: try number("term", document), granted: try bool("granted", document))
+    case "preVote":
+      try fields(document, ["type", "term", "candidate", "lastIndex", "lastTerm"])
+      return .preVote(term: try number("term", document), candidate: try text("candidate", document), lastIndex: try number("lastIndex", document), lastTerm: try number("lastTerm", document))
+    case "preVoted":
+      try fields(document, ["type", "term", "granted"])
+      return .preVoted(term: try number("term", document), granted: try bool("granted", document))
     case "append":
       try fields(document, ["type", "term", "leader", "previousIndex", "previousTerm", "entries", "commit", "live"])
       guard case .list(let entryValues)? = document["entries"], case .list(let liveValues)? = document["live"] else {

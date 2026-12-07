@@ -147,7 +147,8 @@ public actor ClientApi {
     }
     let servers = ClientConfig.serverRoots(config.server)
     guard !servers.isEmpty else {
-      throw ClientError("no server configured")
+      throw ClientError(
+        "no Cairn server configured: config.json is missing, unreadable or names none; run `cairn login <server> <token>` (or set CAIRN_SERVER)")
     }
     self.roots = servers.map { "\($0)/api" }
     self.server = servers.joined(separator: ",")

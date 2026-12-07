@@ -117,6 +117,14 @@ public actor ReplicationNode {
   /// log (``heartbeat(at:)``).
   private var leadership: (term: Number, firstIndex: Number)?
   private var votes: Set<String> = []
+  /// The members granting this member's pre-vote for `term`, while it asks.
+  private var preVotes: (term: Number, granted: Set<String>)?
+  /// When this member last heard from a leader of its term: within an
+  /// election timeout of it, the member refuses pre-votes and votes that
+  /// would depose that leader.
+  private var leaderContact = Date.distantPast
+  /// When this member last became leader (check-quorum's grace).
+  private var leaderSince = Date.distantPast
   private var nextIndex: [String: Number] = [:]
   private var matchIndex: [String: Number] = [:]
   private var lastHeard: [String: Date] = [:]
@@ -242,8 +250,9 @@ public actor ReplicationNode {
         lastHeartbeat = date
         if let target = transferTarget(at: date) { sendTransfer(to: target) }
       }
+      try await checkQuorum(at: date)
     } else if date >= electionDeadline && lastIndex > .zero && members.contains(where: { $0.id == group.me }) {
-      try await beginElection(at: date)
+      try await beginPreVote(at: date)
     }
     try await retryCommittedEntries(at: date)
     return takeMessages()
@@ -286,10 +295,14 @@ public actor ReplicationNode {
       throw KwiftDBError.invalidEncoding("message sender is not a group member")
     }
     switch message {
-    case .vote(let incomingTerm, let candidate, let candidateIndex, let candidateLastTerm):
-      try await handleVote(from: sender, term: incomingTerm, candidate: candidate, lastIndex: candidateIndex, lastTerm: candidateLastTerm, at: date)
+    case .vote(let incomingTerm, let candidate, let candidateIndex, let candidateLastTerm, let transfer):
+      try await handleVote(from: sender, term: incomingTerm, candidate: candidate, lastIndex: candidateIndex, lastTerm: candidateLastTerm, transfer: transfer, at: date)
     case .voted(let incomingTerm, let granted):
       try await handleVoted(from: sender, term: incomingTerm, granted: granted, at: date)
+    case .preVote(let askedTerm, let candidate, let candidateIndex, let candidateLastTerm):
+      try await handlePreVote(from: sender, term: askedTerm, candidate: candidate, lastIndex: candidateIndex, lastTerm: candidateLastTerm, at: date)
+    case .preVoted(let incomingTerm, let granted):
+      try await handlePreVoted(from: sender, term: incomingTerm, granted: granted, at: date)
     case .append(let incomingTerm, let leader, let previousIndex, let previousTerm, let entries, let leaderCommit, let live):
       try await handleAppend(from: sender, term: incomingTerm, leader: leader, previousIndex: previousIndex, previousTerm: previousTerm, entries: entries, leaderCommit: leaderCommit, live: live, at: date)
     case .appended(let incomingTerm, let success, let last):
@@ -301,7 +314,9 @@ public actor ReplicationNode {
     case .transfer(let leaderTerm, let requiredIndex):
       if role == .follower, knownLeader == sender, leaderTerm == term,
          date < electionDeadline, appliedIndex == requiredIndex, lastIndex == requiredIndex {
-        try await beginElection(at: date)
+        // The leader asked: no pre-vote, and the vote overrides the other
+        // members' loyalty to that leader.
+        try await beginElection(at: date, transfer: true)
       }
     case .forward(let payload, let notes):
       try await handleForward(from: sender, payload: payload, notes: notes)
@@ -403,7 +418,77 @@ public actor ReplicationNode {
   /// Closes the separate replication log database.
   public func close() async throws { try await log.close() }
 
-  private func beginElection(at date: Date) async throws {
+  /// Asks every member whether it would vote for this member in the next
+  /// term; stands only once a majority would (``ReplicationMessage/preVote(term:candidate:lastIndex:lastTerm:)``).
+  private func beginPreVote(at date: Date) async throws {
+    let next = try Self.incremented(term)
+    preVotes = (next, [group.me])
+    resetElectionDeadline(from: date)
+    if 1 >= majority {
+      try await beginElection(at: date)
+      return
+    }
+    let (index, lastTerm) = try await lastPosition()
+    for member in members where member.id != group.me {
+      outgoing.append(PeerMessage(member: member.id, message: .preVote(term: next, candidate: group.me, lastIndex: index, lastTerm: lastTerm)))
+    }
+  }
+
+  /// Whether this member heard from a working leader within the shortest
+  /// election timeout, or leads itself: then no candidate needs its vote.
+  private func hasLeader(at date: Date) -> Bool {
+    role == .leader || (knownLeader != nil && date.timeIntervalSince(leaderContact) < ReplicationTuning.electionSeconds)
+  }
+
+  private func handlePreVote(from sender: String, term asked: Number, candidate: String, lastIndex candidateIndex: Number, lastTerm candidateTerm: Number, at date: Date) async throws {
+    guard sender == candidate else { return }
+    var granted = false
+    if asked > term, !hasLeader(at: date), members.contains(where: { $0.id == candidate }) {
+      let (localIndex, localTerm) = try await lastPosition()
+      granted = candidateTerm > localTerm || (candidateTerm == localTerm && candidateIndex >= localIndex)
+    }
+    outgoing.append(PeerMessage(member: sender, message: .preVoted(term: granted ? asked : term, granted: granted)))
+  }
+
+  private func handlePreVoted(from sender: String, term incoming: Number, granted: Bool, at date: Date) async throws {
+    if !granted, incoming > term {
+      // A member ahead of this one: follow its term, as any message does.
+      term = incoming
+      vote = nil
+      role = .follower
+      knownLeader = nil
+      preVotes = nil
+      try await log.store(term: term, vote: nil)
+      resetElectionDeadline(from: date)
+      return
+    }
+    guard granted, role != .leader, var asking = preVotes, asking.term == incoming,
+          incoming == (try Self.incremented(term)), members.contains(where: { $0.id == sender }) else { return }
+    asking.granted.insert(sender)
+    preVotes = asking
+    if asking.granted.count >= majority { try await beginElection(at: date) }
+  }
+
+  /// Check-quorum: a leader that has not heard from a majority within an
+  /// election timeout steps down, so a leader cut off from the group stops
+  /// accepting writes it cannot commit, and the members that still hear it
+  /// do not keep refusing the majority's new leader for it.
+  private func checkQuorum(at date: Date) async throws {
+    guard role == .leader, members.count > 1,
+          date.timeIntervalSince(leaderSince) >= 2 * ReplicationTuning.electionSeconds else { return }
+    let heard = members.filter { member in
+      member.id == group.me || lastHeard[member.id].map { date.timeIntervalSince($0) < 2 * ReplicationTuning.electionSeconds } == true
+    }.count
+    guard heard < majority else { return }
+    logger.warning("leader steps down: heard from \(heard) of \(members.count) members within the election timeout")
+    role = .follower
+    knownLeader = nil
+    leadership = nil
+    resetElectionDeadline(from: date)
+  }
+
+  private func beginElection(at date: Date, transfer: Bool = false) async throws {
+    preVotes = nil
     term = try Self.incremented(term)
     vote = group.me
     role = .candidate
@@ -413,13 +498,19 @@ public actor ReplicationNode {
     resetElectionDeadline(from: date)
     let (index, lastTerm) = try await lastPosition()
     for member in members where member.id != group.me {
-      outgoing.append(PeerMessage(member: member.id, message: .vote(term: term, candidate: group.me, lastIndex: index, lastTerm: lastTerm)))
+      outgoing.append(PeerMessage(member: member.id, message: .vote(term: term, candidate: group.me, lastIndex: index, lastTerm: lastTerm, transfer: transfer)))
     }
     if votes.count >= majority { try await becomeLeader(at: date) }
   }
 
-  private func handleVote(from sender: String, term incoming: Number, candidate: String, lastIndex candidateIndex: Number, lastTerm candidateTerm: Number, at date: Date) async throws {
+  private func handleVote(from sender: String, term incoming: Number, candidate: String, lastIndex candidateIndex: Number, lastTerm candidateTerm: Number, transfer: Bool, at date: Date) async throws {
     guard sender == candidate else { return }
+    // Loyal to a working leader: a vote that would depose it is refused
+    // without taking its term, unless that leader handed over.
+    if incoming > term, !transfer, hasLeader(at: date) {
+      outgoing.append(PeerMessage(member: sender, message: .voted(term: term, granted: false)))
+      return
+    }
     if incoming > term {
       term = incoming
       vote = nil
@@ -459,6 +550,8 @@ public actor ReplicationNode {
   private func becomeLeader(at date: Date) async throws {
     role = .leader
     knownLeader = group.me
+    leaderSince = date
+    preVotes = nil
     lastHeard = [:]
     events.append(.becameLeader(term: term))
     let next = try Self.incremented(lastIndex)
@@ -489,8 +582,10 @@ public actor ReplicationNode {
     }
     role = .follower
     knownLeader = leader
+    preVotes = nil
     resetElectionDeadline(from: date)
     if leader != sender { throw KwiftDBError.invalidEncoding("append sender does not match its leader id") }
+    leaderContact = date
     // Time this member spends writing and applying the leader's entries is
     // not the leader's silence: the timeout restarts when handling ends, or
     // a follower slowed by a large entry would depose the leader that sent it.
@@ -591,8 +686,10 @@ public actor ReplicationNode {
     if incoming > term { term = incoming; vote = nil; try await log.store(term: term, vote: nil) }
     role = .follower
     knownLeader = leader
+    preVotes = nil
     resetElectionDeadline(from: date)
     guard leader == sender else { throw KwiftDBError.invalidEncoding("snapshot sender does not match its leader id") }
+    leaderContact = date
     // Installing the leader's snapshot is not the leader's silence either
     // (``handleAppend``).
     let handling = ContinuousClock.now
@@ -634,6 +731,7 @@ public actor ReplicationNode {
   private func handleInstalled(from sender: String, term incoming: Number, at date: Date) async throws {
     if incoming > term { term = incoming; vote = nil; role = .follower; try await log.store(term: term, vote: nil); resetElectionDeadline(from: date); return }
     guard role == .leader, incoming == term else { return }
+    lastHeard[sender] = date
     let index = appliedIndex
     matchIndex[sender] = index
     nextIndex[sender] = try Self.incremented(index)

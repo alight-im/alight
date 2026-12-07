@@ -38,7 +38,18 @@ struct ReplicationAppendChunkTests {
     try await leader.start(at: start)
     try await follower.start(at: start)
 
-    let votes = try await leader.tick(at: election)
+    // The candidate asks first (pre-vote), then stands.
+    let preVotes = try await leader.tick(at: election)
+    guard let preVote = preVotes.first else {
+      Issue.record("the candidate did not ask for a pre-vote")
+      return
+    }
+    let preVoteReplies = try await follower.receive(from: "leader", message: preVote.message, at: election)
+    guard let preVoteReply = preVoteReplies.first else {
+      Issue.record("the follower did not answer the pre-vote")
+      return
+    }
+    let votes = try await leader.receive(from: "follower", message: preVoteReply.message, at: election)
     guard let vote = votes.first else {
       Issue.record("the candidate did not request a vote")
       return
