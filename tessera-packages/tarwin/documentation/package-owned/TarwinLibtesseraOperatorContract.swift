@@ -473,5 +473,7 @@ enum TarwinLibtesseraOperatorContract {
         Choices made where the specification is silent are LT-001 to LT-069 in
         `../docs/decisions.md`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

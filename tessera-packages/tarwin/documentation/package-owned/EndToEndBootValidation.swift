@@ -607,5 +607,7 @@ enum EndToEndBootValidation {
         compares it with the ledger. The benchmark runs each at two sizes and fails
         if the rate drops as the input doubles.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -107,5 +107,7 @@ enum SecurityExecutionProbeValidation {
         - Rows are development evidence. They are not acceptance records for the
           `security.*` cases of the conformance catalog.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

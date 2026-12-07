@@ -2291,6 +2291,19 @@ tarwin_aarch64_write_cnthctl:
     ret
 
 .balign 16
+.globl tarwin_aarch64_read_cntkctl
+tarwin_aarch64_read_cntkctl:
+    bti c
+    mrs x0, cntkctl_el1
+    ret
+
+.globl tarwin_aarch64_write_cntkctl
+tarwin_aarch64_write_cntkctl:
+    bti c
+    msr cntkctl_el1, x0
+    isb
+    ret
+
 .globl tarwin_aarch64_read_cntvoff
 tarwin_aarch64_read_cntvoff:
     bti c
@@ -2302,6 +2315,103 @@ tarwin_aarch64_read_cntvoff:
 tarwin_aarch64_write_cntvoff:
     bti c
     msr cntvoff_el2, x0
+    isb
+    ret
+
+/* Lower-level architectural timer register frames.  The hypervisor owns
+ * their context switching: CVAL is the migration-stable compare state, TVAL
+ * is a dynamic relative view, and CTL carries only ENABLE/IMASK as input
+ * because ISTATUS is derived machine output.  Writes carry the ISB needed
+ * before depending on newly programmed timer state or returning toward a
+ * lower exception level.
+ */
+.balign 16
+.globl tarwin_aarch64_read_cntv_ctl
+tarwin_aarch64_read_cntv_ctl:
+    bti c
+    mrs x0, cntv_ctl_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntv_ctl
+tarwin_aarch64_write_cntv_ctl:
+    bti c
+    msr cntv_ctl_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntv_cval
+tarwin_aarch64_read_cntv_cval:
+    bti c
+    mrs x0, cntv_cval_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntv_cval
+tarwin_aarch64_write_cntv_cval:
+    bti c
+    msr cntv_cval_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntv_tval
+tarwin_aarch64_read_cntv_tval:
+    bti c
+    mrs x0, cntv_tval_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntv_tval
+tarwin_aarch64_write_cntv_tval:
+    bti c
+    msr cntv_tval_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntp_ctl
+tarwin_aarch64_read_cntp_ctl:
+    bti c
+    mrs x0, cntp_ctl_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntp_ctl
+tarwin_aarch64_write_cntp_ctl:
+    bti c
+    msr cntp_ctl_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntp_cval
+tarwin_aarch64_read_cntp_cval:
+    bti c
+    mrs x0, cntp_cval_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntp_cval
+tarwin_aarch64_write_cntp_cval:
+    bti c
+    msr cntp_cval_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cntp_tval
+tarwin_aarch64_read_cntp_tval:
+    bti c
+    mrs x0, cntp_tval_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cntp_tval
+tarwin_aarch64_write_cntp_tval:
+    bti c
+    msr cntp_tval_el0, x0
     isb
     ret
 
@@ -2481,6 +2591,115 @@ tarwin_aarch64_write_vttbr:
     bti c
     msr vttbr_el2, x0
     isb
+    ret
+
+/* FEAT_S2PIE and FEAT_S2POE permission registers.  They are optional at
+ * execution time, so use the architectural encodings rather than requiring
+ * the assembler to name them.  Swift gates every call on machine-wide feature
+ * evidence; writes carry ISB before dependent translation use. */
+.balign 16
+.globl tarwin_aarch64_read_s2pir
+tarwin_aarch64_read_s2pir:
+    bti c
+    mrs x0, s3_4_c10_c2_5
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_s2pir
+tarwin_aarch64_write_s2pir:
+    bti c
+    msr s3_4_c10_c2_5, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_s2por
+tarwin_aarch64_read_s2por:
+    bti c
+    mrs x0, s3_0_c10_c2_5
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_s2por
+tarwin_aarch64_write_s2por:
+    bti c
+    msr s3_0_c10_c2_5, x0
+    isb
+    ret
+
+/* FEAT_HDBSS dirty-state tracking structure registers.  Swift validates the
+ * complete base/size and producer encodings before a write; these routines
+ * only move exact machine state.  Writes carry ISB so a following use of the
+ * stage-two regime observes the structure controls.
+ */
+.balign 16
+.globl tarwin_aarch64_read_hdbssbr
+tarwin_aarch64_read_hdbssbr:
+    bti c
+    mrs x0, hdbssbr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_hdbssbr
+tarwin_aarch64_write_hdbssbr:
+    bti c
+    msr hdbssbr_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_hdbssprod
+tarwin_aarch64_read_hdbssprod:
+    bti c
+    mrs x0, hdbssprod_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_hdbssprod
+tarwin_aarch64_write_hdbssprod:
+    bti c
+    msr hdbssprod_el2, x0
+    isb
+    ret
+
+/* FEAT_AMUv1 activity-monitor counter reads.  The counters are read-only
+ * machine evidence at every exception level that may access them; there is
+ * nothing to write and nothing to synchronize, so no ISB is needed.  Swift
+ * gates every read on machine-wide feature evidence and validated group
+ * counts, because without FEAT_AMU the accesses are undefined. */
+.balign 16
+.globl tarwin_aarch64_read_amcgcr
+tarwin_aarch64_read_amcgcr:
+    bti c
+    mrs x0, amcgcr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_amevcntr00
+tarwin_aarch64_read_amevcntr00:
+    bti c
+    mrs x0, amevcntr00_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_amevcntr01
+tarwin_aarch64_read_amevcntr01:
+    bti c
+    mrs x0, amevcntr01_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_amevcntr02
+tarwin_aarch64_read_amevcntr02:
+    bti c
+    mrs x0, amevcntr02_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_amevcntr03
+tarwin_aarch64_read_amevcntr03:
+    bti c
+    mrs x0, amevcntr03_el0
     ret
 
 .balign 16
@@ -3169,6 +3388,295 @@ tarwin_aarch64_gic_cpu_init:
     mov x0, #1
     ret
 9:  mov x0, xzr
+    ret
+
+/* Virtual GICv3 CPU-interface primitives.  These are hypervisor-register
+ * accesses only: selecting the vCPU, pinning/saving its state, sequencing the
+ * accesses with lower-level entry and proving device backing remain hypervisor
+ * composition invariants.  Indexed accessors return zero or write nothing for
+ * an out-of-range index; the Swift architecture surface validates architectural
+ * width before use, while the fail-closed dispatch keeps a bad call from
+ * accessing an unimplemented neighbouring register encoding.
+ */
+.balign 16
+.globl tarwin_aarch64_ich_read_vtr
+tarwin_aarch64_ich_read_vtr:
+    bti c
+    mrs x0, ich_vtr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_vmcr
+tarwin_aarch64_ich_read_vmcr:
+    bti c
+    mrs x0, ich_vmcr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_write_vmcr
+tarwin_aarch64_ich_write_vmcr:
+    bti c
+    msr ich_vmcr_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_hcr
+tarwin_aarch64_ich_read_hcr:
+    bti c
+    mrs x0, ich_hcr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_write_hcr
+tarwin_aarch64_ich_write_hcr:
+    bti c
+    msr ich_hcr_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_misr
+tarwin_aarch64_ich_read_misr:
+    bti c
+    mrs x0, ich_misr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_eisr
+tarwin_aarch64_ich_read_eisr:
+    bti c
+    mrs x0, ich_eisr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_elrsr
+tarwin_aarch64_ich_read_elrsr:
+    bti c
+    mrs x0, ich_elrsr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_lr
+tarwin_aarch64_ich_read_lr:
+    bti c
+    cmp x0, #0
+    b.eq 0f
+    cmp x0, #1
+    b.eq 1f
+    cmp x0, #2
+    b.eq 2f
+    cmp x0, #3
+    b.eq 3f
+    cmp x0, #4
+    b.eq 4f
+    cmp x0, #5
+    b.eq 5f
+    cmp x0, #6
+    b.eq 6f
+    cmp x0, #7
+    b.eq 7f
+    cmp x0, #8
+    b.eq 8f
+    cmp x0, #9
+    b.eq 9f
+    cmp x0, #10
+    b.eq 10f
+    cmp x0, #11
+    b.eq 11f
+    cmp x0, #12
+    b.eq 12f
+    cmp x0, #13
+    b.eq 13f
+    cmp x0, #14
+    b.eq 14f
+    cmp x0, #15
+    b.eq 15f
+    mov x0, xzr
+    ret
+0:  mrs x0, ich_lr0_el2
+    ret
+1:  mrs x0, ich_lr1_el2
+    ret
+2:  mrs x0, ich_lr2_el2
+    ret
+3:  mrs x0, ich_lr3_el2
+    ret
+4:  mrs x0, ich_lr4_el2
+    ret
+5:  mrs x0, ich_lr5_el2
+    ret
+6:  mrs x0, ich_lr6_el2
+    ret
+7:  mrs x0, ich_lr7_el2
+    ret
+8:  mrs x0, ich_lr8_el2
+    ret
+9:  mrs x0, ich_lr9_el2
+    ret
+10: mrs x0, ich_lr10_el2
+    ret
+11: mrs x0, ich_lr11_el2
+    ret
+12: mrs x0, ich_lr12_el2
+    ret
+13: mrs x0, ich_lr13_el2
+    ret
+14: mrs x0, ich_lr14_el2
+    ret
+15: mrs x0, ich_lr15_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_write_lr
+tarwin_aarch64_ich_write_lr:
+    bti c
+    cmp x0, #0
+    b.eq 0f
+    cmp x0, #1
+    b.eq 1f
+    cmp x0, #2
+    b.eq 2f
+    cmp x0, #3
+    b.eq 3f
+    cmp x0, #4
+    b.eq 4f
+    cmp x0, #5
+    b.eq 5f
+    cmp x0, #6
+    b.eq 6f
+    cmp x0, #7
+    b.eq 7f
+    cmp x0, #8
+    b.eq 8f
+    cmp x0, #9
+    b.eq 9f
+    cmp x0, #10
+    b.eq 10f
+    cmp x0, #11
+    b.eq 11f
+    cmp x0, #12
+    b.eq 12f
+    cmp x0, #13
+    b.eq 13f
+    cmp x0, #14
+    b.eq 14f
+    cmp x0, #15
+    b.eq 15f
+    ret
+0:  msr ich_lr0_el2, x1
+    ret
+1:  msr ich_lr1_el2, x1
+    ret
+2:  msr ich_lr2_el2, x1
+    ret
+3:  msr ich_lr3_el2, x1
+    ret
+4:  msr ich_lr4_el2, x1
+    ret
+5:  msr ich_lr5_el2, x1
+    ret
+6:  msr ich_lr6_el2, x1
+    ret
+7:  msr ich_lr7_el2, x1
+    ret
+8:  msr ich_lr8_el2, x1
+    ret
+9:  msr ich_lr9_el2, x1
+    ret
+10: msr ich_lr10_el2, x1
+    ret
+11: msr ich_lr11_el2, x1
+    ret
+12: msr ich_lr12_el2, x1
+    ret
+13: msr ich_lr13_el2, x1
+    ret
+14: msr ich_lr14_el2, x1
+    ret
+15: msr ich_lr15_el2, x1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_read_apr
+tarwin_aarch64_ich_read_apr:
+    bti c
+    cbnz x0, 10f
+    cmp x1, #0
+    b.eq 0f
+    cmp x1, #1
+    b.eq 1f
+    cmp x1, #2
+    b.eq 2f
+    cmp x1, #3
+    b.eq 3f
+    mov x0, xzr
+    ret
+0:  mrs x0, ich_ap0r0_el2
+    ret
+1:  mrs x0, ich_ap0r1_el2
+    ret
+2:  mrs x0, ich_ap0r2_el2
+    ret
+3:  mrs x0, ich_ap0r3_el2
+    ret
+10: cmp x1, #0
+    b.eq 11f
+    cmp x1, #1
+    b.eq 12f
+    cmp x1, #2
+    b.eq 13f
+    cmp x1, #3
+    b.eq 14f
+    mov x0, xzr
+    ret
+11: mrs x0, ich_ap1r0_el2
+    ret
+12: mrs x0, ich_ap1r1_el2
+    ret
+13: mrs x0, ich_ap1r2_el2
+    ret
+14: mrs x0, ich_ap1r3_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_ich_write_apr
+tarwin_aarch64_ich_write_apr:
+    bti c
+    cbnz x0, 10f
+    cmp x1, #0
+    b.eq 0f
+    cmp x1, #1
+    b.eq 1f
+    cmp x1, #2
+    b.eq 2f
+    cmp x1, #3
+    b.eq 3f
+    ret
+0:  msr ich_ap0r0_el2, x2
+    ret
+1:  msr ich_ap0r1_el2, x2
+    ret
+2:  msr ich_ap0r2_el2, x2
+    ret
+3:  msr ich_ap0r3_el2, x2
+    ret
+10: cmp x1, #0
+    b.eq 11f
+    cmp x1, #1
+    b.eq 12f
+    cmp x1, #2
+    b.eq 13f
+    cmp x1, #3
+    b.eq 14f
+    ret
+11: msr ich_ap1r0_el2, x2
+    ret
+12: msr ich_ap1r1_el2, x2
+    ret
+13: msr ich_ap1r2_el2, x2
+    ret
+14: msr ich_ap1r3_el2, x2
     ret
 
 /* RAS error-record system registers.  FEAT_RAS presence is established from

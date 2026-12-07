@@ -88,11 +88,17 @@ public struct SVMGuestConfiguration: Sendable {
   public var avicPhysical: UInt64
   /// The instruction-set groups the machine was created with (HV-030).
   public var features: X64GuestFeatures
+  /// True when entry must lease a fresh per-physical-CPU ASID through
+  /// `SVMAsidPool` immediately before running. In that mode `asid` must be
+  /// zero: it is not a lease, and the newly formatted VMCB carries only a
+  /// never-entered placeholder until the first pool-taking run. The no-pool
+  /// run overload fails closed.
+  public var dynamicASID: Bool
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, asid: UInt32,
     tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
     avicBacking: UInt64 = 0, avicLogical: UInt64 = 0, avicPhysical: UInt64 = 0,
-    features: X64GuestFeatures = .all
+    features: X64GuestFeatures = .all, dynamicASID: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -107,6 +113,7 @@ public struct SVMGuestConfiguration: Sendable {
     self.avicLogical = avicLogical
     self.avicPhysical = avicPhysical
     self.features = features
+    self.dynamicASID = dynamicASID
   }
 }
 
@@ -183,6 +190,13 @@ public struct SVMGuestCpu {
   /// the interrupt shadow finds none.
   private var blockingReset = false
   private var clockOrigin: UInt64
+  /// The dynamic ASID lease travelling with this vCPU. These are software
+  /// freshness facts, never guest state. Zero means no dynamic lease has been
+  /// made; the owner distinguishes identical numeric/generation leases made by
+  /// different per-physical-CPU pools.
+  public private(set) var asidIdentifier: UInt32 = 0
+  public private(set) var asidGeneration: UInt64 = 0
+  public private(set) var asidOwner: UInt64 = 0
 
   /// `vmcb` is this vCPU's pinned control page (zero-filled before the
   /// first use), `registers` (16 words) and `system` (the 24 words of set
@@ -197,7 +211,8 @@ public struct SVMGuestCpu {
     msrMap: UnsafeMutableRawPointer
   ) {
     guard configuration.index >= 0, configuration.index < configuration.cpuCount,
-      configuration.tscHz != 0
+      configuration.tscHz != 0,
+      !configuration.dynamicASID || configuration.asid == 0
     else { return nil }
     self.controls = controls
     self.configuration = configuration
@@ -340,8 +355,13 @@ public struct SVMGuestCpu {
   /// host.
   @discardableResult
   public mutating func install(exceptions: UInt32 = 0) -> Bool {
+    // A dynamic machine has no lease yet. ASID one merely keeps the freshly
+    // formatted control area structurally valid; the pool-taking run path
+    // replaces it before the first VMRUN. Static machines keep their exact
+    // configured ASID as before.
+    let installedAsid = configuration.dynamicASID ? 1 : configuration.asid
     guard controls.install(
-      into: vmcb, asid: configuration.asid, exceptions: exceptions, tscOffset: tscOffset,
+      into: vmcb, asid: installedAsid, exceptions: exceptions, tscOffset: tscOffset,
       avicBacking: configuration.avicBacking, avicLogical: configuration.avicLogical,
       avicPhysical: configuration.avicPhysical, avicMaxIndex: 0)
     else { return false }
@@ -1089,12 +1109,74 @@ public struct SVMGuestCpu {
     }
   }
 
+  /// Lease or refresh this vCPU's dynamic ASID on the physical CPU whose
+  /// long-lived pool is supplied, then write it into the VMCB. Refusal is
+  /// fail-closed because entering with a foreign or old-generation ASID can
+  /// consume stale guest translations. The pool's generation proof is the
+  /// freshness mechanism; a same-generation migration within one CPU pool does
+  /// not cost a TLB flush.
+  @discardableResult public mutating func assignAsid(pool: inout SVMAsidPool) -> Bool {
+    guard configuration.dynamicASID else { return true }
+    guard
+      let assignment = pool.assign(
+        current: asidIdentifier, currentGeneration: asidGeneration,
+        currentOwner: asidOwner)
+    else {
+      failed = true
+      return false
+    }
+    asidIdentifier = assignment.asid
+    asidGeneration = assignment.generation
+    asidOwner = assignment.owner
+    put(VMCB.asid, assignment.asid)
+    put(VMCB.tlbControl, assignment.tlbControl)
+    return true
+  }
+
   /// Run the guest until an exit is owed to the VMM, the host needs the
   /// CPU, or `slice` TSC ticks have passed. The caller armed the run
   /// (`VirtualCpuState.begin`) and `bus` is the machine's.
+  ///
+  /// This no-pool form is valid only for a machine configured with a static
+  /// ASID. A dynamic-ASID machine must use the overload below so migration
+  /// and generation freshness are proven immediately before entry; using this
+  /// form is a kernel composition failure, not guest behavior.
   public mutating func run<P: SVMProcessor>(
     _ p: inout P, bus: inout X64ApicBus, slice: UInt64,
     avicBacking: X64AvicBackingMap? = nil, effect: (SVMGuestEffect) -> Void
+  ) -> SVMRunOutcome {
+    guard !configuration.dynamicASID else {
+      failed = true
+      return .failed
+    }
+    var consumed = false
+    return runAssigned(
+      &p, bus: &bus, slice: slice, avicBacking: avicBacking,
+      flushConsumed: &consumed, effect: effect)
+  }
+
+  /// Run after leasing an ASID from the pool of the physical CPU on which
+  /// this call is executing. `asidPool` must be that CPU's long-lived pool;
+  /// passing a fresh or foreign pool loses exactly the migration evidence the
+  /// allocator exists to preserve. On a static-ASID machine the pool is
+  /// ignored and this overload is equivalent to the no-pool form.
+  public mutating func run<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64, asidPool: inout SVMAsidPool,
+    avicBacking: X64AvicBackingMap? = nil, effect: (SVMGuestEffect) -> Void
+  ) -> SVMRunOutcome {
+    guard assignAsid(pool: &asidPool) else { return .failed }
+    var consumed = false
+    let outcome = runAssigned(
+      &p, bus: &bus, slice: slice, avicBacking: avicBacking,
+      flushConsumed: &consumed, effect: effect)
+    if consumed { asidPool.flushConsumed() }
+    return outcome
+  }
+
+  private mutating func runAssigned<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64,
+    avicBacking: X64AvicBackingMap?, flushConsumed: inout Bool,
+    effect: (SVMGuestEffect) -> Void
   ) -> SVMRunOutcome {
     guard !failed else { return .failed }
     if systemDirty {
@@ -1162,6 +1244,13 @@ public struct SVMGuestCpu {
       guard p.enter(spills: registers + 1, state: &volatile) else {
         failed = true
         return .failed
+      }
+      // A generation-wrap TLB flush is consumed by the first successful
+      // VMRUN. Leaving TLB_CONTROL set would make every inner iteration of
+      // this slice flush again without improving freshness.
+      if word(VMCB.tlbControl, as: UInt8.self) != 0 {
+        put(VMCB.tlbControl, UInt8(0))
+        flushConsumed = true
       }
       registers[0] = qword(VMCB.rax)
       registers[15] = qword(VMCB.rsp)

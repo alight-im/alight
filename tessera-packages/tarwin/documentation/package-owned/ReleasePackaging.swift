@@ -59,19 +59,24 @@ enum ReleasePackaging {
           --boot-driver <archive member path> [--boot-driver <path>...] \
           [--platform-root <root certificate DER>] [--trust certified|standard] \
           [--revocations <revocation member>] [--now <unix seconds>] \
-          [--security-floor <version>]
+          [--security-floor <version>] [--evidence <validation.tvv>]
         ```
 
         At least one enrolled root and one boot-driver member are required. The boot
         drivers are installation policy in load order, exactly as `tarboot` requires.
         When `--revocations` is absent the check uses an empty revocation list of the
         train being validated; supplying the train's signed revocation member is the
-        production configuration. `standard` admits user-platform train signers in
+        production configuration. An explicit TRV1 member is train-bound evidence: it
+        is rejected unless its embedded train is exactly the train being validated.
+        `standard` admits user-platform train signers in
         addition to Tessera release signers; `certified` admits only release signers.
 
         The command exits nonzero and names the first contract violation. On success it
         prints the train, target system root, security version, signed update-path
-        facts, train-window count and validated edition count.
+        facts, train-window count and validated edition count. With `--evidence` it
+        also atomically writes operation `train-publication` TVV evidence whose subject
+        is the exact object tree validation itself authenticated; the evidence pass
+        never reopens the mutable publication objects.
         """#)
 
         DocText("Train package archives").docHeading(1).tocID("train-package-archives")
@@ -732,7 +737,14 @@ enum ReleasePackaging {
           --architecture <aarch64|x64|rv64> [--security-floor <version>]
         tarwin-package-pack mirrorfetchselected \
           --host <host> [--port <port>] [--root <path>] \
-          --architecture <aarch64|x64|rv64> --output <archive> \
+          --architecture <aarch64|x64|rv64> --output <archive> [--evidence <validation.tvv>] \
+          (--release-root <root certificate DER> | --platform-root <der>)...
+          --boot-driver <archive member path>...
+          [--trust certified|standard] [--revocations <revocation member>]
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack mirrorfetchselectedcheck --package <archive> \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
@@ -743,6 +755,18 @@ enum ReleasePackaging {
         reconstructs the selected train exactly as `mirrorfetch` does. Discovery
         selection never becomes installation trust; the signed train objects still
         authenticate under the caller's installation policy before output appears.
+        Its validation evidence is operation `served-mirror-selected-fetch`: unlike
+        explicit-prefix fetch evidence, the outcome also binds the catalog population
+        count and bytes, the exact selected catalog entry and the selected TRM1
+        document, so `evidencecheck` can rerun catalog selection itself and fail if a
+        mirror now selects a different release for the architecture and security
+        floor retained in evidence. `mirrorfetchselectedcheck` is the operator-facing
+        return path: it resolves the current catalog selection again, reconstructs
+        the selected train into private temporary storage under the same installation
+        policy and byte-compares that canonical reproduction with the retained
+        archive without mutating it. A valid archive of another release, a tampered
+        mirror object or a catalog that now selects a different train all fail
+        closed.
         """#)
 
         DocText("Local mirror staging").docHeading(1).tocID("local-mirror-staging")
@@ -803,7 +827,7 @@ enum ReleasePackaging {
         ```
         tarwin-package-pack mirrorrelease --output <mirror-root> \
           --release-prefix <path> --package <archive> \
-          [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
+          [--release-prefix <path> --package <archive>]... \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -826,7 +850,15 @@ enum ReleasePackaging {
         output root must not exist and is moved into place only after every object,
         metadata record and the catalog are complete. Input source order does not
         change the resulting tree: release prefixes are processed in byte order and
-        catalog entries use the TRC1 canonical order.
+        catalog entries use the TRC1 canonical order. One shared `--revocations`
+        member remains the convenient policy for releases of one train across several
+        architectures. A complete mirror may instead carry several train versions;
+        then `--package-revocations <member>` immediately after a source's `--package`
+        selects that train's member. A source-specific member overrides the shared
+        member for that one source, while every omitted source uses the shared member
+        or its train's empty member. Validation rejects any member whose embedded
+        train is not the package's train, so revocation evidence can never cross a
+        train boundary inside one mirror population.
 
         Extraction, authentication and metadata derivation of independent releases
         are independent work on disjoint bytes, so every multi-release operation -
@@ -850,7 +882,10 @@ enum ReleasePackaging {
         authenticated and exact validation carried, while metadata and catalog digests
         are computed from their canonical bytes. With `--evidence`,
         `mirrorreleasecheck` retains a TVV format-version-2 population record whose
-        subject is that complete tree rather than only one train archive.
+        subject is that complete tree rather than only one train archive. Its
+        catalog-ordered policy digest frames each train's effective revocation member,
+        including source-specific overrides, in exactly the population order validation
+        used.
         The benchmark in `MirrorReleaseTests` prints staging and validation durations
         for a multi-megabyte mirror tree, and `TrainValidationEvidenceTests` prints
         maximum-population evidence construction duration, giving release CI
@@ -885,12 +920,26 @@ enum ReleasePackaging {
         under its `FROM-<base root>/` directory, for both slots. A conforming range
         response, the whole-object fallback, object-end answers and connection reuse
         behave exactly as they do on the device because the transport is the
-        device's own implementation. A mirror object that ends early, carries one
-        byte past the authenticated end or serves one differing byte fails the
-        check, as do coded responses and unreachable or stalled servers; release
-        automation treats the upload as published only after this passes. Integrity
-        never comes from the channel: even over a flawless connection the bytes are
-        the authenticated publication's or they are rejected.
+        device's own implementation. Independent objects are independent byte
+        streams, so validation transfers them in parallel bounded to the host's
+        processor count; workers claim the canonical object sequence dynamically,
+        each keeping one device-transport connection open across the same-slot
+        objects it claims, writing no shared state, and collecting results in the
+        same canonical object order a sequential pass uses. Once an object failure
+        is known, no later unstarted object is claimed because it cannot change that
+        first failure; transfers already in flight finish normally. Parallelism
+        therefore changes wall time, never the compared bytes, report shape or first
+        failure identity. A mirror object that ends early, carries one byte past the
+        authenticated end or serves one differing byte fails the check, as do coded
+        responses and unreachable or stalled servers; release automation treats the
+        upload as published only after this passes. Integrity never comes from the
+        channel: even over a flawless connection the bytes are the authenticated
+        publication's or they are rejected. The report carries the
+        extraction-established canonical object-tree digest across that comparison,
+        so `--evidence` binds the exact served payload without another large-object
+        pass solely for audit output. `MirrorValidationTests` also prints the
+        duration of maximum-edition served-object validation, so release CI has an
+        operation-level scale signal for the complete 52-delta publication window.
         """#)
 
         DocText("Served-mirror discovery validation").docHeading(1).tocID("served-mirror-discovery-validation")
@@ -946,7 +995,7 @@ enum ReleasePackaging {
         tarwin-package-pack mirrorsitecheck \
           --host <host> [--port <port>] [--root <path>] \
           --release-prefix <path> --package <archive> \
-          [--release-prefix <path> --package <archive>]... \
+          [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -964,7 +1013,16 @@ enum ReleasePackaging {
         reproduce its canonical bytes exactly. Only after the complete discovery
         surface passes are the large object payloads fetched from
         `<root>/<prefix>objects/` through the device's own HTTP/1.1 range transport
-        and compared byte for byte with the authenticated extractions.
+        and compared byte for byte with the authenticated extractions. Those objects
+        form one flattened canonical sequence across every release, transferred by one
+        bounded worker pool rather than one pool per release serially; a short release
+        therefore cannot leave processors idle behind a long release's tail. Workers
+        claim objects dynamically from that shared sequence rather than receiving fixed
+        partitions, so one large object cannot leave the other workers idle; they still
+        reuse connections inside the same-slot, same-prefix runs they claim, and
+        canonical byte comparison order plus first failure identity are unchanged.
+        Once a failure is stored, workers do not claim later objects that cannot
+        supersede it, although transfers already in flight finish.
 
         `root` is the document tree's URL path, starting and ending with `/` and
         defaulting to `/`; release prefixes remain the catalog layout prefixes inside
@@ -974,7 +1032,11 @@ enum ReleasePackaging {
         document, a missing object, one changed object byte, transport coding and
         framing violations. Validation keeps each extraction private and removes it
         on every path; the discovery proof completes before any image object is
-        fetched, so a broken catalog never costs an image transfer.
+        fetched, so a broken catalog never costs an image transfer. The report
+        carries each payload tree digest and reconstructs the complete
+        catalog/metadata/object tree digest without rereading object payloads, so
+        `--evidence` emits TVV format-version-2 population evidence for the served
+        site.
         """#)
 
         DocText("Train package reconstruction from a served mirror").docHeading(1).tocID("train-package-reconstruction-from-a-served-mirror")
@@ -992,6 +1054,14 @@ enum ReleasePackaging {
         ```
         tarwin-package-pack mirrorfetch \
           --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
+          [--evidence <validation.tvv>] \
+          (--release-root <root certificate DER> | --platform-root <der>)...
+          --boot-driver <archive member path>...
+          [--trust certified|standard] [--revocations <revocation member>]
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack mirrorfetchcheck --package <archive> \
+          --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+          [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
@@ -1014,8 +1084,17 @@ enum ReleasePackaging {
         signature capacity, each image cannot exceed the exact size its TRM1 edition
         record publishes, and a boot set cannot exceed the bound package byte count.
         A mirror streaming beyond those limits fails closed at the first excess byte,
-        so reconstruction cannot be turned into an unbounded staging write. The assembled
-        publication authenticates under installation trust exactly as
+        so reconstruction cannot be turned into an unbounded staging write. Object
+        transfers are independent and their destination files are disjoint, so they
+        run in parallel bounded to the host's processor count after the edition
+        directories have been staged. Workers claim the canonical object sequence
+        dynamically rather than receiving fixed partitions, while each worker reuses
+        one device-transport connection across the same-slot objects it claims;
+        fetched byte counts and the first transfer failure remain those of the
+        canonical sequential object order. A stored failure closes the shared queue
+        to later unstarted objects, which cannot supersede it, while transfers
+        already in flight finish.
+        The assembled publication authenticates under installation trust exactly as
         `tarwin-package-check` validates a served directory before one output byte is
         written; a mirror serving bytes that are no authentic train fails there. The
         canonical archive is then reproduced from the authenticated tree and must be
@@ -1026,7 +1105,26 @@ enum ReleasePackaging {
         version 1, because both spellings remain implementable; everything newer
         reproduces in format version 2. The output must not already exist and is
         published atomically by the pack contract; a failed reconstruction leaves no
-        output behind.
+        output behind. `MirrorFetchTests` prints maximum-edition reconstruction
+        duration, covering the complete 52-delta publication window and giving
+        release CI an operation-level scale signal for mirror-side artifact recovery.
+
+        `mirrorfetchcheck` is the return-path validation half of that contract. It
+        performs the same discovery-bound fetch, installation-trust authentication
+        and canonical archive reproduction into private temporary storage, then
+        byte-compares that reproduction with the retained archive passed as
+        `--package`. The retained archive is never replaced or written beside: a
+        missing, linked, truncated or mutated package, a valid package of another
+        train, a tampered mirror object or a discovery chain that no longer binds the
+        same reconstruction all fail closed. Success means the local artifact and the
+        mirror's current object tree are exactly one canonical TPK1 package, not
+        merely two files with the same name. Because validation has just established
+        the reproduced package's size, whole-object digest, format spelling,
+        authenticated train and metadata outcome, `--evidence` can retain them as a
+        format-version-1 TVV record without reopening the artifact for an unbound
+        digest pass. `MirrorFetchTests` also prints maximum-edition fetch-check
+        duration, so the complete 52-delta return path has the same scale evidence
+        as initial reconstruction.
 
         Installation trust comes from the signed manifests inside the fetched
         objects, never from the channel or the metadata. The reconstruction is
@@ -1034,18 +1132,22 @@ enum ReleasePackaging {
         that consistently drops a delta edition from both its metadata and its object
         tree reproduces the smaller publication it describes. Release automation
         holding the original artifact digest detects that substitution by comparing
-        it against the reproduced digest the report carries.
+        it against the reproduced digest the report carries; `mirrorfetchcheck`
+        performs that comparison as a complete validation rather than as a digest-only
+        shortcut.
         """#)
 
         DocText("Offline validation evidence").docHeading(1).tocID("offline-validation-evidence")
 
         DocMarkdown(#"""
         The validation commands can retain their successful result as one canonical
-        TVV validation-evidence record by passing `--evidence <path>` to `validate`,
+        TVV validation-evidence record by passing `--evidence <path>` to
+        `tarwin-package-check` for an exact publication tree, or to `validate`,
         `releasecheck`, `macosarchivecheck`, `macosimagecheck`,
         `releasebundlecheck`, `bootimagecheck`, `bootdiskcheck`,
         `mirrorlayoutcheck`, `mirrorreleasecheck`, `mirrorcheck`,
-        `mirrordiscoverycheck`, `mirrorsitecheck`, `mediacheck` or
+        `mirrordiscoverycheck`, `mirrorsitecheck`, `mirrorfetch`, `mirrorfetchcheck`,
+        `mirrorfetchselected`, `mirrorfetchselectedcheck`, `mediacheck` or
         `bootmediacheck`. A single-train record uses TVV format version 1, a
         fixed-width digest-trailered record binding
         the operation, train, kernel architecture, security facts, certificate-validation
@@ -1056,7 +1158,10 @@ enum ReleasePackaging {
         a signature.
 
         For a single artifact the validation subject is that artifact's whole byte
-        object. Train-package evidence uses the size and digest the archive validation
+        object. Exact publication validation is different: its subject is a canonical
+        framed path/size/object-digest transcript established while the validator
+        authenticated boot objects and manifests and compared each image pair, with
+        the byte count covering every publication object. Train-package evidence uses the size and digest the archive validation
         pass itself proved rather than reopening the mutable artifact path afterward.
         The macOS transports have the same binding: ZIP64 validation hashes the exact
         local-record, object, central-directory and end-record byte sequence it
@@ -1067,7 +1172,11 @@ enum ReleasePackaging {
         validation. Recovery volume and disk images have the same whole-artifact
         binding: their validators reproduce the deterministic image authenticated
         inputs imply, hash the presented artifact during the exact comparison pass
-        and return those facts in their validation reports. Carried and bootable
+        and return those facts in their validation reports. Served mirror-fetch
+        evidence uses the TPK1 size and digest the current mirror reconstruction
+        bound and the exact retained-archive comparison proved; its outcome digest
+        also binds the canonical metadata, authenticated publication, transfer
+        population and TPK1 format spelling. Carried and bootable
         recovery-media validators instead hash a canonical framed path, size and byte
         transcript during the same streaming comparison that proves every media byte
         equal to its authenticated input; ignored macOS metadata never enters the
@@ -1097,14 +1206,17 @@ enum ReleasePackaging {
         artifact.
 
         `tarwin-package-pack evidencecheck --evidence <tvv>` takes the artifact input
-        matching the operation stored in the record (`--package`, `--release`,
+        matching the operation stored in the record (`--publication` for exact
+        publication-tree evidence, `--package`, `--release`,
         `--release-archive`, `--release-disk-image`, `--release-bundle`, or `--image`
         with the recovery image's `--package`, `--recovery-boot-set` and
         `--recovery-signature` inputs, `--package` with `--mirror` for mirror-layout
         evidence, or `--mirror` with the complete mirror release's repeated
         `--release-prefix`/`--package` source pairs for mirror-release evidence,
         `--package` with `--host`/`--prefix` for served payload evidence, `--package`
-        with `--host`/`--discovery-prefix` for served discovery evidence, `--host`
+        with `--host`/`--discovery-prefix` for served discovery or explicit-prefix
+        mirror-fetch evidence, `--package` with `--host` and no prefix input for
+        catalog-selected mirror-fetch evidence, `--host`
         with repeated `--release-prefix`/`--package` source pairs for served
         mirror-site evidence, or
         `--package` with `--media` and, for bootable media,
@@ -1117,6 +1229,77 @@ enum ReleasePackaging {
         operator inputs. A stale artifact, changed trust policy, deliberately wrong
         validation instant or floor, or evidence from a different operation therefore
         fails closed instead of being accepted as an audit trail.
+        """#)
+
+        DocText("Validation evidence sets").docHeading(1).tocID("validation-evidence-sets")
+
+        DocMarkdown(#"""
+        A release gate rarely produces one validation record in isolation: package,
+        layout, transport, recovery-image, mirror and post-upload evidence form one
+        audit boundary for the release. TVE1 is the self-contained canonical artifact
+        carrying that population. `evidenceset` decodes every supplied TVV record,
+        orders the canonical records strictly by their bytes, embeds them complete in
+        one digest-trailered artifact and publishes it through the same atomic
+        no-overwrite durability contract as every other output. Input filenames,
+        input order and host paths do not enter the artifact. An empty population,
+        more than 4096 records or an exact duplicate is refused; a duplicate usually
+        means one gate was supplied twice while another was omitted.
+
+        ```
+        tarwin-package-pack evidencecheck --evidence <validation.tvv> \
+          (<artifact inputs matching the recorded operation>) \
+          (--release-root <root certificate DER> | --platform-root <der>)...
+          --boot-driver <archive member path>...
+          [--trust certified|standard] [--revocations <revocation member>]
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack evidenceset --output <validation.tve> \
+          --evidence-input <validation.tvv> [--evidence-input <validation.tvv>]...
+        tarwin-package-pack evidencesetverify --evidence-set <validation.tve>
+        tarwin-package-pack evidencesetcheck --evidence-set <validation.tve> \
+          --evidence-input <validation.tvv> [--evidence-input <validation.tvv>]...
+        tarwin-package-pack evidencesetgate --evidence-set <validation.tve> \
+          --require <operation> [--require <operation>]...
+        tarwin-package-pack evidencesetmirrorgate --evidence-set <validation.tve>
+        ```
+
+        `evidencesetverify` structurally decodes one artifact and prints the records
+        it binds. `evidencesetcheck` decodes the set and the complete input population
+        and requires the canonical set to reproduce exactly. Every embedded TVV record
+        is itself decoded and required to be canonical, entry order and boundaries are
+        strict, trailing bytes are impossible and the outer SHA-256 trailer binds the
+        whole artifact. The artifact is bounded before allocation to its fixed maximum
+        size. TVE1 is audit and reproduction evidence, never installation trust or a
+        signature: it proves exactly which successful validation records were retained
+        together, while `evidencecheck` remains the operation that reruns those
+        validations against their artifacts and policy.
+
+        Structural retention alone does not say whether the retained population is
+        the one a release channel requires. `evidencesetgate` evaluates the immutable
+        set against the exact operations supplied with `--require`; spellings are
+        stable machine tokens such as `train-publication`, `train-package`,
+        `release-layout`, `macos-archive`, `release-bundle` and `served-mirror-site`. Every required
+        operation must occur exactly once, no other operation may occur, distinct
+        records for one operation are ambiguous rather than redundant, and evidence
+        covering more than one train cannot be flattened into a single-train gate.
+        The train, kernel architecture, target root, kernel digest, security facts,
+        validation instant, trust class and canonical installation-policy digest must
+        agree across the population. A pipeline using this gate passes one explicit
+        `--now` to every validation it intends to combine; independent wall-clock
+        instants are different policies even when every validation succeeds. The gate
+        emits a typed refusal or one coherent report; it adds semantics to TVE1
+        without another audit artifact format.
+
+        Mirror publication has a second exact evidence shape because its subject is a
+        catalog population rather than one train. `evidencesetmirrorgate` requires
+        exactly one `mirror-release` record and one `served-mirror-site` record, with
+        no additional operation. Both must be format-version-2 population evidence,
+        their population counts and canonical train-population digests must be
+        identical, and their first-train facts and installation-policy digests must
+        agree. The pre-upload complete mirror tree and post-upload served mirror are
+        therefore evidence of one catalog state; independently valid evidence for two
+        different generations, architectures or release-prefix populations fails
+        closed. Multi-train catalogs are valid here because the population digest,
+        not the first train's printable fields, is the semantic binding.
         """#)
 
         DocText("Output durability").docHeading(1).tocID("output-durability")
@@ -1142,7 +1325,9 @@ enum ReleasePackaging {
         DocMarkdown(#"""
         `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
         `TrainPublicationValidationError` cases a caller can present, with the report
-        carrying the kernel architecture established by boot-set artifact validation,
+        carrying the kernel architecture established by boot-set artifact validation
+        and the canonical publication object-tree evidence established by the same
+        validating pass,
         plus `validateTrainPackage` for the end-to-end artifact gate,
         `validateTrainPackageArtifact` for the same gate together with the verified
         package size and whole-object digest evidence needs, and the macOS transport
@@ -1157,10 +1342,13 @@ enum ReleasePackaging {
         `validateTrainMirrorSite` for the complete served mirror channel across every
         release prefix, metadata document and object payload,
         `fetchTrainMirrorPackage` for reconstructing the canonical train package
-        archive from a served mirror under installation trust,
+        archive from a served mirror under installation trust and
+        `validateTrainMirrorPackageFetch` for validating a retained archive byte for
+        byte against the mirror's current canonical reconstruction,
         `selectTrainRelease` and `resolveTrainMirrorRelease` for exact catalog-driven
-        release discovery and `fetchSelectedTrainMirrorPackage` for reconstruction of
-        the catalog-selected train,
+        release discovery, `fetchSelectedTrainMirrorPackage` for reconstruction of
+        the catalog-selected train and `validateSelectedTrainMirrorPackageFetch` for
+        proving a retained archive byte for byte against the current selected release,
         `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
         mirror document tree carrying `catalog.trc`, per-release metadata and object
         payloads,
@@ -1191,12 +1379,20 @@ enum ReleasePackaging {
         `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
         for its canonical TRB1 family inventory,
         the `make*ValidationEvidence` constructors for offline package, layout,
-        transport, bundle, recovery-image, exact mirror-payload and complete
-        mirror-release population evidence,
+        transport, bundle, recovery-image, exact publication-tree, exact mirror-payload, served-mirror
+        package-fetch and complete mirror-release population evidence,
         `emitTrainValidationEvidence`,
         `verifyTrainValidationEvidence`, `checkTrainValidationEvidence` and the
         `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the
-        canonical TVV audit record,
+        canonical TVV audit record, plus `makeTrainValidationEvidenceSet`,
+        `emitTrainValidationEvidenceSet`, `verifyTrainValidationEvidenceSet`,
+        `checkTrainValidationEvidenceSet` and the
+        `encodeTrainValidationEvidenceSet`/`decodeTrainValidationEvidenceSet` codec
+        for the self-contained canonical TVE1 validation-evidence population,
+        `validateTrainValidationEvidenceGate` for exact single-train operation-population
+        validation, `validateTrainMirrorValidationEvidenceGate` for exact local/served
+        mirror-population validation and `trainValidationEvidenceOperationToken`/
+        `parseTrainValidationEvidenceOperation` for the machine-token boundary,
         plus `packTrainPublication`, `verifyTrainPackage` and
         `extractTrainPackage` for the reproducible artifact,
         `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
@@ -1213,5 +1409,7 @@ enum ReleasePackaging {
         rules are implemented in the package rather than shell so the same validation
         runs on macOS, Linux and Windows-hosted release tooling.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

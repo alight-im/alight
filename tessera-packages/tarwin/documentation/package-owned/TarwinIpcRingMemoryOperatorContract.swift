@@ -54,5 +54,7 @@ enum TarwinIpcRingMemoryOperatorContract {
         rings; the cost must not grow with either (about 570 ns in all four on the
         x86-64 build host).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

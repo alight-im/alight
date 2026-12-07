@@ -38,5 +38,7 @@ enum TarwinBlockQosKernelOperatorContract {
         with the kernel completion-port provider as allocation-free freestanding
         objects for the three kernel targets.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

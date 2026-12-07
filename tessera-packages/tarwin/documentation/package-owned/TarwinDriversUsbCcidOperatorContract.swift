@@ -140,5 +140,7 @@ enum TarwinDriversUsbCcidOperatorContract {
         - APDUs of the extended lengths over T=0 (the card's ENVELOPE command is
           its client's to use).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

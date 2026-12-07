@@ -53,14 +53,28 @@ enum TVMMLiveMigration {
         The destination does not run what it receives. It becomes prepared only after complete memory coverage, the finished stopped-state stream and, for a storage-bearing shape, the finished storage stream. Prepared proves installation; the source's commit record is emitted only when its checkpoint commits with source fencing and durable-decision evidence; destination acceptance of that authenticated commit is the atomic ownership move. A lost acknowledgement after commit is not an abort. Retirement waits for the destination's acknowledged durable decision.
         """#)
 
-        DocText("Evidence and remaining boundary").docHeading(1).tocID("evidence-boundary")
+        DocText("Confidential network stream").docHeading(1).tocID("confidential-network-stream")
 
         DocText(#"""
-        Host tests pin the admission wire byte-for-byte, malformed and trailing-input refusal, compatibility decision order, single-answer machine binding, exact memory and stopped-state installation, legacy refusal of storage-bearing shapes when no storage plan is supplied, exact sparse disk and persistent-memory transfer, backpressure retransmission at the authenticated storage frontier, atomic receiver refusal, page-run splitting above the one-megabyte migration payload bound, storage-aware control positions in both canonical payload spellings, confidential endpoint demultiplexing and one complete confidential migration from admission through retirement. The tests use real migration receivers, authentication, encryption and sequence ownership rather than comparing transcripts alone.
+        The confidential transport is carried by a real TCP byte stream in the hosted monitor. `MigrationNetworkListener` owns a listening socket and `MigrationNetworkStream` owns one accepted or outbound connection. They deliberately implement no migration framing, discovery, peer identity or key agreement: every plaintext record is already protected by TVMS before it reaches the socket, and every byte read from the socket is passed to the receiving confidential endpoint without interpretation. This keeps the network thin enough that its only semantic contract is ordered reliable bytes, clean end-of-stream, exact partial-write reporting and readiness evidence for a host event loop.
         """#)
 
         DocText(#"""
-        This is still the monitor's migration machinery, not a production cloud migration service. Tessera's host control plane must supply authenticated host identities, exporter secrets, durable decision storage, fencing enforcement, machine construction, network streams and the host backing read/extent/write closures for the storage stream. Live guest evidence on physical machines remains separate conformance evidence. What the implementation now closes locally is the previous gap between wire-level migration pieces and machine-shaped installation, including an exact storage-transfer composition for local disks and virtio-pmem rather than their previous blanket refusal.
+        Socket backpressure is not migration acceptance. A TCP write may consume a proper prefix of one ciphertext frame, while `protectWhenAccepted` must advance a confidential sequence only for a complete accepted ciphertext record. The correct composition is therefore output queue first: the endpoint emits complete ciphertext into `MigrationConfidentialOutputQueue`, the network writer drains exact prefixes as the socket accepts them, and migration sequence state never depends on whether the peer's kernel has acknowledged TCP bytes. A failing write or malformed input makes the connection ambiguous; the control plane replaces it with the next connection number, fresh directional keys and the authenticated migration positions rather than trying to resynchronise inside ciphertext.
+        """#)
+
+        DocText(#"""
+        Listener addressing is host control-plane configuration. An ephemeral listener reports its actual numeric service through `localService`, which is how tests and a control plane publish the selected port without scanning or guessing. Peer authentication does not come from the socket or network address: it remains the attempt transcript, exporter secret and provisioned keys, so an arbitrary peer that can reach the listener still cannot produce valid migration plaintext.
+        """#)
+
+        DocText("Evidence and remaining boundary").docHeading(1).tocID("evidence-boundary")
+
+        DocText(#"""
+        Host tests pin the admission wire byte-for-byte, malformed and trailing-input refusal, compatibility decision order, single-answer machine binding, exact memory and stopped-state installation, legacy refusal of storage-bearing shapes when no storage plan is supplied, exact sparse disk and persistent-memory transfer, backpressure retransmission at the authenticated storage frontier, atomic receiver refusal, page-run splitting above the one-megabyte migration payload bound, storage-aware control positions in both canonical payload spellings, confidential endpoint demultiplexing, TCP byte-stream transmission without message-boundary assumptions, confidential record transport across a real loopback TCP connection in arbitrary receive chunks and one complete confidential migration from admission through retirement. The tests use real migration receivers, authentication, encryption, sockets and sequence ownership rather than comparing transcripts alone.
+        """#)
+
+        DocText(#"""
+        This is still the monitor's migration machinery, not a production cloud migration service. Tessera's host control plane must supply authenticated host identities, exporter secrets, durable decision storage, fencing enforcement, machine construction, connection scheduling/threading and the host backing read/extent/write closures for the storage stream. Live guest evidence on physical machines remains separate conformance evidence. What the implementation now closes locally is the previous gap between wire-level migration pieces, machine-shaped installation and a usable confidential network byte stream, including an exact storage-transfer composition for local disks and virtio-pmem rather than their previous blanket refusal.
         """#)
     }
 }

@@ -80,5 +80,7 @@ enum UserTrapProbeValidation {
         saves and restores them (`fxsave64`). A kernel entry that does not would
         break the register rule above; the probe fails that way without it.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

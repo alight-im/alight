@@ -208,5 +208,7 @@ enum TarwinDriversMacDisplayOperatorContract {
         scanout power assertion's exact acquire/release, no-churn and failure-retry
         lifecycle with an injected all-or-nothing power boundary.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

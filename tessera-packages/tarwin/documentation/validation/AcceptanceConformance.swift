@@ -484,5 +484,7 @@ enum AcceptanceConformance {
         | §§34–35 | Independent suite results and ten-trial performance comparisons as above. Capture each diagnostic **and** its required build failure, refusal, fallback, termination, restart or panic. Build-time diagnostics are tied to the tested artifact, not triggered on a live kernel. |
         | §36.2 | W0/W1 explicitly need platform QEMU boot and object/IPC evidence, not a debug guest. W2–W7 depend on the corresponding memory/loader, IPC/scheduler, device/GPU, storage/network, security and power suites. W8 requires Tessera and Linux guests; W9/W10 require ISA parity and hardware; W11 Android per-app surfaces; W12 every budget. Milestones depend on those captures and integration review, never a blanket pass flag. |
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

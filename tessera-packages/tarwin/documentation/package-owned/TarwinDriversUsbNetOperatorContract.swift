@@ -97,5 +97,7 @@ enum TarwinDriversUsbNetOperatorContract {
         A conformer of `UsbNetworkEnvironment` over the driver runtime, which does
         not exist yet.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

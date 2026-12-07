@@ -116,5 +116,7 @@ enum TarwinDriversRtcOperatorContract {
         `TimeAlarmTests` cover the Time and Alarm device; its benchmark is
         `testFirmwareWorkPerOperationStaysFlat`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

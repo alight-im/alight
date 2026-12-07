@@ -13,11 +13,36 @@ let bootDriverPath = "drivers/nvme"
 
 func bootSetImage(
   _ role: ImageRole, metadataSections: [(name: String, content: [UInt8])] = [],
+  trapTable: Bool = false,
   metadataMutation: (inout KernelImageMetadata) -> Void = { _ in }
 ) throws -> [UInt8] {
   var link = StaticLink(architecture: .aarch64)
   link.relocatedSlots = 64
   link.metadataSections = metadataSections
+  if trapTable {
+    func put32(_ value: UInt32, into bytes: inout [UInt8], at: Int) {
+      for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    }
+    func put16(_ value: UInt16, into bytes: inout [UInt8], at: Int) {
+      bytes[at] = UInt8(value & 0xff)
+      bytes[at + 1] = UInt8(value >> 8)
+    }
+    var code = [UInt8](repeating: 0, count: 256)
+    var table = [UInt8](repeating: 0, count: 4)
+    put32(2, into: &table, at: 0)
+    for (index, entry) in [16, 32].enumerated() {
+      let trapCode = UInt16(index + 1)
+      put32(0xd420_0000 | (UInt32(trapCode) << 5), into: &code, at: entry)
+      let at = table.count
+      table += [UInt8](repeating: 0, count: 8)
+      put32(UInt32(link.codeAt) + UInt32(entry), into: &table, at: at)
+      put16(trapCode, into: &table, at: at + 4)
+    }
+    link.code = code
+    link.extraSection = (".tirtrap", 2)
+    link.extraSectionAddress = link.readOnlyAt + UInt64(link.readOnlyBytes)
+    link.extraSectionContent = table
+  }
   var metadata = KernelImageMetadata.baseline(
     .aarch64, buildTrain: bootSetTrain, tirVersion: bootSetTrain,
     expiryTrain: bootSetTrain)!
@@ -52,14 +77,14 @@ private func verificationBaselineFeatures() throws -> [UInt8] {
 }
 
 private func verificationMachineEvidence(
-  currentTrain: LoaderTrainVersion? = nil, processVScale: UInt8? = nil,
+  currentTrain: Tarboot.LoaderTrainVersion? = nil, processVScale: UInt8? = nil,
   architectureBaselineSupported: Bool = true
 ) throws -> BootSetMachineEvidence {
-  let train: LoaderTrainVersion
+  let train: Tarboot.LoaderTrainVersion
   if let currentTrain {
     train = currentTrain
   } else {
-    train = try #require(LoaderTrainVersion(year: 26, month: 11, week: 1))
+    train = try #require(Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 1))
   }
   return BootSetMachineEvidence(
     currentTrain: train,
@@ -394,7 +419,7 @@ func verificationBootSet(
   /// kernel TIR version.
   @Test func kernelFromAnotherTrainIsRefusedByMachineAdmission() throws {
     let fixture = try verificationBootSet(signed: true)
-    let laterTrain = try #require(LoaderTrainVersion(year: 26, month: 11, week: 2))
+    let laterTrain = try #require(Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 2))
     let evidence = try verificationMachineEvidence(currentTrain: laterTrain)
     #expect(
       throws: BootSetVerificationRejection.machineAdmission(
@@ -476,5 +501,76 @@ func verificationBootSet(
     #expect(
       unadmitted.driverCount == 16 && admitted.machineAdmitted
         && admittedSource.extentCopies == unadmittedSource.extentCopies)
+  }
+
+  /// Independent protected-boot evidence composes tarboot's exact section
+  /// 6.3/6.5 admission: equality with the anti-rollback floor is valid, the
+  /// selected slot must be the configuration's slot, and verification records
+  /// that this stronger question was asked rather than merely reporting the
+  /// two artifact fields.
+  @Test func protectedBootEvidenceAdmitsMatchingSlotAtTheSecurityFloor() throws {
+    let fixture = try verificationBootSet()
+    let evidence = BootSetBootAdmissionEvidence(selection: .slot(.a), securityFloor: 3)
+    let verified = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+      bootAdmissionEvidence: evidence)
+    #expect(verified.bootAdmissionEvidence == evidence && verified.slot == 0)
+  }
+
+  /// A boot set below the monotonic floor is rollback evidence even when its
+  /// archive, configuration spelling, member digests and native images are
+  /// otherwise valid. The refusal is tarboot's exact `.rollback` outcome.
+  @Test func protectedBootEvidenceRefusesARollbackFloorAboveTheConfiguration() throws {
+    let fixture = try verificationBootSet()
+    #expect(throws: BootSetVerificationRejection.bootConfigurationAdmission(.rollback)) {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        bootAdmissionEvidence: BootSetBootAdmissionEvidence(
+          selection: .slot(.a), securityFloor: 4))
+    }
+  }
+
+  /// Section 6.3 binds an archive to the exact slot protected state selected:
+  /// a slot-A configuration is not boot evidence for slot B even when every
+  /// byte authenticates.
+  @Test func protectedBootEvidenceRefusesTheOtherSelectedSlot() throws {
+    let fixture = try verificationBootSet()
+    #expect(throws: BootSetVerificationRejection.bootConfigurationAdmission(.slotMismatch)) {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        bootAdmissionEvidence: BootSetBootAdmissionEvidence(
+          selection: .slot(.b), securityFloor: 3))
+    }
+  }
+
+  /// Persistence uncertainty is not a positive or negative slot match. It is
+  /// preserved as the exact protected-state refusal rather than coerced into
+  /// either slot, so validation cannot turn uncertain storage into authority.
+  @Test func uncertainProtectedSelectionRemainsSelectionUnavailable() throws {
+    let fixture = try verificationBootSet()
+    #expect(
+      throws: BootSetVerificationRejection.bootConfigurationAdmission(.selectionUnavailable))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        bootAdmissionEvidence: BootSetBootAdmissionEvidence(
+          selection: .persistenceUncertain, securityFloor: 3))
+    }
+  }
+
+  /// A failed protected floor read is explicit negative evidence. Supplying
+  /// it is stronger than omitting boot admission because verification must
+  /// preserve tarboot's exact `.securityFloorUnavailable` refusal rather than
+  /// silently weakening the question.
+  @Test func unavailableSecurityFloorIsExactAdmissionFailureEvidence() throws {
+    let fixture = try verificationBootSet()
+    #expect(
+      throws: BootSetVerificationRejection.bootConfigurationAdmission(.securityFloorUnavailable))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        bootAdmissionEvidence: BootSetBootAdmissionEvidence(
+          selection: .slot(.a), securityFloor: nil))
+    }
   }
 }

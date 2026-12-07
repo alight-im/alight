@@ -464,8 +464,22 @@ public func validateKernelHandoffStructure(
   guard kernelReservedBytes == geometry.bytes else { return .failure(.kernelMemoryNotReserved) }
   guard logCoveredBytes == info.logSize else { return .failure(.uncoveredEventLog) }
   guard panicCovered else { return .failure(.uncoveredPanicRecord) }
+  // The panic record's length is known only after its owning memory-map
+  // extent has been found, so its pairwise proof is completed here rather
+  // than in `handoffDisjoint`. The whole extent is independently owned: it
+  // may not share bytes with the block, map, boot set, measured kernel
+  // reservation, framebuffer, event log or any firmware-table structural
+  // prefix, exactly as BO-101 requires of every object the block names.
   guard info.panicRecord == 0
-    || handoffPairDisjoint(info.panicRecord, panicRecordLength, info.framebuffer, framebufferBytes)
+    || (handoffPairDisjoint(info.panicRecord, panicRecordLength, blockAddress, 4096)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.mapAddress, mapBytes)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.bootSet, info.bootSetSize)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.kernelPhysical, geometry.bytes)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.framebuffer, framebufferBytes)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.logAddress, info.logSize)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.rsdp, rsdpBytes)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.deviceTree, deviceTreeBytes)
+      && handoffPairDisjoint(info.panicRecord, panicRecordLength, info.uefiTable, uefiBytes))
   else { return .failure(.overlappingHandoffExtents) }
   guard !rsdpInUsable && !deviceTreeInUsable && !uefiInUsable else {
     return .failure(.firmwareTableInUsableMemory)

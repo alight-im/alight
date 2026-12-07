@@ -16,7 +16,7 @@ enum NativeImageFormatGuide {
         """#)
 
         DocText(#"""
-        The kernel role is narrower than the other native-image roles. It has no unwind tables, no TLS template and no dynamic relocation mechanism beyond relative relocations tarboot or the soft-reboot path applies before entry. Executables, frameworks and drivers may carry the unwind, TLS, import, export, dispatch, initializer, GPU, runtime and bridge metadata their own loader contracts define, but every byte still has to be validated as signed image evidence rather than passed through as an opaque section.
+        The kernel role is narrower than the other native-image roles. It has no unwind tables or language-specific unwinding data, no TLS template and no dynamic relocation mechanism beyond relative relocations tarboot or the soft-reboot path applies before entry. Executables, frameworks and drivers may carry the complete TVISA unwind inventory — `.eh_frame_hdr`, `.eh_frame` and `.tirlsda` — plus the TLS, import, export, dispatch, initializer, GPU, runtime and bridge metadata their own loader contracts define, but every byte still has to be validated as signed image evidence rather than passed through as an opaque section.
         """#)
 
         DocText(#"""
@@ -69,6 +69,18 @@ enum NativeImageFormatGuide {
 
         DocText(#"""
         `.tirinit` is signed metadata, never memory mapped as part of a protection class. Its records are canonical and priority ordered, with typed native entry points. The linker validates the complete table against the output image's executable bytes because after signing the consumer can only refuse a malformed table, not sort or repair it. This is one example of the format's rule that signed metadata is exact producer evidence.
+        """#)
+
+        DocText("Trap-site table").docHeading(1).tocID("trap-site-table")
+
+        DocText(#"""
+        `.tirtrap` is different evidence: it is loaded read-only image memory interpreted by trap registration, not non-loaded metadata. Its count-prefixed entries must be tightly packed, strictly ordered and zero padded, and every target must be the architecture's exact trap instruction in file-backed executable bytes. Both conversion and independent verification apply that complete proof; the linker must not emit a table the loader would refuse, and verification must not report a malformed table as opaque authenticated content.
+        """#)
+
+        DocText("Unwind-table structure").docHeading(1).tocID("unwind-table-structure")
+
+        DocText(#"""
+        `.eh_frame_hdr` and `.eh_frame` are one optional pair, never independent section-name decorations. A present pair occupies read-only loaded bytes; the frame section is a complete sequence of length-prefixed records whose CIEs are version 1 and whose FDEs link backward to validated CIEs, and the header decodes exactly as a sorted binary-search table using defined GNU exception-header encodings. Conversion and independent verification enforce that structural contract before the image can be produced or reported. The deeper CFI-instruction, personality and LSDA semantics remain the loader's registration proof rather than being paraphrased incompletely here.
         """#)
 
         DocText("Section-table discipline").docHeading(1).tocID("section-table-discipline")

@@ -284,5 +284,7 @@ enum TarwinDriversPlatformOperatorContract {
         `testFollowingAnArrivalCostsTheSameHoweverLargeTheMachine` is their
         benchmark.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

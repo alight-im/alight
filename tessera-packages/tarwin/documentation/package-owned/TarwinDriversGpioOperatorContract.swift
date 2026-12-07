@@ -102,5 +102,7 @@ enum TarwinDriversGpioOperatorContract {
         - Real hardware: nothing has run on a physical PL061 or DesignWare
           controller.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -100,5 +100,7 @@ enum SpeculationExecutionProbeValidation {
         - Rows are development evidence, not acceptance records of the conformance
           catalog.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

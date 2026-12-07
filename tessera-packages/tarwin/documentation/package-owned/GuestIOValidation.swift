@@ -42,5 +42,7 @@ enum GuestIOValidation {
         a successful run with an in-memory image is not a controller/DMA test or
         signed kernel launch.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

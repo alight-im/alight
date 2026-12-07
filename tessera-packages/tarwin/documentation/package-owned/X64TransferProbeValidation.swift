@@ -32,5 +32,7 @@ enum X64TransferProbeValidation {
         paging. Needs `EDK2_CODE`, `EDK2_VARS`, qemu-system-x86_64 (or `QEMU`),
         mtools, python3, openssl and the toolchain `uefi/build.sh` uses.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

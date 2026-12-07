@@ -275,5 +275,7 @@ enum TarwinDriversMacAudioOperatorContract {
         running/draining→stopped; configured/stopped→configured or running; any→closed.
         Neither configure while running nor capture drain is allowed.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -83,5 +83,7 @@ enum TarwinDriversUsbPrinterOperatorContract {
           1284.4): they need a driver for each printer's language, which Tessera
           does not have; a printer without an IPP over USB setting gets no driver.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

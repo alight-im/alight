@@ -24,6 +24,14 @@ enum BootOptionsHandoffGuide {
         """#)
 
         DocText(#"""
+        The producer side is closed through the same consumer contract. `produceBootConfiguration` constructs the canonical `boot.json` member only after validating exact flag spellings, signer authorization, assigned option bits, signer allowance and the debug-image/security relation, then reparses the emitted bytes with tarboot's parser under that same policy. `tarwin-image-bootconfig` exposes that boundary to release automation without holding a key. Thus a boot option is never merely a bit a pipeline happened to write: it is measured configuration whose canonical meaning the eventual consumer has already re-proven.
+        """#)
+
+        DocText(#"""
+        The unsigned producer case is narrower than an unsigned archive in the middle of a release pipeline. Composition before detached signing checks the train's maximum release-signer allowance because the archive is a candidate for a signature whose class is not yet attached. `--unsigned` instead means the artifact will be staged or inspected without any detached boot-set signature at all, so no flag or option has authenticated authority and the allowance is exactly zero. Confusing those two states would let bring-up convenience manufacture boot authority; keeping them explicit keeps the evidence honest.
+        """#)
+
+        DocText(#"""
         Admission does not leave the slot, security byte and options as three independent raw fields for later stages to reinterpret. `KernelHandoffAdmission` carries one `KernelBootPolicy`: the closed Appendix A.1 slot inventory (`a`, `b` or recovery), TarwinSecurity's canonical `BootSecurityState`, and the closed decoded option word. The policy makes behavior explicit. The early console exists only on a debug image and only when it is not suppressed; keeping it applies only after it was established, so suppressing and keeping together is coherent causal evidence rather than a hidden conflict. Recovery, soft reboot, developer mode, installation kind and secure-boot state remain facts rather than being collapsed into the option bits.
         """#)
 

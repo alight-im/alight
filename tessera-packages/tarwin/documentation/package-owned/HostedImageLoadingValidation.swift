@@ -140,5 +140,7 @@ enum HostedImageLoadingValidation {
 
         `HostedImageLoader(space:cache:)` loads without the records.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -485,6 +485,258 @@ public struct TarwinDocumentationIndexVerifier {
     )
   }
 
+  /// A source markdown document cannot be emitted as one lossless DocKit
+  /// conversion page. These errors are explicit because a conversion tool
+  /// must fail closed rather than dropping a level, title or delimiter the
+  /// line-preserving representation cannot carry.
+  public enum ConversionEmissionError: Error, Equatable, CustomStringConvertible {
+    /// Nonblank markdown content precedes the first heading, so the page
+    /// title transformation would have to drop it.
+    case contentBeforeFirstHeading
+    /// The source has no level-one heading to become the DocKit page title.
+    case missingFirstHeading
+    /// A later level-one heading cannot become a lower-level typed DocKit
+    /// heading without losing the source's structure.
+    case repeatedTopLevelHeading(String)
+    /// The existing Swift file does not carry a parseable `@DocPage`
+    /// annotation whose title can be renewed.
+    case missingPageAnnotation
+    /// The existing Swift file does not have the standard content-builder
+    /// body into which converted nodes are emitted.
+    case missingContentBuilder
+    /// One source line begins with the raw-string closing delimiter shape and
+    /// therefore cannot be represented safely in the generated literal.
+    case rawDelimiterConflict
+    /// One source line exactly equals the mechanical source-end marker, so
+    /// emitting it would make converted content indistinguishable from the
+    /// additive-integration boundary.
+    case sourceEndMarkerConflict
+    /// The existing page carries visible additive integration nodes but does
+    /// not mark where the converted source stream ends, so rewriting it could
+    /// silently discard that integration material.
+    case additiveContentWithoutSourceEndMarker
+    /// The existing page's visible event stream cannot be reconstructed well
+    /// enough to prove rewriting it is safe.
+    case unparseableExistingPage
+
+    public var description: String {
+      switch self {
+      case .contentBeforeFirstHeading:
+        return "nonblank content precedes the first markdown heading"
+      case .missingFirstHeading:
+        return "the markdown source has no level-one first heading"
+      case let .repeatedTopLevelHeading(text):
+        return "lower-level conversion cannot represent repeated level-one heading \(TarwinDocumentationIndexVerifier.debug(text))"
+      case .missingPageAnnotation:
+        return "the existing page has no parseable @DocPage annotation"
+      case .missingContentBuilder:
+        return "the existing page has no DocContentBuilder content body"
+      case .rawDelimiterConflict:
+        return "a markdown source line is exactly the raw-string closing delimiter"
+      case .sourceEndMarkerConflict:
+        return "a markdown source line is exactly the conversion source-end marker"
+      case .additiveContentWithoutSourceEndMarker:
+        return "the existing page carries additive integration nodes without a conversion source-end marker"
+      case .unparseableExistingPage:
+        return "the existing page event stream could not be parsed"
+      }
+    }
+  }
+
+  /// Invisible boundary emitted after the strict source conversion. Later
+  /// conversion runs preserve every additive integration node after this
+  /// marker instead of treating the whole page body as replaceable source
+  /// content. The verifier ignores the comment, so it does not perturb the
+  /// audited event stream.
+  static let conversionSourceEndMarker = "// tarwin-operator-conversion-source-end"
+
+  struct ConversionSegment {
+    var heading: (level: Int, text: String)?
+    var lines: [String] = []
+  }
+
+  static func swiftEscape(_ value: String) -> String {
+    var result = ""
+    for character in value {
+      switch character {
+      case "\\": result += "\\\\"
+      case "\"": result += "\\\""
+      case "\n": result += "\\n"
+      case "\r": result += "\\r"
+      case "\t": result += "\\t"
+      default: result.append(character)
+      }
+    }
+    return result
+  }
+
+  static func conversionSegments(_ markdown: String) throws -> (title: String, segments: [ConversionSegment]) {
+    var firstHeading: (level: Int, text: String)?
+    var segments: [ConversionSegment] = []
+    var current: ConversionSegment?
+    var openFence: (character: Character, count: Int)?
+    var hasContentBeforeFirstHeading = false
+
+    for line in logicalLines(markdown) {
+      var heading: (level: Int, text: String)?
+      if let fence = parseFenceMarker(line) {
+        if let open = openFence {
+          if fence.character == open.character && fence.count >= open.count {
+            openFence = nil
+          }
+        } else {
+          openFence = fence
+        }
+      } else if openFence == nil {
+        heading = parseATXHeading(line)
+      }
+
+      if let heading {
+        if firstHeading != nil {
+          if heading.level == 1 {
+            throw ConversionEmissionError.repeatedTopLevelHeading(heading.text)
+          }
+          if var completed = current {
+            while let last = completed.lines.last, isBlank(last) {
+              completed.lines.removeLast()
+            }
+            segments.append(completed)
+          }
+          current = ConversionSegment(heading: heading, lines: [])
+        } else {
+          firstHeading = heading
+          if heading.level != 1 {
+            throw ConversionEmissionError.missingFirstHeading
+          }
+          current = ConversionSegment(heading: nil, lines: [])
+        }
+        continue
+      }
+
+      if var existing = current {
+        existing.lines.append(line)
+        current = existing
+      } else if !isBlank(line) {
+        hasContentBeforeFirstHeading = true
+      }
+    }
+
+    if hasContentBeforeFirstHeading {
+      throw ConversionEmissionError.contentBeforeFirstHeading
+    }
+    guard let first = firstHeading else {
+      throw ConversionEmissionError.missingFirstHeading
+    }
+    if var completed = current {
+      while let last = completed.lines.last, isBlank(last) {
+        completed.lines.removeLast()
+      }
+      segments.append(completed)
+    }
+    return (first.text, segments)
+  }
+
+  /// Rewrite the converted content body of an existing DocKit page from its
+  /// markdown source using the line-preserving operator conversion contract.
+  /// The page's file documentation, enum name and DocKit path are retained;
+  /// the annotation title is renewed from the source's first heading. Blank
+  /// lines remain markdown spacing inside their section, while leading and
+  /// trailing blank runs around a section are not emitted as nodes.
+  public static func rewrittenDocKitPage(markdown: String, existingPage: String) throws -> String {
+    let parsed = try conversionSegments(markdown)
+    guard pageExpression.firstMatch(in: existingPage) != nil else {
+      throw ConversionEmissionError.missingPageAnnotation
+    }
+    let staticLine = "    static let content: [DocNode] = DocContentBuilder.build {\n"
+    guard let builderRange = existingPage.range(of: staticLine) else {
+      throw ConversionEmissionError.missingContentBuilder
+    }
+
+    let bodyRemainder = existingPage[builderRange.upperBound...]
+    guard let contentEndRange = bodyRemainder.range(of: "\n    }\n}") else {
+      throw ConversionEmissionError.missingContentBuilder
+    }
+    let existingBody = String(bodyRemainder[..<contentEndRange.lowerBound])
+    let markerLine = "        \(conversionSourceEndMarker)"
+    var preservedSuffix = ""
+    if let markerRange = existingBody.range(of: markerLine) {
+      preservedSuffix = String(existingBody[markerRange.upperBound...])
+      while preservedSuffix.hasPrefix("\n") {
+        preservedSuffix.removeFirst()
+      }
+    } else {
+      guard let existingShape = parsePageEvents(existingPage) else {
+        throw ConversionEmissionError.unparseableExistingPage
+      }
+      let convertedEventCount = parseMarkdownEvents(markdown).events.count
+      if !existingShape.additiveNodeLocations.isEmpty || existingShape.events.count > convertedEventCount {
+        throw ConversionEmissionError.additiveContentWithoutSourceEndMarker
+      }
+    }
+
+    var output = String(existingPage[..<builderRange.upperBound])
+    guard let outputPageMatch = pageExpression.firstMatch(in: output),
+          let outputTitleRange = Range(outputPageMatch.range(at: 1), in: output) else {
+      throw ConversionEmissionError.missingPageAnnotation
+    }
+    output.replaceSubrange(outputTitleRange, with: swiftEscape(parsed.title))
+
+    var wroteNode = false
+    func beginNode() {
+      if wroteNode {
+        output += "\n"
+      }
+      wroteNode = true
+    }
+
+    for segment in parsed.segments {
+      var content = segment.lines
+      while let first = content.first, isBlank(first) {
+        content.removeFirst()
+      }
+      while let last = content.last, isBlank(last) {
+        content.removeLast()
+      }
+
+      if let heading = segment.heading {
+        beginNode()
+        let escapedHeading = swiftEscape(heading.text)
+        output += "        DocText(\"\(escapedHeading)\").docHeading(\(heading.level - 1)).tocID(\"\(docSlug(heading.text))\")\n"
+      }
+
+      guard !content.isEmpty else { continue }
+      for line in content {
+        if line.trimmingCharacters(in: .whitespaces).hasPrefix("\"\"\"#") {
+          throw ConversionEmissionError.rawDelimiterConflict
+        }
+        if line == conversionSourceEndMarker {
+          throw ConversionEmissionError.sourceEndMarkerConflict
+        }
+      }
+      beginNode()
+      output += "        DocMarkdown(#\"\"\"\n"
+      for line in content {
+        if isBlank(line) {
+          output += "\n"
+        } else {
+          output += "        \(line)\n"
+        }
+      }
+      output += "        \"\"\"#)\n"
+    }
+
+    output += "\n        \(conversionSourceEndMarker)\n"
+    if !preservedSuffix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      output += "\n"
+      output += preservedSuffix
+      if !preservedSuffix.hasSuffix("\n") {
+        output += "\n"
+      }
+    }
+    output += "    }\n}\n"
+    return output
+  }
+
   static func markdownClosingIndent(_ line: String) -> String? {
     var indent = ""
     var index = line.startIndex
@@ -912,6 +1164,115 @@ public struct TarwinDocumentationIndexVerifier {
     Set(parseCatalogueEntries(in: indexText).map(\.filePath))
   }
 
+  /// Mechanical integration material for pages landed in the documentation
+  /// tree but not yet catalogued in the central index. The rows are emitted
+  /// in exactly the audited `DocLink` spelling with the page's annotated
+  /// title, visible DocKit path and source-file provenance, so integrating a
+  /// lane's newly landed pages is a paste of verified rows rather than a
+  /// hand-copying exercise that can drift. The count fields carry the correct
+  /// documented totals for the same request, because the index prose records
+  /// them and the audit rejects a catalogue row without its count update.
+  public struct CatalogueIntegration: Equatable {
+    public var missingRows: [String]
+    public var staleCataloguedFiles: [String]
+    public var decisionShardCounts: [String: Int]
+    public var nonDecisionPageCount: Int
+    public var decisionRootPageCount: Int
+    public var decisionGatewayPageCount: Int
+    public var decisionRowPageTotal: Int
+    public var pageUnitCount: Int
+
+    public init(
+      missingRows: [String],
+      staleCataloguedFiles: [String],
+      decisionShardCounts: [String: Int],
+      nonDecisionPageCount: Int,
+      decisionRootPageCount: Int,
+      decisionGatewayPageCount: Int,
+      decisionRowPageTotal: Int,
+      pageUnitCount: Int
+    ) {
+      self.missingRows = missingRows
+      self.staleCataloguedFiles = staleCataloguedFiles
+      self.decisionShardCounts = decisionShardCounts
+      self.nonDecisionPageCount = nonDecisionPageCount
+      self.decisionRootPageCount = decisionRootPageCount
+      self.decisionGatewayPageCount = decisionGatewayPageCount
+      self.decisionRowPageTotal = decisionRowPageTotal
+      self.pageUnitCount = pageUnitCount
+    }
+  }
+
+  /// Build the mechanical integration material by scanning the documentation
+  /// tree once and comparing it against the parsed central catalogue. A page
+  /// whose annotation is malformed has no trustworthy title or path, so it is
+  /// excluded from emission and remains an audit failure to repair first.
+  public static func catalogueIntegration(indexText: String, documentationRoot: String) -> CatalogueIntegration {
+    let scan = scanDocumentationTree(under: documentationRoot)
+    let inventory = catalogueInventory(scan: scan)
+    let entries = parseCatalogueEntries(in: indexText)
+    let cataloguedFiles = Set(entries.map(\.filePath))
+
+    var missingFiles = inventory.nonDecisionPages.union(inventory.decisionRootPages)
+    missingFiles.subtract(cataloguedFiles)
+    missingFiles.subtract(inventory.malformedAnnotationPages)
+
+    let rows = missingFiles.sorted().compactMap { file -> String? in
+      guard let annotation = scan.annotations[file] else { return nil }
+      let visibleRow = "\(annotation.title) (`\(annotation.path)`) — `\(file)`."
+      return "        DocLink(title: \"\(swiftEscape(visibleRow))\", destination: \"doc:\(annotation.path)\")"
+    }
+
+    let staleFiles = cataloguedFiles
+      .subtracting(inventory.nonDecisionPages)
+      .subtracting(inventory.decisionRootPages)
+      .sorted()
+
+    let gatewayPageCount = inventory.decisionRootPages.filter { page in
+      page.split(separator: "/").last?.hasPrefix("DecisionShard") == true
+    }.count
+
+    return CatalogueIntegration(
+      missingRows: rows,
+      staleCataloguedFiles: staleFiles,
+      decisionShardCounts: inventory.decisionRowCounts,
+      nonDecisionPageCount: inventory.nonDecisionPages.count,
+      decisionRootPageCount: inventory.decisionRootPages.count - gatewayPageCount,
+      decisionGatewayPageCount: gatewayPageCount,
+      decisionRowPageTotal: inventory.decisionRowCounts.values.reduce(0, +),
+      pageUnitCount: inventory.pageUnitCount
+    )
+  }
+
+  /// Render the integration report printed by `--emit-integration`. The row
+  /// spelling is exactly what the central index builder carries, including
+  /// the eight-space content indentation, so a lane integrates by pasting
+  /// the lines into the appropriate shard group of the catalogue.
+  public static func renderCatalogueIntegration(_ integration: CatalogueIntegration) -> String {
+    var output = ""
+    if integration.missingRows.isEmpty {
+      output += "integration: no uncatalogued pages\n"
+    } else {
+      output += "integration: \(integration.missingRows.count) uncatalogued pages, paste these rows into the matching shard groups:\n"
+      for row in integration.missingRows {
+        output += row + "\n"
+      }
+    }
+    for file in integration.staleCataloguedFiles {
+      output += "integration: stale catalogue entry naming absent page \(debug(file)); remove or repair its row\n"
+    }
+    let shards = integration.decisionShardCounts.keys.sorted().map { shard in
+      "`decisions/\(shard)` (\(integration.decisionShardCounts[shard] ?? 0) pages)"
+    }.joined(separator: ", ")
+    output += "integration counts: non-decision \(integration.nonDecisionPageCount), " +
+      "decision-root \(integration.decisionRootPageCount), " +
+      "decision-gateway \(integration.decisionGatewayPageCount), " +
+      "decision-row \(integration.decisionRowPageTotal), " +
+      "page-unit \(integration.pageUnitCount)\n"
+    output += "integration decision shards: \(shards.isEmpty ? "none" : shards)\n"
+    return output
+  }
+
   static func documentedDecisionShardCounts(in catalogueText: String) -> [String: Int] {
     var result: [String: Int] = [:]
     for match in decisionShardCountExpression.matches(in: catalogueText) {
@@ -953,15 +1314,21 @@ public struct TarwinDocumentationIndexVerifier {
   public mutating func run(arguments: [String]) -> Int {
     var explicitRoot: String?
     var benchmark = false
+    var emitIntegration = false
     var index = 1
     while index < arguments.count {
       let argument = arguments[index]
       if argument == "--help" {
-        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>] [--benchmark]")
+        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>] [--benchmark] [--emit-integration]")
         return 0
       }
       if argument == "--benchmark" {
         benchmark = true
+        index += 1
+        continue
+      }
+      if argument == "--emit-integration" {
+        emitIntegration = true
         index += 1
         continue
       }
@@ -1006,6 +1373,16 @@ public struct TarwinDocumentationIndexVerifier {
 
     let auditStarted = Date()
     verify(tarwinRoot: tarwinRoot)
+    if emitIntegration {
+      let documentationRoot = Self.path(tarwinRoot, "documentation")
+      let indexPath = Self.path(documentationRoot, "TarwinDocumentationIndex.swift")
+      if let indexText = try? Self.readText(indexPath) {
+        let integration = Self.catalogueIntegration(indexText: indexText, documentationRoot: documentationRoot)
+        print(Self.renderCatalogueIntegration(integration), terminator: "")
+      } else {
+        print("integration: unable to read the central index at \(Self.debug(indexPath))")
+      }
+    }
     if benchmark {
       let elapsedMilliseconds = Int((Date().timeIntervalSince(auditStarted) * 1000).rounded())
       print(Self.benchmarkReport(elapsedMilliseconds: elapsedMilliseconds, statistics: statistics))
@@ -1166,6 +1543,15 @@ public struct TarwinDocumentationIndexVerifier {
             fail(
               check,
               "\(interleaved.component) additive prose is interleaved after \(interleaved.eventOffset) of \(markdown.events.count) source events; conversion and integration prose may follow the complete source sequence, never split it"
+            )
+          }
+
+          let carriesAdditiveAfterSource = page.events.count > markdown.events.count ||
+            page.additiveNodeLocations.contains(where: { $0.eventOffset >= markdown.events.count })
+          if carriesAdditiveAfterSource, !pageText.contains(Self.conversionSourceEndMarker) {
+            fail(
+              check,
+              "page carries additive material after the complete source sequence without the \(Self.conversionSourceEndMarker) boundary; mechanical conversion would not know what to preserve"
             )
           }
 

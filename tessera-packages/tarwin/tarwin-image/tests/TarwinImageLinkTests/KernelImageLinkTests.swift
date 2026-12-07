@@ -191,6 +191,8 @@ private struct ELFSectionHeaderFields {
   var type: UInt32
   var flags: UInt64
   var address: UInt64
+  var offset: UInt64
+  var size: UInt64
   var link: UInt32
   var info: UInt32
   var alignment: UInt64
@@ -227,6 +229,7 @@ private func sectionHeader(_ image: [UInt8], named wanted: String) -> ELFSection
     guard end < namesAt + namesCount, Array(image[start..<end]) == wantedBytes else { continue }
     return ELFSectionHeaderFields(
       index: index, type: u32(at + 4), flags: u64(at + 8), address: u64(at + 16),
+      offset: u64(at + 24), size: u64(at + 32),
       link: u32(at + 40), info: u32(at + 44), alignment: u64(at + 48), entrySize: u64(at + 56))
   }
   return nil
@@ -996,14 +999,116 @@ private func nativeBindingInput(
   /// carrying unwind tables is not a kernel image. The other boot-set roles
   /// keep the TVISA unwind inventory.
   @Test func kernelImagesCarryNoUnwindTables() throws {
-    for section in [".eh_frame", ".eh_frame_hdr"] {
+    for section in [".eh_frame", ".eh_frame_hdr", ".tirlsda"] {
       var input = StaticLink(architecture: .x64)
       input.extraSection = (section, 2)
       input.extraSectionAddress = input.readOnlyAt + UInt64(input.readOnlyBytes)
       #expect(throws: KernelLinkError.foreignSection(section)) { try link(input) }
+    }
+
+    var pairInput = StaticLink(architecture: .x64)
+    let measuring = linkTestUnwindPair(frameAddress: 0, executableStart: 0)
+    let headerAt = pairInput.readOnlyAt + UInt64(pairInput.readOnlyBytes)
+    let frameAt = headerAt + UInt64(measuring.header.count)
+    let pair = linkTestUnwindPair(
+      frameAddress: frameAt, executableStart: pairInput.codeAt + 16)
+    pairInput.additionalAllocatedSections = [
+      .init(name: ".eh_frame_hdr", type: 1, flags: 2, address: headerAt, content: pair.header),
+      .init(
+        name: ".eh_frame", type: 1, flags: 2,
+        address: headerAt + UInt64(pair.header.count), content: pair.frame),
+    ]
+    var system = metadata(.x64)
+    system.role = .systemExecutable
+    _ = try linkKernelImage(pairInput.bytes(), architecture: .x64, metadata: system)
+
+    var lsdaInput = StaticLink(architecture: .x64)
+    lsdaInput.extraSection = (".tirlsda", 2)
+    lsdaInput.extraSectionAddress = lsdaInput.readOnlyAt + UInt64(lsdaInput.readOnlyBytes)
+    _ = try linkKernelImage(lsdaInput.bytes(), architecture: .x64, metadata: system)
+  }
+
+  /// Conversion is the first registration-side consumer of `.tirtrap`: a
+  /// valid table links and verifies, while a malformed target cannot leave
+  /// the producer merely because the bytes are read-only image content.
+  @Test func conversionValidatesTheTrapTableItCarries() throws {
+    func put32(_ value: UInt32, into bytes: inout [UInt8], at: Int) {
+      for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    }
+    func put16(_ value: UInt16, into bytes: inout [UInt8], at: Int) {
+      bytes[at] = UInt8(value & 0xff)
+      bytes[at + 1] = UInt8(value >> 8)
+    }
+    var input = StaticLink(architecture: .x64)
+    var code = [UInt8](repeating: 0, count: 256)
+    code[16] = 0x0f
+    code[17] = 0xb9
+    code[18] = 0x80
+    put32(7, into: &code, at: 19)
+    input.code = code
+    var table = [UInt8](repeating: 0, count: 12)
+    put32(1, into: &table, at: 0)
+    put32(UInt32(input.page + 16), into: &table, at: 4)
+    put16(7, into: &table, at: 8)
+    input.extraSection = (".tirtrap", 2)
+    input.extraSectionAddress = input.readOnlyAt + UInt64(input.readOnlyBytes)
+    input.extraSectionContent = table
+    var system = metadata(.x64)
+    system.role = .systemExecutable
+    let image = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    let verification = try verifyImageArtifact(
+      image.bytes, architecture: .x64, role: .systemExecutable)
+    #expect(verification.trapEntryCount == 1)
+
+    table[10] = 1
+    input.extraSectionContent = table
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    }
+  }
+
+  /// TVISA's unwind inventory includes the language-specific data area beside
+  /// the frame sections. Conversion keeps it as authenticated read-only image
+  /// content at its exact RVA for roles whose runtimes unwind.
+  @Test func systemImagesKeepTheLSDAInReadOnlyImageContent() throws {
+    var input = StaticLink(architecture: .x64)
+    let bytes: [UInt8] = [0x1b, 0xff, 0x03, 0x42, 0x99]
+    input.extraSection = (".tirlsda", 2)
+    input.extraSectionType = 1
+    input.extraSectionContent = bytes
+    input.extraSectionAddress = input.readOnlyAt + UInt64(input.readOnlyBytes)
+    var system = metadata(.x64)
+    system.role = .systemExecutable
+    let image = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    let header = try #require(sectionHeader(image.bytes, named: ".tirlsda"))
+    let lsdaAddress = try #require(input.extraSectionAddress)
+    #expect(header.type == 1 && header.flags == 2)
+    #expect(header.address == lsdaAddress)
+    #expect(header.offset == header.address && header.size == UInt64(bytes.count))
+    #expect(Array(image.bytes[Int(header.offset)..<Int(header.offset + header.size)]) == bytes)
+    #expect(throws: Never.self) {
+      try verifyImageArtifact(image.bytes, architecture: .x64, role: .systemExecutable)
+    }
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(image.bytes, architecture: .x64, role: .kernel)
+    }
+
+    for flags in [UInt64(3), 6] {
+      var writableOrExecutable = input
+      writableOrExecutable.extraSection = (".tirlsda", flags)
+      #expect(throws: KernelLinkError.foreignSection(".tirlsda")) {
+        var system = metadata(.x64)
+        system.role = .systemExecutable
+        _ = try linkKernelImage(
+          writableOrExecutable.bytes(), architecture: .x64, metadata: system)
+      }
+    }
+    var wrongType = input
+    wrongType.extraSectionType = 3
+    #expect(throws: KernelLinkError.foreignSection(".tirlsda")) {
       var system = metadata(.x64)
       system.role = .systemExecutable
-      _ = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+      _ = try linkKernelImage(wrongType.bytes(), architecture: .x64, metadata: system)
     }
   }
 

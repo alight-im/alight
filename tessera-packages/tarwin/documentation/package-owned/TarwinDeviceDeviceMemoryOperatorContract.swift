@@ -71,5 +71,7 @@ enum TarwinDeviceDeviceMemoryOperatorContract {
         manager and the kernel modules it joins as freestanding Embedded Swift
         without allocation for the three targets.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -229,41 +229,67 @@ public struct SVMControls {
   }
 }
 
-/// ASIDs tag guest TLB entries. One pool per physical CPU: a vCPU that last
-/// ran under an older generation, or on another CPU, takes a fresh ASID, and
-/// when the pool wraps every guest translation on this CPU is flushed at the
-/// next VMRUN (TLB_CONTROL bit 0) so no ASID is ever reused with stale entries.
+/// ASIDs tag guest TLB entries. One pool per physical CPU: a vCPU may keep
+/// only the lease made by the same pool generation on the same CPU. Migration
+/// or generation mismatch takes a fresh ASID, and when the pool wraps every
+/// guest translation on this CPU is flushed at the next VMRUN (TLB_CONTROL
+/// bit 0) so no ASID is ever reused with stale entries. The owner is part of
+/// every lease because two per-CPU pools can otherwise choose the same numeric
+/// ASID in the same generation and make migration look like reuse.
 public struct SVMAsidPool {
   public private(set) var generation: UInt64 = 1
   private var next: UInt32 = 1
+  /// True after pool wrap until one successful VMRUN on this CPU consumes the
+  /// architectural all-ASID flush. Keeping the obligation in the pool, rather
+  /// than only in one returned assignment, means a vCPU cannot lose it by
+  /// being descheduled or migrated before its first entry.
+  private var flushPending = false
   private let count: UInt32
+  public let owner: UInt64
 
-  public init?(count: UInt32) {
+  public init?(count: UInt32, owner: UInt64) {
     guard count >= 2 else { return nil }
     self.count = count
+    self.owner = owner
   }
 
   public struct Assignment: Equatable {
     public let asid: UInt32
     public let generation: UInt64
+    /// Stable physical-CPU pool identity that made the lease.
+    public let owner: UInt64
     /// TLB_CONTROL value for the next VMRUN.
     public let tlbControl: UInt8
   }
 
-  public mutating func assign(current: UInt32, currentGeneration: UInt64) -> Assignment {
-    if current != 0 && current < count && currentGeneration == generation {
-      return Assignment(asid: current, generation: generation, tlbControl: 0)
+  /// Lease an ASID for a vCPU entering on this pool's CPU. Nil means the
+  /// generation counter itself is exhausted; since equality is the freshness
+  /// proof, it is never allowed to wrap.
+  public mutating func assign(
+    current: UInt32, currentGeneration: UInt64, currentOwner: UInt64
+  ) -> Assignment? {
+    if current != 0 && current < count && currentGeneration == generation && currentOwner == owner {
+      return Assignment(
+        asid: current, generation: generation, owner: owner,
+        tlbControl: flushPending ? 1 : 0)
     }
-    var flush: UInt8 = 0
     if next >= count {
+      guard generation != UInt64.max else { return nil }
       generation += 1
       next = 1
-      flush = 1
+      flushPending = true
     }
     let asid = next
     next += 1
-    return Assignment(asid: asid, generation: generation, tlbControl: flush)
+    return Assignment(
+      asid: asid, generation: generation, owner: owner,
+      tlbControl: flushPending ? 1 : 0)
   }
+
+  /// Record that one VMRUN on this CPU consumed the generation-wrap flush.
+  /// The run path calls this only after processor entry succeeded; a failed
+  /// VMRUN is terminal for its vCPU and cannot silently authorize reuse.
+  public mutating func flushConsumed() { flushPending = false }
 }
 
 /// TSC offset and scaling (§23.4). The guest reads

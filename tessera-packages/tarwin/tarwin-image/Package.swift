@@ -11,6 +11,7 @@ let package = Package(
     .executable(name: "tarwin-image-sign", targets: ["tarwin-image-sign"]),
     .executable(name: "tarwin-image-finalize", targets: ["tarwin-image-finalize"]),
     .executable(name: "tarwin-image-bootsign", targets: ["tarwin-image-bootsign"]),
+    .executable(name: "tarwin-image-bootconfig", targets: ["tarwin-image-bootconfig"]),
     .executable(name: "tarwin-image-compose", targets: ["tarwin-image-compose"]),
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
     .executable(name: "tarwin-image-verify", targets: ["tarwin-image-verify"]),
@@ -48,6 +49,14 @@ let package = Package(
     .executableTarget(
       name: "tarwin-image-bootsign",
       dependencies: ["TarwinImageHost", "TarwinImageLink"]),
+    // Hosted: produces the canonical boot.json member under the exact signer
+    // policy tarboot will use; holds no key.
+    .executableTarget(
+      name: "tarwin-image-bootconfig",
+      dependencies: [
+        "TarwinImageLink",
+        .product(name: "Tarboot", package: "tarboot"),
+      ]),
     // Hosted: composes a complete boot set only after its archive inventory
     // and native-image roles verify.
     .executableTarget(

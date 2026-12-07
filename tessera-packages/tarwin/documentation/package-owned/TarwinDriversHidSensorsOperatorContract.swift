@@ -99,5 +99,7 @@ enum TarwinDriversHidSensorsOperatorContract {
         - The sensor service's side: permissions and rate limits for applications
           (DeviceKit.md 13.3 item 4).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

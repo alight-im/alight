@@ -486,5 +486,7 @@ enum FirmwareProbeValidation {
         logging its value. This checks transport only, not physical entropy quality,
         kernel RNG initialization or snapshot-generation detection.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

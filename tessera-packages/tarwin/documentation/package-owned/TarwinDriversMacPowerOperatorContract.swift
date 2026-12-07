@@ -163,5 +163,7 @@ enum TarwinDriversMacPowerOperatorContract {
         thousands of frames, transitions or messages and rejects cost growth with
         history.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

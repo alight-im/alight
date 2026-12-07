@@ -113,10 +113,11 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
   switch name {
   case ".text.startup", ".text", ".text.cold":
     return type == 1 && protection == allocated | executable ? .code : nil
-  case ".eh_frame_hdr", ".eh_frame":
-    // Tarwin §8.1 rule 4: the kernel is built without unwind tables. They
-    // remain part of the inventory of the other boot-set images, whose
-    // runtimes report unwinding through them.
+  case ".eh_frame_hdr", ".eh_frame", ".tirlsda":
+    // Tarwin §8.1 rule 4: the kernel is built without unwind tables or the
+    // language-specific unwinding data interpreted beside them. They remain
+    // part of the inventory of the other boot-set images, whose runtimes
+    // report unwinding through them.
     guard role != .kernel else { return nil }
     return type == 1 && protection == allocated ? .readOnly : nil
   case ".rodata", ".tirtrap":
@@ -1078,7 +1079,13 @@ public func linkKernelImage(
       // consumer that reserves a thread block. This producer is that image's
       // first consumer: a malformed or duplicate template never leaves it.
       validImageTLSHeaders(raw),
-      metadata.role != .kernel || !kernelProfileFormatViolation(raw)
+      metadata.role != .kernel || !kernelProfileFormatViolation(raw),
+      // The producer is also the first registration-side consumer of the
+      // optional trap table and semantic unwind machinery it carried. Apply
+      // the same exact proofs independent verification uses so malformed
+      // exception evidence never becomes a successfully linked native image.
+      validNativeUnwindStructure(raw, architecture: architecture),
+      verifiedNativeTrapEntryCount(raw, architecture: architecture) != nil
     else { return }
     var writeScratch = [LoaderWriteDestination](
       repeating: LoaderWriteDestination(start: 0, bytes: 0), count: writeCount)

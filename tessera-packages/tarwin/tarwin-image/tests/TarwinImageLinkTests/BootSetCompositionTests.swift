@@ -1,3 +1,4 @@
+import Tarboot
 import TarbootSet
 import TarwinImage
 import TarwinImageLink
@@ -116,5 +117,27 @@ private func signedCompositionMembers() throws -> [BootSetMember] {
       verification.kernel.signed && verification.initProcess.signed
         && verification.deviceKitManager.signed && verification.libTessera.signed
         && verification.drivers.allSatisfy(\.signed))
+  }
+
+  /// A configuration emitted by the canonical producer is not merely
+  /// parseable in isolation: the archive packer and independent verification
+  /// consume it as boot authority inside a complete boot set.
+  @Test func producedConfigurationComposesIntoAVerifiedBootSet() throws {
+    let kernelOptions = [
+      BootCommandOptionBit.suppressBootSplash, .suppressEarlyConsole, .extendedStartupChecks,
+    ].reduce(UInt64(0)) { $0 | (UInt64(1) << $1.rawValue) }
+    let produced = try produceBootConfiguration(
+      slot: .a, flags: ["debug"], kernelOptions: kernelOptions, securityVersion: 3,
+      signer: .tesseraRelease)
+    var members = try compositionMembers()
+    let configurationIndex = try #require(members.firstIndex(where: { $0.path == "boot.json" }))
+    members[configurationIndex] = BootSetMember(path: "boot.json", bytes: produced.bytes)
+    let composition = try composeBootSetArtifact(
+      members, architecture: .aarch64, driverNames: [compositionDriverPath],
+      requiringSignatures: false)
+    #expect(
+      composition.verification.kernelOptions == produced.configuration.kernelOptions
+        && composition.verification.slot == produced.configuration.slot
+        && composition.verification.flags == produced.configuration.flags)
   }
 }

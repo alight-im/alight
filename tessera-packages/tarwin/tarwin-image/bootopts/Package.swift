@@ -34,6 +34,7 @@ let package = Package(
         "TarwinBootOpts",
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "TarwinImage"),
+        .product(name: "TarwinImageLink", package: "TarwinImage"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),

@@ -6,7 +6,9 @@
 public enum KernelImageProtection: UInt8, Equatable, Sendable {
   /// Read and execute: `.text*`.
   case code = 0
-  /// Read only: `.rodata`, unwind tables.
+  /// Read only: `.rodata` and the kernel's `.tirtrap` registration table.
+  /// Unwind tables are foreign to the kernel role even though other native
+  /// roles place them in this protection class.
   case readOnly = 1
   /// Written only by tarboot's relative relocations, read-only once the
   /// kernel maps itself.

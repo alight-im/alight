@@ -145,5 +145,7 @@ enum TarwinSecurityRandomOperatorContract {
         bank with volatile stores before releasing the backing. This package neither
         supplies entropy provenance nor authorizes a launch or a user return.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

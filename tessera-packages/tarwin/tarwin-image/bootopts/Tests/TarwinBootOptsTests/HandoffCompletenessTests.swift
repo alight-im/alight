@@ -235,6 +235,20 @@ private func validate(
     #expect(validate(info, handoffRegions()) == .failure(.overlappingHandoffExtents))
   }
 
+  @Test func theWholePanicRecordIsPairwiseDisjointBeforeBackingEvidence() {
+    var info = handoffInfo()
+    info.panicRecord = 0x3_0000
+    var regions = handoffRegions()
+    regions.removeAll { $0.base == 0x3_0000 }
+    regions.append(PhysicalRegion(base: 0x3_0000, length: 0x1000, kind: 9, attributes: 0))
+    regions.sort { $0.base < $1.base }
+    // The panic-record entry itself is the backing-shaped map entry here, so
+    // no overlapping memory descriptors exist. The failure must come from the
+    // object-disjointness proof, not from map malformation or absent firmware
+    // backing underneath the device-tree prefix.
+    #expect(validate(info, regions) == .failure(.overlappingHandoffExtents))
+  }
+
   @Test func firmwareTablesCannotLiveInUsableMemory() {
     var info = handoffInfo()
     info.deviceTree = 0x8_0000

@@ -127,5 +127,7 @@ enum TarwinDriversScmiOperatorContract {
           properties onto these families: the driver runtime does not exist yet.
         - Real hardware: nothing has run against a real SCMI platform.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

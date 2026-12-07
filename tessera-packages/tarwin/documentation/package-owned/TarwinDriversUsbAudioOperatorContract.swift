@@ -89,5 +89,7 @@ enum TarwinDriversUsbAudioOperatorContract {
           not exist yet.
         - Revision 3, compressed formats, DSP offload (13.1 item 3).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

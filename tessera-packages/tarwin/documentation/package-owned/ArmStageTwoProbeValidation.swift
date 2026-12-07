@@ -40,5 +40,7 @@ enum ArmStageTwoProbeValidation {
         runs separate x64 and RV64 guests. None of the three establishes physical timing,
         KLF kernel-profile compliance or release acceptance.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

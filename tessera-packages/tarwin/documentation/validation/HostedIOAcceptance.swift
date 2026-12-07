@@ -108,5 +108,7 @@ enum HostedIOAcceptance {
         route. This runner is headless hosted evidence, not the Tessera.app XPC/UI
         path, a native boot, physical hardware, or a performance gate.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -54,5 +54,7 @@ enum TarwinDriversInputOperatorContract {
         `ThroughputTests` prints the per-report and per-descriptor cost and
         `testModeSelectionCostStaysFlat` that of mode selection.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

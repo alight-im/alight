@@ -116,5 +116,7 @@ enum MalformedInputHarnesses {
 
         Design choices are FZ-001 to FZ-047 in `tarwin/docs/decisions.md`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

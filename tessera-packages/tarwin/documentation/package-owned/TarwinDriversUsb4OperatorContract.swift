@@ -169,5 +169,7 @@ enum TarwinDriversUsb4OperatorContract {
         are retried at unlock, and a rescan costs the accesses of the subtree
         that appeared rather than the fabric's.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

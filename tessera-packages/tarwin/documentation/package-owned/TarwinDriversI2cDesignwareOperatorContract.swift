@@ -78,5 +78,7 @@ enum TarwinDriversI2cDesignwareOperatorContract {
         driver runtime that would supply it does not exist; the same holds for the
         manager's side that scopes an `I2CScopedDevice` to a device's address.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

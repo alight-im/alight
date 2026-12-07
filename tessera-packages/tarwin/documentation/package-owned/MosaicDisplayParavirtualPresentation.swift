@@ -11,18 +11,15 @@ import DocKit
 enum MosaicDisplayParavirtualPresentation {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         MosaicDisplay is the user-space compositor. It alone configures displays and
         the seat's input routing. Tarwin §22 supplies memory attribution, revocable
         doorbells, timeline fences and work intervals. DeviceKit supplies an isolated
         driver slot. KMetal is the graphics API and its `MTL4Driver` protocols are the GPU driver contract (Tarwin.md section 22); the host's Metal is only a hosted rendering backend, not the device contract. The rules above this document's limited paravirtual presentation profile are stated by Tarwin.md section 22.
-
         """#)
 
         DocText("Objects and ownership").docHeading(1).tocID("objects-and-ownership")
 
         DocMarkdown(#"""
-
         A display output is a compositor-owned mode and a pool of private backbuffers.
         Output configuration, z-order, focus, rotation and mode selection are not app
         GPU commands. A mode change, hot unplug or compositor restart retires the old
@@ -50,13 +47,11 @@ enum MosaicDisplayParavirtualPresentation {
         focus invalidates pending routing; keyboard input additionally requires the
         seat's current focus grant. Clipboard, camera, audio and file-picker grants
         are independent and not encoded by this interface.
-
         """#)
 
         DocText("Surface profile 1").docHeading(1).tocID("surface-profile-1")
 
         DocMarkdown(#"""
-
         This first profile is a real, limited presentation contract, not a complete
         KMetal API or any host GPU firmware ABI. Negotiate at context setup; no silent
         fallback. It uses single-sample linear BGRA8 2D images, no scaling,
@@ -76,13 +71,11 @@ enum MosaicDisplayParavirtualPresentation {
         Reject new work for a retired epoch. Queueing or dispatch does **not** signal
         the exported Fence; signal only the frame actually completed by the device.
         The scheduler and coherent fence word remain Tarwin kernel services.
-
         """#)
 
         DocText("Command (64 bytes, little-endian)").docHeading(2).tocID("command-64-bytes-little-endian")
 
         DocMarkdown(#"""
-
         | Offset | Width | Field |
         |---:|---:|---|
         |0|4|ASCII TMS1|
@@ -93,13 +86,11 @@ enum MosaicDisplayParavirtualPresentation {
         |48|4|linear BGRA8 (B in low byte), zero for blit|
         |52, 56|4 each|exact grant width and height|
         |60|4|reserved zero|
-
         """#)
 
         DocText("Completion record (32 bytes, little-endian)").docHeading(2).tocID("completion-record-32-bytes-little-endian")
 
         DocMarkdown(#"""
-
         ASCII TMC1 at 0; u16 version=1 at 4; u16 phase at 6; u64 epoch, serial and
         surface at 8, 16 and 24. No unbound mailbox may supply a completion. On the
         user-mode queue transport this record occupies the first 32 bytes of a
@@ -117,13 +108,11 @@ enum MosaicDisplayParavirtualPresentation {
            or restart discard outstanding tickets, notify waiters of loss and drain
            GPU, CPU and scanout access before releasing storage. Rebind with a fresh
            epoch. A stale, reordered or duplicate reply never frees another frame.
-
         """#)
 
         DocText("Transport profile 1").docHeading(1).tocID("transport-profile-1")
 
         DocMarkdown(#"""
-
         Commands and completions use two separate single-producer/single-consumer
         shared-memory rings. The command ring's only producer is the guest endpoint
         and its only consumer is the device endpoint; the completion ring runs in the
@@ -159,13 +148,11 @@ enum MosaicDisplayParavirtualPresentation {
         newer completion evidence, and retries publication as the guest consumes
         slots. Internal retention does not signal the client or make the frame
         compositor-ready before the ring publication exists.
-
         """#)
 
         DocText("Doorbell page").docHeading(2).tocID("doorbell-page")
 
         DocMarkdown(#"""
-
         Each negotiated queue pair has one doorbell page, of the guest's page size,
         in the device's memory aperture. The page is never backed by memory: the
         hosting machine delivers every access to the device model, which handles it
@@ -189,13 +176,11 @@ enum MosaicDisplayParavirtualPresentation {
         device's enumerated contract says loads and fetches fault beneath it (Tarwin
         section 22.3, Tarwin.md section 22; decisions GP-044 and GP-045). The guest's
         own leaf for the page is still uncached and never executable.
-
         """#)
 
         DocText("Device interface 1").docHeading(1).tocID("device-interface-1")
 
         DocMarkdown(#"""
-
         The wire contract above says what a negotiated lane does; this section is
         how a guest finds the device and negotiates one. `tessera.tvgpu` is a
         memory-mapped platform device, never virtio and never a PCI function: the
@@ -218,13 +203,11 @@ enum MosaicDisplayParavirtualPresentation {
         page fault. All values are little-endian. The device model mediates every
         access; none of these bytes are backed by memory the guest can read or
         write underneath it.
-
         """#)
 
         DocText("Control page").docHeading(2).tocID("control-page")
 
         DocMarkdown(#"""
-
         Read-only identity, all valid from the first access:
 
         |Offset|Width|Field|
@@ -320,13 +303,11 @@ enum MosaicDisplayParavirtualPresentation {
         nothing, and re-registration is a new registration, never a continuation
         of the old one. A lane teardown or device epoch change retires every
         registration of the lane after the same drain.
-
         """#)
 
         DocText("Interrupts").docHeading(2).tocID("interrupts")
 
         DocMarkdown(#"""
-
         Lane *i*'s completion interrupt is the *i*-th interrupt of the device's
         firmware description. The device raises it only after release-publishing a
         receipt-ring position for that lane, never for command consumption,
@@ -354,5 +335,7 @@ enum MosaicDisplayParavirtualPresentation {
         Tarwin, a physical display driver, a working interrupt-driven native Fence,
         display mode setting, an authenticated seat router or a deadline measurement.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

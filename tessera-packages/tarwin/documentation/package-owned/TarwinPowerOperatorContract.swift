@@ -1307,5 +1307,7 @@ enum TarwinPowerOperatorContract {
         platform kernel composition wires the real page memory or publication hook
         into a machine yet.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -74,5 +74,7 @@ enum ExecutionProbeValidation {
         No user mode, hardware trap, context switch, interrupt or signed Tarwin image
         is involved. This does not boot a Tarwin kernel or measure performance.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

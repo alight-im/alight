@@ -132,8 +132,22 @@ uint64_t tarwin_aarch64_read_cntvct(void);
 uint64_t tarwin_aarch64_read_cntpct(void);
 uint64_t tarwin_aarch64_read_cnthctl(void);
 void tarwin_aarch64_write_cnthctl(uint64_t value);
+uint64_t tarwin_aarch64_read_cntkctl(void);
+void tarwin_aarch64_write_cntkctl(uint64_t value);
 uint64_t tarwin_aarch64_read_cntvoff(void);
 void tarwin_aarch64_write_cntvoff(uint64_t value);
+uint64_t tarwin_aarch64_read_cntv_ctl(void);
+void tarwin_aarch64_write_cntv_ctl(uint64_t value);
+uint64_t tarwin_aarch64_read_cntv_cval(void);
+void tarwin_aarch64_write_cntv_cval(uint64_t value);
+uint64_t tarwin_aarch64_read_cntv_tval(void);
+void tarwin_aarch64_write_cntv_tval(uint64_t value);
+uint64_t tarwin_aarch64_read_cntp_ctl(void);
+void tarwin_aarch64_write_cntp_ctl(uint64_t value);
+uint64_t tarwin_aarch64_read_cntp_cval(void);
+void tarwin_aarch64_write_cntp_cval(uint64_t value);
+uint64_t tarwin_aarch64_read_cntp_tval(void);
+void tarwin_aarch64_write_cntp_tval(uint64_t value);
 uint64_t tarwin_aarch64_read_cnthp_ctl(void);
 void tarwin_aarch64_write_cnthp_ctl(uint64_t value);
 uint64_t tarwin_aarch64_read_cnthp_cval(void);
@@ -211,6 +225,22 @@ void tarwin_aarch64_icc_write_ctlr_el1(uint64_t value);
 /* Initialize the local Group-1 CPU interface and return nonzero only after
  * read-back proof. The argument is the canonical interrupts-on PMR byte. */
 uint64_t tarwin_aarch64_gic_cpu_init(uint64_t interruptsOnPMR);
+
+/* Virtual GICv3 CPU-interface machine access. Indexed list-register access
+ * is zero/no-op outside zero...fifteen; indexed active-priority access is
+ * zero/no-op outside group zero/one and word zero...three. */
+uint64_t tarwin_aarch64_ich_read_vtr(void);
+uint64_t tarwin_aarch64_ich_read_vmcr(void);
+void tarwin_aarch64_ich_write_vmcr(uint64_t value);
+uint64_t tarwin_aarch64_ich_read_hcr(void);
+void tarwin_aarch64_ich_write_hcr(uint64_t value);
+uint64_t tarwin_aarch64_ich_read_misr(void);
+uint64_t tarwin_aarch64_ich_read_eisr(void);
+uint64_t tarwin_aarch64_ich_read_elrsr(void);
+uint64_t tarwin_aarch64_ich_read_lr(uint64_t index);
+void tarwin_aarch64_ich_write_lr(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_ich_read_apr(uint64_t group1, uint64_t index);
+void tarwin_aarch64_ich_write_apr(uint64_t group1, uint64_t index, uint64_t value);
 
 /* RAS error-record access, serialized by the composition. */
 uint64_t tarwin_aarch64_read_erridr(void);
@@ -364,6 +394,19 @@ uint64_t tarwin_aarch64_read_vtcr(void);
 void tarwin_aarch64_write_vtcr(uint64_t value);
 uint64_t tarwin_aarch64_read_vttbr(void);
 void tarwin_aarch64_write_vttbr(uint64_t value);
+uint64_t tarwin_aarch64_read_s2pir(void);
+void tarwin_aarch64_write_s2pir(uint64_t value);
+uint64_t tarwin_aarch64_read_s2por(void);
+void tarwin_aarch64_write_s2por(uint64_t value);
+uint64_t tarwin_aarch64_read_hdbssbr(void);
+void tarwin_aarch64_write_hdbssbr(uint64_t value);
+uint64_t tarwin_aarch64_read_hdbssprod(void);
+void tarwin_aarch64_write_hdbssprod(uint64_t value);
+uint64_t tarwin_aarch64_read_amcgcr(void);
+uint64_t tarwin_aarch64_read_amevcntr00(void);
+uint64_t tarwin_aarch64_read_amevcntr01(void);
+uint64_t tarwin_aarch64_read_amevcntr02(void);
+uint64_t tarwin_aarch64_read_amevcntr03(void);
 
 /* Hypervisor guest entry and exit (Tarwin section 23). state is the
  * TARWIN_GUEST_SIZE block of TarwinArchAarch64Layout.h, read on entry and

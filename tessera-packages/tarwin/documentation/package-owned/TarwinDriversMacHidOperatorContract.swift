@@ -306,5 +306,7 @@ enum TarwinDriversMacHidOperatorContract {
         rejection each cost the same after hundreds of thousands of
         operations: no scan, allocation or compaction may appear with input history.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

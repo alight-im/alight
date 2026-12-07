@@ -120,5 +120,7 @@ enum TarwinDeviceRestartPathsOperatorContract {
           display, audio and input services that own the device ends; none of
           those paths has an on-target run.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

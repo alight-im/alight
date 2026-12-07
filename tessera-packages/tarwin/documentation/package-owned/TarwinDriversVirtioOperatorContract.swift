@@ -252,5 +252,7 @@ enum TarwinDriversVirtioOperatorContract {
         the memory manager's page selection remain integration obligations; no QTest
         or reset-interaction evidence is claimed for this ledger yet.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

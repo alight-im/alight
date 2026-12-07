@@ -849,30 +849,53 @@ private func longModeGuest() throws -> Guest {
 
 @Test func vmxVpidPoolWrapInvalidatesBeforeIdentifierReuse() throws {
   var pool = try #require(VMXVpidPool(limit: 2, owner: 0))
-  let first = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
+  let firstLease = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true }
+  guard let first = firstLease else {
+    Issue.record("the fresh VPID pool could not lease")
+    return
+  }
   #expect(first.vpid == 1 && first.generation == 1 && !first.flushedWrap)
   // An arrival whose assignment is absent or foreign exhausts the tiny pool.
   // The reuse is gated by all-context invalidation and then moves generation.
   var invalidations = 0
-  let second = try #require(
-    pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) {
-      invalidations += 1
-      return true
-    })
+  let secondLease = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) {
+    invalidations += 1
+    return true
+  }
+  guard let second = secondLease else {
+    Issue.record("the wrapping VPID pool could not lease")
+    return
+  }
   #expect(second.vpid == 1 && second.generation == 2 && second.flushedWrap)
   #expect(invalidations == 1)
   // A same-generation lease is stable; a lease from the old generation is not.
-  #expect(pool.assign(current: 1, currentGeneration: 2, currentOwner: 0) { false } == second)
-  let replacement = try #require(pool.assign(current: 1, currentGeneration: 1, currentOwner: 0) { true })
+  let retained = pool.assign(current: 1, currentGeneration: 2, currentOwner: 0) { false }
+  #expect(
+    retained?.vpid == second.vpid && retained?.generation == second.generation
+      && retained?.owner == second.owner && retained?.flushedWrap == false)
+  let replacementLease = pool.assign(current: 1, currentGeneration: 1, currentOwner: 0) { true }
+  guard let replacement = replacementLease else {
+    Issue.record("an old-generation VPID was not replaced")
+    return
+  }
   #expect(replacement.generation == 3 && replacement.vpid != 0)
 }
 
 @Test func vmxVpidPoolFailedWrapInvalidationConsumesNoIdentifier() throws {
   var pool = try #require(VMXVpidPool(limit: 2, owner: 0))
-  _ = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
-  #expect(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { false } == nil)
+  let primed = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true }
+  guard primed != nil else {
+    Issue.record("the priming VPID allocation failed")
+    return
+  }
+  let failedWrap = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { false }
+  #expect(failedWrap == nil)
   let generation = pool.generation
-  let retried = try #require(pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true })
+  let retriedLease = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) { true }
+  guard let retried = retriedLease else {
+    Issue.record("the retried VPID wrap did not lease")
+    return
+  }
   #expect(pool.generation == generation + 1)
   #expect(retried.flushedWrap)
 }

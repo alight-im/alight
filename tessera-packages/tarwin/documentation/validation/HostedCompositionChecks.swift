@@ -47,5 +47,7 @@ enum HostedCompositionChecks {
         These tests do not run task images, graphics or a native boot and do not replace
         the native suites or performance gates.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

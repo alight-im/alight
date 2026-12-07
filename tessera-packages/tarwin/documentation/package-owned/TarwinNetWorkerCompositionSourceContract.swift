@@ -950,5 +950,7 @@ enum TarwinNetWorkerCompositionSourceContract {
         When no converted consumer reaches it, the file shrinks to the hosted
         test bridge only. `conformance/check-embedded.sh` passing is the end.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

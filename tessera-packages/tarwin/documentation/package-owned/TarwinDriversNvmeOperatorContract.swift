@@ -148,5 +148,7 @@ enum TarwinDriversNvmeOperatorContract {
         independent completion under QEMU, not a booted Tarwin driver or physical
         parallelism proof.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

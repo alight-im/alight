@@ -93,6 +93,11 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// to the independently supplied machine evidence. The nested value is the
   /// exact tarboot admission boundary that refused it.
   case machineAdmission(member: String, failure: BootSetMachineAdmissionFailure)
+  /// The canonical configuration does not admit the independently supplied
+  /// protected boot selection and anti-rollback floor. The associated value
+  /// is tarboot's exact admission outcome and is always one of its refusal
+  /// cases; successful `.normal` and `.recovery` outcomes do not throw.
+  case bootConfigurationAdmission(BootConfigurationAdmission)
 }
 
 /// The enrolled signer class established for a non-kernel native image. This
@@ -145,6 +150,10 @@ public struct BootSetVerification: Equatable, Sendable {
   /// baseline, trusted CPU-feature and process scalable-vector evidence; it is
   /// never inferred from the archive or the host running the verifier.
   public var machineAdmitted: Bool
+  /// The independent protected-selection and anti-rollback evidence the
+  /// configuration was admitted under, when the caller asked that boot half
+  /// of section 6.3/6.5 to be proven. Artifact bytes never supply it.
+  public var bootAdmissionEvidence: BootSetBootAdmissionEvidence?
 }
 
 /// Independent trust evidence used when a signed boot-set proof authenticates
@@ -160,6 +169,28 @@ public struct BootSetNonKernelImageAuthenticationInput: Equatable {
     self.revocations = revocations
     self.at = at
     self.enrolledRoots = enrolledRoots
+  }
+}
+
+/// Independent protected boot evidence under which a boot-set configuration
+/// is admitted.
+///
+/// Neither value is artifact data. `selection` is the outcome tarboot already
+/// durably chose through protected slot state (including an explicitly
+/// uncertain persistence state when a negative proof is being validated), and
+/// `securityFloor` is the monotonic anti-rollback floor read from the TPM or
+/// secure element, or nil when that protected read itself is unavailable.
+/// Supplying the evidence makes verification compose tarboot's exact section
+/// 6.3/6.5 configuration admission instead of merely reporting the slot and
+/// version fields the archive carries. An unavailable floor is explicit
+/// failure evidence, never the weaker absence of a question.
+public struct BootSetBootAdmissionEvidence: Equatable, Sendable {
+  public var selection: ProtectedBootSelection
+  public var securityFloor: UInt64?
+
+  public init(selection: ProtectedBootSelection, securityFloor: UInt64?) {
+    self.selection = selection
+    self.securityFloor = securityFloor
   }
 }
 
@@ -257,12 +288,17 @@ private func bootSetAuthentication<S: ByteSource>(
 /// admission half in tarboot's deterministic order: init, DeviceKit manager,
 /// LibTessera and drivers first, then the kernel's measured-installation train,
 /// baseline, CPU-feature and scalable-vector evidence. No target fact is taken
-/// from the host or inferred from artifact bytes.
+/// from the host or inferred from artifact bytes. Supplying
+/// `bootAdmissionEvidence` composes tarboot's exact protected-selection,
+/// slot-match and anti-rollback admission over the already authenticated
+/// canonical configuration; without it verification reports those fields as
+/// artifact facts without claiming the boot context admitted them.
 public func verifyBootSetArtifact<S: ByteSource>(
   _ archive: S, architecture: KernelImageArchitecture, driverNames: [String],
   authenticatedSigner: BootSignerClass? = nil,
   nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil,
-  machineEvidence: BootSetMachineEvidence? = nil
+  machineEvidence: BootSetMachineEvidence? = nil,
+  bootAdmissionEvidence: BootSetBootAdmissionEvidence? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   let authentication = bootSetAuthentication(
     archive: archive, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
@@ -275,6 +311,19 @@ public func verifyBootSetArtifact<S: ByteSource>(
   guard bootSet.configuration.flags & debugImageBootFlag != 0
     || bootSet.configuration.kernelOptions & debugImageOnlyKernelOptionsMask == 0
   else { throw .debugKernelOptionsWithoutDebugImage }
+
+  if let bootAdmissionEvidence {
+    let admission = admitBootConfiguration(
+      bootSet.configuration,
+      selection: bootAdmissionEvidence.selection,
+      securityFloor: bootAdmissionEvidence.securityFloor)
+    switch admission {
+    case .normal(_), .recovery:
+      break
+    case .rollback, .slotMismatch, .securityFloorUnavailable, .selectionUnavailable:
+      throw .bootConfigurationAdmission(admission)
+    }
+  }
 
   var authenticatedImageSigners: [String: BootSetNativeImageSignerClass] = [:]
   let nonKernelLoaderRoots = nonKernelImageAuthentication?.enrolledRoots.map {
@@ -403,7 +452,8 @@ public func verifyBootSetArtifact<S: ByteSource>(
     libTessera: libTesseraVerification,
     drivers: drivers,
     authenticatedImageSigners: authenticatedImageSigners,
-    machineAdmitted: machineEvidence != nil)
+    machineAdmitted: machineEvidence != nil,
+    bootAdmissionEvidence: bootAdmissionEvidence)
 }
 
 /// The in-memory convenience form of boot-set artifact verification. The
@@ -413,11 +463,12 @@ public func verifyBootSetArtifact(
   _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
   authenticatedSigner: BootSignerClass? = nil,
   nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil,
-  machineEvidence: BootSetMachineEvidence? = nil
+  machineEvidence: BootSetMachineEvidence? = nil,
+  bootAdmissionEvidence: BootSetBootAdmissionEvidence? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   try verifyBootSetArtifact(
     BootSetArrayBytes(bytes: archive), architecture: architecture, driverNames: driverNames,
     authenticatedSigner: authenticatedSigner,
     nonKernelImageAuthentication: nonKernelImageAuthentication,
-    machineEvidence: machineEvidence)
+    machineEvidence: machineEvidence, bootAdmissionEvidence: bootAdmissionEvidence)
 }

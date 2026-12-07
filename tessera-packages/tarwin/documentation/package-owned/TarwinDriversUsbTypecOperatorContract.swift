@@ -71,5 +71,7 @@ enum TarwinDriversUsbTypecOperatorContract {
 
             nice -n 10 swift test -j 2 --filter UsbTypeCTests
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

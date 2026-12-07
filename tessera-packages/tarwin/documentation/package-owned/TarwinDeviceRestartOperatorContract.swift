@@ -99,5 +99,7 @@ enum TarwinDeviceRestartOperatorContract {
         manager-side Swift; the kernel's allocation-free machinery remains in the
         kernel packages.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

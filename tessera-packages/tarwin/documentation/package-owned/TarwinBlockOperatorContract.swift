@@ -212,5 +212,7 @@ enum TarwinBlockOperatorContract {
         package depends on neither, and without an observer the call is an empty
         closure (ST-046).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

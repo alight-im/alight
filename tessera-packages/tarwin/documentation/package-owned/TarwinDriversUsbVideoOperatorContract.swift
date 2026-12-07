@@ -105,5 +105,7 @@ enum TarwinDriversUsbVideoOperatorContract {
           `CameraControl` does not name: the relative and momentary controls, the
           digital window and the region of interest.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -109,5 +109,7 @@ enum LoaderExecutionProbeValidation {
           kernel's real process-memory installer and the thread machine's actual
           return to user mode are outside this core-loader probe.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -78,7 +78,7 @@ enum TarwinHypervisorModel {
         """#)
 
         DocText(#"""
-        The hypervisor composes tarwin-mm's ticketed translation-shootdown primitive rather than maintaining a second CPU-mailbox protocol. One shootdown generation is active per coordinator; target mailboxes capture the residency snapshot before IPI delivery, and completion is evidence that every requested CPU acknowledged after its local invalidation and barriers. `GuestExtent.retireAsync` stores the exact odd ticket in the extent while it is pending. A later poll cannot re-detach the interval, IPI delivery alone cannot release backing, and completion of a different ticket fails closed with the pin still quarantined. The machine composition supplies the actual INVEPT/INVVPID, INVLPGA/TLB control, Arm TLBI or RISC-V HFENCE delivery.
+        The hypervisor composes tarwin-mm's ticketed translation-shootdown primitive rather than maintaining a second CPU-mailbox protocol. One shootdown generation is active per coordinator; target mailboxes capture the residency snapshot before IPI delivery, and completion is evidence that every requested CPU acknowledged after its local invalidation and barriers. `GuestExtent.retireAsync` stores the exact odd ticket in the extent while it is pending. A later poll cannot re-detach the interval, IPI delivery alone cannot release backing, and completion of a different ticket fails closed with the pin still quarantined. `GuestTranslationRevocation` is the hypervisor-side composition object: it binds one VMID, VPID/EPT or G-stage ASID context identity to the pinned coordinator and drives `retireAsync` with the exact validated page extent. Whole-context invalidation uses the same coordinator but has no backing extent: `invalidateContext` targets every CPU in the context-residency snapshot and returns the ticket that must complete before the allocator may reissue that identifier for a different virtual machine. The machine composition supplies the actual INVEPT/INVVPID, INVLPGA/TLB control, Arm TLBI or RISC-V HFENCE delivery.
         """#)
 
         DocText(#"""
@@ -87,6 +87,10 @@ enum TarwinHypervisorModel {
 
         DocText(#"""
         Arm VMIDs use the same generation discipline with a different ownership scope. A VMID is the machine's stage-two translation context, shared by its vCPUs and valid across migration while its generation is live. Zero is reserved as the no-assignment sentinel; uniform hardware evidence selects the 8-bit or 16-bit identifier space. Tarwin uses kcore's generation allocator rather than a naive counter: an identifier active on a CPU is reserved across generation transition, every CPU owes one local VMID invalidation before installing in the new generation, and a sleeping VM whose old number was reissued receives a different number when it next runs. Migration alone does not allocate a new VMID, because same-generation cached entries still describe the same virtual machine, but generation transition always revalidates the lease before entry. A VMID machine cannot enter through the no-allocator run path; the entering CPU installs the leased VTTBR VMID only after any required local invalidation has completed.
+        """#)
+
+        DocText(#"""
+        AMD ASIDs use the same ownership rule with SVM's architectural flush point. One pool belongs to one physical CPU; a lease is numeric ASID, generation and pool owner together. A dynamic-ASID machine cannot enter through the static no-pool run path. Migration or generation mismatch allocates before VMRUN, and pool wrap sets TLB_CONTROL exactly once: the first successful VMRUN consumes the all-ASID flush and the bit is cleared before any later VMRUN in the same slice. Repeating the flush would only cost performance, but failing to consume it exactly at the reuse boundary would be a correctness bug.
         """#)
 
         DocText("Dirty memory and run exits").docHeading(1).tocID("dirty-memory")

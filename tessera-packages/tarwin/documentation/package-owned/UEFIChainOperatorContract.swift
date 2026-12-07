@@ -198,5 +198,7 @@ enum UEFIChainOperatorContract {
         another selection is left the application restarts the machine instead
         (decision BO-062).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

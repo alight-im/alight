@@ -1,0 +1,718 @@
+/// The station MLME: scan, open-system authentication, association and
+/// the WPA2 four-way handshake as one explicit state machine.
+///
+/// Every transition is a pure decision over the current state, one input
+/// and the composition's clock. The machine emits exact actions for the
+/// hardware contract; it never touches the medium itself. Timeouts are
+/// part of the machine, not of wall-clock hope: the composition advances
+/// time by delivering the clock, and the machine declares expiry. No
+/// state accepts a frame addressed to another station, a frame for the
+/// wrong BSSID, or a frame whose proof does not cover its bytes.
+public struct WiFiMLME {
+  /// The hardware contract the machine drives. Transmit takes a complete
+  /// frame body-ready headerless form: the hardware owns the physical
+  /// convergence procedure, the frame check sequence and the airtime
+  /// rules; the driver owns everything above the MAC header it composes.
+  public enum Action: Equatable {
+    /// Transmit these exact frame bytes.
+    case transmit([UInt8])
+    /// Begin listening on one channel for scan evidence.
+    case scanChannel(UInt8, dwellNs: UInt64)
+    /// Install the pairwise temporal key and group key with the hardware;
+    /// the exact moment is after message 3 verifies and before message 4
+    /// is emitted, so no unprotected data can leak and no protected frame
+    /// can arrive before its key exists.
+    case installKeys(
+      pairwise: [UInt8], group: [UInt8], groupIdentifier: UInt8,
+      integrity: WiFiKeys.IntegrityKey?)
+    /// The station is connected and the network interface may come up.
+    case connected(associationID: UInt16)
+    /// The attempt is over without a connection; the payload is the
+    /// machine-readable reason.
+    case failed(Failure)
+    /// Replace only the group key, on a validated group key handshake
+    /// rotation while connected.
+    case installGroupKey(key: [UInt8], identifier: UInt8, integrity: WiFiKeys.IntegrityKey?)
+    /// All keys are cleared, on teardown or deauthentication.
+    case clearKeys
+  }
+
+  /// Machine-readable failure evidence.
+  public enum Failure: Equatable {
+    /// No candidate network was found within the scan budget.
+    case scanEmpty
+    /// Authentication was refused or unanswered.
+    case authenticationRejected
+    /// Association was refused or unanswered.
+    case associationRejected
+    /// The handshake's proof failed: bad MIC, replay violation, malformed
+    /// key frame, timeout or wrong message shape.
+    case handshakeFailed
+    /// The network's own policy contradicts the configuration.
+    case policyMismatch
+    /// The peer tore down the link, with the reason code it gave.
+    case tornDown(UInt16)
+  }
+
+  public enum State: Equatable {
+    case idle
+    /// Scanning each configured channel in order.
+    case scanning(channelIndex: Int)
+    case authenticating(attempt: Int)
+    case associating(attempt: Int)
+    /// Waiting for handshake message 1 or 3; the stage counts exactly the
+    /// messages the machine has validated.
+    case handshake(stage: Int)
+    case connected(associationID: UInt16)
+    case failed(Failure)
+  }
+
+  public private(set) var state: State = .idle
+  public private(set) var table: WiFiScanTable
+
+  /// The configured network identity and credential.
+  public let ssid: [UInt8]
+  /// The station's credential: either the derived WPA2 pairwise master
+  /// key, or the WPA3 passphrase feeding the dragonfly exchange. SAE
+  /// passwords never derive a PMK at rest: the pairwise master key of a
+  /// WPA3 association exists only after the exchange proves both sides.
+  enum Credential: Equatable {
+    case psk(pmk: [UInt8])
+    case sae(password: [UInt8])
+  }
+  let credential: Credential
+  /// The selection policy the credential implies, so scan evidence is
+  /// never admitted under the wrong key management.
+  var selectionPolicy: WiFiScanTable.SelectionPolicy {
+    switch credential {
+    case .psk: return .wpa2PSK
+    case .sae: return .wpa3SAE
+    }
+  }
+  /// The station's own hardware address.
+  public let station: [UInt8]
+
+  /// Channels scanned in order. The driver's initial implementation is
+  /// the 2.4 GHz band channels 1...13 in ascending order.
+  public let channels: [UInt8]
+
+  /// Hardware entropy for the handshake's supplicant nonce. The nonce is
+  /// random per handshake; deriving it from handshake-visible material
+  /// would let a replayed message 1 reproduce it. A composition without
+  /// entropy never reaches the handshake because no nonce can be drawn.
+  private let entropy: () -> [UInt8]?
+  /// The non-QoS sequence-number space shared with the network data path
+  /// when a composition supplies one. Nil selects the machine's legacy
+  /// private counter, used only by tests and offline machine construction.
+  private let sharedSequenceNumbers: WiFiSequenceNumbers?
+
+  /// The in-progress SAE exchange of one authentication attempt,
+  /// present only for WPA3 credentials while `state` is authenticating.
+  /// A fresh exchange per attempt is the correct lifecycle: the dragonfly
+  /// protocol instance is bound to one commit exchange and retransmission
+  /// of stale commit state across attempts is never valid evidence.
+  private var sae: WiFiSAE?
+
+  // Handshake state, present only while `state` is in handshake.
+  private var target: WiFiScanTable.Record?
+  private var anonce: [UInt8]?
+  private var snonce: [UInt8]?
+  private var keys: WiFiKeys.PairwiseKeys?
+  private var lastReplyCounter: UInt64 = 0
+  private var replayStarted = false
+  private var associationID: UInt16 = 0
+  private var deadlineNs: UInt64 = 0
+  /// The installed key material of the connected association, retained so
+  /// the group key handshake can rotate the group key after connection.
+  /// Cleared on every teardown path through `clearSessionKeys`.
+  private var sessionKCK: [UInt8]?
+  private var sessionKEK: [UInt8]?
+  private var groupReplayCounter: UInt64 = 0
+  private var groupReplayStarted = false
+  /// The integrity key and greatest accepted BIP packet number of the
+  /// connected association. Broadcast robust management frames are never
+  /// believed before both exist.
+  private var sessionIntegrityKey: WiFiKeys.IntegrityKey?
+  private var integrityPacketNumber: UInt64 = 0
+
+  /// Per-stage response timeout. The machine is clock-driven; these are
+  /// the exact budgets each stage gets before it counts one attempt.
+  public static let dwellNs: UInt64 = 120_000_000
+  public static let responseTimeoutNs: UInt64 = 250_000_000
+  public static let handshakeTimeoutNs: UInt64 = 1_000_000_000
+  public static let maximumAttempts = 3
+
+  /// Begin a station for one WPA2-PSK network. The pairwise master key is
+  /// derived once at construction; the passphrase itself never persists
+  /// in the driver beyond it. A composition with a network data path must
+  /// pass their shared `WiFiSequenceNumbers`; the nil default is a private
+  /// counter for offline or association-only use.
+  public init?(
+    station: [UInt8], ssid: [UInt8], passphrase: [UInt8], channels: [UInt8]? = nil,
+    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil
+  ) {
+    guard station.count == 6, (1...32).contains(ssid.count),
+      let pmk = WiFiCrypto.pairwiseMasterKey(passphrase: passphrase, ssid: ssid)
+    else { return nil }
+    self.station = station
+    self.ssid = ssid
+    credential = .psk(pmk: pmk)
+    self.channels = channels ?? Array(1...13)
+    self.entropy = entropy
+    sharedSequenceNumbers = sequenceNumbers
+    self.table = WiFiScanTable()
+  }
+
+  /// Begin a station for one WPA3 personal (SAE) network. The passphrase
+  /// is retained for the dragonfly exchange because it is the exchange's
+  /// input, not a key: nothing derivable from it alone can ever decrypt
+  /// or authenticate anything, which is precisely what WPA3 promises.
+  /// The password has no length contract beyond non-emptiness; the
+  /// PBKDF2 passphrase bounds are a WPA2 artifact.
+  public init?(
+    station: [UInt8], ssid: [UInt8], saePassword: [UInt8], channels: [UInt8]? = nil,
+    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil
+  ) {
+    guard station.count == 6, (1...32).contains(ssid.count), !saePassword.isEmpty
+    else { return nil }
+    self.station = station
+    self.ssid = ssid
+    credential = .sae(password: saePassword)
+    self.channels = channels ?? Array(1...13)
+    self.entropy = entropy
+    sharedSequenceNumbers = sequenceNumbers
+    self.table = WiFiScanTable()
+  }
+
+  private var sequenceCounter: UInt16 = 0
+  private mutating func nextSequence() -> UInt16 {
+    if let sharedSequenceNumbers { return sharedSequenceNumbers.next() }
+    sequenceCounter = (sequenceCounter + 1) % 4096
+    return sequenceCounter
+  }
+
+  /// The events the machine consumes.
+  public enum Input {
+    /// Begin or restart the whole attempt.
+    case start(atNs: UInt64)
+    /// The composition's clock advanced; deadlines are re-evaluated.
+    case tick(atNs: UInt64)
+    /// One complete frame arrived, already FCS-validated by hardware.
+    case frame([UInt8], signal: Int, channel: UInt8, atNs: UInt64)
+  }
+
+  /// Feed one input; returns the actions the hardware contract and the
+  /// composition must perform, in order.
+  public mutating func advance(_ input: Input) -> [Action] {
+    switch input {
+    case .start(let atNs):
+      return start(atNs: atNs)
+    case .tick(let atNs):
+      return tick(atNs: atNs)
+    case .frame(let bytes, let signal, let channel, let atNs):
+      return frame(bytes, signal: signal, channel: channel, atNs: atNs)
+    }
+  }
+
+  /// Compose the directed probe request for the configured network, or
+  /// nil when composition is impossible. The broadcast-probe form is the
+  /// same body with the wildcard SSID; this driver probes directed
+  /// because the network it serves is known by name, and a probe the
+  /// network answers is stronger evidence than a passive dwell alone.
+  private mutating func probeRequest() -> [UInt8]? {
+    guard let body = WiFiFrames.probeRequestBody(ssid: ssid) else { return nil }
+    return WiFiFrames.encode(
+      kind: .probeRequest, receiver: WiFiFrames.broadcast, transmitter: station,
+      bssid: WiFiFrames.broadcast, sequence: nextSequence(), body: body)
+  }
+
+  /// Enter one scan channel: tune the radio and emit the directed probe.
+  /// The probe is best-effort evidence gathering; a hardware refusal of
+  /// it is the composition's problem, not a scan failure, because passive
+  /// evidence on the same channel remains valid.
+  private mutating func enterChannel(_ index: Int, atNs: UInt64) -> [Action] {
+    state = .scanning(channelIndex: index)
+    deadlineNs = atNs &+ WiFiMLME.dwellNs
+    var actions: [Action] = [.scanChannel(channels[index], dwellNs: WiFiMLME.dwellNs)]
+    if let probe = probeRequest() { actions.append(.transmit(probe)) }
+    return actions
+  }
+
+  private mutating func start(atNs: UInt64) -> [Action] {
+    guard !channels.isEmpty else { return [.failed(.scanEmpty)] }
+    table = WiFiScanTable()
+    target = nil
+    sae = nil
+    return enterChannel(0, atNs: atNs)
+  }
+
+  private mutating func tick(atNs: UInt64) -> [Action] {
+    table.expire(atNs: atNs)
+    switch state {
+    case .scanning(let index):
+      guard atNs >= deadlineNs else { return [] }
+      let next = index + 1
+      if next < channels.count {
+        return enterChannel(next, atNs: atNs)
+      }
+      guard let record = table.candidate(ssid: ssid, atNs: atNs, policy: selectionPolicy) else {
+        // A network heard by name that no candidate rule admits is a
+        // policy contradiction, not absence: the failure evidence must
+        // distinguish them because their operator responses differ.
+        let failure: Failure = table.hasNetwork(ssid: ssid, atNs: atNs) ? .policyMismatch : .scanEmpty
+        state = .failed(failure)
+        return [.failed(failure)]
+      }
+      return beginAuthentication(record, atNs: atNs)
+    case .authenticating(let attempt):
+      guard atNs >= deadlineNs else { return [] }
+      if attempt + 1 < WiFiMLME.maximumAttempts, let record = target {
+        return beginAuthentication(record, atNs: atNs, attempt: attempt + 1)
+      }
+      state = .failed(.authenticationRejected)
+      return [.failed(.authenticationRejected)]
+    case .associating(let attempt):
+      guard atNs >= deadlineNs else { return [] }
+      if attempt + 1 < WiFiMLME.maximumAttempts, let record = target {
+        return beginAssociation(record, atNs: atNs, attempt: attempt + 1)
+      }
+      state = .failed(.associationRejected)
+      return [.failed(.associationRejected)]
+    case .handshake:
+      guard atNs >= deadlineNs else { return [] }
+      clearSessionKeys()
+      state = .failed(.handshakeFailed)
+      return [.clearKeys, .failed(.handshakeFailed)]
+    default:
+      return []
+    }
+  }
+
+  private mutating func beginAuthentication(
+    _ record: WiFiScanTable.Record, atNs: UInt64, attempt: Int = 0
+  ) -> [Action] {
+    target = record
+    state = .authenticating(attempt: attempt)
+    deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
+    switch credential {
+    case .psk:
+      sae = nil
+      guard
+        let frame = WiFiFrames.encode(
+          kind: .authentication, receiver: record.bssid, transmitter: station,
+          bssid: record.bssid, sequence: nextSequence(),
+          body: WiFiFrames.encodeAuthentication(algorithm: 0, sequence: 1, status: 0))
+      else {
+        state = .failed(.authenticationRejected)
+        return [.failed(.authenticationRejected)]
+      }
+      return [.transmit(frame)]
+    case .sae(let password):
+      guard var exchange = WiFiSAE(password: password, address1: station, address2: record.bssid),
+        let commit = exchange.composeCommit(entropy: entropy)
+      else {
+        state = .failed(.authenticationRejected)
+        return [.failed(.authenticationRejected)]
+      }
+      sae = exchange
+      guard
+        let frame = WiFiFrames.encode(
+          kind: .authentication, receiver: record.bssid, transmitter: station,
+          bssid: record.bssid, sequence: nextSequence(),
+          body: WiFiFrames.encodeAuthentication(algorithm: 3, sequence: 1, status: 0) + commit)
+      else {
+        state = .failed(.authenticationRejected)
+        return [.failed(.authenticationRejected)]
+      }
+      return [.transmit(frame)]
+    }
+  }
+
+  /// One SAE authentication frame while authenticating: a commit answer
+  /// (sequence one) or a confirm answer (sequence two). The same discard
+  /// discipline as the handshake applies: anything failing shape, status
+  /// or proof is noise, and the stage deadline is the failure boundary,
+  /// so hostile input can neither install a wrong key nor attribute a
+  /// wrong failure. The confirm moves the machine into association only
+  /// when the dragonfly exchange itself reached `confirmed`.
+  private mutating func saeAuthenticationFrame(
+    _ authentication: WiFiFrames.Authentication, body: [UInt8], record: WiFiScanTable.Record,
+    attempt: Int, atNs: UInt64
+  ) -> [Action] {
+    guard var exchange = sae else { return [] }
+    defer { sae = exchange }
+    // A definite nonzero status is the network's refusal; for SAE there
+    // is no retryable refusal shape the driver implements, so refusal is
+    // failure of the attempt exactly as in open system.
+    if authentication.status != 0 {
+      state = .failed(.authenticationRejected)
+      return [.failed(.authenticationRejected)]
+    }
+    let payload = body.count > 6 ? Array(body[6...]) : []
+    switch authentication.sequence {
+    case 1:
+      switch exchange.acceptPeerCommit(payload) {
+      case .keysDerived:
+        guard let confirm = exchange.composeConfirm(),
+          let frame = WiFiFrames.encode(
+            kind: .authentication, receiver: record.bssid, transmitter: station,
+            bssid: record.bssid, sequence: nextSequence(),
+            body: WiFiFrames.encodeAuthentication(algorithm: 3, sequence: 2, status: 0) + confirm)
+        else { return [] }
+        deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
+        return [.transmit(frame)]
+      case .echoToken:
+        // Re-send the commit echoing the anti-clogging token. The
+        // exchange object retains its scalar state, so the re-sent
+        // commit is byte-exact apart from the echoed token.
+        guard let commit = exchange.composeCommit(entropy: entropy),
+          let frame = WiFiFrames.encode(
+            kind: .authentication, receiver: record.bssid, transmitter: station,
+            bssid: record.bssid, sequence: nextSequence(),
+            body: WiFiFrames.encodeAuthentication(algorithm: 3, sequence: 1, status: 0) + commit)
+        else { return [] }
+        deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
+        return [.transmit(frame)]
+      case .rejected:
+        return []
+      }
+    case 2:
+      guard exchange.acceptPeerConfirm(payload), exchange.state == .confirmed else { return [] }
+      return beginAssociation(record, atNs: atNs, attempt: attempt)
+    default:
+      return []
+    }
+  }
+
+  private mutating func beginAssociation(
+    _ record: WiFiScanTable.Record, atNs: UInt64, attempt: Int = 0
+  ) -> [Action] {
+    state = .associating(attempt: attempt)
+    deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
+    let keyManagement: WiFiElements.KeyManagement
+    var pmkid: [UInt8]?
+    switch credential {
+    case .psk: keyManagement = .psk
+    case .sae:
+      keyManagement = .sae
+      pmkid = sae?.pmkid
+    }
+    guard let body = WiFiFrames.associationRequestBody(
+      ssid: ssid, keyManagement: keyManagement, pmkid: pmkid),
+      let frame = WiFiFrames.encode(
+        kind: .associationRequest, receiver: record.bssid, transmitter: station,
+        bssid: record.bssid, sequence: nextSequence(), body: body)
+    else {
+      state = .failed(.associationRejected)
+      return [.failed(.associationRejected)]
+    }
+    return [.transmit(frame)]
+  }
+
+  private mutating func frame(
+    _ bytes: [UInt8], signal: Int, channel: UInt8, atNs: UInt64
+  ) -> [Action] {
+    let decoded: WiFiFrames.Frame
+    do {
+      decoded = try WiFiFrames.decode(bytes)
+    } catch {
+      return []
+    }
+    // A deauthentication or disassociation from the target network ends
+    // any in-progress attempt with its exact reason. Unicast robust
+    // management protection is the hardware contract's CCMP boundary;
+    // group-addressed robust frames cannot use CCMP and are validated
+    // here through BIP before their reason is believed.
+    if [.deauthentication, .disassociation].contains(decoded.kind),
+      let record = target, decoded.transmitter == record.bssid
+    {
+      var authenticated = false
+      if decoded.receiver == station, WiFiFrames.decodeReason(decoded.body) != nil {
+        authenticated = true
+      } else if WiFiManagementProtection.isGroupAddressedRobustTeardown(decoded),
+        managementProtectionActive(record), let integrity = sessionIntegrityKey,
+        let packetNumber = WiFiManagementProtection.validate(
+          frame: bytes, integrityKey: integrity, lastPacketNumber: integrityPacketNumber)
+      {
+        integrityPacketNumber = packetNumber
+        authenticated = true
+      }
+      if authenticated, let reason = WiFiFrames.decodeReason(decoded.body) {
+        switch state {
+        case .authenticating, .associating, .handshake, .connected:
+          clearSessionKeys()
+          state = .failed(.tornDown(reason))
+          return [.clearKeys, .failed(.tornDown(reason))]
+        default:
+          return []
+        }
+      }
+    }
+    // Frames not addressed to this station or broadcast are never the
+    // station's business. Scan evidence is the one exception, where
+    // beacons and probe responses of any network feed the table.
+    switch state {
+    case .scanning:
+      guard [.beacon, .probeResponse].contains(decoded.kind),
+        let announcement = WiFiFrames.decodeAnnouncement(decoded.body)
+      else { return [] }
+      _ = table.observe(
+        bssid: decoded.transmitter, announcement: announcement, signal: signal,
+        observedChannel: channel, atNs: atNs)
+      return []
+    case .authenticating(let attempt):
+      guard let record = target, decoded.kind == .authentication,
+        decoded.transmitter == record.bssid, decoded.receiver == station,
+        let authentication = WiFiFrames.decodeAuthentication(decoded.body)
+      else { return [] }
+      if authentication.algorithm == 3 { return saeAuthenticationFrame(authentication, body: decoded.body, record: record, attempt: attempt, atNs: atNs) }
+      guard case .psk = credential, authentication.algorithm == 0, authentication.sequence == 2,
+        authentication.status == 0
+      else {
+        state = .failed(.authenticationRejected)
+        return [.failed(.authenticationRejected)]
+      }
+      return beginAssociation(record, atNs: atNs)
+    case .associating:
+      guard let record = target, decoded.kind == .associationResponse,
+        decoded.transmitter == record.bssid, decoded.receiver == station,
+        let response = WiFiFrames.decodeAssociationResponse(decoded.body)
+      else { return [] }
+      guard response.status == 0 else {
+        state = .failed(.associationRejected)
+        return [.failed(.associationRejected)]
+      }
+      associationID = response.associationID
+      state = .handshake(stage: 0)
+      deadlineNs = atNs &+ WiFiMLME.handshakeTimeoutNs
+      replayStarted = false
+      return []
+    case .handshake(let stage):
+      guard let record = target, decoded.kind == .data,
+        decoded.transmitter == record.bssid, decoded.receiver == station,
+        let payload = WiFiFrames.eapolPayload(of: decoded.body),
+        let keyFrame = WiFiKeys.parseKeyFrame(payload)
+      else { return [] }
+      return handshakeFrame(keyFrame: keyFrame, record: record, stage: stage, atNs: atNs)
+    case .connected:
+      // The group key handshake rotates the network's group temporal key
+      // while connected. Message 1 of two is group-typed, acknowledged,
+      /// MIC-proven and carries the wrapped new GTK; the supplicant
+      // answers with its MIC-proven acknowledgement at the same counter.
+      // Anything failing shape, replay or proof is noise, exactly as in
+      // the four-way handshake: the network retransmits, and a proof
+      // failure never tears the connection down on unauthenticated
+      // evidence.
+      if decoded.kind == .data, let record = target,
+        decoded.transmitter == record.bssid, decoded.receiver == station,
+        let payload = WiFiFrames.eapolPayload(of: decoded.body),
+        let keyFrame = WiFiKeys.parseKeyFrame(payload)
+      {
+        return groupKeyFrame(keyFrame: keyFrame, record: record)
+      }
+      return []
+    default:
+      return []
+    }
+  }
+
+  /// The four-way handshake as the supplicant. Message validation is
+  /// exact: expected acknowledge/install/secure bits per message, strictly
+  /// monotonic replay evidence, the nonce of message 1 becoming the
+  /// machine's handshake state, and MIC verification over the exact frame
+  /// before anything is believed.
+  private mutating func handshakeFrame(
+    keyFrame: WiFiKeys.KeyFrame, record: WiFiScanTable.Record, stage: Int, atNs: UInt64
+  ) -> [Action] {
+    // Replay evidence: the first counter is accepted as the handshake's
+    // baseline, each later message must advance it. Equality between a
+    // request and its answer is the handshake's own rule (the supplicant
+    /// echoes the counter), so the strict inequality is only ever applied
+    // to authenticator messages.
+    func replayValid() -> Bool {
+      if !replayStarted { return true }
+      return keyFrame.replayCounter > lastReplyCounter
+    }
+    if stage == 0 {
+      // Message 1: pairwise, acknowledge set, MIC clear, install clear,
+      // secure clear. It carries the ANonce.
+      // A message that is not exactly message 1 is discarded, never
+      // believed and never fatal by itself: the stage timeout is the
+      // handshake's failure boundary, so noise cannot produce a wrong
+      // key or a wrong failure attribution.
+      guard keyFrame.pairwise, keyFrame.acknowledge, !keyFrame.micPresent, !keyFrame.install,
+        keyFrame.keyData.isEmpty, replayValid()
+      else { return [] }
+      guard let freshSNonce = entropy(), freshSNonce.count == 32
+      else { return failHandshake() }
+      // The pairwise master key depends on the key management: WPA2
+      // derives it from the passphrase once at construction, WPA3
+      // received it from the dragonfly exchange of this exact
+      // association. An association state reachable without either is
+      // impossible by construction, so a missing PMK here is failure,
+      // never a zero key.
+      let activePMK: [UInt8]?
+      switch credential {
+      case .psk(let pmk): activePMK = pmk
+      case .sae: activePMK = sae?.pmk
+      }
+      guard let activePMK,
+        let derived = WiFiKeys.derivePairwise(
+          pmk: activePMK, authenticator: record.bssid, supplicant: station,
+          anonce: keyFrame.nonce, snonce: freshSNonce)
+      else { return failHandshake() }
+      anonce = keyFrame.nonce
+      snonce = freshSNonce
+      keys = derived
+      lastReplyCounter = keyFrame.replayCounter
+      replayStarted = true
+      // Message 2: pairwise, MIC set, acknowledge clear, the echoed
+      // replay counter, the SNonce and the station's RSN element as key
+      // data. The element carries the association's own key management:
+      // an SAE association's proof of consistency covers the SAE
+      // selector, never the PSK one.
+      let messageKeyManagement: WiFiElements.KeyManagement
+      switch credential {
+      case .psk: messageKeyManagement = .psk
+      case .sae: messageKeyManagement = .sae
+      }
+      guard
+        let reply = WiFiKeys.composeKeyFrame(
+          pairwise: true, install: false, acknowledge: false, micKCK: derived.kck,
+          secure: false, encryptedKeyData: false, keyLength: 16,
+          replayCounter: keyFrame.replayCounter, nonce: freshSNonce,
+          keyData: WiFiElements.composeRSN(
+            managementProtectionCapable: true, keyManagement: messageKeyManagement)),
+        let frame = WiFiFrames.encode(
+          kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+          sequence: nextSequence(), toDS: true,
+          body: WiFiFrames.dataBody(eapol: reply))
+      else { return failHandshake() }
+      state = .handshake(stage: 1)
+      deadlineNs = atNs &+ WiFiMLME.handshakeTimeoutNs
+      return [.transmit(frame)]
+    }
+    if stage == 1 {
+      // Message 3: pairwise, acknowledge, install, MIC, secure and
+      // encrypted key data all set; its replay counter must advance and
+      // its MIC must verify under the derived KCK.
+      // The same discard discipline: anything failing shape, replay or
+      // cryptographic proof is noise. A wrong MIC proves nothing about
+      // the handshake; the deadline does.
+      guard let derived = keys, keyFrame.pairwise, keyFrame.acknowledge, keyFrame.install,
+        keyFrame.secure, keyFrame.encryptedKeyData, keyFrame.micPresent, replayValid(),
+        WiFiKeys.verifyMIC(keyFrame, kck: derived.kck)
+      else { return [] }
+      guard
+        let group = WiFiKeys.unwrapGroupKeys(kek: derived.kek, encryptedKeyData: keyFrame.keyData)
+      else { return [] }
+      // A network whose scan evidence negotiates management frame
+      // protection must supply the IGTK in the same authenticated key
+      // data. Connecting without it would recreate exactly the broadcast
+      // teardown vulnerability PMF exists to close.
+      if managementProtectionActive(record), group.integrity == nil { return [] }
+      lastReplyCounter = keyFrame.replayCounter
+      // Keys are installed before message 4 is emitted, so the first
+      // protected frame the network can send already has its key present.
+      guard
+        let reply = WiFiKeys.composeKeyFrame(
+          pairwise: true, install: false, acknowledge: false, micKCK: derived.kck,
+          secure: true, encryptedKeyData: false, keyLength: 16,
+          replayCounter: keyFrame.replayCounter, nonce: [UInt8](repeating: 0, count: 32),
+          keyData: []),
+        let frame = WiFiFrames.encode(
+          kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+          sequence: nextSequence(), toDS: true,
+          body: WiFiFrames.dataBody(eapol: reply))
+      else { return failHandshake() }
+      sessionKCK = derived.kck
+      sessionKEK = derived.kek
+      sessionIntegrityKey = group.integrity
+      integrityPacketNumber = group.integrity?.initialPacketNumber ?? 0
+      groupReplayStarted = false
+      state = .connected(associationID: associationID)
+      return [
+        .installKeys(
+          pairwise: derived.temporal, group: group.key, groupIdentifier: group.identifier,
+          integrity: group.integrity),
+        .transmit(frame),
+        .connected(associationID: associationID),
+      ]
+    }
+    return []
+  }
+
+  /// Process one group key handshake message in the connected state.
+  /// The group replay counter has its own strict monotonic discipline
+  /// independent of the four-way handshake's, because GTK rotation can
+  /// happen at any time after connection.
+  private mutating func groupKeyFrame(
+    keyFrame: WiFiKeys.KeyFrame, record: WiFiScanTable.Record
+  ) -> [Action] {
+    guard let kck = sessionKCK, let kek = sessionKEK else { return [] }
+    // Message 1 of the group handshake: group type, acknowledge, MIC,
+    /// secure and encrypted key data set, install clear.
+    guard !keyFrame.pairwise, keyFrame.acknowledge, keyFrame.micPresent, keyFrame.secure,
+      keyFrame.encryptedKeyData, !keyFrame.install,
+      WiFiKeys.verifyMIC(keyFrame, kck: kck)
+    else { return [] }
+    if groupReplayStarted, keyFrame.replayCounter <= groupReplayCounter { return [] }
+    guard let group = WiFiKeys.unwrapGroupKeys(kek: kek, encryptedKeyData: keyFrame.keyData)
+    else { return [] }
+    groupReplayCounter = keyFrame.replayCounter
+    if let integrity = group.integrity {
+      sessionIntegrityKey = integrity
+      integrityPacketNumber = integrity.initialPacketNumber
+    }
+    groupReplayStarted = true
+    // The acknowledgement echoes the counter, is group-typed and secure
+    // with its MIC, and carries no key data.
+    guard
+      let reply = WiFiKeys.composeKeyFrame(
+        pairwise: false, install: false, acknowledge: false, micKCK: kck, secure: true,
+        encryptedKeyData: false, keyLength: 16, replayCounter: keyFrame.replayCounter,
+        nonce: [UInt8](repeating: 0, count: 32), keyData: []),
+      let frame = WiFiFrames.encode(
+        kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+        sequence: nextSequence(), toDS: true,
+        body: WiFiFrames.dataBody(eapol: reply))
+    else { return [] }
+    // The new GTK replaces the old one in the hardware before the
+    /// acknowledgement is emitted, so no group frame can arrive for a
+    // key the hardware does not yet hold. Pairwise key material is
+    // untouched; the zero pairwise byte array is never installed because
+    // the hardware contract keys installation of the group component by
+    // this action alone.
+    return [
+      .installGroupKey(key: group.key, identifier: group.identifier, integrity: group.integrity),
+      .transmit(frame),
+    ]
+  }
+
+  private mutating func failHandshake() -> [Action] {
+    clearSessionKeys()
+    state = .failed(.handshakeFailed)
+    return [.clearKeys, .failed(.handshakeFailed)]
+  }
+
+  private mutating func clearSessionKeys() {
+    // The exchange object holds the association's pairwise master key;
+    // it is key material of the torn-down association and dies with it.
+    sae = nil
+    sessionKCK = nil
+    sessionKEK = nil
+    sessionIntegrityKey = nil
+    integrityPacketNumber = 0
+    groupReplayStarted = false
+  }
+
+  /// True when scan evidence says management frame protection can be
+  /// negotiated with this target. The association request always
+  /// advertises MFPC, so network capability (or requirement, which can
+  /// never be satisfied without capability) is the deciding evidence.
+  private func managementProtectionActive(_ record: WiFiScanTable.Record) -> Bool {
+    guard let security = record.security else { return false }
+    return security.managementProtectionCapable && security.managementCipherIsBIPCMAC
+  }
+
+}

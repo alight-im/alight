@@ -178,5 +178,7 @@ enum HostedConformanceExecution {
         Build and test with the usual capped commands, for example
         `nice -n 10 swift test -j 2 --filter RunnerTests` from this directory.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

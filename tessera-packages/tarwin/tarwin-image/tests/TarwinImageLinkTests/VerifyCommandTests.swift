@@ -159,7 +159,8 @@ private func cliSignedBootSet(
             .utf8)),
       BootSetMember(
         path: "tessera.init",
-        bytes: cliSignImage(bootSetImage(.systemExecutable), role: .systemExecutable)),
+        bytes: cliSignImage(
+          bootSetImage(.systemExecutable, trapTable: true), role: .systemExecutable)),
       BootSetMember(
         path: "devicekit.manager",
         bytes: cliSignImage(bootSetImage(.systemExecutable), role: .systemExecutable)),
@@ -249,7 +250,8 @@ private func makeCLIAuthenticationFixture(
         && report.contains("segment-census-tls=")
         && report.contains("segment-census-relro=")
         && report.contains("segment-census-note=")
-        && report.contains("segment-census-other="))
+        && report.contains("segment-census-other=")
+        && report.contains("trap-entries=\(verification.trapEntryCount)\n"))
   }
 
   /// The command consumes independent finalization evidence as hexadecimal
@@ -517,6 +519,8 @@ private func makeCLIAuthenticationFixture(
       "--at", String(testChainValidAt), archive,
     ])
     let lines = report.split(separator: "\n").map(String.init)
+    let proven = try verifyBootSetArtifact(
+      bootSet.archive, architecture: .aarch64, driverNames: [bootDriverPath])
     #expect(
       lines.contains("archive-signature=detached-tsg1-authenticated")
         && lines.contains("archive-signer=release")
@@ -527,6 +531,8 @@ private func makeCLIAuthenticationFixture(
         && lines.contains("devicekit-manager-signer=release")
         && lines.contains("libtessera-signer=release")
         && lines.contains("driver.0-signer=release")
+        && lines.contains("kernel-trap-entries=\(proven.kernel.trapEntryCount)")
+        && lines.contains("init-trap-entries=\(proven.initProcess.trapEntryCount)")
         && lines.contains("verification=inventory-and-native-image-proofs-valid"))
   }
 
@@ -722,6 +728,127 @@ private func makeCLIAuthenticationFixture(
         && result.stdout.isEmpty
         && result.stderr.hasPrefix("tarwin-image-verify: native image signature does not authenticate:")
         && result.stderr.contains("authenticationRefused"))
+  }
+
+  /// Protected boot admission is explicit command evidence in the same way
+  /// machine admission is: the selected slot and monotonic floor are supplied
+  /// independently, the archive cannot grant them to itself, and the stable
+  /// report records both the admission and the evidence boundary used.
+  @Test func bootSetBootAdmissionCommandReportsProtectedEvidence() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let signed = try cliSignedBootSet()
+    let archive = try writeCLIFile(signed.archive, named: "boot.tira", in: directory)
+    let envelope = try writeCLIFile(signed.envelope, named: "boot.tsg1", in: directory)
+    let root = try writeCLIFile(cliSigningRoot(), named: "root.der", in: directory)
+    let revocations = try writeCLIFile(
+      cliEmptyRevocations(), named: "revocations.trv1", in: directory)
+    let report = try runTarwinImageVerify(arguments: [
+      "aarch64", "--boot-set", "--driver", bootDriverPath,
+      "--signature", envelope,
+      "--enrolled-root", "release=\(root)",
+      "--revocations", revocations,
+      "--at", String(testChainValidAt),
+      "--boot-admission", "--selected-slot", "a", "--security-floor", "3",
+      archive,
+    ])
+    let lines = report.split(separator: "\n").map(String.init)
+    #expect(
+      lines.contains("boot-admission=admitted")
+        && lines.contains("boot-selected-slot=a")
+        && lines.contains("security-floor=3")
+        && lines.contains("archive-signature=detached-tsg1-authenticated"))
+  }
+
+  /// A monotonic floor above the boot set's security version is rollback
+  /// evidence even when the detached archive proof and every embedded native
+  /// image proof authenticate. The command refuses the boot-set admission
+  /// rather than reporting cryptographic success as boot authority.
+  @Test func bootSetBootAdmissionCommandRefusesARollbackFloor() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let signed = try cliSignedBootSet()
+    let archive = try writeCLIFile(signed.archive, named: "boot.tira", in: directory)
+    let envelope = try writeCLIFile(signed.envelope, named: "boot.tsg1", in: directory)
+    let root = try writeCLIFile(cliSigningRoot(), named: "root.der", in: directory)
+    let revocations = try writeCLIFile(
+      cliEmptyRevocations(), named: "revocations.trv1", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--signature", envelope,
+        "--enrolled-root", "release=\(root)",
+        "--revocations", revocations,
+        "--at", String(testChainValidAt),
+        "--boot-admission", "--selected-slot", "a", "--security-floor", "4",
+        archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("rollback") == true)
+  }
+
+  /// Slot evidence is exact: the same archive is not admitted as slot B when
+  /// its authenticated configuration names slot A.
+  @Test func bootSetBootAdmissionCommandRefusesASlotMismatch() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = try writeCLIFile(
+      verificationBootSet().archive, named: "boot.tira", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--boot-admission", "--selected-slot", "b", "--security-floor", "3",
+        archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("slotMismatch") == true)
+  }
+
+  /// Boot admission evidence is all-or-nothing command input. A selected
+  /// slot without the independent monotonic floor is never treated as a
+  /// weaker but successful boot-context proof.
+  @Test func bootSetBootAdmissionRequiresTheSecurityFloor() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = try writeCLIFile(
+      verificationBootSet().archive, named: "boot.tira", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--boot-admission", "--selected-slot", "a", archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("--security-floor") == true)
+  }
+
+  /// The command can represent a failed protected floor read explicitly.
+  /// That input is exact negative evidence rather than an omitted question,
+  /// and the failure carries tarboot's security-floor-unavailable outcome.
+  @Test func bootSetBootAdmissionReportsAnUnavailableSecurityFloor() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archive = try writeCLIFile(
+      verificationBootSet().archive, named: "boot.tira", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath,
+        "--boot-admission", "--selected-slot", "a", "--security-floor", "unavailable",
+        archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("securityFloorUnavailable") == true)
   }
 
   /// Boot-set machine admission is explicit command evidence. The verifier

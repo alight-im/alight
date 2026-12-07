@@ -74,5 +74,7 @@ enum TarwinDriversAcpiPowerOperatorContract {
 
             nice -n 10 swift test -j 2 --filter ACPIPowerDevicesTests
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

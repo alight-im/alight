@@ -166,5 +166,7 @@ enum TarwinDriversPs2OperatorContract {
         `DriverContext` on both. `testKeyCostStaysFlat` and
         `testInterruptCostStaysFlat` are the benchmarks.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

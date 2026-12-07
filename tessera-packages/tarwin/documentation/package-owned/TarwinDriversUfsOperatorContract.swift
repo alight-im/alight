@@ -108,5 +108,7 @@ enum TarwinDriversUfsOperatorContract {
         ATS is off. Neither mode boots Tarwin, simulates power loss or tests a
         physical flash controller.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -11,8 +11,9 @@ import DocKit
 enum TrfsSpecificationSourceContract {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         The normative TRFS 1 specification is [`tessera-packages/tessera/roadmap/TRFS.md`](../../tessera/roadmap/TRFS.md). This package implements that specification; keep format changes in the roadmap document and implementation notes in this package's README.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -11,7 +11,6 @@ import DocKit
 enum ExecutablePageIntegritySourceContract {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         `verifyFilePage` takes two immutable `UnsafeBufferPointer<UInt8>` views: the pinned frame and its concatenated sibling records. The frame must have exactly the target page size, with zeros beyond EOF. A malformed, truncated or overlong witness is rejected.
 
         The loader validates chunks of the byte stream covered by the signed BLAKE3-256 build ID. It does not trust a separate hash per page. Every leaf incorporates its absolute chunk index, every parent is formed in BLAKE3 order, and only the global root carries the ROOT flag.
@@ -35,5 +34,7 @@ enum ExecutablePageIntegritySourceContract {
 
         The compression routine and known-answer vectors follow [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), used under CC0-1.0. Run the host tests with `swift test` in this package. Its altered-byte, incomplete/reordered proof and 4 KiB / 16 KiB checks are not a signature, pager, or live kernel conformance result.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

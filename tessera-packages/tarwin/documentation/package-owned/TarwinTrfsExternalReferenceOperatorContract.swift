@@ -132,15 +132,40 @@ enum TarwinTrfsExternalReferenceOperatorContract {
         which remains missing evidence.
         """#)
 
+        DocText("FUSE virtio-fs protocol diversity").docHeading(1).tocID("fuse-virtio-fs-protocol-diversity")
+
+        DocMarkdown(#"""
+        `tools/fuse_ref.py` is a dependency-free second implementation of the
+        FUSE 7.34 server side, written from the protocol input/output shapes and
+        sharing no code with the Swift client, wire codec or volume. It serves exact
+        frames on its standard input/output: the full 40-byte input header, INIT,
+        lookup/reference accounting, directory creation and enumeration, create/open/
+        release, positional read/write with append-position handles, truncation,
+        unlink/rmdir, hard links, symlinks, RENAME2 replace/no-replace/exchange,
+        statfs, fsync/fsyncdir, xattrs, fallocate shape validation, SYNCFS and
+        DESTROY.
+
+        `FuseInteropTests` spawns it as a subprocess and mounts `FuseVolume` through
+        the exact byte stream of its pipes; nothing in the client, volume or server is
+        stubbed. Namespace identity, exact binary names and xattr values, atomic append
+        handle use, duplicate-lookup FORGET traffic, exchange lineage and positional
+        I/O cross the independently implemented wire server end to end. This is
+        implementation diversity inside the repository for wire interoperability
+        evidence. It is not interoperability with virtiofsd, Linux's FUSE server or a
+        QEMU-booted Tarwin guest; that evidence remains missing.
+        """#)
+
         DocText("Running").docHeading(1).tocID("running")
 
         DocMarkdown(#"""
             sh run.sh
 
         Without `TRFS_XREF_PYTHON` (set by `run.sh`) the external-implementation
-        tests skip; they never pass silently. The 9P server implementation uses
-        only the Python standard library, so its interop tests also run with the
-        system `/usr/bin/python3` when the variable is unset.
+        tests skip; they never pass silently. The 9P and FUSE server implementations
+        use only the Python standard library, so their interop tests also run with
+        a `python3` executable found on `PATH` when the variable is unset.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -136,5 +136,7 @@ enum StageTwoHarnessValidation {
         and compares every byte. Run `sh conformance/check-storage-guest.sh` at the Tarwin root
         for intact and corrupted payloads on each ISA. This is virtual-disk evidence only.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -72,6 +72,275 @@ final class TarwinDocumentationIndexVerifierTests: XCTestCase {
     )
   }
 
+  func makeExistingConversionPage(title: String = "Stale title") -> String {
+    ##"""
+    import DocKit
+
+    /// Fixture documentation retained by conversion emission.
+    @DocPage(title: "\##(title)", path: "tarwin/test")
+    enum TestPage {
+        static let content: [DocNode] = DocContentBuilder.build {
+            DocMarkdown(#"""
+            stale content that must be replaced
+            """#)
+        }
+    }
+    """##
+  }
+
+  func testConversionEmissionPreservesTheMarkdownEventSequence() throws {
+    let markdown = """
+    # Operator guide
+
+    Introduce the exact command block.
+
+    ## Trusted setup
+
+    Run it.
+
+    ```sh
+    # This is a shell comment, not a markdown heading.
+    probe --enroll
+    ```
+
+    ### Deep detail
+
+    Keep    indentation.
+    """
+    let rewritten = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: markdown,
+      existingPage: makeExistingConversionPage()
+    )
+
+    XCTAssertEqual(
+      TarwinDocumentationIndexVerifier.parsePageEvents(rewritten)?.events,
+      TarwinDocumentationIndexVerifier.parseMarkdownEvents(markdown).events
+    )
+  }
+
+  func testConversionEmissionGivesTypedHeadingsDeterministicDocKitAnchors() throws {
+    let rewritten = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: "# Operator guide\n\nBody.\n\n## Trusted setup\n\nRun it.\n\n### Deep detail\n\nKeep it.\n",
+      existingPage: makeExistingConversionPage()
+    )
+
+    XCTAssertEqual(
+      TarwinDocumentationIndexVerifier.parsePageEvents(rewritten)?.headingAnchors.map(\.anchor),
+      ["trusted-setup", "deep-detail"]
+    )
+  }
+
+  func testConversionEmissionPreservesAdditiveIntegrationAfterTheSourceEndMarker() throws {
+    let markedPage = makeExistingConversionPage().replacingOccurrences(
+      of: "    }\n}",
+      with: """
+              // tarwin-operator-conversion-source-end
+
+              DocLink(title: "Integration navigation (`tarwin/integration`) — `Integration.swift`.", destination: "doc:tarwin/integration")
+          }
+      }
+
+      """
+    )
+
+    let rewritten = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: "# Operator guide\n\nedited source line\n",
+      existingPage: markedPage
+    )
+
+    guard let sourceRange = rewritten.range(of: "edited source line"),
+          let additiveRange = rewritten.range(of: "Integration navigation") else {
+      XCTFail("the rewrite dropped either converted source content or additive integration navigation")
+      return
+    }
+    XCTAssertLessThan(sourceRange.lowerBound, additiveRange.lowerBound)
+  }
+
+  func testConversionEmissionIsIdempotentAfterTheSourceEndMarker() throws {
+    let markedPage = makeExistingConversionPage().replacingOccurrences(
+      of: "    }\n}",
+      with: """
+              // tarwin-operator-conversion-source-end
+
+              DocLink(title: "Integration navigation (`tarwin/integration`) — `Integration.swift`.", destination: "doc:tarwin/integration")
+          }
+      }
+
+      """
+    )
+    let markdown = "# Operator guide\n\nedited source line\n"
+    let once = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: markdown,
+      existingPage: markedPage
+    )
+
+    let twice = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: markdown,
+      existingPage: once
+    )
+
+    XCTAssertEqual(twice, once)
+  }
+
+  func testConversionEmissionRejectsUnmarkedAdditiveIntegrationRatherThanDiscardingIt() {
+    let unmarkedPage = makeExistingConversionPage().replacingOccurrences(
+      of: "    }\n}",
+      with: """
+              DocLink(title: "Integration navigation (`tarwin/integration`) — `Integration.swift`.", destination: "doc:tarwin/integration")
+          }
+      }
+
+      """
+    )
+
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nedited source line\n",
+        existingPage: unmarkedPage
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .additiveContentWithoutSourceEndMarker
+      )
+    }
+  }
+
+  func testConversionEmissionRenewsThePageTitleFromTheFirstHeading() throws {
+    let rewritten = try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+      markdown: "# Operator guide\n\nBody.\n",
+      existingPage: makeExistingConversionPage()
+    )
+
+    XCTAssertEqual(TarwinDocumentationIndexVerifier.parsePageEvents(rewritten)?.title, "Operator guide")
+  }
+
+  func testConversionEmissionRejectsContentBeforeTheFirstHeading() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "Unowned introduction.\n\n# Operator guide\n",
+        existingPage: makeExistingConversionPage()
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .contentBeforeFirstHeading
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsAMissingFirstHeading() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "",
+        existingPage: makeExistingConversionPage()
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .missingFirstHeading
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsAMissingPageAnnotation() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nBody.\n",
+        existingPage: "enum TestPage {}\n"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .missingPageAnnotation
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsAMissingContentBuilder() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nBody.\n",
+        existingPage: "@DocPage(title: \"Stale\", path: \"tarwin/test\")\nenum TestPage {}\n"
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .missingContentBuilder
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsARepeatedTopLevelHeading() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nBody.\n\n# Another top-level heading\n",
+        existingPage: makeExistingConversionPage()
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .repeatedTopLevelHeading("Another top-level heading")
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsTheRawDelimiterShape() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nBody.\n\n\"\"\"#)\n",
+        existingPage: makeExistingConversionPage()
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .rawDelimiterConflict
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsUnmarkedAdditiveMarkdownBehindATypedHeading() {
+    let unmarkedPage = makeExistingConversionPage().replacingOccurrences(
+      of: "    }\n}",
+      with: """
+              DocText("Additive integration").docHeading(1).tocID("additive-integration")
+
+              DocMarkdown(#\"\"\"
+              Integration context that must not be discarded.
+              \"\"\"#)
+          }
+      }
+
+      """
+    )
+
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nedited source line\n",
+        existingPage: unmarkedPage
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .additiveContentWithoutSourceEndMarker
+      )
+    }
+  }
+
+  func testConversionEmissionRejectsTheSourceEndMarkerShape() {
+    XCTAssertThrowsError(
+      try TarwinDocumentationIndexVerifier.rewrittenDocKitPage(
+        markdown: "# Operator guide\n\nBody.\n\n// tarwin-operator-conversion-source-end\n",
+        existingPage: makeExistingConversionPage()
+      )
+    ) { error in
+      XCTAssertEqual(
+        error as? TarwinDocumentationIndexVerifier.ConversionEmissionError,
+        .sourceEndMarkerConflict
+      )
+    }
+  }
+
   func testPageEventsPreservePayloadIndentationAndNodeOrder() {
     let page = ##"""
 import DocKit
@@ -147,6 +416,8 @@ enum TestPage {
               DocMarkdown(#"""
               Run it.
               """#)
+
+              // tarwin-operator-conversion-source-end
 
               DocText(#"""
               Catalogue completeness at this ledger revision: all 2 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 0 root decision-ledger pages and the 0 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 0 prefix shards carrying 0 row pages.
@@ -234,6 +505,26 @@ enum TestPage {
     verifier.verify(tarwinRoot: root.path)
 
     XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+  }
+
+  func testVerifierRejectsAdditiveStructuralNodesWithoutTheSourceEndMarker() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(of: "        // tarwin-operator-conversion-source-end\n\n", with: "")
+      .write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("additive material after the complete source sequence without the // tarwin-operator-conversion-source-end boundary")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
   }
 
   func testVerifierRecordsAuditScaleStatistics() throws {
@@ -697,5 +988,139 @@ enum TestPage {
       },
       verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
     )
+  }
+
+  func testCatalogueIntegrationIsEmptyWhenTheCatalogueIsComplete() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertTrue(integration.missingRows.isEmpty, integration.missingRows.joined(separator: "\n"))
+  }
+
+  func testCatalogueIntegrationEmitsTheExactAuditedRowForAnUncataloguedPage() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Uncatalogued probe", path: "tarwin/validation/uncatalogued-probe")
+      enum UncataloguedProbe {
+          static let content: [DocNode] = DocContentBuilder.build {
+              DocMarkdown(#"""
+              Newly landed navigation.
+              """#)
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/validation/UncataloguedProbe.swift")
+    )
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertEqual(
+      integration.missingRows,
+      [#"        DocLink(title: "Uncatalogued probe (`tarwin/validation/uncatalogued-probe`) — `validation/UncataloguedProbe.swift`.", destination: "doc:tarwin/validation/uncatalogued-probe")"#]
+    )
+  }
+
+  func testCatalogueIntegrationEscapesTheEmittedRowStringLiteral() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Quoted \"probe\" title", path: "tarwin/validation/quoted-probe")
+      enum QuotedProbe {
+          static let content: [DocNode] = DocContentBuilder.build {
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/validation/QuotedProbe.swift")
+    )
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertEqual(
+      integration.missingRows,
+      [#"        DocLink(title: "Quoted \"probe\" title (`tarwin/validation/quoted-probe`) — `validation/QuotedProbe.swift`.", destination: "doc:tarwin/validation/quoted-probe")"#]
+    )
+  }
+
+  func testCatalogueIntegrationNamesAStaleCataloguedFile() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.removeItem(
+      at: root.appendingPathComponent("documentation/validation/GuideExtras.swift")
+    )
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertEqual(integration.staleCataloguedFiles, ["validation/GuideExtras.swift"])
+  }
+
+  func testCatalogueIntegrationCountsMatchTheFixtureTree() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertEqual(
+      (integration.nonDecisionPageCount, integration.pageUnitCount),
+      (2, 3)
+    )
+  }
+
+  func testEmitIntegrationModePerformsTheSameSuccessfulAudit() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    let exitCode = verifier.run(arguments: [
+      "verify-tarwin-documentation-index",
+      "--tarwin-root", root.path,
+      "--emit-integration",
+    ])
+
+    XCTAssertEqual(exitCode, 0)
   }
 }

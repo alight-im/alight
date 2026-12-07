@@ -194,5 +194,7 @@ enum TarwinNetOperatorContract {
 
         In `BlockQTest --tcp-receive` this connection exchanges binary data with restricted libslirp on a private pipe. The fixture drops the first outgoing data segment, advances the clock and checks that retransmission reaches the peer exactly as written; the peer acknowledges the FIN. QEMU 11.1.3 libslirp declined timestamps and scaling: these three models verify fallback, while host protocol tests verify negotiation, timestamp wrap/expiry, delayed ACKs and scaled windows. The route, ISS, clock and admission policy are test inputs, not a guest boot.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

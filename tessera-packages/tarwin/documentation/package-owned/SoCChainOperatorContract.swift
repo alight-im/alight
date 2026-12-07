@@ -104,5 +104,7 @@ enum SoCChainOperatorContract {
         configured, as a `simple-framebuffer` node under `/chosen` or the root whose
         memory the tree keeps out of usable memory (decision BO-082).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

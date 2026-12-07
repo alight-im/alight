@@ -185,5 +185,7 @@ enum TarwinBlockKernelPortsOperatorContract {
         one `PortBlockQueue` and its `IoPorts`, with port locks providing the
         object-side ordering.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

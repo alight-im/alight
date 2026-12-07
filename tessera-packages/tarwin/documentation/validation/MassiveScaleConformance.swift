@@ -51,5 +51,7 @@ enum MassiveScaleConformance {
         `--suite scale` include the sustained-population evidence with the rest of
         the development harness rather than leaving it as a manual package run.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

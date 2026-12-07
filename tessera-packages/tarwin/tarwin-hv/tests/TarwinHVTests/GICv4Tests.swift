@@ -35,10 +35,10 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   let recording = PhysicalITSRecording()
   var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
   var vpe = GICv4Vpe(id: 9, doorbell: 9000)
-  #expect(
-    coordinator.mapVpe(
-      &vpe, cpu: 2, redistributor: 0x20_0000, pendingTable: 0x40_0000,
-      configurationTable: 0x60_0000, tableBits: 16, pendingTableZeroed: true))
+  let mapped = coordinator.mapVpe(
+    &vpe, cpu: 2, redistributor: 0x20_0000, pendingTable: 0x40_0000,
+    configurationTable: 0x60_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(mapped)
   #expect(vpe.residency == .parked)
   let batch = try #require(recording.batches.first)
   #expect(batch.count == 2)
@@ -46,10 +46,10 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(field(batch.commands[1], 0, 7, 0) == 0x25)
   // Once mapped, a second mapping is refused before touching the queue.
   let published = recording.batches.count
-  #expect(
-    !coordinator.mapVpe(
-      &vpe, cpu: 2, redistributor: 0x20_0000, pendingTable: 0x40_0000,
-      configurationTable: 0x60_0000, tableBits: 16, pendingTableZeroed: true))
+  let remapped = coordinator.mapVpe(
+    &vpe, cpu: 2, redistributor: 0x20_0000, pendingTable: 0x40_0000,
+    configurationTable: 0x60_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(!remapped)
   #expect(recording.batches.count == published)
 }
 
@@ -58,21 +58,24 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
   var vpe = GICv4Vpe(id: 3, doorbell: 9000)
   recording.completionResult = false
-  #expect(
-    !coordinator.mapVpe(
-      &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
-      configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true))
+  let failedMap = coordinator.mapVpe(
+    &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
+    configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(!failedMap)
   #expect(vpe.residency == .unmapped)
   #expect(coordinator.completionEvidenceLost)
   recording.completionResult = true
-  #expect(!coordinator.mapRoute(device: 1, event: 2, vpe: vpe, intid: 8192))
-  #expect(!coordinator.recoverAfterQueueReset(vPEsQuiesced: false))
+  let quarantinedRoute = coordinator.mapRoute(device: 1, event: 2, vpe: vpe, intid: 8192)
+  #expect(!quarantinedRoute)
+  let prematureRecovery = coordinator.recoverAfterQueueReset(vPEsQuiesced: false)
+  #expect(!prematureRecovery)
   #expect(coordinator.completionEvidenceLost)
-  #expect(coordinator.recoverAfterQueueReset(vPEsQuiesced: true))
-  #expect(
-    coordinator.mapVpe(
-      &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
-      configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true))
+  let recovered = coordinator.recoverAfterQueueReset(vPEsQuiesced: true)
+  #expect(recovered)
+  let recoveredMap = coordinator.mapVpe(
+    &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
+    configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(recoveredMap)
 }
 
 @Test func physicalItsPublicationFailureDoesNotLatchUnknownHardwareState() throws {
@@ -80,16 +83,16 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   recording.publishResult = false
   var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
   var vpe = GICv4Vpe(id: 4, doorbell: 9000)
-  #expect(
-    !coordinator.mapVpe(
-      &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
-      configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true))
+  let unpublished = coordinator.mapVpe(
+    &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
+    configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(!unpublished)
   #expect(!coordinator.completionEvidenceLost)
   recording.publishResult = true
-  #expect(
-    coordinator.mapVpe(
-      &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
-      configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true))
+  let published = coordinator.mapVpe(
+    &vpe, cpu: 0, redistributor: 0, pendingTable: 0x20_0000,
+    configurationTable: 0x40_0000, tableBits: 16, pendingTableZeroed: true)
+  #expect(published)
 }
 
 @Test func directInjectionIsOfferedOnlyOnGICv41() {

@@ -68,5 +68,7 @@ enum TarwinTrfsJournalOperatorContract {
         `check-embedded.sh` compiles the library as allocation-free Embedded Swift for
         aarch64, x64 and rv64 without linking or booting a kernel.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

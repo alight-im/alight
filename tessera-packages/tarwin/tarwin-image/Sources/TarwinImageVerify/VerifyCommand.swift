@@ -170,12 +170,16 @@ public func runTarwinImageVerify(
         + " [--signature <tsg1> --enrolled-root <class>=<der>..."
         + " --revocations <trv1> --at <unix-time>]"
         + " [--machine-admission --current-train <y.m.w> --architecture-baseline <yes|no>"
-        + " --trusted-features <file> --process-vscale <none|n>] <archive>")
+        + " --trusted-features <file> --process-vscale <none|n>]"
+        + " [--boot-admission --selected-slot <a|b|recovery> --security-floor <decimal|unavailable>] <archive>")
   }
   var role = ImageRole.kernel
   var roleGiven = false
   var bootSetMode = false
   var machineAdmission = false
+  var bootAdmission = false
+  var selectedSlotText: String?
+  var securityFloorText: String?
   var authenticateImage = false
   var executeImage = false
   var executeSharedImage = false
@@ -208,6 +212,20 @@ public func runTarwinImageVerify(
       bootSetMode = true
     case "--machine-admission":
       machineAdmission = true
+    case "--boot-admission":
+      bootAdmission = true
+    case "--selected-slot":
+      index += 1
+      guard index < arguments.count, ["a", "b", "recovery"].contains(arguments[index]),
+        selectedSlotText == nil
+      else { throw commandFailure("--selected-slot needs a, b or recovery") }
+      selectedSlotText = arguments[index]
+    case "--security-floor":
+      index += 1
+      guard index < arguments.count, !arguments[index].isEmpty, securityFloorText == nil else {
+        throw commandFailure("--security-floor needs one decimal anti-rollback floor or unavailable")
+      }
+      securityFloorText = arguments[index]
     case "--authenticate":
       authenticateImage = true
     case "--execute":
@@ -327,7 +345,7 @@ public func runTarwinImageVerify(
       let trainParts = currentTrainText.split(separator: ".").map(String.init)
       guard trainParts.count == 3, let year = UInt8(trainParts[0]),
         let month = UInt8(trainParts[1]), let week = UInt8(trainParts[2]),
-        let train = LoaderTrainVersion(year: year, month: month, week: week)
+        let train = Tarboot.LoaderTrainVersion(year: year, month: month, week: week)
       else { throw commandFailure("--current-train needs a valid <year>.<month>.<week> train") }
       guard let architectureBaselineText else {
         throw commandFailure("--machine-admission needs --architecture-baseline")
@@ -366,6 +384,37 @@ public func runTarwinImageVerify(
         installationText == nil, deviceKeyText == nil, developerModeText == nil
       else { throw commandFailure("execution and machine inputs need --machine-admission, --execute or --execute-shared") }
       bootSetMachineEvidence = nil
+    }
+    let bootAdmissionEvidence: BootSetBootAdmissionEvidence?
+    if bootAdmission {
+      guard let selectedSlotText else {
+        throw commandFailure("--boot-admission needs --selected-slot")
+      }
+      guard let securityFloorText else {
+        throw commandFailure("--boot-admission needs --security-floor")
+      }
+      let securityFloor: UInt64?
+      if securityFloorText == "unavailable" {
+        securityFloor = nil
+      } else {
+        guard let floor = UInt64(securityFloorText) else {
+          throw commandFailure("--boot-admission needs --security-floor as a decimal integer or unavailable")
+        }
+        securityFloor = floor
+      }
+      let selection: ProtectedBootSelection
+      switch selectedSlotText {
+      case "a": selection = .slot(.a)
+      case "b": selection = .slot(.b)
+      default: selection = .recovery
+      }
+      bootAdmissionEvidence = BootSetBootAdmissionEvidence(
+        selection: selection, securityFloor: securityFloor)
+    } else {
+      guard selectedSlotText == nil, securityFloorText == nil else {
+        throw commandFailure("--selected-slot and --security-floor need --boot-admission")
+      }
+      bootAdmissionEvidence = nil
     }
     guard !driverNames.isEmpty else {
       throw commandFailure("--boot-set needs at least one --driver")
@@ -431,7 +480,8 @@ public func runTarwinImageVerify(
         archive, architecture: architecture, driverNames: driverNames,
         authenticatedSigner: authenticatedSigner,
         nonKernelImageAuthentication: nonKernelImageAuthentication,
-        machineEvidence: bootSetMachineEvidence)
+        machineEvidence: bootSetMachineEvidence,
+        bootAdmissionEvidence: bootAdmissionEvidence)
     } catch let rejection {
       if archive.failed { throw commandFailure("cannot read \(positional[0])") }
       switch rejection {
@@ -451,6 +501,9 @@ public func runTarwinImageVerify(
         throw commandFailure("boot-set member \(member) is finalized, not unfinalized native code")
       case .machineAdmission(let member, let failure):
         throw commandFailure("boot-set member \(member) is not admitted for this machine: \(failure)")
+      case .bootConfigurationAdmission(let admission):
+        throw commandFailure(
+          "boot-set configuration is not admitted for the protected boot evidence: \(admission)")
       }
     }
     guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
@@ -469,6 +522,24 @@ public func runTarwinImageVerify(
       lines.append("archive-signature=external-policy-required")
     }
     lines.append("machine-admission=\(verification.machineAdmitted ? "target-admitted" : "not-requested")")
+    if let admission = verification.bootAdmissionEvidence {
+      let selection: String
+      switch admission.selection {
+      case .slot(.a): selection = "a"
+      case .slot(.b): selection = "b"
+      case .recovery: selection = "recovery"
+      case .persistenceUncertain: selection = "persistence-uncertain"
+      }
+      lines.append("boot-admission=admitted")
+      lines.append("boot-selected-slot=\(selection)")
+      if let floor = admission.securityFloor {
+        lines.append("security-floor=\(floor)")
+      } else {
+        lines.append("security-floor=unavailable")
+      }
+    } else {
+      lines.append("boot-admission=not-requested")
+    }
     lines.append("archive-bytes=\(verification.archiveBytes)")
     lines.append("archive-blake3-256=\(hex(verification.archiveBLAKE3Digest))")
     lines.append("slot=\(verification.slot)")
@@ -491,6 +562,8 @@ public func runTarwinImageVerify(
       lines.append("\(name)-build-id=\(hex(image.buildID))")
       lines.append("\(name)-target=\(image.target)")
       lines.append("\(name)-features=\(image.featureCount)")
+      lines.append("\(name)-initializers=\(image.initializerCount)")
+      lines.append("\(name)-trap-entries=\(image.trapEntryCount)")
     }
     imageLines("kernel", verification.kernel)
     imageLines("init", verification.initProcess)
@@ -518,6 +591,9 @@ public func runTarwinImageVerify(
 
   let artifact = try readFile(positional[0])
   guard !machineAdmission else { throw commandFailure("--machine-admission is for --boot-set") }
+  guard !bootAdmission, selectedSlotText == nil, securityFloorText == nil else {
+    throw commandFailure("--boot-admission, --selected-slot and --security-floor are for --boot-set")
+  }
   guard driverNames.isEmpty else { throw commandFailure("--driver is for --boot-set") }
   guard signaturePath == nil else { throw commandFailure("--signature is for --boot-set") }
   guard !(executeImage && executeSharedImage) else {
@@ -566,7 +642,7 @@ public func runTarwinImageVerify(
     }
   }
   var executionInput: (
-    train: LoaderTrainVersion, baseline: Bool, features: [UInt8], vscale: UInt8?,
+    train: TarwinLoader.LoaderTrainVersion, baseline: Bool, features: [UInt8], vscale: UInt8?,
     entitlements: [UInt8], context: LoaderSignerContext)?
   if executeImage || executeSharedImage {
     let executionMode = executeImage ? "--execute" : "--execute-shared"
@@ -576,7 +652,7 @@ public func runTarwinImageVerify(
     let trainParts = currentTrainText.split(separator: ".").map(String.init)
     guard trainParts.count == 3, let year = UInt8(trainParts[0]),
       let month = UInt8(trainParts[1]), let week = UInt8(trainParts[2]),
-      let train = LoaderTrainVersion(year: year, month: month, week: week)
+      let train = TarwinLoader.LoaderTrainVersion(year: year, month: month, week: week)
     else { throw commandFailure("--current-train needs a valid <year>.<month>.<week> train") }
     guard let architectureBaselineText else {
       throw commandFailure("\(executionMode) needs --architecture-baseline")
@@ -751,6 +827,8 @@ public func runTarwinImageVerify(
   lines.append("segment-census-note=\(census.noteDescriptions)")
   lines.append("segment-census-other=\(census.otherHeaders)")
   lines.append("loader-records=\(verification.hasLoaderRecords ? "yes" : "no")")
+  lines.append("initializers=\(verification.initializerCount)")
+  lines.append("trap-entries=\(verification.trapEntryCount)")
   lines.append("train-build=\(version(verification.buildTrain))")
   lines.append("train-tir=\(version(verification.tirVersion))")
   lines.append("train-expiry=\(version(verification.expiryTrain))")

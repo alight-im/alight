@@ -85,5 +85,7 @@ enum HostedGateProtocolValidation {
         send-once edge, and the independent receive applies the same reply validation
         and timeout ownership rule.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

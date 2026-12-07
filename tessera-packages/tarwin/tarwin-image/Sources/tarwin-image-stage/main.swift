@@ -8,7 +8,7 @@ import TarwinImageStage
 
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
-//     [--device-tree <file>] [--boot-set <file>]
+//     [--uefi-system-table <address>] [--device-tree <file>] [--boot-set <file>]
 //     [--driver <archive-path>...]
 //     [--signature <tsg1> --enrolled-root <class>=<der>...
 //      --revocations <trv1> --at <unix-time>]
@@ -47,9 +47,12 @@ import TarwinImageStage
 // in the memory map as reserved backing.
 // --firmware-table instead names an aligned machine-resident root outside the
 // flat image (the RSDP on x64); its structural prefix receives page-rounded
-// reserved backing carved out of usable memory. Without either form of
-// evidence the block names a zeroed stand-in page which holds no table and
-// is reserved as a bring-up compatibility artifact.
+// reserved backing carved out of usable memory. x64 also carries the fixed
+// UEFI system-table root of BO-037: --uefi-system-table names a resident one,
+// while a missing one uses the same zeroed stand-in page as a missing RSDP at
+// a disjoint aligned offset. Without either form of firmware evidence the
+// stand-in holds no table and is reserved as a bring-up compatibility
+// artifact.
 //
 // --boot-set streams one TIRA archive into the sparse handoff image and
 // publishes its exact byte count. The archive must verify as a complete
@@ -167,7 +170,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...] [--signature <tsg1> --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console] [--developer-mode]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--uefi-system-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...] [--signature <tsg1> --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console] [--developer-mode]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -177,7 +180,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "signature", "revocations", "at", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console", "developer-mode"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "uefi-system-table", "device-tree", "boot-set", "signature", "revocations", "at", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console", "developer-mode"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -421,10 +424,14 @@ if !deviceTree.isEmpty, let verifiedBootSet, let source = bootSetSource {
   }
 }
 // A machine-resident root is ownership evidence the map must cover even
-// though its bytes are outside the flat image. x64 names its RSDP; the
-// device-tree architectures use the same option for a resident tree. When
-// neither kind is supplied the historical zeroed stand-in remains a
-// bring-up compatibility artifact and therefore needs its own reserved page.
+// though its bytes are outside the flat image. x64 names its RSDP through
+// --firmware-table and the fixed UEFI system table through
+// --uefi-system-table; the device-tree architectures use --firmware-table
+// for a resident tree. When a required root is absent the historical zeroed
+// stand-in remains a bring-up compatibility artifact and therefore needs its
+// own reserved page. On x64 that one page holds the disjoint RSDP prefix at
+// its base and the UEFI prefix at base + 64, so a missing pair still has the
+// exact ownership shape the kernel validator proves.
 var externalFirmwareTable: StagedFirmwareTableRoot?
 if let text = options["firmware-table"] {
   let structuralBytes: UInt64 = architecture == .x64 ? 36 : 40
@@ -434,6 +441,16 @@ if let text = options["firmware-table"] {
       base: address, structuralBytes: structuralBytes, alignment: alignment)
   else { fail("--firmware-table needs a valid aligned physical address") }
   externalFirmwareTable = root
+}
+var externalUEFISystemTable: StagedFirmwareTableRoot?
+if let text = options["uefi-system-table"] {
+  guard architecture == .x64 else {
+    fail("--uefi-system-table is for x64")
+  }
+  guard let address = number(text),
+    let root = StagedFirmwareTableRoot(base: address, structuralBytes: 120, alignment: 8)
+  else { fail("--uefi-system-table needs a valid 8-byte-aligned physical address") }
+  externalUEFISystemTable = root
 }
 // A resident device tree is outside this tool's writable memory image, so
 // overlays cannot be merged into it. Treat that combination as no producible
@@ -445,7 +462,10 @@ if architecture != .x64, externalFirmwareTable != nil,
 {
   fail("boot-set device-tree overlays need --device-tree, not a resident --firmware-table")
 }
-let needsFirmwareStandin = deviceTree.isEmpty && externalFirmwareTable == nil
+let needsFirmwareStandin = deviceTree.isEmpty
+  && (architecture == .x64
+    ? externalFirmwareTable == nil || externalUEFISystemTable == nil
+    : externalFirmwareTable == nil)
 guard
   let layout = StagedHandoffLayout(
     architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
@@ -454,6 +474,12 @@ guard
   load <= UInt64.max - layout.bytes
 else { fail("the staged handoff layout is not representable") }
 let handoffPages = layout.pages
+var externalFirmwareRoots: [StagedFirmwareTableRoot] = []
+if let externalFirmwareTable { externalFirmwareRoots.append(externalFirmwareTable) }
+if let externalUEFISystemTable { externalFirmwareRoots.append(externalUEFISystemTable) }
+guard let firmwareBacking = stagedFirmwareBackingSpans(
+  pageBytes: page, roots: externalFirmwareRoots)
+else { fail("machine-resident firmware table roots overlap or overflow") }
 var scratch = BootBlake3Scratch()
 let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: UInt64) =
   fileBytes.withUnsafeBytes { raw in
@@ -483,22 +509,21 @@ let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: 
     // measured image inside the RAM extent.
     guard handoffPages <= (UInt64.max - load) / page else { fail("no aligned kernel position") }
     let first = load + handoffPages * page
-    var positions: UInt64 = 0
-    if first <= ramEnd {
-      positions = stagedKernelPhysicalPositionCount(in: first..<ramEnd, geometry: kernelGeometry)
-    }
-    guard positions != 0 else { fail("--ram is too small") }
+    guard first <= ramEnd else { fail("--ram is too small") }
+    guard
+      let positionSet = StagedKernelPhysicalPositionSet(
+        in: first..<ramEnd, geometry: kernelGeometry, excluding: firmwareBacking),
+      positionSet.positions != 0
+    else { fail("--ram is too small") }
     var physicalIndex: UInt64?
     for word in physicalWords {
-      if case .index(let index) = chooseKernelUniformIndex(count: positions, word: word) {
+      if case .index(let index) = chooseKernelUniformIndex(count: positionSet.positions, word: word) {
         physicalIndex = index
         break
       }
     }
     guard let physicalIndex else { fail("no unbiased physical placement draw") }
-    guard
-      let physicalBase = stagedKernelPhysicalBase(
-        in: first..<ramEnd, geometry: kernelGeometry, rank: physicalIndex)
+    guard let physicalBase = positionSet.base(rank: physicalIndex)
     else { fail("no aligned kernel position") }
     var memory = [UInt8](repeating: 0, count: Int(imageBytes))
     let entry = memory.withUnsafeMutableBytes { target in
@@ -530,7 +555,8 @@ guard
     ramStart: ramStart, ramEnd: ramEnd, load: load, layout: layout,
     kernelBase: staged.physicalBase, kernelBytes: UInt64(staged.memory.count),
     pageBytes: page, framebufferBytes: framebufferBytes, panicBytes: panicBytes,
-    externalFirmwareTable: externalFirmwareTable)
+    externalFirmwareTable: externalFirmwareTable,
+    externalUEFISystemTable: externalUEFISystemTable)
 else { fail("the staged memory map is not representable as disjoint ownership") }
 let map = memoryMap.entries
 guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit its page") }
@@ -543,11 +569,18 @@ if bootEventLogBytes != 0 {
 }
 let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 } ?? 0
 if architecture == .x64 {
-  info.rsdp = options["firmware-table"].flatMap(number) ?? zeroFirmwarePage
+  info.rsdp = externalFirmwareTable?.base ?? zeroFirmwarePage
+  info.uefiTable =
+    externalUEFISystemTable?.base ?? (zeroFirmwarePage == 0 ? 0 : zeroFirmwarePage + 64)
+  // BO-037: the x64 emulator handoff is the UEFI handoff shape even when
+  // its development stand-in bytes are zero. Never publish half the pair.
+  guard info.rsdp != 0, info.uefiTable != 0 else {
+    fail("the x64 handoff cannot publish only half of the RSDP/UEFI table pair")
+  }
 } else {
   info.deviceTree =
     deviceTree.isEmpty
-    ? options["firmware-table"].flatMap(number) ?? zeroFirmwarePage
+    ? externalFirmwareTable?.base ?? zeroFirmwarePage
     : load + layout.deviceTreeOffset
 }
 info.entropy0 = seedWord(0)

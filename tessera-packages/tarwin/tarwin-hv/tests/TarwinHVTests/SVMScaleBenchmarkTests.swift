@@ -18,7 +18,7 @@ private func now() -> UInt64 {
 /// a TSC deadline) costs the same on the millionth exit as on the first: no
 /// step depends on how many exits, ASID generations or vCPUs came before.
 @Test func svmExitPathCostDoesNotGrowWithExitsOrAsidGenerations() throws {
-  var pool = try #require(SVMAsidPool(count: 8))
+  var pool = try #require(SVMAsidPool(count: 8, owner: 0))
   let scale = try #require(
     X64TscScaling(hostHz: 3_000_000_000, guestHz: 2_500_000_000, encoding: .svm))
   let batch = 20_000
@@ -36,7 +36,13 @@ private func now() -> UInt64 {
         info2: 0xfee0_0000, rax: UInt64(i))
       if case .exit = svmExit(state, kernelHandles: { _, _ in false }) { vmmExits += 1 }
       // Every other vCPU switch arrives from an old generation.
-      let next = pool.assign(current: i & 1 == 0 ? asid : 0, currentGeneration: generation)
+      guard
+        let next = pool.assign(
+          current: i & 1 == 0 ? asid : 0, currentGeneration: generation, currentOwner: 0)
+      else {
+        Issue.record("SVM ASID generation exhausted")
+        return
+      }
       asid = next.asid
       generation = next.generation
       let host = UInt64(round * batch + i) &* 1_000

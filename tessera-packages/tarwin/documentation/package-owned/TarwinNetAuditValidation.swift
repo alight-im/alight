@@ -876,5 +876,7 @@ enum TarwinNetAuditValidation {
         the rest of the pump/worker owner graph and retirement or externalization of
         hosted compatibility adapters.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

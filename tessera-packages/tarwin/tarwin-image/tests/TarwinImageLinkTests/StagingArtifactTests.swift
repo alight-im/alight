@@ -21,6 +21,17 @@ private func stagingKernelImage() throws -> [UInt8] {
   ).bytes
 }
 
+private func stagingX64KernelImage() throws -> [UInt8] {
+  var link = StaticLink(architecture: .x64)
+  link.relocatedSlots = 64
+  return try linkKernelImage(
+    link.bytes(), architecture: .x64,
+    metadata: KernelImageMetadata.baseline(
+      .x64, buildTrain: stagingTrain, tirVersion: stagingTrain,
+      expiryTrain: stagingTrain)!
+  ).bytes
+}
+
 private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
   let configuration =
     "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"A\"}"
@@ -118,6 +129,26 @@ private func decodedStagedBootInfo(_ bytes: [UInt8], at address: UInt64) -> Boot
   return decoder.decoded
 }
 
+private func decodedStagedMemoryMapEntries(_ bytes: [UInt8]) -> [StagedMemoryMapEntry]? {
+  guard bytes.count != 0, bytes.count % 32 == 0 else { return nil }
+  func word(at offset: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for byte in 0..<8 { value |= UInt64(bytes[offset + byte]) << UInt64(byte * 8) }
+    return value
+  }
+  var entries: [StagedMemoryMapEntry] = []
+  for index in 0..<(bytes.count / 32) {
+    let at = index * 32
+    let typeAndAttributes = word(at: at + 16)
+    guard word(at: at + 24) == 0 else { return nil }
+    entries.append(
+      StagedMemoryMapEntry(
+        base: word(at: at), bytes: word(at: at + 8),
+        kind: UInt32(truncatingIfNeeded: typeAndAttributes)))
+  }
+  return entries
+}
+
 private func stagedKernelImageExtent(
   _ image: [UInt8], architecture: KernelImageArchitecture
 ) throws -> UInt64 {
@@ -191,6 +222,59 @@ private func stagedHandoffFixture(
   info.mapAddress = load + 2 * page
   info.mapCount = UInt64(memoryMap.entries.count)
   info.deviceTree = firmwareRoot
+  info.bootSet = load + layout.bootSetOffset
+  info.bootSetSize = page
+  info.entropy0 = 1
+  guard let virtual = kernelImagePosition(architecture, index: 0)
+  else { throw StagedFixtureError.unrepresentable }
+  info.kernelVirtual = virtual
+  info.kernelPhysical = kernelBase
+
+  var block = [UInt8](repeating: 0, count: 4096)
+  for offset in 0..<4096 {
+    block[offset] = bootInfoByte(info, offset: UInt64(offset))
+  }
+  return StagedHandoffFixture(
+    block: block, blockAddress: load + page, memoryMap: memoryMap,
+    mapAddress: load + 2 * page, info: info, layout: layout, load: load,
+    kernelBase: kernelBase, ramEnd: ramEnd)
+}
+
+private func stagedX64UEFIFixture(
+  dedicatedFirmwareStandin: Bool,
+  externalFirmwareTable: StagedFirmwareTableRoot? = nil,
+  externalUEFISystemTable: StagedFirmwareTableRoot? = nil
+) throws -> StagedHandoffFixture {
+  let architecture = KernelImageArchitecture.x64
+  let page = architecture.pageBytes
+  let load: UInt64 = 0x10_0000
+  guard
+    let layout = StagedHandoffLayout(
+      architecture: architecture, pageBytes: page, bootSetBytes: page,
+      eventLogBytes: 0, deviceTreeBytes: 0,
+      dedicatedFirmwareStandin: dedicatedFirmwareStandin)
+  else { throw StagedFixtureError.unrepresentable }
+  let kernelBase = load + layout.bytes
+  let kernelBytes = page
+  let ramEnd = kernelBase + 8 * page
+  guard
+    let memoryMap = StagedHandoffMemoryMap(
+      ramStart: load, ramEnd: ramEnd, load: load, layout: layout,
+      kernelBase: kernelBase, kernelBytes: kernelBytes, pageBytes: page,
+      externalFirmwareTable: externalFirmwareTable,
+      externalUEFISystemTable: externalUEFISystemTable)
+  else { throw StagedFixtureError.unrepresentable }
+
+  let standin = layout.firmwareStandinOffset.map { load + $0 } ?? 0
+  var info = emptyBootInfo()
+  let train = TarwinTrainVersion.current
+  info.year = train.year
+  info.month = train.month
+  info.week = train.week
+  info.mapAddress = load + 2 * page
+  info.mapCount = UInt64(memoryMap.entries.count)
+  info.rsdp = externalFirmwareTable?.base ?? standin
+  info.uefiTable = externalUEFISystemTable?.base ?? (standin == 0 ? 0 : standin + 64)
   info.bootSet = load + layout.bootSetOffset
   info.bootSetSize = page
   info.entropy0 = 1
@@ -589,6 +673,61 @@ private final class StagingBulkCountingBytes: BulkByteSource {
         && fileSize <= ramBytes)
   }
 
+  /// The x64 release-facing command publishes the complete BO-037 firmware
+  /// pair, not only an RSDP. Explicit machine-resident roots are carried into
+  /// the block exactly, their shared backing page is reserved rather than
+  /// usable, and the emitted block and map pass the ownership consumer.
+  @Test func x64StagingCommandPublishesABackedExplicitUEFIPair() throws {
+    let kernel = try stagingX64KernelImage()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-stage-x64-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kernelURL = directory.appendingPathComponent("kernel.timg")
+    let outputURL = directory.appendingPathComponent("memory.image")
+    try Data(kernel).write(to: kernelURL)
+
+    let load: UInt64 = 0x100000
+    _ = try runImageToolSuccessfully("tarwin-image-stage", arguments: [
+      "x64", kernelURL.path, outputURL.path,
+      "--load", "0x100000", "--ram", "0x0:0x4000000",
+      "--seed", String(repeating: "ff", count: 64),
+      "--firmware-table", "0x1000", "--uefi-system-table", "0x1040",
+    ])
+
+    let input = try FileHandle(forReadingFrom: outputURL)
+    defer { try? input.close() }
+    let page = KernelImageArchitecture.x64.pageBytes
+    let blockBytes = try stagedFileBytes(input, at: page, count: 4096)
+    let info = try #require(decodedStagedBootInfo(blockBytes, at: load + page))
+    let mapBytes = try stagedFileBytes(
+      input, at: info.mapAddress - load, count: Int(info.mapCount) * 32)
+    let entries = try #require(decodedStagedMemoryMapEntries(mapBytes))
+    let backingCoversRSDP = entries.contains { entry in
+      entry.kind == 1 && entry.base <= info.rsdp && info.rsdp + 36 <= entry.base + entry.bytes
+    }
+    let backingCoversUEFI = entries.contains { entry in
+      entry.kind == 1 && entry.base <= info.uefiTable
+        && info.uefiTable + 120 <= entry.base + entry.bytes
+    }
+    let backingIsNotUsable = !entries.contains { entry in
+      entry.kind == 0 && entry.base < 0x2000 && 0x1000 < entry.base + entry.bytes
+    }
+    var admitted = false
+    blockBytes.withUnsafeBytes { blockRaw in
+      mapBytes.withUnsafeBytes { mapRaw in
+        if case .success = admitHandoffOwnership(
+          block: blockRaw, at: load + page,
+          map: mapRaw, at: info.mapAddress)
+        { admitted = true }
+      }
+    }
+
+    #expect(
+      info.rsdp == 0x1000 && info.uefiTable == 0x1040
+        && backingCoversRSDP && backingCoversUEFI && backingIsNotUsable && admitted)
+  }
+
   /// Signed staging is the production artifact boundary rather than a debug
   /// convenience: the detached archive proof, the kernel member's own proof,
   /// their common enrolled signer and every non-kernel native-image proof all
@@ -827,6 +966,94 @@ private final class StagingBulkCountingBytes: BulkByteSource {
     #expect(entry?.kind == 1 && admitted)
   }
 
+  /// The x64 compatibility stand-in is not half a UEFI handoff: the RSDP and
+  /// fixed system-table prefixes are disjoint aligned objects in backed
+  /// reserved memory, and the exact serialized handoff admits.
+  @Test func x64CompatibilityStandinPublishesABackedUEFIPair() throws {
+    let fixture = try stagedX64UEFIFixture(dedicatedFirmwareStandin: true)
+    let standin = try #require(fixture.layout.firmwareStandinOffset) + fixture.load
+    let info = fixture.info
+    let backingCoversRSDP = fixture.memoryMap.entries.contains { entry in
+      entry.kind == 1 && entry.base <= info.rsdp && info.rsdp + 36 <= entry.base + entry.bytes
+    }
+    let backingCoversUEFI = fixture.memoryMap.entries.contains { entry in
+      entry.kind == 1 && entry.base <= info.uefiTable
+        && info.uefiTable + 120 <= entry.base + entry.bytes
+    }
+    var admitted = false
+    if case .success = admitStagedHandoffOwnership(
+      block: fixture.block, at: fixture.blockAddress,
+      memoryMap: fixture.memoryMap, at: fixture.mapAddress)
+    { admitted = true }
+
+    #expect(
+      info.rsdp == standin && info.uefiTable == standin + 64
+        && info.rsdp % 16 == 0 && info.uefiTable % 8 == 0
+        && info.rsdp + 36 <= info.uefiTable
+        && backingCoversRSDP && backingCoversUEFI && admitted)
+  }
+
+  /// Machine-resident RSDP and UEFI roots may share one backing page when
+  /// their structural prefixes are disjoint. The memory map merges that page
+  /// into one reserved ownership extent without leaving it usable, and both
+  /// table prefixes still admit through tarboot's ownership proof.
+  @Test func residentUEFIPairSharesMergedBackingAndAdmits() throws {
+    let page = KernelImageArchitecture.x64.pageBytes
+    let load: UInt64 = 0x10_0000
+    let probeLayout = try #require(
+      StagedHandoffLayout(
+        architecture: .x64, pageBytes: page, bootSetBytes: page,
+        eventLogBytes: 0, deviceTreeBytes: 0, dedicatedFirmwareStandin: false))
+    let backingBase = load + probeLayout.bytes + 2 * page
+    let rsdp = try #require(
+      StagedFirmwareTableRoot(base: backingBase, structuralBytes: 36, alignment: 16))
+    let uefi = try #require(
+      StagedFirmwareTableRoot(base: backingBase + 64, structuralBytes: 120, alignment: 8))
+    let fixture = try stagedX64UEFIFixture(
+      dedicatedFirmwareStandin: false,
+      externalFirmwareTable: rsdp, externalUEFISystemTable: uefi)
+    let backingEntries = fixture.memoryMap.entries.filter { entry in
+      entry.kind == 1 && entry.base <= backingBase && backingBase + page <= entry.base + entry.bytes
+    }
+    let usableOverlaps = fixture.memoryMap.entries.contains { entry in
+      entry.kind == 0 && entry.base < backingBase + page && backingBase < entry.base + entry.bytes
+    }
+    var admitted = false
+    if case .success = admitStagedHandoffOwnership(
+      block: fixture.block, at: fixture.blockAddress,
+      memoryMap: fixture.memoryMap, at: fixture.mapAddress)
+    { admitted = true }
+
+    #expect(
+      fixture.info.rsdp == backingBase && fixture.info.uefiTable == backingBase + 64
+        && backingEntries.count == 1 && !usableOverlaps && admitted)
+  }
+
+  /// Shared backing never erases structural ownership: overlapping RSDP and
+  /// UEFI prefixes have no representable staged memory map rather than being
+  /// handed to later validators as ambiguous firmware evidence.
+  @Test func overlappingResidentUEFIPrefixesHaveNoMemoryMap() throws {
+    let page = KernelImageArchitecture.x64.pageBytes
+    let load: UInt64 = 0x10_0000
+    let layout = try #require(
+      StagedHandoffLayout(
+        architecture: .x64, pageBytes: page, bootSetBytes: page,
+        eventLogBytes: 0, deviceTreeBytes: 0, dedicatedFirmwareStandin: false))
+    let kernelBase = load + layout.bytes
+    let base = kernelBase + 2 * page
+    let rsdp = try #require(
+      StagedFirmwareTableRoot(base: base, structuralBytes: 36, alignment: 16))
+    let overlappingUEFI = try #require(
+      StagedFirmwareTableRoot(base: base + 16, structuralBytes: 120, alignment: 8))
+
+    #expect(
+      StagedHandoffMemoryMap(
+        ramStart: load, ramEnd: kernelBase + 8 * page, load: load, layout: layout,
+        kernelBase: kernelBase, kernelBytes: page, pageBytes: page,
+        externalFirmwareTable: rsdp, externalUEFISystemTable: overlappingUEFI)
+        == nil)
+  }
+
   /// The x64 transition map is exact: entered bytes translate to themselves,
   /// while memory outside them has no translation even when a coarse 2 MiB
   /// page would have rounded it in. A fully covered aligned 2 MiB run still
@@ -867,6 +1094,60 @@ private final class StagingBulkCountingBytes: BulkByteSource {
     #expect(translate(kernel.lowerBound) == kernel.lowerBound)
     #expect(translate(kernel.upperBound - 1) == kernel.upperBound - 1)
     #expect(translate(kernel.upperBound) == nil)
+  }
+
+  /// Firmware backing is part of suitable-memory evidence before the uniform
+  /// physical draw: positions whose kernel extent would cross that backing are
+  /// not in the rank space at all, and overlapping backing inputs are unioned
+  /// rather than subtracted twice.
+  @Test func physicalPositionsExcludeFirmwareBackingBeforeTheDraw() throws {
+    let geometry = try #require(
+      KernelImagePlacementGeometry(architecture: .x64, bytes: 3 * 4096, alignment: 4096))
+    let backing: Range<UInt64> = 0x4000..<0x5000
+    let positions = try #require(
+      StagedKernelPhysicalPositionSet(
+        in: 0x1000..<0xA000, geometry: geometry, excluding: [backing]))
+
+    var seen = Set<UInt64>()
+    for rank in 0..<positions.positions {
+      let base = try #require(positions.base(rank: rank))
+      #expect(seen.insert(base).inserted)
+      #expect(base + geometry.bytes <= backing.lowerBound || base >= backing.upperBound)
+      #expect(base % geometry.alignment == 0)
+    }
+    #expect(positions.base(rank: positions.positions) == nil)
+
+    let splitBacking: [Range<UInt64>] = [0x3000..<0x5000, 0x4800..<0x6000]
+    let unionBacking: [Range<UInt64>] = [0x3000..<0x6000]
+    let split = try #require(
+      StagedKernelPhysicalPositionSet(
+        in: 0x1000..<0xA000, geometry: geometry, excluding: splitBacking))
+    let union = try #require(
+      StagedKernelPhysicalPositionSet(
+        in: 0x1000..<0xA000, geometry: geometry, excluding: unionBacking))
+    #expect(split.positions == union.positions)
+    for rank in 0..<union.positions {
+      #expect(split.base(rank: rank) == union.base(rank: rank))
+    }
+  }
+
+  /// The firmware backing normalizer admits independently named roots whose
+  /// rounded pages adjoin or overlap, while refusing overlap of the structural
+  /// prefixes themselves. That normalization is behavior the memory map and
+  /// placement inventory share rather than two ownership rules.
+  @Test func firmwareBackingNormalizationMergesPagesButNotTableBytes() throws {
+    let first = try #require(
+      StagedFirmwareTableRoot(base: 0x1040, structuralBytes: 36, alignment: 16))
+    let adjacentBacking = try #require(
+      StagedFirmwareTableRoot(base: 0x2000, structuralBytes: 120, alignment: 8))
+    let spans = try #require(
+      stagedFirmwareBackingSpans(pageBytes: 4096, roots: [first, adjacentBacking]))
+    let expected: [Range<UInt64>] = [0x1000..<0x3000]
+    #expect(spans == expected)
+
+    let overlappingPrefix = try #require(
+      StagedFirmwareTableRoot(base: 0x1050, structuralBytes: 120, alignment: 8))
+    #expect(stagedFirmwareBackingSpans(pageBytes: 4096, roots: [first, overlappingPrefix]) == nil)
   }
 
   /// Two disjoint extents can each cross a 2 MiB boundary without covering a

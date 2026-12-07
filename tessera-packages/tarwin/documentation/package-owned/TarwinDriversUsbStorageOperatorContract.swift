@@ -219,5 +219,7 @@ enum TarwinDriversUsbStorageOperatorContract {
         Neither is a native DeviceKit launch, physical USB test or power-loss
         durability result.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

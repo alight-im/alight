@@ -87,5 +87,7 @@ enum TarwinDriversMetalGpuOperatorContract {
         Run `swift test` here on macOS 26 or later. The hosted tests do not imply a
         booted Tarwin system, physical scanout evidence, or a latency result.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

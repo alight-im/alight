@@ -51,5 +51,7 @@ enum TarwinDriversTvgpuOperatorContract {
 
         `TvGpuControlClient` is the guest-driver side of that control page (decision GP-078). It speaks exact-width MMIO through the platform mapping, probes version 1 and the mandatory profile bits with no fallback, negotiates a lane only through the atomic commit register, and forms the trusted `TvGpuQueueNegotiation` from the accepted lane epoch plus the device identity DeviceKit authenticated. Image and surface registration use the same atomic path; a `MosaicGrant` is produced only while the live lane epoch still matches the negotiation. Ring bytes, image backing, doorbell mappings and interrupt binding remain platform ownership rather than control-page or shared-memory evidence. `TvGpuControlClientTests` drives the real register-file implementation through the client, including refusal rewrite, surface grant binding, doorbell closure and teardown liveness, and the object is part of `check-embedded.sh`'s allocation-free cross-target check.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

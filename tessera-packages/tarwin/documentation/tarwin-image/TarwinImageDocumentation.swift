@@ -34,7 +34,7 @@ enum TarwinImageDocumentation {
         """#)
 
         DocText(#"""
-        Boot-set composition and signing (`tarwin/image/composition`) — the producer boundary from linked native images to one canonical TIRA archive: streaming file-backed composition, atomic installation, reproducible canonical bytes, the whole-archive artifact identity and the keyless two-step detached TSG1 envelope.
+        Boot-set composition and signing (`tarwin/image/composition`) — the producer boundary from linked native images and a producer-proven canonical boot configuration to one canonical TIRA archive: streaming file-backed composition, atomic installation, reproducible canonical bytes, the whole-archive artifact identity and the keyless two-step detached TSG1 envelope.
         """#)
 
         DocText(#"""
@@ -42,7 +42,19 @@ enum TarwinImageDocumentation {
         """#)
 
         DocText(#"""
+        Native image conversion (`tarwin/image/conversion`) — the producer contract of `tarwin-image-link`: relocation consumption into the RELR table, exact loader-evidence carriage, exports, the kernel-role exceptions, layout, canonical notes and the proofs against both consumers.
+        """#)
+
+        DocText(#"""
         Artifact verification pipeline (`tarwin/image/verification`) — how link, sign, compose, boot-set signing, verification and staging compose, what each command proves, and the limits of unsigned bring-up evidence.
+        """#)
+
+        DocText(#"""
+        Machine and execution admission (`tarwin/image/machine-admission`) — the validation boundaries after authentication: execution admission, the judge-once shared-execution shape, boot-set machine evidence and why every machine fact is independent input rather than artifact or host inference.
+        """#)
+
+        DocText(#"""
+        Measured-boot staging evidence (`tarwin/image/staged-measurement`) — how `tarwin-image-stage` reproduces the measurement, event-log, memory-ownership, entry-state and placement facts a production boot chain establishes, and exactly which claims remain host-side evidence.
         """#)
 
         DocText("Reading the implementation").docHeading(1).tocID("reading-the-implementation")

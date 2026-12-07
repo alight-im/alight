@@ -48,5 +48,7 @@ enum ImageOperatorContract {
         The suites print their benchmarks (startup draws, half-million-slot link).
         Decisions: IM-001 onward in `../docs/decisions.md`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

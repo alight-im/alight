@@ -80,5 +80,7 @@ enum TarwinDriversUsbDfuOperatorContract {
         DocMarkdown(#"""
         `nice -n 10 swift test -j 2 --filter UsbDfuTests`
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

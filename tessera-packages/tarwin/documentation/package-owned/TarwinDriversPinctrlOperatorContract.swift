@@ -81,5 +81,7 @@ enum TarwinDriversPinctrlOperatorContract {
           maps a device's `pinctrl-N` properties onto states: the driver runtime
           does not exist yet.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

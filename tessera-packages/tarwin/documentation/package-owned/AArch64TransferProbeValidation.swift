@@ -35,5 +35,7 @@ enum AArch64TransferProbeValidation {
         before transfer. Needs `EDK2_CODE`, `EDK2_VARS`, qemu-system-aarch64 (or
         `QEMU`), mtools, python3, openssl and the toolchain `uefi/build.sh` uses.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

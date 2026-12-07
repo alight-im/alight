@@ -1,3 +1,4 @@
+import Tarboot
 import TarwinBootOpts
 import Testing
 
@@ -52,5 +53,37 @@ import Testing
     #expect(kernelCommandOptionsAdmissible(requested: splash, allowance: splash | console))
     #expect(!kernelCommandOptionsAdmissible(requested: splash | console, allowance: splash))
     #expect(kernelCommandOptionsAdmissible(requested: 0, allowance: 0))
+  }
+
+  /// BO-095 is implemented once in tarboot for the producing boot chain and
+  /// once here for the consuming kernel because the package graph cannot
+  /// share the definition. The parity proof is behavioral: every assigned
+  /// option word must have the same assignment mask, the same debug-only
+  /// mask and the same release-image admission outcome on both sides.
+  @Test func kernelAndBootLoaderOptionAssignmentsAgree() {
+    #expect(kernelCommandOptionAssignmentMask == bootCommandOptionAssignmentMask)
+    #expect(kernelCommandOptionDebugOnlyMask == bootCommandOptionDebugOnlyMask)
+    let pairs: [(KernelCommandOptionBit, BootCommandOptionBit)] = [
+      (.suppressBootSplash, .suppressBootSplash),
+      (.suppressEarlyConsole, .suppressEarlyConsole),
+      (.keepEarlyConsole, .keepEarlyConsole),
+      (.verboseBootstrapLog, .verboseBootstrapLog),
+      (.extendedStartupChecks, .extendedStartupChecks),
+    ]
+    for (kernel, loader) in pairs {
+      #expect(UInt64(1) << kernel.rawValue == UInt64(1) << loader.rawValue)
+    }
+
+    var word: UInt64 = 0
+    while word <= kernelCommandOptionAssignmentMask {
+      let releaseAdmitted: Bool
+      switch decodeKernelBootOptions(word, debugImage: false) {
+      case .success: releaseAdmitted = true
+      case .failure: releaseAdmitted = false
+      }
+      #expect(
+        releaseAdmitted == validBootCommandOptionSecurityRelation(flags: 0, kernelOptions: word))
+      word += 1
+    }
   }
 }

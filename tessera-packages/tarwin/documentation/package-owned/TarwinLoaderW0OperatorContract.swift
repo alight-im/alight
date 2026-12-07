@@ -192,5 +192,7 @@ enum TarwinLoaderW0OperatorContract {
         Set `W0_TEST_MACHINE` and `W0_TEST_ENTRY_HEX` from the expected build
         manifest for other targets (defaults: `aarch64` and `4010`).
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

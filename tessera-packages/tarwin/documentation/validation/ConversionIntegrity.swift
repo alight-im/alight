@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,774 ordered nonheading content lines, 119 exact first-heading page titles and 351 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 20,162 ordered nonheading content lines, 119 exact first-heading page titles and 356 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -47,7 +47,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
 
         DocText(#"""
-        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete page content of `tessera-packages/tarwin/documentation` end-to-end: 3,537 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree. The render input is the documentation tree's page content: the `verification` directories beside the shards hold executable audit host tooling rather than documentation and are not page input, which the executable audit now enforces by rejecting unannotated swift sources everywhere else in the tree.
+        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete page content of `tessera-packages/tarwin/documentation` end-to-end: 3,545 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree. The render input is the documentation tree's page content: the `verification` directories beside the shards hold executable audit host tooling rather than documentation and are not page input, which the executable audit now enforces by rejecting unannotated swift sources everywhere else in the tree.
         """#)
 
         DocText(#"""
@@ -76,15 +76,23 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
+        The same package builds `convert-tarwin-operator-page`, the Swift conversion tool for one strict source/page pair. Given `--source <markdown-file>` and `--page <dokit-swift-page>` it rewrites that page's converted source body with the line-preserving transformation above, renewing the page title from the source's first heading and failing closed when the source has content before that heading, repeats a level-one heading or carries the raw-string delimiter or source-end-marker shapes the representation cannot hold. The emitted body carries the invisible `tarwin-operator-conversion-source-end` comment after the strict source stream; later conversion runs preserve additive integration material after that boundary, so repairing a source cannot silently discard the central catalogue or another page's integration material. An unmarked page with detectable additive content is refused rather than rewritten destructively. The tool is deliberately one-pair and explicit rather than tree-wide: a source edit, its regenerated page and the moved counts below remain one reviewable conversion request. Its `--benchmark` mode reports elapsed milliseconds with source-line and emitted-byte dimensions for that conversion operation rather than embedding a machine-specific time budget.
+        """#)
+
+        DocText(#"""
         `--benchmark` keeps the audit itself unchanged and additionally prints one machine-readable operation measurement after the complete scan: elapsed milliseconds together with the audited page-unit, markdown-source, strict-pair and carried-line counts. That is the operation-level performance evidence for this host tool at the real tree scale; it deliberately records dimensions rather than a machine-specific pass or fail time budget.
         """#)
 
         DocText(#"""
-        The verifier parses the source-pair map below, reconstructs every markdown source as an ordered stream of typed headings and nonblank content lines, reconstructs every DocKit page in the same event form and requires the complete source stream to be the exact prefix of the page stream. It checks each first heading against the `@DocPage` title, each ledger path against the annotation path, every per-source carried-line and typed-heading count, and the aggregate counts in this page and the central index. Every converted typed heading must carry a `.tocID`, and that identifier must equal the same deterministic Unicode letter-and-number slug derivation DocKit's `DocSlug.make` uses; a missing, manual or drifting anchor is a conversion failure rather than harmless presentation metadata. Once the complete source stream has matched, it rejects visible additive prose or structural nodes positioned before the end of that source stream, because conversion and integration prose may follow the complete conversion but never split it. It also rejects raw `DocMarkdown` lines that continue without an additive typed DocKit heading, because such lines are indistinguishable from stale source content. It also scans the Tarwin tree for markdown documents missing from the central conversion ledger, recognising `.md` and `.markdown` extensions case-insensitively and treating CR, LF and CRLF line endings as line structure rather than payload, then checks the ledger's converted, in-progress and pending state counts and rejects duplicate or unrecognized state entries. Strict source-pair entries must be marked converted; converted sources outside the strict map, currently the multi-page coverage and decision ledgers, must be named by a conversion-integrity page owning their shard-specific contract. Finally it checks that every landed non-decision DocKit page and every decision root or gateway page is catalogued in `TarwinDocumentationIndex.swift`, requires each individual catalogue row to be navigable to the page it names, to keep its typed destination equal to its visible DocKit path and to name exactly the title and DocKit path in that file's `@DocPage` annotation, rejects malformed page annotations, misplaced decision-shard pages and duplicate DocKit page paths across the tree, and compares the root decision-ledger, gateway and additive decision-row shard counts and the rendered page-unit counts recorded in both ledgers with the files present in the documentation tree. It never counts files under a `verification` directory carrying a `Package.swift` host-tool manifest as documentation pages, because those directories hold executable audit tooling rather than documentation content, even when their source text spells the attribute inside strings or comments. A directory named `verification` without that package boundary is itself an audit failure rather than a hiding place for unmanaged sources. The verifier rejects every swift source elsewhere in the documentation tree that carries no `@DocPage` annotation at all: such a file is invisible to the page inventory while still reaching the strict render extraction input, so it is unmanaged drift rather than a page.
+        `--emit-integration` keeps the audit itself unchanged and additionally prints the mechanical catalogue-integration material for the current tree: one ready-to-paste `DocLink` row in exactly the audited spelling for every landed page not yet catalogued in the central index, built from the page's own `@DocPage` title, visible DocKit path and source-file provenance rather than hand-copied, plus a line naming every stale catalogue row whose page file is absent and the correct documented non-decision, decision-root, decision-gateway, decision-row and page-unit counts with the additive decision-shard counts. Integrating a page another documentation lane landed is then a paste of verified rows and a count move in the same request rather than a manual transcription that can drift; a page with a malformed annotation is excluded from emission because it must be repaired before it can be catalogued.
         """#)
 
         DocText(#"""
-        A failure means the conversion or central index is not merely imprecise but out of contract: either source content has been dropped or reordered, a count is stale, a converted heading anchor is missing or no longer the deterministic DocKit slug, a markdown document is untracked, a conversion state or page reference disagrees with the source-pair map, a multi-page conversion has no owning integrity contract, additive raw markdown continues without a typed heading after the source is complete, or another documentation lane has landed a page without integrating it in the central catalogue. Additional DocKit prose after a complete converted source remains allowed when raw markdown additive material is introduced behind a typed heading; additive material before or inside the source stream is not.
+        The verifier parses the source-pair map below, reconstructs every markdown source as an ordered stream of typed headings and nonblank content lines, reconstructs every DocKit page in the same event form and requires the complete source stream to be the exact prefix of the page stream. It checks each first heading against the `@DocPage` title, each ledger path against the annotation path, every per-source carried-line and typed-heading count, and the aggregate counts in this page and the central index. Every converted typed heading must carry a `.tocID`, and that identifier must equal the same deterministic Unicode letter-and-number slug derivation DocKit's `DocSlug.make` uses; a missing, manual or drifting anchor is a conversion failure rather than harmless presentation metadata. Once the complete source stream has matched, it rejects visible additive prose or structural nodes positioned before the end of that source stream, because conversion and integration prose may follow the complete conversion but never split it. Additive material after that stream must be protected by the `tarwin-operator-conversion-source-end` boundary, so mechanical conversion can preserve it. It also rejects raw `DocMarkdown` lines that continue without an additive typed DocKit heading, because such lines are indistinguishable from stale source content. It also scans the Tarwin tree for markdown documents missing from the central conversion ledger, recognising `.md` and `.markdown` extensions case-insensitively and treating CR, LF and CRLF line endings as line structure rather than payload, then checks the ledger's converted, in-progress and pending state counts and rejects duplicate or unrecognized state entries. Strict source-pair entries must be marked converted; converted sources outside the strict map, currently the multi-page coverage and decision ledgers, must be named by a conversion-integrity page owning their shard-specific contract. Finally it checks that every landed non-decision DocKit page and every decision root or gateway page is catalogued in `TarwinDocumentationIndex.swift`, requires each individual catalogue row to be navigable to the page it names, to keep its typed destination equal to its visible DocKit path and to name exactly the title and DocKit path in that file's `@DocPage` annotation, rejects malformed page annotations, misplaced decision-shard pages and duplicate DocKit page paths across the tree, and compares the root decision-ledger, gateway and additive decision-row shard counts and the rendered page-unit counts recorded in both ledgers with the files present in the documentation tree. It never counts files under a `verification` directory carrying a `Package.swift` host-tool manifest as documentation pages, because those directories hold executable audit tooling rather than documentation content, even when their source text spells the attribute inside strings or comments. A directory named `verification` without that package boundary is itself an audit failure rather than a hiding place for unmanaged sources. The verifier rejects every swift source elsewhere in the documentation tree that carries no `@DocPage` annotation at all: such a file is invisible to the page inventory while still reaching the strict render extraction input, so it is unmanaged drift rather than a page.
+        """#)
+
+        DocText(#"""
+        A failure means the conversion or central index is not merely imprecise but out of contract: either source content has been dropped or reordered, a count is stale, a converted heading anchor is missing or no longer the deterministic DocKit slug, a markdown document is untracked, a conversion state or page reference disagrees with the source-pair map, a multi-page conversion has no owning integrity contract, additive raw markdown continues without a typed heading after the source is complete, additive material lacks its mechanical-preservation boundary, or another documentation lane has landed a page without integrating it in the central catalogue. Additional DocKit prose after a complete converted source remains allowed when raw markdown additive material is introduced behind a typed heading; additive material before or inside the source stream is not.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")
@@ -130,7 +138,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — 1021 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
+        `packaging/README.md` — 1207 carried lines, 25 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText(#"""
@@ -142,7 +150,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-update/README.md` — 94 carried lines, page `tarwin/update/operator-contract`, `package-owned/UpdateOperatorContract.swift`.
+        `tarwin-update/README.md` — 107 carried lines, page `tarwin/update/operator-contract`, `package-owned/UpdateOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -154,7 +162,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-panic/README.md` — 582 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
+        `tarwin-panic/README.md` — 605 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -438,11 +446,11 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-gpu/README.md` — 76 carried lines, page `tarwin/gpu/operator-contract`, `package-owned/TarwinGpuOperatorContract.swift`.
+        `tarwin-gpu/README.md` — 77 carried lines, page `tarwin/gpu/operator-contract`, `package-owned/TarwinGpuOperatorContract.swift`.
         """#)
 
         DocText(#"""
-        `tarwin-gpu/kmetal-driver/README.md` — 517 carried lines, 18 typed headings, page `tarwin/gpu/kmetal-driver/operator-contract`, `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.
+        `tarwin-gpu/kmetal-driver/README.md` — 608 carried lines, 20 typed headings, page `tarwin/gpu/kmetal-driver/operator-contract`, `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -474,11 +482,11 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `trfs/README.md` — 174 carried lines, 19 typed headings, page `tarwin/trfs/operator-contract`, `package-owned/TarwinTrfsOperatorContract.swift`.
+        `trfs/README.md` — 176 carried lines, 20 typed headings, page `tarwin/trfs/operator-contract`, `package-owned/TarwinTrfsOperatorContract.swift`.
         """#)
 
         DocText(#"""
-        `trfs/external-reference/README.md` — 100 carried lines, 4 typed headings, page `tarwin/trfs/external-reference/operator-contract`, `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.
+        `trfs/external-reference/README.md` — 117 carried lines, 5 typed headings, page `tarwin/trfs/external-reference/operator-contract`, `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -520,7 +528,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-panic/decisions.md` — 91 carried lines, page `tarwin/panic/package-decision-proposals`, `package-owned/TarwinPanicPackageDecisionProposals.swift`.
+        `tarwin-panic/decisions.md` — 100 carried lines, page `tarwin/panic/package-decision-proposals`, `package-owned/TarwinPanicPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""
@@ -528,11 +536,11 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-probe/decisions.md` — 75 carried lines, page `tarwin/probe/package-decision-proposals`, `package-owned/TarwinProbePackageDecisionProposals.swift`.
+        `tarwin-probe/decisions.md` — 89 carried lines, page `tarwin/probe/package-decision-proposals`, `package-owned/TarwinProbePackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""
-        `tarwin-security/decisions.md` — 47 carried lines, page `tarwin/security/package-decision-proposals`, `package-owned/TarwinSecurityPackageDecisionProposals.swift`.
+        `tarwin-security/decisions.md` — 59 carried lines, page `tarwin/security/package-decision-proposals`, `package-owned/TarwinSecurityPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""
@@ -540,7 +548,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-syscall/decisions.md` — 116 carried lines, page `tarwin/syscall/package-decision-proposals`, `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
+        `tarwin-syscall/decisions.md` — 125 carried lines, page `tarwin/syscall/package-decision-proposals`, `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""
@@ -556,7 +564,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-update/decisions.md` — 97 carried lines, page `tarwin/update/package-decision-proposals`, `package-owned/TarwinUpdatePackageDecisionProposals.swift`.
+        `tarwin-update/decisions.md` — 108 carried lines, page `tarwin/update/package-decision-proposals`, `package-owned/TarwinUpdatePackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""

@@ -805,5 +805,7 @@ enum ValidationGuide {
         evidence language: implemented, integration-tested, booted under QEMU,
         recorded as an implementation boundary, unavailable, or not yet wired.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

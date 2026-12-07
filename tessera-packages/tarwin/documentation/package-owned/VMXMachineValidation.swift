@@ -47,5 +47,7 @@ enum VMXMachineValidation {
         monitor is emulated by the host's KVM; they are not the cost of the run path
         on a physical processor.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

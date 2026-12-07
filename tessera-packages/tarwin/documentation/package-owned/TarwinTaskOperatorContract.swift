@@ -134,5 +134,7 @@ enum TarwinTaskOperatorContract {
         by the guest are transferred, not looked up. The optional spawn exception
         port uses the same exception mask and message format as `HostExceptionPort`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

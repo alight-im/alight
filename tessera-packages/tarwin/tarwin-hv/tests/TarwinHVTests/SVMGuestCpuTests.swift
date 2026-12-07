@@ -14,6 +14,8 @@ private final class Replay {
   var script: [(Replay, UnsafeMutablePointer<UInt64>) -> Void] = []
   /// The event-injection control of every entry.
   var entries: [UInt64] = []
+  /// TLB_CONTROL exactly as VMRUN consumed it.
+  var tlbControls: [UInt8] = []
   var failEntry = false
 
   init() {
@@ -52,6 +54,7 @@ private struct Processor: SVMProcessor {
   mutating func enter(spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState) -> Bool {
     guard !replay.failEntry else { return false }
     replay.entries.append(replay.read(VMCB.eventInjection))
+    replay.tlbControls.append(replay.read(VMCB.tlbControl, as: UInt8.self))
     replay.write(VMCB.eventInjection, UInt64(0))
     replay.tsc += 100
     if replay.script.isEmpty {
@@ -96,7 +99,7 @@ private final class Guest {
   let backingStorage: UnsafeMutablePointer<UInt64>
   let backingMap: X64AvicBackingMap
 
-  init(cpuCount: Int = 1) throws {
+  init(cpuCount: Int = 1, dynamicASID: Bool = false) throws {
     processor = Processor(replay: replay)
     bus = try #require(
       X64ApicBus(
@@ -130,9 +133,11 @@ private final class Guest {
       X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: system, count: 24))
       let configuration = SVMGuestConfiguration(
         index: index, cpuCount: cpuCount, physicalBits: 40,
-        cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18, asid: UInt32(index + 1),
+        cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18,
+        asid: dynamicASID ? 0 : UInt32(index + 1),
         tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
-        avicBacking: base + 0x3000, avicLogical: base + 0x4000, avicPhysical: base + 0x5000)
+        avicBacking: base + 0x3000, avicLogical: base + 0x4000, avicPhysical: base + 0x5000,
+        dynamicASID: dynamicASID)
       var cpu = try #require(
         SVMGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -155,6 +160,14 @@ private final class Guest {
 
   func run(_ cpu: Int = 0, slice: UInt64 = 1_000_000) -> SVMRunOutcome {
     cpus[cpu].run(&processor, bus: &bus, slice: slice, avicBacking: backingMap) {
+      self.effects.append($0)
+    }
+  }
+
+  func run(_ cpu: Int = 0, slice: UInt64 = 1_000_000, asidPool: inout SVMAsidPool) -> SVMRunOutcome {
+    cpus[cpu].run(
+      &processor, bus: &bus, slice: slice, asidPool: &asidPool, avicBacking: backingMap
+    ) {
       self.effects.append($0)
     }
   }
@@ -605,4 +618,55 @@ private final class Guest {
   #expect(system[cs] & 0xffff == 0xf000)
   #expect(system[cs + 1] == 0xffff_0000)
   #expect(system[0] == 0x6000_0010)
+}
+
+@Test func svmDynamicAsidMachineRefusesTheNoPoolEntryPath() throws {
+  let guest = try Guest(dynamicASID: true)
+  guard case .failed = guest.run() else {
+    Issue.record("a dynamic-ASID machine entered without its per-CPU allocator")
+    return
+  }
+  #expect(guest.replay.entries.isEmpty && guest.cpus[0].failed)
+}
+
+@Test func svmDynamicAsidRunLeasesStableOwnedIdentifiersAcrossMigration() throws {
+  let guest = try Guest(dynamicASID: true)
+  var firstPool = try #require(SVMAsidPool(count: 4, owner: 0))
+  guard case .preempted = guest.run(asidPool: &firstPool) else {
+    Issue.record("the first dynamic-ASID run did not enter")
+    return
+  }
+  let firstAsid = guest.cpus[0].asidIdentifier
+  #expect(firstAsid != 0 && guest.cpus[0].asidOwner == 0)
+  #expect(guest.replay.read(VMCB.asid, as: UInt32.self) == firstAsid)
+  #expect(guest.replay.tlbControls == [0])
+
+  _ = guest.run(asidPool: &firstPool)
+  #expect(guest.cpus[0].asidIdentifier == firstAsid)
+  #expect(guest.cpus[0].asidGeneration == firstPool.generation)
+
+  var foreignPool = try #require(SVMAsidPool(count: 4, owner: 1))
+  _ = guest.run(asidPool: &foreignPool)
+  #expect(guest.cpus[0].asidOwner == 1)
+  _ = guest.run(asidPool: &firstPool)
+  #expect(guest.cpus[0].asidOwner == 0)
+  #expect(!guest.cpus[0].failed)
+}
+
+@Test func svmDynamicAsidWrapFlushIsConsumedByTheFirstVMRUNOnly() throws {
+  let guest = try Guest(dynamicASID: true)
+  var pool = try #require(SVMAsidPool(count: 2, owner: 0))
+  guard pool.assign(current: 0, currentGeneration: 0, currentOwner: 0) != nil else {
+    Issue.record("the priming ASID allocation failed")
+    return
+  }
+  guard case .preempted = guest.run(asidPool: &pool) else {
+    Issue.record("the generation-wrap ASID run did not enter")
+    return
+  }
+  #expect(guest.cpus[0].asidGeneration == 2)
+  #expect(guest.replay.tlbControls == [1])
+  guest.replay.script.append { replay, _ in replay.stop(SVMExitCode.intr) }
+  _ = guest.run(asidPool: &pool)
+  #expect(guest.replay.tlbControls.last == 0)
 }

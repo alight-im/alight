@@ -110,5 +110,7 @@ enum TarwinDriversUsbBluetoothOperatorContract {
         - The Bluetooth service itself (the host stack, pairing storage, profiles)
           is no driver and is not in this package.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

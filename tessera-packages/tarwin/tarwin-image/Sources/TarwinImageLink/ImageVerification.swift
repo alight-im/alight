@@ -73,6 +73,15 @@ public struct ImageVerification: Equatable, Sendable {
   /// program header the artifact carries.
   public var segmentCensus: ImageSegmentCensus
   public var hasLoaderRecords: Bool
+  /// Number of validated `.tirinit` initializer records. Zero means either
+  /// the section is absent or it is a valid empty-by-absence initializer plan;
+  /// a present malformed table makes the artifact fail verification instead.
+  public var initializerCount: Int
+  /// Number of validated `.tirtrap` entries. Zero means the image has no
+  /// trap-site table; a present malformed table or one naming bytes other
+  /// than the architecture's exact trap instruction makes the artifact fail
+  /// verification instead of deferring discovery to process registration.
+  public var trapEntryCount: Int
   /// Note 1, the 32 bytes of the BLAKE3 build identifier. For a signed image
   /// these bytes are inside what the signature covers; for both forms the
   /// consumer inspections recompute the identifier over the file before any
@@ -377,6 +386,10 @@ func inspectImageArtifact(
     // reporting a structurally ambiguous template as a verified image.
     guard validImageTLSHeaders(raw) else { return .failure(.notAnImage) }
     if role == .kernel, kernelProfileFormatViolation(raw) { return .failure(.notAnImage) }
+    guard validNativeUnwindStructure(raw, architecture: architecture),
+      let initializerCount = verifiedNativeInitializerCount(raw, architecture: architecture),
+      let trapEntryCount = verifiedNativeTrapEntryCount(raw, architecture: architecture)
+    else { return .failure(.notAnImage) }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
       let train = notes.train, let target = notes.target, let profile = notes.profile,
       train.count == 9, profile.count == 2
@@ -468,6 +481,7 @@ func inspectImageArtifact(
         verification: ImageVerification(
           signed: signed, entry: entry, loadSegments: segments,
           segmentCensus: census, hasLoaderRecords: hasLoaderRecords,
+          initializerCount: initializerCount, trapEntryCount: trapEntryCount,
           buildID: Array(raw[buildID]),
           entitlementBytes: entitlementArray,
           entitlementCount: entitlementNameCount(entitlementArray),

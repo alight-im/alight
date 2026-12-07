@@ -1,5 +1,135 @@
 import TarwinImage
 
+/// A compact semantically valid unwind pair for link fixtures: version-1
+/// augmented CIEs, backward-linked FDEs covering one executable range, a
+/// terminator and a sorted search table. `frameAddress` is the image RVA at
+/// which the frame section is linked; it is part of every absolute pointer
+/// the authenticated bytes carry. The fixed-width encodings mean the length
+/// of the result does not depend on that address, so callers may first build
+/// a measurement pair and then rebuild it at the layout they choose.
+func linkTestUnwindPair(
+  fdeCount: Int = 1, frameAddress: UInt64, executableStart: UInt64
+) -> (frame: [UInt8], header: [UInt8]) {
+  func append32(_ value: UInt32, to bytes: inout [UInt8]) {
+    for index in 0..<4 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  func append64(_ value: UInt64, to bytes: inout [UInt8]) {
+    for index in 0..<8 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  var frame: [UInt8] = []
+  var fdeStarts: [Int] = []
+  for _ in 0..<fdeCount {
+    let cieStart = frame.count
+    // Length 14: CIE identifier, version, augmentation string zRB\0,
+    // code/data alignments, return register, one augmentation-data byte and
+    // no initial CFI. The R augmentation names absptr64; B is the aarch64
+    // signed-frame marker the architecture requires and is skipped by the
+    // other architectures after R has been read.
+    append32(14, to: &frame)
+    append32(0, to: &frame)
+    frame += [1, 0x7a, 0x52, 0x42, 0, 1, 0x78, 0, 1, 0]
+    let fdeStart = frame.count
+    fdeStarts.append(fdeStart)
+    // Length 21: identifier, absolute initial location, absolute sixteen-byte
+    // range and the empty augmentation-data length. The empty CFI stream is a
+    // valid complete instruction sequence.
+    append32(21, to: &frame)
+    append32(UInt32(fdeStart + 4 - cieStart), to: &frame)
+    append64(executableStart, to: &frame)
+    append64(16, to: &frame)
+    frame.append(0)
+  }
+  append32(0, to: &frame)
+
+  // version 1, eh-frame pointer absptr64, count udata4, table udata4. Rows
+  // are non-decreasing because all fixture entries describe the same small
+  // executable range; their FDE targets still exercise exact lookup of each
+  // distinct frame record.
+  var header: [UInt8] = [1, 0, 3, 3]
+  append64(frameAddress, to: &header)
+  append32(UInt32(fdeCount), to: &header)
+  for fdeStart in fdeStarts {
+    append32(UInt32(executableStart), to: &header)
+    append32(UInt32(frameAddress + UInt64(fdeStart)), to: &header)
+  }
+  return (frame, header)
+}
+
+/// A one-entry unwind pair whose CIE carries the L augmentation and whose
+/// FDE augmentation data is one absolute pointer into `.tirlsda`. The table
+/// bytes are otherwise the same fixed-width executable-range fixture as
+/// `linkTestUnwindPair`, so their length is independent of the image addresses
+/// they carry.
+func linkTestLSDAUnwindPair(
+  frameAddress: UInt64, executableStart: UInt64, lsdaTarget: UInt64
+) -> (frame: [UInt8], header: [UInt8]) {
+  func append32(_ value: UInt32, to bytes: inout [UInt8]) {
+    for index in 0..<4 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  func append64(_ value: UInt64, to bytes: inout [UInt8]) {
+    for index in 0..<8 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  var frame: [UInt8] = []
+  append32(16, to: &frame)
+  append32(0, to: &frame)
+  frame += [1, 0x7a, 0x52, 0x4c, 0x42, 0, 1, 0x78, 0, 2, 0, 0]
+  let fdeStart = frame.count
+  append32(29, to: &frame)
+  append32(UInt32(fdeStart + 4), to: &frame)
+  append64(executableStart, to: &frame)
+  append64(16, to: &frame)
+  frame.append(8)
+  append64(lsdaTarget, to: &frame)
+  append32(0, to: &frame)
+
+  var header: [UInt8] = [1, 0, 3, 3]
+  append64(frameAddress, to: &header)
+  append32(1, to: &header)
+  append32(UInt32(executableStart), to: &header)
+  append32(UInt32(frameAddress + UInt64(fdeStart)), to: &header)
+  return (frame, header)
+}
+
+/// The smallest well-formed LSDA table: format v1, no landing pads, actions
+/// or types. It exercises the reference and section-ownership path without
+/// hiding the proof behind irrelevant table entries.
+func linkTestEmptyLSDA() -> [UInt8] {
+  [1, 0, 0, 0, 0, 0, 0]
+}
+
+/// A one-entry unwind pair whose CIE carries a P augmentation containing one
+/// absolute executable personality-routine target. It shares the fixed-width
+/// FDE shape of the ordinary fixture.
+func linkTestPersonalityUnwindPair(
+  frameAddress: UInt64, executableStart: UInt64, personalityTarget: UInt64
+) -> (frame: [UInt8], header: [UInt8]) {
+  func append32(_ value: UInt32, to bytes: inout [UInt8]) {
+    for index in 0..<4 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  func append64(_ value: UInt64, to bytes: inout [UInt8]) {
+    for index in 0..<8 { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+  var frame: [UInt8] = []
+  append32(24, to: &frame)
+  append32(0, to: &frame)
+  frame += [1, 0x7a, 0x52, 0x50, 0x42, 0, 1, 0x78, 0, 10, 0, 0]
+  append64(personalityTarget, to: &frame)
+  let fdeStart = frame.count
+  append32(21, to: &frame)
+  append32(UInt32(fdeStart + 4), to: &frame)
+  append64(executableStart, to: &frame)
+  append64(16, to: &frame)
+  frame.append(0)
+  append32(0, to: &frame)
+
+  var header: [UInt8] = [1, 0, 3, 3]
+  append64(frameAddress, to: &header)
+  append32(1, to: &header)
+  append32(UInt32(executableStart), to: &header)
+  append32(UInt32(frameAddress + UInt64(fdeStart)), to: &header)
+  return (frame, header)
+}
+
 /// A minimal static position-independent link, shaped like the linker's
 /// output for the kernel: code, read-only data, relocated read-only data,
 /// writable data, zero-fill, then the dynamic-loader apparatus.
@@ -45,6 +175,16 @@ struct StaticLink {
   /// Where `extraSection` goes; after the dynamic-loader apparatus unless a
   /// test needs it inside a real protection class.
   var extraSectionAddress: UInt64? = nil
+  struct AllocatedSection {
+    var name: String
+    var type: UInt32
+    var flags: UInt64
+    var address: UInt64
+    var content: [UInt8]
+  }
+  /// Additional allocated sections for fixtures that need a multi-section
+  /// protection-class inventory, such as the paired unwind tables.
+  var additionalAllocatedSections: [AllocatedSection] = []
   var entryOffset: UInt64 = 16
   var codeFlags: UInt64 = 6
 
@@ -58,7 +198,26 @@ struct StaticLink {
   }
   var codeAt: UInt64 { page }
   var readOnlyAt: UInt64 { 2 * page }
-  var relocatedAt: UInt64 { 3 * page }
+  private var readOnlyContentEnd: UInt64 {
+    func readOnlyEnd(address: UInt64?, count: Int, flags: UInt64, into end: inout UInt64) {
+      guard flags & 0x7 == 2, let address else { return }
+      end = max(end, address + UInt64(count))
+    }
+    var end = readOnlyAt + UInt64(readOnlyBytes)
+    if let extraSection {
+      readOnlyEnd(
+        address: extraSectionAddress, count: extraSectionContent?.count ?? 4,
+        flags: extraSection.flags, into: &end)
+    }
+    for section in additionalAllocatedSections {
+      readOnlyEnd(
+        address: section.address, count: section.content.count, flags: section.flags, into: &end)
+    }
+    return end
+  }
+  var relocatedAt: UInt64 {
+    (readOnlyContentEnd + page - 1) / page * page
+  }
   var tirImportAt: UInt64 { relocatedAt + UInt64(relocatedSlots * 8) }
   var tirFeatureAt: UInt64 { tirImportAt + UInt64(tirImportContent?.count ?? 0) }
   var dataAt: UInt64 { (relocatedAt + UInt64(relocatedSlots * 8) + 2 * page - 1) / page * page }
@@ -154,6 +313,11 @@ struct StaticLink {
         extraSection.name, type: extraSectionType, flags: extraSection.flags,
         address: extraSectionAddress ?? dynamicAt + 4 * page,
         content: extraSectionContent ?? [1, 2, 3, 4])
+    }
+    for section in additionalAllocatedSections {
+      add(
+        section.name, type: section.type, flags: section.flags, address: section.address,
+        content: section.content)
     }
     for metadata in metadataSections {
       add(metadata.name, type: 1, flags: 0, address: 0, content: metadata.content, alignment: 1)

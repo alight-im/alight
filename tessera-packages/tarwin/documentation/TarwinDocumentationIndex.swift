@@ -58,6 +58,8 @@ enum TarwinDocumentationIndex {
         actually moved.
         """#)
 
+        // tarwin-operator-conversion-source-end
+
         DocText(#"""
         Conversion note: the source index above is contiguous and exactly as written. In this DocKit tree the linked end-to-end boot validation and release-packaging contracts are additionally represented by the full-fidelity pages listed below; `boundaries.tsv` remains generated harness data rather than documentation content.
         """#)
@@ -69,7 +71,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 384 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 3 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 392 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 3 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -544,6 +546,8 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Hosted serial-console validation (`tarwin/arch-hosted/serial-console`) — `tarwin-arch-hosted/HostedBootConsoleValidation.swift`.", destination: "doc:tarwin/arch-hosted/serial-console")
 
+        DocLink(title: "Hosted framebuffer-console validation (`tarwin/arch-hosted/framebuffer-console`) — `tarwin-arch-hosted/HostedFramebufferConsoleValidation.swift`.", destination: "doc:tarwin/arch-hosted/framebuffer-console")
+
         DocLink(title: "Hosted runtime-services validation (`tarwin/arch-hosted/runtime-services`) — `tarwin-arch-hosted/HostedRuntimeServicesValidation.swift`.", destination: "doc:tarwin/arch-hosted/runtime-services")
 
         DocLink(title: "Hosted panic validation (`tarwin/arch-hosted/panic`) — `tarwin-arch-hosted/HostedPanicValidation.swift`.", destination: "doc:tarwin/arch-hosted/panic")
@@ -586,9 +590,19 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "x64 I/O permissions (`tarwin/arch-x64/io-permissions`) — `tarwin-arch-x64/X64IOPermissionsGuide.swift`.", destination: "doc:tarwin/arch-x64/io-permissions")
 
+        DocLink(title: "x64 device interrupt vectors (`tarwin/arch-x64/device-interrupt-vectors`) — `tarwin-arch-x64/X64DeviceInterruptVectorGuide.swift`.", destination: "doc:tarwin/arch-x64/device-interrupt-vectors")
+
         DocLink(title: "x64 nested virtualization evidence (`tarwin/arch-x64/nested-virtualization`) — `tarwin-arch-x64/X64NestedVirtualizationGuide.swift`.", destination: "doc:tarwin/arch-x64/nested-virtualization")
 
         DocLink(title: "x64 VT-d device isolation (`tarwin/arch-x64/vtd-isolation`) — `tarwin-arch-x64/X64VtdIsolationGuide.swift`.", destination: "doc:tarwin/arch-x64/vtd-isolation")
+
+        DocLink(title: "x64 AMD-Vi device isolation (`tarwin/arch-x64/amdvi-isolation`) — `tarwin-arch-x64/X64AmdViIsolationGuide.swift`.", destination: "doc:tarwin/arch-x64/amdvi-isolation")
+
+        DocLink(title: "x64 processor feature evidence (`tarwin/arch-x64/processor-feature-evidence`) — `tarwin-arch-x64/X64ProcessorFeatureEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-feature-evidence")
+
+        DocLink(title: "x64 processor address-width evidence (`tarwin/arch-x64/processor-widths`) — `tarwin-arch-x64/X64ProcessorWidthEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-widths")
+
+        DocLink(title: "x64 trap frames and user resume (`tarwin/arch-x64/trap-frames`) — `tarwin-arch-x64/X64TrapFrameGuide.swift`.", destination: "doc:tarwin/arch-x64/trap-frames")
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
@@ -619,6 +633,10 @@ enum TarwinDocumentationIndex {
         DocLink(title: "GPU memory charging and apertures (`tarwin/gpu/memory`) — `tarwin-gpu/MemoryChargingAndApertures.swift`.", destination: "doc:tarwin/gpu/memory")
 
         DocLink(title: "GPU submission and queues (`tarwin/gpu/queues`) — `tarwin-gpu/QueuesAndSubmission.swift`.", destination: "doc:tarwin/gpu/queues")
+
+        DocLink(title: "GPU kernel composition (`tarwin/gpu/kernel-composition`) — `tarwin-gpu/KernelComposition.swift`.", destination: "doc:tarwin/gpu/kernel-composition")
+
+        DocLink(title: "GPU observability and debugging (`tarwin/gpu/observability`) — `tarwin-gpu/ObservabilityAndDebugging.swift`.", destination: "doc:tarwin/gpu/observability")
 
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
 
@@ -1035,7 +1053,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,774 ordered nonheading content lines, 119 exact first-heading page titles and 351 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,537 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 20,162 ordered nonheading content lines, 119 exact first-heading page titles and 356 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,545 page units with zero diagnostics.
         """#)
 
         DocText(#"""
@@ -1047,7 +1065,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        The audit contract is executable through the Swift host tool in `validation/verification`. `verify-tarwin-documentation-index` rechecks every source/page event stream, requires every converted typed heading to carry the deterministic DocKit slug as its stable `.tocID`, rejects additive prose or structural nodes interleaved before a complete converted source stream and rechecks the per-source and aggregate counts above, the completeness and state machine of this markdown inventory, the exact title, visible DocKit path, typed navigation destination and source-file provenance named by every individual non-decision, decision-root or decision-gateway catalogue row, malformed page annotations, misplaced decision-shard pages, duplicate DocKit page paths, unannotated swift sources outside the `verification` host-tool packages and the root, gateway and additive decision-shard counts, while never counting host-tool files under `verification` directories carrying a `Package.swift` manifest as documentation pages and rejecting a stray `verification` directory without that package boundary. Its `--benchmark` mode reports the complete audit's elapsed time together with page-unit, markdown-source, strict-pair and carried-line dimensions, giving the validation operation measurable scale evidence without embedding a machine-specific time budget. A converted source outside the strict source-pair map must be named by a conversion-integrity page owning its shard-specific contract. A documentation lane that lands or renames a page without updating this catalogue, or that edits a markdown source without moving its conversion and counts in the same request, fails that audit rather than relying on later manual reconciliation.
+        The audit contract is executable through the Swift host tool in `validation/verification`. `verify-tarwin-documentation-index` rechecks every source/page event stream, requires every converted typed heading to carry the deterministic DocKit slug as its stable `.tocID`, rejects additive prose or structural nodes interleaved before a complete converted source stream, requires the `tarwin-operator-conversion-source-end` boundary whenever additive material follows that stream and rechecks the per-source and aggregate counts above, the completeness and state machine of this markdown inventory, the exact title, visible DocKit path, typed navigation destination and source-file provenance named by every individual non-decision, decision-root or decision-gateway catalogue row, malformed page annotations, misplaced decision-shard pages, duplicate DocKit page paths, unannotated swift sources outside the `verification` host-tool packages and the root, gateway and additive decision-shard counts, while never counting host-tool files under `verification` directories carrying a `Package.swift` manifest as documentation pages and rejecting a stray `verification` directory without that package boundary. Its `--benchmark` mode reports the complete audit's elapsed time together with page-unit, markdown-source, strict-pair and carried-line dimensions, giving the validation operation measurable scale evidence without embedding a machine-specific time budget. Its `--emit-integration` mode prints the mechanical catalogue-integration material for the current tree: one ready-to-paste `DocLink` row in exactly the audited spelling for every landed but uncatalogued page, built from the page's own annotation rather than hand-copied, a line naming every stale catalogue row whose page file is absent and the correct documented catalogue and render counts, so integrating another lane's newly landed pages is a paste of verified rows and a count move in the same request rather than manual transcription. The same Swift package builds `convert-tarwin-operator-page`, an explicit one-pair emitter that rewrites an existing strict conversion page from its markdown source with the audited line-preserving transformation and fails closed on unrepresentable structure. The emitter writes an invisible `tarwin-operator-conversion-source-end` boundary after the strict source stream, preserves additive integration material after that boundary on later conversions and refuses unmarked additive content rather than discarding it, so source drift repair is mechanical rather than a manual copy exercise; its `--benchmark` mode records the conversion operation's elapsed time with source-line and emitted-byte dimensions. A converted source outside the strict source-pair map must be named by a conversion-integrity page owning its shard-specific contract. A documentation lane that lands or renames a page without updating this catalogue, or that edits a markdown source without moving its conversion and counts in the same request, fails that audit rather than relying on later manual reconciliation.
         """#)
 
         DocText(#"""

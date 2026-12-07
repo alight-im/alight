@@ -75,21 +75,59 @@ private func withVMCB<R>(_ body: (UnsafeMutableRawPointer) throws -> R) rethrows
 }
 
 @Test func asidPoolNeverReusesAnAsidWithoutAFlush() throws {
-  var pool = try #require(SVMAsidPool(count: 4))
-  #expect(SVMAsidPool(count: 1) == nil)
-  let a = pool.assign(current: 0, currentGeneration: 0)
-  let b = pool.assign(current: 0, currentGeneration: 0)
-  let c = pool.assign(current: 0, currentGeneration: 0)
-  #expect([a.asid, b.asid, c.asid] == [1, 2, 3])
-  #expect(a.tlbControl == 0 && c.tlbControl == 0)
-  // A vCPU still in the current generation keeps its ASID without a flush.
-  #expect(pool.assign(current: b.asid, currentGeneration: b.generation) == b)
+  var pool = try #require(SVMAsidPool(count: 4, owner: 0))
+  #expect(SVMAsidPool(count: 1, owner: 0) == nil)
+  guard
+    let first = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0),
+    let second = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0)
+  else {
+    Issue.record("the fresh ASID pool could not lease")
+    return
+  }
+  #expect(first.asid != 0 && second.asid != 0 && first.asid != second.asid)
+  #expect(first.tlbControl == 0 && second.tlbControl == 0)
+  // A vCPU still in the current generation on this CPU keeps its ASID
+  // without a flush; the same numeric lease from another CPU's pool does not.
+  let retained = pool.assign(
+    current: second.asid, currentGeneration: second.generation, currentOwner: 0)
+  #expect(retained == second)
+  guard
+    let migrated = pool.assign(
+      current: second.asid, currentGeneration: second.generation, currentOwner: 1)
+  else {
+    Issue.record("a foreign-owner lease was not replaced")
+    return
+  }
+  #expect(migrated.owner == 0 && migrated.asid != second.asid)
+
+  var wrapping = try #require(SVMAsidPool(count: 4, owner: 0))
+  var held: SVMAsidPool.Assignment?
+  for _ in 0..<3 {
+    guard let lease = wrapping.assign(current: 0, currentGeneration: 0, currentOwner: 0)
+    else {
+      Issue.record("the wrapping ASID pool exhausted unexpectedly")
+      return
+    }
+    held = lease
+  }
+  let old = try #require(held)
+  let generation = wrapping.generation
   // The pool wraps: a new generation, and the first entry flushes everything.
-  let d = pool.assign(current: 0, currentGeneration: 0)
-  #expect(d.asid == 1 && d.generation == a.generation + 1 && d.tlbControl == 1)
-  // The older holder of ASID 2 must not keep it across the wrap.
-  let e = pool.assign(current: b.asid, currentGeneration: b.generation)
-  #expect(e.generation == d.generation && e.asid != d.asid)
+  guard let wrapped = wrapping.assign(current: 0, currentGeneration: 0, currentOwner: 0)
+  else {
+    Issue.record("the wrapping ASID pool exhausted at wrap")
+    return
+  }
+  #expect(wrapped.generation == generation + 1 && wrapped.tlbControl == 1)
+  // An older-generation holder of the same number must not keep it.
+  guard
+    let renewed = wrapping.assign(
+      current: old.asid, currentGeneration: old.generation, currentOwner: old.owner)
+  else {
+    Issue.record("an old-generation ASID could not be renewed")
+    return
+  }
+  #expect(renewed.generation == wrapped.generation && renewed.asid != wrapped.asid)
 }
 
 @Test func tscScalingMatchesFrequencyRatioInBothEncodings() throws {

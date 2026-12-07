@@ -374,5 +374,7 @@ enum TarwinDriversUsbOperatorContract {
         did that the specification does not allow. These tests need no QEMU and
         no host controller driver.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

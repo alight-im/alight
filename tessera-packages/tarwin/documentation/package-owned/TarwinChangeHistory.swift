@@ -13,7 +13,6 @@ enum TarwinChangeHistory {
         DocText("26.11.1").docHeading(1).tocID("26-11-1")
 
         DocMarkdown(#"""
-
         Initial development train; not certified. See [coverage](docs/coverage.md).
 
         **Additions:** Platform handoff, memory, object, scheduling, IPC, loader, device and virtualization packages; user-space VMM device logic; bounded probe analysis; trace export and panic records; physical-reference acceptance controller.
@@ -677,5 +676,7 @@ enum TarwinChangeHistory {
 
         **The user-trap probe passes end to end on all three architectures (section 10.1, decision EX-196):** the probe's unassigned-number check now expects exactly what decision EX-196 records — a train-unassigned call number is `InvalidArgument` because the number itself is outside the train ABI, while an assigned number with no provider in the composition is `Unsupported`. The probe had expected `Unsupported` for both, contradicting the decision it runs under; with the expectation corrected the probe passes every check on x64, aarch64 and rv64, including the final step in which the process issues a system-call instruction from outside LibTessera's recorded range and is ended with `TARWIN-S0001`. This is the first end-to-end target evidence for the per-process system-call range of decisions EX-199 and EX-200: the trap entry reads the range from the trapping process on every one of the probe's calls, and the termination step proves the check refuses what the range excludes.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

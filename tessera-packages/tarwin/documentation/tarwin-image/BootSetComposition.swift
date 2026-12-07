@@ -28,6 +28,20 @@ enum BootSetCompositionGuide {
         Configuration coherence is part of the same boundary. Keeping the early console and verbose bootstrap detail are admissible only when the same signed configuration makes the image a debug image, because output options that expose kernel internals must not survive on a release boot. Composition uses the train's release-signer allowance for this unsigned archive; verification with a detached signature uses the enrolled signer class the proof returns, exactly as tarboot does.
         """#)
 
+        DocText("Boot-configuration production").docHeading(1).tocID("boot-configuration-production")
+
+        DocText(#"""
+        The `boot.json` member is measured boot authority, not a hand-written convenience file. `produceBootConfiguration` is the producer-side authority for its canonical bytes: the caller supplies the slot, exact flag spellings, requested kernel-option mask, anti-rollback security version and the signer class whose detached archive signature will authenticate the boot set, or explicitly names the unsigned bring-up case. The producer validates the closed flag spelling, duplicates and policy-bit collisions, signer authorization, train-assigned option bits, the signer's option allowance (zero when no signature exists), the debug-image/security relation and the canonical integer and member-size bounds before emitting anything.
+        """#)
+
+        DocText(#"""
+        Emission is then closed through the consumer. The exact candidate bytes are reparsed with tarboot's production parser under the same signer policy and must mean bit-for-bit the configuration the caller requested; otherwise the API returns a rejection and no bytes. `tarwin-image-bootconfig` is the narrow command-line form of that library boundary and holds no key. This keeps the configurator, archive packer and boot-time consumer on one contract: a spelling no conforming tarboot can admit never becomes a measured artifact merely because it was syntactically convenient to write.
+        """#)
+
+        DocText(#"""
+        Composition itself still cannot prove protected boot admission. Slot selection and the monotonic security-version floor live in TPM or secure-element state, never in archive bytes. Verification therefore treats that as a separate optional evidence closure: the caller supplies tarboot's protected selection and current floor, verification composes tarboot's exact `admitBootConfiguration` outcome, and rollback, slot mismatch or uncertain persistence refuse the archive before member evidence is reported as boot evidence. This separation keeps composition reproducible while preventing an otherwise valid archive from silently claiming a slot or anti-rollback state it cannot know.
+        """#)
+
         DocText("Streaming composition").docHeading(1).tocID("streaming-composition")
 
         DocText(#"""
@@ -69,7 +83,7 @@ enum BootSetCompositionGuide {
         DocText("Composition in the pipeline").docHeading(1).tocID("composition-in-the-pipeline")
 
         DocText(#"""
-        The release pipeline orders the boundaries so each consumes only proven evidence: `tarwin-image-link` produces unsigned native images of each role, `tarwin-image-sign` prepares and attaches their embedded proofs, `tarwin-image-compose` forms the archive, `tarwin-image-bootsign` prepares and attaches the detached envelope, and `tarwin-image-verify` independently proves the finished artifact against caller-supplied roots, revocations and trusted time. Repeated composition and envelope attachment of the same inputs are byte-identical, and every refusal exits nonzero with its cause on standard error so automation never scrapes prose.
+        The release pipeline orders the boundaries so each consumes only proven evidence: `tarwin-image-link` produces unsigned native images of each role, `tarwin-image-sign` prepares and attaches their embedded proofs, `tarwin-image-bootconfig` produces the canonical configuration under the intended signer policy, `tarwin-image-compose` forms the archive, `tarwin-image-bootsign` prepares and attaches the detached envelope, and `tarwin-image-verify` independently proves the finished artifact against caller-supplied roots, revocations and trusted time. Repeated composition and envelope attachment of the same inputs are byte-identical, and every refusal exits nonzero with its cause on standard error so automation never scrapes prose.
         """#)
 
         DocText(#"""

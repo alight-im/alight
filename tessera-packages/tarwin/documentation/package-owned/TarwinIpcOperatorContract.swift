@@ -822,5 +822,7 @@ enum TarwinIpcOperatorContract {
         kernel bytes; `MemoryPortRings` is what a kernel's machine forwards the two
         functions to. See `ring-memory/README.md`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -129,5 +129,7 @@ enum TarwinDriversAcpiEcOperatorContract {
           process to map the ECDT registers and finish `ECBootController` before
           driver startup; no driver runtime performs that handoff yet.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -81,5 +81,7 @@ enum TarwinDriversI2cHidOperatorContract {
         optional GET_IDLE, SET_IDLE, GET_PROTOCOL and SET_PROTOCOL requests, which
         the driver does not need.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

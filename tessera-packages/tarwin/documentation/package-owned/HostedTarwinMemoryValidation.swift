@@ -60,5 +60,7 @@ enum HostedTarwinMemoryValidation {
         for the memory tests and `swift test --package-path Integration` for the
         live Tarwind/H2 file-pager integration.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

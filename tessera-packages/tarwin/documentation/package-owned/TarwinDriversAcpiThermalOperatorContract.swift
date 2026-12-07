@@ -96,5 +96,7 @@ enum TarwinDriversAcpiThermalOperatorContract {
 
             nice -n 10 swift test -j 2 --filter ACPIThermalDevicesTests
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

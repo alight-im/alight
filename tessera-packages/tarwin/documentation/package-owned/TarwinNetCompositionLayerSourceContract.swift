@@ -11,17 +11,14 @@ import DocKit
 enum TarwinNetCompositionLayerSourceContract {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         Lane ownership granted seq 442. This document fixes the object model before
         code; each section names the mechanism modules it composes. Spec sources:
         Tarwin.md §21.2/§21.4/§21.5, DeviceKit.md §11.2, LibTessera.md §15.
-
         """#)
 
         DocText("1. Interface object model").docHeading(1).tocID("1-interface-object-model")
 
         DocMarkdown(#"""
-
         `NetInterface` — kernel object per registered driver interface. State:
         - identity: composition-assigned UTF-8 name (the BindToInterface string
           identity), hardware address, MTU range, interface index, epoch counter
@@ -43,13 +40,11 @@ enum TarwinNetCompositionLayerSourceContract {
            serializes epoch bump + dependent-state discard.
         3. Loopback is a `NetInterface` with no driver rings — required for the
            ≤ 8 µs TCP target (§21.6) and `tessera.network.local` enforcement.
-
         """#)
 
         DocText("2. Endpoint plumbing").docHeading(1).tocID("2-endpoint-plumbing")
 
         DocMarkdown(#"""
-
         `Endpoint` objects per LibTessera §15: create/bind/listen/accept/connect/
         send/receive/sendTo/receiveFrom/sendMany/receiveMany/shutdown/options.
         Composition wiring over existing mechanism:
@@ -68,13 +63,11 @@ enum TarwinNetCompositionLayerSourceContract {
         - entitlement checks at create/bind/listen per §21.3
         - `EndpointInfo` topic: byte counters landed (`TcpConnection.bytesSent/bytesReceived`,
           application-level payload); state enum mapping and topic struct are endpoint plumbing
-
         """#)
 
         DocText("3. Pacing enforcement").docHeading(1).tocID("3-pacing-enforcement")
 
         DocMarkdown(#"""
-
         The reason this lane owns composition: BBRv3/Prague/fair-queuing all gate on
         departure-time enforcement. Design:
         - `InterfaceTx` already honors `notBefore` per packet and fair-queues per
@@ -90,26 +83,22 @@ enum TarwinNetCompositionLayerSourceContract {
         - enforcement point: the pump loop composition drives — interface objects
           serialize connection pumps, timer wheel feeds RTO/persist/TLP/keepalive/
           cork deadlines
-
         """#)
 
         DocText("4. Composition runtime shape").docHeading(1).tocID("4-composition-runtime-shape")
 
         DocMarkdown(#"""
-
         Single serialized network task per interface generation (matches the
         mechanism layer's caller-serializes convention). Input path: RX ring →
         checksum/protocol demux → reassembly (`IpReassembler`) → the landed
         `NetPump.inputWire` chain: TCP connections first, listeners on tuple miss,
         UDP mailboxes, ICMP errors by embedded tuple feeding PMTUD downward.
         ICMPv6-ND (`Neighbors`) sits beside this chain as before.
-
         """#)
 
         DocText("5. Implementation order").docHeading(1).tocID("5-implementation-order")
 
         DocMarkdown(#"""
-
         1. ~~Interface object + loopback + offload capability struct~~ LANDED:
            `NetInterface` (object model, epochs, lifetimes, stats, loopback kind) in
            NetInterface.swift. Loopback composition carries the same bounded
@@ -145,5 +134,7 @@ enum TarwinNetCompositionLayerSourceContract {
            landed per item 2; remaining work is protocol-edge conformance, not first
            composition.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -143,5 +143,7 @@ enum TarwinBlockQosOperatorContract {
         through the same exclusive mutable access rather than pretending scheduler
         accounting is a copyable, side-effect-free snapshot.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

@@ -1212,5 +1212,7 @@ enum TarwinArchHostedOperatorContract {
         Build and test it from `kernel-ports/` with the same capped commands, for
         example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

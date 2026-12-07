@@ -62,5 +62,7 @@ enum TarwinBlockQosLifecycleConsumerOperatorContract {
         the QoS and kernel completion-port integration as allocation-free freestanding
         objects for the kernel targets.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

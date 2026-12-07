@@ -96,5 +96,7 @@ enum VirtioGuestControllerValidation {
         - The firmware's own virtio-blk driver reads the test drive before the probe
           starts; the runner reports that count and checks only the probe's read.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

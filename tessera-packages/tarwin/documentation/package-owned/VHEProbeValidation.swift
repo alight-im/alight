@@ -137,5 +137,7 @@ enum VHEProbeValidation {
         The thread stays charged until the CPU switches to the scheduler stack;
         there the kernel acknowledges its exit code and observes one notification.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

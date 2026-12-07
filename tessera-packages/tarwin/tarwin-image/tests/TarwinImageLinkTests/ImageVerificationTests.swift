@@ -16,13 +16,17 @@ private func verifyKernelImage(
   architecture: KernelImageArchitecture = .aarch64, slots: Int = 64,
   role: ImageRole = .kernel, entitlements: [UInt8] = [91, 93], tlsDataBytes: Int = 0,
   extraSection: (name: String, flags: UInt64)? = nil, extraSectionAddress: UInt64? = nil,
-  metadataSections: [(name: String, content: [UInt8])] = [], tirImportContent: [UInt8]? = nil
+  extraSectionContent: [UInt8]? = nil,
+  metadataSections: [(name: String, content: [UInt8])] = [], tirImportContent: [UInt8]? = nil,
+  code: [UInt8]? = nil
 ) throws -> [UInt8] {
   var link = StaticLink(architecture: architecture)
   link.relocatedSlots = slots
   link.tlsDataBytes = tlsDataBytes
+  link.code = code
   link.extraSection = extraSection
   link.extraSectionAddress = extraSectionAddress
+  link.extraSectionContent = extraSectionContent
   link.metadataSections = metadataSections
   link.tirImportContent = tirImportContent
   var metadata = KernelImageMetadata.baseline(
@@ -157,6 +161,239 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
   }
 }
 
+private func verificationPut16(_ value: UInt16, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<2 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+private func verificationPut32(_ value: UInt32, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+private func verificationPut64(_ value: UInt64, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<8 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+/// Two valid typed entries for one architecture and the canonical initializer
+/// table naming them in `(priority, function index)` order.
+private func verificationInitializerInput(
+  _ architecture: KernelImageArchitecture = .x64
+) -> (code: [UInt8], table: [UInt8]) {
+  let tag0: UInt32 = 0x0001_2222
+  let tag1: UInt32 = 0x0003_4444
+  var code = [UInt8](repeating: 0, count: 256)
+  for (entry, tag) in [(16, tag0), (32, tag1)] {
+    verificationPut32(tag, into: &code, at: entry - 4)
+    switch architecture {
+    case .aarch64:
+      verificationPut32(0xd503_245f, into: &code, at: entry)
+    case .x64:
+      code[entry - 5] = 0xb8
+      verificationPut32(0xfa1e_0ff3, into: &code, at: entry)
+    case .rv64:
+      verificationPut32(tag << 12 | 0x17, into: &code, at: entry)
+    }
+  }
+  var table: [UInt8] = [0x54, 0x49, 0x4e, 0x49, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+  for (entry, tag, priority, function) in [
+    (16, tag0, UInt16(3), UInt32(9)), (32, tag1, UInt16(4), UInt32(2)),
+  ] {
+    let at = table.count
+    table += [UInt8](repeating: 0, count: 20)
+    verificationPut64(architecture.pageBytes + UInt64(entry), into: &table, at: at)
+    verificationPut32(tag, into: &table, at: at + 8)
+    verificationPut16(priority, into: &table, at: at + 12)
+    verificationPut32(function, into: &table, at: at + 16)
+  }
+  return (code, table)
+}
+
+private func initializerTableOffset(in image: [UInt8], table: [UInt8]) -> Int? {
+  guard table.count >= 16, image.count >= table.count else { return nil }
+  for offset in 0...(image.count - table.count) {
+    if Array(image[offset..<(offset + table.count)]) == table { return offset }
+  }
+  return nil
+}
+
+/// File offset of one named ELF section header in a test artifact, or nil
+/// when the section table or name is absent. This is test inspection only;
+/// validation under test performs its own bounded decode.
+private func verificationSectionHeaderAt(_ image: [UInt8], named wanted: String) -> Int? {
+  func u16(_ at: Int) -> Int { Int(image[at]) | Int(image[at + 1]) << 8 }
+  func u32(_ at: Int) -> Int {
+    var value = 0
+    for index in 0..<4 { value |= Int(image[at + index]) << (index * 8) }
+    return value
+  }
+  func u64(_ at: Int) -> Int {
+    var value = 0
+    for index in 0..<8 { value |= Int(image[at + index]) << (index * 8) }
+    return value
+  }
+  guard image.count >= 64 else { return nil }
+  let sectionsAt = u64(40)
+  let count = u16(60)
+  let strings = u16(62)
+  guard sectionsAt != 0, count > 0, strings < count,
+    sectionsAt + count * 64 <= image.count
+  else { return nil }
+  let stringHeader = sectionsAt + strings * 64
+  let namesAt = u64(stringHeader + 24)
+  let namesCount = u64(stringHeader + 32)
+  guard namesAt + namesCount <= image.count else { return nil }
+  let wantedBytes = Array(wanted.utf8)
+  for index in 1..<count {
+    let header = sectionsAt + index * 64
+    let nameAt = u32(header)
+    guard nameAt + wantedBytes.count < namesCount else { continue }
+    let start = namesAt + nameAt
+    if Array(image[start..<(start + wantedBytes.count)]) == wantedBytes,
+      image[start + wantedBytes.count] == 0
+    {
+      return header
+    }
+  }
+  return nil
+}
+
+/// Valid executable bytes and the `.tirtrap` table naming them for one
+/// architecture. Entries are spaced sixteen bytes apart so the scale form is
+/// only a larger instance of the same wire shape, never a special fixture.
+private func verificationTrapInput(
+  _ architecture: KernelImageArchitecture, entries: Int = 2, firstCode: UInt16 = 1
+) -> (code: [UInt8], table: [UInt8]) {
+  var code = [UInt8](repeating: 0, count: max(256, entries * 16 + 16))
+  var table: [UInt8] = [0, 0, 0, 0]
+  verificationPut32(UInt32(entries), into: &table, at: 0)
+  let codeBase = architecture.pageBytes
+  for index in 0..<entries {
+    let instructionAt = index * 16 + 16
+    let trapCode = firstCode &+ UInt16(index)
+    let tableOffset: UInt64
+    switch architecture {
+    case .aarch64:
+      verificationPut32(
+        0xd420_0000 | (UInt32(trapCode) << 5), into: &code, at: instructionAt)
+      tableOffset = codeBase + UInt64(instructionAt)
+    case .x64:
+      code[instructionAt] = 0x0f
+      code[instructionAt + 1] = 0xb9
+      code[instructionAt + 2] = 0x80
+      verificationPut32(UInt32(trapCode), into: &code, at: instructionAt + 3)
+      tableOffset = codeBase + UInt64(instructionAt)
+    case .rv64:
+      if trapCode < 2048 {
+        verificationPut32(
+          UInt32(trapCode) << 20 | 0x293, into: &code, at: instructionAt)
+        verificationPut32(0x0010_0073, into: &code, at: instructionAt + 4)
+        tableOffset = codeBase + UInt64(instructionAt + 4)
+      } else {
+        let value = UInt32(trapCode)
+        let high = (value + 0x800) >> 12
+        let low = value &- (high << 12)
+        verificationPut32(high << 12 | 0x2b7, into: &code, at: instructionAt)
+        verificationPut32(
+          (low & 0xfff) << 20 | 5 << 15 | 0x29b, into: &code, at: instructionAt + 4)
+        verificationPut32(0x0010_0073, into: &code, at: instructionAt + 8)
+        tableOffset = codeBase + UInt64(instructionAt + 8)
+      }
+    }
+    let at = table.count
+    table += [UInt8](repeating: 0, count: 8)
+    verificationPut32(UInt32(tableOffset), into: &table, at: at)
+    verificationPut16(trapCode, into: &table, at: at + 4)
+  }
+  return (code, table)
+}
+
+private func verifyTrapImage(
+  architecture: KernelImageArchitecture, entries: Int = 2, firstCode: UInt16 = 1,
+  role: ImageRole = .systemExecutable
+) throws -> (image: [UInt8], table: [UInt8]) {
+  let input = verificationTrapInput(architecture, entries: entries, firstCode: firstCode)
+  let image = try verifyKernelImage(
+    architecture: architecture, role: role,
+    extraSection: (".tirtrap", 2),
+    extraSectionAddress: 2 * architecture.pageBytes + 128,
+    extraSectionContent: input.table,
+    code: input.code)
+  return (image, input.table)
+}
+
+/// The shared fixture pair, laid out for the default aarch64 link input
+/// `verifyUnwindImage` uses. Fixed-width encodings make the measurement pair
+/// the same length as the final pair whose absolute frame addresses it
+/// carries.
+private func verificationUnwindPair(fdeCount: Int = 1) -> (frame: [UInt8], header: [UInt8]) {
+  let page = KernelImageArchitecture.aarch64.pageBytes
+  let measuring = linkTestUnwindPair(fdeCount: fdeCount, frameAddress: 0, executableStart: 0)
+  let headerAt = 2 * page + 128
+  let frameAt = headerAt + UInt64(measuring.header.count)
+  return linkTestUnwindPair(
+    fdeCount: fdeCount, frameAddress: frameAt, executableStart: page + 16)
+}
+
+/// The LSDA-referencing fixture laid out for `verifyUnwindImage`. The frame
+/// length is fixed-width, so the target address is exact even though it is
+/// embedded before the final bytes are emitted.
+private func verificationLSDAUnwindPair() -> (
+  frame: [UInt8], header: [UInt8], lsda: [UInt8]
+) {
+  let page = KernelImageArchitecture.aarch64.pageBytes
+  let measuring = linkTestLSDAUnwindPair(frameAddress: 0, executableStart: 0, lsdaTarget: 0)
+  let headerAt = 2 * page + 128
+  let frameAt = headerAt + UInt64(measuring.header.count)
+  let lsdaAt = frameAt + UInt64(measuring.frame.count)
+  let pair = linkTestLSDAUnwindPair(
+    frameAddress: frameAt, executableStart: page + 16, lsdaTarget: lsdaAt)
+  return (pair.frame, pair.header, linkTestEmptyLSDA())
+}
+
+/// The personality-reference fixture laid out for `verifyUnwindImage`.
+private func verificationPersonalityUnwindPair(personalityTarget: UInt64? = nil) -> (
+  frame: [UInt8], header: [UInt8]
+) {
+  let page = KernelImageArchitecture.aarch64.pageBytes
+  let measuring = linkTestPersonalityUnwindPair(
+    frameAddress: 0, executableStart: 0, personalityTarget: 0)
+  let headerAt = 2 * page + 128
+  let frameAt = headerAt + UInt64(measuring.header.count)
+  return linkTestPersonalityUnwindPair(
+    frameAddress: frameAt, executableStart: page + 16,
+    personalityTarget: personalityTarget ?? page + 16)
+}
+
+/// Link an unsigned system executable carrying the paired allocated unwind
+/// sections in read-only input content.
+private func verifyUnwindImage(
+  frame: [UInt8], header: [UInt8], omitHeader: Bool = false, omitFrame: Bool = false,
+  lsda: [UInt8]? = nil
+) throws -> [UInt8] {
+  var link = StaticLink(architecture: .aarch64)
+  let headerAt = link.readOnlyAt + UInt64(link.readOnlyBytes)
+  let frameAt = headerAt + UInt64(header.count)
+  if !omitHeader {
+    link.additionalAllocatedSections.append(
+      .init(name: ".eh_frame_hdr", type: 1, flags: 2, address: headerAt, content: header))
+  }
+  if !omitFrame {
+    link.additionalAllocatedSections.append(
+      .init(name: ".eh_frame", type: 1, flags: 2, address: frameAt, content: frame))
+  }
+  if let lsda {
+    link.additionalAllocatedSections.append(
+      .init(
+        name: ".tirlsda", type: 1, flags: 2,
+        address: frameAt + UInt64(frame.count), content: lsda))
+  }
+  var metadata = KernelImageMetadata.baseline(
+    .aarch64, buildTrain: verificationTrain, tirVersion: verificationTrain,
+    expiryTrain: verificationTrain)!
+  metadata.role = .systemExecutable
+  metadata.entitlements = [91, 93]
+  return try linkKernelImage(link.bytes(), architecture: .aarch64, metadata: metadata).bytes
+}
+
 @Suite struct ImageVerificationTests {
   /// A linked unsigned kernel image verifies as an unsigned artifact, and
   /// the report carries the link's own trains, target, feature set and
@@ -174,7 +411,7 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
         && verification.target == "aarch64.base" && verification.featureCount > 1
         && verification.scalableVectors == .fixed(vscale: 1)
         && verification.profile == 3 && verification.kind == 4
-        && verification.entry != 0)
+        && verification.entry != 0 && verification.trapEntryCount == 0)
   }
 
   /// The program-header census accounts for every header the linked kernel
@@ -237,9 +474,8 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
   /// valid in another role remains foreign when note 7 is honestly restamped
   /// as the kernel role.
   @Test func kernelRoleRejectsUnwindMachineryEvenWithAnHonestBuildID() throws {
-    let executable = try verifyKernelImage(
-      role: .systemExecutable, extraSection: (".eh_frame", 2),
-      extraSectionAddress: 2 * KernelImageArchitecture.aarch64.pageBytes + 128)
+    let pair = verificationUnwindPair()
+    let executable = try verifyUnwindImage(frame: pair.frame, header: pair.header)
     let restamped = try #require(restampAsKernelRole(executable))
     #expect(throws: ImageVerificationRejection.notAnImage) {
       try verifyImageArtifact(restamped, architecture: .aarch64, role: .kernel)
@@ -431,5 +667,401 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
     let verification = try verifyImageArtifact(image, architecture: .aarch64)
     #expect(
       verification.entitlementCount == 3 && verification.entitlementBytes == entitlements)
+  }
+
+  /// Independent verification validates `.tirinit` to the loader's typed-entry
+  /// depth and reports the invocation count instead of merely carrying the
+  /// section as opaque metadata.
+  @Test(arguments: [KernelImageArchitecture.aarch64, .x64, .rv64])
+  func validInitializerTableIsValidatedAndReported(_ architecture: KernelImageArchitecture) throws {
+    let input = verificationInitializerInput(architecture)
+    let image = try verifyKernelImage(
+      architecture: architecture, role: .systemExecutable,
+      metadataSections: [(".tirinit", input.table)], code: input.code)
+    let verification = try verifyImageArtifact(
+      image, architecture: architecture, role: .systemExecutable)
+    #expect(verification.initializerCount == 2)
+
+    // Parity with the execution consumer: the table independent verification
+    // accepts is exactly the plan TarwinLoader exposes for invocation, in the
+    // same canonical order and with the same typed-entry identities.
+    let prepared = try prepareImageSignature(
+      image, architecture: architecture, role: .systemExecutable,
+      chain: testChain().chain)
+    let plan = prepared.bytes.withUnsafeBytes { raw -> ImageInitializerPlan? in
+      guard
+        let inspected = TarwinLoader.inspectELF(
+          raw, target: architecture.machine, addressLimit: .max,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true)
+      else { return nil }
+      return inspectImageInitializers(
+        inspected, file: raw, machine: architecture.machine, context: .loadingThread)
+    }
+    var running = try #require(plan)
+    #expect(running.count == 2 && running.sealForExecution())
+    let first = try #require(running.next())
+    let second = try #require(running.next())
+    #expect(
+      first.priority == 3 && first.functionIndex == 9
+        && second.priority == 4 && second.functionIndex == 2
+        && running.next() == nil)
+  }
+
+  /// Independent verification validates `.tirtrap` to the execution
+  /// consumer's exact instruction depth and reports the registered entry
+  /// count instead of carrying trap metadata as opaque read-only bytes.
+  @Test(arguments: [KernelImageArchitecture.aarch64, .x64, .rv64])
+  func validTrapTableIsValidatedAndReported(_ architecture: KernelImageArchitecture) throws {
+    let fixture = try verifyTrapImage(architecture: architecture)
+    let verification = try verifyImageArtifact(
+      fixture.image, architecture: architecture, role: .systemExecutable)
+    #expect(verification.trapEntryCount == 2)
+
+    // Parity with the execution consumer: the same artifact produces an
+    // ImageTrapCursor with the same validated entries when signed bytes are
+    // prepared for registration. Artifact verification is therefore proving
+    // the table the loader will register, not a second format beside it.
+    let prepared = try prepareImageSignature(
+      fixture.image, architecture: architecture, role: .systemExecutable,
+      chain: testChain().chain)
+    let consumerCount = prepared.bytes.withUnsafeBytes { raw -> Int? in
+      guard
+        let inspected = TarwinLoader.inspectELF(
+          raw, target: architecture.machine, addressLimit: .max,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true)
+      else { return nil }
+      var scratch = [UInt8](repeating: 0, count: 1)
+      return scratch.withUnsafeMutableBytes { storage in
+        inspectImageExceptionTables(
+          inspected, file: raw, machine: architecture.machine, scratch: storage)?.trap?.count
+      }
+    }
+    #expect(consumerCount == 2)
+  }
+
+  /// `.tirtrap` is not unwind or native-binding machinery: the kernel role
+  /// keeps its own trap-site table as read-only image content, while the same
+  /// verifier still excludes the sections IM-057 makes kernel-foreign.
+  @Test func kernelRoleKeepsAValidTrapTable() throws {
+    let fixture = try verifyTrapImage(architecture: .aarch64, role: .kernel)
+    let verification = try verifyImageArtifact(
+      fixture.image, architecture: .aarch64, role: .kernel)
+    #expect(verification.trapEntryCount == 2)
+  }
+
+  /// rv64 trap codes at or above 2048 use the architecture's three-instruction
+  /// immediate form rather than the short form; both forms are exact encoding
+  /// evidence, not size classes invented by verification.
+  @Test func rv64LargeTrapCodeEncodingIsValidated() throws {
+    let fixture = try verifyTrapImage(architecture: .rv64, entries: 1, firstCode: 2048)
+    let verification = try verifyImageArtifact(
+      fixture.image, architecture: .rv64, role: .systemExecutable)
+    #expect(verification.trapEntryCount == 1)
+  }
+
+  /// Mutating ordering, zero padding or one target byte invalidates the
+  /// artifact even when note 1 is honestly recomputed. These are not report
+  /// degradations: a malformed trap table is not native-image evidence.
+  @Test func malformedTrapTablesRejectTheArtifact() throws {
+    let fixture = try verifyTrapImage(architecture: .x64)
+    let tableAt = try #require(initializerTableOffset(in: fixture.image, table: fixture.table))
+
+    let unordered = try #require(
+      restampUnsignedImage(fixture.image) { output, _, _ in
+        let first = output[tableAt + 4]
+        let second = output[tableAt + 12]
+        output[tableAt + 4] = second
+        output[tableAt + 12] = first
+      })
+    let nonzeroPadding = try #require(
+      restampUnsignedImage(fixture.image) { output, _, _ in
+        output[tableAt + 4 + 6] = 1
+      })
+    let wrongInstruction = try #require(
+      restampUnsignedImage(fixture.image) { output, _, _ in
+        output[Int(KernelImageArchitecture.x64.pageBytes) + 16] ^= 1
+      })
+    let sectionAt = try #require(verificationSectionHeaderAt(fixture.image, named: ".tirtrap"))
+    let truncated = try #require(
+      restampUnsignedImage(fixture.image) { output, _, _ in
+        verificationPut64(UInt64(fixture.table.count - 1), into: &output, at: sectionAt + 32)
+      })
+    let nonLoaded = try #require(
+      restampUnsignedImage(fixture.image) { output, _, _ in
+        verificationPut64(0, into: &output, at: sectionAt + 8)
+      })
+    for artifact in [unordered, nonzeroPadding, wrongInstruction, truncated, nonLoaded] {
+      #expect(throws: ImageVerificationRejection.notAnImage) {
+        try verifyImageArtifact(artifact, architecture: .x64, role: .systemExecutable)
+      }
+    }
+  }
+
+  /// Validation remains one pass over a large canonical table: thousands of
+  /// entries validate as entries, with no truncation of the wire count and
+  /// no separate scale-specific fixture shape.
+  @Test func trapValidationHandlesAThousandEntryTable() throws {
+    let fixture = try verifyTrapImage(architecture: .x64, entries: 2048)
+    var validatedPasses = 0
+    let elapsed = ContinuousClock().measure {
+      for _ in 0..<100 {
+        if let count = try? verifyImageArtifact(
+          fixture.image, architecture: .x64, role: .systemExecutable).trapEntryCount,
+          count == 2048
+        {
+          validatedPasses += 1
+        }
+      }
+    }
+    print("native-image trap validation: 100 passes over 2048 entries in \(elapsed)")
+    let verification = try verifyImageArtifact(
+      fixture.image, architecture: .x64, role: .systemExecutable)
+    #expect(validatedPasses == 100 && verification.trapEntryCount == 2048)
+  }
+
+  /// A paired unwind index and frame section are valid executable-role image
+  /// content only as one structure. Verification proves their read-only
+  /// placement, record framing, CIE linkage, executable coverage and exact
+  /// search-target membership before reporting the image.
+  @Test func validPairedUnwindTablesPassSemanticVerification() throws {
+    let pair = verificationUnwindPair()
+    let image = try verifyUnwindImage(frame: pair.frame, header: pair.header)
+    #expect(throws: Never.self) {
+      try verifyImageArtifact(image, architecture: .aarch64, role: .systemExecutable)
+    }
+
+    // Parity with the registration consumer: the same artifact's frame index
+    // is accepted for execution registration after signing. The independent
+    // pass therefore proves the format the loader consumes rather than a
+    // shallow producer-side substitute.
+    let prepared = try prepareImageSignature(
+      image, architecture: .aarch64, role: .systemExecutable,
+      chain: testChain().chain)
+    let consumerAccepts = prepared.bytes.withUnsafeBytes { raw -> Bool in
+      guard
+        let inspected = TarwinLoader.inspectELF(
+          raw, target: KernelImageArchitecture.aarch64.machine, addressLimit: .max,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true),
+        let scratchBytes = imageExceptionFrameScratchByteCount(inspected, file: raw)
+      else { return false }
+      var scratch = [UInt8](repeating: 0, count: scratchBytes)
+      return scratch.withUnsafeMutableBytes { storage in
+        inspectImageExceptionTables(
+          inspected, file: raw, machine: KernelImageArchitecture.aarch64.machine,
+          scratch: storage) != nil
+      }
+    }
+    #expect(consumerAccepts)
+  }
+
+  /// An L-augmented FDE is accepted only when its exact language-specific
+  /// target names a well-formed `.tirlsda` table carried as read-only image
+  /// content. The producer rejects the missing section before signature
+  /// evidence can be manufactured around a dangling runtime reference.
+  @Test func referencedLSDATablesPassSemanticVerification() throws {
+    let fixture = verificationLSDAUnwindPair()
+    let image = try verifyUnwindImage(
+      frame: fixture.frame, header: fixture.header, lsda: fixture.lsda)
+    #expect(throws: Never.self) {
+      try verifyImageArtifact(image, architecture: .aarch64, role: .systemExecutable)
+    }
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try verifyUnwindImage(frame: fixture.frame, header: fixture.header)
+    }
+  }
+
+  /// The LSDA reference is semantic evidence, not section-name carriage:
+  /// corrupting the one referenced table header invalidates the link even
+  /// though the section remains present, allocated and read-only.
+  @Test func malformedReferencedLSDARejectsTheLink() throws {
+    let fixture = verificationLSDAUnwindPair()
+    var malformed = fixture.lsda
+    malformed[0] = 2
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try verifyUnwindImage(
+        frame: fixture.frame, header: fixture.header, lsda: malformed)
+    }
+  }
+
+  /// A personality routine is executable evidence. Its exact augmented
+  /// pointer is accepted when it names the image's executable content and is
+  /// refused when it names the unmapped zero image address.
+  @Test func personalityTargetsAreExecutableEvidence() throws {
+    let valid = verificationPersonalityUnwindPair()
+    #expect(throws: Never.self) {
+      _ = try verifyUnwindImage(frame: valid.frame, header: valid.header)
+    }
+    let invalid = verificationPersonalityUnwindPair(personalityTarget: 0)
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try verifyUnwindImage(frame: invalid.frame, header: invalid.header)
+    }
+  }
+
+  /// Half a pair is not an optional unwind table, and malformed framing,
+  /// linkage, executable coverage or exact search-target membership
+  /// invalidates the artifact even when note 1 is honestly recomputed after
+  /// the mutation.
+  @Test func malformedUnwindTablesRejectTheArtifact() throws {
+    let pair = verificationUnwindPair(fdeCount: 2)
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try verifyUnwindImage(frame: pair.frame, header: pair.header, omitHeader: true)
+    }
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try verifyUnwindImage(frame: pair.frame, header: pair.header, omitFrame: true)
+    }
+
+    let original = try verifyUnwindImage(frame: pair.frame, header: pair.header)
+    func u64(_ image: [UInt8], _ at: Int) -> Int {
+      var value = 0
+      for index in 0..<8 { value |= Int(image[at + index]) << (index * 8) }
+      return value
+    }
+    let frameHeader = try #require(verificationSectionHeaderAt(original, named: ".eh_frame"))
+    let frameAt = u64(original, frameHeader + 24)
+    let headerHeader = try #require(verificationSectionHeaderAt(original, named: ".eh_frame_hdr"))
+    let headerAt = u64(original, headerHeader + 24)
+    let executableStart = Int(KernelImageArchitecture.aarch64.pageBytes) + 16
+
+    let badCIEVersion = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        output[frameAt + 8] = 2
+      })
+    let truncatedCIESkeleton = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        output[frameAt + 9] = 0x7a
+        output[frameAt + 12] = 1
+      })
+    let danglingFDE = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(1, into: &output, at: frameAt + 22)
+      })
+    let unsortedKeys = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(UInt32(executableStart + 1), into: &output, at: headerAt + 16)
+      })
+    let overlongCount = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(3, into: &output, at: headerAt + 12)
+      })
+    let outsideExecutable = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(0, into: &output, at: frameAt + 26)
+        verificationPut32(0, into: &output, at: frameAt + 30)
+      })
+    let wrongHeaderTarget = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(UInt32(frameAt + 19), into: &output, at: headerAt + 20)
+      })
+    let missingSignedAugmentation = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        output[frameAt + 11] = 0
+      })
+    let undefinedFDEEncoding = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        output[frameAt + 17] = 0xff
+      })
+    let invalidCFI = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(25, into: &output, at: frameAt + 18)
+        output[frameAt + 43] = 0xff
+      })
+    for artifact in [
+      badCIEVersion, truncatedCIESkeleton, danglingFDE, unsortedKeys, overlongCount,
+      outsideExecutable, wrongHeaderTarget, missingSignedAugmentation, undefinedFDEEncoding,
+      invalidCFI,
+    ] {
+      #expect(throws: ImageVerificationRejection.notAnImage) {
+        try verifyImageArtifact(artifact, architecture: .aarch64, role: .systemExecutable)
+      }
+    }
+  }
+
+  /// Semantic unwind validation stays one pass over a large frame section:
+  /// thousands of linked records and search entries validate repeatedly as
+  /// the same artifact shape, with logarithmic record lookup and no quadratic
+  /// rescan of CIE evidence.
+  @Test func unwindValidationHandlesAThousandRecordTable() throws {
+    let pair = verificationUnwindPair(fdeCount: 2048)
+    let image = try verifyUnwindImage(frame: pair.frame, header: pair.header)
+    var validatedPasses = 0
+    let elapsed = ContinuousClock().measure {
+      for _ in 0..<100 {
+        if (try? verifyImageArtifact(
+          image, architecture: .aarch64, role: .systemExecutable)) != nil
+        {
+          validatedPasses += 1
+        }
+      }
+    }
+    print("native-image unwind validation: 100 passes over 2048 FDEs in \(elapsed)")
+    #expect(validatedPasses == 100)
+  }
+
+  /// Mutating canonical ordering or the type tag a record names invalidates
+  /// the artifact even when note 1 is honestly recomputed for those bytes.
+  @Test func malformedInitializerTablesRejectTheArtifact() throws {
+    let input = verificationInitializerInput()
+    let original = try verifyKernelImage(
+      architecture: .x64, role: .systemExecutable,
+      metadataSections: [(".tirinit", input.table)], code: input.code)
+    let tableAt = try #require(initializerTableOffset(in: original, table: input.table))
+
+    let unordered = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut16(4, into: &output, at: tableAt + 16 + 12)
+        verificationPut16(3, into: &output, at: tableAt + 16 + 20 + 12)
+      })
+    let wrongTag = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut32(0x0005_6666, into: &output, at: tableAt + 16 + 8)
+      })
+    let sectionHeaderAt = try #require(verificationSectionHeaderAt(original, named: ".tirinit"))
+    let nonzeroImageAddress = try #require(
+      restampUnsignedImage(original) { output, _, _ in
+        verificationPut64(1, into: &output, at: sectionHeaderAt + 16)
+      })
+    for artifact in [unordered, wrongTag, nonzeroImageAddress] {
+      #expect(throws: ImageVerificationRejection.notAnImage) {
+        try verifyImageArtifact(artifact, architecture: .x64, role: .systemExecutable)
+      }
+    }
+
+    // Metadata table bytes cannot also be ELF control bytes or loaded image
+    // bytes. Re-stamp the section offset honestly so these mutations exercise
+    // ownership, not a corrupt build identifier.
+    func u16(_ at: Int) -> Int { Int(original[at]) | Int(original[at + 1]) << 8 }
+    func u32(_ at: Int) -> Int {
+      var value = 0
+      for index in 0..<4 { value |= Int(original[at + index]) << (index * 8) }
+      return value
+    }
+    func u64(_ at: Int) -> Int {
+      var value = 0
+      for index in 0..<8 { value |= Int(original[at + index]) << (index * 8) }
+      return value
+    }
+    let sectionAt = try #require(verificationSectionHeaderAt(original, named: ".tirinit"))
+    let sectionsAt = u64(40)
+    let programsAt = u64(32)
+    var firstLoadAt: Int?
+    for index in 0..<u16(56) {
+      let program = programsAt + index * 56
+      if u32(program) == 1 {
+        firstLoadAt = u64(program + 8)
+        break
+      }
+    }
+    let loadAt = try #require(firstLoadAt)
+    let stringHeader = sectionsAt + u16(62) * 64
+    let namesAt = u64(stringHeader + 24)
+    for target in [32, programsAt, sectionsAt, namesAt, loadAt] {
+      let overlapping = try #require(
+        restampUnsignedImage(original) { output, _, _ in
+          verificationPut64(UInt64(target), into: &output, at: sectionAt + 24)
+        })
+      #expect(throws: ImageVerificationRejection.notAnImage) {
+        try verifyImageArtifact(overlapping, architecture: .x64, role: .systemExecutable)
+      }
+    }
   }
 }

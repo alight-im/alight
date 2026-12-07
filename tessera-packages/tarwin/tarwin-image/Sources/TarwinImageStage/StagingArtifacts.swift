@@ -337,6 +337,78 @@ public func stagedKernelPhysicalBase(
   kernelPhysicalBase(in: range, geometry: geometry, rank: rank)
 }
 
+/// The uniform aligned-start position set of one contiguous physical range
+/// after whole-page firmware backing has been removed.
+///
+/// This hosted staging type is intentionally small evidence, not a second
+/// placement policy: positions inside every free subrange are still exactly
+/// those counted by `kernelPhysicalPositionCount`, and rank selection is a
+/// single uniform rank over their sum. Exclusions are clipped to the range
+/// and unioned, so overlapping backing cannot remove the same byte twice.
+public struct StagedKernelPhysicalPositionSet: Equatable, Sendable {
+  public let geometry: KernelImagePlacementGeometry
+  public let positions: UInt64
+  private let freeRanges: [Range<UInt64>]
+
+  public init?(
+    in range: Range<UInt64>, geometry: KernelImagePlacementGeometry,
+    excluding exclusions: [Range<UInt64>]
+  ) {
+    guard range.lowerBound <= range.upperBound else { return nil }
+    var normalized: [Range<UInt64>] = []
+    for exclusion in exclusions {
+      let lower = max(exclusion.lowerBound, range.lowerBound)
+      let upper = min(exclusion.upperBound, range.upperBound)
+      guard lower < upper else { continue }
+      normalized.append(lower..<upper)
+    }
+    normalized.sort { $0.lowerBound < $1.lowerBound }
+    var merged: [Range<UInt64>] = []
+    for exclusion in normalized {
+      if let last = merged.last, exclusion.lowerBound <= last.upperBound {
+        merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, exclusion.upperBound)
+      } else {
+        merged.append(exclusion)
+      }
+    }
+
+    var free: [Range<UInt64>] = []
+    var cursor = range.lowerBound
+    var positions: UInt64 = 0
+    func account(_ freeRange: Range<UInt64>) -> Bool {
+      guard freeRange.lowerBound < freeRange.upperBound else { return true }
+      let count = kernelPhysicalPositionCount(in: freeRange, geometry: geometry)
+      guard count <= UInt64.max - positions else { return false }
+      positions += count
+      free.append(freeRange)
+      return true
+    }
+    for exclusion in merged {
+      if cursor < exclusion.lowerBound, !account(cursor..<exclusion.lowerBound) { return nil }
+      cursor = max(cursor, exclusion.upperBound)
+    }
+    if cursor < range.upperBound, !account(cursor..<range.upperBound) { return nil }
+    self.geometry = geometry
+    self.positions = positions
+    self.freeRanges = free
+  }
+
+  /// The physical base of `rank` in the uniform position set, or nil when
+  /// the rank is outside it.
+  public func base(rank: UInt64) -> UInt64? {
+    guard rank < positions else { return nil }
+    var remaining = rank
+    for range in freeRanges {
+      let count = kernelPhysicalPositionCount(in: range, geometry: geometry)
+      if remaining < count {
+        return kernelPhysicalBase(in: range, geometry: geometry, rank: remaining)
+      }
+      remaining -= count
+    }
+    return nil
+  }
+}
+
 /// Byte layout of the objects before the kernel's drawn physical placement
 /// in one staged memory image. Offsets are relative to the memory image's
 /// load base.
@@ -438,6 +510,56 @@ public struct StagedFirmwareTableRoot: Equatable, Sendable {
   }
 }
 
+/// Normalized whole-page backing extents of machine-resident firmware-table
+/// roots. The returned ranges are sorted, disjoint and merged across overlap
+/// or adjacency. Structural prefixes themselves must be pairwise disjoint:
+/// shared backing is normal ownership, but overlapping table bytes are
+/// corruption no memory-map encoding can repair. nil is failure evidence for
+/// malformed arithmetic, a non-power-of-two page or overlapping prefixes.
+public func stagedFirmwareBackingSpans(
+  pageBytes: UInt64, roots: [StagedFirmwareTableRoot]
+) -> [Range<UInt64>]? {
+  guard pageBytes != 0, pageBytes & (pageBytes - 1) == 0 else { return nil }
+  for first in roots.indices {
+    guard roots[first].structuralBytes <= UInt64.max - roots[first].base else { return nil }
+    let firstEnd = roots[first].base + roots[first].structuralBytes
+    for second in roots.indices.dropFirst(first + 1) {
+      guard roots[second].structuralBytes <= UInt64.max - roots[second].base else { return nil }
+      let secondEnd = roots[second].base + roots[second].structuralBytes
+      if max(roots[first].base, roots[second].base) < min(firstEnd, secondEnd) { return nil }
+    }
+  }
+
+  struct Backing {
+    var base: UInt64
+    var end: UInt64
+  }
+  let pageMask = pageBytes - 1
+  var spans: [Backing] = []
+  for root in roots {
+    guard root.structuralBytes <= UInt64.max - root.base else { return nil }
+    let end = root.base + root.structuralBytes
+    let remainder = end % pageBytes
+    var backingEnd = end
+    if remainder != 0 {
+      let padding = pageBytes - remainder
+      guard padding <= UInt64.max - end else { return nil }
+      backingEnd = end + padding
+    }
+    spans.append(Backing(base: root.base & ~pageMask, end: backingEnd))
+  }
+  spans.sort { $0.base < $1.base }
+  var normalized: [Backing] = []
+  for span in spans {
+    if let last = normalized.last, span.base <= last.end {
+      normalized[normalized.count - 1].end = max(last.end, span.end)
+    } else {
+      normalized.append(span)
+    }
+  }
+  return normalized.map { $0.base..<$0.end }
+}
+
 /// One Appendix A.1 memory-map entry of a staged handoff.
 public struct StagedMemoryMapEntry: Equatable, Sendable {
   public let base: UInt64
@@ -457,10 +579,11 @@ public struct StagedMemoryMapEntry: Equatable, Sendable {
 /// be merely asserted by the writer: entry code, the kernel reservation,
 /// architecture transition tables and whole-page backing of copied firmware
 /// tables are reserved; the block and map are boot information; the archive
-/// is boot-set memory; holes remain usable. A machine-resident firmware
-/// table named only by address receives a page-rounded reserved backing
-/// extent carved out of usable memory, and cannot overlap another handoff
-/// object.
+/// is boot-set memory; holes remain usable. Machine-resident firmware
+/// tables named only by address receive page-rounded reserved backing extents
+/// carved out of usable memory. Their backing may share or adjoin pages, in
+/// which case one merged reserved extent describes it, but their structural
+/// prefixes and every other handoff object remain pairwise disjoint.
 public struct StagedHandoffMemoryMap: Equatable, Sendable {
   public let entries: [StagedMemoryMapEntry]
 
@@ -468,7 +591,8 @@ public struct StagedHandoffMemoryMap: Equatable, Sendable {
     ramStart: UInt64, ramEnd: UInt64, load: UInt64,
     layout: StagedHandoffLayout, kernelBase: UInt64, kernelBytes: UInt64,
     pageBytes: UInt64, framebufferBytes: UInt64 = 0, panicBytes: UInt64 = 0,
-    externalFirmwareTable: StagedFirmwareTableRoot? = nil
+    externalFirmwareTable: StagedFirmwareTableRoot? = nil,
+    externalUEFISystemTable: StagedFirmwareTableRoot? = nil
   ) {
     func end(_ base: UInt64, _ bytes: UInt64) -> UInt64? {
       bytes <= UInt64.max - base ? base + bytes : nil
@@ -520,42 +644,42 @@ public struct StagedHandoffMemoryMap: Equatable, Sendable {
     span(ramEnd, framebufferEnd, 1)
     span(framebufferEnd, panicEnd, 9)
 
-    if let table = externalFirmwareTable {
-      let pageMask = pageBytes - 1
-      func pageRoundedEnd(_ end: UInt64) -> UInt64? {
-        let remainder = end % pageBytes
-        guard remainder != 0 else { return end }
-        let padding = pageBytes - remainder
-        return padding <= UInt64.max - end ? end + padding : nil
-      }
-      guard let tableEnd = end(table.base, table.structuralBytes),
-        let backingEnd = pageRoundedEnd(tableEnd)
+    var externalRoots: [StagedFirmwareTableRoot] = []
+    if let externalFirmwareTable { externalRoots.append(externalFirmwareTable) }
+    if let externalUEFISystemTable { externalRoots.append(externalUEFISystemTable) }
+    if !externalRoots.isEmpty {
+      guard let normalizedBacking = stagedFirmwareBackingSpans(
+        pageBytes: pageBytes, roots: externalRoots)
       else { return nil }
-      let backingBase = table.base & ~pageMask
-      let backingBytes = backingEnd - backingBase
-
-      var pieces: [StagedMemoryMapEntry] = []
-      pieces.reserveCapacity(entries.count + 3)
-      for entry in entries {
-        guard let entryEnd = end(entry.base, entry.bytes) else { return nil }
-        if backingEnd <= entry.base || backingBase >= entryEnd {
-          pieces.append(entry)
-          continue
+      for backing in normalizedBacking {
+        var pieces: [StagedMemoryMapEntry] = []
+        pieces.reserveCapacity(entries.count + 3)
+        for entry in entries {
+          guard let entryEnd = end(entry.base, entry.bytes) else { return nil }
+          if backing.upperBound <= entry.base || backing.lowerBound >= entryEnd {
+            pieces.append(entry)
+            continue
+          }
+          // External firmware backing may replace usable memory, but can
+          // never share bytes with the block, archive, kernel or another
+          // object.
+          guard entry.kind == 0 else { return nil }
+          if entry.base < backing.lowerBound {
+            pieces.append(
+              StagedMemoryMapEntry(
+                base: entry.base, bytes: backing.lowerBound - entry.base, kind: 0))
+          }
+          if backing.upperBound < entryEnd {
+            pieces.append(
+              StagedMemoryMapEntry(
+                base: backing.upperBound, bytes: entryEnd - backing.upperBound, kind: 0))
+          }
         }
-        // External firmware backing may replace usable memory, but can never
-        // share bytes with the block, archive, kernel or another object.
-        guard entry.kind == 0 else { return nil }
-        if entry.base < backingBase {
-          pieces.append(
-            StagedMemoryMapEntry(base: entry.base, bytes: backingBase - entry.base, kind: 0))
-        }
-        if backingEnd < entryEnd {
-          pieces.append(
-            StagedMemoryMapEntry(base: backingEnd, bytes: entryEnd - backingEnd, kind: 0))
-        }
+        pieces.append(
+          StagedMemoryMapEntry(
+            base: backing.lowerBound, bytes: backing.upperBound - backing.lowerBound, kind: 1))
+        entries = pieces
       }
-      pieces.append(StagedMemoryMapEntry(base: backingBase, bytes: backingBytes, kind: 1))
-      entries = pieces
     }
 
     entries.sort { $0.base < $1.base }

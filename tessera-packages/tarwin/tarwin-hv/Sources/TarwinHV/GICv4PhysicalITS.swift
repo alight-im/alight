@@ -34,9 +34,21 @@ public struct GICv4CommandBatch: Equatable, Sendable {
     return true
   }
 
-  /// The commands in publication order.
-  public var publishedCommands: [ItsCommand] {
-    (0..<Int(count)).map { commands[$0] }
+  /// Visit the commands in publication order without allocating a snapshot.
+  public func forEach(_ body: (ItsCommand) -> Void) {
+    for index in 0..<Int(count) { body(commands[index]) }
+  }
+
+  /// Batches compare only their live publication prefix. Bytes beyond `count`
+  /// are unused batch capacity, not commands consumed by the ITS.
+  public static func == (left: Self, right: Self) -> Bool {
+    guard left.count == right.count else { return false }
+    for index in 0..<Int(left.count) {
+      for word in 0..<4 where left.commands[index][word] != right.commands[index][word] {
+        return false
+      }
+    }
+    return true
   }
 }
 
@@ -120,7 +132,7 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
         configurationTable: configurationTable, tableBits: tableBits,
         doorbell: vpe.doorbell, pendingTableZeroed: pendingTableZeroed)
     else { return false }
-    var batch = synchronizedBatch(map, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(map, GICv4Command.sync(vpe: vpe.id))
     guard synchronized(batch) else { return false }
     return vpe.mapped(cpu: cpu)
   }
@@ -137,13 +149,14 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
     group1: Bool
   ) -> UInt64? {
     guard !completionEvidenceLost else { return nil }
+    let vpeID = vpe.id
     return vpe.load(
       cpu: cpu, redistributor: redistributor, itsList: itsList,
       group0: group0, group1: group1
     ) { command in
       var batch = GICv4CommandBatch()
       _ = batch.append(command)
-      _ = batch.append(GICv4Command.sync(vpe: vpe.id))
+      _ = batch.append(GICv4Command.sync(vpe: vpeID))
       return self.synchronized(batch)
     }
   }
@@ -154,7 +167,7 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   public mutating func unmapVpe(_ vpe: inout GICv4Vpe, last: Bool = true) -> Bool {
     guard vpe.residency == .parked else { return false }
     let unmap = GICv4Command.unmapVpe(vpe: vpe.id, last: last)
-    var batch = synchronizedBatch(unmap, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(unmap, GICv4Command.sync(vpe: vpe.id))
     guard synchronized(batch) else { return false }
     return vpe.unmapped()
   }
@@ -169,7 +182,7 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
     guard let command = GICv4Command.mapInterrupt(
       device: device, event: event, vpe: vpe.id, intid: intid)
     else { return false }
-    var batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
     return synchronized(batch)
   }
 
@@ -177,7 +190,7 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   /// own vLPI. The vPE operand is the new target vPE.
   public mutating func moveRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {
     let command = GICv4Command.moveInterrupt(device: device, event: event, vpe: vpe.id)
-    var batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
     return synchronized(batch)
   }
 
@@ -185,14 +198,14 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   /// releases the interrupt's software bookkeeping.
   public mutating func discardRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {
     let command = GICv4Command.discard(device: device, event: event)
-    var batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
     return synchronized(batch)
   }
 
   /// Reload every cached vLPI configuration of a vPE after wholesale guest
   /// property-table replacement.
   public mutating func invalidateAll(vpe: GICv4Vpe) -> Bool {
-    var batch = synchronizedBatch(
+    let batch = synchronizedBatch(
       GICv4Command.invalidateAll(vpe: vpe.id), GICv4Command.sync(vpe: vpe.id))
     return synchronized(batch)
   }

@@ -78,5 +78,7 @@ enum TarwinDriversAdrenoGpuOperatorContract {
         are not evidence about Adreno hardware, a native requester, a booted kernel
         or the hosted Metal driver; no S23+ was attached.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }

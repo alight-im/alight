@@ -134,5 +134,7 @@ enum TarwinDriversUsbSerialOperatorContract {
         - RS-485 direction control and hardware flow control settings, which ACM
           has no request for.
         """#)
+
+        // tarwin-operator-conversion-source-end
     }
 }
