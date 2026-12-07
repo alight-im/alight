@@ -85,7 +85,15 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
     next.active = selection.slot
     if slot == .a { next.a.tries = selection.remaining }
     else { next.b.tries = selection.remaining }
-    guard store.write(next), store.read() == next else { return .persistenceUncertain }
+    // The decrement and any slot switch commit as one durable transition. As
+    // with update arming and recovery consumption, an exactly committed
+    // readback is already complete even when the store lost the write
+    // acknowledgement: the readback proves the try was spent exactly once,
+    // while treating the transition as uncertain would spend another try on
+    // every later boot attempt of a machine whose store merely loses
+    // acknowledgements.
+    _ = store.write(next)
+    guard store.read() == next else { return .persistenceUncertain }
   }
   return .slot(slot)
 }

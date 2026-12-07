@@ -1,4 +1,5 @@
 import KCore
+internal import _Volatile
 
 /// Memory-mapped TPM CRB register offsets. The locality registers are
 /// relative to a locality window; the control registers are relative to the
@@ -301,5 +302,156 @@ public struct TPMCRB<R: TPMCRBRegisters, C: ByteBuffer, P: ByteBuffer>: TpmPort 
     }
     stopped = false
     return UInt64(expected)
+  }
+}
+
+/// Architecture ordering evidence for a memory-mapped CRB aperture.
+///
+/// CRB command and response memory are shared with a device. Volatile access
+/// prevents the compiler from deleting the register or byte accesses, but it
+/// is not by itself the platform's DMA/device ordering rule. Architecture
+/// code supplies the ordering primitive for its memory model: an aarch64
+/// implementation issues the required device-memory barrier, while an x64
+/// implementation may use the architecture's architectural store/load fence
+/// or a compiler-level fence when the memory type already provides the
+/// required device ordering. Implementations must not allocate, sleep or use
+/// interrupts.
+public protocol TPMCRBMemoryOrdering {
+  /// Order all command-window byte writes before the CRB start register write.
+  @_semantics("tarwin.context.any")
+  mutating func orderCommandWrites()
+  /// Order completion evidence before response-window byte reads.
+  @_semantics("tarwin.context.any")
+  mutating func orderResponseReads()
+}
+
+/// Volatile memory-mapped access to one composition-admitted contiguous CRB
+/// locality-zero/control aperture.
+///
+/// Construction consumes the noncopyable composition token. The two supplied
+/// addresses are caller virtual mappings, never physical ACPI addresses:
+/// architecture composition must already have mapped exactly
+/// `admission.localityWindowAddress` and `admission.controlAreaAddress` with
+/// device-memory attributes. The compiler cannot prove that mapping here,
+/// but consuming the token prevents a second transport owner. The type owns
+/// neither mapping and performs no allocation, interrupt use, caching or
+/// retry policy.
+public struct TPMCRBMemoryMappedRegisters<O: TPMCRBMemoryOrdering>: TPMCRBRegisters {
+  /// Virtual base of the mapped locality-zero window.
+  public let localityBaseAddress: UInt
+  /// Virtual base of the mapped ACPI-published control area.
+  public let controlBaseAddress: UInt
+  private var ordering: O
+
+  /// Create access to already mapped aperture addresses. Construction
+  /// refuses null or unaligned bases and arithmetic unable to represent the
+  /// last architectural register. It performs no device access.
+  @unsafe public init?(
+    localityBaseAddress: UInt,
+    controlBaseAddress: UInt,
+    admission: consuming TPMCRBControlAdmission,
+    ordering: O
+  ) {
+    guard admission.registerWindowBytes == TPMCRBControlSurfaceShape.registerWindowBytes,
+      localityBaseAddress != 0, controlBaseAddress != 0,
+      localityBaseAddress & 3 == 0, controlBaseAddress & 7 == 0
+    else { return nil }
+    let (_, localityOverflow) = localityBaseAddress.addingReportingOverflow(
+      UInt(TPMCRBLayout.controlExtension) + 4)
+    let (_, controlOverflow) = controlBaseAddress.addingReportingOverflow(
+      UInt(TPMCRBLayout.controlAreaSize) - 1)
+    guard !localityOverflow, !controlOverflow else { return nil }
+    self.localityBaseAddress = localityBaseAddress
+    self.controlBaseAddress = controlBaseAddress
+    self.ordering = ordering
+  }
+
+  private func localityRegister(_ offset: UInt64) -> VolatileMappedRegister<UInt32> {
+    VolatileMappedRegister<UInt32>(unsafeBitPattern: localityBaseAddress + UInt(offset))
+  }
+
+  private func controlRegister(_ offset: UInt64) -> VolatileMappedRegister<UInt32> {
+    VolatileMappedRegister<UInt32>(unsafeBitPattern: controlBaseAddress + UInt(offset))
+  }
+
+  private func controlRegister64(_ offset: UInt64) -> VolatileMappedRegister<UInt64> {
+    VolatileMappedRegister<UInt64>(unsafeBitPattern: controlBaseAddress + UInt(offset))
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func localityState() -> UInt32 {
+    localityRegister(TPMCRBLayout.localityState).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func setLocalityControl(_ value: UInt32) {
+    localityRegister(TPMCRBLayout.localityControl).store(value)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func controlRequest() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlRequest).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func setControlRequest(_ value: UInt32) {
+    controlRegister(TPMCRBLayout.controlRequest).store(value)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func controlStatus() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlStatus).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func controlCancel() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlCancel).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func setControlCancel(_ value: UInt32) {
+    controlRegister(TPMCRBLayout.controlCancel).store(value)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func controlStart() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlStart).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func setControlStart(_ value: UInt32) {
+    controlRegister(TPMCRBLayout.controlStart).store(value)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func commandSize() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlCommandSize).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func commandAddress() -> UInt64 {
+    let low = controlRegister(TPMCRBLayout.controlCommandAddressLow).load()
+    let high = controlRegister(TPMCRBLayout.controlCommandAddressHigh).load()
+    return UInt64(low) | UInt64(high) << 32
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func responseSize() -> UInt32 {
+    controlRegister(TPMCRBLayout.controlResponseSize).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func responseAddress() -> UInt64 {
+    controlRegister64(TPMCRBLayout.controlResponseAddress).load()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func orderCommandWrites() {
+    ordering.orderCommandWrites()
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func orderResponseReads() {
+    ordering.orderResponseReads()
   }
 }

@@ -211,9 +211,11 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>
   ) -> Bool {
     guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
+      unsafe slots.baseAddress != nil,
       let policy = tree.policy(job), cells.count > 0,
       cells.count <= Int(policy.handlesPerProcess),
-      cells.count <= Int(HandleLayout.maximumSlots)
+      cells.count <= Int(HandleLayout.maximumSlots),
+      unsafe cells.baseAddress != nil
     else { return false }
     for i in slots.indices where unsafe slots[i].thread != nil { return false }
     return true

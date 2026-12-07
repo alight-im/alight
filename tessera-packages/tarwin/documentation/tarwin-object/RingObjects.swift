@@ -57,7 +57,7 @@ enum RingObjects {
         """#)
 
         DocText(#"""
-        Creation is one pre-publication edge in caller-pinned storage: validate and publish the fixed wire header, construct the type-29 object header, initialize its pinned object storage and attach both kernel endpoints. Invalid memory or geometry touches neither half, and a later failure rewinds the unpublished wire before returning. This mirrors object construction everywhere else in the package: there is no hidden allocation and no instant at which a composition can observe a ring wire without its object identity or an object header without its endpoints.
+        Creation is one pre-publication edge in caller-pinned storage: validate and publish the fixed wire header, construct the type-29 object header, initialize its pinned object storage and attach both kernel endpoints. Invalid memory or geometry touches neither half, and a later failure rewinds the unpublished wire before returning. This mirrors object construction everywhere else in the package: there is no hidden allocation and no instant at which a composition can observe a ring wire without its object identity or an object header without its endpoints. The accounted creation form charges the header plus the fixed kernel endpoint state to the owning job before identity issuance. It deliberately does not charge the shared ring mapping again: that backing is Memory-object storage with its own owner and lifetime. A memory-ceiling refusal rewinds the still-private wire and leaves the job exactly at its prior accounting, while terminal object storage reclamation reverses the carried fixed charge exactly once.
         """#)
 
         DocText("Scale and lifetime").docHeading(1).tocID("scale")

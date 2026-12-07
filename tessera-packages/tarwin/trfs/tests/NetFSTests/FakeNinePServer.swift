@@ -50,6 +50,10 @@ final class FakeNinePServerTransport: NinePByteTransport {
   /// Wire evidence that the client used 9P2000.L's append-open authority
   /// rather than simulating append with a length read and a positioned write.
   private(set) var appendOpenSeen = false
+  /// Test-only server damage: mutate an append write but answer one byte
+  /// short. The client must treat this as terminal rather than completing
+  /// the indivisible append with a second racing transaction.
+  var shortAppendWrite = false
   var fidCount: Int { fids.count }
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
@@ -306,7 +310,8 @@ final class FakeNinePServerTransport: NinePByteTransport {
         node.data += [UInt8](repeating: 0, count: offset + count - node.data.count)
       }
       node.data.replaceSubrange(offset..<(offset + count), with: payload[16...])
-      return (.rWrite, NinePWire.u32(UInt32(count)))
+      let answered = shortAppendWrite && appendFids.contains(writeFid) && count != 0 ? count - 1 : count
+      return (.rWrite, NinePWire.u32(UInt32(answered)))
     case .tLOpen:
       guard payload.count == 8, let node = fids[u32(payload, 0)], !openFids.contains(u32(payload, 0))
       else { throw FakeFailure.badFid }

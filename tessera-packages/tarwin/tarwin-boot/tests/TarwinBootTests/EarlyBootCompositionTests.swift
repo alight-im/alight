@@ -44,6 +44,23 @@ private final class CompositionWritableHandoff {
   }
 }
 
+
+/// Writable raw storage for a measured boot-set artifact. The composition
+/// treats the bytes as immutable once admitted; the test owns the allocation
+/// so it can model hostile mutation without writing through memory Swift
+/// believes belongs to an immutable array.
+private final class CompositionWritableBootSet {
+  let bytes: UnsafeMutableRawBufferPointer
+
+  init(fixture: CompositionFixture) {
+    bytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: fixture.bootSet.count, alignment: 16)
+    for index in fixture.bootSet.indices { bytes[index] = fixture.bootSet[index] }
+  }
+
+  deinit { bytes.deallocate() }
+}
+
 private func admitWritableComposition(
   _ fixture: CompositionFixture, handoff: CompositionWritableHandoff,
   into composition: inout EarlyBootComposition
@@ -80,14 +97,23 @@ private func establishWritableCompositionInventory(
 private func admitWritableCompositionACPIInventory(
   fixture: CompositionFixture, handoff: CompositionWritableHandoff,
   into composition: inout EarlyBootComposition,
-  scratch: CompositionACPIInventoryScratch
+  scratch: CompositionACPIInventoryScratch, admitHold: Bool = true
 ) -> EarlyBootCompositionFailure? {
   let mapBytes = UnsafeRawBufferPointer(
     start: handoff.map.baseAddress, count: handoff.map.count)
-  if case .failure(let failure) = composition.admitACPIProcessorInventory(
+  var count = 0
+  switch composition.admitACPIProcessorInventory(
     compositionACPIMemory(), family: .x64, into: scratch.storage,
     map: mapBytes, at: fixture.mapAddress)
-  { return failure }
+  {
+  case .failure(let failure): return failure
+  case .success(let admitted): count = admitted
+  }
+  if admitHold {
+    let processors = UnsafeBufferPointer(rebasing: scratch.storage[..<count])
+    guard admitCompositionX64SecondaryHold(into: &composition, processors: processors)
+    else { return .secondaryProcessorHoldInventoryMismatch }
+  }
   admitCompositionTrampoline(&composition)
   return nil
 }
@@ -105,26 +131,34 @@ private func fixtureBootSet() -> [UInt8] {
 }
 
 private func compositionFixture(
-  usableRegions: [PhysicalRegion], extraRegions: [PhysicalRegion] = []
+  usableRegions: [PhysicalRegion], extraRegions: [PhysicalRegion] = [],
+  firmwareCoverageLength: UInt64 = 0x1000, mapStreamBase: UInt64 = 0x12000
 ) -> CompositionFixture {
   var regions = [
     PhysicalRegion(base: 0x10000, length: 0x1000, kind: 8, attributes: 0),
-    PhysicalRegion(base: 0x12000, length: 0x1000, kind: 8, attributes: 0),
+    PhysicalRegion(base: mapStreamBase, length: 0x1000, kind: 8, attributes: 0),
     PhysicalRegion(base: 0x20000, length: 0x1800, kind: 7, attributes: 0),
     PhysicalRegion(base: 0x30000, length: 0x800, kind: 1, attributes: 0),
     PhysicalRegion(base: 0x30800, length: 0x800, kind: 5, attributes: 0),
     PhysicalRegion(base: 0x40000, length: 0x1000, kind: 1, attributes: 0),
-    PhysicalRegion(base: 0x50000, length: 0x1000, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x50000, length: firmwareCoverageLength, kind: 1, attributes: 0),
   ]
   regions.append(contentsOf: usableRegions)
   regions.append(contentsOf: extraRegions)
+  // The descriptor stream's own backing must cover every byte the enlarged
+  // test machine admits, not merely the small fixture's first page. Keep the
+  // reservation page-granular because boot memory ownership is handed out in
+  // pages even though the byte protocol itself only requires exact coverage.
+  let mapStreamBytes = UInt64(regions.count) * 32
+  regions[1] = PhysicalRegion(
+    base: mapStreamBase, length: (mapStreamBytes + 0xfff) & ~0xfff, kind: 8, attributes: 0)
   regions.sort { $0.base < $1.base }
   let log = verificationLog()
   var info = emptyBootInfo()
   info.year = 26
   info.month = 11
   info.week = 1
-  info.mapAddress = 0x12000
+  info.mapAddress = mapStreamBase
   info.deviceTree = 0x50000
   info.rsdp = 0x50800
   info.mapCount = UInt64(regions.count)
@@ -146,8 +180,37 @@ private func compositionFixture(
   return CompositionFixture(
     info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
     map: map, log: log, bootSet: fixtureBootSet(),
-    blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: usable,
+    blockAddress: 0x10000, mapAddress: mapStreamBase, usableBytes: usable,
     inventoryScratch: CompositionMemoryInventoryScratch(count: regions.count))
+}
+
+/// A handoff whose device-tree header prefix is validly reserved while the
+/// remainder of the complete flattened tree is either unbacked or allocator-
+/// usable. TBIB's structural proof covers only the 40-byte prefix, so these
+/// originally admitted maps exercise complete-tree ownership without the
+/// post-admission substitutions BO-160 correctly rejects as fingerprints.
+private func partialDeviceTreeOwnershipFixture(usableTail: Bool) -> CompositionFixture {
+  let tail = usableTail
+    ? [PhysicalRegion(base: 0x50028, length: 0xfd8, kind: 0, attributes: 0)] : []
+  var fixture = compositionFixture(
+    usableRegions: twoUsableRegions(), extraRegions: tail, firmwareCoverageLength: 0x28)
+  fixture.info.rsdp = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
+}
+
+/// A handoff whose checksum-covered RSDP is validly reserved while the XSDT
+/// and MADT chain beyond the structural prefix is unbacked or allocator-
+/// usable. This is the ownership hole structural TBIB validation cannot
+/// close because revision 1 proves only the fixed RSDP prefix.
+private func partialACPIChainOwnershipFixture(usableTail: Bool) -> CompositionFixture {
+  let tail = usableTail
+    ? [PhysicalRegion(base: 0x50824, length: 0x7dc, kind: 0, attributes: 0)] : []
+  var fixture = compositionFixture(
+    usableRegions: twoUsableRegions(), extraRegions: tail, firmwareCoverageLength: 0x824)
+  fixture.info.deviceTree = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
 }
 
 private func admitCompositionMeasuredBoot(
@@ -317,6 +380,7 @@ private let compositionACPIXSDT = 0x50840
 private let compositionACPIMADT = 0x50880
 private let compositionACPIFADT = 0x50A00
 private let compositionACPISPCR = 0x50C00
+private let compositionACPITPM2 = 0x50E00
 
 private func putHostLE(_ memory: inout HostBytes, at offset: Int, value: UInt64, width: Int) {
   for index in 0..<width {
@@ -377,9 +441,28 @@ private func compositionSPCRTable(
   return table
 }
 
+private func compositionTPM2Table(
+  startMethod: UInt32 = 7, controlAddress: UInt64 = 0x70000,
+  logMinimumLength: UInt32 = 0, logAddress: UInt64 = 0
+) -> [UInt8] {
+  var table = Array(repeating: UInt8(0), count: 76)
+  table.replaceSubrange(0..<4, with: "TPM2".utf8)
+  putLE(&table, at: 4, value: 76, width: 4)
+  table[8] = 4
+  putLE(&table, at: 40, value: controlAddress, width: 8)
+  putLE(&table, at: 48, value: UInt64(startMethod), width: 4)
+  putLE(&table, at: 64, value: UInt64(logMinimumLength), width: 4)
+  putLE(&table, at: 68, value: logAddress, width: 8)
+  var sum: UInt8 = 0
+  for byte in table { sum &+= byte }
+  table[9] = 0 &- sum
+  return table
+}
+
 private func compositionACPIMemory(
   records: [UInt8]? = nil, count: Int = 0x51000, includeFADT: Bool = false,
-  includeSPCR: Bool = false, spcr: [UInt8]? = nil
+  includeSPCR: Bool = false, spcr: [UInt8]? = nil,
+  includeTPM2: Bool = false, tpm2: [UInt8]? = nil
 ) -> HostBytes {
   var memory = HostBytes(count: count)
   let records = records
@@ -397,6 +480,7 @@ private func compositionACPIMemory(
   var entries = [compositionACPIMADT]
   if includeFADT { entries.append(compositionACPIFADT) }
   if includeSPCR { entries.append(compositionACPISPCR) }
+  if includeTPM2 { entries.append(compositionACPITPM2) }
   let xsdtBytes = 36 + 8 * entries.count
   putHostLE(
     &memory, at: compositionACPIXSDT, value: UInt64(ACPIFirmwareTableLayout.xsdtSignature),
@@ -432,6 +516,12 @@ private func compositionACPIMemory(
     let table = spcr ?? compositionSPCRTable()
     for (index, byte) in table.enumerated() {
       memory.putByte(UInt64(compositionACPISPCR + index), value: byte)
+    }
+  }
+  if includeTPM2 {
+    let table = tpm2 ?? compositionTPM2Table()
+    for (index, byte) in table.enumerated() {
+      memory.putByte(UInt64(compositionACPITPM2 + index), value: byte)
     }
   }
   return memory
@@ -601,6 +691,36 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
     count: count)
 }
 
+/// A composition ready for x64 processor publication. The caller keeps
+/// `fixture` and `scratch` alive because the composition deliberately records
+/// their pinned artifact memory rather than copying it.
+private func x64PublicationReadyComposition(
+  fixture: CompositionFixture, scratch: CompositionACPIInventoryScratch
+) -> EarlyBootComposition? {
+  var composition = EarlyBootComposition()
+  guard admitComposition(fixture, into: &composition) == nil,
+    establishCompositionInventory(fixture, into: &composition) == nil,
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil
+  else { return nil }
+  return composition
+}
+
+/// Drive and publish the test machine through composition-mediated startup
+/// evidence. `nil` means publication succeeded; the exact failure otherwise.
+private func publishCompositionPopulation(
+  _ composition: inout EarlyBootComposition,
+  states: inout [UInt8], publication: inout [PublishedCPU]
+) -> EarlyBootCompositionFailure? {
+  var failure: EarlyBootCompositionFailure?
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
+    if case .failure(let exact) = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { failure = exact }
+  }
+  return failure
+}
+
 @Test func compositionReachesTheEstablishedHeapWithInventoryDerivedSizing() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
@@ -667,6 +787,14 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
     Issue.record("boot entropy handout refused"); return
   }
   #expect(composition.bootEntropyAdmitted && !composition.bootEntropySeedHeld)
+  var digestScratch = BootSetBlake3Scratch()
+  var inventoryAdmitted = false
+  withKernelBootInventoryDriver { drivers in
+    if case .success = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &digestScratch)
+    { inventoryAdmitted = true }
+  }
+  #expect(inventoryAdmitted)
   guard case .success(let layout) = composition.establishHeap(
     allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   else { Issue.record("heap establishment refused"); return }
@@ -676,6 +804,146 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(
     layout.heapExtent.length == 4 << 20 && composition.heapEstablished
       && layout.heapExtent.base == 0xffff_9000_0000_0000 + 5 * 4096)
+}
+
+@Test func heapEstablishmentRequiresTheMeasuredBootSetInventory() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareCompositionForHeap(
+    fixture, scratch: scratch, into: &composition, admitBootSetInventory: false)
+
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .bootSetInventoryNotAdmitted && composition.heapLayout == nil
+      && !composition.heapEstablished)
+}
+
+@Test func bootSetInventoryAdmitsTheMeasuredConfigurationDigest() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var digestScratch = BootSetBlake3Scratch()
+  var admitted = false
+  withKernelBootInventoryDriver { drivers in
+    if case .success = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &digestScratch)
+    { admitted = true }
+  }
+  #expect(admitted && composition.kernelBootSetInventory != nil)
+}
+
+@Test func bootSetInventoryRejectsAConfigurationMeasurementOfOtherBytes() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.log = verificationLog(configurationDigest: [UInt8](repeating: 2, count: 32))
+  fixture.info.logSize = UInt64(fixture.log.count)
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var digestScratch = BootSetBlake3Scratch()
+  var failure: EarlyBootCompositionFailure?
+  withKernelBootInventoryDriver { drivers in
+    if case .failure(let exact) = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &digestScratch)
+    { failure = exact }
+  }
+  #expect(
+    failure == .bootConfigurationMeasurementDigestMismatch
+      && composition.kernelBootSetInventory == nil)
+}
+
+@Test func bootConfigurationAdmissionBindsMeasuredSlotAndOptionsExactlyOnce() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.slot = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  var digestScratch = BootSetBlake3Scratch()
+  withKernelBootInventoryDriver { drivers in
+    guard case .success = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &digestScratch)
+    else { Issue.record("inventory admission refused"); return }
+  }
+
+  var admitted: KernelBootConfiguration?
+  if case .success(let configuration) = composition.admitBootConfiguration() {
+    admitted = configuration
+  }
+  #expect(
+    admitted == KernelBootConfiguration(slot: 0, kernelOptions: 0, securityVersion: 7)
+      && composition.bootConfiguration == admitted)
+  var repeated: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitBootConfiguration() { repeated = exact }
+  #expect(repeated == .bootConfigurationAlreadyAdmitted)
+}
+
+@Test func bootConfigurationAdmissionNamesSlotAndOptionSubstitutionExactly() throws {
+  var optionFixture = compositionFixture(usableRegions: twoUsableRegions())
+  optionFixture.info.slot = 0
+  optionFixture.info.options = 1
+  optionFixture.block = (0..<4096).map { bootInfoByte(optionFixture.info, offset: UInt64($0)) }
+  let fixtures = [
+    (compositionFixture(usableRegions: twoUsableRegions()), EarlyBootCompositionFailure.bootConfigurationSlotMismatch(configuration: 0, handoff: 1)),
+    (optionFixture, EarlyBootCompositionFailure.bootCommandOptionsMismatch(configuration: 0, handoff: 1)),
+  ]
+  for (fixture, expected) in fixtures {
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+    var digestScratch = BootSetBlake3Scratch()
+    withKernelBootInventoryDriver { drivers in
+      guard case .success = composition.admitKernelBootSetInventory(
+        driverNames: drivers, digestScratch: &digestScratch)
+      else { Issue.record("inventory admission refused"); return }
+    }
+    var failure: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.admitBootConfiguration() { failure = exact }
+    #expect(failure == expected && composition.bootConfiguration == nil)
+  }
+}
+
+@Test func kernelBootConfigurationParserReadsOnlyTheCanonicalWireForm() throws {
+  let canonical = Array(
+    "{\"flags\":[\"debug\",\"serial\"],\"kernelOptions\":[0,1,63],\"securityVersion\":7,\"slot\":\"recovery\"}".utf8)
+  canonical.withUnsafeBytes { bytes in
+    guard case .success(let configuration) = parseKernelBootConfiguration(bytes)
+    else { Issue.record("canonical configuration refused"); return }
+    #expect(
+      configuration
+        == KernelBootConfiguration(
+          slot: 2, kernelOptions: (UInt64(1) << 63) | 3, securityVersion: 7))
+  }
+  let unsortedFlags = Array(
+    "{\"flags\":[\"serial\",\"debug\"],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"A\"}".utf8)
+  unsortedFlags.withUnsafeBytes { bytes in
+    #expect(parseKernelBootConfiguration(bytes) == .failure(.nonCanonicalFlags))
+  }
+  let duplicateOptions = Array(
+    "{\"flags\":[],\"kernelOptions\":[1,1],\"securityVersion\":7,\"slot\":\"A\"}".utf8)
+  duplicateOptions.withUnsafeBytes { bytes in
+    #expect(parseKernelBootConfiguration(bytes) == .failure(.invalidKernelOptions))
+  }
+  let overflowingVersion = Array(
+    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":99999999999999999999999999999999999999999999999999,\"slot\":\"A\"}".utf8)
+  overflowingVersion.withUnsafeBytes { bytes in
+    #expect(parseKernelBootConfiguration(bytes) == .failure(.invalidSecurityVersion))
+  }
+  let maximumVersion = Array(
+    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":9007199254740991,\"slot\":\"A\"}".utf8)
+  maximumVersion.withUnsafeBytes { bytes in
+    #expect(
+      parseKernelBootConfiguration(bytes)
+        == .success(KernelBootConfiguration(
+          slot: 0, kernelOptions: 0, securityVersion: 9_007_199_254_740_991)))
+  }
 }
 
 @Test func heapEstablishmentRequiresTheMeasuredKernelExtent() throws {
@@ -810,9 +1078,10 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   // is the scale measurement.
   let filler = (0..<4096).map {
     PhysicalRegion(
-      base: 0x0100_0000 + UInt64($0) * 0x1000, length: 0x1000, kind: 1, attributes: 0)
+      base: 0x0200_0000 + UInt64($0) * 0x1000, length: 0x1000, kind: 1, attributes: 0)
   }
-  let fixture = compositionFixture(usableRegions: twoUsableRegions(), extraRegions: filler)
+  let fixture = compositionFixture(
+    usableRegions: twoUsableRegions(), extraRegions: filler, mapStreamBase: 0x80000)
   let clock = ContinuousClock()
   var completed = 0
   let elapsed = clock.measure {
@@ -2138,14 +2407,12 @@ private func publishARMCompositionPopulation(
 }
 
 @Test func deviceTreeInventoryInUsableMemoryIsRefusedBeforeAdmission() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let fixture = partialDeviceTreeOwnershipFixture(usableTail: true)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 0
   let scratch = CompositionDeviceTreeInventoryScratch()
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
       compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
       map: bytes, at: fixture.mapAddress)
@@ -2153,19 +2420,15 @@ private func publishARMCompositionPopulation(
   }
   #expect(failure == .deviceTreeInventoryOwnership(.deviceTreeInUsableMemory))
   #expect(composition.admittedDeviceTreeProcessorCount == nil)
-  try #require(
-    admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
 }
 
 @Test func uncoveredDeviceTreeInventoryMemoryIsRefusedBeforeAdmission() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let fixture = partialDeviceTreeOwnershipFixture(usableTail: false)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 2
   let scratch = CompositionDeviceTreeInventoryScratch()
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
       compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
       map: bytes, at: fixture.mapAddress)
@@ -2193,40 +2456,35 @@ private func publishARMCompositionPopulation(
   #expect(composition.admittedDeviceTreeProcessorCount == nil)
 }
 
-@Test func acpiInventoryInUsableMemoryIsRefusedBeforeAdmission() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+@Test func acpiInventoryChainInUsableMemoryIsRefusedBeforeAdmission() throws {
+  let fixture = partialACPIChainOwnershipFixture(usableTail: true)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 0
   let scratch = CompositionACPIInventoryScratch()
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitACPIProcessorInventory(
       compositionACPIMemory(), family: .x64, into: scratch.storage,
       map: bytes, at: fixture.mapAddress)
     { failure = exact }
   }
-  #expect(failure == .acpiInventoryOwnership(.rsdpInUsableMemory))
+  #expect(failure == .acpiInventoryOwnership(.xsdtInUsableMemory))
   #expect(composition.admittedACPIProcessorCount == nil)
-  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
 }
 
-@Test func uncoveredACPIInventoryMemoryIsRefusedBeforeAdmission() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+@Test func uncoveredACPIInventoryChainIsRefusedBeforeAdmission() throws {
+  let fixture = partialACPIChainOwnershipFixture(usableTail: false)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 2
   let scratch = CompositionACPIInventoryScratch()
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitACPIProcessorInventory(
       compositionACPIMemory(), family: .x64, into: scratch.storage,
       map: bytes, at: fixture.mapAddress)
     { failure = exact }
   }
-  #expect(failure == .acpiInventoryOwnership(.uncoveredRSDP))
+  #expect(failure == .acpiInventoryOwnership(.uncoveredXSDT))
   #expect(composition.admittedACPIProcessorCount == nil)
 }
 
@@ -2571,13 +2829,39 @@ private func establishedComposition(
 private func prepareCompositionForHeap(
   _ fixture: CompositionFixture, scratch: CompositionACPIInventoryScratch,
   into composition: inout EarlyBootComposition, admitKernelImage: Bool = true,
-  admitKernelEntry: Bool = true
+  admitKernelEntry: Bool = true, admitBootSetInventory: Bool = true,
+  measuredBootSet: UnsafeRawBufferPointer? = nil,
+  measuredAdmission: ((inout EarlyBootComposition) -> Bool)? = nil
 ) throws {
   try #require(admitComposition(fixture, into: &composition) == nil)
   if admitKernelEntry {
     try #require(admitKernelEntryCompositionX64(&composition, tbibPhysical: fixture.blockAddress) == nil)
   }
-  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  if let measuredAdmission {
+    try #require(measuredAdmission(&composition))
+  } else if let measuredBootSet {
+    var bootSetAdmitted = false
+    fixture.log.withUnsafeBytes { log in
+      if case .success = composition.admitMeasuredBoot(
+        log: log, at: fixture.info.logAddress,
+        bootSet: measuredBootSet, at: fixture.info.bootSet,
+        readPCR: livePCRReader(for: fixture.log))
+      { bootSetAdmitted = true }
+    }
+    try #require(bootSetAdmitted)
+  } else {
+    try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  }
+  if admitBootSetInventory {
+    var bootSetDigestScratch = BootSetBlake3Scratch()
+    var bootSetInventoryAdmitted = false
+    withKernelBootInventoryDriver { drivers in
+      if case .success = composition.admitKernelBootSetInventory(
+        driverNames: drivers, digestScratch: &bootSetDigestScratch)
+      { bootSetInventoryAdmitted = true }
+    }
+    try #require(bootSetInventoryAdmitted)
+  }
   if admitKernelImage {
     try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
   }
@@ -2873,30 +3157,25 @@ private func compositionDrive(
 }
 
 @Test func psciTreeInUsableMemoryIsExactOwnershipEvidence() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let fixture = partialDeviceTreeOwnershipFixture(usableTail: true)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 0
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitAArch64PSCI(
       compositionDeviceTreeMemory(), map: bytes, at: fixture.mapAddress)
     { failure = exact }
   }
   #expect(failure == .psciTreeOwnership(.deviceTreeInUsableMemory))
   #expect(composition.aarch64PSCIDiscovery == nil)
-  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
 }
 
 @Test func uncoveredPSCITreeMemoryIsExactOwnershipEvidence() throws {
-  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let fixture = partialDeviceTreeOwnershipFixture(usableTail: false)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var map = fixture.map
-  map[6 * 32 + 16] = 2
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitAArch64PSCI(
       compositionDeviceTreeMemory(), map: bytes, at: fixture.mapAddress)
     { failure = exact }
@@ -2906,25 +3185,20 @@ private func compositionDrive(
 }
 
 @Test func psciACPIChainInUsableMemoryIsExactOwnershipEvidence() throws {
-  var fixture = compositionFixture(usableRegions: twoUsableRegions())
-  fixture.info.deviceTree = 0
-  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  let fixture = partialACPIChainOwnershipFixture(usableTail: true)
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   let acpiMemory = compositionACPIMemory(
     records: compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1),
     includeFADT: true)
-  var map = fixture.map
-  map[6 * 32 + 16] = 0
   var failure: EarlyBootCompositionFailure?
-  map.withUnsafeBytes { bytes in
+  fixture.map.withUnsafeBytes { bytes in
     if case .failure(let exact) = composition.admitAArch64PSCI(
       acpiMemory, map: bytes, at: fixture.mapAddress)
     { failure = exact }
   }
-  #expect(failure == .psciACPIOwnership(.rsdpInUsableMemory))
+  #expect(failure == .psciACPIOwnership(.xsdtInUsableMemory))
   #expect(composition.aarch64PSCIDiscovery == nil)
-  try #require(admitCompositionPSCI(fixture: fixture, into: &composition, memory: acpiMemory) == nil)
 }
 
 @Test func psciFADTAloneInUsableMemoryIsNamedPerTable() throws {
@@ -3248,7 +3522,8 @@ private func rawStatesController(
   let acpiScratch = CompositionACPIInventoryScratch()
   try #require(
     admitWritableCompositionACPIInventory(
-      fixture: fixture, handoff: handoff, into: &composition, scratch: acpiScratch) == nil)
+      fixture: fixture, handoff: handoff, into: &composition, scratch: acpiScratch,
+      admitHold: false) == nil)
 
   guard let blockBase = handoff.block.baseAddress else { return }
   let before = (0..<64).map { handoff.block[$0] }
@@ -3671,11 +3946,21 @@ private func admitCompositionACPIInventoryOnly(
   scratch: CompositionACPIInventoryScratch
 ) -> EarlyBootCompositionFailure? {
   var failure: EarlyBootCompositionFailure?
+  var count = 0
   fixture.map.withUnsafeBytes { map in
-    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+    switch composition.admitACPIProcessorInventory(
       compositionACPIMemory(), family: .x64, into: scratch.storage,
       map: map, at: fixture.mapAddress)
-    { failure = exact }
+    {
+    case .failure(let exact): failure = exact
+    case .success(let admitted): count = admitted
+    }
+  }
+  if failure == nil && count > 0 {
+    let processors = UnsafeBufferPointer(rebasing: scratch.storage[..<count])
+    if !admitCompositionX64SecondaryHold(into: &composition, processors: processors) {
+      failure = .secondaryProcessorHoldInventoryMismatch
+    }
   }
   return failure
 }
@@ -4592,30 +4877,53 @@ private func admitCompositionDeviceTreeInventoryFamily(
 }
 
 @Test func kernelImageOwnershipNamesUsableNonReservedAndIncompleteCoverage() throws {
-  let cases: [(UInt8, UInt64, KernelImageOwnershipFailure)] = [
-    (0, 0x1000, .kernelImageInUsableMemory),
-    (7, 0x1000, .kernelImageOverlapsNonReservedMemory(kind: 7)),
-    (1, 0x800, .uncoveredKernelImageExtent(coveredBytes: 0x800, requiredBytes: 0x1000)),
+  let cases: [(PhysicalRegion?, KernelImageOwnershipFailure)] = [
+    (
+      PhysicalRegion(base: 0x41000, length: 0x1000, kind: 0, attributes: 0),
+      .kernelImageInUsableMemory
+    ),
+    (
+      PhysicalRegion(base: 0x41000, length: 0x1000, kind: 7, attributes: 0),
+      .kernelImageOverlapsNonReservedMemory(kind: 7)
+    ),
+    (
+      nil,
+      .uncoveredKernelImageExtent(coveredBytes: 0x1000, requiredBytes: 0x2000)
+    ),
   ]
-  for (kind, length, expected) in cases {
-    let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  for (followingRegion, expected) in cases {
+    let fixture = compositionFixture(
+      usableRegions: twoUsableRegions(), extraRegions: followingRegion.map { [$0] } ?? [])
     var composition = EarlyBootComposition()
+    // Structural handoff admission proves only the first 4 KiB because TBIB
+    // carries no length. The exact 8 KiB measured extent therefore reaches
+    // the ownership binder with these originally admitted maps rather than
+    // through impossible post-admission map mutation.
     try #require(admitComposition(fixture, into: &composition) == nil)
-    var map = fixture.map
-    // The kernel-reservation descriptor is the sorted fixture's sixth entry.
-    map[5 * 32 + 16] = kind
-    for byte in 0..<8 {
-      map[5 * 32 + 8 + byte] = UInt8(truncatingIfNeeded: length >> UInt64(8 * byte))
-    }
     var failure: EarlyBootCompositionFailure?
-    map.withUnsafeBytes { bytes in
+    fixture.map.withUnsafeBytes { bytes in
       if case .failure(let exact) = composition.admitKernelImageExtent(
-        physicalBase: 0x40000, length: 0x1000, map: bytes, at: fixture.mapAddress)
+        physicalBase: 0x40000, length: 0x2000, map: bytes, at: fixture.mapAddress)
       { failure = exact }
     }
     #expect(failure == .kernelImageOwnership(expected))
     #expect(composition.kernelImageExtent == nil)
   }
+
+  let coveredFixture = compositionFixture(
+    usableRegions: twoUsableRegions(),
+    extraRegions: [PhysicalRegion(base: 0x41000, length: 0x1000, kind: 1, attributes: 0)])
+  var coveredComposition = EarlyBootComposition()
+  try #require(admitComposition(coveredFixture, into: &coveredComposition) == nil)
+  var admitted = false
+  coveredFixture.map.withUnsafeBytes { bytes in
+    if case .success = coveredComposition.admitKernelImageExtent(
+      physicalBase: 0x40000, length: 0x2000, map: bytes, at: coveredFixture.mapAddress)
+    { admitted = true }
+  }
+  #expect(
+    admitted && coveredComposition.kernelImageExtent
+      == KernelImageExtent(base: 0x40000, length: 0x2000))
 }
 
 @Test func kernelImageCoverageDoesNotSumAcrossAHole() throws {
@@ -4646,13 +4954,19 @@ private func admitCompositionDeviceTreeInventoryFamily(
   // Use the inventory API rather than the test helper so the kernel extent
   // artifact remains absent for the first pre-machine refusal.
   var inventoryFailure: EarlyBootCompositionFailure?
+  var inventoryCount = 0
   fixture.map.withUnsafeBytes { map in
-    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+    switch composition.admitDeviceTreeProcessorInventory(
       compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
       map: map, at: fixture.mapAddress)
-    { inventoryFailure = exact }
+    {
+    case .failure(let exact): inventoryFailure = exact
+    case .success(let admitted): inventoryCount = admitted
+    }
   }
   try #require(inventoryFailure == nil)
+  let admittedProcessors = UnsafeBufferPointer(rebasing: scratch.storage[..<inventoryCount])
+  try #require(admitCompositionAArch64SecondaryHold(into: &composition, processors: admittedProcessors))
   try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
@@ -4923,6 +5237,188 @@ private final class CompositionUARTMock: UART16550Registers {
   #expect(composition.acpiSerialConsole == nil)
 }
 
+@Test func acpiTPM2EvidenceAdmitsFirmwareSelectionExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeTPM2: true)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitACPITPM2Interface(memory, map: map, at: fixture.mapAddress) {
+    case .success(.some(let interface)):
+      #expect(
+        interface.startMethod == .commandBuffer && interface.controlAddress == 0x70000
+          && interface.logAddress == 0)
+    case .success(nil):
+      Issue.record("valid TPM2 evidence produced no interface artifact")
+    case .failure(let failure):
+      Issue.record("valid TPM2 evidence was refused: \(failure)")
+    }
+    #expect(composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface != nil)
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiTPM2AlreadyAdmitted)
+    } else {
+      Issue.record("ACPI TPM2 evidence was admitted twice")
+    }
+  }
+}
+
+@Test func acpiTPM2EvidenceCanBeANegativeMachineAnswer() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory()
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitACPITPM2Interface(memory, map: map, at: fixture.mapAddress) {
+    case .success(let interface): #expect(interface == nil)
+    case .failure(let failure):
+      Issue.record("an XSDT without TPM2 was not negative evidence: \(failure)")
+    }
+  }
+  #expect(composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+}
+
+@Test func acpiTPM2EventLogTailMustAgreeWithTheImmutableHandoff() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true,
+    tpm2: compositionTPM2Table(
+      logMinimumLength: UInt32(fixture.info.logSize), logAddress: fixture.info.logAddress + 0x1000))
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(
+        failure == .acpiTPM2EventLogAddressMismatch(
+          table: fixture.info.logAddress + 0x1000, handoff: fixture.info.logAddress))
+    } else {
+      Issue.record("a contradictory TPM2 event-log address was admitted")
+    }
+  }
+  #expect(!composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+}
+
+@Test func acpiTPM2EventLogCapacityMustCoverTheHandedLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let tableBytes = UInt32(fixture.info.logSize) - 1
+  let memory = compositionACPIMemory(
+    includeTPM2: true,
+    tpm2: compositionTPM2Table(
+      logMinimumLength: tableBytes, logAddress: fixture.info.logAddress))
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(
+        failure == .acpiTPM2EventLogCapacityTooSmall(
+          tableBytes: tableBytes, handoffBytes: fixture.info.logSize))
+    } else {
+      Issue.record("a TPM2 log area too small for the handed log was admitted")
+    }
+  }
+  #expect(!composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+}
+
+@Test func duplicateACPITPM2TablesAreExactAmbiguityEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var memory = compositionACPIMemory(includeTPM2: true)
+  putHostLE(
+    &memory, at: compositionACPIXSDT + 36, value: UInt64(compositionACPITPM2), width: 8)
+  checksumHostACPI(
+    &memory, start: compositionACPIXSDT, length: 36 + 16, checksumOffset: 9)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiTPM2Discovery(.duplicateTPM2(entryIndex: 1)))
+    } else {
+      Issue.record("duplicate TPM2 firmware evidence was admitted")
+    }
+  }
+  #expect(!composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+
+  let corrected = compositionACPIMemory(includeTPM2: true)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      corrected, map: map, at: fixture.mapAddress)
+    {
+      Issue.record("corrected TPM2 evidence remained refused: \(failure)")
+    }
+  }
+  #expect(composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface != nil)
+}
+
+@Test func acpiTPM2EvidenceRequiresTheHandoffAndItsPinnedMap() throws {
+  var composition = EarlyBootComposition()
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let memory = compositionACPIMemory(includeTPM2: true)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .ordering(.handoffNotAdmitted))
+    } else {
+      Issue.record("TPM2 discovery preceded the immutable handoff")
+    }
+  }
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress + 32)
+    {
+      #expect(
+        failure == .memoryMapAddressMismatch(
+          admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+    } else {
+      Issue.record("TPM2 discovery accepted a substituted memory-map extent")
+    }
+    #expect(!composition.acpiTPM2EvidenceAdmitted)
+  }
+}
+
+@Test func acpiTPM2OwnershipNamesTheTableItself() throws {
+  let fixture = splitACPIOwnershipFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeTPM2: true)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiTPM2Ownership(.tpm2InUsableMemory))
+    } else {
+      Issue.record("an allocator-owned TPM2 table became measurement-interface evidence")
+    }
+  }
+  #expect(!composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+}
+
+@Test func acpiTPM2ControlAreaCannotOverlapAllocatorMemory() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true,
+    tpm2: compositionTPM2Table(controlAddress: 0x100000))
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .acpiTPM2Ownership(.controlAreaInUsableMemory))
+    } else {
+      Issue.record("an allocator-owned TPM control area became interface evidence")
+    }
+  }
+  #expect(!composition.acpiTPM2EvidenceAdmitted && composition.acpiTPM2Interface == nil)
+}
+
 @Test func malformedSerialConsoleEvidenceDoesNotConsumeCompositionAdmission() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
@@ -4995,13 +5491,15 @@ private final class CompositionUARTMock: UART16550Registers {
 }
 
 @Test func acpiSerialConsoleOwnershipRequiresReadableTableBacking() throws {
-  let fixture = splitACPIOwnershipFixture()
+  var fixture = splitACPIOwnershipFixture()
+  // Make the upper firmware-table span unbacked before the handoff itself is
+  // admitted. TBIB does not know the SPCR, so this is valid boot evidence
+  // rather than the post-admission mutation BO-160 fingerprints.
+  fixture.map[6 * 32 + 16] = 2
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var changedMap = fixture.map
-  changedMap[6 * 32 + 16] = 2
   let memory = compositionACPIMemory(includeSPCR: true)
-  changedMap.withUnsafeBytes { map in
+  fixture.map.withUnsafeBytes { map in
     if case .failure(let failure) = composition.admitACPISerial16550Console(
       memory, map: map, at: fixture.mapAddress)
     {
@@ -5357,7 +5855,7 @@ private func compositionBootSuccessStore(active: UInt8 = 1) -> CompositionBootSu
   #expect(store.writes == 0 && store.state?.b.confirmed == false)
 }
 
-@Test func bootSuccessConfirmationUsesOnlyTheAdmittedHandoffSlot() throws {
+@Test func bootSuccessCannotBeConfirmedBeforeTheMeasuredConfiguration() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   let scratch = CompositionACPIInventoryScratch()
   var composition = EarlyBootComposition()
@@ -5367,11 +5865,35 @@ private func compositionBootSuccessStore(active: UInt8 = 1) -> CompositionBootSu
   else { Issue.record("heap establishment refused"); return }
   var store = compositionBootSuccessStore()
 
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.confirmBootSuccess(store: &store) { failure = exact }
+  #expect(failure == .bootConfigurationNotAdmitted)
+  #expect(store.writes == 0 && store.state?.b.confirmed == false)
+}
+
+@Test func bootSuccessConfirmationUsesOnlyTheAdmittedHandoffSlot() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.slot = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareCompositionForHeap(fixture, scratch: scratch, into: &composition)
+  guard case .success = composition.admitBootConfiguration()
+  else { Issue.record("boot-configuration admission refused"); return }
+  guard case .success = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  else { Issue.record("heap establishment refused"); return }
+  var store = CompositionBootSuccessStore(
+    state: ProtectedSlotConfiguration(
+      active: 0,
+      a: SlotState(tries: 2, confirmed: false),
+      b: SlotState(tries: 3, confirmed: true)))
+
   var outcome: ProtectedBootConfirmation?
   if case .success(let exact) = composition.confirmBootSuccess(store: &store) { outcome = exact }
   #expect(outcome == .confirmed)
-  #expect(store.writes == 1 && store.state?.active == 1)
-  #expect(store.state?.b.confirmed == true && store.state?.a.confirmed == true)
+  #expect(store.writes == 1 && store.state?.active == 0)
+  #expect(store.state?.a.confirmed == true && store.state?.b.confirmed == true)
 }
 
 @Test func recoveryBootHasNoNormalSlotSuccessToConfirm() throws {
@@ -5390,4 +5912,1193 @@ private func compositionBootSuccessStore(active: UInt8 = 1) -> CompositionBootSu
   if case .success(let exact) = composition.confirmBootSuccess(store: &store) { outcome = exact }
   #expect(outcome == .rejected)
   #expect(store.writes == 0 && store.state?.b.confirmed == false)
+}
+
+@available(macOS 26, *)
+private struct CompositionProcessMeasurementPort: TpmPort {
+  var bytes = [UInt8](repeating: 0, count: 300)
+  var pcr10 = InlineArray<32, UInt8>(repeating: 0)
+  var consumed: [UInt8] = []
+  var codes: [Int] = []
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+
+  mutating func submit(_ size: UInt64) -> UInt64 {
+    func be(_ at: Int, _ count: Int) -> Int {
+      bytes[at..<at + count].reduce(0) { $0 << 8 | Int($1) }
+    }
+    guard size == be(2, 4), size >= 10 else { return 0 }
+    let code = be(6, 4)
+    codes.append(code)
+    var result: [UInt8]
+    switch code {
+    case 0x17e:
+      guard size == 20, be(0, 2) == 0x8001, bytes[18] == 4 else { return 0 }
+      result = [0x80, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 11,
+        3, 0, 4, 0, 0, 0, 0, 1, 0, 32]
+      for index in 0..<32 { result.append(pcr10[index]) }
+    case 0x186:
+      guard size == 14, be(0, 2) == 0x8001, be(10, 4) == 0x10 else { return 0 }
+      consumed = []
+      result = [0x80, 1, 0, 0, 0, 14, 0, 0, 0, 0, 0x80, 0, 0, 2]
+    case 0x15c:
+      guard be(0, 2) == 0x8002 else { return 0 }
+      consumed += bytes[29..<Int(size)]
+      result = [0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    case 0x185:
+      guard be(0, 2) == 0x8002 else { return 0 }
+      consumed += bytes[42..<Int(size)]
+      var digest = InlineArray<32, UInt8>(repeating: 0)
+      consumed.withUnsafeBytes { input in
+        if let hashed = bootMeasurementSHA256(input) { digest = hashed }
+      }
+      pcr10 = extendSHA256PCR(previous: pcr10, event: digest)
+      result = [0x80, 2, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 38, 0, 0, 0, 1, 0, 11]
+      for index in 0..<32 { result.append(digest[index]) }
+      result += [0, 0, 1, 0, 0, 0, 0, 1, 0, 0]
+    default:
+      return 0
+    }
+    bytes.replaceSubrange(..<result.count, with: result)
+    return UInt64(result.count)
+  }
+}
+
+@available(macOS 26, *)
+private struct CompositionRootMeasurementPort: TpmPort {
+  var bytes = [UInt8](repeating: 0, count: 256)
+  var pcrs: [UInt32: InlineArray<32, UInt8>] = [:]
+  var commands: [UInt32] = []
+  var extendedDigests: [[UInt8]] = []
+  var failExtend = false
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+
+  mutating func submit(_ size: UInt64) -> UInt64 {
+    func be(_ at: Int, _ count: Int) -> Int {
+      bytes[at..<at + count].reduce(0) { $0 << 8 | Int($1) }
+    }
+    guard size == be(2, 4), size >= 10 else { return 0 }
+    let code = be(6, 4)
+    commands.append(UInt32(code))
+    if code == 0x182 && failExtend { return 0 }
+    var result: [UInt8]
+    switch code {
+    case 0x17e:
+      guard size == 20, be(0, 2) == 0x8001, be(10, 4) == 1, be(14, 2) == 11 else { return 0 }
+      let mask = bytes[18]
+      var index: UInt32 = 8
+      while index < 12, mask != UInt8(1) << UInt8(index - 8) { index += 1 }
+      let digest = pcrs[index] ?? InlineArray<32, UInt8>(repeating: 0)
+      result = [0x80, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 11,
+        3, 0, mask, 0, 0, 0, 0, 1, 0, 32]
+      for i in 0..<32 { result.append(digest[i]) }
+    case 0x182:
+      guard size >= 65, be(0, 2) == 0x8002 else { return 0 }
+      let index = UInt32(be(10, 4))
+      var digest = InlineArray<32, UInt8>(repeating: 0)
+      var digestBytes: [UInt8] = []
+      for i in 0..<32 {
+        digest[i] = bytes[33 + i]
+        digestBytes.append(bytes[33 + i])
+      }
+      extendedDigests.append(digestBytes)
+      pcrs[index] = extendSHA256PCR(
+        previous: pcrs[index] ?? InlineArray<32, UInt8>(repeating: 0), event: digest)
+      result = [0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    default:
+      return 0
+    }
+    bytes.replaceSubrange(..<result.count, with: result)
+    return UInt64(result.count)
+  }
+}
+
+private struct CompositionMeasurementTestFailure: Error {}
+
+/// Reference storage for a secure-element mailbox while boot composition is
+/// assembled through a nonescaping test admission closure.
+@available(macOS 26, *)
+private final class SecureElementMailboxBox<R: SecureElementRegisters> {
+  var mailbox: SecureElementMailbox<R>
+  init(_ mailbox: SecureElementMailbox<R>) { self.mailbox = mailbox }
+}
+
+@available(macOS 26, *)
+private func establishedDiceHeapAndContinuation<R: SecureElementRegisters>(
+  _ fixture: CompositionFixture, _ composition: inout EarlyBootComposition,
+  scratch: CompositionACPIInventoryScratch, continuationMemory: UnsafeMutableRawBufferPointer,
+  secureElement: SecureElementMailboxBox<R>, measuredBootSet: UnsafeRawBufferPointer? = nil
+) throws -> BootMeasurementLog {
+  try prepareCompositionForHeap(
+    fixture, scratch: scratch, into: &composition, measuredBootSet: measuredBootSet
+  ) { composition in
+    var admitted = false
+    fixture.log.withUnsafeBytes { log in
+      if let measuredBootSet {
+        if case .success = composition.admitDiceMeasuredBoot(
+          log: log, at: fixture.info.logAddress,
+          bootSet: measuredBootSet, at: fixture.info.bootSet,
+          secureElement: &secureElement.mailbox)
+        { admitted = true }
+      } else {
+        fixture.bootSet.withUnsafeBytes { bootSet in
+          if case .success = composition.admitDiceMeasuredBoot(
+            log: log, at: fixture.info.logAddress,
+            bootSet: bootSet, at: fixture.info.bootSet,
+            secureElement: &secureElement.mailbox)
+          { admitted = true }
+        }
+      }
+    }
+    return admitted
+  }
+  guard case .success = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  else {
+    Issue.record("heap establishment refused")
+    throw CompositionMeasurementTestFailure()
+  }
+  switch composition.admitMeasuredBootLogContinuation(into: continuationMemory) {
+  case .success(let continuation): return continuation
+  case .failure(let failure):
+    Issue.record("DICE continuation admission refused: \(failure)")
+    throw CompositionMeasurementTestFailure()
+  }
+}
+
+@available(macOS 26, *)
+private func establishedHeapAndContinuation(
+  _ fixture: CompositionFixture, _ composition: inout EarlyBootComposition,
+  scratch: CompositionACPIInventoryScratch, continuationMemory: UnsafeMutableRawBufferPointer,
+  measuredBootSet: UnsafeRawBufferPointer? = nil
+) throws -> BootMeasurementLog {
+  try prepareCompositionForHeap(
+    fixture, scratch: scratch, into: &composition, measuredBootSet: measuredBootSet)
+  guard case .success = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  else {
+    Issue.record("heap establishment refused")
+    throw CompositionMeasurementTestFailure()
+  }
+  switch composition.admitMeasuredBootLogContinuation(into: continuationMemory) {
+  case .success(let continuation): return continuation
+  case .failure(let failure):
+    Issue.record("continuation admission refused: \(failure)")
+    throw CompositionMeasurementTestFailure()
+  }
+}
+
+@available(macOS 26, *)
+@Test func bootSetProcessMeasurementUsesTheInventoryMemberAndCanonicalPath() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionProcessMeasurementPort()
+
+    guard case .success = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    else {
+      Issue.record("init measurement refused")
+      return
+    }
+    #expect(composition.bootSetProcessMeasured(.initProcess))
+    #expect(port.consumed == [5, 6, 7])
+    let used = continuation.usedBytes
+    let label = (0..<12).map { continuation.byteAt(used - 12 + UInt64($0)) }
+    #expect(label == Array("tessera.init".utf8).map { Optional.some($0) })
+
+    let commandCount = port.codes.count
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    {
+      #expect(failure == .bootSetProcessAlreadyMeasured)
+    } else {
+      Issue.record("an initial process measurement was duplicated")
+    }
+    #expect(port.codes.count == commandCount && !continuation.stopped)
+
+    guard case .success = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, port: &port)
+    else {
+      Issue.record("DeviceKit manager measurement refused")
+      return
+    }
+    #expect(composition.bootSetProcessMeasured(.deviceKitManager))
+    #expect(port.consumed == [8, 9])
+    let managerUsed = continuation.usedBytes
+    let managerLabel = (0..<17).map { continuation.byteAt(managerUsed - 17 + UInt64($0)) }
+    #expect(managerLabel == Array("devicekit.manager".utf8).map { Optional.some($0) })
+
+    guard case .success = composition.measureBootSetProcess(
+      .bootDriver(0), continuation: &continuation, port: &port)
+    else {
+      Issue.record("driver measurement refused")
+      return
+    }
+    #expect(composition.bootSetProcessMeasured(.bootDriver(0)))
+    #expect(Array(port.consumed.suffix(2)) == [21, 22])
+    let driverUsed = continuation.usedBytes
+    let driverLabel = (0..<12).map { continuation.byteAt(driverUsed - 12 + UInt64($0)) }
+    #expect(driverLabel == Array("drivers/nvme".utf8).map { Optional.some($0) })
+
+    let beforeAbsentDriver = port.codes.count
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .bootDriver(1), continuation: &continuation, port: &port)
+    {
+      #expect(failure == .bootSetProcessMemberAbsent)
+    } else {
+      Issue.record("a driver outside installation policy became measurable")
+    }
+    #expect(port.codes.count == beforeAbsentDriver && !continuation.stopped)
+  }
+}
+
+
+@available(macOS 26, *)
+@Test func bootSetProcessMeasurementRefusesMutatedPayloadOrCanonicalPathBeforeTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  let bootSet = CompositionWritableBootSet(fixture: fixture)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer,
+      measuredBootSet: UnsafeRawBufferPointer(bootSet.bytes))
+    var port = CompositionProcessMeasurementPort()
+    let inventory = try #require(composition.kernelBootSetInventory)
+    let initMember = inventory.initProcess
+    let payloadOffset = Int(initMember.offset)
+    let pathOffset = Int(initMember.pathOffset)
+
+    bootSet.bytes[payloadOffset] ^= 1
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    {
+      #expect(failure == .bootSetProcessPayloadMutated(.initProcess))
+    } else {
+      Issue.record("a mutated process payload reached measurement")
+    }
+    #expect(
+      port.codes.isEmpty && !continuation.stopped
+        && !composition.bootSetProcessMeasured(.initProcess))
+
+    bootSet.bytes[payloadOffset] ^= 1
+    bootSet.bytes[pathOffset] ^= 1
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    {
+      #expect(failure == .bootSetProcessPathMutated(.initProcess))
+    } else {
+      Issue.record("a mutated canonical measurement path reached measurement")
+    }
+    #expect(
+      port.codes.isEmpty && !continuation.stopped
+        && !composition.bootSetProcessMeasured(.initProcess))
+
+    bootSet.bytes[pathOffset] ^= 1
+    guard case .success = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    else {
+      Issue.record("the restored measured process was refused")
+      return
+    }
+    #expect(composition.bootSetProcessMeasured(.initProcess) && port.consumed == [5, 6, 7])
+
+    let registers = DiceRuntimeRegisters()
+    let secureScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 4)
+    defer { secureScratch.deallocate() }
+    guard var mailbox = SecureElementMailbox(
+      registers: registers, scratch: secureScratch, pollLimit: 8)
+    else {
+      Issue.record("secure-element model absent")
+      return
+    }
+    let manager = inventory.deviceKitManager
+    let managerPayload = Int(manager.offset)
+    let managerPath = Int(manager.pathOffset)
+    bootSet.bytes[managerPayload] ^= 1
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, secureElement: &mailbox)
+    {
+      #expect(failure == .bootSetProcessPayloadMutated(.deviceKitManager))
+    } else {
+      Issue.record("a mutated DeviceKit payload reached DICE measurement")
+    }
+    #expect(
+      registers.commands.isEmpty && !continuation.stopped
+        && !composition.bootSetProcessMeasured(.deviceKitManager))
+
+    bootSet.bytes[managerPayload] ^= 1
+    bootSet.bytes[managerPath] ^= 1
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, secureElement: &mailbox)
+    {
+      #expect(failure == .bootSetProcessPathMutated(.deviceKitManager))
+    } else {
+      Issue.record("a mutated DeviceKit path reached DICE measurement")
+    }
+    #expect(
+      registers.commands.isEmpty && !continuation.stopped
+        && !composition.bootSetProcessMeasured(.deviceKitManager))
+
+    bootSet.bytes[managerPath] ^= 1
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, secureElement: &mailbox)
+    {
+      #expect(failure == .diceMeasurementAuthorityAbsent)
+    } else {
+      Issue.record("DICE measurement proceeded on a TPM-admitted composition")
+    }
+    #expect(
+      registers.commands.isEmpty && !continuation.stopped
+        && !composition.bootSetProcessMeasured(.deviceKitManager))
+  }
+}
+
+@available(macOS 26, *)
+@Test func diceRuntimeMeasurementTracksCompositionChainExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  let bootSet = CompositionWritableBootSet(fixture: fixture)
+  let registers = DiceRuntimeRegisters()
+  let secureScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 4)
+  defer { secureScratch.deallocate() }
+  guard let initialMailbox = SecureElementMailbox(
+    registers: registers, scratch: secureScratch, pollLimit: 8)
+  else {
+    Issue.record("secure-element model absent")
+    return
+  }
+  let mailbox = SecureElementMailboxBox(initialMailbox)
+  var initial = [UInt8](repeating: 3, count: 81)
+  let initialDerived = initial.withUnsafeMutableBytes {
+    mailbox.mailbox.derive(UnsafeRawBufferPointer($0))
+  }
+  try #require(initialDerived)
+
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedDiceHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer,
+      secureElement: mailbox, measuredBootSet: UnsafeRawBufferPointer(bootSet.bytes))
+
+    guard case .success = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, secureElement: &mailbox.mailbox)
+    else {
+      Issue.record("DICE-admitted init measurement refused")
+      return
+    }
+    #expect(
+      composition.bootSetProcessMeasured(.initProcess)
+        && registers.derivations == 2 && registers.commands == [2, 4, 4, 4, 2, 4])
+
+    var port = CompositionProcessMeasurementPort()
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, port: &port)
+    {
+      #expect(failure == .tpmMeasurementOnDiceMachine)
+    } else {
+      Issue.record("a TPM measurement proceeded on a DICE-admitted composition")
+    }
+    #expect(port.codes.isEmpty && !composition.bootSetProcessMeasured(.deviceKitManager))
+
+    var foreign = [UInt8](repeating: 9, count: 65)
+    let foreignDerived = foreign.withUnsafeMutableBytes {
+      mailbox.mailbox.derive(UnsafeRawBufferPointer($0))
+    }
+    try #require(foreignDerived)
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .deviceKitManager, continuation: &continuation, secureElement: &mailbox.mailbox)
+    {
+      #expect(failure == .diceMeasurementChainDiverged)
+    } else {
+      Issue.record("an unrecorded secure-element derivation was adopted by composition")
+    }
+    #expect(
+      registers.derivations == 3 && registers.commands == [2, 4, 4, 4, 2, 4, 2, 4]
+        && !continuation.stopped && !composition.bootSetProcessMeasured(.deviceKitManager))
+  }
+}
+
+@available(macOS 26, *)
+@Test func bootSetSystemRootMeasurementUsesInventoryRootAndCanonicalLabelExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    var observed = InlineArray<32, UInt8>(repeating: 0)
+    observed[0] = 1
+
+    guard case .success = composition.measureBootSetSystemSnapshotRoot(
+      observed: observed, continuation: &continuation, port: &port)
+    else {
+      Issue.record("boot-set system-root measurement refused")
+      return
+    }
+    let labelText = Array("Tarwin system snapshot".utf8)
+    let used = continuation.usedBytes
+    let label = (0..<labelText.count).map {
+      continuation.byteAt(used - UInt64(labelText.count) + UInt64($0))
+    }
+    let commandCount = port.commands.count
+    var secondFailure: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.measureBootSetSystemSnapshotRoot(
+      observed: observed, continuation: &continuation, port: &port)
+    { secondFailure = exact }
+    #expect(
+      composition.bootSetSystemRootMeasured && port.extendedDigests.first == [UInt8(1)] + [UInt8](repeating: 0, count: 31)
+        && label == labelText.map { Optional.some($0) }
+        && secondFailure == .bootSetSystemRootAlreadyMeasured
+        && port.commands.count == commandCount && !continuation.stopped)
+  }
+}
+
+@available(macOS 26, *)
+@Test func bootSetSystemRootMismatchAndCapacityFailureArePreflighted() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    var wrong = InlineArray<32, UInt8>(repeating: 0)
+    wrong[0] = 2
+    var mismatch: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.measureBootSetSystemSnapshotRoot(
+      observed: wrong, continuation: &continuation, port: &port)
+    { mismatch = exact }
+    #expect(
+      mismatch == .bootSetSystemRootMismatch(firstDifference: 0)
+        && port.commands.isEmpty && !continuation.stopped
+        && !composition.bootSetSystemRootMeasured)
+  }
+
+  let smallScratch = CompositionACPIInventoryScratch()
+  var smallComposition = EarlyBootComposition()
+  var smallMemory = [UInt8](repeating: 0, count: fixture.log.count + 71)
+  try smallMemory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &smallComposition, scratch: smallScratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    var observed = InlineArray<32, UInt8>(repeating: 0)
+    observed[0] = 1
+    var insufficientCapacity = false
+    if case .failure(let exact) = smallComposition.measureBootSetSystemSnapshotRoot(
+      observed: observed, continuation: &continuation, port: &port),
+      case .bootSetSystemRootMeasurementGeometry(
+        .insufficientLogCapacity(required: _, available: _)) = exact
+    { insufficientCapacity = true }
+    #expect(
+      insufficientCapacity && port.commands.isEmpty && !continuation.stopped
+        && !smallComposition.bootSetSystemRootMeasured)
+  }
+}
+
+@available(macOS 26, *)
+@Test func softRebootMeasurementUsesCanonicalLabelAndExactBootSetDigestExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    var archive = (0..<513).map { UInt8(truncatingIfNeeded: $0 * 37 + 11) }
+    try archive.withUnsafeBytes { bytes in
+      guard case .success = composition.measureSoftRebootBootSet(
+        archive: bytes, continuation: &continuation, port: &port)
+      else {
+        Issue.record("soft-reboot boot-set measurement refused")
+        return
+      }
+      let expectedDigest = try #require(bootMeasurementSHA256(bytes))
+      #expect(
+        composition.softRebootBootSetMeasured
+          && port.extendedDigests.first == (0..<32).map { expectedDigest[$0] })
+
+      let labelText = Array("Tarwin soft reboot boot set".utf8)
+      let used = continuation.usedBytes
+      let label = (0..<labelText.count).map {
+        continuation.byteAt(used - UInt64(labelText.count) + UInt64($0))
+      }
+      // Runtime root events use the continuation's single-SHA-256-bank form:
+      // PCR/type/count header, the 2+32-byte SHA-256 digest entry and a
+      // four-byte payload length before the label.
+      let eventBytes = 12 + 34 + 4 + labelText.count
+      let eventStart = used - UInt64(eventBytes)
+      let pcrBytes = (0..<4).map { continuation.byteAt(eventStart + UInt64($0)) }
+      #expect(label == labelText.map { Optional.some($0) })
+      #expect(pcrBytes == [Optional.some(12), Optional.some(0), Optional.some(0), Optional.some(0)])
+      let commandCount = port.commands.count
+      var secondFailure: EarlyBootCompositionFailure?
+      if case .failure(let exact) = composition.measureSoftRebootBootSet(
+        archive: bytes, continuation: &continuation, port: &port)
+      { secondFailure = exact }
+      #expect(
+        secondFailure == .softRebootBootSetAlreadyMeasured
+          && port.commands.count == commandCount && !continuation.stopped)
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func softRebootMeasurementGeometryIsPreflightedWithoutTouchingTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+
+    var empty: [UInt8] = []
+    empty.withUnsafeBytes { bytes in
+      var failure: EarlyBootCompositionFailure?
+      if case .failure(let exact) = composition.measureSoftRebootBootSet(
+        archive: bytes, continuation: &continuation, port: &port)
+      { failure = exact }
+      #expect(failure == .softRebootMeasurementGeometry(.invalidArchive))
+    }
+
+    let overlapping = UnsafeRawBufferPointer(
+      start: try #require(buffer.baseAddress), count: 128)
+    var overlapFailure: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.measureSoftRebootBootSet(
+      archive: overlapping, continuation: &continuation, port: &port)
+    { overlapFailure = exact }
+    #expect(overlapFailure == .softRebootMeasurementGeometry(.archiveOverlapsLog))
+    #expect(
+      port.commands.isEmpty && !continuation.stopped
+        && !composition.softRebootBootSetMeasured)
+  }
+
+  let smallScratch = CompositionACPIInventoryScratch()
+  var smallComposition = EarlyBootComposition()
+  var smallMemory = [UInt8](repeating: 0, count: fixture.log.count + 72)
+  try smallMemory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &smallComposition, scratch: smallScratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    var archive = [UInt8](repeating: 7, count: 256)
+    archive.withUnsafeBytes { bytes in
+      var insufficientCapacity = false
+      if case .failure(let exact) = smallComposition.measureSoftRebootBootSet(
+        archive: bytes, continuation: &continuation, port: &port),
+        case .softRebootMeasurementGeometry(
+          .insufficientLogCapacity(required: _, available: _)) = exact
+      { insufficientCapacity = true }
+      #expect(
+        insufficientCapacity && port.commands.isEmpty && !continuation.stopped
+          && !smallComposition.softRebootBootSetMeasured)
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func softRebootMeasurementMachineFailureIsTerminalUncertainty() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionRootMeasurementPort()
+    port.failExtend = true
+    let archive = [UInt8](repeating: 3, count: 128)
+    archive.withUnsafeBytes { bytes in
+      var failure: EarlyBootCompositionFailure?
+      if case .failure(let exact) = composition.measureSoftRebootBootSet(
+        archive: bytes, continuation: &continuation, port: &port)
+      { failure = exact }
+      #expect(
+        failure == .softRebootMeasurementFailed && continuation.stopped
+          && !composition.softRebootBootSetMeasured)
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func bootSetProcessMeasurementCapacityFailureIsPreflightedWithoutStoppingTheLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 51)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try establishedHeapAndContinuation(
+      fixture, &composition, scratch: scratch, continuationMemory: buffer)
+    var port = CompositionProcessMeasurementPort()
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    {
+      guard case .bootSetProcessMeasurementGeometry(
+        .insufficientLogCapacity(required: _, available: _)) = failure
+      else {
+        Issue.record("capacity refusal was not exact preflight evidence: \(failure)")
+        return
+      }
+    } else {
+      Issue.record("an event without continuation capacity reached the machine")
+    }
+    #expect(port.codes.isEmpty && !continuation.stopped)
+  }
+}
+
+@available(macOS 26, *)
+@Test func bootSetProcessMeasurementRefusesPreheapAndBadDriverGeometryWithoutTouchingTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 256)
+  try memory.withUnsafeMutableBytes { buffer in
+    var continuation = try composition.admitMeasuredBootLogContinuation(into: buffer).get()
+    var port = CompositionProcessMeasurementPort()
+    if case .failure(let failure) = composition.measureBootSetProcess(
+      .initProcess, continuation: &continuation, port: &port)
+    {
+      #expect(failure == .bootSetProcessMeasurementBeforeHeapEstablished)
+    } else {
+      Issue.record("a pre-heap process measurement reached the machine")
+    }
+    #expect(port.codes.isEmpty && !continuation.stopped)
+  }
+}
+
+@Test func processorInventoryScratchCannotOverwriteAdmittedStartupState() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var startupAdmitted = false
+  compositionInventory().withUnsafeBufferPointer { processors in
+    startupStates.withUnsafeMutableBufferPointer { states in
+      if case .success = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: states,
+        bootHardwareID: 11)
+      { startupAdmitted = true }
+    }
+  }
+  try #require(startupAdmitted)
+
+  var failure: EarlyBootCompositionFailure?
+  startupStates.withUnsafeMutableBufferPointer { states in
+    guard let base = states.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+        compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsStartupState
+      && composition.admittedDeviceTreeProcessorCount == nil && startupStates[0] == 0)
+}
+
+@Test func processorInventoryScratchCannotOverwriteAdmittedCapabilityState() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var capabilityStates = [UInt8](repeating: 0, count: 128)
+  var capabilityAdmitted = false
+  capabilityStates.withUnsafeMutableBufferPointer { states in
+    capabilityAdmitted = compositionCapabilityReduction(&composition, population: 2, states: states) != nil
+  }
+  try #require(capabilityAdmitted)
+
+  var failure: EarlyBootCompositionFailure?
+  capabilityStates.withUnsafeMutableBufferPointer { states in
+    guard let base = states.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+        compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsCapabilityState
+      && composition.admittedDeviceTreeProcessorCount == nil && capabilityStates[0] == 0)
+}
+
+@Test func processorInventoryScratchCannotOverwritePublishedProcessors() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var publication = blankCompositionPublication(16)
+  try #require(
+    publishCompositionPopulation(&composition, states: &startupStates, publication: &publication) == nil)
+  try #require(composition.publishedProcessorCount == 2)
+
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    guard let base = output.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+        compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsProcessorPublication
+      && composition.admittedDeviceTreeProcessorCount == nil && publication[0].hardwareID == 11
+      && publication[1].hardwareID == 22)
+}
+
+@Test func processorPublicationCannotOverwriteAdmittedCapabilityState() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var capabilityStates = [UInt8](repeating: 0, count: 128)
+  var capabilityAdmitted = false
+  capabilityStates.withUnsafeMutableBufferPointer { states in
+    capabilityAdmitted = compositionCapabilityReduction(&composition, population: 2, states: states) != nil
+  }
+  try #require(capabilityAdmitted)
+  capabilityStates[0] = 0x5a
+
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var failure: EarlyBootCompositionFailure?
+  capabilityStates.withUnsafeMutableBufferPointer { states in
+    guard let base = states.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<PublishedCPU>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: PublishedCPU.self),
+      count: 2)
+    enteredControllerUsingRawPublication(
+      compositionInventory(), states: &startupStates, publication: overlapping)
+    { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: overlapping)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorPublicationScratchOverlapsCapabilityState
+      && composition.publishedProcessorCount == nil && capabilityStates[0] == 0x5a)
+}
+
+@Test func capabilityStateCannotOverwritePublishedProcessors() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var publication = blankCompositionPublication(16)
+  try #require(
+    publishCompositionPopulation(&composition, states: &startupStates, publication: &publication) == nil)
+  try #require(composition.publishedProcessorCount == 2)
+
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    guard let base = output.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: UInt8.self), count: 2)
+    let result: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+      composition.admitCapabilityReduction(population: 2, states: overlapping)
+    if case .failure(let exact) = result { failure = exact }
+  }
+  #expect(
+    failure == .capabilityStateOverlapsProcessorPublication
+      && publication[0].hardwareID == 11 && publication[1].hardwareID == 22)
+}
+
+@Test func measuredBootContinuationCannotOverwritePublishedProcessors() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var publication = blankCompositionPublication(64)
+  try #require(
+    publishCompositionPopulation(&composition, states: &startupStates, publication: &publication) == nil)
+  try #require(composition.publishedProcessorCount == 2)
+
+  var failure: EarlyBootCompositionFailure?
+  publication.withUnsafeMutableBufferPointer { output in
+    guard let base = output.baseAddress else { return }
+    let bytes = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(base),
+      count: output.count * MemoryLayout<PublishedCPU>.stride)
+    if case .failure(let exact) = composition.admitMeasuredBootLogContinuation(into: bytes) {
+      failure = exact
+    }
+  }
+  #expect(
+    failure == .measuredBootLogContinuationOverlapsProcessorPublication
+      && !composition.measuredBootLogContinuationAdmitted && publication[0].hardwareID == 11
+      && publication[1].hardwareID == 22)
+}
+
+@Test func processorPublicationCannotOverwriteAdmittedStartupState() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var admittedStates = [UInt8](repeating: 0, count: 128)
+  var startupAdmitted = false
+  compositionInventory().withUnsafeBufferPointer { processors in
+    admittedStates.withUnsafeMutableBufferPointer { states in
+      if case .success = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: states,
+        bootHardwareID: 11)
+      { startupAdmitted = true }
+    }
+  }
+  try #require(startupAdmitted)
+  admittedStates[0] = 0x33
+
+  var directStates = [UInt8](repeating: 0, count: 128)
+  var failure: EarlyBootCompositionFailure?
+  admittedStates.withUnsafeMutableBufferPointer { states in
+    guard let base = states.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<PublishedCPU>(
+      start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: PublishedCPU.self),
+      count: 2)
+    enteredControllerUsingRawPublication(
+      compositionInventory(), states: &directStates, publication: overlapping)
+    { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: overlapping)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorPublicationScratchOverlapsStartupState
+      && composition.publishedProcessorCount == nil && admittedStates[0] == 0x33)
+}
+
+@Test func processorPublicationSpareCapacityRemainsCallerScratch() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  guard var composition = x64PublicationReadyComposition(fixture: fixture, scratch: scratch) else {
+    Issue.record("x64 publication composition did not prepare")
+    return
+  }
+  var startupStates = [UInt8](repeating: 0, count: 128)
+  var publication = blankCompositionPublication(16)
+  try #require(
+    publishCompositionPopulation(&composition, states: &startupStates, publication: &publication) == nil)
+  try #require(composition.publishedProcessorCount == 2)
+
+  var admitted = false
+  publication.withUnsafeMutableBufferPointer { output in
+    guard let base = output.baseAddress else { return }
+    let spare = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(base.advanced(by: 2))
+        .assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .success = composition.admitDeviceTreeProcessorInventory(
+        compositionDeviceTreeMemory(), family: .arm64, into: spare,
+        map: map, at: fixture.mapAddress)
+      { admitted = true }
+    }
+  }
+  #expect(
+    admitted && composition.admittedDeviceTreeProcessorCount == 2
+      && publication[0].hardwareID == 11 && publication[1].hardwareID == 22)
+}
+
+private final class CompositionCRBOrdering: TPMCRBMemoryOrdering {
+  var commandOrders = 0
+  var responseOrders = 0
+
+  func orderCommandWrites() { commandOrders += 1 }
+  func orderResponseReads() { responseOrders += 1 }
+}
+
+private func admitCompositionCRBInterface(
+  fixture: CompositionFixture, memory: HostBytes,
+  into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+}
+
+@Test func tpmCRBControlAdmissionBindsTheExactContiguousApertureOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeTPM2: true)
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitTPMCRBControlSurface(map: map, at: fixture.mapAddress) {
+    case .success(let admission):
+      #expect(admission.controlAreaAddress == 0x70000)
+      #expect(admission.localityWindowAddress == 0x6ffc0)
+      #expect(admission.registerWindowBytes == TPMCRBControlSurfaceShape.registerWindowBytes)
+    case .failure(let failure):
+      Issue.record("valid CRB control evidence was refused: \(failure)")
+    }
+    #expect(composition.tpmCRBControlAdmissionConsumed)
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmCRBControlAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's CRB control authority was issued twice")
+    }
+  }
+}
+
+@Test func tpmCRBControlAdmissionRequiresTheCompleteTPM2EvidenceFirst() throws {
+  var unordered = EarlyBootComposition()
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = unordered.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .ordering(.handoffNotAdmitted))
+    } else {
+      Issue.record("CRB admission preceded the immutable handoff")
+    }
+  }
+
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmCRBBeforeACPITPM2)
+    } else {
+      Issue.record("CRB admission invented transport authority without TPM2 evidence")
+    }
+  }
+  #expect(!composition.tpmCRBControlAdmissionConsumed)
+}
+
+@Test func tpmCRBControlAdmissionPreservesValidAbsenceAsNoTransport() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory()
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmCRBInterfaceAbsent)
+    } else {
+      Issue.record("a machine with no TPM2 table received CRB authority")
+    }
+  }
+  #expect(!composition.tpmCRBControlAdmissionConsumed)
+}
+
+@Test func tpmCRBControlAdmissionRefusesSeparateDoorbellMethodsAndParameters() throws {
+  for startMethod in [
+    ACPITPM2StartMethod.commandBufferWithStartMethod, .commandBufferWithArmSMC,
+    .commandBufferWithPluton, .commandBufferWithArmFFA,
+  ] {
+    let fixture = compositionFixture(usableRegions: twoUsableRegions())
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    let memory = compositionACPIMemory(
+      includeTPM2: true, tpm2: compositionTPM2Table(startMethod: startMethod.rawValue))
+    try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+        map: map, at: fixture.mapAddress)
+      {
+        #expect(
+          failure == .tpmCRBUnsupportedStartMethod(startMethod))
+      } else {
+        Issue.record("a non-direct CRB start method became register authority")
+      }
+    }
+    #expect(!composition.tpmCRBControlAdmissionConsumed)
+  }
+
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var memory = compositionACPIMemory(includeTPM2: true)
+  memory.putByte(UInt64(compositionACPITPM2 + 52), value: 1)
+  checksumHostACPI(&memory, start: compositionACPITPM2, length: 76, checksumOffset: 9)
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmCRBNonzeroMethodParameters)
+    } else {
+      Issue.record("method parameters were silently ignored by direct CRB admission")
+    }
+  }
+}
+
+@Test func tpmCRBControlApertureMustBeACompleteMemoryMapHole() throws {
+  let overlapping = PhysicalRegion(base: 0x6f000, length: 0x2000, kind: 1, attributes: 0)
+  let fixture = compositionFixture(usableRegions: twoUsableRegions(), extraRegions: [overlapping])
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeTPM2: true)
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      if case .tpmCRBControlOwnership(.registerApertureOverlapsMemoryMap(entryIndex: _)) = failure {
+        // The exact ownership case is the behavioral assertion.
+      } else {
+        Issue.record("CRB aperture overlap named the wrong evidence: \(failure)")
+      }
+    } else {
+      Issue.record("a CRB register aperture overlapping memory became device authority")
+    }
+  }
+  #expect(!composition.tpmCRBControlAdmissionConsumed)
+}
+
+@Test func tpmCRBControlAdmissionRejectsAMisalignedControlArea() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionTPM2Table(controlAddress: 0x70004))
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMCRBControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .malformedTPMCRBControlArea(address: 0x70004))
+    } else {
+      Issue.record("a misaligned CRB control area became register authority")
+    }
+  }
+}
+
+@Test func tpmCRBMemoryMappedRegistersUseTheAdmittedApertureAndOrderingHooks() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(includeTPM2: true)
+  try #require(admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitTPMCRBControlSurface(map: map, at: fixture.mapAddress) {
+    case .success(let admission):
+      let aperture = UnsafeMutableRawBufferPointer.allocate(byteCount: 0x100, alignment: 16)
+      defer { aperture.deallocate() }
+      for index in 0..<aperture.count { aperture[index] = 0 }
+      guard let localityBase = aperture.baseAddress else {
+        Issue.record("test register allocation had no base")
+        return
+      }
+      let controlBase = localityBase + 0x40
+      let ordering = CompositionCRBOrdering()
+      guard var registers = TPMCRBMemoryMappedRegisters(
+        localityBaseAddress: UInt(bitPattern: localityBase),
+        controlBaseAddress: UInt(bitPattern: controlBase),
+        admission: admission,
+        ordering: ordering)
+      else {
+        Issue.record("admitted CRB token did not create register access")
+        return
+      }
+
+      aperture[0] = 0x82
+      #expect(registers.localityState() == 0x82)
+      registers.setControlStart(TPMCRBBits.controlStartInvoke)
+      #expect(aperture[0x40 + Int(TPMCRBLayout.controlStart)] == 1)
+      aperture[0x40 + Int(TPMCRBLayout.controlCommandAddressLow)] = 0x78
+      aperture[0x40 + Int(TPMCRBLayout.controlCommandAddressLow) + 1] = 0x56
+      aperture[0x40 + Int(TPMCRBLayout.controlCommandAddressHigh)] = 0x12
+      #expect(registers.commandAddress() == 0x120000_5678)
+      aperture[0x40 + Int(TPMCRBLayout.controlResponseAddress)] = 0xbc
+      aperture[0x40 + Int(TPMCRBLayout.controlResponseAddress) + 1] = 0x9a
+      aperture[0x40 + Int(TPMCRBLayout.controlResponseAddress) + 4] = 0x34
+      #expect(registers.responseAddress() == 0x340000_9abc)
+      registers.orderCommandWrites()
+      registers.orderResponseReads()
+      #expect(ordering.commandOrders == 1 && ordering.responseOrders == 1)
+    case .failure(let failure):
+      Issue.record("valid CRB control evidence was refused: \(failure)")
+    }
+  }
+}
+
+@Test func largeMemoryMapTPMCRBControlAdmissionBenchmark() throws {
+  // The aperture proof is one linear ownership pass over the immutable map.
+  // Exact-once admission requires a fresh composition per pass; success is
+  // the behavioral assertion and the printed duration is the scale evidence.
+  let filler = (0..<4096).map {
+    PhysicalRegion(
+      base: 0x0200_0000 + UInt64($0) * 0x1000, length: 0x1000, kind: 1, attributes: 0)
+  }
+  let fixture = compositionFixture(
+    usableRegions: twoUsableRegions(), extraRegions: filler, mapStreamBase: 0x80000)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionTPM2Table(controlAddress: 0x4000_0000))
+  let clock = ContinuousClock()
+  var completed = 0
+  let elapsed = clock.measure {
+    for _ in 0..<4 {
+      var composition = EarlyBootComposition()
+      guard admitComposition(fixture, into: &composition) == nil,
+        admitCompositionCRBInterface(fixture: fixture, memory: memory, into: &composition) == nil
+      else { continue }
+      fixture.map.withUnsafeBytes { map in
+        if case .success = composition.admitTPMCRBControlSurface(
+          map: map, at: fixture.mapAddress)
+        { completed += 1 }
+      }
+    }
+  }
+  #expect(completed == 4)
+  print("large memory-map CRB control admission, 4 passes: \(elapsed)")
 }

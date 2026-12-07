@@ -18,15 +18,30 @@ public enum TarwinEntitlement {
   public static let powerWake: UInt64 = 1 << 10
   public static let powerWakeLock: UInt64 = 1 << 11
   public static let specifiedMask: UInt64 = 0xfff
-  public static let kmetalMask: UInt64 = 0xffff_ffff_0000_0000
+
+  /// The seven exact KMetal operation entitlements of Tarwin §25.4, in the
+  /// operation order fixed by GP-073. They are independent bits: the
+  /// `tessera.kmetal.` prefix is not a wildcard and no reserved upper bit is
+  /// a GPU grant. GPU drivers query these bits through the kernel entitlement
+  /// surface rather than the kernel's own object gates interpreting them.
+  public static let kmetalRender: UInt64 = 1 << 32
+  public static let kmetalCompute: UInt64 = 1 << 33
+  public static let kmetalVideoDecode: UInt64 = 1 << 34
+  public static let kmetalVideoEncode: UInt64 = 1 << 35
+  public static let kmetalProtected: UInt64 = 1 << 36
+  public static let kmetalLowLatencyPresent: UInt64 = 1 << 37
+  public static let kmetalPerformance: UInt64 = 1 << 38
+  public static let kmetalMask: UInt64 =
+    kmetalRender | kmetalCompute | kmetalVideoDecode | kmetalVideoEncode
+    | kmetalProtected | kmetalLowLatencyPresent | kmetalPerformance
   public static let validMask: UInt64 = specifiedMask | kmetalMask
 
-  /// KMetal entitlements are queried by GPU drivers rather than interpreted by
-  /// the kernel's own object gates. The upper 32 bits keep them distinct from
-  /// those gates.
+  /// The operation bit at `index` in the §25.4 order. Only indices 0 through
+  /// 6 exist; upper-word bits outside them are reserved and never entitlement
+  /// evidence.
   @_semantics("tarwin.context.any")
   public static func kmetal(_ index: UInt32) -> UInt64? {
-    guard index < 32 else { return nil }
+    guard index < 7 else { return nil }
     return UInt64(1) << (32 + index)
   }
 

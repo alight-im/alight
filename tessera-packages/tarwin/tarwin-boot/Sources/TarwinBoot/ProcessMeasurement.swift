@@ -12,6 +12,16 @@ private func emptyAuth<P: TpmPort>(_ p: P, at: UInt64) -> Bool {
   big(p, p: at, n: 2) == 0 && p.byteAt(at + 2) <= 1 && big(p, p: at + 3, n: 2) == 0
 }
 
+/// Byte-source view of a compile-time measurement label. Runtime member-path
+/// labels use the same `ByteSource` boundary inside the measurement engine,
+/// while the public compatibility operations keep their static-label form.
+struct StaticStringLabelBytes: ByteSource {
+  let label: StaticString
+
+  func byteCount() -> UInt64 { UInt64(label.utf8CodeUnitCount) }
+  func byteAt(_ offset: UInt64) -> UInt8 { label.utf8Start[Int(offset)] }
+}
+
 func disjointBootBuffers(
   _ input: UnsafeRawBufferPointer, destination: UnsafeMutableRawBufferPointer
 ) -> Bool {
@@ -113,22 +123,25 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
 /// measurement does not become linear in boot history. The ownership and
 /// terminal-failure rules are exactly those of `measureEarlyProcess`.
 @available(macOS 26, *)
-@unsafe func measureEarlyProcessInValidatedLog<P: TpmPort>(
+@unsafe func measureEarlyProcessInValidatedLog<P: TpmPort, L: ByteSource>(
   _ image: UnsafeRawBufferPointer, expected: borrowing PCR10Expectation, port: inout P,
   state: inout MeasurementLog,
-  log: UnsafeMutableRawBufferPointer, label: StaticString,
+  log: UnsafeMutableRawBufferPointer, label: L,
   banks: UInt32, digestListBytes: Int
 ) -> Bool {
   guard !state.stopped else { return false }
   state.stopped = true
+  let labelBytes = label.byteCount()
   guard validMeasurementInput(image), disjointBootBuffers(image, destination: log),
     port.byteCount() >= 256,
-    state.used <= UInt64(log.count), (1...64).contains(label.utf8CodeUnitCount)
+    state.used <= UInt64(log.count), labelBytes >= 1, labelBytes <= 256
   else { return false }
   let start = Int(state.used)
-  // Reserve the exact Event2 size before any TPM command.
+  // Reserve the exact Event2 size before any TPM command. Policy-member paths
+  // are bounded at 256 bytes, so this addition cannot overflow after the
+  // label check above.
   let listBytes = digestListBytes
-  let recordSize = 12 + listBytes + label.utf8CodeUnitCount
+  let recordSize = 12 + listBytes + Int(labelBytes)
   guard recordSize <= log.count - start, matchesBootPCR(&port, index: 10, expected: expected.before)
   else { return false }
   tpmHeader(&port, 0x8001, 0x186, 14)
@@ -199,8 +212,8 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
       guard idx == end, seen & banks == banks,
         matchesBootPCR(&port, index: 10, expected: expected.after)
       else { return false }
-      le(UInt32(label.utf8CodeUnitCount), out)
-      for i in 0..<label.utf8CodeUnitCount { log[out + 4 + i] = label.utf8Start[i] }
+      le(UInt32(labelBytes), out)
+      for i in 0..<Int(labelBytes) { log[out + 4 + i] = label.byteAt(UInt64(i)) }
       state.used += UInt64(recordSize)
       state.stopped = false
       return true
@@ -242,5 +255,6 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
   }
   return measureEarlyProcessInValidatedLog(
     image, expected: expected, port: &port, state: &state, log: log,
-    label: label, banks: format.banks, digestListBytes: format.digestListBytes)
+    label: StaticStringLabelBytes(label: label), banks: format.banks,
+    digestListBytes: format.digestListBytes)
 }

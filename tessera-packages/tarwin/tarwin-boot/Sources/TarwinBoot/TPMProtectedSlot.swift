@@ -146,3 +146,110 @@ public func writeTPMProtectedSlotBytes<P: TpmPort>(
   let replySize = port.submit(commandSize)
   return validEmptyPasswordReply(port, size: replySize)
 }
+
+/// The runtime protected-slot byte object carried by a TPM NV index.
+///
+/// This is the kernel-runtime counterpart of tarboot's loader-side slot
+/// transport. The runtime owns the TPM after boot services end, so durable
+/// success confirmation and later slot-state transitions cannot depend on a
+/// firmware variable service or on code embedded in the loader. This adapter
+/// binds one exclusively held `TpmPort` to the pinned NV object and exposes
+/// exactly the atomic sixteen-byte `ProtectedSlotByteStore` consumed by
+/// `EncodedProtectedSlotStore`; every operation still performs the complete
+/// public-area validation, authorization and TPM transaction implemented by
+/// `readTPMProtectedSlotBytes` and `writeTPMProtectedSlotBytes`.
+///
+/// `index`, `name` and `authorization` are installation policy. The name must
+/// be the SHA-256 public-area name of that same index and the authorization
+/// its authValue; construction copies both into fixed storage so later caller
+/// memory cannot change the object being authenticated. The port is borrowed
+/// by unsafe pointer because the same exclusively owned transport commonly
+/// also performs measurement, floor, entropy and hierarchy operations. The
+/// caller must keep the pointed-to port alive and exclusively owned for every
+/// use of the store. The store performs no allocation or caching and is not
+/// itself synchronization.
+///
+/// A false write can mean the NV write committed while its acknowledgement
+/// was lost. As with the underlying primitive, callers must use the protected
+/// slot selection layer's mandatory fresh persistent readback rather than
+/// blindly retrying.
+public struct TPMProtectedSlotByteStore<P: TpmPort>: ProtectedSlotByteStore {
+  private let port: UnsafeMutablePointer<P>
+  private let index: UInt32
+  private let name: InlineArray<32, UInt8>
+  private let authorization: InlineArray<64, UInt8>
+  private let authorizationBytes: Int
+
+  /// Bind the runtime TPM transport to one pinned protected-slot object.
+  ///
+  /// Construction is purely local validation and copying; it submits no TPM
+  /// command. It returns nil unless `index` is in the TPM NV-index space,
+  /// `name` is exactly one SHA-256 digest and `authorization` fits the
+  /// fixed-size password session used by the transport primitive.
+  @unsafe public init?(
+    port: UnsafeMutablePointer<P>, index: UInt32, name: UnsafeRawBufferPointer,
+    authorization: UnsafeRawBufferPointer
+  ) {
+    guard index >> 24 == 1, name.count == 32, authorization.count <= 64 else { return nil }
+    var copiedName = InlineArray<32, UInt8>(repeating: 0)
+    var copiedAuthorization = InlineArray<64, UInt8>(repeating: 0)
+    for i in 0..<32 { copiedName[i] = name[i] }
+    for i in 0..<authorization.count { copiedAuthorization[i] = authorization[i] }
+    self.port = port
+    self.index = index
+    self.name = copiedName
+    self.authorization = copiedAuthorization
+    authorizationBytes = authorization.count
+  }
+
+  /// Read the complete sixteen-byte object through the pinned TPM transport.
+  ///
+  /// The output value is replaced only after a complete validated reply. A
+  /// transport, public-area, authorization or malformed-reply failure returns
+  /// false and leaves the caller's output unchanged.
+  public mutating func read(into bytes: inout InlineArray<16, UInt8>) -> Bool {
+    var objectName = name
+    var objectAuthorization = authorization
+    var staged = InlineArray<16, UInt8>(repeating: 0)
+    let objectPort = port
+    let objectIndex = index
+    let objectAuthorizationCount = authorizationBytes
+    let complete = withUnsafeBytes(of: &objectName) { nameBytes in
+      withUnsafeBytes(of: &objectAuthorization) { authorizationBytes in
+        let authorization = UnsafeRawBufferPointer(
+          rebasing: authorizationBytes[..<objectAuthorizationCount])
+        return withUnsafeMutableBytes(of: &staged) { output in
+          readTPMProtectedSlotBytes(
+            &objectPort.pointee, index: objectIndex, name: nameBytes,
+            authorization: authorization, into: output)
+        }
+      }
+    }
+    guard complete else { return false }
+    bytes = staged
+    return true
+  }
+
+  /// Atomically publish the complete sixteen-byte object through the pinned
+  /// TPM transport. The primitive revalidates the public area before its one
+  /// write command and never retries an uncertain acknowledgement.
+  public mutating func write(_ bytes: InlineArray<16, UInt8>) -> Bool {
+    var objectName = name
+    var objectAuthorization = authorization
+    var value = bytes
+    let objectPort = port
+    let objectIndex = index
+    let objectAuthorizationCount = authorizationBytes
+    return withUnsafeBytes(of: &objectName) { nameBytes in
+      withUnsafeBytes(of: &objectAuthorization) { authorizationBytes in
+        let authorization = UnsafeRawBufferPointer(
+          rebasing: authorizationBytes[..<objectAuthorizationCount])
+        return withUnsafeBytes(of: &value) { input in
+          writeTPMProtectedSlotBytes(
+            &objectPort.pointee, index: objectIndex, name: nameBytes,
+            authorization: authorization, bytes: input)
+        }
+      }
+    }
+  }
+}

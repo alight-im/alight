@@ -137,6 +137,27 @@ final class HandleNamespaceTests: XCTestCase {
     }
   }
 
+  func testNilBackedPositiveStorageConsumesNoEntropy() {
+    withProcessBacking { tree, processObject, slots, _ in
+      var entropy = ScriptedEntropy(words: [0xffff_ffff_ffff_ff77])
+      // A nil start with a positive count cannot be written through the
+      // checked buffer initializer, but the kernel's unchecked builds can
+      // receive exactly that shape from a broken composition; the preflight
+      // must reject it before any entropy is drawn. The bitcast reuses the
+      // buffer's two-word (optional pointer, count) value layout.
+      let nilCells = unsafeBitCast(
+        (UnsafeMutablePointer<HandleCell>?.none, 4),
+        to: UnsafeMutableBufferPointer<HandleCell>.self)
+      let constructed = didConstruct(ProcessExecution(
+        header: .init(processObject), job: tree.root, tree: tree,
+        slots: slots, cells: nilCells, entropy: &entropy))
+      XCTAssertFalse(constructed)
+      XCTAssertEqual(entropy.draws, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.processes, 0)
+      return false
+    }
+  }
+
   func testPolicyOversizedHandleBackingConsumesNoEntropy() {
     withProcessBacking(cellCount: 33) { tree, processObject, slots, cells in
       var entropy = ScriptedEntropy(words: [0xffff_ffff_ffff_ff77])

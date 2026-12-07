@@ -79,27 +79,205 @@ final class SignalObserverTests: XCTestCase {
     }
   }
 
-  func testEdgeObserversReportOnlyRisingBitsAndRearmAfterClears() {
+  func testEdgeObserversAccumulateRisingBitsBehindOneCompletionInFlight() {
     withObserverSet(1) { set in
       var posts: [(key: UInt64, signals: UInt32)] = []
       let post: (SignalPosting) -> Void = { posts.append((key: $0.key, signals: $0.signals)) }
-      guard case .armed(_, delivered: false) = set.arm(
+      guard case .armed(let ticket, delivered: false) = set.arm(
         signals: 0b11, mode: .edge, port: observerPort(0x7000), key: 30,
         currentSignals: 0b01, post: post)
       else { return XCTFail("edge observer did not arm") }
       XCTAssertTrue(posts.isEmpty)
 
       // Bit zero was already asserted at arming; only bit one's rising edge is
-      // a transition. Clearing bit zero posts nothing but makes its next rise
-      // visible again.
+      // a transition. While that completion is in flight, later falling and
+      // rising edges cannot flood the port. They accumulate as event evidence:
+      // bit zero's rise remains pending even after it falls again, and bit
+      // one's later rise joins the same pending union.
       set.signalChanged(0b11, post: post)
       XCTAssertEqual(posts.map(\.signals), [2])
       set.signalChanged(0b10, post: post)
-      XCTAssertEqual(posts.count, 1)
       set.signalChanged(0b11, post: post)
-      XCTAssertEqual(posts.map(\.signals), [2, 1])
+      set.signalChanged(0b01, post: post)
       set.signalChanged(0b11, post: post)
-      XCTAssertEqual(posts.count, 2)
+      XCTAssertEqual(posts.map(\.signals), [2])
+
+      XCTAssertEqual(
+        set.completionTaken(ticket, currentSignals: 0b11, post: post),
+        .acknowledged(delivered: true))
+      XCTAssertEqual(posts.map(\.signals), [2, 3])
+
+      // Taking the second completion when no further edge accumulated posts
+      // nothing. The next rise after the signal clears is then a new first
+      // completion rather than a duplicate of already reported evidence.
+      XCTAssertEqual(
+        set.completionTaken(ticket, currentSignals: 0b11, post: post),
+        .acknowledged(delivered: false))
+      XCTAssertEqual(posts.map(\.signals), [2, 3])
+      set.signalChanged(0b01, post: post)
+      set.signalChanged(0b11, post: post)
+      XCTAssertEqual(posts.map(\.signals), [2, 3, 2])
+
+      let end = set.cancel(ticket)
+      XCTAssertEqual(end?.key, 30)
+      XCTAssertEqual(end?.completionInFlight, true)
+    }
+  }
+
+  func testEdgeObserverMatchesTheConsumptionGateReferenceAcrossATransitionTrace() {
+    withObserverSet(1) { set in
+      var posts: [UInt32] = []
+      let post: (SignalPosting) -> Void = { posts.append($0.signals) }
+      guard case .armed(let ticket, delivered: false) = set.arm(
+        signals: 0b111, mode: .edge, port: observerPort(0x7100), key: 31,
+        currentSignals: 0b001, post: post)
+      else { return XCTFail("edge observer did not arm") }
+
+      // Independent reference model of the multi-shot edge contract: snapshot
+      // the armed level, report first rising bits once, accumulate later rises
+      // while that completion is in flight, and publish their union only when
+      // userspace reports the completion taken. This oracle deliberately has
+      // no access to observer storage or slot state.
+      var oracleObserved = UInt32(0b001)
+      var oraclePending = UInt32(0)
+      var oracleInFlight = false
+      var oraclePosts: [UInt32] = []
+      func oracleSignal(_ word: UInt32) {
+        let asserted = word & 0b111
+        let rising = asserted & ~oracleObserved
+        oracleObserved = asserted
+        guard rising != 0 else { return }
+        if oracleInFlight {
+          oraclePending |= rising
+        } else {
+          oracleInFlight = true
+          oraclePosts.append(rising)
+        }
+      }
+      func oracleTaken() {
+        guard oracleInFlight else { return }
+        oracleInFlight = false
+        guard oraclePending != 0 else { return }
+        oraclePosts.append(oraclePending)
+        oraclePending = 0
+        oracleInFlight = true
+      }
+
+      let trace: [(word: UInt32, take: Bool)] = [
+        (0b001, false), (0b011, false), (0b010, false),
+        (0b111, false), (0b100, false), (0b110, false),
+        (0, true), (0b010, false), (0b011, true),
+        (0b111, false), (0b101, true), (0b100, false),
+      ]
+      for step in trace {
+        set.signalChanged(step.word, post: post)
+        oracleSignal(step.word)
+        if step.take {
+          _ = set.completionTaken(ticket, currentSignals: step.word, post: post)
+          oracleTaken()
+        }
+      }
+      XCTAssertEqual(posts, oraclePosts)
+      XCTAssertNotNil(set.cancel(ticket))
+    }
+  }
+
+  func testZeroMaskObserversArmButNeverPublishAndStillCancelExactly() {
+    withObserverSet(3) { set in
+      let port = observerPort(0x7500)
+      var posts: [(key: UInt64, signals: UInt32)] = []
+      let post: (SignalPosting) -> Void = { posts.append((key: $0.key, signals: $0.signals)) }
+
+      guard case .armed(let once, delivered: false) = set.arm(
+        signals: 0, mode: .once, port: port, key: 50,
+        currentSignals: .max, post: post)
+      else { return XCTFail("zero-mask one-shot observer did not arm") }
+      guard case .armed(let repeating, delivered: false) = set.arm(
+        signals: 0, mode: .repeating, port: port, key: 51,
+        currentSignals: .max, post: post)
+      else { return XCTFail("zero-mask repeating observer did not arm") }
+      guard case .armed(_, delivered: false) = set.arm(
+        signals: 0, mode: .edge, port: port, key: 52,
+        currentSignals: .max, post: post)
+      else { return XCTFail("zero-mask edge observer did not arm") }
+      XCTAssertEqual(set.armedCount(), 3)
+
+      set.signalChanged(.max, post: post)
+      XCTAssertTrue(posts.isEmpty)
+      XCTAssertEqual(
+        set.completionTaken(repeating, currentSignals: .max, post: post), .stale,
+        "a zero-mask repeating observer has no completion to take")
+      XCTAssertTrue(posts.isEmpty)
+
+      guard let onceEnd = set.cancel(once) else { return XCTFail("zero-mask one-shot was not cancellable") }
+      XCTAssertEqual(onceEnd.key, 50)
+      XCTAssertFalse(onceEnd.completionInFlight)
+      XCTAssertEqual(set.armedCount(), 2)
+
+      var drained: [UInt64] = []
+      set.drain { drained.append($0.key) }
+      XCTAssertEqual(drained, [51, 52])
+      XCTAssertTrue(posts.isEmpty)
+      XCTAssertEqual(set.armedCount(), 0)
+    }
+  }
+
+  func testEdgeCompletionAcknowledgementBenchmarkAtObjectObserverScale() {
+    // Edge acknowledgement is a direct generationed-slot operation even when
+    // thousands of armed observers surround it. The recycle is deliberately
+    // included: cancellation, rearm and the bounded signal-publication scans
+    // keep every repetition honest, so a hidden observer-storage scan or
+    // generation-table walk in the acknowledgement path remains visible.
+    let capacity = 2048
+    withObserverSet(capacity) { set in
+      let port = observerPort(0x9100)
+      var tickets: [SignalObserverTicket] = []
+      tickets.reserveCapacity(capacity)
+      for key in 0..<capacity {
+        guard case .armed(let ticket, delivered: false) = set.arm(
+          signals: 1, mode: .edge, port: port, key: UInt64(key),
+          currentSignals: 0, post: { _ in })
+        else { return XCTFail("edge acknowledgement benchmark population did not arm") }
+        tickets.append(ticket)
+      }
+
+      // First publication is the in-flight completion; clear plus rise then
+      // becomes pending evidence behind that completion. The measured loop
+      // therefore exercises the pending-union delivery branch rather than only
+      // the no-delivery fast path.
+      set.signalChanged(1, post: { _ in })
+      set.signalChanged(0, post: { _ in })
+      set.signalChanged(1, post: { _ in })
+
+      var delivered: UInt64 = 0
+      var recycled: UInt64 = 0
+      measureKernelOperations {
+        for index in tickets.indices {
+          XCTAssertEqual(
+            set.completionTaken(tickets[index], currentSignals: 1, post: { posting in
+              XCTAssertEqual(posting.signals, 1)
+              XCTAssertFalse(posting.terminal)
+              delivered &+= 1
+            }),
+            .acknowledged(delivered: true))
+          XCTAssertNotNil(set.cancel(tickets[index]))
+          recycled &+= 1
+          guard case .armed(let replacement, delivered: false) = set.arm(
+            signals: 1, mode: .edge, port: port, key: UInt64(index),
+            currentSignals: 0, post: { _ in })
+          else {
+            XCTFail("edge acknowledgement benchmark recycling failed")
+            return
+          }
+          tickets[index] = replacement
+        }
+        set.signalChanged(1, post: { _ in })
+        set.signalChanged(0, post: { _ in })
+        set.signalChanged(1, post: { _ in })
+      }
+      XCTAssertEqual(delivered % UInt64(capacity), 0)
+      XCTAssertEqual(recycled % UInt64(capacity), 0)
+      XCTAssertEqual(set.armedCount(), capacity)
     }
   }
 

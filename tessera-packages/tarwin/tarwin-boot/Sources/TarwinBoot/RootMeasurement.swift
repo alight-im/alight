@@ -1,5 +1,15 @@
 import KCore
 
+/// Canonical TCG event identity of a system-snapshot root measurement. The
+/// label is part of the measurement contract, so boot composition uses this
+/// one spelling rather than accepting a parallel caller-selected identity.
+public let tarwinSystemSnapshotMeasurementLabel: StaticString = "Tarwin system snapshot"
+
+/// Canonical TCG event identity of a soft-reboot boot-set measurement. The
+/// label is shared with the runtime measurement verifier and update path so
+/// PCR 12 history has one spelling across firmware-independent reboots.
+public let tarwinSoftRebootBootSetMeasurementLabel: StaticString = "Tarwin soft reboot boot set"
+
 /// The measured input for a system mount or a soft reboot.
 public enum RootMeasurement {
   case systemSnapshot

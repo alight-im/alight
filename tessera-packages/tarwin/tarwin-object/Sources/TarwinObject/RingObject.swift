@@ -477,6 +477,53 @@ public struct KernelRingObject: ~Copyable {
     return nil
   }
 
+  /// The job-accounted form of `create`. The charge is the immutable object
+  /// header plus the fixed kernel endpoint state of this value; it explicitly
+  /// excludes the shared ring mapping, whose Memory object has its own owner,
+  /// lifetime and accounting. As with the unaccounted form, success has
+  /// already initialized `headerStorage`; failure publishes neither wire nor
+  /// object state and leaves no memory charge behind.
+  // Invariant: `headerStorage` and `memory` obey the `create` contract, and
+  // the caller serializes the job tree for the creation and rollback edges.
+  @_semantics("tarwin.context.any")
+  public static func createAccounted(
+    into headerStorage: UnsafeMutablePointer<ObjectHeader>,
+    source: borrowing KoidSource, tree: borrowing JobTree, ownerJob: UInt64,
+    maximumRights: UInt64,
+    memory: UnsafeMutableBufferPointer<Atomic<UInt32>>, count: UInt32, stride: UInt32,
+    kernelProducesRequests: Bool
+  ) -> KernelRingObject? {
+    guard unsafe ObjectRingWire.initialize(memory: memory, count: count, stride: stride) != nil
+    else { return nil }
+    guard
+      let header = ObjectLifetime.createAccountedHeader(
+        source: source, tree: tree, ownerJob: ownerJob, kind: TarwinKind.ring,
+        maximumRights: maximumRights,
+        additionalBytes: UInt64(MemoryLayout<KernelRingObject>.stride))
+    else {
+      unsafe eraseFreshPublication(memory)
+      return nil
+    }
+    unsafe headerStorage.initialize(to: header)
+    if let object = unsafe KernelRingObject(
+      header: UnsafePointer(headerStorage), memory: UnsafeBufferPointer(memory),
+      kernelProducesRequests: kernelProducesRequests)
+    {
+      return object
+    }
+    // Endpoint revalidation is logically impossible on a mapping that this
+    // edge initialized and has never shared. If corruption makes it possible
+    // anyway, unwind the unpublished object through the same terminal memory
+    // edge rather than leaking the charge with the header bytes.
+    precondition(unsafe headerStorage.pointee.release() == .destroy)
+    guard case .released = unsafe ObjectLifetime.reclaimMemory(
+      of: headerStorage.pointee, in: tree)
+    else { preconditionFailure("accounted ring rollback could not reverse its own charge") }
+    unsafe headerStorage.deinitialize(count: 1)
+    unsafe eraseFreshPublication(memory)
+    return nil
+  }
+
   /// Attach the kernel endpoints of one fresh, quiescent shared-memory pair
   /// to an existing Ring object header. Both endpoint attachments capture
   /// identical geometry because they read the same immutable wire header;

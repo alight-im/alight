@@ -53,18 +53,20 @@ func admitKernelEntryCompositionX64(
   extents.withUnsafeBufferPointer { ranges in
     let evidence = AArch64KernelEntryEvidence(
       currentEL: 4, sctlrEL2: 0, daif: 0xc0, x0: 0x10000, tbibPhysical: 0x10000)
-    #expect(
-      checkAArch64KernelEntryState(
-        evidence: evidence, loadedImageExtents: ranges,
-        cacheCleanToPointOfCoherency: { _ in true })
-        == .failure(.wrongExceptionLevel(currentEL: 4)))
+    let wrongLevel = checkAArch64KernelEntryState(
+      evidence: evidence, loadedImageExtents: ranges,
+      cacheCleanToPointOfCoherency: { _ in true })
+    var wrongLevelRefused = false
+    if case .failure(.wrongExceptionLevel(currentEL: 4)) = wrongLevel { wrongLevelRefused = true }
+    #expect(wrongLevelRefused)
     let missingCache = AArch64KernelEntryEvidence(
       currentEL: 8, sctlrEL2: 0, daif: 0xc0, x0: 0x10000, tbibPhysical: 0x10000)
-    #expect(
-      checkAArch64KernelEntryState(
-        evidence: missingCache, loadedImageExtents: ranges,
-        cacheCleanToPointOfCoherency: { _ in false })
-        == .failure(.cacheMaintenanceMissing(index: 0)))
+    let missingCacheResult = checkAArch64KernelEntryState(
+      evidence: missingCache, loadedImageExtents: ranges,
+      cacheCleanToPointOfCoherency: { _ in false })
+    var cacheRefused = false
+    if case .failure(.cacheMaintenanceMissing(index: 0)) = missingCacheResult { cacheRefused = true }
+    #expect(cacheRefused)
   }
 }
 
@@ -76,18 +78,23 @@ func admitKernelEntryCompositionX64(
     // firmware-to-kernel entry state: the kernel entry path owns supervisor
     // feature enabling after handoff.
     let featureBits = (UInt64(1) << 12) | (UInt64(1) << 21)
-    #expect(
-      checkX64KernelEntryState(
-        evidence: kernelEntryCompositionX64Evidence(tbibPhysical: 0x10000, cr4: featureBits),
-        loadedImageExtents: ranges, physicalMemory: memory) == .success(()))
-    #expect(
-      checkX64KernelEntryState(
-        evidence: X64KernelEntryEvidence(
-          cr0: 1 | (UInt64(1) << 31), cr3: 0x1000, cr4: 0,
-          efer: (UInt64(1) << 8) | (UInt64(1) << 10), rflags: 2 | (UInt64(1) << 9),
-          rdi: 0x10000, tbibPhysical: 0x10000, codeSegmentIs64Bit: true),
-        loadedImageExtents: ranges, physicalMemory: memory)
-        == .failure(.interruptsEnabled(rflags: 2 | (UInt64(1) << 9))))
+    let accepted = checkX64KernelEntryState(
+      evidence: kernelEntryCompositionX64Evidence(tbibPhysical: 0x10000, cr4: featureBits),
+      loadedImageExtents: ranges, physicalMemory: memory)
+    var featureBitsAccepted = false
+    if case .success = accepted { featureBitsAccepted = true }
+    #expect(featureBitsAccepted)
+    let interrupts = checkX64KernelEntryState(
+      evidence: X64KernelEntryEvidence(
+        cr0: 1 | (UInt64(1) << 31), cr3: 0x1000, cr4: 0,
+        efer: (UInt64(1) << 8) | (UInt64(1) << 10), rflags: 2 | (UInt64(1) << 9),
+        rdi: 0x10000, tbibPhysical: 0x10000, codeSegmentIs64Bit: true),
+      loadedImageExtents: ranges, physicalMemory: memory)
+    var interruptsRefused = false
+    if case .failure(.interruptsEnabled(rflags: 2 | (UInt64(1) << 9))) = interrupts {
+      interruptsRefused = true
+    }
+    #expect(interruptsRefused)
   }
 }
 
@@ -95,5 +102,8 @@ func admitKernelEntryCompositionX64(
   let evidence = RV64KernelEntryEvidence(
     privilege: .supervisor, satp: 1, sstatus: 0, a0: 3, a1: 0x10000,
     bootHartID: 3, tbibPhysical: 0x10000)
-  #expect(checkRV64KernelEntryState(evidence) == .failure(.translationNotBare(satp: 1)))
+  let result = checkRV64KernelEntryState(evidence)
+  var translationRefused = false
+  if case .failure(.translationNotBare(satp: 1)) = result { translationRefused = true }
+  #expect(translationRefused)
 }

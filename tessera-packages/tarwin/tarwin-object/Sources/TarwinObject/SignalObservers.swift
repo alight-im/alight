@@ -15,6 +15,11 @@ public enum SignalWaitMode: UInt8, Sendable {
 public struct SignalObserver {
   fileprivate var signals: UInt32 = 0
   fileprivate var observed: UInt32 = 0
+  /// Rising edge bits that occurred while an edge-triggered completion was
+  /// already in flight. They are event evidence, not a level snapshot: a bit
+  /// remains pending even if the signal later clears before userspace takes
+  /// the earlier completion. Level-triggered modes never use this word.
+  fileprivate var pending: UInt32 = 0
   fileprivate var mode = SignalWaitMode.once
   fileprivate var port: UnsafeRawPointer?
   fileprivate var key: UInt64 = 0
@@ -228,6 +233,41 @@ public struct SignalObserverSet: ~Copyable {
     buckets[bucketIndex].last = slot
   }
 
+  /// Insert one migrated survivor before every wait that already armed through
+  /// the replacement name. Such waits are younger than every survivor because
+  /// the replacement did not name this object until substitution. `after` is
+  /// the previously migrated survivor, preserving the survivor half's exact
+  /// arming order with no allocation or second scan.
+  @_semantics("tarwin.context.any")
+  private func insertMigratedHandle(_ slot: Int, after predecessor: Int) {
+    guard let bucketIndex = handleBucket(
+      owner: observers[slot].handleOwner, handle: observers[slot].handle),
+      let buckets = handleBuckets
+    else {
+      observers[slot].nextInHandle = -1
+      observers[slot].previousInHandle = -1
+      return
+    }
+    let next: Int
+    if predecessor == -1 {
+      next = buckets[bucketIndex].first
+    } else {
+      next = observers[predecessor].nextInHandle
+    }
+    observers[slot].previousInHandle = predecessor
+    observers[slot].nextInHandle = next
+    if predecessor == -1 {
+      buckets[bucketIndex].first = slot
+    } else {
+      observers[predecessor].nextInHandle = slot
+    }
+    if next == -1 {
+      buckets[bucketIndex].last = slot
+    } else {
+      observers[next].previousInHandle = slot
+    }
+  }
+
   @_semantics("tarwin.context.any")
   private func unlinkHandle(_ slot: Int) {
     guard let bucketIndex = handleBucket(
@@ -269,8 +309,11 @@ public struct SignalObserverSet: ~Copyable {
   /// Arm a kernel-owned observer in FIFO order. A level-triggered mode is
   /// evaluated against the signal word current under the same object lock;
   /// Edge instead snapshots that intersection as already observed and reports
-  /// only later rising bits. This form deliberately has no process/handle
-  /// revocation identity and is not for userspace-admitted `waitAsync`.
+  /// only later rising bits. A zero mask is a valid asynchronous observer
+  /// that can never be satisfied by publication but still occupies its exact
+  /// cancellation and destruction edges. This form deliberately has no
+  /// process/handle revocation identity and is not for userspace-admitted
+  /// `waitAsync`.
   // Invariant: A port address is an opaque token here: stored, compared with
   // nil and handed back to the caller's callback, never followed.
   @_semantics("tarwin.context.any")
@@ -317,13 +360,14 @@ public struct SignalObserverSet: ~Copyable {
     currentSignals: UInt32,
     post: (SignalPosting) -> Void
   ) -> SignalObserverArm {
-    guard signals != 0, unsafe port != nil else { return .invalid }
+    guard unsafe port != nil else { return .invalid }
     let slot = state.pointee.freeHead
     guard slot != -1, observers[slot].serial != .max else { return .capacity }
     observers[slot].serial += 1
     state.pointee.freeHead = observers[slot].next
     observers[slot].signals = signals
     observers[slot].observed = mode == .edge ? currentSignals & signals : 0
+    observers[slot].pending = 0
     observers[slot].mode = mode
     unsafe observers[slot].port = port
     observers[slot].key = key
@@ -403,20 +447,32 @@ public struct SignalObserverSet: ~Copyable {
         let rising = asserted & ~observers[current].observed
         observers[current].observed = asserted
         if rising != 0 {
-          unsafe post(SignalPosting(
-            port: observers[current].port!, key: observers[current].key, signals: rising,
-            handleOwner: observers[current].handleOwner,
-            handle: observers[current].handle, terminal: false))
+          if observers[current].completionInFlight {
+            // The earlier completion owns the port slot. Edge events are
+            // cumulative evidence, so every rise that occurs before that
+            // completion is taken is carried into the next completion rather
+            // than flooded into independent packets.
+            observers[current].pending |= rising
+          } else {
+            observers[current].completionInFlight = true
+            unsafe post(SignalPosting(
+              port: observers[current].port!, key: observers[current].key, signals: rising,
+              handleOwner: observers[current].handleOwner,
+              handle: observers[current].handle, terminal: false))
+          }
         }
       }
       slot = next
     }
   }
 
-  /// The port calls this after userspace takes the repeating completion.
-  /// Only then may the observer post again for a still-asserted level. This
-  /// is the kernel-side form of LibTessera's "one each time the last was
-  /// taken and it still is" rule.
+  /// The port calls this after userspace takes a repeating or edge-triggered
+  /// completion. Only then may the observer post again: a repeating observer
+  /// evaluates whether its level still is asserted, while an edge observer
+  /// publishes exactly the union of rising edges accumulated behind the
+  /// completion just taken. This is the kernel-side form of LibTessera's
+  /// consumption-gated multi-shot rule and keeps one observer from flooding a
+  /// port faster than userspace can drain it.
   // Invariant: A port address is an opaque token here: stored, compared with
   // nil and handed back to the caller's callback, never followed.
   @_semantics("tarwin.context.any")
@@ -424,18 +480,32 @@ public struct SignalObserverSet: ~Copyable {
     _ ticket: SignalObserverTicket, currentSignals: UInt32,
     post: (SignalPosting) -> Void
   ) -> SignalObserverAcknowledge {
-    guard valid(ticket), observers[ticket.slot].mode == .repeating,
-      observers[ticket.slot].completionInFlight
-    else { return .stale }
-    observers[ticket.slot].completionInFlight = false
-    let asserted = currentSignals & observers[ticket.slot].signals
-    guard asserted != 0 else { return .acknowledged(delivered: false) }
-    observers[ticket.slot].completionInFlight = true
-    unsafe post(SignalPosting(
-      port: observers[ticket.slot].port!, key: observers[ticket.slot].key, signals: asserted,
-      handleOwner: observers[ticket.slot].handleOwner,
-      handle: observers[ticket.slot].handle, terminal: false))
-    return .acknowledged(delivered: true)
+    guard valid(ticket), observers[ticket.slot].completionInFlight else { return .stale }
+    switch observers[ticket.slot].mode {
+    case .once:
+      return .stale
+    case .repeating:
+      observers[ticket.slot].completionInFlight = false
+      let asserted = currentSignals & observers[ticket.slot].signals
+      guard asserted != 0 else { return .acknowledged(delivered: false) }
+      observers[ticket.slot].completionInFlight = true
+      unsafe post(SignalPosting(
+        port: observers[ticket.slot].port!, key: observers[ticket.slot].key, signals: asserted,
+        handleOwner: observers[ticket.slot].handleOwner,
+        handle: observers[ticket.slot].handle, terminal: false))
+      return .acknowledged(delivered: true)
+    case .edge:
+      observers[ticket.slot].completionInFlight = false
+      let pending = observers[ticket.slot].pending
+      guard pending != 0 else { return .acknowledged(delivered: false) }
+      observers[ticket.slot].pending = 0
+      observers[ticket.slot].completionInFlight = true
+      unsafe post(SignalPosting(
+        port: observers[ticket.slot].port!, key: observers[ticket.slot].key, signals: pending,
+        handleOwner: observers[ticket.slot].handleOwner,
+        handle: observers[ticket.slot].handle, terminal: false))
+      return .acknowledged(delivered: true)
+    }
   }
 
   /// Remove an armed observer. A stale ticket can never cancel a later use
@@ -453,8 +523,15 @@ public struct SignalObserverSet: ~Copyable {
   /// waits whose Wait authority survived the downgrade must remain reachable
   /// by the replacement's later close edge. The scan follows only the old
   /// exact-handle hash chain; unrelated observers and unrelated objects are
-  /// never touched. Arming order, signal masks, modes, keys, destination pins
-  /// and repeating-completion-in-flight state are unchanged.
+  /// never touched. When the replacement hashes into that same modulo bucket,
+  /// the key is advanced in place instead of relinking the chain being scanned,
+  /// so one fixed chain cannot reintroduce an already migrated observer behind
+  /// the scan cursor. A different destination bucket receives the survivor
+  /// population ahead of waits that already armed through the replacement
+  /// because those waits are necessarily younger; arming order therefore
+  /// remains exact across the merge. Signal masks, modes, keys, destination
+  /// pins, repeating-completion-in-flight state and accumulated edge evidence
+  /// are unchanged.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func migrateHandle(owner: UInt64, handle: UInt64, replacement: UInt64) -> Int {
@@ -463,13 +540,24 @@ public struct SignalObserverSet: ~Copyable {
       let bucketIndex = handleBucket(owner: owner, handle: handle)
     else { return 0 }
     var migrated = 0
+    let destinationIndex = handleBucket(owner: owner, handle: replacement)
+    var insertionPredecessor = -1
     var slot = buckets[bucketIndex].first
     while slot != -1 {
       let next = observers[slot].nextInHandle
       if observers[slot].handleOwner == owner, observers[slot].handle == handle {
-        unlinkHandle(slot)
-        observers[slot].handle = replacement
-        appendHandle(slot)
+        if destinationIndex == bucketIndex {
+          // A modulo collision makes the replacement select this same chain.
+          // Relinking inside the chain would append a migrated node behind
+          // itself and visit it forever. Leaving the node in place preserves
+          // both chain integrity and the exact arming order.
+          observers[slot].handle = replacement
+        } else {
+          unlinkHandle(slot)
+          observers[slot].handle = replacement
+          insertMigratedHandle(slot, after: insertionPredecessor)
+          insertionPredecessor = slot
+        }
         migrated += 1
       }
       slot = next

@@ -57,6 +57,27 @@ private func expectRecord(
   }
 }
 
+private func withRingJobTree(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 4)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  defer {
+    jobs.deinitialize()
+    members.deinitialize()
+    jobs.deallocate()
+    members.deallocate()
+  }
+  let source = KoidSource()
+  let root = ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+  let limits = JobLimits(
+    processes: 2, threadsPerProcess: 2, handlesPerProcess: 16, footprint: .max,
+    cpuShare: 100, maxQos: 1, jetsamBand: 1, ioRank: 1, entitlements: 0,
+    denials: 0, killOnClose: false)
+  let tree = JobTree(jobs: jobs, members: members, root: root, limits: limits)!
+  body(tree, source)
+}
+
 final class RingObjectTests: XCTestCase {
   /// The ring object mechanism now owns the Appendix A.4 constants and
   /// rejects every geometry outside the wire contract before publication.
@@ -194,6 +215,70 @@ final class RingObjectTests: XCTestCase {
     XCTAssertEqual(user.push(sent), .transferred(notifyPeer: true))
     XCTAssertEqual(object.consume(into: &received), .transferred(notifyPeer: false))
     XCTAssertEqual(received.words[0], 5150)
+  }
+
+  /// Accounted Ring creation charges exactly the header plus fixed kernel
+  /// endpoint state to its owning job, leaves shared-ring backing memory out
+  /// of that charge, reverses the charge once at object storage reclamation
+  /// and publishes no wire or memory charge when the job ceiling refuses it.
+  func testCreateAccountedChargesAndReclaimsRingObjectMemoryExactly() {
+    withRingJobTree { tree, ids in
+      let memory = ObjectRingSharedMemory(count: 64, stride: 64, publish: false)
+      defer { withExtendedLifetime(memory) {} }
+      let storage = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+      let rootBefore = tree.usage(tree.root)!.kernelMemory
+      guard var object = KernelRingObject.createAccounted(
+        into: storage, source: ids, tree: tree, ownerJob: tree.root.id,
+        maximumRights: TarwinRights.defaultCreated,
+        memory: memory.cells, count: 64, stride: 64, kernelProducesRequests: false)
+      else {
+        storage.deallocate()
+        return XCTFail("accounted ring creation was refused inside the memory ceiling")
+      }
+      let charged = storage.pointee.chargedKernelMemory
+      XCTAssertEqual(
+        charged,
+        UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<KernelRingObject>.stride))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, rootBefore + charged)
+      var received = ObjectRingRecord()
+      XCTAssertEqual(object.consume(into: &received), .wait)
+
+      XCTAssertEqual(storage.pointee.release(), .destroy)
+      XCTAssertEqual(ObjectLifetime.reclaimMemory(of: storage.pointee, in: tree), .released(charged))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, rootBefore)
+      storage.deinitialize(count: 1)
+      storage.deallocate()
+    }
+  }
+
+  /// A job-ceiling refusal is an all-or-nothing creation edge: the private
+  /// wire publication is rewound and the constrained owner's accounting is
+  /// unchanged, so neither half of the failed Ring object remains visible.
+  func testCreateAccountedMemoryRefusalRollsBackWirePublication() {
+    withRingJobTree { tree, ids in
+      var tiny = tree.policy(tree.root)!
+      tiny.footprint = 1
+      let constrained = tree.create(
+        ObjectHeader(source: ids, ownerJob: tree.root.id, kind: TarwinKind.job, maximumRights: 0)!,
+        under: tree.root, policy: tiny)!
+      let memory = ObjectRingSharedMemory(count: 64, stride: 64, publish: false)
+      defer { withExtendedLifetime(memory) {} }
+      let storage = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+      defer { storage.deallocate() }
+      if let object = KernelRingObject.createAccounted(
+        into: storage, source: ids, tree: tree, ownerJob: constrained.id,
+        maximumRights: TarwinRights.defaultCreated,
+        memory: memory.cells, count: 64, stride: 64, kernelProducesRequests: false)
+      {
+        XCTFail("ring creation crossed the owning job's memory ceiling")
+        _ = object
+        XCTAssertEqual(storage.pointee.release(), .destroy)
+        _ = ObjectLifetime.reclaimMemory(of: storage.pointee, in: tree)
+        storage.deinitialize(count: 1)
+      }
+      XCTAssertEqual(tree.usage(constrained)?.kernelMemory, 0)
+      XCTAssertEqual(memory.cells[0].load(ordering: .relaxed), 0)
+    }
   }
 
   /// Invalid geometry is refused before the caller-pinned object header is

@@ -366,12 +366,19 @@ final class ObjectGenericCallTests: XCTestCase {
       }
 
       let narrowedRights = TarwinRights.inspect | TarwinRights.wait
-      let replacementResult = ObjectGenericCalls.replace(
+      let replacementResult = ObjectGenericCalls.replaceDetailed(
         in: &table, name: duplicate, rights: narrowedRights)
-      guard case .installed(let replacement) = replacementResult else {
+      guard case .replaced(let publication) = replacementResult else {
         return XCTFail("narrowing replacement was not installed")
       }
+      let replacement = publication.replacementName
       XCTAssertNotEqual(replacement, duplicate)
+      XCTAssertEqual(publication.oldName, duplicate)
+      XCTAssertEqual(publication.sourceRights, TarwinRights.defaultCreated)
+      XCTAssertEqual(publication.replacementRights, narrowedRights)
+      XCTAssertEqual(
+        publication.revokedRights,
+        TarwinRights.defaultCreated & ~narrowedRights & TarwinRights.validMask)
       XCTAssertEqual(object.pointee.handleReferenceCount, 2)
       XCTAssertEqual(table.reader.infoWithinEpoch(duplicate), .invalidHandle)
       guard case .found(let info) = table.reader.infoWithinEpoch(replacement) else {

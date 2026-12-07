@@ -33,6 +33,34 @@ public struct ObjectHandleCloseEvidence: Equatable, Sendable {
   }
 }
 
+/// The result of reversing one accounted object's fixed memory charge at its
+/// storage-reclamation edge. The failure cases are lifecycle or corruption
+/// evidence rather than retryable allocation outcomes: a live object is still
+/// referenced, an already reclaimed object would double-release memory, and a
+/// missing owner means the job registry allowed charged memory to outlive the
+/// job key that removal rules are supposed to preserve.
+public enum ObjectMemoryReclamation: Equatable, Sendable {
+  /// The header was constructed outside job memory accounting and carries no
+  /// charge. This is valid for legacy and kernel-owned objects, but nothing
+  /// was reversed.
+  case unaccounted
+  /// The final object-reference transition has not happened. Object memory is
+  /// still live type-specific state, not storage ready for accounting release.
+  case objectLive
+  /// This exact header already won its memory-reclamation edge.
+  case alreadyReclaimed
+  /// The charged owner job cannot be resolved. Because job removal is refused
+  /// while kernel-memory charges stand, this is fixed-metadata corruption.
+  case ownerMissing
+  /// The owner resolved but its accounting no longer contains the exact
+  /// charge. This is likewise corruption evidence and the charge is not retried.
+  case inconsistent
+  /// Exactly this many bytes were released back through the owning job's
+  /// ancestry. The payload is evidence of the charge whose reversal completed;
+  /// it is not a tunable size contract.
+  case released(UInt64)
+}
+
 /// The lifetime composition edges of one kernel object, joining the header's
 /// signal word with the object-owned observer list and in-flight operation
 /// registry. Tarwin §9.1 makes the object the owner of its signal state, its
@@ -61,6 +89,87 @@ public struct ObjectHandleCloseEvidence: Equatable, Sendable {
 /// publication and operation admission, and none of them allocates, sleeps or
 /// reenters the object. Posting sinks only enqueue completion evidence.
 public enum ObjectLifetime {
+  /// Overflow-checked complete accounted size of one object whose header is
+  /// accompanied by `additionalBytes` of fixed type-specific memory with the
+  /// same lifetime. The header stride is always included exactly once. Memory
+  /// independently owned by another object — most importantly a Memory object
+  /// backing a ring or buffer — is not part of this sum; it keeps its own
+  /// lifetime and accounting owner.
+  @_semantics("tarwin.context.any")
+  public static func accountedObjectBytes(additionalBytes: UInt64) -> UInt64? {
+    let headerBytes = UInt64(MemoryLayout<ObjectHeader>.stride)
+    guard additionalBytes <= UInt64.max - headerBytes else { return nil }
+    return headerBytes + additionalBytes
+  }
+
+  /// Construct one object header only after its complete fixed memory charge
+  /// has been admitted by the owning job and every ancestor. Charging happens
+  /// before identity issuance so a job-ceiling refusal spends neither memory
+  /// nor a never-reused koid. If header construction nevertheless refuses the
+  /// kind, rights or identity, the just-admitted charge is reversed before the
+  /// nil result, leaving no half-created accounting edge.
+  ///
+  /// `additionalBytes` is the fixed type-specific memory whose lifetime is
+  /// exactly this object's: operation slots, observer slots, object-specific
+  /// state and any registry occupation not otherwise charged. Variable user
+  /// memory and memory owned by another object must not be folded into it.
+  /// The returned header immutably carries the complete charged size so the
+  /// terminal reclamation edge cannot pair the object with a different byte
+  /// count supplied later by the object kind.
+  ///
+  /// The caller holds the job tree's mutation serialization for both this
+  /// creation edge and the matching reclamation edge. Job removal is already
+  /// refused while a charge stands, so the owning job key remains resolvable
+  /// until `reclaimMemory` reverses the charge even when the job was killed.
+  @_semantics("tarwin.context.any")
+  public static func createAccountedHeader(
+    source: borrowing KoidSource,
+    tree: borrowing JobTree,
+    ownerJob: UInt64,
+    kind: UInt32,
+    maximumRights: UInt64,
+    additionalBytes: UInt64
+  ) -> ObjectHeader? {
+    guard let bytes = accountedObjectBytes(additionalBytes: additionalBytes),
+      let owner = tree.key(ofKoid: ownerJob),
+      tree.chargeKernelMemory(owner, bytes: bytes)
+    else { return nil }
+    if let header = ObjectHeader(
+      source: source, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, chargedKernelMemory: bytes)
+    {
+      return header
+    }
+    precondition(tree.unchargeKernelMemory(owner, bytes: bytes))
+    return nil
+  }
+
+  /// Reverse the exact memory charge carried by one terminally released
+  /// object at its storage-reclamation edge. This is deliberately separate
+  /// from `release`: the final-release winner still has to drain operations,
+  /// observers and type-specific state before the fixed memory can leave the
+  /// owning job's accounting. The header's atomic reclamation guard makes the
+  /// reversal exactly once even if a corrupt retirement lane retries it.
+  ///
+  /// `.unaccounted` is a valid answer for legacy or kernel-owned uncharged
+  /// objects. Every other refusal is lifecycle or corruption evidence and no
+  /// byte count is changed; corruption consumes the exactly-once edge rather
+  /// than inviting a retry that could double-release memory after repair.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public static func reclaimMemory(
+    of header: borrowing ObjectHeader,
+    in tree: borrowing JobTree
+  ) -> ObjectMemoryReclamation {
+    let bytes = header.chargedKernelMemory
+    guard bytes != 0 else { return .unaccounted }
+    guard header.released else { return .objectLive }
+    guard header.beginMemoryReclamation() else { return .alreadyReclaimed }
+    guard let owner = tree.key(ofKoid: header.ownerJob) else { return .ownerMissing }
+    guard tree.unchargeKernelMemory(owner, bytes: bytes) else { return .inconsistent }
+    return .released(bytes)
+  }
+
   /// Publish one signal change as a single edge: the word update is
   /// immediately followed by arming-order observer delivery against the exact
   /// word this update produced. Returns the published word. Masks are

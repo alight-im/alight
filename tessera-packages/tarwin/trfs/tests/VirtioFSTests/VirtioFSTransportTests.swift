@@ -182,6 +182,32 @@ final class VirtioFSTransportTests: XCTestCase {
     XCTAssertNil(VirtioFSDevice.configuration(generation: { 7 }, read: { bytes[$0] }))
   }
 
+  /// Request/reply IOVA validation is hostile-geometry arithmetic. A range
+  /// that wraps the machine address space is rejected as malformed rather
+  /// than trapping in host addition or becoming aliased DMA authority.
+  func testTransportIovaRangeOverflowIsRejectedAsMalformedGeometry() {
+    let request = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    let reply = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer {
+      request.deallocate()
+      reply.deallocate()
+    }
+    let access = VirtioFSQueueAccess(
+      descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in },
+      acquireUsed: { 0 }, usedID: { _ in 0 }, usedLength: { _ in 0 }, notify: {},
+      waitForCompletion: { false })
+    let dma = VirtioFSDmaBoundary(
+      prepareOutput: { _ in true }, prepareInput: { _ in true },
+      completeOutput: { _ in true }, completeInput: { _, _ in true })
+    XCTAssertNil(VirtioFSSynchronousTransport(
+      descriptorCount: 8,
+      requestPin: UnsafeMutableRawBufferPointer(start: request, count: 4096),
+      requestIova: 0x1_0000_0000,
+      replyPin: UnsafeMutableRawBufferPointer(start: reply, count: 4096),
+      replyIova: UInt64.max - 15,
+      access: access, dma: dma))
+  }
+
   func testSerializedTransactionsAtScale() {
     let queue = MiniVirtioFSQueue { frame in
       FuseWire.u32(16) + FuseWire.u32(0) + FuseWire.u64(FuseWire.readU64(frame, 8))

@@ -9,6 +9,10 @@ import TarwinObject
 public enum ObjectRevocationEdgePropagation: Equatable, Sendable {
   case invalid
   case noRoute
+  /// The composition could not select the externally serialized router shard
+  /// for the exact edge. This is corruption evidence, never successful
+  /// revocation.
+  case routerMissing
   case objectMissing
   case routeMismatch
   case inconsistent(objectKoid: UInt64, cancelled: Int)
@@ -125,8 +129,8 @@ public enum ObjectRevocationEdgeCoordinator {
       {
       case .missing:
         if survivors != 0 { consistent = false }
-      case .migrated:
-        if survivors == 0 { consistent = false }
+      case .migrated(let migratedOperations, _, _):
+        if survivors == 0 || migratedOperations != UInt64(survivors) { consistent = false }
       case .invalid, .objectMismatch, .inconsistent:
         consistent = false
       }

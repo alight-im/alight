@@ -3,7 +3,7 @@ import XCTest
 @testable import TarwinObject
 
 private func withLargeJobPopulation(
-  _ body: (borrowing JobTree, JobKey, [JobKey]) -> Void
+  _ body: (borrowing JobTree, borrowing KoidSource, JobKey, [JobKey]) -> Void
 ) {
   let jobCount = 1100
   let memberCount = 1050
@@ -46,7 +46,7 @@ private func withLargeJobPopulation(
     noiseJobs.append(child)
     branch = child
   }
-  body(tree, target, noiseJobs)
+  body(tree, source, target, noiseJobs)
 }
 
 final class JobTreePerformanceTests: XCTestCase {
@@ -54,7 +54,7 @@ final class JobTreePerformanceTests: XCTestCase {
   /// thousand unrelated jobs and processes as it would alone, and far less
   /// than for a process a thousand jobs deep.
   func testStandingBenchmarkWithLargeUnrelatedPopulation() {
-    withLargeJobPopulation { tree, target, noise in
+    withLargeJobPopulation { tree, _, target, noise in
       var shallow: ProcessKey?
       tree.visitMembers(of: target) { if shallow == nil { shallow = $0 } }
       var deep: ProcessKey?
@@ -84,7 +84,7 @@ final class JobTreePerformanceTests: XCTestCase {
   /// beside more than a thousand unrelated processes; every measured walk can
   /// publish only those two target members.
   func testSubtreeKickBenchmarkWithLargeUnrelatedPopulation() {
-    withLargeJobPopulation { tree, target, _ in
+    withLargeJobPopulation { tree, _, target, _ in
       var visited = 0
       var wrongRound = false
       measureKernelOperations {
@@ -106,7 +106,7 @@ final class JobTreePerformanceTests: XCTestCase {
   /// than scan the job array. The random order prevents a lucky root-side
   /// lookup from hiding the shape of the index.
   func testJobKoidLookupBenchmarkWithLargeUnrelatedPopulation() {
-    withLargeJobPopulation { tree, _, noiseJobs in
+    withLargeJobPopulation { tree, _, _, noiseJobs in
       var hits = 0
       var wrongLookup = false
       var state: UInt64 = 0x9e37_79b9_7f4a_7c15
@@ -122,6 +122,40 @@ final class JobTreePerformanceTests: XCTestCase {
       XCTAssertFalse(wrongLookup)
       XCTAssertNotEqual(hits, 0)
       XCTAssertEqual(hits % 4096, 0)
+    }
+  }
+
+  /// Accounted object creation and terminal memory reclamation resolve the
+  /// owning job through the koid index and walk only its ancestry. Beside a
+  /// thousand unrelated jobs, repeated object lifetimes must leave accounting
+  /// exactly balanced rather than scanning or leaking population state.
+  func testAccountedObjectMemoryBenchmarkWithLargeUnrelatedPopulation() {
+    withLargeJobPopulation { tree, ids, target, _ in
+      let before = tree.usage(target)!.kernelMemory
+      var reclaimed = 0
+      var wrong = false
+      measureKernelOperations {
+        for _ in 0..<2048 {
+          guard
+            let object = ObjectLifetime.createAccountedHeader(
+              source: ids, tree: tree, ownerJob: target.id,
+              kind: TarwinKind.event, maximumRights: TarwinRights.validMask,
+              additionalBytes: 64)
+          else {
+            wrong = true
+            continue
+          }
+          wrong = wrong || object.release() != .destroy
+          if case .released = ObjectLifetime.reclaimMemory(of: object, in: tree) {
+            reclaimed &+= 1
+          } else {
+            wrong = true
+          }
+        }
+      }
+      XCTAssertFalse(wrong)
+      XCTAssertEqual(reclaimed, 20_480)
+      XCTAssertEqual(tree.usage(target)?.kernelMemory, before)
     }
   }
 }

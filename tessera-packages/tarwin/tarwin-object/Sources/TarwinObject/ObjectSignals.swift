@@ -50,8 +50,11 @@ public enum TarwinObjectSignals {
   }
 
   /// True when every bit in `signals` is defined for observers of this exact
-  /// object kind. A zero mask is valid here: validity is vocabulary, while
-  /// whether waiting on zero bits is useful is a caller policy question.
+  /// object kind. A zero mask is valid vocabulary for asynchronous observers:
+  /// it can never be satisfied by publication, but it is still an armed
+  /// operation with exact cancellation and destruction edges. Synchronous
+  /// `Object.wait` rejects zero at the generic call layer because such a
+  /// blocked thread could never be woken by the mask.
   @_semantics("tarwin.context.any")
   public static func waitMaskValid(kind: UInt32, signals: UInt32) -> Bool {
     signals & ~definedMask(kind: kind) == 0

@@ -17,6 +17,18 @@ public enum GuestInterruptControllerKind {
 /// an architecture-specific host intersection; this type validates only facts
 /// that are independent of one CPU model. Admission compares the result with
 /// kernel-discovered capabilities, never with a VMM's claim.
+/// Whether `bits` is a guest physical address width the hypervisor can
+/// implement in every architecture's stage-two format. The lower bound is
+/// the smallest architectural input-address regime the run paths and context
+/// layouts admit; the upper bound is Tarwin's 52-bit machine-physical and
+/// stage-two ceiling. Widths outside this interval are malformed creation
+/// input even when a particular host could numerically represent them,
+/// because translation-table roots, context migration and confidential
+/// geometry all share one width contract.
+public func validGuestAddressBits(_ bits: UInt64) -> Bool {
+  bits >= 32 && bits <= 52
+}
+
 public struct VirtualMachineConfiguration {
   public let architecture: GuestArchitecture
   public let interruptController: GuestInterruptControllerKind
@@ -33,7 +45,7 @@ public struct VirtualMachineConfiguration {
     nested: Bool,
     confidential: Bool
   ) {
-    guard addressBits != 0 && addressBits <= 63 else { return nil }
+    guard validGuestAddressBits(addressBits) else { return nil }
     switch (architecture, interruptController) {
     case (.aarch64, .vGicv3Its), (.x64, .localApic), (.rv64, .aiaImsic):
       break
@@ -90,7 +102,7 @@ public func admitGuest(
 ) -> HvError {
   if !hasEntitlement && !hasResource { return .accessDenied }
   if liveMachines >= 64 { return .limit }
-  if bits == 0 || bits > 63 { return .invalid }
+  if !validGuestAddressBits(bits) { return .invalid }
   if !host.stageTwo || !host.interruptController || !host.architecturalTimer
     || bits > host.addressBits || (features & host.cpuFeatures) != features
     || (nested && !host.nested) || (confidential && (!host.confidential || !host.attestation))

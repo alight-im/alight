@@ -14,6 +14,12 @@ func noVmOrDeviceWithWeakerIsolation() {
   #expect(admitGuest(host, 48, 4, false, false, true, false, 0) == HvError.featureUnavailable)
   #expect(admitGuest(host, 48, 0, false, false, false, false, 0) == HvError.accessDenied)
   #expect(admitGuest(host, 48, 0, false, false, false, true, 64) == HvError.limit)
+  // Widths outside the architecture-independent stage-two contract are
+  // malformed input before host width or feature evidence is consulted.
+  #expect(admitGuest(host, 31, 0, false, false, true, false, 0) == HvError.invalid)
+  #expect(admitGuest(host, 53, 0, false, false, true, false, 0) == HvError.invalid)
+  #expect(!validGuestAddressBits(31) && validGuestAddressBits(32)
+    && validGuestAddressBits(52) && !validGuestAddressBits(53))
   #expect(admitAssignment(false, true, true, false, true) == HvError.featureUnavailable)
 }
 
@@ -67,7 +73,7 @@ func virtualMachineConfigurationPairsOnlyArchitecturalInterruptControllers() {
     VirtualMachineConfiguration(
       architecture: .rv64, interruptController: .aiaImsic, addressBits: 50,
       cpuFeatures: 0, nested: false, confidential: false) != nil)
-  for bits: UInt64 in [0, 64, .max] {
+  for bits: UInt64 in [0, 1, 31, 53, 64, .max] {
     #expect(
       VirtualMachineConfiguration(
         architecture: .x64, interruptController: .localApic, addressBits: bits,

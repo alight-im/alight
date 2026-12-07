@@ -8,18 +8,13 @@ private let expectedDigest: [UInt8] = [
 ]
 
 @available(macOS 26, *)
-private let replayedPCR: InlineArray<32, UInt8> = [
-  67, 67, 27, 61, 207, 15, 72, 234, 12, 85, 171, 228, 3, 84, 21, 210,
-  52, 12, 243, 65, 151, 182, 137, 58, 146, 174, 176, 245, 83, 2, 89, 240,
-]
-
-@available(macOS 26, *)
 private struct SequencePort: TpmPort {
   var bytes = Array(repeating: UInt8(0), count: 300)
   var consumed: [UInt8] = []
   var codes: [Int] = []
   let fault: Int
   var pcrMask: Int = 4
+  var pcrValue = InlineArray<32, UInt8>(repeating: 0x3c)
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
@@ -41,7 +36,7 @@ private struct SequencePort: TpmPort {
         0x80, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 11, 3, 0, 4, 0, 0, 0, 0, 1, 0,
         32,
       ]
-      result += before ? Array(repeating: 0x3c, count: 32) : (0..<32).map { replayedPCR[$0] }
+      result += (0..<32).map { pcrValue[$0] }
       result[22] = UInt8(pcrMask)
       if pcrMask == 3 {
         result[5] = 96
@@ -57,6 +52,7 @@ private struct SequencePort: TpmPort {
       if !before && fault == 11 { result[22] = 8 }
     case 0x186:
       guard n == 14, be(0, 2) == 0x8001, be(10, 4) == 0x10 else { return 0 }
+      consumed = []
       result = [0x80, 1, 0, 0, 0, 14, 0, 0, 0, 0, 0x80, 0, 0, 2]
       if fault == 1 { result[10] = 0x40 }
     case 0x15c, 0x185:
@@ -72,8 +68,14 @@ private struct SequencePort: TpmPort {
       consumed += bytes[at..<Int(n)]
       let auth: [UInt8] = [0, 0, 1, 0, 0]
       if end {
+        var hashedDigest = InlineArray<32, UInt8>(repeating: 0)
+        consumed.withUnsafeBytes { input in
+          if let hashed = bootMeasurementSHA256(input) { hashedDigest = hashed }
+        }
+        let sequencedDigest = (0..<32).map { hashedDigest[$0] }
+        pcrValue = extendSHA256PCR(previous: pcrValue, event: hashedDigest)
         result =
-          [0x80, 2, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 38, 0, 0, 0, 1, 0, 11] + expectedDigest + auth
+          [0x80, 2, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 38, 0, 0, 0, 1, 0, 11] + sequencedDigest + auth
           + auth
         if fault == 3 { result[13] = 0 }
         if fault == 4 { result[19] = 12 }
@@ -81,12 +83,12 @@ private struct SequencePort: TpmPort {
         if fault == 9 { result[22] ^= 1 }
         if (17...23).contains(fault) {
           let sha1 = [UInt8]([0, 4]) + [UInt8](repeating: 0x6a, count: 20)
-          let sha256 = [UInt8]([0, 11]) + expectedDigest
+          let sha256 = [UInt8]([0, 11]) + sequencedDigest
           var digests = sha1 + sha256
           var count: UInt8 = 2
           if fault == 18 { digests = sha256 + sha256 }
           if fault == 19 { digests = sha1; count = 1 }
-          if fault == 20 { digests = sha1 + [0, 11] + Array(expectedDigest.prefix(10)) }
+          if fault == 20 { digests = sha1 + [0, 11] + Array(sequencedDigest.prefix(10)) }
           if fault == 21 { count = 3 }
           if fault == 22 { digests.append(0xff) }
           if fault == 23 { digests[1] = 0xff }
@@ -211,6 +213,42 @@ private struct SequencePort: TpmPort {
       if fault == 6 || fault == 7 { #expect(operations.isEmpty) }
       if fault == 8 { #expect(operations == [0x17e]) }
     }
+  }
+}
+
+@available(macOS 26, *)
+@Test func processMeasurementStreamsALargePinnedImageExactlyOnce() throws {
+  let image = (0..<(1 << 20)).map { UInt8(truncatingIfNeeded: $0 * 31 + ($0 >> 8)) }
+  let spec =
+    Array("Spec ID Event03".utf8) + [0] + [0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 11, 0, 32, 0, 0]
+  var log = [UInt8](repeating: 0, count: 32)
+  log[4] = 3
+  log[28] = UInt8(spec.count)
+  log += spec
+  let start = log.count
+  let trusted = try #require(image.withUnsafeBytes { input in
+    log.withUnsafeBytes {
+      processMeasurementExpectation(image: input, log: $0, initialPCR: .init(repeating: 0x3c))
+    }
+  })
+  log += [UInt8](repeating: 0xa5, count: 128)
+  var state = MeasurementLog(used: UInt64(start), stopped: false)
+  var port = SequencePort(fault: 0)
+  try #require(image.withUnsafeBytes { input in
+    log.withUnsafeMutableBytes {
+      measureEarlyProcess(input, expected: trusted, port: &port, state: &state, log: $0, label: "large init")
+    }
+  })
+  #expect(port.consumed == image)
+  #expect(state.used > UInt64(start) && !state.stopped)
+  let expectedImageDigest = image.withUnsafeBytes { input -> [UInt8] in
+    guard let digest = bootMeasurementSHA256(input) else { return [] }
+    return (0..<32).map { digest[$0] }
+  }
+  try log.withUnsafeBytes { bytes in
+    let format = try #require(EventLogFormat(bytes))
+    let event = try #require(format.event(bytes, at: start))
+    #expect(Array(bytes[event.sha256..<event.sha256 + 32]) == expectedImageDigest)
   }
 }
 

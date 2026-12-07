@@ -135,6 +135,20 @@ final class DaxWindowTests: XCTestCase {
       VirtioFSDevice.discoverDaxWindow(
         configBytes: configWithDax(length: 0x7000), bars: bars, transport: transportWindows()),
       .invalid)
+
+    // Transport ordering arithmetic is hostile geometry too: a window ending
+    // at the unrepresentable top of the address space cannot have a later DAX
+    // region after it, and must not trap while being rejected.
+    let overflowingTransport = TransportWindows(
+      common: PciWindow(bar: 1, offset: UInt64.max - 15, length: 16),
+      notify: PciWindow(bar: 1, offset: 0x200, length: 0x100),
+      isr: PciWindow(bar: 1, offset: 0x300, length: 0x40),
+      config: PciWindow(bar: 1, offset: 0x400, length: 0x40),
+      multiplier: 2)
+    XCTAssertEqual(
+      VirtioFSDevice.discoverDaxWindow(
+        configBytes: bytes, bars: bars, transport: overflowingTransport),
+      .invalid)
   }
 
   func testDuplicateSharedMemoryIDsAndTruncatedCapabilitiesAreDamage() {

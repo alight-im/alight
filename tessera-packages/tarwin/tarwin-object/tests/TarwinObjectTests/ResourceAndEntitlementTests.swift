@@ -86,11 +86,24 @@ final class ResourceAndEntitlementTests: XCTestCase {
     XCTAssertEqual(
       TarwinEntitlement.effective(executable: .max, jobCeiling: .max),
       TarwinEntitlement.validMask)
-    XCTAssertTrue(
+  }
+
+  func testKMetalOperationsAreSevenIndependentEntitlementsWithReservedBoundary() {
+    for index in UInt32(0)..<7 {
+      guard let operation = TarwinEntitlement.kmetal(index),
+        let other = TarwinEntitlement.kmetal((index + 1) % 7)
+      else { return XCTFail("the seven defined operations must exist") }
+      XCTAssertTrue(
+        TarwinEntitlement.permits(required: operation, executable: operation, jobCeiling: operation))
+      XCTAssertFalse(
+        TarwinEntitlement.permits(required: other, executable: operation, jobCeiling: operation))
+    }
+    XCTAssertNil(TarwinEntitlement.kmetal(7))
+    XCTAssertFalse(
       TarwinEntitlement.permits(
-        required: TarwinEntitlement.kmetal(31)!, executable: .max, jobCeiling: .max))
-    XCTAssertEqual(TarwinEntitlement.kmetal(0), UInt64(1) << 32)
-    XCTAssertEqual(TarwinEntitlement.kmetal(31), UInt64(1) << 63)
-    XCTAssertNil(TarwinEntitlement.kmetal(32))
+        required: UInt64(1) << 39, executable: .max, jobCeiling: .max))
+    XCTAssertFalse(
+      TarwinEntitlement.permits(
+        required: UInt64(1) << 63, executable: .max, jobCeiling: .max))
   }
 }

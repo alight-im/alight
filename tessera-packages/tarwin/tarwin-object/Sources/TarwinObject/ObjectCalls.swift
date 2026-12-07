@@ -136,6 +136,38 @@ public enum ObjectGenericCalls {
     table.derive(name, rights: rights, duplicate: false)
   }
 
+  /// Atomically replace one handle and return the exact publication evidence
+  /// of the successful substitution. The evidence is produced inside the same
+  /// table writer-lock edge as the replacement, after the old generation has
+  /// been invalidated and the replacement name is live. Revocation
+  /// compositions must use these copied masks rather than re-resolving the
+  /// old handle: the old generation is dead by construction and its slot may
+  /// later be reused by an unrelated capability.
+  @_semantics("tarwin.context.any")
+  public static func replaceDetailed(
+    in table: inout HandleTable,
+    name: UInt64,
+    rights: UInt64
+  ) -> HandleReplacementResult {
+    var publication: HandleReplacementPublication?
+    let result = table.derive(
+      name, rights: rights, duplicate: false,
+      replacementPublished: { publication = $0 })
+    switch result {
+    case .invalidHandle:
+      return .invalidHandle
+    case .accessDenied:
+      return .accessDenied
+    case .limit:
+      return .limit
+    case .installed:
+      guard let publication else {
+        preconditionFailure("successful replacement did not publish exact evidence")
+      }
+      return .replaced(publication)
+    }
+  }
+
   /// The result of `Object.setName`. There is no wrong-type outcome because
   /// §3.5 defines a diagnostic name on every object kind.
   public enum SetName: Equatable, Sendable {

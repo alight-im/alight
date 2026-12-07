@@ -4,19 +4,35 @@ import XCTest
 @testable import TarwinObjectCoverage
 
 final class ObjectCoverageTests: XCTestCase {
-  func testPopulationIsTheCompleteObjectAndSignalNumbering() {
+  func testPopulationIsTheCompleteObjectRightAndSignalNumbering() {
     XCTAssertEqual(ObjectCoveragePopulation.types.count, 257)
     XCTAssertEqual(ObjectCoveragePopulation.types.first, 0)
     XCTAssertEqual(ObjectCoveragePopulation.types.last, 256)
+    XCTAssertEqual(ObjectCoveragePopulation.rights, Array(0...63))
     XCTAssertEqual(ObjectCoveragePopulation.signals, Array(0...31))
     XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(33), "reserved-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(255), "reserved-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(256), "unknown-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(0), "enforced")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(15), "enforced")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(16), "enforced")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(31), "enforced")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(32), "reserved-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedRightOutcome(63), "reserved-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(7), "undefined-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(15), "undefined-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(16), "reserved-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(23), "reserved-rejected")
     XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(24), "observed")
+  }
+
+  func testRightRowsProveTypeSpecificEnforcementAndReservedRejection() {
+    XCTAssertEqual(objectRightOutcome(bit: 0), "enforced")
+    XCTAssertEqual(objectRightOutcome(bit: 15), "enforced")
+    XCTAssertEqual(objectRightOutcome(bit: 16), "enforced")
+    XCTAssertEqual(objectRightOutcome(bit: 31), "enforced")
+    XCTAssertEqual(objectRightOutcome(bit: 32), "reserved-rejected")
+    XCTAssertEqual(objectRightOutcome(bit: 63), "reserved-rejected")
   }
 
   func testSignalRowsProveBothDeliveryAndKindSpecificRefusal() {
@@ -54,7 +70,8 @@ final class ObjectCoverageTests: XCTestCase {
     XCTAssertTrue(lines.contains("object-type\t255\treserved-rejected"))
     XCTAssertTrue(lines.contains("object-type\t256\tunknown-rejected"))
     for bit in ObjectCoveragePopulation.rights {
-      XCTAssertTrue(lines.contains("object-right\t\(bit)\tenforced"))
+      XCTAssertTrue(lines.contains(
+        "object-right\t\(bit)\t\(ObjectCoveragePopulation.expectedRightOutcome(bit))"))
     }
     for bit in ObjectCoveragePopulation.signals {
       XCTAssertTrue(lines.contains(

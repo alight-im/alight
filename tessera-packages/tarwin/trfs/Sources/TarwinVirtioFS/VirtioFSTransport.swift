@@ -1,5 +1,28 @@
 import VirtioGuest
 
+/// Whether one positive byte range rooted at `address` is representable in
+/// the machine's UInt64 address space without wrapping past its end.
+func virtioFSRangeFits(_ address: UInt64, _ bytes: Int) -> Bool {
+  guard bytes > 0 else { return false }
+  return UInt64(bytes - 1) <= UInt64.max - address
+}
+
+/// Whether two positive half-open address ranges overlap. The comparison is
+/// made from the lower start address rather than by adding an exclusive end,
+/// so hostile device geometry cannot trap or wrap while being validated.
+func virtioFSRangesOverlap(
+  _ firstAddress: UInt64, _ firstBytes: Int,
+  _ secondAddress: UInt64, _ secondBytes: Int
+) -> Bool {
+  guard virtioFSRangeFits(firstAddress, firstBytes),
+    virtioFSRangeFits(secondAddress, secondBytes)
+  else { return true }
+  if firstAddress <= secondAddress {
+    return secondAddress - firstAddress < UInt64(firstBytes)
+  }
+  return firstAddress - secondAddress < UInt64(secondBytes)
+}
+
 /// The outcome of polling a virtio-fs request completion ring.
 public enum VirtioFSQueuePoll: Equatable {
   case empty
@@ -360,21 +383,6 @@ public final class VirtioFSSynchronousTransport: FuseMessageTransport {
   private let replyIova: UInt64
   private var open = true
 
-  private static func end(_ address: UInt64, _ bytes: Int) -> UInt64? {
-    guard bytes > 0, UInt64(bytes - 1) <= UInt64.max - address else { return nil }
-    return address + UInt64(bytes)
-  }
-
-  private static func overlaps(
-    _ firstAddress: UInt64, _ firstBytes: Int,
-    _ secondAddress: UInt64, _ secondBytes: Int
-  ) -> Bool {
-    guard let firstEnd = end(firstAddress, firstBytes),
-      let secondEnd = end(secondAddress, secondBytes)
-    else { return true }
-    return firstAddress < secondEnd && secondAddress < firstEnd
-  }
-
   /// Creates the transport over an already installed ordinary request queue.
   /// Host spans and device address ranges must be disjoint, exclusively
   /// owned and valid for the life of this object.
@@ -391,10 +399,10 @@ public final class VirtioFSSynchronousTransport: FuseMessageTransport {
       requestPin.count >= 40, replyPin.count >= 16,
       requestPin.count <= Int(UInt32.max), replyPin.count <= Int(UInt32.max),
       let requestHost = requestPin.baseAddress, let replyHost = replyPin.baseAddress,
-      !Self.overlaps(
+      !virtioFSRangesOverlap(
         UInt64(UInt(bitPattern: requestHost)), requestPin.count,
         UInt64(UInt(bitPattern: replyHost)), replyPin.count),
-      !Self.overlaps(requestIova, requestPin.count, replyIova, replyPin.count)
+      !virtioFSRangesOverlap(requestIova, requestPin.count, replyIova, replyPin.count)
     else { return nil }
     self.transactions = transactions
     self.requestPin = requestPin

@@ -102,28 +102,26 @@ public struct RevokingHandleTable: ~Copyable {
   /// Atomically replace `name` with a reduced-rights handle. The old name is
   /// invalidated once; propagation is selective because the replacement stays
   /// in the same process and operation admissions record their right needs.
+  /// The exact old and new masks are publication evidence produced inside the
+  /// table mutation edge, not a lookup of a generation that is already dead.
   @_semantics("tarwin.context.any")
   public mutating func replace<L: ObjectRevocationLifecycle>(
     _ name: UInt64, rights: UInt64, lifecycle: inout L
   ) -> HandleMutation {
-    // Snapshot the old publication before substituting the reduced grant. The
-    // exact mask matters: only authority actually withdrawn from this handle
-    // may revoke an in-flight operation. The conservative complement remains
-    // solely as the impossible-state fallback if the mutation lane observed a
-    // publication that could no longer be pinned.
-    let oldRights = unsafe ObjectHandleAdmission.exactPublishedRights(
-      in: table.reader, name: name,
-      retire: { unsafe lifecycle.retireObject($0) })
-    let result = ObjectGenericCalls.replace(in: &table, name: name, rights: rights)
-    if case .installed(let replacement) = result {
-      var revokedRights = ObjectRightsAlgebra.potentiallyRevokedByReplacement(newRights: rights)
-      if let oldRights {
-        revokedRights = ObjectRightsAlgebra.revokedRights(before: oldRights, after: rights)
-      }
+    switch ObjectGenericCalls.replaceDetailed(in: &table, name: name, rights: rights) {
+    case .invalidHandle:
+      return .invalidHandle
+    case .accessDenied:
+      return .accessDenied
+    case .limit:
+      return .limit
+    case .replaced(let publication):
       lifecycle.handleDowngraded(
-        process: process, name: name, replacement: replacement, revokedRights: revokedRights)
+        process: process, name: publication.oldName,
+        replacement: publication.replacementName,
+        revokedRights: publication.revokedRights)
+      return .installed(publication.replacementName)
     }
-    return result
   }
 
   /// Close one handle. The object operation invalidation is published while
@@ -229,11 +227,9 @@ public struct RevokingHandleTable: ~Copyable {
     _ name: UInt64, object: UnsafePointer<ObjectHeader>, need: UInt64,
     lifecycle: inout L
   ) -> ObjectGrant? {
-    guard let grant = unsafe table.takeForKernel(name, object: object, need: need) else {
-      return nil
-    }
-    lifecycle.handleTransferred(process: process, name: name)
-    return grant
+    return unsafe table.takeForKernel(
+      name, object: object, need: need,
+      invalidate: { lifecycle.handleTransferred(process: process, name: $0) })
   }
 
   /// Process termination closes every local capability. Propagation follows

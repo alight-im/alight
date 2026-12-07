@@ -12,7 +12,7 @@ enum TarwinHypervisorModel {
         DocText("Objects and ownership").docHeading(1).tocID("objects")
 
         DocText(#"""
-        `VirtualMachine.create` carries architecture, guest physical address width, CPU feature set, interrupt-controller kind, confidential mode and nested virtualization in one immutable admission input. Address width is limited to the architecture-independent create contract before architecture policy runs; the interrupt controller must be the architectural controller for the architecture (`vGICv3+ITS` on aarch64, local APIC on x64 and AIA/IMSIC on rv64). Memory mappings and dirty logging are operations on the machine object. A vCPU has one creator thread, one run owner and independent request-exit state, so cancellation is race-free against an entry that is already in the architecture run loop.
+        `VirtualMachine.create` carries architecture, guest physical address width, CPU feature set, interrupt-controller kind, confidential mode and nested virtualization in one immutable admission input. Address width is limited to the architecture-independent create contract — 32 through 52 bits, the range every stage-two translation, context-migration and confidential-memory encoding admits — before architecture policy runs; the interrupt controller must be the architectural controller for the architecture (`vGICv3+ITS` on aarch64, local APIC on x64 and AIA/IMSIC on rv64). Memory mappings and dirty logging are operations on the machine object. A vCPU has one creator thread, one run owner and independent request-exit state, so cancellation is race-free against an entry that is already in the architecture run loop.
         """#)
 
         DocText(#"""

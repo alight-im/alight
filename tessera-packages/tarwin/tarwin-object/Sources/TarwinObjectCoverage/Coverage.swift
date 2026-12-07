@@ -1,16 +1,21 @@
 import TarwinObject
 
-/// Controller-sealed object type, right and signal population. This probe is
+/// Complete object type, right and signal numbering-boundary probe. This is
 /// host/guest evidence machinery, not kernel code; it exercises TarwinObject's
-/// real allocation, handle-enforcement and observer paths and reports the
-/// exact outcome vocabulary of the acceptance definition.
+/// real allocation, handle-enforcement and observer paths and reports explicit
+/// acceptance or fail-closed refusal rows rather than omitting unimplemented
+/// numbering from the evidence population.
 public enum ObjectCoveragePopulation {
   /// Tarwin's implemented LibTessera numbering plus every Tessera-reserved
   /// code through 255 and the first future-backend code. A population that
   /// stopped at 32 could not distinguish a correct allocation refusal from a
   /// code path that accidentally minted reserved or backend object types.
   public static let types: [UInt32] = Array(0...256)
-  public static let rights: [UInt32] = Array(0...15)
+  /// The complete 64-bit capability numbering. Bits 0...15 are generic,
+  /// bits 16...31 are type-specific capability bits the same handle
+  /// enforcement mechanism must honor, and bits 32...63 are reserved and
+  /// must fail closed before a maximum-rights object can be created.
+  public static let rights: [UInt32] = Array(0...63)
   /// The complete 32-bit signal numbering. Bits 7...15 are presently
   /// unassigned per-object low bits, bits 16...23 are architecturally
   /// reserved, and bits 24...31 are user signals; every row must still show
@@ -27,6 +32,20 @@ public enum ObjectCoveragePopulation {
     case 0, 1...16, 19...32:
       return "defined-pass"
     case 17, 18, 33...255:
+      return "reserved-rejected"
+    default:
+      return "unknown-rejected"
+    }
+  }
+
+  /// The expected right row. Every bit the architecture defines as a
+  /// capability bit (including the type-specific half) must be enforced by the
+  /// handle table; every reserved high bit must be refused at object creation.
+  public static func expectedRightOutcome(_ bit: UInt32) -> String {
+    switch bit {
+    case 0...31:
+      return "enforced"
+    case 32...63:
       return "reserved-rejected"
     default:
       return "unknown-rejected"
@@ -109,14 +128,24 @@ public func objectTypeOutcome(_ source: borrowing KoidSource, code: UInt32) -> S
   }
 }
 
-/// Exercise one generic right through the production handle table. The bit
-/// must both authorize its own lookup and be insufficient for a different
-/// generic right; only the pair proves enforcement rather than a table that
-/// accepts or rejects everything.
+/// Exercise one defined capability bit through the production handle table.
+/// The bit must both authorize its own lookup and be insufficient for a
+/// different absent capability bit; only the pair proves enforcement rather
+/// than a table that accepts or rejects everything. The row then narrows the
+/// same capability and requires exact replacement publication evidence whose
+/// withdrawn mask is precisely the probed bit. Type-specific bits use exactly
+/// the same exact-subset mechanism even though individual object operation
+/// surfaces own their meanings.
 public func objectRightEnforced(bit: UInt32) -> Bool {
-  guard bit < 16 else { return false }
+  guard bit < 32 else { return false }
   let right = UInt64(1) << bit
-  let other = UInt64(1) << ((bit + 1) & 15)
+  // The negative probe stays inside the bit's own half of the numbering:
+  // generic bits prove independence from another generic right, and
+  // type-specific bits prove independence from another type-specific right.
+  let otherBit = bit < 16 ? (bit + 1) & 15 : 16 + ((bit - 15) & 15)
+  let absentBit = bit < 16 ? (bit + 2) & 15 : 16 + ((bit - 14) & 15)
+  let other = UInt64(1) << otherBit
+  let absent = UInt64(1) << absentBit
   let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
   defer {
     storage.deinitialize()
@@ -124,23 +153,62 @@ public func objectRightEnforced(bit: UInt32) -> Bool {
   }
   guard var table = HandleTable(storage: storage, salt: 0x5a) else { return false }
   let ids = KoidSource()
-  guard let object = makeHeader(ids, kind: TarwinKind.port, rights: 0xffff) else { return false }
+  guard let object = makeHeader(ids, kind: TarwinKind.port, rights: TarwinRights.validMask)
+  else { return false }
   var enforced = false
-  if case .installed(let name) = table.install(object, rights: right) {
+  if case .installed(let name) = table.install(object, rights: right | other) {
     if case .found(let pin) = table.reader.pinWithinEpoch(
       name, kind: TarwinKind.port, need: right)
     {
       pin.drop { _ in }
       if case .accessDenied = table.reader.pinWithinEpoch(
-        name, kind: TarwinKind.port, need: other)
+        name, kind: TarwinKind.port, need: absent)
       {
-        enforced = true
+        var publication: HandleReplacementPublication?
+        if case .installed(let replacement) = table.derive(
+          name, rights: other, duplicate: false,
+          replacementPublished: { publication = $0 }),
+          publication?.oldName == name,
+          publication?.replacementName == replacement,
+          publication?.sourceRights == (right | other),
+          publication?.replacementRights == other,
+          publication?.revokedRights == right,
+          case .invalidHandle = table.reader.pinWithinEpoch(name, kind: 0, need: 0),
+          case .found(let replacementPin) = table.reader.pinWithinEpoch(
+            replacement, kind: TarwinKind.port, need: other)
+        {
+          replacementPin.drop { _ in }
+          enforced = true
+        }
       }
     }
   }
   table.drain { _ in }
   destroyHeader(object)
   return enforced
+}
+
+/// Produce the exact evidence row for one capability bit. Defined low bits
+/// must pass the positive/negative handle-enforcement probe. Reserved high
+/// bits are healthy only when the object creation boundary refuses them, so
+/// the report cannot be green merely because no type-specific operation yet
+/// consumes such a bit.
+public func objectRightOutcome(bit: UInt32) -> String {
+  switch bit {
+  case 0...31:
+    return objectRightEnforced(bit: bit) ? "enforced" : "not-enforced"
+  case 32...63:
+    let right = UInt64(1) << bit
+    guard !TarwinObjectRights.maximumRightsValid(kind: TarwinKind.port, rights: right)
+    else { return "reserved-accepted" }
+    let ids = KoidSource()
+    guard let object = makeHeader(ids, kind: TarwinKind.port, rights: right)
+    else { return "reserved-rejected" }
+    destroyHeader(object)
+    return "reserved-accepted"
+  default:
+    return "unknown-rejected"
+  }
 }
 
 private func objectSignalArm(
@@ -257,7 +325,7 @@ public struct ObjectCoverageReport: Sendable {
       typeOutcomes[code] = objectTypeOutcome(ids, code: code)
     }
     for bit in ObjectCoveragePopulation.rights {
-      rightOutcomes[bit] = objectRightEnforced(bit: bit) ? "enforced" : "not-enforced"
+      rightOutcomes[bit] = objectRightOutcome(bit: bit)
     }
     for bit in ObjectCoveragePopulation.signals {
       signalOutcomes[bit] = objectSignalOutcome(bit: bit)
@@ -268,7 +336,9 @@ public struct ObjectCoverageReport: Sendable {
     ObjectCoveragePopulation.types.allSatisfy {
       typeOutcomes[$0] == ObjectCoveragePopulation.expectedTypeOutcome($0)
     }
-      && ObjectCoveragePopulation.rights.allSatisfy { rightOutcomes[$0] == "enforced" }
+      && ObjectCoveragePopulation.rights.allSatisfy {
+        rightOutcomes[$0] == ObjectCoveragePopulation.expectedRightOutcome($0)
+      }
       && ObjectCoveragePopulation.signals.allSatisfy {
         signalOutcomes[$0] == ObjectCoveragePopulation.expectedSignalOutcome($0)
       }

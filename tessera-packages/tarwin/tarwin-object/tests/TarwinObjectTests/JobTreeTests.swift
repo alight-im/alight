@@ -781,4 +781,83 @@ final class JobTreeTests: XCTestCase {
       minimumChildJobAdmissionFootprint(),
       UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride))
   }
+
+  /// Accounted object construction carries the complete fixed memory charge
+  /// in the object header, charges the owning job and every ancestor before
+  /// identity issuance, refuses reclamation while references remain and
+  /// reverses exactly that charge once at terminal storage reclamation.
+  func testAccountedObjectMemoryCreationAndReclamationAreExact() {
+    graph { tree, ids in
+      var narrow = ceiling
+      narrow.footprint = 1 << 20
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: narrow)!
+      let childBefore = tree.usage(child)!.kernelMemory
+      let rootBefore = tree.usage(tree.root)!.kernelMemory
+      guard
+        let object = ObjectLifetime.createAccountedHeader(
+          source: ids, tree: tree, ownerJob: child.id, kind: TarwinKind.event,
+          maximumRights: TarwinRights.validMask, additionalBytes: 128)
+      else { return XCTFail("accounted object creation refused inside the memory ceiling") }
+
+      let charged = tree.usage(child)!.kernelMemory - childBefore
+      XCTAssertGreaterThan(charged, 128, "the object header itself is part of the fixed charge")
+      XCTAssertEqual(object.chargedKernelMemory, charged)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, rootBefore + charged)
+      XCTAssertEqual(ObjectLifetime.reclaimMemory(of: object, in: tree), .objectLive)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, childBefore + charged)
+
+      XCTAssertEqual(object.release(), .destroy)
+      XCTAssertEqual(ObjectLifetime.reclaimMemory(of: object, in: tree), .released(charged))
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, childBefore)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, rootBefore)
+      XCTAssertEqual(ObjectLifetime.reclaimMemory(of: object, in: tree), .alreadyReclaimed)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, childBefore)
+    }
+  }
+
+  /// Memory-ceiling refusal publishes neither an object nor a charge, invalid
+  /// object input rolls back the charge it transiently admitted, and a killed
+  /// job remains unremovable until the object it owns reaches its exact
+  /// reclamation edge.
+  func testAccountedObjectMemoryRefusalAndKillLifecycleAreExact() {
+    graph { tree, ids in
+      var tiny = ceiling
+      tiny.footprint = 1
+      let constrained = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: tiny)!
+      if let rejected = ObjectLifetime.createAccountedHeader(
+        source: ids, tree: tree, ownerJob: constrained.id, kind: TarwinKind.event,
+        maximumRights: TarwinRights.validMask, additionalBytes: 0)
+      {
+        XCTFail("object creation crossed the owning job's memory ceiling")
+        XCTAssertEqual(rejected.release(), .destroy)
+        _ = ObjectLifetime.reclaimMemory(of: rejected, in: tree)
+      }
+      XCTAssertEqual(tree.usage(constrained)?.kernelMemory, 0)
+
+      let open = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let beforeInvalid = tree.usage(open)!.kernelMemory
+      if let rejected = ObjectLifetime.createAccountedHeader(
+        source: ids, tree: tree, ownerJob: open.id, kind: 17,
+        maximumRights: 0, additionalBytes: 256)
+      {
+        XCTFail("object construction accepted a reserved object kind")
+        XCTAssertEqual(rejected.release(), .destroy)
+        _ = ObjectLifetime.reclaimMemory(of: rejected, in: tree)
+      }
+      XCTAssertEqual(tree.usage(open)?.kernelMemory, beforeInvalid)
+
+      guard
+        let object = ObjectLifetime.createAccountedHeader(
+          source: ids, tree: tree, ownerJob: open.id, kind: TarwinKind.event,
+          maximumRights: TarwinRights.validMask, additionalBytes: 256)
+      else { return XCTFail("accounted object creation refused inside the memory ceiling") }
+      XCTAssertTrue(tree.kill(open))
+      XCTAssertFalse(tree.remove(open), "an owned object's charge keeps the job non-empty")
+      XCTAssertEqual(object.release(), .destroy)
+      guard case .released = ObjectLifetime.reclaimMemory(of: object, in: tree) else {
+        return XCTFail("terminal reclamation did not release the exact charge")
+      }
+      XCTAssertTrue(tree.remove(open))
+    }
+  }
 }

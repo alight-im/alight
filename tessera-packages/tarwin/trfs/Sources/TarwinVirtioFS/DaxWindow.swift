@@ -113,7 +113,13 @@ public extension VirtioFSDevice {
     }
     func end(_ start: UInt64, _ length: UInt64) -> UInt64? {
       guard length != 0, length - 1 <= UInt64.max - start else { return nil }
-      return start + length
+      let last = start + length - 1
+      // This ordering test needs a representable byte after the transport
+      // window. A range ending exactly at the top of the address space is
+      // valid nowhere a later shared-memory region can exist; treating it as
+      // unordered is conservative and avoids overflowing host arithmetic.
+      guard last != UInt64.max else { return nil }
+      return last + 1
     }
     func afterTransport(_ region: VirtioFSSharedMemoryRegion) -> Bool {
       guard let transport else { return true }

@@ -81,9 +81,24 @@ public struct SecureElementDescription: Equatable, Sendable {
 /// derivation is closed until the next reset.
 @available(macOS 26, *)
 public struct SecureElementState {
+  /// The public measurement chain of the element's DICE derivation state.
   public var chain: InlineArray<32, UInt8>
+  /// The number of derivations the element has performed since boot-chain
+  /// derivation accounting began.
   public var derivations: UInt32
+  /// Whether further derivation is machine-state refused.
   public var derivationLocked: Bool
+
+  /// Construct one public state snapshot, normally for a host model or test
+  /// register implementation. A production caller reads this through
+  /// `SecureElementMailbox.state()` rather than inventing state.
+  public init(
+    chain: InlineArray<32, UInt8>, derivations: UInt32, derivationLocked: Bool
+  ) {
+    self.chain = chain
+    self.derivations = derivations
+    self.derivationLocked = derivationLocked
+  }
 }
 
 /// One secure element behind its mailbox. A transport failure (a part that

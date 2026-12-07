@@ -71,7 +71,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 419 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 422 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -791,6 +791,12 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.", destination: "doc:tarwin/object-revocation")
 
         DocLink(title: "Tarwin Ring objects (`tarwin/object-rings`) — `tarwin-object/RingObjects.swift`.", destination: "doc:tarwin/object-rings")
+
+        DocLink(title: "Tarwin jobs, processes and threads (`tarwin/object-jobs`) — `tarwin-object/JobsAndProcesses.swift`.", destination: "doc:tarwin/object-jobs")
+
+        DocLink(title: "Tarwin resources and entitlements (`tarwin/object-resources`) — `tarwin-object/ResourcesAndEntitlements.swift`.", destination: "doc:tarwin/object-resources")
+
+        DocLink(title: "Tarwin exceptions, events and object information (`tarwin/object-exceptions-events-info`) — `tarwin-object/ExceptionsEventsAndInfo.swift`.", destination: "doc:tarwin/object-exceptions-events-info")
 
         DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
 

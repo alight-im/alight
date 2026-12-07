@@ -61,6 +61,22 @@ enum BootHandoffDocumentation {
     never copies or takes ownership of the variable-sized map.
     """#)
 
+    DocText("Firmware and soft-reboot producers").docHeading(1).tocID("producers")
+    DocText(#"""
+    The boot-information format is intentionally the same whether tarboot or
+    the leaving kernel produced it. The soft-reboot security bit is therefore
+    not a license to relax validation: memory ownership, train shape, boot-set
+    placement, event-log pairing and kernel-entry facts are admitted by the
+    same handoff rules. The bit changes only the interpretation of machine
+    facts whose producer differs. PCRs 8 and 9 remain measurements of the
+    original firmware chain; the replacement boot set is authenticated by the
+    final PCR 12 measurement, and slot, kernel-option and security-state
+    fields are the new handoff's own consistency evidence. Treating the block
+    as equivalent in shape but explicit in measurement provenance is what
+    lets one composition implementation serve both entry paths without
+    mistaking old chain evidence for the replacement archive.
+    """#)
+
     DocText("Composition boundary").docHeading(1).tocID("composition")
     DocText(#"""
     `EarlyBootComposition` is the kernel's one machine-reaching early-boot

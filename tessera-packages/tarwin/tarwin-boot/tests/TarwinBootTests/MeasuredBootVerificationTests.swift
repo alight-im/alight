@@ -26,7 +26,8 @@ private func digestBytes(_ value: borrowing InlineArray<32, UInt8>) -> [UInt8] {
   return result
 }
 
-let verificationBootSet: [UInt8] = (0..<256).map { UInt8($0 ^ 0x5a) }
+let verificationBootSet: [UInt8] = kernelBootInventoryTestArchive(
+  extraMembers: kernelInventoryDriverMembers)
 
 private func bootSetDigest() -> [UInt8] {
   verificationBootSet.withUnsafeBytes { bytes in
@@ -35,13 +36,33 @@ private func bootSetDigest() -> [UInt8] {
   }
 }
 
+/// SHA-256 over exactly the `boot.json` payload in the shared signed-archive
+/// fixture. The verification fixture must make the same measurement a real
+/// tarboot makes; an arbitrary byte pattern would no longer be a conforming
+/// log once composition binds PCR 9 to the inventory member.
+private func bootConfigurationDigest() -> [UInt8] {
+  let archive = KernelInventoryBytes(data: verificationBootSet)
+  let name = KernelInventoryBytes(data: Array("boot.json".utf8))
+  let member = findKernelBootSetMember(archive, name: name)
+  guard member.found, member.offset <= UInt64(verificationBootSet.count),
+    member.size <= UInt64(verificationBootSet.count) - member.offset,
+    member.size <= UInt64(Int.max)
+  else { return [] }
+  let start = Int(member.offset)
+  let payload = Array(verificationBootSet[start..<(start + Int(member.size))])
+  return payload.withUnsafeBytes { bytes in
+    guard let digest = bootMeasurementSHA256(bytes) else { return [] }
+    return digestBytes(digest)
+  }
+}
+
 func verificationLog(
-  configurationDigest: UInt8 = 2, developerMode: Bool = false
+  configurationDigest: [UInt8]? = nil, developerMode: Bool = false
 ) -> [UInt8] {
   var records = measurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
   records += measurementEvent(8, "Tarwin boot set", digest: bootSetDigest())
   records += measurementEvent(
-    9, "Tarwin boot configuration", digest: [UInt8](repeating: configurationDigest, count: 32))
+    9, "Tarwin boot configuration", digest: configurationDigest ?? bootConfigurationDigest())
   if developerMode {
     let statement = "Tarwin developer mode"
     var digest: [UInt8] = []
@@ -53,12 +74,55 @@ func verificationLog(
   return specHeader() + records
 }
 
+private func sha256Array(_ bytes: [UInt8]) -> [UInt8] {
+  bytes.withUnsafeBytes { buffer in
+    guard let digest = bootMeasurementSHA256(buffer) else { return [] }
+    return digestBytes(digest)
+  }
+}
+
+/// Build the continuous measurement chain of a soft reboot. PCRs 8 and 9
+/// describe the original firmware boot set, the completed first kernel epoch
+/// has runtime measurements, and the final PCR 12 event names the replacement
+/// archive now being handed to the kernel. When `twoEpochs` is true a prior
+/// replacement epoch is included, proving that admission validates the final
+/// commit edge without requiring the history to contain only one soft reboot.
+private func softRebootVerificationLog(
+  currentBootSet: [UInt8], finalDigest: [UInt8]? = nil,
+  includeSnapshot: Bool = true, trailingFirmwareEvent: Bool = false,
+  twoEpochs: Bool = false
+) -> [UInt8] {
+  let originalBootSet = kernelBootInventoryTestArchive(
+    extraMembers: kernelInventoryDriverMembers + [("kernel", [31, 32, 33, 34], false)])
+  var records = measurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
+  records += measurementEvent(8, "Tarwin boot set", digest: sha256Array(originalBootSet))
+  records += measurementEvent(9, "Tarwin boot configuration", digest: bootConfigurationDigest())
+  records += measurementEvent(10, "tessera.init", digest: [UInt8](repeating: 3, count: 32))
+  if includeSnapshot {
+    records += measurementEvent(
+      11, "Tarwin system snapshot", digest: [UInt8](repeating: 4, count: 32))
+  }
+  if twoEpochs {
+    records += measurementEvent(
+      12, "Tarwin soft reboot boot set", digest: [UInt8](repeating: 5, count: 32))
+    records += measurementEvent(10, "tessera.init", digest: [UInt8](repeating: 6, count: 32))
+    records += measurementEvent(
+      11, "Tarwin system snapshot", digest: [UInt8](repeating: 7, count: 32))
+  }
+  records += measurementEvent(
+    12, "Tarwin soft reboot boot set", digest: finalDigest ?? sha256Array(currentBootSet))
+  if trailingFirmwareEvent {
+    records += measurementEvent(5, "firmware", digest: [UInt8](repeating: 8, count: 32))
+  }
+  return specHeader() + records
+}
+
 func livePCRReader(
   for log: [UInt8], wrongIndex: UInt8? = nil, unreadable: UInt8? = nil
 ) -> (UInt8) -> InlineArray<32, UInt8>? {
   let zero = InlineArray<32, UInt8>(repeating: 0)
   var values: [UInt8: InlineArray<32, UInt8>] = [:]
-  for index in [UInt8(8), UInt8(9)] {
+  for index in [UInt8(8), UInt8(9), UInt8(12)] {
     log.withUnsafeBytes { bytes in
       if var replayed = replayMeasuredPCR(bytes, index: index, initial: zero) {
         if wrongIndex == index { replayed[0] ^= 0xff }
@@ -74,12 +138,14 @@ func livePCRReader(
 
 private func verify(
   _ log: [UInt8], bootSet: [UInt8] = verificationBootSet,
-  readPCR: ((UInt8) -> InlineArray<32, UInt8>?)? = nil
+  readPCR: ((UInt8) -> InlineArray<32, UInt8>?)? = nil,
+  softReboot: Bool = false
 ) -> Result<MeasuredBootEvidence, MeasuredBootVerificationFailure> {
   log.withUnsafeBytes { logBytes in
     bootSet.withUnsafeBytes { setBytes in
       verifyMeasuredBootLog(
-        logBytes, bootSet: setBytes, readPCR: readPCR ?? livePCRReader(for: log))
+        logBytes, bootSet: setBytes, readPCR: readPCR ?? livePCRReader(for: log),
+        softReboot: softReboot)
     }
   }
 }
@@ -88,6 +154,8 @@ private func verify(
   let log = verificationLog()
   let evidence = try verify(log).get()
   #expect(!evidence.developerMode)
+  #expect(!evidence.softReboot && evidence.bootConfigurationDigestIsCurrent)
+  #expect(digestBytes(evidence.bootConfigurationDigest) == bootConfigurationDigest())
   let zero = InlineArray<32, UInt8>(repeating: 0)
   log.withUnsafeBytes { bytes in
     let replayed = replayMeasuredPCR(bytes, index: 8, initial: zero)
@@ -186,6 +254,120 @@ private func verify(
   }
 }
 
+@Test func aSoftRebootLogBindsTheReplacementThroughFinalPCR12() throws {
+  let log = softRebootVerificationLog(currentBootSet: verificationBootSet, twoEpochs: true)
+  let evidence = try verify(log, softReboot: true).get()
+  #expect(evidence.softReboot && !evidence.bootConfigurationDigestIsCurrent)
+  let zero = InlineArray<32, UInt8>(repeating: 0)
+  log.withUnsafeBytes { bytes in
+    let replayed = replayMeasuredPCR(bytes, index: 12, initial: zero)
+    #expect(replayed.map { digestBytes($0) } == digestBytes(evidence.pcr12))
+  }
+}
+
+@Test func softRebootAdmissionRejectsAbsentFinalAndSubstitutedMeasurements() {
+  let firmwareLog = verificationLog()
+  if case .failure(let failure) = verify(firmwareLog, softReboot: true) {
+    #expect(failure == .softRebootMeasurementAbsent)
+  } else {
+    Issue.record("a soft-reboot handoff without PCR 12 must not verify")
+  }
+
+  let trailing = softRebootVerificationLog(
+    currentBootSet: verificationBootSet, trailingFirmwareEvent: true)
+  if case .failure(let failure) = verify(trailing, softReboot: true) {
+    #expect(failure == .softRebootMeasurementNotFinal)
+  } else {
+    Issue.record("a PCR 12 measurement hidden behind later records must not verify")
+  }
+
+  let wrongDigest = [UInt8](repeating: 0xa5, count: 32)
+  let substituted = softRebootVerificationLog(
+    currentBootSet: verificationBootSet, finalDigest: wrongDigest)
+  if case .failure(let failure) = verify(substituted, softReboot: true) {
+    #expect(failure == .softRebootDigestMismatch)
+  } else {
+    Issue.record("a PCR 12 measurement of other bytes must not verify")
+  }
+}
+
+@Test func softRebootAdmissionRejectsMalformedEpochsAndColdBootContradictions() {
+  let noSnapshot = softRebootVerificationLog(
+    currentBootSet: verificationBootSet, includeSnapshot: false)
+  if case .failure(let failure) = verify(noSnapshot, softReboot: true) {
+    #expect(failure == .softRebootMeasurementMalformed)
+  } else {
+    Issue.record("a soft reboot before the prior epoch's snapshot must not verify")
+  }
+
+  let softChain = verificationLog()
+    + measurementEvent(
+      11, "Tarwin system snapshot", digest: [UInt8](repeating: 4, count: 32))
+    + measurementEvent(
+      12, "Tarwin soft reboot boot set", digest: bootSetDigest())
+  if case .failure(let failure) = verify(softChain) {
+    #expect(failure == .unexpectedSoftRebootMeasurement)
+  } else {
+    Issue.record("a firmware boot contradicting PCR 12 must not verify")
+  }
+}
+
+@Test func exactSoftwarePCRsRejectEventsOutsideTheTarwinMeasurementContract() {
+  let arbitrary = [UInt8](repeating: 6, count: 32)
+  let cases: [([UInt8], UInt8, Bool)] = [
+    (verificationLog() + measurementEvent(8, "firmware", digest: arbitrary), 8, false),
+    (verificationLog() + measurementEvent(9, "firmware", digest: arbitrary), 9, false),
+    (
+      verificationLog()
+        + measurementEvent(10, "tessera.init", digest: arbitrary)
+        + measurementEvent(11, "Tarwin system snapshot", digest: arbitrary)
+        + measurementEvent(10, "late-process", digest: arbitrary)
+        + measurementEvent(12, "Tarwin soft reboot boot set", digest: bootSetDigest()),
+      10, true
+    ),
+    (verificationLog() + measurementEvent(11, "arbitrary-root", digest: arbitrary), 11, false),
+  ]
+  for (log, pcr, softReboot) in cases {
+    if case .failure(let failure) = verify(log, softReboot: softReboot) {
+      #expect(failure == .unexpectedMeasuredEvent(pcr: pcr))
+    } else {
+      Issue.record("an exact-software PCR accepted an event outside Tarwin's contract")
+    }
+  }
+}
+
+@Test func firmwareBootAdmissionRejectsRuntimeMeasurementsThatCannotExistYet() {
+  let arbitrary = [UInt8](repeating: 6, count: 32)
+  for (event, pcr) in [
+    (measurementEvent(10, "tessera.init", digest: arbitrary), UInt8(10)),
+    (measurementEvent(11, "Tarwin system snapshot", digest: arbitrary), UInt8(11)),
+  ] {
+    if case .failure(let failure) = verify(verificationLog() + event) {
+      #expect(failure == .unexpectedRuntimeMeasurement(pcr: pcr))
+    } else {
+      Issue.record("a firmware boot accepted runtime measurement history")
+    }
+  }
+}
+
+@Test func livePCR12IsMachineEvidenceForSoftRebootAdmission() {
+  let log = softRebootVerificationLog(currentBootSet: verificationBootSet)
+  if case .failure(let failure) = verify(
+    log, readPCR: livePCRReader(for: log, unreadable: 12), softReboot: true)
+  {
+    #expect(failure == .pcrUnreadable(index: 12))
+  } else {
+    Issue.record("an unreadable PCR 12 must not verify")
+  }
+  if case .failure(let failure) = verify(
+    log, readPCR: livePCRReader(for: log, wrongIndex: 12), softReboot: true)
+  {
+    #expect(failure == .pcrMismatch(index: 12))
+  } else {
+    Issue.record("a disagreeing PCR 12 must not verify")
+  }
+}
+
 private struct MeasuredBootFixture {
   var info: BootInfo
   var block: [UInt8]
@@ -237,6 +419,32 @@ private func measuredBootFixture() -> MeasuredBootFixture {
     map: map, log: log, bootSet: verificationBootSet,
     logAddress: 0x30000, bootSetAddress: 0x20000,
     blockAddress: 0x10000, mapAddress: 0x12000)
+}
+
+private func softRebootReplacementBootSet() -> [UInt8] {
+  let configuration = Array(
+    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"B\"}".utf8)
+  return kernelBootInventoryTestArchive(
+    extraMembers: kernelInventoryDriverMembers + [
+      ("kernel", [41, 42, 43, 44], false),
+      ("boot.json", configuration, false),
+    ])
+}
+
+/// A handoff produced by a real soft-reboot transition shape: the firmware
+/// chain remains in PCRs 8 and 9, the continuous log ends at PCR 12's
+/// measurement of the replacement archive in memory, and the TBIB security
+/// state says how this kernel was entered.
+private func softRebootMeasuredBootFixture() -> MeasuredBootFixture {
+  var fixture = measuredBootFixture()
+  let replacement = softRebootReplacementBootSet()
+  fixture.bootSet = replacement
+  fixture.log = softRebootVerificationLog(currentBootSet: replacement, twoEpochs: true)
+  fixture.info.bootSetSize = UInt64(replacement.count)
+  fixture.info.logSize = UInt64(fixture.log.count)
+  fixture.info.security |= 0x10
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
 }
 
 private func admitMeasuredFixture(
@@ -466,6 +674,99 @@ private struct ContinuationPort: TpmPort {
 }
 
 @available(macOS 26, *)
+@Test func compositionAdmitsTheMeasuredBootSetInventoryExactlyOnce() throws {
+  let fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  _ = try admitMeasuredBoot(fixture, into: &composition).get()
+  var scratch = BootSetBlake3Scratch()
+  withKernelBootInventoryDriver { drivers in
+    switch composition.admitKernelBootSetInventory(driverNames: drivers, digestScratch: &scratch) {
+    case .success(let inventory):
+      #expect(
+        inventory.initProcess.size == 3 && inventory.bootDriver(0)?.size == 2
+          && composition.kernelBootSetInventory?.systemImageRootHash[0] == 1)
+    case .failure(let failure):
+      Issue.record("measured boot-set inventory admission failed: \(failure)")
+    }
+    if case .failure(let failure) = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &scratch)
+    {
+      #expect(failure == .bootSetInventoryAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's one boot-set inventory was replaced")
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func softRebootCompositionAdmitsPCR12ChainAndCurrentInventory() throws {
+  let fixture = softRebootMeasuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  let evidence = try admitMeasuredBoot(fixture, into: &composition).get()
+  #expect(evidence.softReboot && !evidence.bootConfigurationDigestIsCurrent)
+
+  var scratch = BootSetBlake3Scratch()
+  withKernelBootInventoryDriver { drivers in
+    guard case .success = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &scratch)
+    else { Issue.record("soft-reboot inventory admission refused"); return }
+  }
+  guard case .success(let configuration) = composition.admitBootConfiguration()
+  else { Issue.record("soft-reboot boot configuration admission refused"); return }
+  #expect(configuration == KernelBootConfiguration(slot: 1, kernelOptions: 0, securityVersion: 7))
+}
+
+@available(macOS 26, *)
+@Test func softRebootContinuationPreservesPCR12EpochState() throws {
+  let fixture = softRebootMeasuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  _ = try admitMeasuredBoot(fixture, into: &composition).get()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 256)
+  memory.withUnsafeMutableBytes { buffer in
+    guard case .success(let continuation) = composition.admitMeasuredBootLogContinuation(
+      into: buffer)
+    else { Issue.record("soft-reboot continuation admission refused"); return }
+    let zero = InlineArray<32, UInt8>(repeating: 0)
+    fixture.log.withUnsafeBytes { source in
+      let replayed = replayMeasuredPCR(source, index: 12, initial: zero)
+      #expect(replayed.map { digestBytes($0) } == digestBytes(continuation.pcr12))
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func compositionRefusesBootSetMutationBeforeInventory() throws {
+  var fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  let pinned = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: fixture.bootSet.count, alignment: 16)
+  defer { pinned.deallocate() }
+  for index in fixture.bootSet.indices { pinned[index] = fixture.bootSet[index] }
+  try fixture.log.withUnsafeBytes { log in
+    _ = try composition.admitMeasuredBoot(
+      log: log, at: fixture.logAddress,
+      bootSet: UnsafeRawBufferPointer(pinned), at: fixture.bootSetAddress,
+      readPCR: livePCRReader(for: fixture.log)).get()
+  }
+  pinned[0] ^= 1
+  var scratch = BootSetBlake3Scratch()
+  withKernelBootInventoryDriver { drivers in
+    if case .failure(let failure) = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &scratch)
+    {
+      #expect(failure == .measuredBootSetMutated)
+    } else {
+      Issue.record("a substituted measured boot set became inventory evidence")
+    }
+  }
+  #expect(composition.kernelBootSetInventory == nil)
+}
+
+@available(macOS 26, *)
 @Test func continuationMeasurementsExtendTrackedPCRChainsWithoutReplayingHistory() throws {
   let fixture = measuredBootFixture()
   var composition = EarlyBootComposition()
@@ -494,4 +795,142 @@ private struct ContinuationPort: TpmPort {
       Issue.record("continuation admission failed: \(failure)")
     }
   }
+}
+
+@available(macOS 26, *)
+private func diceState(
+  derivations: UInt32, locked: Bool = false, firstChainByte: UInt8 = 0x44
+) -> SecureElementState {
+  var chain = InlineArray<32, UInt8>(repeating: 0)
+  chain[0] = firstChainByte
+  return SecureElementState(chain: chain, derivations: derivations, derivationLocked: locked)
+}
+
+@available(macOS 26, *)
+private func verifyDice(
+  _ log: [UInt8], derivations: UInt32, locked: Bool = false, softReboot: Bool = false
+) -> Result<MeasuredBootEvidence, DiceMeasuredBootVerificationFailure> {
+  log.withUnsafeBytes { logBytes in
+    verificationBootSet.withUnsafeBytes { setBytes in
+      verifyDiceMeasuredBootLog(
+        logBytes, bootSet: setBytes,
+        secureElementState: diceState(derivations: derivations, locked: locked),
+        softReboot: softReboot)
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func diceBootLogBindsDerivationAccountingWithoutPCRs() throws {
+  let evidence = try verifyDice(verificationLog(), derivations: 1).get()
+  #expect(!evidence.developerMode)
+  #expect(digestBytes(evidence.bootConfigurationDigest) == bootConfigurationDigest())
+
+  let developer = try verifyDice(verificationLog(developerMode: true), derivations: 2).get()
+  #expect(developer.developerMode)
+}
+
+@available(macOS 26, *)
+@Test func diceBootLogCountsEveryRuntimeDerivationInASoftRebootChain() throws {
+  let log = softRebootVerificationLog(currentBootSet: verificationBootSet, twoEpochs: true)
+  let evidence = try verifyDice(log, derivations: 7, softReboot: true).get()
+  #expect(evidence.softReboot)
+}
+
+@available(macOS 26, *)
+@Test func diceBootLogRefusesLockedAndMiscountedMeasurementState() {
+  if case .failure(let failure) = verifyDice(verificationLog(), derivations: 1, locked: true) {
+    #expect(failure == .derivationLocked)
+  } else {
+    Issue.record("a locked DICE element must not admit runtime measurement")
+  }
+  if case .failure(let failure) = verifyDice(verificationLog(), derivations: 2) {
+    #expect(failure == .derivationCountMismatch(expected: 1, actual: 2))
+  } else {
+    Issue.record("an unrecorded DICE derivation must not verify")
+  }
+  if case .failure(let failure) = verifyDice(Array(verificationLog().dropLast(2)), derivations: 1) {
+    #expect(failure == .log(.logMalformed))
+  } else {
+    Issue.record("a malformed DICE event log must not verify")
+  }
+}
+
+@available(macOS 26, *)
+private func diceMailboxWithInitialDerivation() -> SecureElementMailbox<DiceRuntimeRegisters>? {
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 4)
+  guard var mailbox = SecureElementMailbox(
+    registers: DiceRuntimeRegisters(), scratch: scratch, pollLimit: 8)
+  else {
+    scratch.deallocate()
+    return nil
+  }
+  var initial = [UInt8](repeating: 0, count: 65)
+  let derived = initial.withUnsafeMutableBytes { mailbox.derive(UnsafeRawBufferPointer($0)) }
+  guard derived else {
+    scratch.deallocate()
+    return nil
+  }
+  return mailbox
+}
+
+@available(macOS 26, *)
+@Test func compositionAdmitsDiceMeasuredBootExactlyOnce() throws {
+  let fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  guard var mailbox = diceMailboxWithInitialDerivation() else {
+    Issue.record("secure-element model did not derive")
+    return
+  }
+  let admitted = fixture.log.withUnsafeBytes { log in
+    fixture.bootSet.withUnsafeBytes { bootSet in
+      composition.admitDiceMeasuredBoot(
+        log: log, at: fixture.logAddress,
+        bootSet: bootSet, at: fixture.bootSetAddress,
+        secureElement: &mailbox)
+    }
+  }
+  _ = try admitted.get()
+  let repeated = fixture.log.withUnsafeBytes { log in
+    fixture.bootSet.withUnsafeBytes { bootSet in
+      composition.admitDiceMeasuredBoot(
+        log: log, at: fixture.logAddress,
+        bootSet: bootSet, at: fixture.bootSetAddress,
+        secureElement: &mailbox)
+    }
+  }
+  if case .failure(let failure) = repeated {
+    #expect(failure == .measuredBootAlreadyAdmitted)
+  } else {
+    Issue.record("DICE measured boot admission was not exact-once")
+  }
+}
+
+@available(macOS 26, *)
+@Test func compositionSurfacesDiceDerivationAccountingExactly() throws {
+  let fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 4)
+  defer { scratch.deallocate() }
+  guard var mailbox = SecureElementMailbox(
+    registers: DiceRuntimeRegisters(), scratch: scratch, pollLimit: 8)
+  else { Issue.record("secure-element model absent"); return }
+  let refused = fixture.log.withUnsafeBytes { log in
+    fixture.bootSet.withUnsafeBytes { bootSet in
+      composition.admitDiceMeasuredBoot(
+        log: log, at: fixture.logAddress,
+        bootSet: bootSet, at: fixture.bootSetAddress,
+        secureElement: &mailbox)
+    }
+  }
+  if case .failure(let failure) = refused {
+    #expect(
+      failure == .diceMeasuredBootVerification(
+        .derivationCountMismatch(expected: 1, actual: 0)))
+  } else {
+    Issue.record("a DICE handoff with no derivation accounting was admitted")
+  }
+  #expect(composition.measuredBootEvidence == nil)
 }

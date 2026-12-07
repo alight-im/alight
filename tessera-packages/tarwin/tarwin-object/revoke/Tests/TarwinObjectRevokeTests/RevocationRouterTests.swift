@@ -110,6 +110,44 @@ final class RevocationRouterTests: XCTestCase {
     }
   }
 
+  func testReplacementReportsMovedSourceSeparatelyFromMergedDestination() {
+    withRevocationRouter { router in
+      XCTAssertEqual(
+        router.begin(owner: 77, handle: 100, objectKoid: 501),
+        .admitted(inserted: true, activeOperations: 1))
+      XCTAssertEqual(
+        router.begin(owner: 77, handle: 100, objectKoid: 501),
+        .admitted(inserted: false, activeOperations: 2))
+      XCTAssertEqual(
+        router.begin(owner: 77, handle: 101, objectKoid: 501),
+        .admitted(inserted: true, activeOperations: 1))
+
+      XCTAssertEqual(
+        router.replace(owner: 77, handle: 100, replacement: 101, objectKoid: 501),
+        .migrated(operations: 2, activeOperations: 3, merged: true))
+      XCTAssertEqual(router.activeRouteCount, 1)
+      XCTAssertEqual(router.activeOperationCount, 3)
+      XCTAssertEqual(router.edge(owner: 77, handle: 100), .missing)
+      XCTAssertEqual(
+        router.edge(owner: 77, handle: 101),
+        .found(objectKoid: 501, activeOperations: 3))
+      XCTAssertEqual(
+        router.close(owner: 77, handle: 101),
+        .withdrawn(objectKoid: 501, activeOperations: 3))
+      XCTAssertEqual(router.activeOperationCount, 0)
+
+      XCTAssertEqual(
+        router.begin(owner: 78, handle: 200, objectKoid: 502),
+        .admitted(inserted: true, activeOperations: 1))
+      XCTAssertEqual(
+        router.replace(owner: 78, handle: 200, replacement: 201, objectKoid: 502),
+        .migrated(operations: 1, activeOperations: 1, merged: false))
+      XCTAssertEqual(
+        router.edge(owner: 78, handle: 201),
+        .found(objectKoid: 502, activeOperations: 1))
+    }
+  }
+
   func testAdmissionCoordinatorPublishesOrRollsBackTheRouteExactly() {
     withRevocationRouter(capacity: 2, buckets: 2) { router in
       withRouterTestRevocationSet(capacity: 1, buckets: 1) { set in

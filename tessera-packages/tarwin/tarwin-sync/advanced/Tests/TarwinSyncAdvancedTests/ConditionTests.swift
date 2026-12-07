@@ -166,6 +166,225 @@ final class ConditionTests: XCTestCase {
     XCTAssertTrue(fixture.mutex.unlock(thread: 1) == .unlocked)
   }
 
+  /// A condition wait is not complete until the associated mutex is owned
+  /// again. That reacquisition is the same adaptive mutex admission as any
+  /// other blocking acquisition, so the architecture relaxation hint passes
+  /// through the composed operation instead of being dropped at the condition
+  /// boundary.
+  func testReacquirePassesPauseThroughAdaptiveMutexAdmission() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    acquireFixtureMutex(fixture)
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    var pauses = 0
+    XCTAssertEqual(
+      fixture.condition.waitBlocking(
+        mutex: fixture.mutex,
+        thread: 1,
+        context: 101,
+        precedence: 10,
+        ownerRunning: true,
+        pause: { pauses += 1 },
+        machine: &machine),
+      .reacquireFailed(.signalled, .timeout))
+    XCTAssertGreaterThan(pauses, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// The interrupt form keeps the same relaxation placement: architectural
+  /// spinning is thread-context work before admission is serialized, while
+  /// queue insertion and cancellation remain individually masked.
+  func testInterruptReacquirePausesBeforeMaskedAdaptiveAdmission() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    acquireFixtureMutex(fixture)
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    var maskSerial = 0
+    let eventLog = machine
+    let end = fixture.condition.waitBlockingInterrupts(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: true,
+      pause: { eventLog.events.append("pause") },
+      machine: &machine,
+      mask: {
+        maskSerial += 1
+        eventLog.events.append("mask\(maskSerial)")
+        return UInt64(maskSerial)
+      },
+      restore: { token in eventLog.events.append("restore\(token)") })
+    XCTAssertEqual(end, .reacquireFailed(.signalled, .timeout))
+
+    let parkIndex = try XCTUnwrap(machine.events.firstIndex(of: "parkWait"))
+    let following = machine.events[(parkIndex + 1)...]
+    let firstPause = try XCTUnwrap(following.firstIndex(of: "pause"))
+    let nextMask = try XCTUnwrap(following[firstPause...].firstIndex {
+      $0.hasPrefix("mask")
+    })
+    XCTAssertLessThan(firstPause, nextMask)
+    XCTAssertGreaterThan(following.filter { $0 == "pause" }.count, 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Paravirtual condition reacquisition consults steal-time evidence for the
+  /// mutex owner rather than using the architectural spin blindly. Positive
+  /// preemption evidence is stronger than the relaxation hint, so no pause is
+  /// burned behind an owner whose virtual CPU is not running.
+  func testParavirtualReacquireSuppressesPauseBehindPreemptedOwner() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    acquireFixtureMutex(fixture)
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    var pauses = 0
+    var probedOwners: [UInt64] = []
+    let end = fixture.condition.waitBlockingParavirtual(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: true,
+      pause: { pauses += 1 },
+      machine: &machine,
+      paravirtualOwner: { owner in
+        probedOwners.append(owner)
+        return MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+      })
+    XCTAssertEqual(end, .reacquireFailed(.signalled, .timeout))
+    XCTAssertEqual(probedOwners, [2])
+    XCTAssertEqual(pauses, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Negative paravirtual evidence leaves the architectural adaptive fallback
+  /// intact inside the composed reacquisition rather than dropping either the
+  /// probe or the caller's relaxation hint at the convenience boundary.
+  func testParavirtualReacquireNegativeEvidenceUsesArchitecturalPause() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    acquireFixtureMutex(fixture)
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    var pauses = 0
+    var probes = 0
+    let end = fixture.condition.waitBlockingParavirtual(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: true,
+      pause: { pauses += 1 },
+      machine: &machine,
+      paravirtualOwner: { owner in
+        probes += 1
+        XCTAssertEqual(owner, 2)
+        return MutexParavirtualOwnerEvidence(cpu: 7, preempted: false)
+      })
+    XCTAssertEqual(end, .reacquireFailed(.signalled, .timeout))
+    XCTAssertGreaterThan(probes, 0)
+    XCTAssertGreaterThan(pauses, 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Directed yield remains mutex-reacquisition evidence, not condition
+  /// parking policy: it is issued at most once before the reacquisition gate
+  /// is masked, after which ordinary exact-ticket sleeping admission applies.
+  func testInterruptParavirtualYieldReacquireOrdersProbeYieldAndMask() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    acquireFixtureMutex(fixture)
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    var maskSerial = 0
+    let eventLog = machine
+    let end = fixture.condition.waitBlockingParavirtualYieldInterrupts(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: true,
+      machine: &machine,
+      mask: {
+        maskSerial += 1
+        eventLog.events.append("mask\(maskSerial)")
+        return UInt64(maskSerial)
+      },
+      restore: { token in eventLog.events.append("restore\(token)") },
+      paravirtualOwner: { owner in
+        eventLog.events.append("probe\(owner)")
+        return MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+      },
+      yieldToOwner: { cpu in eventLog.events.append("yield\(cpu)") })
+    XCTAssertEqual(end, .reacquireFailed(.signalled, .timeout))
+
+    let parkIndex = try XCTUnwrap(machine.events.firstIndex(of: "parkWait"))
+    let following = machine.events[(parkIndex + 1)...]
+    let firstProbe = try XCTUnwrap(following.firstIndex(of: "probe2"))
+    let yield = try XCTUnwrap(following.firstIndex(of: "yield7"))
+    let nextMask = try XCTUnwrap(following[yield...].firstIndex { $0.hasPrefix("mask") })
+    XCTAssertLessThan(firstProbe, yield)
+    XCTAssertLessThan(yield, nextMask)
+    XCTAssertEqual(following.filter { $0 == "yield7" }.count, 1)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
   func testTimeoutRemovesTicketAndReturnsWithMutexOwned() throws {
     let fixture = try fixture()
     var machine = ConditionMachine()
@@ -464,6 +683,54 @@ final class ConditionTests: XCTestCase {
     }
     XCTAssertLessThan(restore, park)
     XCTAssertTrue(fixture.mutex.unlock(thread: 1) == .unlocked)
+  }
+
+  /// The paravirtual convenience composition adds only bounded per-wait work:
+  /// owner probing, adaptive reacquisition, exact cancellation and ownership
+  /// release. Repeating the full cycle at fixed scale must not accumulate
+  /// waiter, wake or mutex-ticket state from earlier rounds.
+  func testParavirtualReacquisitionBenchmarkAtScale() throws {
+    let rounds = 256
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      guard fixture.acquire(thread: 2, context: 202, precedence: 20) else {
+        return .timeout
+      }
+      _ = fixture.condition.signalBlocking(
+        mutex: fixture.mutex, thread: 2, machine: &schedulerCopy)
+      return .woken
+    }
+
+    measure {
+      for round in 0..<rounds {
+        XCTAssertTrue(
+          fixture.acquire(thread: 1, context: UInt64(10_000 + round)))
+        machine.mutexEnds = [.timeout]
+        let end = fixture.condition.waitBlockingParavirtual(
+          mutex: fixture.mutex,
+          thread: 1,
+          context: 101,
+          precedence: 10,
+          ownerRunning: true,
+          machine: &machine,
+          paravirtualOwner: { _ in
+            MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+          })
+        guard end == .reacquireFailed(.signalled, .timeout) else {
+          XCTFail("paravirtual reacquisition did not finish exactly once: \(end)")
+          return
+        }
+        XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+        machine.events.removeAll(keepingCapacity: true)
+        machine.wakes.removeAll(keepingCapacity: true)
+        machine.waitParks.removeAll(keepingCapacity: true)
+        machine.mutexParks.removeAll(keepingCapacity: true)
+      }
+    }
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
   }
 
   func testBroadcastTurnoverBenchmarkAtScale() throws {

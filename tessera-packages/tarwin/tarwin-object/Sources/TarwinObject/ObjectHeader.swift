@@ -150,6 +150,13 @@ public struct ObjectHeader: ~Copyable, Sendable {
   public let ownerJob: UInt64
   public let kind: UInt32
   public let maximumRights: UInt64
+  /// Complete fixed kernel-memory charge represented by this object header.
+  /// Zero means the object predates or deliberately stands outside job memory
+  /// accounting (the kernel-owned root job is the important example). A nonzero
+  /// value is immutable evidence produced by `ObjectLifetime.createAccountedHeader`
+  /// after the owning job admitted the charge; the terminal storage-reclamation
+  /// edge releases exactly this many bytes exactly once.
+  public let chargedKernelMemory: UInt64
   private let references = Atomic<UInt64>(1)
   // Counts capability-handle references wherever they currently reside: in a
   // process table or in transit through the kernel. Kernel references and
@@ -166,6 +173,22 @@ public struct ObjectHeader: ~Copyable, Sendable {
   private let namePublished = Atomic<UInt64>(0)
   private let nameBuffer0 = DiagnosticNameBuffer()
   private let nameBuffer1 = DiagnosticNameBuffer()
+  // Zero-to-one terminal reclamation guard for `chargedKernelMemory`. The
+  // byte count itself is immutable, so this separate atomic is what makes the
+  // accounting reversal exactly once even if a corrupt composition retries it.
+  private let memoryChargeReclaimed = Atomic<UInt32>(0)
+
+  @_semantics("tarwin.context.any")
+  private init(
+    issuedKoid: UInt64, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64,
+    chargedKernelMemory: UInt64
+  ) {
+    self.koid = issuedKoid
+    self.ownerJob = ownerJob
+    self.kind = kind
+    self.maximumRights = maximumRights
+    self.chargedKernelMemory = chargedKernelMemory
+  }
 
   @_semantics("tarwin.context.any")
   public init?(source: borrowing KoidSource, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64)
@@ -174,10 +197,36 @@ public struct ObjectHeader: ~Copyable, Sendable {
       TarwinObjectRights.maximumRightsValid(kind: kind, rights: maximumRights),
       let koid = source.issue()
     else { return nil }
-    self.koid = koid
-    self.ownerJob = ownerJob
-    self.kind = kind
-    self.maximumRights = maximumRights
+    self.init(
+      issuedKoid: koid, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, chargedKernelMemory: 0)
+  }
+
+  /// Accounted-object construction half used only by `ObjectLifetime` after
+  /// the job tree has admitted the complete memory charge. Keeping this
+  /// initializer internal prevents object-kind code from forging accounting
+  /// evidence without a successful charge.
+  @_semantics("tarwin.context.any")
+  init?(
+    source: borrowing KoidSource, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64,
+    chargedKernelMemory: UInt64
+  ) {
+    guard objectKindAllocated(kind),
+      TarwinObjectRights.maximumRightsValid(kind: kind, rights: maximumRights),
+      let koid = source.issue()
+    else { return nil }
+    self.init(
+      issuedKoid: koid, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, chargedKernelMemory: chargedKernelMemory)
+  }
+
+  /// Win the exactly-once memory-accounting reclamation edge. This does not
+  /// uncharge anything by itself; `ObjectLifetime.reclaimMemory` performs the
+  /// job-tree reversal after winning here.
+  @_semantics("tarwin.context.any")
+  borrowing func beginMemoryReclamation() -> Bool {
+    memoryChargeReclaimed.compareExchange(
+      expected: 0, desired: 1, ordering: .acquiringAndReleasing).exchanged
   }
 
   @_semantics("tarwin.context.any")

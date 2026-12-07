@@ -48,6 +48,41 @@ private func compositionSameMemoryMapFingerprint(
   return difference == 0
 }
 
+/// A bounded byte-source window inside the pinned boot-set archive. It owns
+/// no memory and is used only for canonical measurement-event identity bytes;
+/// the payload itself is passed as the raw buffer the TPM sequence streams.
+private struct BootSetArchiveSlice: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+  let offset: UInt64
+  let length: UInt64
+
+  func byteCount() -> UInt64 { length }
+  func byteAt(_ index: UInt64) -> UInt8 { bytes[Int(offset + index)] }
+}
+
+/// Byte-source view of a canonical path copied into composition-owned fixed
+/// storage for the duration of one measurement transaction.
+private struct CopiedMeasurementLabelBytes: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ index: UInt64) -> UInt8 { bytes[Int(index)] }
+}
+
+/// Continuity evidence and the fixed-storage canonical label snapshot used
+/// by one boot-set process measurement transaction.
+private struct BootSetProcessContinuity {
+  var imageSHA256: InlineArray<32, UInt8>
+  var pathBytes: InlineArray<256, UInt8>
+  var pathLength: Int
+}
+
+/// The exact public DICE state after one successful runtime measurement.
+private struct DiceMeasurementAdvance {
+  var chain: InlineArray<32, UInt8>
+  var derivations: UInt32
+}
+
 /// The exact reason one early-boot composition transition cannot occur.
 /// Ordering refusals come from the heap establishment ordering evidence and
 /// are never renumbered here; every other case is a consistency or admission
@@ -111,6 +146,18 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// artifact. Parsing may use every element of caller scratch before producing
   /// its final count, so the whole capacity is write evidence.
   case processorInventoryScratchOverlapsProcessorInventory
+  /// Processor-inventory output overlaps admitted startup-controller mutable
+  /// state. Inventory discovery is not a machine-ordering phase, so a caller
+  /// can present another firmware inventory after startup admission; its
+  /// parser still may not zero or write through the drive's transition bytes.
+  case processorInventoryScratchOverlapsStartupState
+  /// Processor-inventory output overlaps admitted capability-reduction mutable
+  /// state.
+  case processorInventoryScratchOverlapsCapabilityState
+  /// Processor-inventory output overlaps the processor-publication artifact.
+  /// Once publication has completed its entries are immutable machine evidence
+  /// for security activation and later boot composition, never reusable scratch.
+  case processorInventoryScratchOverlapsProcessorPublication
   /// Processor-inventory output overlaps the pinned event-log bytes of the
   /// admitted measured-boot evidence.
   case processorInventoryScratchOverlapsEventLog
@@ -140,6 +187,16 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The publication output overlaps the pinned boot-set bytes of the
   /// admitted measured-boot evidence.
   case processorPublicationScratchOverlapsBootSet
+  /// The publication output overlaps admitted startup-controller mutable
+  /// state. A controller proves disjointness only from its own state scratch;
+  /// composition must also protect the mediated startup artifact when a
+  /// substituted controller carrying separate state is presented.
+  case processorPublicationScratchOverlapsStartupState
+  /// The publication output overlaps admitted capability-reduction mutable
+  /// state. Capability admission can precede publication even though security
+  /// activation follows it, so the all-or-nothing publication write must not
+  /// destroy the reduction evidence it will later intersect.
+  case processorPublicationScratchOverlapsCapabilityState
   /// The startup controller's mutable state scratch overlaps the immutable
   /// boot-information block. Startup-state writes begin at controller
   /// admission and continue through every drive transition; composition
@@ -207,6 +264,11 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The capability reduction's mutable state scratch overlaps the admitted
   /// startup-controller state scratch.
   case capabilityStateOverlapsStartupState
+  /// The capability reduction's mutable state scratch overlaps the published
+  /// processor table. Admission zeroes the whole state buffer before the
+  /// machine-security intersection begins, so a buffer aliasing publication
+  /// would erase the machine population it claims to describe.
+  case capabilityStateOverlapsProcessorPublication
   /// The unchanged failure evidence of capability-reduction validation after
   /// the composition has proved its state memory safe to write.
   case capabilityReductionAdmission(ProcessorCapabilityAdmissionFailure)
@@ -579,6 +641,33 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of measured-boot log verification
   /// against the handed boot set and the machine's live PCRs.
   case measuredBootVerification(MeasuredBootVerificationFailure)
+  /// The unchanged failure evidence of measured-boot log verification on a
+  /// DICE secure-element machine, including exact derivation-count binding.
+  case diceMeasuredBootVerification(DiceMeasuredBootVerificationFailure)
+  /// The secure element's public state could not be read at a measurement
+  /// boundary. The mailbox itself terminal-stops on transport uncertainty;
+  /// composition does not pretend the measurement chain is known.
+  case diceSecureElementStateUnreadable
+  /// A DICE runtime measurement was requested without a DICE-admitted
+  /// measured-boot artifact. On a TPM handoff, or before either admission,
+  /// the composition has no baseline public chain whose continuity it can
+  /// protect.
+  case diceMeasurementAuthorityAbsent
+  /// The secure element's public chain or derivation count no longer equals
+  /// the composition's tracked measurement state. An unrecorded derivation
+  /// cannot be adopted into the TCG log as though it had been measured there.
+  case diceMeasurementChainDiverged
+  /// Runtime measurement was requested after derivation was locked. This is
+  /// machine-state refusal before any derivation and does not stop the log.
+  case diceMeasurementDerivationLocked
+  /// Runtime measurement was requested with the derivation count exhausted.
+  /// This is machine-state refusal before any derivation and does not stop
+  /// the log.
+  case diceMeasurementDerivationCountExhausted
+  /// A TPM runtime measurement was requested after the handoff had been
+  /// admitted as a DICE secure-element machine. The two machine measurement
+  /// authorities are never interchangeable within one boot composition.
+  case tpmMeasurementOnDiceMachine
   /// The immutable handoff's developer-mode security bit disagrees with the
   /// measured-boot log proven against the live machine. Tarboot derives both
   /// facts from the same protected developer-mode state and measures the mode
@@ -587,6 +676,49 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// evidence of either the handoff block or the log.
   case measuredBootSecurityStateMismatch(
     handoffDeveloperMode: Bool, measuredDeveloperMode: Bool)
+  /// Heap establishment requires the digest-validated inventory of the
+  /// measured boot set. Without it the kernel has measurement evidence but
+  /// not the fixed early-process, driver and system-root extents it must
+  /// compose before dynamic allocation exists.
+  case bootSetInventoryNotAdmitted
+  /// The composition's one boot-set inventory artifact already exists. The
+  /// inventory is the first complete digest-validated reading of immutable
+  /// measured bytes, not a replaceable later opinion.
+  case bootSetInventoryAlreadyAdmitted
+  /// The pinned boot-set bytes changed after measured-boot verification.
+  /// A well-formed archive replacement is still substitution evidence rather
+  /// than inventory of the software the live machine measured.
+  case measuredBootSetMutated
+  /// The unchanged failure evidence of complete kernel boot-set inventory
+  /// validation and member-digest verification.
+  case bootSetInventory(KernelBootSetInventoryFailure)
+  /// The verified PCR 9 configuration event does not carry SHA-256 over the
+  /// exact `boot.json` payload bytes of the measured boot-set inventory.
+  /// PCR replay and live-register equality prove only that the machine
+  /// extended whatever digest the event carries; they do not prove that
+  /// digest describes the configuration member. A mismatch is therefore
+  /// exact measurement substitution evidence, not an archive-shape failure.
+  case bootConfigurationMeasurementDigestMismatch
+  /// The composition's one boot-configuration artifact already exists. The
+  /// closed canonical bytes are immutable measured evidence, so a later parse
+  /// is never a replacement answer.
+  case bootConfigurationAlreadyAdmitted
+  /// A security-critical boot-state transition was requested before the
+  /// measured configuration had been admitted and bound to the handoff.
+  /// Without that artifact the slot being confirmed is only a loader-written
+  /// field, not evidence proven consistent with the measured boot set.
+  case bootConfigurationNotAdmitted
+  /// The digest-validated `boot.json` member is not the closed canonical
+  /// configuration format of this train.
+  case bootConfigurationParse(KernelBootConfigurationParseFailure)
+  /// TBIB's slot does not equal the slot named by the measured boot
+  /// configuration. Tarboot derives both facts from the same authenticated
+  /// bytes; a difference is handoff corruption or substitution evidence.
+  case bootConfigurationSlotMismatch(configuration: UInt8, handoff: UInt8)
+  /// TBIB's command-option bits do not equal the measured configuration's
+  /// requested kernel options. The bits themselves remain train policy, but
+  /// equality is boot-protocol evidence rather than interpretation.
+  case bootCommandOptionsMismatch(configuration: UInt64, handoff: UInt64)
   /// The composition's one writable measured-boot log continuation has
   /// already been issued. The continuation owns append authority for the
   /// machine's one measurement chain; a second owner could fork the log even
@@ -624,6 +756,10 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case measuredBootLogContinuationOverlapsStartupState
   /// The continuation memory overlaps admitted capability-reduction mutable state.
   case measuredBootLogContinuationOverlapsCapabilityState
+  /// The continuation memory overlaps the published processor table. Copying
+  /// the verified log prefix is itself a write transition and may happen after
+  /// publication, so it cannot erase the machine's processor evidence.
+  case measuredBootLogContinuationOverlapsProcessorPublication
   /// Memory-inventory scratch overlaps the writable measured-boot continuation.
   case memoryInventoryScratchOverlapsMeasurementContinuation
   /// Processor-inventory output overlaps the writable measured-boot continuation.
@@ -668,6 +804,44 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// requires. Ownership is bound even for valid negative evidence because
   /// deciding that no console exists is still a decision about the machine.
   case acpiSerialConsoleOwnership(ACPISerialConsoleOwnershipFailure)
+  /// ACPI TPM2 discovery was requested on a handoff with no RSDP root.
+  case acpiTPM2AbsentInHandoff
+  /// The complete TPM2 evidence answer, including valid absence, already exists.
+  case acpiTPM2AlreadyAdmitted
+  /// Checksum-valid ACPI root-chain or TPM2-table validation refused the evidence.
+  case acpiTPM2Discovery(ACPITPM2DiscoveryFailure)
+  /// The checksum-covered TPM2 evidence chain is not owned as immutable
+  /// firmware memory, or its control area overlaps allocator memory.
+  case acpiTPM2Ownership(ACPITPM2OwnershipFailure)
+  /// The TPM2 table's nonzero event-log address contradicts TBIB's immutable
+  /// event-log address.
+  case acpiTPM2EventLogAddressMismatch(table: UInt64, handoff: UInt64)
+  /// The TPM2 table's nonzero firmware log area is smaller than the used log
+  /// extent TBIB carries.
+  case acpiTPM2EventLogCapacityTooSmall(tableBytes: UInt32, handoffBytes: UInt64)
+  /// CRB control-surface admission was requested before the composition had
+  /// admitted the complete ACPI TPM2 table answer. Table evidence is the
+  /// machine proof selecting the transport; a caller cannot substitute it.
+  case tpmCRBBeforeACPITPM2
+  /// ACPI's complete answer is valid absence of a TPM2 table, so the machine
+  /// has no CRB control surface to admit.
+  case tpmCRBInterfaceAbsent
+  /// The machine's one CRB control-surface authority has already been issued.
+  case tpmCRBControlAlreadyAdmitted
+  /// The TPM2 table selects a command-buffer form whose start doorbell is not
+  /// the direct CRB start write this early transport can execute. ACPI start,
+  /// SMC, FF-A and Pluton methods are separate machine mechanisms rather than
+  /// reasons to guess at a register write.
+  case tpmCRBUnsupportedStartMethod(ACPITPM2StartMethod)
+  /// Direct CRB start-method evidence carries no method parameters. Nonzero
+  /// bytes are not ignored because they may change firmware's interpretation.
+  case tpmCRBNonzeroMethodParameters
+  /// The published control address cannot be the base of Tarwin's exact
+  /// contiguous locality-zero/control-area population.
+  case malformedTPMCRBControlArea(address: UInt64)
+  /// The contiguous CRB register aperture is not a hole in the immutable
+  /// memory map. Device-owned bytes cannot overlap any memory-ownership kind.
+  case tpmCRBControlOwnership(TPMCRBControlOwnershipFailure)
   /// Device-tree serial-console discovery was requested on a handoff whose
   /// flattened-tree root is absent. An ACPI or board-specific boot must use
   /// its own hardware evidence rather than manufacturing tree evidence.
@@ -684,6 +858,89 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// negative evidence because deciding that no console exists is still a
   /// decision about the machine.
   case deviceTreeSerialConsoleOwnership(DeviceTreeOwnershipFailure)
+  /// Device-tree secure-element discovery was requested on a handoff whose
+  /// flattened-tree root is absent. An ACPI boot's TPM evidence or a
+  /// board-specific machine description must use its own hardware evidence
+  /// rather than manufacturing tree evidence.
+  case deviceTreeSecureElementAbsentInHandoff
+  /// The complete device-tree secure-element evidence answer already exists.
+  /// This includes positive mailbox-window evidence and negative evidence
+  /// that the tree contains no enabled secure-element node.
+  case deviceTreeSecureElementAlreadyAdmitted
+  /// The unchanged failure evidence of flattened-tree secure-element binding
+  /// and bus-translation validation.
+  case deviceTreeSecureElementDiscovery(DeviceTreeSecureElementDiscoveryFailure)
+  /// The complete tree or positive mailbox window is not owned the way the
+  /// immutable handoff memory map requires. Ownership is bound even for valid
+  /// negative evidence because deciding that no secure element exists is
+  /// still a decision about the machine.
+  case deviceTreeSecureElementOwnership(DeviceTreeOwnershipFailure)
+  /// A boot-set process measurement was requested before heap establishment.
+  /// Early processes cannot run before the kernel's dynamic composition exists;
+  /// measuring one earlier would fabricate launch evidence for a machine state
+  /// that cannot yet admit or enter it.
+  case bootSetProcessMeasurementBeforeHeapEstablished
+  /// The requested driver index is not part of the digest-validated boot-set
+  /// inventory's installation-policy driver population.
+  case bootSetProcessMemberAbsent
+  /// The requested process has already been measured by this composition.
+  /// Initial early-process launch is exact-once; a later restart of the same
+  /// image is outside early-boot composition rather than a second boot event.
+  case bootSetProcessAlreadyMeasured
+  /// Correctable measurement geometry was rejected before any TPM command or
+  /// log mutation. The nested evidence is exact and the continuation remains
+  /// usable because no machine transaction was attempted.
+  case bootSetProcessMeasurementGeometry(EarlyProcessMeasurementRejection)
+  /// The process payload bytes no longer carry the SHA-256 they carried when
+  /// the digest-validated boot-set inventory was admitted. Measurement would
+  /// otherwise authenticate substituted bytes under the inventory's identity.
+  case bootSetProcessPayloadMutated(KernelBootSetProcessMember)
+  /// The canonical archive-path bytes no longer carry the SHA-256 they
+  /// carried at inventory admission. Measurement would otherwise publish a
+  /// substituted identity beside even an unchanged payload.
+  case bootSetProcessPathMutated(KernelBootSetProcessMember)
+  /// The TPM transaction or live-register proof failed after all geometry was
+  /// validated. This is terminal measurement uncertainty and stops the log.
+  case bootSetProcessMeasurementFailed
+  /// A boot-set system-root measurement was requested before heap
+  /// establishment. The system image cannot be mounted before the kernel's
+  /// dynamic composition and boot-device drivers exist, so measuring one
+  /// earlier would fabricate mount evidence for an impossible machine state.
+  case bootSetSystemRootMeasurementBeforeHeapEstablished
+  /// The initial system image of this boot has already been measured. Later
+  /// activation measurements are update composition rather than a second
+  /// early-boot mount measurement.
+  case bootSetSystemRootAlreadyMeasured
+  /// The observed snapshot root is not the nonzero root hash the measured
+  /// boot set names. No TPM command or log mutation has occurred: this is
+  /// exact pre-machine mismatch evidence, with the first differing byte.
+  case bootSetSystemRootMismatch(firstDifference: Int)
+  /// Correctable system-root measurement geometry was rejected before any
+  /// TPM command or log mutation. The continuation remains usable because no
+  /// machine transaction was attempted.
+  case bootSetSystemRootMeasurementGeometry(SystemRootMeasurementRejection)
+  /// The TPM transaction or live-register proof failed after all system-root
+  /// geometry was validated. This is terminal measurement uncertainty and
+  /// stops the log.
+  case bootSetSystemRootMeasurementFailed
+  /// A soft-reboot boot-set measurement was requested before heap
+  /// establishment. The update path can exist only after dynamic kernel
+  /// composition, so measuring one earlier would fabricate transition
+  /// evidence for a machine state that cannot yet perform the reboot.
+  case softRebootMeasurementBeforeHeapEstablished
+  /// This composition has already measured a soft-reboot boot set. The
+  /// measurement is the commit edge of one firmware-independent reboot;
+  /// repeating it for another archive would make PCR 12 describe a candidate
+  /// that never became the running software.
+  case softRebootBootSetAlreadyMeasured
+  /// Correctable soft-reboot measurement geometry was rejected before any
+  /// TPM command or log mutation. The continuation remains usable because no
+  /// machine transaction was attempted.
+  case softRebootMeasurementGeometry(SoftRebootMeasurementRejection)
+  /// The TPM transaction or live-register proof failed after all soft-reboot
+  /// measurement geometry was validated. This is terminal measurement
+  /// uncertainty and stops the log.
+  case softRebootMeasurementFailed
   /// The machine's panic-record handoff answer already exists. A positive
   /// extent and the exact negative answer that the boot carries no previous
   /// record are both immutable machine evidence; neither may be replaced by
@@ -899,6 +1156,21 @@ public struct EarlyBootComposition {
   /// publishes no usable evidence. The artifact carries no mapping or port
   /// authority and is independent of the debug-image console token.
   public private(set) var acpiSerialConsole: ACPISerial16550Console?
+  /// Whether ACPI TPM2 measurement-interface evidence has been admitted.
+  /// Valid absence is a complete negative machine answer, so this bit is
+  /// separate from the optional interface artifact.
+  public private(set) var acpiTPM2EvidenceAdmitted = false
+  /// The admitted ACPI TPM2 interface evidence, or nil when firmware
+  /// publishes no TPM2 table. This artifact does not map or start a TPM; it
+  /// binds firmware's table evidence and its event-log tail before transport
+  /// composition uses machine-specific register-window evidence.
+  public private(set) var acpiTPM2Interface: ACPITPM2Interface?
+  /// Whether the machine's one direct-CRB control-surface authority has been
+  /// issued. The token itself is noncopyable and consumed by architecture
+  /// code; this bit is the exact-once composition evidence. Valid negative
+  /// TPM2 evidence never consumes it because it proves there is no CRB
+  /// surface rather than hiding one behind a later answer.
+  public private(set) var tpmCRBControlAdmissionConsumed = false
   /// Whether device-tree serial-console hardware evidence has been admitted.
   /// This evidence bit is separate from `deviceTreeSerialConsole` because a
   /// valid tree can select no console, another UART interface or a disabled
@@ -908,8 +1180,24 @@ public struct EarlyBootComposition {
   /// firmware publishes no usable evidence. The artifact carries no mapping
   /// authority and is independent of the debug-image console token.
   public private(set) var deviceTreeSerialConsole: DeviceTreeSerial16550Console?
+  /// Whether device-tree secure-element hardware evidence has been admitted.
+  /// This evidence bit is separate from the optional artifact because valid
+  /// absence of a secure element is a complete negative machine answer.
+  public private(set) var deviceTreeSecureElementEvidenceAdmitted = false
+  /// The admitted secure-element mailbox register-window evidence, or nil
+  /// when the immutable tree publishes no enabled secure element. The artifact
+  /// carries no mapping or transaction authority; architecture composition
+  /// establishes the device-memory mapping before constructing the mailbox.
+  public private(set) var deviceTreeSecureElement: DeviceTreeSecureElementInterface?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
+  /// The exact virtual-memory extent of the published processor entries.
+  /// Publication transfers no ownership away from the caller, but once the
+  /// all-or-nothing write succeeds those entries are immutable machine evidence
+  /// for the rest of early boot: later parser, reduction or measurement-copy
+  /// scratch must never overwrite them. Only the written count participates;
+  /// spare caller capacity after it is not boot evidence.
+  private var processorPublicationMemory: Range<UInt>?
   /// The processor family of the published startup controller. This is the
   /// machine-family evidence the boot-processor entry artifact must match.
   private var publishedProcessorFamily: ProcessorFamily?
@@ -974,6 +1262,43 @@ public struct EarlyBootComposition {
   /// The virtual-memory extent of the pinned boot-set bytes of the admitted
   /// measured-boot evidence, retained for the same overlap proof.
   private var measuredBootSetMemory: Range<UInt>?
+  /// The exact pinned bytes of the verified measured boot set. They remain
+  /// immutable handoff evidence; inventory admission reads them through this
+  /// pinning only after proving their fingerprint is unchanged.
+  private var measuredBootSetBytes: UnsafeRawBufferPointer?
+  /// SHA-256 over exactly the boot-set bytes whose measurement the live PCRs
+  /// proved. The digest is also the log's measurement input, but retaining it
+  /// here lets inventory admission detect mutation without reparsing the log.
+  private var measuredBootSetFingerprint: InlineArray<32, UInt8>?
+  /// The DICE public measurement chain admitted with the handoff, when this
+  /// machine's measurement authority is a secure element. Runtime measurement
+  /// must advance exactly this chain; an unrecorded derivation is never
+  /// silently adopted as though it belonged to the TCG log.
+  private var diceMeasurementChain: InlineArray<32, UInt8>?
+  /// The DICE derivation count paired with `diceMeasurementChain`.
+  private var diceMeasurementDerivations: UInt32?
+  /// The digest-validated kernel boot-set inventory of the immutable measured
+  /// archive. Member extents refer to the admitted pinned boot-set bytes.
+  public private(set) var kernelBootSetInventory: KernelBootSetInventory?
+  /// The canonical slot, kernel-option and security-version facts of the
+  /// measured `boot.json` member after they have been proved consistent with
+  /// the admitted handoff. This is consistency evidence, not authorization of
+  /// any individual command option.
+  public private(set) var bootConfiguration: KernelBootConfiguration?
+  /// Bit 0 is `tessera.init`, bit 1 the DeviceKit manager and bits 2...17
+  /// installation-policy drivers in load order. A set bit is proof that this
+  /// composition has already published that initial early-process measurement;
+  /// it is evidence for launch composition, not process-launch authority itself.
+  public private(set) var measuredBootSetProcessMask: UInt32 = 0
+  /// Whether the initial system image named by this boot set has already been
+  /// measured into PCR 11 by this composition. Later live-activation snapshot
+  /// measurements are update composition, not a second early-boot answer.
+  public private(set) var bootSetSystemRootMeasured = false
+  /// Whether this composition has already measured one verified replacement
+  /// boot set into PCR 12 as the commit edge of a soft reboot. The bit does
+  /// not authorize or enter that kernel; it prevents a second candidate from
+  /// being represented as the one transition this machine committed to.
+  public private(set) var softRebootBootSetMeasured = false
   /// The writable continuation memory whose ownership has been transferred to
   /// the machine's one `BootMeasurementLog`. Later boot write transitions must
   /// not overlap it, and no second continuation may be issued.
@@ -1176,13 +1501,16 @@ public struct EarlyBootComposition {
   /// the durable success transition `tessera.init`'s after-system-services
   /// operation. The boot package cannot observe those services, but no
   /// legitimate init can exist before the kernel completes early boot; a
-  /// request before that point is therefore exact ordering evidence. The
-  /// method deliberately performs no composition state transition of its own
-  /// and is not exact-once: protected-state confirmation is already the
-  /// idempotent durable state machine, including the readback rules needed
-  /// after an uncertain write acknowledgement. Recovery boots remain exact
-  /// `ProtectedBootConfirmation.rejected` evidence because recovery has no
-  /// normal-slot success bit to set.
+  /// request before that point is therefore exact ordering evidence. It is
+  /// also gated on the measured-configuration artifact: durable confirmation
+  /// of a slot must never be written from TBIB's loader-written slot field
+  /// before that field has been proved equal to the slot in the measured
+  /// `boot.json` member. The method deliberately performs no composition
+  /// state transition of its own and is not exact-once: protected-state
+  /// confirmation is already the idempotent durable state machine, including
+  /// the readback rules needed after an uncertain write acknowledgement.
+  /// Recovery boots remain exact `ProtectedBootConfirmation.rejected`
+  /// evidence because recovery has no normal-slot success bit to set.
   ///
   /// - Parameter store: Exclusively held authenticated durable slot store.
   /// - Returns: The protected store's exact confirmation outcome, or the
@@ -1192,6 +1520,12 @@ public struct EarlyBootComposition {
   ) -> Result<ProtectedBootConfirmation, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard heapEstablished else { return .failure(.bootSuccessBeforeHeapEstablished) }
+    // Recovery has no normal-slot success bit and is rejected before the
+    // store is read, so it cannot create the durable-write substitution this
+    // gate exists to prevent.
+    if info.slot != 2 {
+      guard bootConfiguration != nil else { return .failure(.bootConfigurationNotAdmitted) }
+    }
     return .success(confirmRuntimeBootSuccess(info: info, store: &store))
   }
 
@@ -1305,6 +1639,127 @@ public struct EarlyBootComposition {
     return .success(evidence.console)
   }
 
+  /// Admit ACPI TPM2 measurement-interface evidence from the immutable
+  /// handoff's RSDP root. `source` is stable caller-pinned memory indexed by
+  /// physical address and `map` must be the exact pinned memory-map extent
+  /// handoff admission validated. Discovery consumes the complete checksum-
+  /// covered root chain before interpreting the table, ownership is then
+  /// rebound by walking the same immutable map, and a nonzero revision-4
+  /// event-log tail is cross-checked against TBIB's immutable log address and
+  /// used extent. A zero tail is valid absence of ACPI log-area evidence, not
+  /// a contradiction: TBIB remains the authoritative handoff extent.
+  ///
+  /// The returned artifact is evidence only. It neither maps nor starts a
+  /// TPM transport; CRB/TIS register windows, `_CRS` interpretation and
+  /// mailbox doorbells remain the transport composition's separate machine
+  /// proofs. Validation failure is inert, while positive or valid negative
+  /// discovery is exact-once because mutable firmware memory cannot later
+  /// replace the machine answer.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitACPITPM2Interface<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<ACPITPM2Interface?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.rsdp != 0 else { return .failure(.acpiTPM2AbsentInHandoff) }
+    guard !acpiTPM2EvidenceAdmitted else { return .failure(.acpiTPM2AlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
+    let evidence: ACPITPM2DiscoveryEvidence
+    switch locateACPITPM2Interface(source, rsdp: info.rsdp) {
+    case .failure(let failure): return .failure(.acpiTPM2Discovery(failure))
+    case .success(let discovered): evidence = discovered
+    }
+    switch bindACPITPM2Ownership(
+      location: evidence.location, interface: evidence.interface,
+      map: map, mapCount: info.mapCount)
+    {
+    case .failure(let failure): return .failure(.acpiTPM2Ownership(failure))
+    case .success: break
+    }
+    if let interface = evidence.interface, interface.logAddress != 0 {
+      guard interface.logAddress == info.logAddress else {
+        return .failure(
+          .acpiTPM2EventLogAddressMismatch(
+            table: interface.logAddress, handoff: info.logAddress))
+      }
+      guard UInt64(interface.logMinimumLength) >= info.logSize else {
+        return .failure(
+          .acpiTPM2EventLogCapacityTooSmall(
+            tableBytes: interface.logMinimumLength, handoffBytes: info.logSize))
+      }
+    }
+    acpiTPM2EvidenceAdmitted = true
+    acpiTPM2Interface = evidence.interface
+    return .success(evidence.interface)
+  }
+
+  /// Admit the machine's one direct command-response-buffer control surface
+  /// from already admitted ACPI TPM2 evidence. `map` must be the exact pinned
+  /// memory-map byte stream handoff admission validated; it is fingerprinted
+  /// and rewalked before the register aperture becomes machine authority.
+  /// This composition supports the contiguous CRB population in which the
+  /// locality-zero window immediately precedes the 48-byte control area whose
+  /// base ACPI publishes. It does not infer disjoint windows from AML `_CRS`,
+  /// invoke ACPI start methods or manufacture SMC/FF-A doorbells: those are
+  /// separate machine mechanisms and remain refusal evidence here.
+  ///
+  /// A successful admission returns a noncopyable physical-address token. It
+  /// performs no mapping and no device access. Architecture composition maps
+  /// exactly the named aperture with device-memory attributes and consumes
+  /// the token in `TPMCRBMemoryMappedRegisters`; command and response window
+  /// addresses remain device-published evidence validated by `TPMCRB` before
+  /// every command. A validation or ownership refusal consumes nothing, while
+  /// a successful token is exact-once because the machine has one TPM
+  /// measurement transport owner.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitTPMCRBControlSurface(
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<TPMCRBControlAdmission, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard acpiTPM2EvidenceAdmitted else { return .failure(.tpmCRBBeforeACPITPM2) }
+    guard let interface = acpiTPM2Interface else { return .failure(.tpmCRBInterfaceAbsent) }
+    guard !tpmCRBControlAdmissionConsumed else {
+      return .failure(.tpmCRBControlAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
+    guard interface.startMethod == .commandBuffer else {
+      return .failure(.tpmCRBUnsupportedStartMethod(interface.startMethod))
+    }
+    var parametersZero = true
+    for index in 0..<12 {
+      if interface.methodParameters[index] != 0 { parametersZero = false }
+    }
+    guard parametersZero else { return .failure(.tpmCRBNonzeroMethodParameters) }
+    guard let surface = tpmCRBControlSurface(controlAddress: interface.controlAddress) else {
+      return .failure(.malformedTPMCRBControlArea(address: interface.controlAddress))
+    }
+    switch bindTPMCRBControlOwnership(
+      localityWindowAddress: surface.locality,
+      registerWindowBytes: surface.bytes,
+      map: map, mapCount: info.mapCount)
+    {
+    case .failure(let failure): return .failure(.tpmCRBControlOwnership(failure))
+    case .success: break
+    }
+    tpmCRBControlAdmissionConsumed = true
+    return .success(
+      TPMCRBControlAdmission(
+        localityWindowAddress: surface.locality,
+        controlAreaAddress: interface.controlAddress,
+        registerWindowBytes: surface.bytes))
+  }
+
   /// Admit device-tree serial-console hardware evidence through the
   /// immutable handoff flattened-tree root. `source` is stable caller-pinned
   /// memory indexed by physical address and `map` must be the same pinned
@@ -1358,6 +1813,58 @@ public struct EarlyBootComposition {
     deviceTreeSerialConsoleEvidenceAdmitted = true
     deviceTreeSerialConsole = evidence.console
     return .success(evidence.console)
+  }
+
+  /// Admit device-tree secure-element mailbox evidence through the immutable
+  /// handoff flattened-tree root. `source` is stable caller-pinned memory
+  /// indexed by physical address and `map` must be the same pinned memory-map
+  /// byte extent handoff admission validated. Discovery consumes the complete
+  /// flattened structure before returning positive evidence, selects only the
+  /// unique enabled `tarwin,secure-element` node, validates exactly one
+  /// register tuple and translates its window through exact `ranges` evidence.
+  /// The composition then binds the complete consumed tree and positive
+  /// mailbox window against immutable memory ownership before recording either
+  /// answer.
+  ///
+  /// This artifact is deliberately hardware-selection evidence only: it does
+  /// not map the window, construct a mailbox, describe the interface or touch
+  /// a counter. Architecture composition owns those ordered device-memory
+  /// steps. Validation refusal consumes nothing, so corrected pinned memory
+  /// can still be presented; a successful positive or valid negative answer is
+  /// exact-once because mutable firmware memory cannot replace it later.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitDeviceTreeSecureElementInterface<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<DeviceTreeSecureElementInterface?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.deviceTree != 0 else { return .failure(.deviceTreeSecureElementAbsentInHandoff) }
+    guard !deviceTreeSecureElementEvidenceAdmitted else {
+      return .failure(.deviceTreeSecureElementAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
+    let tree = WindowedSource(source: source, base: info.deviceTree)
+    let evidence: (interface: DeviceTreeSecureElementInterface?, treeBytes: UInt64)
+    switch TarwinBoot.locateDeviceTreeSecureElementInterface(tree) {
+    case .failure(let failure): return .failure(.deviceTreeSecureElementDiscovery(failure))
+    case .success(let discovered): evidence = discovered
+    }
+    let window = evidence.interface.map { (base: $0.baseAddress, bytes: $0.windowBytes) }
+    switch bindDeviceTreeOwnership(
+      base: info.deviceTree, bytes: evidence.treeBytes, map: map,
+      mapCount: info.mapCount, deviceMemoryWindow: window)
+    {
+    case .failure(let failure): return .failure(.deviceTreeSecureElementOwnership(failure))
+    case .success: break
+    }
+    deviceTreeSecureElementEvidenceAdmitted = true
+    deviceTreeSecureElement = evidence.interface
+    return .success(evidence.interface)
   }
 
   /// Admit the runtime services of a UEFI handoff before any post-handoff
@@ -1805,14 +2312,19 @@ public struct EarlyBootComposition {
   /// the pinned boot-set bytes must exactly cover its immutable boot-set
   /// extent, and the log must verify against those bytes and the machine's
   /// live PCRs. Replay alone authenticates nothing — a substituted log
-  /// replays to substituted values — so PCRs 8 and 9 are replayed over the
-  /// complete log and compared with the caller's live reads; only equality
-  /// proves the machine's measurements are what the handed log records.
+  /// replays to substituted values — so PCRs 8, 9 and 12 are replayed over
+  /// the complete log and compared with the caller's live reads; only
+  /// equality proves the machine's measurements are what the handed log
+  /// records. A firmware boot binds the archive through PCR 8 and must have
+  /// no PCR 12 extension. The handoff's soft-reboot bit instead requires the
+  /// final log record to be the canonical PCR 12 measurement of exactly the
+  /// handed replacement archive, while PCRs 8 and 9 remain evidence of the
+  /// original firmware boot chain.
   /// Admission is one-shot and changes no machine state beyond the reads,
   /// so it is not an IM-044 phase; a handoff whose immutable block carries
   /// no log is exact absent evidence rather than an empty artifact.
-  /// `readPCR` answers the live SHA-256 register value for indices 8 and 9
-  /// or nothing when the TPM read fails.
+  /// `readPCR` answers the live SHA-256 register value for indices 8, 9 and
+  /// 12 or nothing when the TPM read fails.
   @unsafe public mutating func admitMeasuredBoot(
     log: UnsafeRawBufferPointer, at logAddress: UInt64,
     bootSet: UnsafeRawBufferPointer, at bootSetAddress: UInt64,
@@ -1833,7 +2345,9 @@ public struct EarlyBootComposition {
           admittedAddress: info.bootSet, admittedBytes: info.bootSetSize,
           presentedAddress: bootSetAddress, presentedBytes: UInt64(bootSet.count)))
     }
-    switch verifyMeasuredBootLog(log, bootSet: bootSet, readPCR: readPCR) {
+    switch verifyMeasuredBootLog(
+      log, bootSet: bootSet, readPCR: readPCR, softReboot: info.security & 0x10 != 0)
+    {
     case .failure(let failure):
       return .failure(.measuredBootVerification(failure))
     case .success(let evidence):
@@ -1860,9 +2374,655 @@ public struct EarlyBootComposition {
       measuredLogBytes = log
       measuredLogFingerprint = bootMeasurementSHA256(log)
       measuredBootSetMemory = compositionBufferExtent(bootSet.baseAddress, byteCount: bootSet.count)
+      measuredBootSetBytes = bootSet
+      measuredBootSetFingerprint = bootMeasurementSHA256(bootSet)
       measuredBootEvidence = evidence
       return .success(evidence)
     }
+  }
+
+  /// Admit the measured-boot evidence of a DICE secure-element handoff.
+  ///
+  /// The pinned log and boot-set extents are bound to the immutable block
+  /// exactly as they are on a TPM machine, and the TCG log keeps the same
+  /// closed measurement shape. The machine binding is not a PCR read because
+  /// a DICE element has none: the element's public state must be readable and
+  /// unlocked, and its derivation count must exactly account for the initial
+  /// boot-set derivation, a developer-mode derivation when present and every
+  /// runtime measurement in the continuous log history. The chain value and
+  /// count admitted here become the composition's baseline for every later
+  /// DICE runtime measurement, so an unrecorded derivation cannot be silently
+  /// adopted into software evidence.
+  ///
+  /// Admission is exact-once and inert on refusal. The returned evidence's
+  /// PCR fields are the logical TCG replay values used by the continuation;
+  /// they are not live-register claims on a machine without PCRs.
+  @available(macOS 26, *)
+  @unsafe public mutating func admitDiceMeasuredBoot<R: SecureElementRegisters>(
+    log: UnsafeRawBufferPointer, at logAddress: UInt64,
+    bootSet: UnsafeRawBufferPointer, at bootSetAddress: UInt64,
+    secureElement: inout SecureElementMailbox<R>
+  ) -> Result<MeasuredBootEvidence, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard measuredBootEvidence == nil else { return .failure(.measuredBootAlreadyAdmitted) }
+    guard info.logSize != 0 else { return .failure(.measuredBootLogAbsentInHandoff) }
+    guard info.logAddress == logAddress, UInt64(log.count) == info.logSize else {
+      return .failure(
+        .measuredBootLogExtentMismatch(
+          admittedAddress: info.logAddress, admittedBytes: info.logSize,
+          presentedAddress: logAddress, presentedBytes: UInt64(log.count)))
+    }
+    guard info.bootSet == bootSetAddress, UInt64(bootSet.count) == info.bootSetSize else {
+      return .failure(
+        .measuredBootSetExtentMismatch(
+          admittedAddress: info.bootSet, admittedBytes: info.bootSetSize,
+          presentedAddress: bootSetAddress, presentedBytes: UInt64(bootSet.count)))
+    }
+    guard let elementState = secureElement.state() else {
+      return .failure(.diceSecureElementStateUnreadable)
+    }
+    switch verifyDiceMeasuredBootLog(
+      log, bootSet: bootSet, secureElementState: elementState,
+      softReboot: info.security & 0x10 != 0)
+    {
+    case .failure(let failure):
+      return .failure(.diceMeasuredBootVerification(failure))
+    case .success(let evidence):
+      let handoffDeveloperMode = info.security & 4 != 0
+      guard handoffDeveloperMode == evidence.developerMode else {
+        return .failure(
+          .measuredBootSecurityStateMismatch(
+            handoffDeveloperMode: handoffDeveloperMode,
+            measuredDeveloperMode: evidence.developerMode))
+      }
+      measuredLogMemory = compositionBufferExtent(log.baseAddress, byteCount: log.count)
+      measuredLogBytes = log
+      measuredLogFingerprint = bootMeasurementSHA256(log)
+      measuredBootSetMemory = compositionBufferExtent(bootSet.baseAddress, byteCount: bootSet.count)
+      measuredBootSetBytes = bootSet
+      measuredBootSetFingerprint = bootMeasurementSHA256(bootSet)
+      diceMeasurementChain = elementState.chain
+      diceMeasurementDerivations = elementState.derivations
+      measuredBootEvidence = evidence
+      return .success(evidence)
+    }
+  }
+
+  /// Admit the digest-validated inventory of the immutable measured boot set.
+  ///
+  /// The archive bytes are not caller-selected input: they are exactly the
+  /// pinning measured-boot verification proved against the handed log and the
+  /// live PCRs. Admission first recomputes their SHA-256 fingerprint so a
+  /// well-formed replacement after verification cannot become a second boot
+  /// inventory. The complete TIRA scan then fixes the required early-process,
+  /// library, system-root, policy-driver and overlay extents, and every
+  /// selected member's BLAKE3-256 is compared with the archive directory in
+  /// deterministic role order. On a firmware boot the PCR 9 configuration
+  /// digest captured during measured-boot verification is then compared with
+  /// SHA-256 over exactly the inventory's `boot.json` payload: live-register
+  /// equality alone proves only that firmware extended the digest written in
+  /// the log, never that the digest describes this configuration. On a soft
+  /// reboot PCR 9 remains the original firmware chain's evidence and the
+  /// replacement configuration is instead covered by the final PCR 12 digest
+  /// of this complete archive. `driverNames` remains trusted installation
+  /// policy in load order rather than archive input.
+  ///
+  /// Validation is inert and exact-once. Failure consumes nothing, writes no
+  /// archive byte and leaves the artifact absent so corrected policy evidence
+  /// can still be presented; success records the machine's one inventory
+  /// reading because the immutable boot cannot later become a second valid
+  /// inventory. Image format, signature notes, entitlements, command-option
+  /// interpretation and loader-record validation remain the consumers' own
+  /// proofs over these fixed extents.
+  public mutating func admitKernelBootSetInventory(
+    driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+    digestScratch: inout BootSetBlake3Scratch
+  ) -> Result<KernelBootSetInventory, EarlyBootCompositionFailure> {
+    guard measuredBootEvidence != nil else { return .failure(.measuredBootNotAdmitted) }
+    guard kernelBootSetInventory == nil else { return .failure(.bootSetInventoryAlreadyAdmitted) }
+    guard let bytes = measuredBootSetBytes,
+      let admittedFingerprint = measuredBootSetFingerprint,
+      let currentFingerprint = bootMeasurementSHA256(bytes),
+      compositionSameMemoryMapFingerprint(admittedFingerprint, currentFingerprint)
+    else { return .failure(.measuredBootSetMutated) }
+
+    switch TarwinBoot.admitKernelBootSetInventory(
+      archive: PinnedBootSetBytes(bytes: bytes),
+      driverNames: driverNames,
+      digestScratch: &digestScratch)
+    {
+    case .failure(let failure):
+      return .failure(.bootSetInventory(failure))
+    case .success(let inventory):
+      guard let evidence = measuredBootEvidence, let archiveBase = bytes.baseAddress,
+        inventory.configuration.offset <= UInt64(bytes.count),
+        inventory.configuration.size <= UInt64(bytes.count) - inventory.configuration.offset,
+        inventory.configuration.size <= UInt64(Int.max)
+      else { return .failure(.measuredBootSetMutated) }
+      let configuration = UnsafeRawBufferPointer(
+        start: archiveBase.advanced(by: Int(inventory.configuration.offset)),
+        count: Int(inventory.configuration.size))
+      if evidence.bootConfigurationDigestIsCurrent {
+        guard let configurationDigest = bootMeasurementSHA256(configuration),
+          compositionSameMemoryMapFingerprint(
+            configurationDigest, evidence.bootConfigurationDigest)
+        else { return .failure(.bootConfigurationMeasurementDigestMismatch) }
+      }
+      kernelBootSetInventory = inventory
+      return .success(inventory)
+    }
+  }
+
+  /// Admit the canonical boot-configuration facts of the measured inventory
+  /// member and bind them to the immutable handoff.
+  ///
+  /// The bytes parsed here are not caller-selected configuration input. They
+  /// are exactly the digest-validated `boot.json` payload sliced out of the
+  /// pinned measured archive, after the archive fingerprint is re-proved.
+  /// PCR 9 already binds those bytes' SHA-256 to the machine's measurement;
+  /// this admission parses their closed canonical form and proves that TBIB's
+  /// slot and command-option bits are the same facts rather than a second
+  /// loader-written opinion. Flag spellings are validated for canonical order
+  /// and form but are not interpreted here: signature policy already decided
+  /// which flags the image allows, and individual kernel-option meanings
+  /// remain train-specific consumers' policy.
+  ///
+  /// Admission is inert and exact-once. Parse or consistency failure consumes
+  /// nothing and writes no machine state. Boot-options consumers require the
+  /// resulting artifact before interpreting TBIB options, while the heap
+  /// ordering chain itself remains independent of train-specific option policy.
+  public mutating func admitBootConfiguration(
+  ) -> Result<KernelBootConfiguration, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard let inventory = kernelBootSetInventory else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard bootConfiguration == nil else { return .failure(.bootConfigurationAlreadyAdmitted) }
+    guard let archive = measuredBootSetBytes, let archiveBase = archive.baseAddress,
+      let admittedFingerprint = measuredBootSetFingerprint,
+      let currentFingerprint = bootMeasurementSHA256(archive),
+      compositionSameMemoryMapFingerprint(admittedFingerprint, currentFingerprint),
+      inventory.configuration.offset <= UInt64(archive.count),
+      inventory.configuration.size <= UInt64(archive.count) - inventory.configuration.offset,
+      inventory.configuration.size <= UInt64(Int.max)
+    else { return .failure(.measuredBootSetMutated) }
+
+    let member = UnsafeRawBufferPointer(
+      start: archiveBase.advanced(by: Int(inventory.configuration.offset)),
+      count: Int(inventory.configuration.size))
+    let configuration: KernelBootConfiguration
+    switch parseKernelBootConfiguration(member) {
+    case .failure(let failure): return .failure(.bootConfigurationParse(failure))
+    case .success(let parsed): configuration = parsed
+    }
+    guard configuration.slot == info.slot else {
+      return .failure(
+        .bootConfigurationSlotMismatch(configuration: configuration.slot, handoff: info.slot))
+    }
+    guard configuration.kernelOptions == info.options else {
+      return .failure(
+        .bootCommandOptionsMismatch(
+          configuration: configuration.kernelOptions, handoff: info.options))
+    }
+    bootConfiguration = configuration
+    return .success(configuration)
+  }
+
+  /// Whether the initial measurement of `process` has already been published
+  /// by this composition. Driver indexes use the inventory's installation
+  /// policy load order.
+  public func bootSetProcessMeasured(_ process: KernelBootSetProcessMember) -> Bool {
+    let bit: UInt32
+    switch process {
+    case .initProcess: bit = 1
+    case .deviceKitManager: bit = 2
+    case .bootDriver(let index):
+      guard index >= 0, index < 16 else { return false }
+      bit = UInt32(1) << UInt32(index + 2)
+    }
+    return measuredBootSetProcessMask & bit != 0
+  }
+
+  /// Prove that one process payload and its canonical path are still the
+  /// bytes inventory admission validated, returning the payload digest that
+  /// the measurement machine must prove. Both TPM and DICE composition use
+  /// this one continuity check so neither machine form can drift into a
+  /// different validation order or digest source.
+  @available(macOS 26, *)
+  @unsafe private func bootSetProcessContinuitySHA256(
+    _ process: KernelBootSetProcessMember,
+    inventory: borrowing KernelBootSetInventory,
+    member: borrowing KernelBootSetMember,
+    archiveBase: UnsafeRawPointer,
+    image: UnsafeRawBufferPointer
+  ) -> Result<BootSetProcessContinuity, EarlyBootCompositionFailure> {
+    guard let binding = inventory.measurementBinding(for: process) else {
+      return .failure(.bootSetProcessMemberAbsent)
+    }
+    let imageDigest = firmwareSHA256(image)
+    guard compositionSameMemoryMapFingerprint(imageDigest, binding.payloadSHA256) else {
+      return .failure(.bootSetProcessPayloadMutated(process))
+    }
+    var pathStorage = InlineArray<256, UInt8>(repeating: 0)
+    let pathLength = Int(member.pathLength)
+    for index in 0..<pathLength {
+      pathStorage[index] = archiveBase.load(
+        fromByteOffset: Int(member.pathOffset) + index, as: UInt8.self)
+    }
+    let pathMatches = withUnsafeBytes(of: &pathStorage) { storage in
+      let bytes = UnsafeRawBufferPointer(start: storage.baseAddress, count: pathLength)
+      guard let digest = bootMeasurementSHA256(bytes) else { return false }
+      return compositionSameMemoryMapFingerprint(digest, binding.pathSHA256)
+    }
+    guard pathMatches else { return .failure(.bootSetProcessPathMutated(process)) }
+    return .success(
+      BootSetProcessContinuity(
+        imageSHA256: imageDigest, pathBytes: pathStorage, pathLength: pathLength))
+  }
+
+  /// Prove that the secure element still carries exactly the public DICE
+  /// state this composition admitted or advanced, and compute the state that
+  /// one successful measurement must produce. The read is performed only
+  /// after correctable caller geometry, so machine-state refusal cannot be
+  /// mistaken for shape failure; no derivation is attempted here.
+  @available(macOS 26, *)
+  @unsafe private func preflightDiceMeasurement<R: SecureElementRegisters>(
+    pcr: UInt8, digest: borrowing InlineArray<32, UInt8>,
+    secureElement: inout SecureElementMailbox<R>
+  ) -> Result<DiceMeasurementAdvance, EarlyBootCompositionFailure> {
+    guard let expectedChain = diceMeasurementChain,
+      let expectedDerivations = diceMeasurementDerivations
+    else { return .failure(.diceMeasurementAuthorityAbsent) }
+    guard let current = secureElement.state() else {
+      return .failure(.diceSecureElementStateUnreadable)
+    }
+    guard !current.derivationLocked else { return .failure(.diceMeasurementDerivationLocked) }
+    guard current.derivations != .max else {
+      return .failure(.diceMeasurementDerivationCountExhausted)
+    }
+    guard current.derivations == expectedDerivations,
+      compositionSameMemoryMapFingerprint(current.chain, expectedChain)
+    else { return .failure(.diceMeasurementChainDiverged) }
+
+    let digestCopy = copy digest
+    var input = InlineArray<65, UInt8>(repeating: 0)
+    guard withUnsafeMutableBytes(of: &input, {
+      tarwinDiceKernelMeasurementInput(pcr: pcr, eventDigest: digestCopy, into: $0)
+    }), let nextChain = withUnsafeBytes(of: &input, {
+      tarwinDiceExtendedMeasurementChain(before: current.chain, input: $0)
+    }) else { return .failure(.diceMeasurementChainDiverged) }
+    return .success(
+      DiceMeasurementAdvance(chain: nextChain, derivations: current.derivations + 1))
+  }
+
+  /// Record the public DICE state proven by a successful runtime measurement.
+  @available(macOS 26, *)
+  private mutating func recordDiceMeasurementAdvance(_ advance: DiceMeasurementAdvance) {
+    diceMeasurementChain = advance.chain
+    diceMeasurementDerivations = advance.derivations
+  }
+
+  /// Measure one exact early-process member of the admitted boot-set inventory
+  /// into the machine's owned measurement continuation.
+  ///
+  /// This is the composition boundary at which PCR 10 measurement becomes
+  /// launch evidence. The image bytes are not caller-selected: the inventory's
+  /// digest-validated member extent is sliced out of the same immutable archive
+  /// pinning whose measurement was proved against the event log and live PCRs
+  /// and whose fingerprint heap establishment re-proved. The event label is
+  /// likewise the member's canonical path bytes inside that measured archive,
+  /// never a second identity string supplied beside the image. For a policy
+  /// driver this preserves installation-policy load order in evidence while
+  /// still naming the exact measured member path.
+  ///
+  /// The method requires heap establishment because an early process cannot
+  /// be admitted or entered before the kernel's dynamic composition exists.
+  /// Before the machine transaction it recomputes SHA-256 over exactly the
+  /// image payload and canonical path bytes and compares them with the fixed
+  /// continuity digests retained by inventory admission; the path bytes are
+  /// copied once into fixed storage while they are proved, and that copy is
+  /// the label the machine transaction publishes. Mutation of either
+  /// is exact pre-machine substitution evidence, never measurement evidence
+  /// for replacement bytes. Correctable continuation, image, label,
+  /// TPM-window and capacity geometry
+  /// is pre-flighted and returned without touching the TPM or log. Only after
+  /// that validation does the noncopyable continuation perform its machine
+  /// transaction; a failure there remains terminal measurement uncertainty and
+  /// stops the log. A successful initial measurement is exact-once in this
+  /// composition. It does not authorize, load or enter the process: executable
+  /// format, signatures, entitlements, dependencies and launch ownership remain
+  /// the loader and process compositions' own proofs.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureBootSetProcess<P: TpmPort>(
+    _ process: KernelBootSetProcessMember,
+    continuation: inout BootMeasurementLog, port: inout P
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else { return .failure(.bootSetProcessMeasurementBeforeHeapEstablished) }
+    guard diceMeasurementChain == nil else { return .failure(.tpmMeasurementOnDiceMachine) }
+    guard let inventory = kernelBootSetInventory else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard !bootSetProcessMeasured(process) else { return .failure(.bootSetProcessAlreadyMeasured) }
+    let member: KernelBootSetMember
+    let bit: UInt32
+    switch process {
+    case .initProcess:
+      member = inventory.initProcess
+      bit = 1
+    case .deviceKitManager:
+      member = inventory.deviceKitManager
+      bit = 2
+    case .bootDriver(let index):
+      guard index >= 0, index < inventory.driverCount, index < 16,
+        let driver = inventory.bootDriver(index)
+      else { return .failure(.bootSetProcessMemberAbsent) }
+      member = driver
+      bit = UInt32(1) << UInt32(index + 2)
+    }
+    guard let archive = measuredBootSetBytes, let archiveBase = archive.baseAddress,
+      member.validArchive, member.found,
+      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset,
+      member.size <= UInt64(Int.max),
+      member.pathOffset <= UInt64(archive.count),
+      member.pathLength <= UInt64(archive.count) - member.pathOffset,
+      member.pathLength >= 1, member.pathLength <= 256
+    else { return .failure(.bootSetProcessMemberAbsent) }
+
+    let image = UnsafeRawBufferPointer(
+      start: archiveBase.advanced(by: Int(member.offset)), count: Int(member.size))
+    let label = BootSetArchiveSlice(
+      bytes: archive, offset: member.pathOffset, length: member.pathLength)
+    if let rejection = continuation.earlyProcessMeasurementRejection(
+      image: image, label: label, portByteCount: port.byteCount())
+    {
+      return .failure(.bootSetProcessMeasurementGeometry(rejection))
+    }
+    var continuity: BootSetProcessContinuity
+    switch bootSetProcessContinuitySHA256(
+      process, inventory: inventory, member: member, archiveBase: archiveBase, image: image)
+    {
+    case .success(let evidence): continuity = evidence
+    case .failure(let failure): return .failure(failure)
+    }
+    let pathLength = continuity.pathLength
+    let imageDigest = continuity.imageSHA256
+    let measured = withUnsafeBytes(of: &continuity.pathBytes) { storage in
+      let machineLabel = CopiedMeasurementLabelBytes(
+        bytes: UnsafeRawBufferPointer(start: storage.baseAddress, count: pathLength))
+      return continuation.measureEarlyProcess(
+        image, imageSHA256: imageDigest, port: &port, byteSourceLabel: machineLabel)
+    }
+    guard measured else { return .failure(.bootSetProcessMeasurementFailed) }
+    measuredBootSetProcessMask |= bit
+    return .success(())
+  }
+
+  /// DICE form of `measureBootSetProcess`. The member extent and canonical
+  /// archive-path label are bound exactly as they are for a TPM machine;
+  /// the machine transaction is instead one domain-separated secure-element
+  /// derivation followed by the matching TCG event append. Geometry is
+  /// pre-flighted before the element is touched, while derivation uncertainty
+  /// or post-derivation proof failure remains terminal measurement evidence.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureBootSetProcess<R: SecureElementRegisters>(
+    _ process: KernelBootSetProcessMember,
+    continuation: inout BootMeasurementLog,
+    secureElement: inout SecureElementMailbox<R>
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else { return .failure(.bootSetProcessMeasurementBeforeHeapEstablished) }
+    guard let inventory = kernelBootSetInventory else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard !bootSetProcessMeasured(process) else { return .failure(.bootSetProcessAlreadyMeasured) }
+    let member: KernelBootSetMember
+    let bit: UInt32
+    switch process {
+    case .initProcess:
+      member = inventory.initProcess
+      bit = 1
+    case .deviceKitManager:
+      member = inventory.deviceKitManager
+      bit = 2
+    case .bootDriver(let index):
+      guard index >= 0, index < inventory.driverCount, index < 16,
+        let driver = inventory.bootDriver(index)
+      else { return .failure(.bootSetProcessMemberAbsent) }
+      member = driver
+      bit = UInt32(1) << UInt32(index + 2)
+    }
+    guard let archive = measuredBootSetBytes, let archiveBase = archive.baseAddress,
+      member.validArchive, member.found,
+      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset,
+      member.size <= UInt64(Int.max),
+      member.pathOffset <= UInt64(archive.count),
+      member.pathLength <= UInt64(archive.count) - member.pathOffset,
+      member.pathLength >= 1, member.pathLength <= 256
+    else { return .failure(.bootSetProcessMemberAbsent) }
+
+    let image = UnsafeRawBufferPointer(
+      start: archiveBase.advanced(by: Int(member.offset)), count: Int(member.size))
+    let label = BootSetArchiveSlice(
+      bytes: archive, offset: member.pathOffset, length: member.pathLength)
+    if let rejection = continuation.diceEarlyProcessMeasurementRejection(
+      image: image, label: label)
+    {
+      return .failure(.bootSetProcessMeasurementGeometry(rejection))
+    }
+    var continuity: BootSetProcessContinuity
+    switch bootSetProcessContinuitySHA256(
+      process, inventory: inventory, member: member, archiveBase: archiveBase, image: image)
+    {
+    case .success(let evidence): continuity = evidence
+    case .failure(let failure): return .failure(failure)
+    }
+    let pathLength = continuity.pathLength
+    let imageDigest = continuity.imageSHA256
+    let advance: DiceMeasurementAdvance
+    switch preflightDiceMeasurement(
+      pcr: 10, digest: imageDigest, secureElement: &secureElement)
+    {
+    case .failure(let failure): return .failure(failure)
+    case .success(let value): advance = value
+    }
+    let measured = withUnsafeBytes(of: &continuity.pathBytes) { storage in
+      let machineLabel = CopiedMeasurementLabelBytes(
+        bytes: UnsafeRawBufferPointer(start: storage.baseAddress, count: pathLength))
+      return continuation.measureEarlyProcess(
+        image, imageSHA256: imageDigest, secureElement: &secureElement, byteSourceLabel: machineLabel)
+    }
+    guard measured else { return .failure(.bootSetProcessMeasurementFailed) }
+    recordDiceMeasurementAdvance(advance)
+    measuredBootSetProcessMask |= bit
+    return .success(())
+  }
+
+  /// Measure the initial system image root named by the admitted boot-set
+  /// inventory into PCR 11 before that image is mounted.
+  ///
+  /// The expected root is not caller-selected input: it is the nonzero
+  /// thirty-two-byte payload of `system.trfs.root` fixed by the complete
+  /// digest-validated inventory of the immutable measured boot set. The
+  /// caller still owes the independent snapshot proof that `observed` is the
+  /// root of the bytes it is about to mount and that those bytes remain
+  /// pinned through mount; this composition binds that observed evidence to
+  /// the boot set's expectation and to the canonical `Tarwin system
+  /// snapshot` event identity.
+  ///
+  /// The method requires heap establishment because the initial system image
+  /// cannot be mounted before dynamic kernel composition and boot-device
+  /// drivers exist. Root mismatch, continuation capacity, digest-bank shape
+  /// and TPM-window geometry are pre-flighted without touching the TPM or
+  /// log. Only after that validation does the continuation perform its
+  /// machine transaction; failure there is terminal measurement uncertainty
+  /// and stops the log. A successful initial early-boot measurement is
+  /// exact-once. It is mount measurement evidence only, not TRFS root
+  /// authentication, snapshot pinning or mount authority.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureBootSetSystemSnapshotRoot<P: TpmPort>(
+    observed: borrowing InlineArray<32, UInt8>,
+    continuation: inout BootMeasurementLog, port: inout P
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else {
+      return .failure(.bootSetSystemRootMeasurementBeforeHeapEstablished)
+    }
+    guard diceMeasurementChain == nil else { return .failure(.tpmMeasurementOnDiceMachine) }
+    guard let inventory = kernelBootSetInventory else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard !bootSetSystemRootMeasured else { return .failure(.bootSetSystemRootAlreadyMeasured) }
+    let expected = inventory.systemImageRootHash
+    var difference: UInt8 = 0
+    var firstDifference = 0
+    var differenceSeen = false
+    for index in 0..<32 {
+      let byteDifference = expected[index] ^ observed[index]
+      difference |= byteDifference
+      if byteDifference != 0, !differenceSeen {
+        firstDifference = index
+        differenceSeen = true
+      }
+    }
+    guard difference == 0 else {
+      return .failure(.bootSetSystemRootMismatch(firstDifference: firstDifference))
+    }
+
+    let label = tarwinSystemSnapshotMeasurementLabel
+    if let rejection = continuation.systemRootMeasurementRejection(
+      labelByteCount: UInt64(label.utf8CodeUnitCount), portByteCount: port.byteCount())
+    {
+      return .failure(.bootSetSystemRootMeasurementGeometry(rejection))
+    }
+    guard continuation.measureSystemSnapshotRoot(
+      expected: expected, observed: observed, port: &port, label: label)
+    else { return .failure(.bootSetSystemRootMeasurementFailed) }
+    bootSetSystemRootMeasured = true
+    return .success(())
+  }
+
+  /// DICE form of `measureBootSetSystemSnapshotRoot`. The expected root is
+  /// still only the digest-validated inventory's `system.trfs.root` payload
+  /// and the event keeps the canonical PCR 11 label. The machine commit is
+  /// one domain-separated secure-element derivation followed by the matching
+  /// TCG event append and exact public-chain readback.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureBootSetSystemSnapshotRoot<R: SecureElementRegisters>(
+    observed: borrowing InlineArray<32, UInt8>,
+    continuation: inout BootMeasurementLog,
+    secureElement: inout SecureElementMailbox<R>
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else {
+      return .failure(.bootSetSystemRootMeasurementBeforeHeapEstablished)
+    }
+    guard let inventory = kernelBootSetInventory else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard !bootSetSystemRootMeasured else { return .failure(.bootSetSystemRootAlreadyMeasured) }
+    let expected = inventory.systemImageRootHash
+    var difference: UInt8 = 0
+    var firstDifference = 0
+    var differenceSeen = false
+    for index in 0..<32 {
+      let byteDifference = expected[index] ^ observed[index]
+      difference |= byteDifference
+      if byteDifference != 0, !differenceSeen {
+        firstDifference = index
+        differenceSeen = true
+      }
+    }
+    guard difference == 0 else {
+      return .failure(.bootSetSystemRootMismatch(firstDifference: firstDifference))
+    }
+
+    let label = tarwinSystemSnapshotMeasurementLabel
+    if let rejection = continuation.diceSystemRootMeasurementRejection(
+      labelByteCount: UInt64(label.utf8CodeUnitCount))
+    {
+      return .failure(.bootSetSystemRootMeasurementGeometry(rejection))
+    }
+    let advance: DiceMeasurementAdvance
+    switch preflightDiceMeasurement(pcr: 11, digest: observed, secureElement: &secureElement) {
+    case .failure(let failure): return .failure(failure)
+    case .success(let value): advance = value
+    }
+    guard continuation.measureSystemSnapshotRoot(
+      expected: expected, observed: observed, secureElement: &secureElement, label: label)
+    else { return .failure(.bootSetSystemRootMeasurementFailed) }
+    recordDiceMeasurementAdvance(advance)
+    bootSetSystemRootMeasured = true
+    return .success(())
+  }
+
+  /// Measure one verified replacement boot set into PCR 12 as the commit
+  /// edge of this machine's soft reboot.
+  ///
+  /// The archive bytes are the exact pinned copy the update composition has
+  /// already loaded into reserved memory and authenticated as Tarwin §29.3
+  /// step 2 requires, including the embedded kernel-image proof. This method
+  /// deliberately does not re-perform signature, target, rollback or loader
+  /// validation: measurement is evidence about bytes, not authority to enter
+  /// them. Its composition role is narrower and exact. The caller cannot
+  /// choose a parallel event identity; the event uses the canonical
+  /// `Tarwin soft reboot boot set` label shared with the measurement
+  /// verifier. Archive shape, overlap, digest-bank form, TPM-window size and
+  /// continuation capacity are pre-flighted before any machine transaction,
+  /// so correctable caller geometry neither stops nor consumes the log.
+  ///
+  /// A successful measurement is exact-once for this boot composition. It is
+  /// the point after which the soft-reboot path must either enter the measured
+  /// kernel or lose the machine; measuring a second candidate would make PCR
+  /// 12 describe software that never ran. A TPM or live-register failure after
+  /// validation remains terminal measurement uncertainty in the continuation,
+  /// exactly as it does for process and system-root measurements.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureSoftRebootBootSet<P: TpmPort>(
+    archive: UnsafeRawBufferPointer,
+    continuation: inout BootMeasurementLog, port: inout P
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else {
+      return .failure(.softRebootMeasurementBeforeHeapEstablished)
+    }
+    guard diceMeasurementChain == nil else { return .failure(.tpmMeasurementOnDiceMachine) }
+    guard !softRebootBootSetMeasured else {
+      return .failure(.softRebootBootSetAlreadyMeasured)
+    }
+    let label = tarwinSoftRebootBootSetMeasurementLabel
+    if let rejection = continuation.softRebootMeasurementRejection(
+      archive: archive, labelByteCount: UInt64(label.utf8CodeUnitCount),
+      portByteCount: port.byteCount())
+    {
+      return .failure(.softRebootMeasurementGeometry(rejection))
+    }
+    guard continuation.measureSoftRebootBootSet(archive: archive, port: &port, label: label)
+    else { return .failure(.softRebootMeasurementFailed) }
+    softRebootBootSetMeasured = true
+    return .success(())
+  }
+
+  /// DICE form of `measureSoftRebootBootSet`. The pinned archive bytes and
+  /// canonical PCR 12 event identity are unchanged; the machine commit is one
+  /// domain-separated secure-element derivation before the matching TCG event
+  /// append. Exact-once composition evidence still prevents a second candidate
+  /// from being represented as the soft reboot this machine committed to.
+  @available(macOS 26, *)
+  @unsafe public mutating func measureSoftRebootBootSet<R: SecureElementRegisters>(
+    archive: UnsafeRawBufferPointer,
+    continuation: inout BootMeasurementLog,
+    secureElement: inout SecureElementMailbox<R>
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard heapEstablished else {
+      return .failure(.softRebootMeasurementBeforeHeapEstablished)
+    }
+    guard !softRebootBootSetMeasured else {
+      return .failure(.softRebootBootSetAlreadyMeasured)
+    }
+    let label = tarwinSoftRebootBootSetMeasurementLabel
+    if let rejection = continuation.diceSoftRebootMeasurementRejection(
+      archive: archive, labelByteCount: UInt64(label.utf8CodeUnitCount))
+    {
+      return .failure(.softRebootMeasurementGeometry(rejection))
+    }
+    let digest = firmwareSHA256(archive)
+    let advance: DiceMeasurementAdvance
+    switch preflightDiceMeasurement(pcr: 12, digest: digest, secureElement: &secureElement) {
+    case .failure(let failure): return .failure(failure)
+    case .success(let value): advance = value
+    }
+    guard continuation.measureSoftRebootBootSet(
+      archive: archive, archiveSHA256: digest, secureElement: &secureElement, label: label)
+    else { return .failure(.softRebootMeasurementFailed) }
+    recordDiceMeasurementAdvance(advance)
+    softRebootBootSetMeasured = true
+    return .success(())
   }
 
   /// Issue the machine's one writable continuation of the verified measured
@@ -1878,9 +3038,11 @@ public struct EarlyBootComposition {
   /// the whole log for every early process, system snapshot or soft reboot.
   ///
   /// Continuation memory is write evidence before it is measurement evidence,
-  /// so every overlap refusal is made before the first copy byte. A refusal
-  /// consumes nothing and leaves the admission available to corrected memory;
-  /// only a successful copy and replay consumes the machine's one artifact.
+  /// so every overlap refusal is made before the first copy byte. The proof
+  /// covers immutable handoff evidence and the mutable startup, capability
+  /// and published-processor artifacts that already exist; a refusal consumes
+  /// nothing and leaves the admission available to corrected memory. Only a
+  /// successful copy and replay consumes the machine's one artifact.
   @unsafe public mutating func admitMeasuredBootLogContinuation(
     into continuation: UnsafeMutableRawBufferPointer
   ) -> Result<BootMeasurementLog, EarlyBootCompositionFailure> {
@@ -1939,6 +3101,9 @@ public struct EarlyBootComposition {
       continuationMemory.overlaps(capabilityMemory)
     {
       return .failure(.measuredBootLogContinuationOverlapsCapabilityState)
+    }
+    if let processorPublicationMemory, continuationMemory.overlaps(processorPublicationMemory) {
+      return .failure(.measuredBootLogContinuationOverlapsProcessorPublication)
     }
 
     for index in 0..<source.count { continuation[index] = source[index] }
@@ -2162,6 +3327,19 @@ public struct EarlyBootComposition {
     if let measurementContinuationMemory, scratchMemory.overlaps(measurementContinuationMemory) {
       return .processorInventoryScratchOverlapsMeasurementContinuation
     }
+    if let startupMemory = admittedStartupControllerIdentity?.stateMemory,
+      scratchMemory.overlaps(startupMemory)
+    {
+      return .processorInventoryScratchOverlapsStartupState
+    }
+    if let capabilityMemory = admittedCapabilityReductionIdentity?.stateMemory,
+      scratchMemory.overlaps(capabilityMemory)
+    {
+      return .processorInventoryScratchOverlapsCapabilityState
+    }
+    if let processorPublicationMemory, scratchMemory.overlaps(processorPublicationMemory) {
+      return .processorInventoryScratchOverlapsProcessorPublication
+    }
     return nil
   }
 
@@ -2209,6 +3387,16 @@ public struct EarlyBootComposition {
     if let measurementContinuationMemory, publicationMemory.overlaps(measurementContinuationMemory) {
       return .processorPublicationScratchOverlapsMeasurementContinuation
     }
+    if let startupMemory = admittedStartupControllerIdentity?.stateMemory,
+      publicationMemory.overlaps(startupMemory)
+    {
+      return .processorPublicationScratchOverlapsStartupState
+    }
+    if let capabilityMemory = admittedCapabilityReductionIdentity?.stateMemory,
+      publicationMemory.overlaps(capabilityMemory)
+    {
+      return .processorPublicationScratchOverlapsCapabilityState
+    }
     return nil
   }
 
@@ -2216,10 +3404,15 @@ public struct EarlyBootComposition {
   /// controller's all-or-nothing publication. On x64 the controller is first
   /// compared against the composition's admitted ACPI inventory: publication
   /// writes nothing for an absent, unadmitted or substituted inventory. The
-  /// output is then bound against the immutable handoff and composition
-  /// artifact memory before the controller's own pre-write validation, so a
-  /// publication scratch that would destroy the evidence being published is
-  /// exact refusal evidence rather than a partially overwritten boot. A
+  /// output is then bound against the immutable handoff, mutable startup and
+  /// capability evidence, and every other composition artifact before the
+  /// controller's own pre-write validation, so a publication scratch that
+  /// would destroy the evidence being published is exact refusal evidence
+  /// rather than a partially overwritten boot. A successful write records
+  /// exactly the written population extent as immutable machine evidence;
+  /// spare output capacity after it remains caller memory. Later inventory,
+  /// capability and measurement-copy transitions must prove themselves
+  /// disjoint from that population before their first write. A
   /// population with secondary processors must have been started through
   /// the composition's own drive, and the controller presented here must
   /// carry the same inventory memory, startup-state memory and internal
@@ -2293,6 +3486,9 @@ public struct EarlyBootComposition {
         return .failure(.ordering(.processorPopulationAlreadyPublished))
       }
       publishedProcessorCount = count
+      processorPublicationMemory = compositionElementExtent(
+        UnsafeRawPointer(publication.baseAddress), count: count,
+        stride: MemoryLayout<PublishedCPU>.stride)
       publishedProcessorFamily = controller.family
       publishedBootHardwareID = controller.bootHardwareID
       return .success(count)
@@ -2396,6 +3592,17 @@ public struct EarlyBootComposition {
     guard usableMemoryBytes != nil else {
       return .failure(.ordering(.memoryInventoryNotEstablished))
     }
+    // State bytes are write evidence before they are a controller. Prove the
+    // whole scratch disjoint from immutable and admitted boot evidence before
+    // any inventory, hold or identity comparison can become the reported
+    // failure: after corruption those comparisons would describe only the
+    // downstream symptom. The proof itself writes nothing, so a refusal
+    // leaves admission available to corrected scratch.
+    guard let stateMemory = compositionElementExtent(
+      UnsafeRawPointer(states.baseAddress), count: states.count,
+      stride: MemoryLayout<UInt8>.stride)
+    else { return .failure(.startupControllerAdmission(.invalidStateMemory)) }
+    if let refusal = startupStateOverlapFailure(memory: stateMemory) { return .failure(refusal) }
     let inventory: CompositionProcessorInventory
     switch admittedProcessorInventory(for: family) {
     case .failure(let failure): return .failure(failure)
@@ -2431,10 +3638,6 @@ public struct EarlyBootComposition {
         .secondaryProcessorHoldBootMismatch(
           holdBootHardwareID: hold.bootHardwareID, startupBootHardwareID: bootHardwareID))
     }
-    guard let stateMemory = compositionElementExtent(
-      UnsafeRawPointer(states.baseAddress), count: states.count,
-      stride: MemoryLayout<UInt8>.stride)
-    else { return .failure(.startupControllerAdmission(.invalidStateMemory)) }
     let inventoryMemory = compositionElementExtent(
       UnsafeRawPointer(processors.baseAddress), count: processors.count,
       stride: MemoryLayout<FirmwareProcessor>.stride)
@@ -2450,8 +3653,6 @@ public struct EarlyBootComposition {
     {
       return .failure(.startupControllerAlreadyAdmitted)
     }
-    if let refusal = startupStateOverlapFailure(memory: stateMemory) { return .failure(refusal) }
-
     switch CPUStartupController.admit(
       family: family, transport: transport, processors: processors,
       states: states, bootHardwareID: bootHardwareID)
@@ -2473,8 +3674,9 @@ public struct EarlyBootComposition {
   /// write-nothing scratch ownership rule. Direct reduction construction
   /// zeroes caller state before the composition can know whether those bytes
   /// are the immutable handoff, memory map, inventory evidence, measured-boot
-  /// evidence or startup state. This admission performs the overlap proof
-  /// first and only then invokes the reduction's own validating constructor.
+  /// evidence, startup state or published processor population. This
+  /// admission performs the overlap proof first and only then invokes the
+  /// reduction's own validating constructor.
   /// It is exact-once for a distinct backing artifact because machine
   /// security has one machine-wide answer. Re-admitting the same state memory
   /// and population before machine-security activation is idempotent because
@@ -2710,6 +3912,9 @@ public struct EarlyBootComposition {
       stateMemory.overlaps(startupMemory)
     {
       return .capabilityStateOverlapsStartupState
+    }
+    if let processorPublicationMemory, stateMemory.overlaps(processorPublicationMemory) {
+      return .capabilityStateOverlapsProcessorPublication
     }
     return nil
   }
@@ -3137,6 +4342,12 @@ public struct EarlyBootComposition {
     guard measuredBootEvidence != nil else { return .failure(.measuredBootNotAdmitted) }
     guard let kernelImageExtent else { return .failure(.kernelImageExtentNotAdmitted) }
     if let refusal = ordering.heapOrderingFailure { return .failure(.ordering(refusal)) }
+    guard kernelBootSetInventory != nil else { return .failure(.bootSetInventoryNotAdmitted) }
+    guard let bootSetBytes = measuredBootSetBytes,
+      let bootSetFingerprint = measuredBootSetFingerprint,
+      let currentBootSetFingerprint = bootMeasurementSHA256(bootSetBytes),
+      compositionSameMemoryMapFingerprint(bootSetFingerprint, currentBootSetFingerprint)
+    else { return .failure(.measuredBootSetMutated) }
     // Only after every ordering refusal has been ruled out does the terminal
     // transition require the independent handoff-instant artifact. Keeping
     // this check here preserves the more exact phase-ordering evidence of an

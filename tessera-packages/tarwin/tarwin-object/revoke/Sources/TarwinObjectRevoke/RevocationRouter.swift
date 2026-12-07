@@ -74,12 +74,18 @@ public enum ObjectRevocationCloseRoute: Equatable, Sendable {
 /// `merged` means an admission through the replacement won the object-lock
 /// race before migration and already created the destination route; merging is
 /// exact because both names are generations of one replacement capability.
+/// On success `operations` is exactly the population moved out of the old
+/// generation's route, while `activeOperations` is the destination route's
+/// post-merge total. Keeping those counts distinct lets the object-owned
+/// migration edge compare route accounting with its survivor count exactly;
+/// comparing only the aggregate total would falsely report corruption whenever
+/// a replacement-name admission had already merged into the destination.
 public enum ObjectRevocationReplacementRoute: Equatable, Sendable {
   case invalid
   case missing
   case objectMismatch
   case inconsistent
-  case migrated(activeOperations: UInt64, merged: Bool)
+  case migrated(operations: UInt64, activeOperations: UInt64, merged: Bool)
 }
 
 /// Fixed, exact-handle routing from handle-table edges to the one object that
@@ -161,13 +167,18 @@ public struct ObjectRevocationRouter: ~Copyable {
   }
 
   /// Deterministic shard selection for a composition that runs one externally
-  /// locked router per shard. The result is in `0..<shardCount` for a positive
-  /// count; zero is returned for invalid zero storage rather than trapping in
-  /// the kernel.
+  /// locked router per shard. Sharding uses the process and the immutable
+  /// handle-table index but deliberately excludes the generation: replacement
+  /// is one logical capability whose surviving operations migrate atomically
+  /// from old to new generation, so both generations must remain in the same
+  /// shard critical section. Generation still participates in exact bucket
+  /// lookup inside the shard; excluding it here cannot conflate generations.
+  /// The result is in `0..<shardCount` for a positive count; zero is returned
+  /// for invalid zero storage rather than trapping in the kernel.
   @_semantics("tarwin.context.any")
   public static func shardIndex(owner: UInt64, handle: UInt64, shardCount: Int) -> Int {
     guard shardCount > 0 else { return 0 }
-    return Int(mix(owner, handle) % UInt64(shardCount))
+    return Int(mix(owner, handle & HandleLayout.indexMask) % UInt64(shardCount))
   }
 
   @_semantics("tarwin.context.any")
@@ -309,8 +320,11 @@ public struct ObjectRevocationRouter: ~Copyable {
   /// already have created its destination route. Both names are generations
   /// of the same logical capability and, inside one object, necessarily name
   /// the same object; in that race the routes merge rather than failing or
-  /// losing either population. A destination route for another object is
-  /// composition corruption and nothing is mutated.
+  /// losing either population. A successful result reports the moved source
+  /// population separately from the destination's post-merge total, because
+  /// only the former is expected to equal the object registry's survivor
+  /// migration count. A destination route for another object is composition
+  /// corruption and nothing is mutated.
   @_semantics("tarwin.context.any")
   public func replace(
     owner: UInt64, handle: UInt64, replacement: UInt64, objectKoid: UInt64
@@ -335,12 +349,14 @@ public struct ObjectRevocationRouter: ~Copyable {
       routes[source] = ObjectRevocationRoute()
       routes[source].next = state.pointee.freeHead
       state.pointee.freeHead = source
-      return .migrated(activeOperations: routes[destination].operations, merged: true)
+      return .migrated(
+        operations: moved, activeOperations: routes[destination].operations,
+        merged: true)
     }
     unlinkFromBucket(source)
     routes[source].handle = replacement
     insertIntoBucket(source)
-    return .migrated(activeOperations: moved, merged: false)
+    return .migrated(operations: moved, activeOperations: moved, merged: false)
   }
 
   /// Withdraw routing for a close while the affected object's operation lock

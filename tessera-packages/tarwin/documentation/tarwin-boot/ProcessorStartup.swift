@@ -20,13 +20,31 @@ enum ProcessorStartupDocumentation {
     from the immutable handoff, memory map, memory inventory, processor
     inventory artifacts and measured-boot evidence. Only then may admission
     zero the state. This is the write-nothing ownership rule applied before
-    initialization, not merely a post-hoc overlap diagnosis. Admission is
+    initialization, not merely a post-hoc overlap diagnosis. The overlap proof
+    also outranks inventory, processor-hold and identity comparisons: once the
+    proposed state memory is corruption evidence, those comparisons cannot be
+    allowed to describe the machine as though initialization had not been the
+    cause. Admission is
     exact-once for a distinct backing artifact; re-admitting the same backing
     mutable-state memory and shape before its machine transition is idempotent
     because it is the same artifact. Startup drives, processor publication and machine-
     security activation require these mediated artifacts. A directly
     constructed controller or reduction can be useful evidence about its own
     buffers, but it is never composition authority for reaching the machine.
+
+    Processor publication is the completion edge of that ownership lattice.
+    The exact entries the controller writes become immutable machine evidence
+    even though their backing storage remains caller-pinned; spare capacity
+    after the written population is not part of the artifact. Composition
+    records the written extent at the successful all-or-nothing transition
+    and thereafter refuses inventory parsing, capability-state admission and
+    measured-log continuation copies whose scratch would overwrite it. The
+    reverse direction is protected too: publication refuses output that
+    overlaps already-admitted startup or capability state before writing any
+    entry, and capability admission refuses state overlapping a population
+    already published. These are pre-write evidence failures, so the bytes they
+    protect remain available for diagnosing which artifact the caller tried
+    to destroy.
     """#)
 
     DocText("Capability reduction").docHeading(1).tocID("capabilities")

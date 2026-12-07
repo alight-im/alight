@@ -232,6 +232,25 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertEqual(try volume.read(file, offset: 0, count: 320), Array("start+end".utf8))
   }
 
+  /// A short answer to the one O_APPEND write is not a clean partial result:
+  /// the server already mutated the live end, and a second append transaction
+  /// could interleave another writer. The volume fails closed rather than
+  /// presenting either unchanged media or a composed append.
+  func testLinuxShortAppendAnswerIsTerminalMutationDamage() throws {
+    let (volume, transport) = try volume(maximumMessageBytes: 128, linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("log".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("start".utf8)), 5)
+    transport.shortAppendWrite = true
+
+    XCTAssertThrowsError(try volume.write(file, offset: .max, bytes: Array("+end".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .io)
+    }
+    XCTAssertTrue(volume.broken)
+    XCTAssertThrowsError(try volume.read(file, offset: 0, count: 32)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .io)
+    }
+  }
+
   /// Exercises the negotiated 9P2000.L dialect end to end through wire-level
   /// frames: getattr supplies size/type, readdir supplies enumeration,
   /// lcreate/lopen write data, setattr resizes, renameat crosses directories,

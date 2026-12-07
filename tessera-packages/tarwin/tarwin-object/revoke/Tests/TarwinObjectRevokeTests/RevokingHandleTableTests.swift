@@ -16,6 +16,36 @@ private func installedName(_ result: HandleMutation) -> UInt64? {
   return nil
 }
 
+private struct CountingLifecycle: ObjectRevocationLifecycle {
+  var retirements = 0
+  var closes = 0
+  var downgrades = 0
+  var transfers = 0
+  var lastHandles = 0
+
+  mutating func retireObject(_ header: UnsafePointer<ObjectHeader>) {
+    retirements += 1
+  }
+
+  mutating func handleClosed(process: UInt64, name: UInt64, processExit: Bool) {
+    closes += 1
+  }
+
+  mutating func handleDowngraded(
+    process: UInt64, name: UInt64, replacement: UInt64, revokedRights: UInt64
+  ) {
+    downgrades += 1
+  }
+
+  mutating func handleTransferred(process: UInt64, name: UInt64) {
+    transfers += 1
+  }
+
+  mutating func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    lastHandles += 1
+  }
+}
+
 private final class RecordingLifecycle: ObjectRevocationLifecycle {
   enum Event: Equatable {
     case retired
@@ -94,6 +124,12 @@ final class RevokingHandleTableTests: XCTestCase {
     XCTAssertEqual(object.pointee.release(), .stillLive)
     guard installedName(table.duplicate(original, rights: TarwinRights.same)) != nil
     else { return XCTFail("duplicate") }
+    XCTAssertTrue(lifecycle.events.isEmpty)
+    if case .accessDenied = table.replace(
+      original, rights: full | TarwinRights.transfer, lifecycle: &lifecycle)
+    {} else {
+      XCTFail("amplifying replacement was accepted")
+    }
     XCTAssertTrue(lifecycle.events.isEmpty)
 
     guard let replacement = installedName(table.replace(
@@ -357,5 +393,61 @@ final class RevokingHandleTableTests: XCTestCase {
       lifecycle.events.filter { if case .retired = $0 { return true }; return false }.count, 1)
     XCTAssertEqual(
       lifecycle.events.filter { if case .lastHandle = $0 { return true }; return false }.count, 1)
+  }
+
+  /// Batch close revocation is exact per valid handle even with a nearly full
+  /// process table. The lifecycle edge is counted rather than recorded here so
+  /// the repeated measurement itself performs no unbounded test allocation;
+  /// behaviour is still checked on every close batch.
+  func testCloseManyRevocationBenchmarkAtScale() {
+    let capacity = 4096
+    let batchCount = 64
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = RevokingHandleTable(storage: storage, salt: 0x64, process: 100)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = CountingLifecycle()
+    var drained = false
+    defer {
+      if !drained { table.drain(lifecycle: &lifecycle) }
+      storage.deinitialize()
+      storage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    var names: [UInt64] = []
+    names.reserveCapacity(capacity)
+    for index in 0..<capacity {
+      guard let name = installedName(table.install(object, rights: TarwinRights.defaultCreated))
+      else { return XCTFail("closeMany revocation benchmark table filled early at \(index)") }
+      names.append(name)
+    }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+    var batch = Array(names.prefix(batchCount))
+
+    measureKernelOperations {
+      for _ in 0..<128 {
+        let closesBefore = lifecycle.closes
+        XCTAssertTrue(batch.withUnsafeBufferPointer { closing in
+          table.closeMany(closing, lifecycle: &lifecycle)
+        })
+        XCTAssertEqual(lifecycle.closes - closesBefore, batchCount)
+        XCTAssertEqual(table.freeCount, batchCount)
+        for index in 0..<batchCount {
+          guard let name = installedName(table.install(object, rights: TarwinRights.defaultCreated))
+          else { return XCTFail("closeMany revocation benchmark repopulation failed") }
+          names[index] = name
+          batch[index] = name
+        }
+      }
+    }
+    XCTAssertEqual(lifecycle.retirements, 0)
+    XCTAssertEqual(lifecycle.lastHandles, 0)
+
+    table.drain(lifecycle: &lifecycle)
+    drained = true
+    XCTAssertEqual(lifecycle.retirements, 1)
+    XCTAssertEqual(lifecycle.lastHandles, 1)
   }
 }

@@ -237,10 +237,14 @@ public struct KernelCondition: ~Copyable {
   ///
   /// `deadline` bounds the condition wait. `reacquireDeadline` independently
   /// bounds the later mutex acquisition; making it infinite does not make
-  /// the condition wait infinite. A timeout or cancellation that loses the
-  /// queue race is a signal, because the wake edge had already removed the
-  /// ticket. A mutex acquisition timeout or cancellation that loses the
-  /// handoff race is ownership for the same reason.
+  /// the condition wait infinite. `pause` is the caller's non-sleeping
+  /// architectural relaxation hint for that reacquisition's adaptive mutex
+  /// spin. It is not used for the initial condition queue admission or the
+  /// scheduler park, and a satisfied fast-path reacquisition never invokes it.
+  /// A timeout or cancellation that loses the queue race is a signal, because
+  /// the wake edge had already removed the ticket. A mutex acquisition timeout
+  /// or cancellation that loses the handoff race is ownership for the same
+  /// reason.
   @_semantics("tarwin.context.any")
   public borrowing func waitBlocking<M: ConditionBlockingMachine>(
     mutex: borrowing KernelMutex,
@@ -248,6 +252,7 @@ public struct KernelCondition: ~Copyable {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M
@@ -271,15 +276,16 @@ public struct KernelCondition: ~Copyable {
     let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
     let acquisition = mutex.lockBlocking(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, deadline: reacquireDeadline,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
       machine: &machine)
     return reacquireEnd(outcome, acquisition)
   }
 
   /// Interrupt-safe form of `waitBlocking`. Queue admission, cancellation,
   /// mutex state-gate operations and release are individually masked; the
-  /// actual scheduler park and any mutex adaptive spin remain outside the
-  /// architecture mask because they are thread-context operations.
+  /// actual scheduler park and any mutex adaptive spin, including every
+  /// `pause` invocation, remain outside the architecture mask because they are
+  /// thread-context operations.
   @_semantics("tarwin.context.any")
   public borrowing func waitBlockingInterrupts<M: ConditionBlockingMachine>(
     mutex: borrowing KernelMutex,
@@ -287,6 +293,7 @@ public struct KernelCondition: ~Copyable {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -315,8 +322,179 @@ public struct KernelCondition: ~Copyable {
       mask: mask, restore: restore)
     let acquisition = mutex.lockBlockingInterrupts(
       thread: thread, context: context, precedence: precedence,
-      ownerRunning: ownerRunning, deadline: reacquireDeadline,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
       machine: &machine, mask: mask, restore: restore)
+    return reacquireEnd(outcome, acquisition)
+  }
+
+  /// Paravirtual form of `waitBlocking` for reacquisition. Condition admission
+  /// and parking have no virtual-CPU spin phase; `paravirtualOwner` is sampled
+  /// only when the signalled or finished waiter must reacquire the associated
+  /// mutex. Negative evidence keeps the architectural bounded spin and its
+  /// `pause` hint, while positive preemption evidence ends useless spinning
+  /// before queueing exactly as direct mutex acquisition does.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingParavirtual<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe
+  ) -> ConditionWaitEnd {
+    let prepared = prepareForWait(mutex: mutex, thread: thread, context: context)
+    guard case .queued(let ticket) = prepared else {
+      return prepared == .full ? .full : .invalid
+    }
+
+    switch mutex.unlockBlocking(thread: thread, machine: &machine) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      _ = queue.cancel(ticket)
+      return .invalid
+    }
+
+    let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
+    let acquisition = mutex.lockBlockingParavirtual(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner)
+    return reacquireEnd(outcome, acquisition)
+  }
+
+  /// Interrupt-safe form of `waitBlockingParavirtual`. Owner-evidence reads,
+  /// relaxation hints and any scheduler park remain outside every mask; only
+  /// primitive state edges use the caller's token pair.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingParavirtualInterrupts<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe
+  ) -> ConditionWaitEnd {
+    let prepared = prepareForWaitInterrupts(
+      mutex: mutex, thread: thread, context: context,
+      mask: mask, restore: restore)
+    guard case .queued(let ticket) = prepared else {
+      return prepared == .full ? .full : .invalid
+    }
+
+    switch mutex.unlockBlockingInterrupts(
+      thread: thread, machine: &machine, mask: mask, restore: restore) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      _ = queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      return .invalid
+    }
+
+    let outcome = waitOutcomeInterrupts(
+      ticket,
+      parkEnd: machine.parkWait(ticket, deadline: deadline),
+      mask: mask, restore: restore)
+    let acquisition = mutex.lockBlockingParavirtualInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner)
+    return reacquireEnd(outcome, acquisition)
+  }
+
+  /// Directed-yield paravirtual form of `waitBlocking`. At most one bounded
+  /// hypercall can be issued while reacquiring the mutex; the condition wait
+  /// itself remains an exact scheduler park rather than a yield loop.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingParavirtualYield<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield
+  ) -> ConditionWaitEnd {
+    let prepared = prepareForWait(mutex: mutex, thread: thread, context: context)
+    guard case .queued(let ticket) = prepared else {
+      return prepared == .full ? .full : .invalid
+    }
+
+    switch mutex.unlockBlocking(thread: thread, machine: &machine) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      _ = queue.cancel(ticket)
+      return .invalid
+    }
+
+    let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
+    let acquisition = mutex.lockBlockingParavirtualYield(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: yieldToOwner)
+    return reacquireEnd(outcome, acquisition)
+  }
+
+  /// Interrupt-safe form of `waitBlockingParavirtualYield`. Directed yield and
+  /// relaxation remain before the reacquisition gate mask, never inside it.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingParavirtualYieldInterrupts<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield
+  ) -> ConditionWaitEnd {
+    let prepared = prepareForWaitInterrupts(
+      mutex: mutex, thread: thread, context: context,
+      mask: mask, restore: restore)
+    guard case .queued(let ticket) = prepared else {
+      return prepared == .full ? .full : .invalid
+    }
+
+    switch mutex.unlockBlockingInterrupts(
+      thread: thread, machine: &machine, mask: mask, restore: restore) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      _ = queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      return .invalid
+    }
+
+    let outcome = waitOutcomeInterrupts(
+      ticket,
+      parkEnd: machine.parkWait(ticket, deadline: deadline),
+      mask: mask, restore: restore)
+    let acquisition = mutex.lockBlockingParavirtualYieldInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner, yieldToOwner: yieldToOwner)
     return reacquireEnd(outcome, acquisition)
   }
 
@@ -337,6 +515,7 @@ public struct KernelCondition: ~Copyable {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -354,6 +533,7 @@ public struct KernelCondition: ~Copyable {
         context: context,
         precedence: precedence,
         ownerRunning: ownerRunning,
+        pause: pause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine)
@@ -372,6 +552,7 @@ public struct KernelCondition: ~Copyable {
     context: UInt64,
     precedence: UInt32,
     ownerRunning: Bool,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -390,11 +571,173 @@ public struct KernelCondition: ~Copyable {
         context: context,
         precedence: precedence,
         ownerRunning: ownerRunning,
+        pause: pause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
         mask: mask,
         restore: restore)
+      guard case .complete(.signalled) = step else { return step }
+      if predicate() { return .complete(.signalled) }
+    }
+  }
+
+  /// Predicate-wait form of `waitBlockingParavirtual`. Every false sample is
+  /// protected by the reacquired mutex, and every reacquisition uses the same
+  /// steal-time evidence policy rather than falling back to an architectural
+  /// spin after the first loop iteration.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingUntilParavirtual<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd {
+    guard validWaiter(mutex: mutex, thread: thread, context: context)
+    else { return .invalid }
+    if predicate() { return .complete(.alreadySatisfied) }
+
+    while true {
+      let step = waitBlockingParavirtual(
+        mutex: mutex,
+        thread: thread,
+        context: context,
+        precedence: precedence,
+        ownerRunning: ownerRunning,
+        pause: pause,
+        deadline: deadline,
+        reacquireDeadline: reacquireDeadline,
+        machine: &machine,
+        paravirtualOwner: paravirtualOwner)
+      guard case .complete(.signalled) = step else { return step }
+      if predicate() { return .complete(.signalled) }
+    }
+  }
+
+  /// Interrupt-safe predicate-wait form of `waitBlockingParavirtual`.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingUntilParavirtualInterrupts<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd {
+    guard validWaiter(mutex: mutex, thread: thread, context: context)
+    else { return .invalid }
+    if predicate() { return .complete(.alreadySatisfied) }
+
+    while true {
+      let step = waitBlockingParavirtualInterrupts(
+        mutex: mutex,
+        thread: thread,
+        context: context,
+        precedence: precedence,
+        ownerRunning: ownerRunning,
+        pause: pause,
+        deadline: deadline,
+        reacquireDeadline: reacquireDeadline,
+        machine: &machine,
+        mask: mask,
+        restore: restore,
+        paravirtualOwner: paravirtualOwner)
+      guard case .complete(.signalled) = step else { return step }
+      if predicate() { return .complete(.signalled) }
+    }
+  }
+
+  /// Predicate-wait form of `waitBlockingParavirtualYield`. Directed-yield
+  /// behavior is bounded independently at every mutex reacquisition admission;
+  /// a false predicate never turns the condition wait itself into a yield loop.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingUntilParavirtualYield<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd {
+    guard validWaiter(mutex: mutex, thread: thread, context: context)
+    else { return .invalid }
+    if predicate() { return .complete(.alreadySatisfied) }
+
+    while true {
+      let step = waitBlockingParavirtualYield(
+        mutex: mutex,
+        thread: thread,
+        context: context,
+        precedence: precedence,
+        ownerRunning: ownerRunning,
+        pause: pause,
+        deadline: deadline,
+        reacquireDeadline: reacquireDeadline,
+        machine: &machine,
+        paravirtualOwner: paravirtualOwner,
+        yieldToOwner: yieldToOwner)
+      guard case .complete(.signalled) = step else { return step }
+      if predicate() { return .complete(.signalled) }
+    }
+  }
+
+  /// Interrupt-safe predicate-wait form of `waitBlockingParavirtualYield`.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingUntilParavirtualYieldInterrupts<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd {
+    guard validWaiter(mutex: mutex, thread: thread, context: context)
+    else { return .invalid }
+    if predicate() { return .complete(.alreadySatisfied) }
+
+    while true {
+      let step = waitBlockingParavirtualYieldInterrupts(
+        mutex: mutex,
+        thread: thread,
+        context: context,
+        precedence: precedence,
+        ownerRunning: ownerRunning,
+        pause: pause,
+        deadline: deadline,
+        reacquireDeadline: reacquireDeadline,
+        machine: &machine,
+        mask: mask,
+        restore: restore,
+        paravirtualOwner: paravirtualOwner,
+        yieldToOwner: yieldToOwner)
       guard case .complete(.signalled) = step else { return step }
       if predicate() { return .complete(.signalled) }
     }

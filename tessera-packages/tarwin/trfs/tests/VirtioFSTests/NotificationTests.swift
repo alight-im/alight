@@ -85,11 +85,21 @@ final class VirtioFSNotificationTests: XCTestCase {
   func testNotificationWireDecoderUsesUniqueZeroPositiveCodeAndExactPayloads() {
     let name = Array("child".utf8)
     var payload = FuseWire.u64(91) + FuseWire.u32(UInt32(name.count)) + FuseWire.u32(1)
-    payload += name + [0]
+    payload += name
     let frame = notifyFrame(3, payload)
     XCTAssertEqual(
       fuseNotification(bytes: frame),
       .invalidateEntry(parent: 91, name: name, expireOnly: true))
+
+    // Namelen is exact wire data rather than a C string or Tarwin's
+    // creatable-name limit: a host-only long name still decodes and the
+    // volume invalidates conservatively instead of losing coherence.
+    let longName = [UInt8](repeating: 120, count: 300)
+    var longPayload = FuseWire.u64(91) + FuseWire.u32(UInt32(longName.count)) + FuseWire.u32(0)
+    longPayload += longName
+    XCTAssertEqual(
+      fuseNotification(bytes: notifyFrame(3, longPayload)),
+      .invalidateEntry(parent: 91, name: longName, expireOnly: false))
 
     var notANotification = frame
     notANotification[8] = 1
@@ -97,7 +107,7 @@ final class VirtioFSNotificationTests: XCTestCase {
     XCTAssertNil(fuseNotification(bytes: Array(frame.dropLast())))
     XCTAssertNil(fuseNotification(bytes: frame + [0]))
 
-    let deletePayload = FuseWire.u64(91) + FuseWire.u64(92) + FuseWire.u32(1) + FuseWire.u32(0) + [120, 0]
+    let deletePayload = FuseWire.u64(91) + FuseWire.u64(92) + FuseWire.u32(1) + FuseWire.u32(0) + [120]
     XCTAssertEqual(
       fuseNotification(bytes: notifyFrame(6, deletePayload)),
       .delete(parent: 91, child: 92, name: [120]))
@@ -144,7 +154,7 @@ final class VirtioFSNotificationTests: XCTestCase {
     XCTAssertEqual(device.events.filter { $0 == "prepare-input" }.count, 1)
     XCTAssertEqual(device.events.last, "notify")
 
-    let payload = FuseWire.u64(1) + FuseWire.u32(1) + FuseWire.u32(0) + [103, 0]
+    let payload = FuseWire.u64(1) + FuseWire.u32(1) + FuseWire.u32(0) + [103]
     XCTAssertTrue(device.consumeNext(frame: notifyFrame(3, payload)))
     XCTAssertTrue(queue.serviceNotifications())
     XCTAssertEqual(
@@ -284,10 +294,29 @@ final class VirtioFSNotificationTests: XCTestCase {
       access: access, dma: dma))
   }
 
+  /// IOVA arithmetic is hostile device geometry, not a trapping host
+  /// integer operation. A receptacle whose writable range cannot fit in the
+  /// machine's address space is rejected before any descriptor is published.
+  func testNotificationIovaRangeOverflowIsRejectedAsMalformedGeometry() {
+    let device = MiniVirtioFSNotificationDevice()
+    let access = VirtioFSNotificationQueueAccess(
+      descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in },
+      acquireUsed: { 0 }, usedID: { _ in 0 }, usedLength: { _ in 0 }, notify: {})
+    let dma = VirtioFSDmaBoundary(
+      prepareOutput: { _ in true }, prepareInput: { _ in true },
+      completeOutput: { _ in true }, completeInput: { _, _ in true })
+    XCTAssertNil(VirtioFSNotificationQueue(
+      descriptorCount: 4,
+      buffers: [VirtioFSNotificationBuffer(
+        pin: UnsafeMutableRawBufferPointer(start: device.memory, count: device.byteCount),
+        iova: UInt64.max - 15)],
+      minimumBytes: 128, access: access, dma: dma))
+  }
+
   func testMalformedNotificationMakesQueueTerminal() {
     let device = MiniVirtioFSNotificationDevice()
     guard let queue = device.makeQueue() else { return XCTFail("queue construction failed") }
-    var frame = notifyFrame(3, FuseWire.u64(1) + FuseWire.u32(1) + FuseWire.u32(0) + [103, 0])
+    var frame = notifyFrame(3, FuseWire.u64(1) + FuseWire.u32(1) + FuseWire.u32(0) + [103])
     frame[8] = 1
     XCTAssertTrue(device.consumeNext(frame: frame))
     XCTAssertNil(queue.pollNotifications())

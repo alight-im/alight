@@ -169,6 +169,7 @@ public final class NinePVolume: WritableVolume {
   }
 
   private func node(_ id: UInt64) throws -> Node {
+    guard !broken else { throw FsFailure(.io) }
     guard let node = nodes[id] else { throw FsFailure(.notFound) }
     return node
   }
@@ -497,9 +498,23 @@ public final class NinePVolume: WritableVolume {
         let piece = Array(bytes[done..<(done + count)])
         let written = try client.write(
           fid: fid, offset: append ? at : at + UInt64(done), bytes: piece)
+        guard written <= piece.count else {
+          fail()
+          throw FsFailure(.io)
+        }
         guard written != 0 else { throw FsFailure(.io) }
         done += written
-        if written < piece.count { break }
+        if append {
+          // The single O_APPEND write is the whole indivisible operation. A
+          // short answer already mutated the remote file but is not the
+          // requested append; issuing a second write would let another
+          // append interleave, so the mount becomes terminal instead.
+          guard written == piece.count else {
+            wrote = true
+            fail()
+            throw FsFailure(.io)
+          }
+        } else if written < piece.count { break }
         if append { break }
       }
       wrote = wrote || done != 0

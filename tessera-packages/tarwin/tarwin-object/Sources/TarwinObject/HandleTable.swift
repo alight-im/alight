@@ -189,6 +189,52 @@ public enum HandleMutation {
   case installed(UInt64)
 }
 
+/// Exact immutable evidence of one successful `Handle.replace` publication.
+/// The old and replacement names are generations of the same capability to
+/// the same object in one process. `sourceRights` and `replacementRights`
+/// are the masks before and after that atomic substitution; neither is a
+/// caller-reserved sentinel such as RIGHTS_SAME. Revocation propagation uses
+/// `revokedRights` rather than re-reading the table: the old generation is
+/// already invalid when this evidence exists and a second lookup would be
+/// both redundant and racy with later reuse of the freed slot.
+public struct HandleReplacementPublication: Equatable, Sendable {
+  public let oldName: UInt64
+  public let replacementName: UInt64
+  public let sourceRights: UInt64
+  public let replacementRights: UInt64
+
+  /// The exact authority withdrawn by the replacement. Operations whose
+  /// admission-time dependency intersects this mask are revoked; operations
+  /// whose dependency survives it migrate to `replacementName`.
+  public var revokedRights: UInt64 {
+    @_semantics("tarwin.context.any") get {
+      sourceRights & ~replacementRights & TarwinRights.validMask
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  public init(
+    oldName: UInt64, replacementName: UInt64,
+    sourceRights: UInt64, replacementRights: UInt64
+  ) {
+    self.oldName = oldName
+    self.replacementName = replacementName
+    self.sourceRights = sourceRights
+    self.replacementRights = replacementRights
+  }
+}
+
+/// The detailed result of `Handle.replace`. The capability failures are the
+/// same as `HandleMutation`; success carries the exact publication evidence
+/// needed to propagate selective rights revocation without re-resolving a
+/// stale generation.
+public enum HandleReplacementResult: Equatable, Sendable {
+  case invalidHandle
+  case accessDenied
+  case limit
+  case replaced(HandleReplacementPublication)
+}
+
 public enum MoveInstallResult: ~Copyable {
   case limit(ObjectGrant)
   case installed(UInt64)
@@ -513,12 +559,23 @@ public struct HandleTable: ~Copyable {
     unsafe closeDetailed(name, retire: retire).closed
   }
 
+  /// Duplicate or replace one capability without ever amplifying its rights.
+  /// Duplicate mints a second counted capability; replacement invalidates the
+  /// old generation and publishes the narrowed replacement as one table
+  /// writer-lock transaction. `replacementPublished` runs only after that
+  /// successful substitution, while the exact old/new names and masks are
+  /// still immutable evidence of the edge. It is never invoked for a duplicate
+  /// or a refusal. The callback must be bounded and nonreentrant with respect
+  /// to this table because it runs inside the mutation lane.
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
   // epoch), so it is alive while read here, and all of its mutable state is
   // atomic.
   @_semantics("tarwin.context.any")
-  public mutating func derive(_ name: UInt64, rights: UInt64, duplicate: Bool) -> HandleMutation {
+  public mutating func derive(
+    _ name: UInt64, rights: UInt64, duplicate: Bool,
+    replacementPublished: (HandleReplacementPublication) -> Void = { _ in }
+  ) -> HandleMutation {
     guard let c = live(name) else { return .invalidHandle }
     guard duplicate || !cells[c].permanent else { return .invalidHandle }
     let source = unsafe snapshot(c)
@@ -535,11 +592,16 @@ public struct HandleTable: ~Copyable {
     }
     // Replacement normally reuses the old slot, even when the table is full.
     guard unused > 0 || cells[c].generation < HandleLayout.lastGeneration else { return .limit }
+    let sourceRights = unsafe source.rights
     let held = remove(c)
     let replacement = unsafe held.countsHandle
       ? ObjectGrant.movedHandle(header: held.header, rights: reduced)
       : ObjectGrant(header: held.header, rights: reduced, countsHandle: false)
-    return .installed(publish(replacement))
+    let installed = publish(replacement)
+    replacementPublished(HandleReplacementPublication(
+      oldName: name, replacementName: installed,
+      sourceRights: sourceRights, replacementRights: reduced))
+    return .installed(installed)
   }
 
   /// Names are an immutable kernel-private copy. Preflight the entire batch
@@ -663,17 +725,23 @@ public struct HandleTable: ~Copyable {
   /// `object` (process creation moving the child's bootstrap channel; Tarwin
   /// §11.2). The name must still be live, not borrowed, name that same
   /// object and carry `need`; a name that was closed or reused since the
-  /// lookup is refused and the table is unchanged.
+  /// lookup is refused and the table is unchanged. On success `invalidate`
+  /// runs in the same mutation edge after removal and before the grant is
+  /// returned, matching the batch move invalidation protocol; on refusal it
+  /// is not invoked.
   // Invariant: `object` is compared with the cell's address, never followed;
   // the cell's header is kept alive by the handle the grant takes over.
   @_semantics("tarwin.context.any")
   public mutating func takeForKernel(
-    _ name: UInt64, object: UnsafePointer<ObjectHeader>, need: UInt64
+    _ name: UInt64, object: UnsafePointer<ObjectHeader>, need: UInt64,
+    invalidate: (UInt64) -> Void = { _ in }
   ) -> ObjectGrant? {
     guard let c = live(name), !cells[c].borrowed else { return nil }
     let held = unsafe snapshot(c)
     guard unsafe held.header == object, unsafe held.rights & need == need else { return nil }
-    return remove(c)
+    let grant = remove(c)
+    invalidate(name)
+    return grant
   }
 
   /// Drain with the same exact closeable-handle reporting as closeDetailed.

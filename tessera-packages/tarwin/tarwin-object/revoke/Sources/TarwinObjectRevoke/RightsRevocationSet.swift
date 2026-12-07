@@ -304,6 +304,37 @@ public struct ObjectRightsRevocationSet: ~Copyable {
     handleBuckets[bucket].last = slot
   }
 
+  /// Insert one migrated survivor before every admission that already used
+  /// the replacement name. Replacement publishes that name before migration
+  /// can win the object lock, so every preexisting destination-chain admission
+  /// is younger than every survivor. `after` is the previously migrated
+  /// survivor, which keeps the survivor half in its original registration
+  /// order without a second pass or allocation.
+  @_semantics("tarwin.context.any")
+  private func insertMigratedHandle(
+    _ slot: Int, owner: UInt64, replacement: UInt64, after predecessor: Int
+  ) {
+    let bucket = handleBucketIndex(owner, replacement)
+    let next: Int
+    if predecessor == -1 {
+      next = handleBuckets[bucket].first
+    } else {
+      next = operations[predecessor].nextInHandle
+    }
+    operations[slot].previousInHandle = predecessor
+    operations[slot].nextInHandle = next
+    if predecessor == -1 {
+      handleBuckets[bucket].first = slot
+    } else {
+      operations[predecessor].nextInHandle = slot
+    }
+    if next == -1 {
+      handleBuckets[bucket].last = slot
+    } else {
+      operations[next].previousInHandle = slot
+    }
+  }
+
   @_semantics("tarwin.context.any")
   private func unlinkHandle(_ slot: Int, owner: UInt64, handle: UInt64) {
     let bucket = handleBucketIndex(owner, handle)
@@ -786,8 +817,15 @@ public struct ObjectRightsRevocationSet: ~Copyable {
   /// dependency was withdrawn; the operations moved here are exactly those
   /// still authorized. The scan follows only the old exact-handle hash chain,
   /// never the object's unrelated operation population. Collision entries are
-  /// skipped by equality, and relinking preserves registration order because
-  /// the primary list is not touched.
+  /// skipped by equality. If replacement hashes into the same modulo bucket,
+  /// the key is advanced in place rather than relinking the chain currently
+  /// being scanned; otherwise the node would be appended behind the scan cursor
+  /// and could be visited again forever. Relinking to a different bucket
+  /// inserts the survivor population before admissions that already used the
+  /// replacement name: those admissions are necessarily younger because the
+  /// replacement did not name this object until substitution. The primary
+  /// registration list is not touched, and the exact-handle chain preserves
+  /// the same replacement cancellation order.
   ///
   /// The completion ownership of an in-flight operation does not become a new
   /// admission: key, argument, port token and admitted rights dependency are
@@ -801,13 +839,25 @@ public struct ObjectRightsRevocationSet: ~Copyable {
     guard owner != 0, handle != 0, replacement != 0, replacement != handle else { return 0 }
     var migrated = 0
     let bucket = handleBucketIndex(owner, handle)
+    let destinationBucket = handleBucketIndex(owner, replacement)
+    var insertionPredecessor = -1
     var slot = handleBuckets[bucket].first
     while slot != -1 {
       let next = operations[slot].nextInHandle
       if operations[slot].handleOwner == owner, operations[slot].handle == handle {
-        unlinkHandle(slot, owner: owner, handle: handle)
-        operations[slot].handle = replacement
-        appendHandle(slot, owner: owner, handle: replacement)
+        if destinationBucket == bucket {
+          // A modulo collision makes the replacement select this same chain.
+          // Relinking inside it would append a migrated node behind itself and
+          // visit it forever. Updating the key in place preserves both chain
+          // integrity and exact registration order.
+          operations[slot].handle = replacement
+        } else {
+          unlinkHandle(slot, owner: owner, handle: handle)
+          operations[slot].handle = replacement
+          insertMigratedHandle(
+            slot, owner: owner, replacement: replacement, after: insertionPredecessor)
+          insertionPredecessor = slot
+        }
         migrated += 1
       }
       slot = next

@@ -34,7 +34,7 @@ public enum FuseNotification: Equatable, Sendable {
 
 /// Decode exactly one notification frame. Nil means malformed device state:
 /// length disagreement, a nonzero reply cookie, a negative errno-shaped code,
-/// truncated fixed payloads, unterminated names or trailing bytes. Unknown
+/// truncated fixed payloads, inexactly sized names or trailing bytes. Unknown
 /// positive notification codes are well-framed future evidence rather than
 /// malformed bytes.
 public func fuseNotification(bytes: [UInt8]) -> FuseNotification? {
@@ -48,12 +48,13 @@ public func fuseNotification(bytes: [UInt8]) -> FuseNotification? {
   func name(fixed: Int, nameLengthOffset: Int) -> [UInt8]? {
     guard payload.count > fixed else { return nil }
     let count = Int(FuseWire.readU32(payload, nameLengthOffset))
-    guard count > 0, count <= 255, payload.count == fixed + count + 1,
-      payload[fixed + count] == 0
-    else { return nil }
-    let bytes = Array(payload[fixed..<(fixed + count)])
-    guard !bytes.contains(0), !bytes.contains(47), bytes != [46], bytes != [46, 46] else { return nil }
-    return bytes
+    // The wire field is an exact byte count, not a NUL-terminated string
+    // and not Tarwin's 255-byte creatable-name limit. Hosts can notify
+    // about names this volume could never create; the exact bytes still
+    // invalidate conservatively rather than making the wire malformed.
+    guard count > 0, count <= payload.count - fixed else { return nil }
+    guard payload.count == fixed + count else { return nil }
+    return Array(payload[fixed..<(fixed + count)])
   }
   switch code {
   case 1:
@@ -197,23 +198,22 @@ public final class VirtioFSNotificationQueue: FuseNotificationPolling {
   private let pendingEventLimit: Int
   public private(set) var broken = false
 
-  private static func end(_ address: UInt64, _ bytes: Int) -> UInt64? {
-    guard bytes > 0, UInt64(bytes - 1) <= UInt64.max - address else { return nil }
-    return address + UInt64(bytes)
-  }
-
-  /// Whether any half-open interval pair overlaps. Sorting keeps mount-time
-  /// validation proportional to the receptacle count rather than quadratic
-  /// in the machine's queue size.
+  /// Whether any half-open interval pair overlaps or one range is malformed
+  /// device geometry. Sorting keeps mount-time validation proportional to
+  /// the receptacle count rather than quadratic in the machine's queue size;
+  /// because starts are ordered, overlap of any pair implies overlap of an
+  /// adjacent pair.
   private static func anyOverlap(_ intervals: [(start: UInt64, bytes: Int)]) -> Bool {
+    for interval in intervals {
+      guard virtioFSRangeFits(interval.start, interval.bytes) else { return true }
+    }
     let ordered = intervals.sorted { $0.start < $1.start }
-    var furthestEnd: UInt64 = 0
-    var haveEnd = false
-    for interval in ordered {
-      guard let end = end(interval.start, interval.bytes) else { return true }
-      if haveEnd && interval.start < furthestEnd { return true }
-      furthestEnd = max(furthestEnd, end)
-      haveEnd = true
+    guard ordered.count > 1 else { return false }
+    for index in 1..<ordered.count {
+      if virtioFSRangesOverlap(
+        ordered[index - 1].start, ordered[index - 1].bytes,
+        ordered[index].start, ordered[index].bytes)
+      { return true }
     }
     return false
   }

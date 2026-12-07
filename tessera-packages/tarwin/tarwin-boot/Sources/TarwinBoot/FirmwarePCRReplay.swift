@@ -1,3 +1,5 @@
+import KCore
+
 @available(macOS 26, *)
 private let sha256RoundConstants: InlineArray<64, UInt32> = [
   0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
@@ -42,21 +44,127 @@ private func rotate(_ word: UInt32, _ count: Int) -> UInt32 {
 }
 
 @available(macOS 26, *)
-func firmwareSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8> {
-  var state: InlineArray<8, UInt32> = [
+private func compressSHA256Block(
+  state: inout InlineArray<8, UInt32>, schedule: InlineArray<16, UInt32>
+) {
+  var schedule = schedule
+  var a = state[0]
+  var b = state[1]
+  var c = state[2]
+  var d = state[3]
+  var e = state[4]
+  var f = state[5]
+  var g = state[6]
+  var h = state[7]
+  for round in 0..<64 {
+    let slot = round & 15
+    if round >= 16 {
+      let x = schedule[(slot + 1) & 15]
+      let y = schedule[(slot + 14) & 15]
+      schedule[slot] =
+        schedule[slot] &+ (rotate(x, 7) ^ rotate(x, 18) ^ (x >> 3))
+        &+ schedule[(slot + 9) & 15]
+        &+ (rotate(y, 17) ^ rotate(y, 19) ^ (y >> 10))
+    }
+    let first =
+      h &+ (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25))
+      &+ ((e & f) ^ (~e & g)) &+ sha256RoundConstants[round] &+ schedule[slot]
+    let second =
+      (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22))
+      &+ ((a & b) ^ (a & c) ^ (b & c))
+    h = g
+    g = f
+    f = e
+    e = d &+ first
+    d = c
+    c = b
+    b = a
+    a = first &+ second
+  }
+  state[0] &+= a
+  state[1] &+= b
+  state[2] &+= c
+  state[3] &+= d
+  state[4] &+= e
+  state[5] &+= f
+  state[6] &+= g
+  state[7] &+= h
+}
+
+@available(macOS 26, *)
+private func initialSHA256State() -> InlineArray<8, UInt32> {
+  [
     0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
     0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
   ]
-  let end = (bytes.count + 72) & ~63
-  let bits = UInt64(bytes.count) << 3
-  var schedule = InlineArray<16, UInt32>(repeating: 0)
-  for base in stride(from: 0, to: end, by: 64) {
+}
+
+/// Incremental SHA-256 over bytes observed in exactly one validation pass.
+/// Fixed 64-byte storage and a UInt64 byte count are the whole state; the
+/// boot profile performs no allocation. `finish` does not alter the number of
+/// input bytes already witnessed by the pass.
+@available(macOS 26, *)
+struct MeasurementSHA256Stream {
+  private var state = initialSHA256State()
+  private var block = InlineArray<64, UInt8>(repeating: 0)
+  private var length: UInt64 = 0
+
+  private static func compress(
+    bytes: borrowing InlineArray<64, UInt8>, state: inout InlineArray<8, UInt32>
+  ) {
+    var schedule = InlineArray<16, UInt32>(repeating: 0)
     for index in 0..<64 {
-      let at = base + index
+      schedule[index >> 2] = (schedule[index >> 2] << 8) | UInt32(bytes[index])
+    }
+    compressSHA256Block(state: &state, schedule: schedule)
+  }
+
+  mutating func append(_ byte: UInt8) {
+    block[Int(length & 63)] = byte
+    length += 1
+    if length & 63 == 0 { Self.compress(bytes: block, state: &state) }
+  }
+
+  func finish() -> InlineArray<32, UInt8> {
+    var finalState = state
+    let bits = length << 3
+    let remaining = Int(length & 63)
+    var final = InlineArray<128, UInt8>(repeating: 0)
+    for index in 0..<remaining { final[index] = block[index] }
+    final[remaining] = 0x80
+    let end = remaining + 1 + 8 <= 64 ? 64 : 128
+    for index in 0..<8 {
+      final[end - 1 - index] = UInt8(truncatingIfNeeded: bits >> UInt64(index * 8))
+    }
+    var first = InlineArray<64, UInt8>(repeating: 0)
+    for index in 0..<64 { first[index] = final[index] }
+    Self.compress(bytes: first, state: &finalState)
+    if end == 128 {
+      var second = InlineArray<64, UInt8>(repeating: 0)
+      for index in 0..<64 { second[index] = final[64 + index] }
+      Self.compress(bytes: second, state: &finalState)
+    }
+    var digest = InlineArray<32, UInt8>(repeating: 0)
+    for index in 0..<32 {
+      digest[index] = UInt8(truncatingIfNeeded: finalState[index >> 2] >> (24 - 8 * (index & 3)))
+    }
+    return digest
+  }
+}
+
+@available(macOS 26, *)
+private func firmwareSHA256(length: UInt64, byteAt: (UInt64) -> UInt8) -> InlineArray<32, UInt8> {
+  var state = initialSHA256State()
+  let end = (length + 72) & ~UInt64(63)
+  let bits = length << 3
+  var schedule = InlineArray<16, UInt32>(repeating: 0)
+  for base in stride(from: UInt64(0), to: end, by: 64) {
+    for index in 0..<64 {
+      let at = base + UInt64(index)
       let byte: UInt8
-      if at < bytes.count {
-        byte = bytes[at]
-      } else if at == bytes.count {
+      if at < length {
+        byte = byteAt(at)
+      } else if at == length {
         byte = 0x80
       } else if at >= end - 8 {
         byte = UInt8(truncatingIfNeeded: bits >> (8 * (end - 1 - at)))
@@ -65,53 +173,33 @@ func firmwareSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8> {
       }
       schedule[index >> 2] = (schedule[index >> 2] << 8) | UInt32(byte)
     }
-    var a = state[0]
-    var b = state[1]
-    var c = state[2]
-    var d = state[3]
-    var e = state[4]
-    var f = state[5]
-    var g = state[6]
-    var h = state[7]
-    for round in 0..<64 {
-      let slot = round & 15
-      if round >= 16 {
-        let x = schedule[(slot + 1) & 15]
-        let y = schedule[(slot + 14) & 15]
-        schedule[slot] =
-          schedule[slot] &+ (rotate(x, 7) ^ rotate(x, 18) ^ (x >> 3))
-          &+ schedule[(slot + 9) & 15]
-          &+ (rotate(y, 17) ^ rotate(y, 19) ^ (y >> 10))
-      }
-      let first =
-        h &+ (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25))
-        &+ ((e & f) ^ (~e & g)) &+ sha256RoundConstants[round] &+ schedule[slot]
-      let second =
-        (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22))
-        &+ ((a & b) ^ (a & c) ^ (b & c))
-      h = g
-      g = f
-      f = e
-      e = d &+ first
-      d = c
-      c = b
-      b = a
-      a = first &+ second
-    }
-    state[0] &+= a
-    state[1] &+= b
-    state[2] &+= c
-    state[3] &+= d
-    state[4] &+= e
-    state[5] &+= f
-    state[6] &+= g
-    state[7] &+= h
+    compressSHA256Block(state: &state, schedule: schedule)
   }
   var digest = InlineArray<32, UInt8>(repeating: 0)
   for i in 0..<32 {
     digest[i] = UInt8(truncatingIfNeeded: state[i >> 2] >> (24 - 8 * (i & 3)))
   }
   return digest
+}
+
+@available(macOS 26, *)
+func firmwareSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8> {
+  firmwareSHA256(length: UInt64(bytes.count)) { bytes[Int($0)] }
+}
+
+/// SHA-256 of one bounds-checked extent behind the archive byte-source
+/// interface. Boot-set inventory uses this to retain process-measurement
+/// continuity evidence without requiring contiguous storage in the archive
+/// validator itself. Nil means the extent is outside the source or its bit
+/// length and padding arithmetic are not representable.
+@available(macOS 26, *)
+func bootSetByteSourceSHA256<S: ByteSource>(
+  _ bytes: S, offset: UInt64, length: UInt64
+) -> InlineArray<32, UInt8>? {
+  guard offset <= bytes.byteCount(), length <= bytes.byteCount() - offset,
+    length <= UInt64.max >> 3, length <= UInt64.max - 72
+  else { return nil }
+  return firmwareSHA256(length: length) { bytes.byteAt(offset + $0) }
 }
 
 @available(macOS 26, *)

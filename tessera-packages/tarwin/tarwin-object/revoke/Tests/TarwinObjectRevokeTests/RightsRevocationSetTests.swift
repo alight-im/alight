@@ -139,6 +139,60 @@ final class RightsRevocationSetTests: XCTestCase {
     }
   }
 
+  func testReplacementMigrationWithOneSharedBucketMigratesEverySurvivorOnce() {
+    withRevocationSet(capacity: 3, buckets: 1) { set in
+      for operation in [UInt64(1), 2] {
+        XCTAssertNotNil(armed(set.begin(
+          operation: operation, handleOwner: 77, handle: 100,
+          key: operation, argument: 0, portToken: 900,
+          requiredRights: TarwinRights.read, admissionValid: { true })))
+      }
+      XCTAssertNotNil(armed(set.begin(
+        operation: 3, handleOwner: 77, handle: 200, key: 3, argument: 0,
+        portToken: 900, requiredRights: TarwinRights.read,
+        admissionValid: { true })))
+
+      XCTAssertEqual(set.migrateHandle(owner: 77, handle: 100, replacement: 101), 2)
+      XCTAssertEqual(set.armedCount(), 3)
+
+      var oldCompletions: [ObjectRightsOperationCompletion] = []
+      set.closeHandle(owner: 77, handle: 100) { oldCompletions.append($0) }
+      XCTAssertTrue(oldCompletions.isEmpty)
+
+      var replacementCompletions: [ObjectRightsOperationCompletion] = []
+      set.closeHandle(owner: 77, handle: 101) { replacementCompletions.append($0) }
+      XCTAssertEqual(replacementCompletions.map(\.operation), [1, 2])
+      XCTAssertEqual(replacementCompletions.map(\.handle), [101, 101])
+
+      var unrelatedCompletions: [ObjectRightsOperationCompletion] = []
+      set.closeHandle(owner: 77, handle: 200) { unrelatedCompletions.append($0) }
+      XCTAssertEqual(unrelatedCompletions.map(\.operation), [3])
+      XCTAssertEqual(set.armedCount(), 0)
+    }
+  }
+
+  func testReplacementMigrationMergesYoungerReplacementAdmissionAfterSurvivors() {
+    withRevocationSet(capacity: 3, buckets: 8) { set in
+      for operation in [UInt64(1), 2] {
+        XCTAssertNotNil(armed(set.begin(
+          operation: operation, handleOwner: 77, handle: 100,
+          key: operation, argument: 0, portToken: 900,
+          requiredRights: TarwinRights.read, admissionValid: { true })))
+      }
+      XCTAssertNotNil(armed(set.begin(
+        operation: 3, handleOwner: 77, handle: 101, key: 3, argument: 0,
+        portToken: 900, requiredRights: TarwinRights.read,
+        admissionValid: { true })))
+
+      XCTAssertEqual(set.migrateHandle(owner: 77, handle: 100, replacement: 101), 2)
+      var completions: [ObjectRightsOperationCompletion] = []
+      set.closeHandle(owner: 77, handle: 101) { completions.append($0) }
+      XCTAssertEqual(completions.map(\.operation), [1, 2, 3])
+      XCTAssertEqual(completions.map(\.handle), [101, 101, 101])
+      XCTAssertEqual(set.armedCount(), 0)
+    }
+  }
+
   func testDestructionDrainsEveryOperationInRegistrationOrderExactlyOnce() {
     withRevocationSet { set in
       var tickets: [ObjectRightsOperationTicket] = []

@@ -57,11 +57,15 @@ enum AdvancedBlocking {
         DocText("Mutex/condition composition").docHeading(1).tocID("mutex-condition")
 
         DocText(#"""
-        `KernelCondition` closes the remaining condition-variable race that a bare wait queue cannot close by itself: the waiter must be visible before the associated mutex is released. Its blocking adapter validates that the caller owns the mutex, inserts the fixed waiter slot, releases the mutex and only then parks. A producer that validates the same ownership before signalling therefore cannot publish the condition and wake in the gap between insertion and release. The mutex release and later reacquisition are not separate semantic locks: they use the same `KernelMutex` admission, donation, cancellation, FIFO handoff and interrupt-safe forms as any other blocking acquisition.
+        `KernelCondition` closes the remaining condition-variable race that a bare wait queue cannot close by itself: the waiter must be visible before the associated mutex is released. Its blocking adapter validates that the caller owns the mutex, inserts the fixed waiter slot, releases the mutex and only then parks. A producer that validates the same ownership before signalling therefore cannot publish the condition and wake in the gap between insertion and release. The mutex release and later reacquisition are not separate semantic locks: they use the same `KernelMutex` admission, donation, cancellation, FIFO handoff and interrupt-safe forms as any other blocking acquisition. In particular the composed wait carries the caller's architectural relaxation hint into the reacquisition spin; the hint remains outside interrupt masks and is absent from condition admission, scheduler parking and uncontended fast-path reacquisition.
         """#)
 
         DocText(#"""
         The full wait outcome is deliberately two-dimensional. `.complete` means the condition wait was resolved and the caller owns the mutex again, whether the wait outcome was signal, timeout or cancellation. `.reacquireFailed` means the condition ticket was already resolved exactly once but mutex reacquisition did not produce ownership; the carried acquisition evidence distinguishes timeout, cancellation, full fixed storage and invalid use. This prevents a convenience composition from silently converting a lockless thread into one that believes it owns the mutex. `waitBlockingUntil` evaluates its predicate only with mutex ownership: before release, or after each successful reacquisition.
+        """#)
+
+        DocText(#"""
+        Paravirtual guests use the same composition rather than open-coding the queue-before-release edge. The `Paravirtual` and `ParavirtualYield` condition forms sample owner steal-time evidence only during mutex reacquisition. Positive preemption ends useless spinning before sleeping admission, negative or missing evidence keeps the bounded architectural fallback and its relaxation hint, and a detected directed-yield interface issues at most one hypercall outside the interrupt mask. Predicate-looping variants preserve that policy on every reacquisition instead of only on the first wait.
         """#)
 
         DocText("Continuous ownership conversion").docHeading(1).tocID("ownership-conversion")

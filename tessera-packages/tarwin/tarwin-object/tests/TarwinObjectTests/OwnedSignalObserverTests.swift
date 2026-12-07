@@ -94,6 +94,63 @@ final class OwnedSignalObserverTests: XCTestCase {
     }
   }
 
+  func testReplacementMigrationWithOneSharedBucketMigratesEverySurvivorOnce() {
+    withOwnedObserverSet(capacity: 3, buckets: 1) { set in
+      let port = ownedObserverPort(0xf000)
+      for key in [UInt64(1), 2] {
+        guard case .armed(_, delivered: false) = set.armOwned(
+          signals: 4, mode: .once, port: port, key: key,
+          handleOwner: 77, handle: 100, currentSignals: 0, post: { _ in })
+        else { return XCTFail("owned observer \(key) did not arm") }
+      }
+      guard case .armed(_, delivered: false) = set.armOwned(
+        signals: 4, mode: .once, port: port, key: 3,
+        handleOwner: 77, handle: 200, currentSignals: 0, post: { _ in })
+      else { return XCTFail("unrelated observer did not arm") }
+
+      XCTAssertEqual(set.migrateHandle(owner: 77, handle: 100, replacement: 101), 2)
+      XCTAssertEqual(set.armedCount(), 3)
+
+      var oldEnds: [UInt64] = []
+      XCTAssertEqual(
+        set.cancelHandle(owner: 77, handle: 100) { oldEnds.append($0.key) }, 0)
+      XCTAssertTrue(oldEnds.isEmpty)
+
+      var replacementEnds: [UInt64] = []
+      XCTAssertEqual(
+        set.cancelHandle(owner: 77, handle: 101) { replacementEnds.append($0.key) }, 2)
+      XCTAssertEqual(replacementEnds, [1, 2])
+
+      var unrelatedEnds: [UInt64] = []
+      XCTAssertEqual(
+        set.cancelHandle(owner: 77, handle: 200) { unrelatedEnds.append($0.key) }, 1)
+      XCTAssertEqual(unrelatedEnds, [3])
+      XCTAssertEqual(set.armedCount(), 0)
+    }
+  }
+
+  func testReplacementMigrationMergesYoungerReplacementObserverAfterSurvivors() {
+    withOwnedObserverSet(capacity: 3, buckets: 8) { set in
+      let port = ownedObserverPort(0xf100)
+      for key in [UInt64(1), 2] {
+        guard case .armed(_, delivered: false) = set.armOwned(
+          signals: 4, mode: .once, port: port, key: key,
+          handleOwner: 77, handle: 100, currentSignals: 0, post: { _ in })
+        else { return XCTFail("survivor observer did not arm") }
+      }
+      guard case .armed(_, delivered: false) = set.armOwned(
+        signals: 4, mode: .once, port: port, key: 3,
+        handleOwner: 77, handle: 101, currentSignals: 0, post: { _ in })
+      else { return XCTFail("replacement observer did not arm") }
+
+      XCTAssertEqual(set.migrateHandle(owner: 77, handle: 100, replacement: 101), 2)
+      var ends: [UInt64] = []
+      XCTAssertEqual(set.cancelHandle(owner: 77, handle: 101) { ends.append($0.key) }, 3)
+      XCTAssertEqual(ends, [1, 2, 3])
+      XCTAssertEqual(set.armedCount(), 0)
+    }
+  }
+
   func testObjectLifetimeOwnedArmAndCloseObserverEdge() {
     withOwnedObserverSet(capacity: 4, buckets: 4) { set in
       let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
@@ -145,6 +202,35 @@ final class OwnedSignalObserverTests: XCTestCase {
       XCTAssertEqual(end.handleOwner, 78)
       XCTAssertEqual(end.handle, 101)
       XCTAssertFalse(end.completionInFlight)
+    }
+  }
+
+  /// Same-bucket replacement is the adversarial modulo-collision case for the
+  /// observer registry. The correct scan remains linear in the observers it
+  /// migrates; relinking underneath the scan cursor would never finish this
+  /// repeated workload.
+  func testSameBucketReplacementMigrationBenchmarkAtObjectObserverScale() {
+    let capacity = 1024
+    withOwnedObserverSet(capacity: capacity, buckets: 1) { set in
+      let port = ownedObserverPort(0xf800)
+      var migrated = 0
+      measureKernelOperations {
+        for key in 0..<capacity {
+          guard case .armed(_, delivered: false) = set.armOwned(
+            signals: 4, mode: .once, port: port, key: UInt64(key),
+            handleOwner: 77, handle: 100,
+            currentSignals: 0, post: { _ in })
+          else {
+            XCTFail("target observer did not arm")
+            return
+          }
+        }
+        XCTAssertEqual(set.migrateHandle(owner: 77, handle: 100, replacement: 101), capacity)
+        migrated += capacity
+        XCTAssertEqual(set.cancelHandle(owner: 77, handle: 101) { _ in }, capacity)
+        XCTAssertEqual(set.armedCount(), 0)
+      }
+      XCTAssertNotEqual(migrated, 0)
     }
   }
 

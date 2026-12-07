@@ -117,6 +117,75 @@ final class HandleTableTests: XCTestCase {
     }
   }
 
+  /// Replacement evidence is published only by the successful replacement
+  /// edge and captures the masks exactly as they were substituted. Duplicate
+  /// and refused derivation must not produce evidence because neither one
+  /// invalidates the source generation.
+  func testReplacementPublicationEvidenceIsExact() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 3)
+    var table = HandleTable(storage: storage, salt: 0x61)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 0xf)
+    defer {
+      port.deinitialize(count: 1)
+      port.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    let sourceRights = TarwinRights.duplicate | TarwinRights.transfer
+      | TarwinRights.read | TarwinRights.write
+    let original = installed(table.install(port, rights: sourceRights))
+    XCTAssertEqual(port.pointee.release(), .stillLive)
+
+    var evidence: HandleReplacementPublication?
+    var publications = 0
+    if case .accessDenied = table.derive(
+      original, rights: sourceRights | TarwinRights.map, duplicate: false,
+      replacementPublished: {
+        evidence = $0
+        publications += 1
+      })
+    {} else {
+      XCTFail("expanding replacement was accepted")
+    }
+    XCTAssertNil(evidence)
+    XCTAssertEqual(publications, 0)
+
+    _ = installed(table.derive(
+      original, rights: TarwinRights.same, duplicate: true,
+      replacementPublished: {
+        evidence = $0
+        publications += 1
+      }))
+    XCTAssertNil(evidence)
+    XCTAssertEqual(publications, 0)
+
+    let replacementRights = TarwinRights.read | TarwinRights.transfer
+    let mutation = table.derive(
+      original, rights: replacementRights, duplicate: false,
+      replacementPublished: {
+        evidence = $0
+        publications += 1
+      })
+    guard case .installed(let replacement) = mutation else {
+      return XCTFail("replacement was refused")
+    }
+    XCTAssertEqual(publications, 1)
+    XCTAssertEqual(evidence, HandleReplacementPublication(
+      oldName: original, replacementName: replacement,
+      sourceRights: sourceRights, replacementRights: replacementRights))
+    XCTAssertEqual(
+      evidence?.revokedRights,
+      TarwinRights.duplicate | TarwinRights.write)
+    if case .invalidHandle = table.reader.pinWithinEpoch(original, kind: 0, need: 0) {
+    } else {
+      XCTFail("old replacement generation stayed live")
+    }
+
+    var retired = 0
+    table.drain { _ in retired += 1 }
+    XCTAssertEqual(retired, 1)
+  }
+
   func testTransfersAreValidatedBeforeAnythingMoves() {
     let s = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
     let d = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
