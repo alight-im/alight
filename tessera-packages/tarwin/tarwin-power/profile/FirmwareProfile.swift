@@ -75,7 +75,13 @@ public func firmwarePowerLinkProfile(
   _ constraints: UnsafeMutablePointer<DeviceTreeRegulatorConstraints>, _ constraintCount: Int,
   _ constraintScratch: UnsafeMutablePointer<DeviceTreeRegulatorConstraintScanFrame>,
   _ assignedRows: UnsafeMutablePointer<DeviceTreeAssignedClock>, _ assignedCount: Int,
-  _ assignedScratch: UnsafeMutablePointer<DeviceTreeAssignedClockScanFrame>
+  _ assignedScratch: UnsafeMutablePointer<DeviceTreeAssignedClockScanFrame>,
+  _ basicClockRows: UnsafeMutablePointer<DeviceTreeBasicClock>, _ basicClockCount: Int,
+  _ basicClockScratch: UnsafeMutablePointer<DeviceTreeBasicClockScanFrame>,
+  _ basicClockRates: UnsafeMutablePointer<DeviceTreeBasicClockRateResolution>,
+  _ basicClockOrder: UnsafeMutablePointer<Int>,
+  _ basicClockChain: UnsafeMutablePointer<Int>,
+  _ basicClockState: UnsafeMutablePointer<UInt8>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -105,7 +111,38 @@ public func firmwarePowerLinkProfile(
       {
         total += assigned
       }
+      if clocks,
+        case .success(let basicCount) = deviceTreeBasicClocks(
+          tree,
+          providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+          into: UnsafeMutableBufferPointer(start: basicClockRows, count: basicClockCount),
+          scratchNodes: UnsafeMutableBufferPointer(start: basicClockScratch, count: depthCount))
+      {
+        total += basicCount
+        if basicCount != 0 {
+          total += Int(basicClockRows[0].factorRateHz(parentHz: 1_000_000) ?? 0)
+        }
+        if case .success(let resolved) = deviceTreeResolveBasicClockRates(
+          rows: UnsafeBufferPointer(start: basicClockRows, count: basicCount),
+          into: UnsafeMutableBufferPointer(start: basicClockRates, count: basicClockCount),
+          handleOrder: UnsafeMutableBufferPointer(start: basicClockOrder, count: basicClockCount),
+          chain: UnsafeMutableBufferPointer(start: basicClockChain, count: basicClockCount),
+          state: UnsafeMutableBufferPointer(start: basicClockState, count: basicClockCount))
+        {
+          total += resolved
+        }
+      }
     }
+  }
+  if case .success(let tables) = deviceTreeInterconnects(
+    tree, providers: providerBuffer, references: referenceBuffer,
+    scratchNodes: scratchBuffer)
+  {
+    total += tables.providerCount + tables.referenceCount
+    total += deviceTreeFirmwareLinkDependencies(
+      references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
+      providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+      into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
   }
   if case .success(let tables) = deviceTreeRegulators(
     tree, providers: providerBuffer, references: referenceBuffer,
@@ -182,4 +219,130 @@ public func firmwareWakeSourceProfile(
     return count
   }
   return 0
+}
+
+// Instantiates the thermal cooling topology decoder in the same object check.
+// The profile signature carries every output table and depth scratch so the
+// Embedded build proves the complete provider sort, trip sort, forward-reference
+// validation and fixed map/reference write paths without heap storage.
+public func firmwareThermalCoolingProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ providers: UnsafeMutablePointer<DeviceTreeThermalCoolingProvider>, _ providerCount: Int,
+  _ trips: UnsafeMutablePointer<DeviceTreeThermalCoolingTrip>, _ tripCount: Int,
+  _ maps: UnsafeMutablePointer<DeviceTreeThermalCoolingMap>, _ mapCount: Int,
+  _ references: UnsafeMutablePointer<DeviceTreeThermalCoolingReference>, _ referenceCount: Int,
+  _ depth: UnsafeMutablePointer<DeviceTreeThermalCoolingScanFrame>, _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  if case .success(let tables) = deviceTreeThermalCooling(
+    tree,
+    providers: UnsafeMutableBufferPointer(start: providers, count: providerCount),
+    trips: UnsafeMutableBufferPointer(start: trips, count: tripCount),
+    maps: UnsafeMutableBufferPointer(start: maps, count: mapCount),
+    references: UnsafeMutableBufferPointer(start: references, count: referenceCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: depth, count: depthCount))
+  {
+    return tables.providerCount + tables.tripCount + tables.mapCount + tables.referenceCount
+  }
+  return 0
+}
+
+// Instantiates the operating-point dependency reader, including its exact
+// immutable frequency and interconnect-bandwidth row access, in the object
+// check. The caller pins point rows, output edges, validation scratch and
+// node-depth storage so Embedded compilation covers the complete no-allocation
+// scan, binary-search target resolution and atomic publication path.
+public func firmwareOperatingPointDependencyProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ points: UnsafeMutablePointer<DeviceTreeOperatingPointNode>, _ pointCount: Int,
+  _ dependencies: UnsafeMutablePointer<DeviceTreeOperatingPointDependency>, _ dependencyCount: Int,
+  _ dependencyScratch: UnsafeMutablePointer<DeviceTreeOperatingPointDependency>,
+  _ depth: UnsafeMutablePointer<DeviceTreeOperatingPointScanFrame>, _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  if case .success(let tables) = deviceTreeOperatingPointDependencies(
+    tree,
+    points: UnsafeMutableBufferPointer(start: points, count: pointCount),
+    dependencies: UnsafeMutableBufferPointer(start: dependencies, count: dependencyCount),
+    scratchDependencies: UnsafeMutableBufferPointer(start: dependencyScratch, count: dependencyCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: depth, count: depthCount))
+  {
+    var total = tables.pointCount + tables.dependencyCount
+    if tables.pointCount != 0 {
+      total += Int(points[0].peakBandwidthKBps(tree, at: 0) ?? 0)
+      total += Int(points[0].averageBandwidthKBps(tree, at: 0) ?? 0)
+    }
+    return total
+  }
+  return 0
+}
+
+// Instantiates the syscon and GPIO terminal-power decoders and their pulse
+// row accessors in the object check. The same provider and depth scratch is
+// deliberately reused between reads because the boot decoder owns one pinned
+// scratch surface at a time; every table remains caller supplied.
+public func firmwareSystemPowerProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ sysconMethods: UnsafeMutablePointer<DeviceTreeSystemPowerMethod>, _ sysconCount: Int,
+  _ powerOffMethods: UnsafeMutablePointer<DeviceTreeGPIOPowerOffMethod>, _ powerOffCount: Int,
+  _ powerOffChain: UnsafeMutablePointer<DeviceTreePowerOffChainEntry>, _ powerOffChainCount: Int,
+  _ restartMethods: UnsafeMutablePointer<DeviceTreeGPIORestartMethod>, _ restartCount: Int,
+  _ restartChain: UnsafeMutablePointer<DeviceTreeRestartChainEntry>, _ restartChainCount: Int,
+  _ providers: UnsafeMutablePointer<DeviceTreeFirmwareProvider>, _ providerCount: Int,
+  _ depth: UnsafeMutablePointer<DeviceTreeSystemPowerScanFrame>, _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
+  let depthBuffer = UnsafeMutableBufferPointer(start: depth, count: depthCount)
+  var total = 0
+  var decodedSysconCount = 0
+  var decodedPowerOffCount = 0
+  var decodedRestartCount = 0
+  if case .success(let tables) = deviceTreeSystemPowerMethods(
+    tree,
+    into: UnsafeMutableBufferPointer(start: sysconMethods, count: sysconCount),
+    providers: providerBuffer, scratchNodes: depthBuffer)
+  {
+    decodedSysconCount = tables.methodCount
+    total += tables.providerCount + tables.methodCount
+  }
+  if case .success(let tables) = deviceTreeGPIOPowerOffMethods(
+    tree,
+    into: UnsafeMutableBufferPointer(start: powerOffMethods, count: powerOffCount),
+    providers: providerBuffer, scratchNodes: depthBuffer)
+  {
+    decodedPowerOffCount = tables.methodCount
+    total += tables.providerCount + tables.methodCount
+    if tables.methodCount != 0 {
+      total += Int(powerOffMethods[0].timing.timeoutMilliseconds)
+    }
+  }
+  if case .success(let tables) = deviceTreeGPIORestartMethods(
+    tree,
+    into: UnsafeMutableBufferPointer(start: restartMethods, count: restartCount),
+    providers: providerBuffer, scratchNodes: depthBuffer)
+  {
+    decodedRestartCount = tables.methodCount
+    total += tables.providerCount + tables.methodCount
+    if tables.methodCount != 0 {
+      total += Int(restartMethods[0].timing.waitDelayMilliseconds)
+      var pulse = restartMethods[0].pulse()
+      total += (pulse.begin(at: 0).timedOut ? 1 : 0)
+    }
+  }
+  if let chainCount = deviceTreePowerOffChain(
+    sysconMethods: UnsafeBufferPointer(start: sysconMethods, count: decodedSysconCount),
+    gpioMethods: UnsafeBufferPointer(start: powerOffMethods, count: decodedPowerOffCount),
+    into: UnsafeMutableBufferPointer(start: powerOffChain, count: powerOffChainCount))
+  {
+    total += chainCount
+  }
+  if let chainCount = deviceTreeRestartChain(
+    sysconMethods: UnsafeBufferPointer(start: sysconMethods, count: decodedSysconCount),
+    gpioMethods: UnsafeBufferPointer(start: restartMethods, count: decodedRestartCount),
+    into: UnsafeMutableBufferPointer(start: restartChain, count: restartChainCount))
+  {
+    total += chainCount
+  }
+  return total
 }

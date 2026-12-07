@@ -89,6 +89,11 @@ public func acpiProfile(
       {
         total &+= Int(truncatingIfNeeded: limit)
       }
+      if let controlRange = acpiPerformanceControlRange(
+        &acpi, cpu: performanceCPUs[cpu], states: UnsafeBufferPointer(performanceStates))
+      {
+        total &+= Int(truncatingIfNeeded: controlRange.minimumFrequencyHz)
+      }
       if performanceCPUs[cpu].collaborative?.firmwareCapacity != nil { total += 1 }
       // What the frequency actuator is built from.
       var control = FrequencyControlPoint(hz: 0, control: 0, transitionNanoseconds: 0)
@@ -103,8 +108,27 @@ public func acpiProfile(
         if let scale = acpiCollaborativeScale(collaborative) {
           total += Int(scale.performance(hz: control.hz) ?? 0)
         }
-        if let register = acpiCollaborativeRequest(collaborative)?.desired {
-          total += register.accessBytes ?? 0
+        if let request = acpiCollaborativeRequest(collaborative) {
+          total += request.desired?.accessBytes ?? 0
+          total += request.minimum?.accessBytes ?? 0
+          total += request.autonomousActivityWindow?.accessBytes ?? 0
+          total += request.energyPerformancePreference?.accessBytes ?? 0
+        }
+        if let delta = acpiPerformanceCounterDelta(
+          from: UInt64(cpu), to: UInt64(cpu + 1), bitWidth: 32),
+          let delivered = acpiCollaborativeDeliveredPerformance(
+            referenceDelta: delta + 1, deliveredDelta: delta, referencePerformance: 200)
+        {
+          total += Int(delivered)
+        }
+        if let encoded = acpiAutonomousActivityWindowEncoding(nanoseconds: 1_000_000),
+          let decoded = acpiAutonomousActivityWindowNanoseconds(UInt64(encoded))
+        {
+          total += Int(truncatingIfNeeded: decoded)
+        }
+        if let limitation = AcpiPerformanceLimitation(rawValue: UInt64(cpu & 3)) {
+          total += limitation.desiredExcursion ? 1 : 0
+          total += limitation.minimumExcursion ? 2 : 0
         }
       }
       let range = energyRanges[cpu]
@@ -126,6 +150,11 @@ public func acpiProfile(
     for cpu in 0..<throttleTables.cpuCount {
       if let limit = acpiThrottlingLimit(&acpi, cpu: throttlingCPUs[cpu], states: states) {
         total += Int(limit)
+      }
+      if let controlRange = acpiThrottlingControlRange(
+        &acpi, cpu: throttlingCPUs[cpu], states: states)
+      {
+        total += Int(controlRange.minimumPercent)
       }
       if let index = acpiThrottlingStateIndex(
         notAbove: 100, cpu: throttlingCPUs[cpu], states: states)
@@ -237,7 +266,37 @@ public func acpiBatteryProfile(
     batteries: UnsafeMutableBufferPointer(start: batteries, count: batteryCount),
     stringBytes: UnsafeMutableBufferPointer(start: stringBytes, count: byteCount))
   {
-    return tables.batteryCount + tables.stringByteCount
+    var total = tables.batteryCount + tables.stringByteCount
+    if tables.batteryCount != 0 {
+      let battery = batteries[0].node
+      if case .success(let status) = acpiBatteryStatus(&acpi, battery: battery) {
+        total += Int(truncatingIfNeeded: status.presentRate)
+      }
+      if case .success(let seconds) = acpiBatteryChargeTime(
+        &acpi, battery: battery, chargeLevelPercent: 80)
+      {
+        total += Int(truncatingIfNeeded: seconds)
+      }
+      _ = acpiBatterySetMeasurementAveraging(&acpi, battery: battery, intervalMilliseconds: 1)
+      _ = acpiBatterySetMeasurementSampling(&acpi, battery: battery, samplingMilliseconds: 1)
+      if case .success(let maintenance) = acpiBatteryMaintenanceData(&acpi, battery: battery) {
+        total += Int(truncatingIfNeeded: maintenance.statusBits)
+      }
+      _ = acpiBatteryMaintenanceControl(&acpi, battery: battery, controlBits: 0)
+      if case .success(let characteristics) = acpiBatteryPowerCharacteristics(&acpi, battery: battery)
+      {
+        total += Int(truncatingIfNeeded: characteristics.maximumSustainablePeakPowerThreshold)
+      }
+      if case .success(let state) = acpiBatteryPowerState(&acpi, battery: battery) {
+        total += Int(truncatingIfNeeded: state.sustainablePeakPowerLevel)
+      }
+      _ = acpiBatterySetPowerThreshold(
+        &acpi, battery: battery, threshold: .clearAll, value: 0, maximum: nil)
+      _ = acpiBatterySetThrottleLimit(&acpi, battery: battery, percent: 100)
+      _ = acpiBatteryTime(&acpi, battery: battery, dischargeRate: 0)
+      _ = acpiBatterySetTripPoint(&acpi, battery: battery, capacity: 0)
+    }
+    return total
   }
   return 0
 }
@@ -261,7 +320,233 @@ public func acpiPowerSourceProfile(
     consumers: UnsafeMutableBufferPointer(start: consumers, count: consumerCount),
     redundancy: UnsafeMutableBufferPointer(start: redundancy, count: redundancyCount))
   {
-    return tables.sourceCount + tables.consumerReferenceCount + tables.redundancyReferenceCount
+    var total = tables.sourceCount + tables.consumerReferenceCount + tables.redundancyReferenceCount
+    if tables.sourceCount != 0 {
+      let source = sources[0].node
+      if case .success(let online) = acpiPowerSourceOnline(&acpi, powerSource: source) {
+        total += online ? 1 : 0
+      }
+      if case .success(let status) = acpiPowerSourceCurrentStatus(&acpi, powerSource: source) {
+        total += Int(truncatingIfNeeded: status.currentOutputMilliwatts)
+      }
+      _ = acpiPowerSourceSetStatusThreshold(
+        &acpi, powerSource: source, threshold: .clearAll, value: 0,
+        maximumOutputMilliwatts: sources[0].maximumOutputMilliwatts)
+    }
+    return total
   }
   return 0
+}
+
+// Instantiates power-meter static topology decoding and its runtime object
+// invokers in the embedded object profile. Measurement, averaging and
+// hardware-limit methods remain runtime effects; they are instantiated here
+// without treating absent AML objects as successful control.
+public func acpiPowerMeterProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ meters: UnsafeMutablePointer<AcpiPowerMeter>, _ meterCount: Int,
+  _ stringBytes: UnsafeMutablePointer<UInt8>, _ byteCount: Int,
+  _ meteredDevices: UnsafeMutablePointer<AcpiNodeID>, _ meteredCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiPowerMeters(
+    &acpi,
+    meters: UnsafeMutableBufferPointer(start: meters, count: meterCount),
+    stringBytes: UnsafeMutableBufferPointer(start: stringBytes, count: byteCount),
+    meteredDevices: UnsafeMutableBufferPointer(start: meteredDevices, count: meteredCount))
+  {
+    var total = tables.meterCount + tables.stringByteCount + tables.meteredReferenceCount
+    if tables.meterCount != 0 {
+      let meter = meters[0]
+      if case .success(let measurement) = acpiPowerMeterMeasurement(&acpi, meter: meter.node) {
+        total += Int(truncatingIfNeeded: measurement)
+      }
+      if case .success(let interval) = acpiPowerMeterAveragingInterval(&acpi, meter: meter.node) {
+        total += Int(truncatingIfNeeded: interval)
+      }
+      if case .success(let limit) = acpiPowerMeterHardwareLimit(&acpi, meter: meter.node) {
+        total += Int(truncatingIfNeeded: limit)
+      }
+      _ = acpiPowerMeterSetTripPoints(&acpi, meter: meter.node, upper: 0xffff_ffff, lower: 0)
+      _ = acpiPowerMeterSetAveragingInterval(
+        &acpi, meter: meter.node, intervalMilliseconds: meter.minimumAveragingMilliseconds)
+      _ = acpiPowerMeterSetHardwareLimit(
+        &acpi, meter: meter.node, limit: meter.minimumHardwareLimit,
+        minimum: meter.minimumHardwareLimit, maximum: meter.maximumHardwareLimit)
+    }
+    return total
+  }
+  return 0
+}
+
+// Instantiates wireless power-calibration `_WPC`/`_WPP` runtime evidence in
+// the embedded object profile.
+public func acpiWirelessPowerProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiNodeID>, _ deviceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  guard case .success(let count) = acpiWirelessPowerDevices(
+    &acpi, devices: UnsafeMutableBufferPointer(start: devices, count: deviceCount))
+  else { return 0 }
+  var total = count
+  if count != 0 {
+    if case .success(let control) = acpiWirelessPowerControlState(&acpi, device: devices[0]) {
+      total += Int(control.rawValue) + 1
+    }
+    if case .success(let tenths) = acpiWirelessPowerPollingTenthsSeconds(&acpi, device: devices[0]) {
+      total += Int(truncatingIfNeeded: tenths)
+    }
+  }
+  if acpiWirelessPowerEventKind(0x80) != nil { total += 1 }
+  return total
+}
+
+// Instantiates `_CSD` idle-dependency decoding in the same embedded object
+// profile, including cross-processor domain agreement validation.
+public func acpiIdleDependencyProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ uids: UnsafePointer<UInt64>, _ cpus: Int,
+  _ rows: UnsafeMutablePointer<AcpiIdleDependency>
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let count) = acpiIdleDependencyDomains(
+    &acpi, processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
+    cpus: UnsafeMutableBufferPointer(start: rows, count: cpus))
+  {
+    return count
+  }
+  return 0
+}
+
+// Instantiates the `_S1D`…`_S4D`/`_S0W`…`_S4W`/`_IRC`/`_DSC` device
+// power-state evidence decode (PW-184) in the embedded object profile,
+// including wake-depth ordering validation and atomic publication.
+public func acpiDevicePowerStateEvidenceProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiDevicePowerStateEvidence>, _ deviceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiDevicePowerStateEvidence(
+    &acpi,
+    devices: UnsafeMutableBufferPointer(start: devices, count: deviceCount))
+  {
+    return tables.deviceCount
+  }
+  return 0
+}
+
+// Instantiates `_PRE` enumeration and `_PRR` reset power-resource decoding
+// (PW-183) in the embedded object profile, including reference resolution.
+public func acpiDevicePowerSupportProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ lists: UnsafeMutablePointer<AcpiDevicePowerSupportList>, _ listCount: Int,
+  _ powerResources: UnsafeMutablePointer<AcpiNodeID>, _ resourceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiDevicePowerSupportResources(
+    &acpi,
+    lists: UnsafeMutableBufferPointer(start: lists, count: listCount),
+    powerResources: UnsafeMutableBufferPointer(start: powerResources, count: resourceCount))
+  {
+    return tables.listCount + tables.referenceCount
+  }
+  return 0
+}
+
+// Instantiates the system-power surfaces (PW-180) in the embedded object
+// profile: the `_S0`…`_S5` sleep-type decode and the validated `_TTS`,
+// `_PTS`, `_WAK` and `_SWS` control surfaces. The register write that ends a
+// transition remains the board composition's outside this package.
+public func acpiSystemPowerProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ states: UnsafeMutablePointer<AcpiSystemSleepType>, _ stateCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  var total = 0
+  if case .success(let tables) = acpiSystemPowerStates(
+    &acpi,
+    states: UnsafeMutableBufferPointer(start: states, count: stateCount))
+  {
+    total += tables.stateCount
+  }
+  if case .success(let invocation) = acpiTransitionToState(&acpi, state: .s3),
+    invocation == .invoked
+  {
+    total += 1
+  }
+  if case .success(let invocation) = acpiPrepareToSleep(&acpi, state: .s5),
+    invocation == .invoked
+  {
+    total += 1
+  }
+  if case .success(.some(let wake)) = acpiSystemWake(&acpi, state: .s3) {
+    total += wake.failedForPower ? 1 : 0
+    total += wake.failedForThermal ? 1 : 0
+  }
+  return total
+}
+
+// Instantiates the runtime device and power-resource control invokers
+// (PW-179) in the embedded object profile over the first device and power
+// resource of the namespace: `_PSC`, `_PS0`…`_PS3`, `_PSE`, `_DSW`/`_PSW`,
+// resource `_STA`/`_ON`/`_OFF` and `_RST` shape validation and invocation.
+public func acpiDevicePowerControlProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  var total = 0
+  func firstNode(_ wanted: AcpiNodeKind) -> AcpiNodeID? {
+    func walk(_ node: AcpiNodeID?) -> AcpiNodeID? {
+      guard let node else { return nil }
+      if acpi.kind(of: node) == wanted { return node }
+      if let found = walk(acpi.firstChild(of: node)) { return found }
+      return walk(acpi.nextSibling(of: node))
+    }
+    return walk(acpi.firstChild(of: acpi.root))
+  }
+  if let node = firstNode(.device) {
+    if case .success(.some(let state)) = acpiDevicePowerState(&acpi, device: node) {
+      total += Int(state.rawValue)
+    }
+    if case .success(.invoked) = acpiSetDevicePowerState(&acpi, device: node, state: .d0) {
+      total += 1
+    }
+    if case .success(.invoked) = acpiSetDeviceEnumerationPower(&acpi, device: node, on: true) {
+      total += 1
+    }
+    switch acpiDeviceWakeControl(
+      &acpi, device: node, enable: true, targetSystemState: .s3, targetDeviceState: .d3)
+    {
+    case .success(.deviceSleepWake): total += 2
+    case .success(.legacyPowerStateWake): total += 1
+    default: break
+    }
+    if case .success(.invoked) = acpiResetPowerManagedObject(&acpi, node: node) {
+      total += 1
+    }
+  }
+  if let node = firstNode(.powerResource) {
+    if case .success(.on) = acpiPowerResourceStatus(&acpi, powerResource: node) {
+      total += 1
+    }
+    if case .success(.invoked) = acpiSetPowerResource(&acpi, powerResource: node, on: true) {
+      total += 1
+    }
+  }
+  return total
 }

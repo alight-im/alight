@@ -21,6 +21,91 @@ func acpiName(_ text: StaticString) -> [UInt8] {
 }
 
 extension AcpiInterpreter {
+  /// A direct child with one four-byte ACPI name.
+  private func acpiDirectChild(_ node: AcpiNodeID, named name: [UInt8]) -> AcpiNodeID? {
+    var child = firstChild(of: node)
+    while let current = child {
+      if self.name(of: current) == name { return current }
+      child = nextSibling(of: current)
+    }
+    return nil
+  }
+
+  /// Resolve the AML-encoded NameString carried by an unresolved package
+  /// reference. The interpreter's public textual lookup accepts a dotted ASL
+  /// path, not these bytes, so firmware references must keep AML's exact root,
+  /// caret, dual-name, multi-name and upward single-name search semantics
+  /// here. In particular a forward reference to a power resource or peer power
+  /// source resolves after the whole table has been loaded.
+  func acpiResolveEncodedName(_ encoded: [UInt8], from scope: AcpiNodeID) -> AcpiNodeID? {
+    var at = 0
+    var rooted = false
+    var carets = 0
+    if at < encoded.count, encoded[at] == 0x5c {
+      rooted = true
+      at += 1
+    }
+    while at < encoded.count, encoded[at] == 0x5e {
+      carets += 1
+      at += 1
+    }
+    guard at < encoded.count else { return nil }
+    var count = 1
+    switch encoded[at] {
+    case 0x00:
+      count = 0
+      at += 1
+    case 0x2e:
+      count = 2
+      at += 1
+    case 0x2f:
+      guard at + 1 < encoded.count else { return nil }
+      count = Int(encoded[at + 1])
+      at += 2
+    default: break
+    }
+    guard encoded.count - at == 4 * count else { return nil }
+
+    var node = rooted ? root : scope
+    for _ in 0..<carets {
+      guard node != root, let parent = parent(of: node) else { return nil }
+      node = parent
+    }
+    if count == 0 { return node }
+
+    var segments: [[UInt8]] = []
+    segments.reserveCapacity(count)
+    for index in 0..<count {
+      let start = at + index * 4
+      segments.append(Array(encoded[start..<(start + 4)]))
+    }
+
+    if !rooted, carets == 0, count == 1 {
+      while true {
+        if let found = acpiDirectChild(node, named: segments[0]) { return found }
+        guard node != root, let parent = parent(of: node) else { return nil }
+        node = parent
+      }
+    }
+    for segment in segments {
+      guard let next = acpiDirectChild(node, named: segment) else { return nil }
+      node = next
+    }
+    return node
+  }
+
+  /// A namespace object reference as ACPI package elements carry it,
+  /// including the interpreter's forward-reference form. Method-local,
+  /// argument, indexed and byte references cannot name firmware topology.
+  func acpiPackageObjectNode(_ value: AcpiValue) -> AcpiNodeID? {
+    guard case .reference(let reference) = value else { return nil }
+    switch reference {
+    case .node(let node): return path(of: node) == nil ? nil : node
+    case .unresolved(let path, let scope): return acpiResolveEncodedName(path.bytes, from: scope)
+    case .local(_, _), .argument(_, _), .element(_, _), .byte(_, _): return nil
+    }
+  }
+
   /// The object named `name` declared directly under `node`. A lookup by one
   /// name also searches the enclosing scopes, which would hand a processor
   /// its container's object; only the node's own counts here.

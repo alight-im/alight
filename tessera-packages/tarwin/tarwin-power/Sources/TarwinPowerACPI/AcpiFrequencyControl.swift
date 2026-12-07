@@ -215,14 +215,32 @@ public func acpiCollaborativeScale(
     nominalHz: UInt64(nominalMHz) * 1_000_000)
 }
 
-/// The registers a collaborative processor's request is written to: its
-/// desired performance and, when firmware has one, its maximum.
+/// The writable control registers a collaborative processor exposes.
+///
+/// This is a register inventory, not a policy: desired performance is absent
+/// in ACPI's autonomous-only form, minimum/maximum are valid only as a pair,
+/// and the autonomous controls have meaning only after composition enables
+/// autonomous selection. `performanceLimited` is included because clearing
+/// the sticky bits is a write even though reading the excursion evidence is
+/// the common operation.
 public struct AcpiCollaborativeRequest: Equatable, Sendable {
   public let desired: PerformanceRegister?
+  public let minimum: PerformanceRegister?
   public let maximum: PerformanceRegister?
+  public let performanceReductionTolerance: PerformanceRegister?
+  public let timeWindow: PerformanceRegister?
+  public let performanceLimited: PerformanceRegister?
+  public let enable: PerformanceRegister?
+  public let autonomousSelection: PerformanceRegister?
+  public let autonomousActivityWindow: PerformanceRegister?
+  public let energyPerformancePreference: PerformanceRegister?
 }
 
-/// Nil when `_CPC` names neither register: the processor cannot be asked.
+/// The complete writable `_CPC` register surface. Nil when firmware exposes
+/// no writable control register at all; an autonomous-only processor can
+/// still be controlled through its bounds or energy/activity registers even
+/// though Desired Performance is absent. Scalar autonomous-selection evidence
+/// is not a register and therefore does not appear here.
 public func acpiCollaborativeRequest(
   _ control: AcpiCollaborativeControl
 ) -> AcpiCollaborativeRequest? {
@@ -230,8 +248,22 @@ public func acpiCollaborativeRequest(
     if case .register(let register) = value { return register.performanceRegister }
     return nil
   }
-  let desired = register(control.desiredPerformance)
-  let maximum = register(control.maximumPerformance)
-  guard desired != nil || maximum != nil else { return nil }
-  return AcpiCollaborativeRequest(desired: desired, maximum: maximum)
+  let request = AcpiCollaborativeRequest(
+    desired: register(control.desiredPerformance),
+    minimum: register(control.minimumPerformance),
+    maximum: register(control.maximumPerformance),
+    performanceReductionTolerance: register(control.performanceReductionTolerance),
+    timeWindow: register(control.timeWindow),
+    performanceLimited: register(control.performanceLimited),
+    enable: register(control.enable),
+    autonomousSelection: register(control.autonomousSelectionEnable),
+    autonomousActivityWindow: register(control.autonomousActivityWindow),
+    energyPerformancePreference: register(control.energyPerformancePreference))
+  guard request.desired != nil || request.minimum != nil || request.maximum != nil
+    || request.performanceReductionTolerance != nil || request.timeWindow != nil
+    || request.performanceLimited != nil || request.enable != nil
+    || request.autonomousSelection != nil || request.autonomousActivityWindow != nil
+    || request.energyPerformancePreference != nil
+  else { return nil }
+  return request
 }

@@ -258,7 +258,7 @@ private func acpiReferenceNode<Host: AcpiHost>(
   guard case .reference(let reference) = value else { return nil }
   switch reference {
   case .node(let node): return acpi.path(of: node) == nil ? nil : node
-  case .unresolved(let path, let scope): return acpi.lookup(path.bytes, from: scope)
+  case .unresolved(let path, let scope): return acpi.acpiResolveEncodedName(path.bytes, from: scope)
   case .local(_, _), .argument(_, _), .element(_, _), .byte(_, _): return nil
   }
 }

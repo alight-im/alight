@@ -203,4 +203,124 @@ final class AcpiPerformanceEventTests: XCTestCase {
     print("ACPI performance event lookup: \(small) ns at 64 processors, \(large) at 1,024")
     XCTAssertLessThan(large, max(small, 50) * 3)
   }
+
+  /// CPPC Notify re-evaluation resolves integer and register-backed input as
+  /// one snapshot, reports real highest/guaranteed changes and drops input
+  /// whose replacement cannot be read instead of retaining stale levels.
+  func testCollaborativeRefreshResolvesChangesAndInvalidatesFailClosed() throws {
+    func register(_ address: UInt64) -> CpcFixtureEntry {
+      .register(space: 0x7f, bitWidth: 32, bitOffset: 0, address: address, accessSize: 4)
+    }
+    var entries: [CpcFixtureEntry] = [
+      .integer(23), .integer(3),
+      register(0x5000), .integer(200), .integer(100), .integer(50), register(0x5004),
+      .nullRegister, .nullRegister, .nullRegister, .nullRegister, .nullRegister, .integer(90),
+      register(0x5020), register(0x5028), .nullRegister, .nullRegister, .integer(1),
+      .nullRegister, .nullRegister, .integer(150), .integer(800), .integer(2_400),
+    ]
+    // Desired may be absent only in this autonomous-selection form.
+    entries[7] = .nullRegister
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let decoded = try performance(&acpi, uids: [0]).get()
+    let control = try XCTUnwrap(decoded.cpus[0].collaborative)
+    try withPerformanceEventTable(1) { table in
+      XCTAssertTrue(
+        table.bind(
+          node: decoded.cpus[0].node, cpu: 0, cluster: 0,
+          ceilingHz: 0, ceilingValid: true))
+      var highest: UInt64 = 300
+      var guaranteed: UInt64 = 250
+      var readable = true
+      let read: (AcpiPerformanceRegister) -> UInt64? = { register in
+        guard readable else { return nil }
+        switch register.address {
+        case 0x5000: return highest
+        case 0x5004: return guaranteed
+        default: return 0
+        }
+      }
+      let initial = try table.bindCollaborative(
+        cpu: 0, control: control, readRegister: read).get()
+      XCTAssertEqual(initial.highestPerformance, 300)
+      XCTAssertEqual(initial.guaranteedPerformance, 250)
+      XCTAssertEqual(initial.nominalFrequencyHz, 2_400_000_000)
+      XCTAssertEqual(table.collaborativeLevels(cpu: 0), initial)
+
+      highest = 275
+      guard case .changed(0, let changed, true, false) = table.refreshCollaborative(
+        cpu: 0, control: control, readRegister: read)
+      else { return XCTFail("the highest-performance change was not atomic evidence") }
+      XCTAssertEqual(changed.highestPerformance, 275)
+      XCTAssertEqual(changed.guaranteedPerformance, 250)
+      guard case .unchanged(0, let same) = table.refreshCollaborative(
+        cpu: 0, control: control, readRegister: read)
+      else { return XCTFail("an unchanged refresh was reported as a change") }
+      XCTAssertEqual(same, changed)
+
+      readable = false
+      XCTAssertEqual(
+        table.refreshCollaborative(cpu: 0, control: control, readRegister: read),
+        .invalidated(cpu: 0, failure: .registerUnavailable(.highestPerformance)))
+      XCTAssertNil(table.collaborativeLevels(cpu: 0))
+
+      readable = true
+      guard case .changed(0, let restored, true, true) = table.refreshCollaborative(
+        cpu: 0, control: control, readRegister: read)
+      else { return XCTFail("restored input was treated as continuously valid") }
+      XCTAssertEqual(restored, changed)
+      XCTAssertTrue(table.invalidateCollaborative(cpu: 0))
+      XCTAssertNil(table.collaborativeLevels(cpu: 0))
+      XCTAssertTrue(table.unbind(cpu: 0))
+      XCTAssertEqual(table.refreshCollaborative(cpu: 0, control: control, readRegister: read), .unboundCPU)
+    }
+  }
+
+  /// Refresh follows the CPU hash chain and never scans empty table capacity.
+  func testCollaborativeRefreshCostDoesNotGrowWithEventTableCapacity() throws {
+    var entries: [CpcFixtureEntry] = [
+      .integer(23), .integer(3),
+      .register(space: 0x7f, bitWidth: 32, bitOffset: 0, address: 0x6000, accessSize: 4),
+      .integer(200), .integer(100), .integer(50), .integer(250),
+      .nullRegister, .nullRegister, .nullRegister, .nullRegister, .nullRegister, .integer(90),
+      .register(space: 0x7f, bitWidth: 64, bitOffset: 0, address: 0x6020, accessSize: 4),
+      .register(space: 0x7f, bitWidth: 64, bitOffset: 0, address: 0x6028, accessSize: 4),
+      .nullRegister, .nullRegister, .integer(1), .nullRegister, .nullRegister,
+      .integer(150), .integer(800), .integer(2_400),
+    ]
+    entries[7] = .nullRegister
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let control = try XCTUnwrap(performance(&acpi, uids: [0]).get().cpus[0].collaborative)
+    func nanoseconds() -> UInt64 {
+      var time = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    }
+    func measure(_ count: Int) throws -> Double {
+      try withPerformanceEventTable(count) { table in
+        let cpu = UInt32(count - 1)
+        XCTAssertTrue(
+          table.bind(node: AcpiNodeID(index: 1, generation: 1), cpu: cpu, cluster: 0,
+            ceilingHz: 0, ceilingValid: true))
+        _ = try table.bindCollaborative(cpu: cpu, control: control) { _ in 300 }.get()
+        var best = UInt64.max
+        for _ in 0..<5 {
+          let start = nanoseconds()
+          for _ in 0..<200 {
+            let outcome = table.refreshCollaborative(cpu: cpu, control: control, readRegister: { _ in 300 })
+            guard case .unchanged = outcome else {
+              XCTFail("a constant register snapshot changed")
+              break
+            }
+          }
+          best = min(best, nanoseconds() - start)
+        }
+        return Double(best) / 200
+      }
+    }
+    let small = try measure(64)
+    let large = try measure(4_096)
+    print("ACPI CPPC refresh: \(small) ns at 64 slots, \(large) at 4,096")
+    XCTAssertLessThan(large, max(small, 50) * 3)
+  }
+
 }

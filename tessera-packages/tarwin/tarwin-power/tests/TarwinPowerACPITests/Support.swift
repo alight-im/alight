@@ -84,18 +84,22 @@ private func package(_ body: [UInt8]) -> [UInt8] {
   fatalError("package too large")
 }
 
-/// A definition block whose one scope `scope` (a four-character name under
-/// the root) holds `objects`.
-private func definitionBlock(scope: String, _ objects: [UInt8]) -> [UInt8] {
-  let scope = [0x10] + package([0x5c] + Array(scope.utf8) + objects)
+/// A definition table around one already encoded top-level AML object.
+private func definitionTable(_ object: [UInt8]) -> [UInt8] {
   var table = Array("SSDT".utf8)
-  let length = UInt32(36 + scope.count)
+  let length = UInt32(36 + object.count)
   table += (0..<4).map { UInt8(length >> (8 * $0) & 0xff) }
   table += [2, 0] + Array("TARWIN".utf8) + Array("PWRBENCH".utf8) + [1, 0, 0, 0]
   table += Array("TWIN".utf8) + [1, 0, 0, 0]
-  table += scope
+  table += object
   table[9] = 0 &- table.reduce(0, &+)
   return table
+}
+
+/// A definition block whose one scope `scope` (a four-character name under
+/// the root) holds `objects`.
+private func definitionBlock(scope: String, _ objects: [UInt8]) -> [UInt8] {
+  definitionTable([0x10] + package([0x5c] + Array(scope.utf8) + objects))
 }
 
 private func numberedName(_ lead: UInt8, _ position: Int) -> [UInt8] {
@@ -202,4 +206,85 @@ func performanceBlock(count: Int, firstUID: UInt32, like sources: [String]) -> [
     devices += [0x5b, 0x82] + package(body)
   }
   return definitionBlock(scope: "_SB_", devices)
+}
+
+/// A method whose body is already encoded AML. `argumentCount` is the ACPI
+/// method flag count; the tests use small bodies so argument passing and
+/// return shape remain exact rather than hidden behind fixture constants.
+func wakeMethod(_ name: String, argumentCount: UInt8, body: [UInt8]) -> [UInt8] {
+  precondition(name.utf8.count == 4 && argumentCount <= 7)
+  return [0x14] + wakePackageLength(Array(name.utf8) + [argumentCount] + body)
+}
+
+/// AML `Store(ArgN, name)` for a same-namespace integer object.
+func wakeStoreArgument(_ argument: UInt8, to name: String) -> [UInt8] {
+  precondition(argument < 7 && name.utf8.count == 4)
+  return [0x70, 0x68 + argument] + Array(name.utf8)
+}
+
+/// AML `Return(value)` around an already encoded object.
+func wakeReturn(_ value: [UInt8]) -> [UInt8] {
+  [0xa4] + value
+}
+
+/// One AML-encoded `_CPC` package element for a dynamic fixture.
+enum CpcFixtureEntry {
+  case integer(UInt32)
+  case register(space: UInt8, bitWidth: UInt8, bitOffset: UInt8, address: UInt64, accessSize: UInt8)
+  case nullRegister
+}
+
+private func fixtureInteger(_ value: UInt32) -> [UInt8] {
+  [0x0c] + (0..<4).map { UInt8(value >> (8 * $0) & 0xff) }
+}
+
+private func fixtureRegister(
+  space: UInt8, bitWidth: UInt8, bitOffset: UInt8, address: UInt64, accessSize: UInt8
+) -> [UInt8] {
+  let descriptor =
+    [0x82, 0x0c, 0x00, space, bitWidth, bitOffset, accessSize]
+    + (0..<8).map { UInt8(address >> (8 * $0) & 0xff) }
+    + [0x79, 0x00]
+  let body = [0x0a, UInt8(descriptor.count)] + descriptor
+  return [0x11] + package(body)
+}
+
+private func fixtureCpcElement(_ entry: CpcFixtureEntry) -> [UInt8] {
+  switch entry {
+  case .integer(let value):
+    return fixtureInteger(value)
+  case .register(let space, let bitWidth, let bitOffset, let address, let accessSize):
+    return fixtureRegister(
+      space: space, bitWidth: bitWidth, bitOffset: bitOffset,
+      address: address, accessSize: accessSize)
+  case .nullRegister:
+    return fixtureRegister(space: 0, bitWidth: 0, bitOffset: 0, address: 0, accessSize: 0)
+  }
+}
+
+/// A one-processor SSDT carrying exactly the supplied `_CPC` elements. The
+/// helper is intentionally small AML rather than a mutation of the compiled
+/// fixtures: malformed-object tests can change one entry while keeping the
+/// rest of the namespace valid.
+func collaborativeControlBlock(uid: UInt32, entries: [CpcFixtureEntry]) -> [UInt8] {
+  var encodedElements: [UInt8] = []
+  for entry in entries { encodedElements += fixtureCpcElement(entry) }
+  let packageBody = [UInt8(entries.count)] + encodedElements
+  let cpc = [0x12] + package(packageBody)
+
+  var device = numberedName(0x43, 0)
+  device += [0x08] + Array("_HID".utf8) + [0x0d] + Array("ACPI0007".utf8) + [0]
+  device += dword("_UID", uid)
+  device += [0x08] + Array("_CPC".utf8) + cpc
+  let deviceObject = [0x5b, 0x82] + package(device)
+  return definitionBlock(scope: "_SB_", deviceObject)
+}
+
+/// An SSDT that reopens `\_SB.<device>` and adds one integer Name object.
+/// Runtime-object tests use this to vary `_PDL` without recompiling the
+/// machine fixture or duplicating an object already present there.
+func processorIntegerScopeBlock(device: String, name: String, value: UInt32) -> [UInt8] {
+  let path = [0x5c, 0x2e] + Array("_SB_".utf8) + Array(device.utf8)
+  let object = dword(name, value)
+  return definitionTable([0x10] + package(path + object))
 }

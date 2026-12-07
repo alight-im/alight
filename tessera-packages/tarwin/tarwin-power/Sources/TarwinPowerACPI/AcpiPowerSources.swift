@@ -85,6 +85,9 @@ public enum AcpiPowerSourceFailure: UInt8, Equatable, Sendable, Error {
   case malformedPowerSource = 2
   case capacity = 3
   case absent = 4
+  /// The caller asked for a control input outside the range ACPI defines,
+  /// so no firmware method was invoked.
+  case invalidInput = 5
 }
 
 private struct PendingPowerSource {
@@ -128,7 +131,7 @@ private func acpiPowerSourceReference<Host: AcpiHost>(
   guard case .reference(let reference) = value else { return nil }
   switch reference {
   case .node(let node): return acpi.path(of: node) == nil ? nil : node
-  case .unresolved(let path, let scope): return acpi.lookup(path.bytes, from: scope)
+  case .unresolved(let path, let scope): return acpi.acpiResolveEncodedName(path.bytes, from: scope)
   case .local(_, _), .argument(_, _), .element(_, _), .byte(_, _): return nil
   }
 }
@@ -312,4 +315,76 @@ public func acpiPowerSourceOnline<Host: AcpiHost>(
     }
     return .success(online == 1)
   }
+}
+
+/// `_PCS`: the current rated output of one power source.
+///
+/// The output power is milliwatts and `0xffffffff` is ACPI's unavailable
+/// marker. Revision and the three reserved bytes are validated exactly; the
+/// interpreter represents both integer fields as values, so no width
+/// coercion is invented here.
+public struct AcpiPowerSourceCurrentStatus: Equatable, Sendable {
+  public static let unavailableOutput: UInt32 = 0xffff_ffff
+
+  public let currentOutputMilliwatts: UInt32
+
+  public init(currentOutputMilliwatts: UInt32) {
+    self.currentOutputMilliwatts = currentOutputMilliwatts
+  }
+
+  public var outputIsUnavailable: Bool { currentOutputMilliwatts == Self.unavailableOutput }
+}
+
+/// Evaluate revision-one `_PCS` for a power-source device.
+public func acpiPowerSourceCurrentStatus<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, powerSource node: AcpiNodeID
+) -> Result<AcpiPowerSourceCurrentStatus, AcpiPowerSourceFailure> {
+  guard acpi.kind(of: node) == .device else { return .failure(.absent) }
+  switch acpi.ownValue(node, acpiName("_PCS")) {
+  case .absent: return .failure(.absent)
+  case .failed: return .failure(.evaluation)
+  case .value(let value):
+    guard case .package(let package) = value, package.elements.count == 3,
+      acpiPowerSourceInteger(&acpi, package.elements[0]) == 1,
+      acpiPowerSourceInteger(&acpi, package.elements[1]) == 0,
+      let output = acpiPowerSourceInteger(&acpi, package.elements[2])
+    else { return .failure(.malformedPowerSource) }
+    return .success(AcpiPowerSourceCurrentStatus(currentOutputMilliwatts: output))
+  }
+}
+
+/// The trip point `_PST` can program.
+public enum AcpiPowerSourceThreshold: UInt32, Equatable, Sendable {
+  /// Clear all power-source threshold trip points. The value must be zero.
+  case clearAll = 0
+  case currentOutputPower = 1
+}
+
+/// Program `_PST` at revision one and return ACPI's exact status DWORD.
+///
+/// Zero is success, one an invalid threshold value, two hardware timeout,
+/// three unknown hardware error, four unsupported threshold type, five
+/// unsupported revision and six or above reserved. When the static `_PIF`
+/// maximum is supplied, a nonzero current-output threshold above it is
+/// rejected before firmware is invoked; zero disables the selected
+/// threshold. Clearing every threshold requires value zero.
+public func acpiPowerSourceSetStatusThreshold<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, powerSource node: AcpiNodeID,
+  threshold: AcpiPowerSourceThreshold, value: UInt32, maximumOutputMilliwatts: UInt32?
+) -> Result<UInt32, AcpiPowerSourceFailure> {
+  if threshold == .clearAll {
+    guard value == 0 else { return .failure(.invalidInput) }
+  } else if let maximumOutputMilliwatts, value > maximumOutputMilliwatts {
+    return .failure(.invalidInput)
+  }
+  guard acpi.kind(of: node) == .device else { return .failure(.absent) }
+  guard let method = acpi.ownObject(node, acpiName("_PST")) else { return .failure(.absent) }
+  guard
+    case .success(let answer) = acpi.evaluate(method, [
+      .integer(1), .integer(UInt64(threshold.rawValue)), .integer(UInt64(value)),
+    ])
+  else { return .failure(.evaluation) }
+  guard let plain = acpi.plain(answer), let status = acpiPowerSourceInteger(&acpi, plain)
+  else { return .failure(.malformedPowerSource) }
+  return .success(status)
 }

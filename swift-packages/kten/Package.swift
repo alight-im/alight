@@ -12,6 +12,7 @@ let package = Package(
   targets: [
     .target(name: "Kten"),
     .testTarget(name: "KtenTests", dependencies: ["Kten"]),
+    .executableTarget(name: "kten-benchmark", dependencies: ["Kten"]),
   ],
   swiftLanguageModes: [.v6]
 )

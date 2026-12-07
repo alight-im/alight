@@ -97,10 +97,31 @@ public struct AcpiCollaborativeControl: Equatable, Sendable {
   public let desiredPerformance: AcpiPerformanceValue
   public let minimumPerformance: AcpiPerformanceValue
   public let maximumPerformance: AcpiPerformanceValue
+  /// Optional register for the least performance the platform may deliver
+  /// while optimising below the desired-performance request.
+  public let performanceReductionTolerance: AcpiPerformanceValue
+  /// Optional register carrying the nominal millisecond window between
+  /// delivered-performance counter reads.
+  public let timeWindow: AcpiPerformanceValue
+  /// Minimum seconds in which either feedback counter may wrap. Integer zero
+  /// and a null register both mean no stated wraparound bound.
+  public let counterWraparoundTime: AcpiPerformanceValue
   /// The counter pair whose ratio is the performance delivered.
   public let referenceCounter: AcpiPerformanceRegister
   public let deliveredCounter: AcpiPerformanceRegister
+  /// Sticky register whose low bits report desired and minimum-performance
+  /// excursions; decode a read with `AcpiPerformanceLimitation`.
+  public let performanceLimited: AcpiPerformanceValue
   public let enable: AcpiPerformanceValue
+  /// Integer one or a writable register enabling autonomous performance
+  /// selection. Zero or a null register means unsupported.
+  public let autonomousSelectionEnable: AcpiPerformanceValue
+  /// Optional autonomous-selection activity-window register. Values written
+  /// to it use ACPI's ten-bit significand/exponent encoding decoded by
+  /// `acpiAutonomousActivityWindowNanoseconds`.
+  public let autonomousActivityWindow: AcpiPerformanceValue
+  /// Optional autonomous-selection energy/performance preference register.
+  public let energyPerformancePreference: AcpiPerformanceValue
   /// Revision 2 on: the reference counter's rate; absent means nominal.
   public let referencePerformance: AcpiPerformanceValue
   /// Revision 3 on: megahertz at lowest and at nominal performance.
@@ -353,6 +374,71 @@ public func acpiPerformanceLimit<Host: AcpiHost>(
   return highest == 0 ? nil : highest
 }
 
+/// The lowest frequency ACPI passive thermal control may select through
+/// `_PDL`, as a frequency floor.
+///
+/// `_PDL` is positional in the original `_PSS`: it names the entry number of
+/// the lowest-performance state OSPM may use. Because the decoded state
+/// slice is ascending in frequency while `firmwareIndex` preserves the
+/// original position, this function resolves the position back to exact
+/// frequency evidence. A processor without `_PDL` may use the slowest state
+/// in its table. Nil means the CPU has no states, evaluation failed, the
+/// object is not an integer, or the position is outside the table; callers
+/// fail the affected input closed rather than trusting stale evidence.
+public func acpiPerformanceDepthLimit<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, cpu: AcpiCPUPerformance,
+  states: UnsafeBufferPointer<AcpiPerformanceState>
+) -> UInt64? {
+  guard cpu.stateCount > 0, cpu.stateStart >= 0, cpu.stateCount <= states.count - cpu.stateStart
+  else { return nil }
+  let position: UInt64
+  switch acpi.ownValue(cpu.node, acpiName("_PDL")) {
+  case .absent: return states[cpu.stateStart].frequencyHz
+  case .failed: return nil
+  case .value(.integer(let value)): position = value
+  case .value: return nil
+  }
+  guard position < UInt64(cpu.stateCount) else { return nil }
+  for index in cpu.stateStart..<cpu.stateStart + cpu.stateCount
+  where UInt64(states[index].firmwareIndex) == position {
+    return states[index].frequencyHz
+  }
+  return nil
+}
+
+/// The frequency range ACPI passive thermal control may use after joining
+/// `_PPC` and `_PDL`.
+public struct AcpiPerformanceControlRange: Equatable, Sendable {
+  /// The lowest frequency `_PDL` permits, clamped to `_PPC` on conflict.
+  public let minimumFrequencyHz: UInt64
+  /// The highest frequency `_PPC` permits.
+  public let maximumFrequencyHz: UInt64
+
+  public init(minimumFrequencyHz: UInt64, maximumFrequencyHz: UInt64) {
+    self.minimumFrequencyHz = minimumFrequencyHz
+    self.maximumFrequencyHz = maximumFrequencyHz
+  }
+}
+
+/// Evaluate the `_PPC`/`_PDL` control range of one processor.
+///
+/// `_PDL` bounds how far passive thermal control may reduce performance and
+/// `_PPC` bounds the fastest currently usable state. ACPI requires `_PPC` to
+/// win a contradictory pair because that is the power-limiting answer; when
+/// the depth floor is above the present ceiling the range therefore collapses
+/// to the ceiling rather than inventing states outside it. Nil means either
+/// input is absent from a stateless CPU, malformed or unevaluable.
+public func acpiPerformanceControlRange<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, cpu: AcpiCPUPerformance,
+  states: UnsafeBufferPointer<AcpiPerformanceState>
+) -> AcpiPerformanceControlRange? {
+  guard let maximum = acpiPerformanceLimit(&acpi, cpu: cpu, states: states),
+    let floor = acpiPerformanceDepthLimit(&acpi, cpu: cpu, states: states)
+  else { return nil }
+  return AcpiPerformanceControlRange(
+    minimumFrequencyHz: min(floor, maximum), maximumFrequencyHz: maximum)
+}
+
 /// The scheduler's firmware power states (§12.7) for one CPU's energy slice
 /// as `acpiPerformanceStates` wrote it. Performance is the frequency in
 /// megahertz, the unit `_PSS` states it in; only ratios within one CPU
@@ -498,13 +584,73 @@ private func collaborativeControl<Host: AcpiHost>(
     if case .value(0) = entries[index] { return .absent }
     return entries[index]
   }
+  /// ACPI defines several `_CPC` entries as register descriptors rather than
+  /// scalar evidence. Integer zero is still accepted as the historical
+  /// unsupported marker because it carries no writable value; any other
+  /// integer where only hardware register access can mean anything is
+  /// malformed rather than silently recast as a scalar.
+  func optionalRegister(_ index: Int) -> AcpiPerformanceValue? {
+    switch optional(index) {
+    case .absent: return .absent
+    case .register: return optional(index)
+    case .value: return nil
+    }
+  }
+  /// Integer evidence is a DWORD and therefore satisfies every scalar field
+  /// width ACPI states in terms of bits. Width validation here is for
+  /// register descriptors; unsupported/null entries carry no width.
+  func registerWidth(_ value: AcpiPerformanceValue, in widths: ClosedRange<UInt8>) -> Bool {
+    guard case .register(let register) = value else { return true }
+    return widths.contains(register.bitWidth)
+  }
+  func registerWidth(_ value: AcpiPerformanceValue, atLeast minimum: UInt8) -> Bool {
+    guard case .register(let register) = value else { return true }
+    return register.bitWidth >= minimum
+  }
+
   let highest = optional(2)
   let nominal = optional(3)
   let lowestNonlinear = optional(4)
   let lowest = optional(5)
   guard highest != .absent, nominal != .absent, lowestNonlinear != .absent, lowest != .absent,
-    case .register(let reference) = entries[13], case .register(let delivered) = entries[14]
+    case .register(let reference) = entries[13], case .register(let delivered) = entries[14],
+    let guaranteed = optionalRegister(6), let desired = optionalRegister(7),
+    let minimum = optionalRegister(8), let maximum = optionalRegister(9),
+    let reductionTolerance = optionalRegister(10), let timeWindow = optionalRegister(11),
+    let performanceLimited = optionalRegister(15), let enable = optionalRegister(16),
+    let activityWindow = optionalRegister(18), let energyPreference = optionalRegister(19)
   else { return nil }
+  let autonomousSelection = optional(17)
+  let wraparound = optional(12)
+  let referencePerformance = optional(20)
+  let lowestFrequency = optional(21)
+  let nominalFrequency = optional(22)
+  guard registerWidth(highest, in: 8...32), registerWidth(nominal, in: 8...32),
+    registerWidth(lowestNonlinear, in: 8...32), registerWidth(lowest, in: 8...32),
+    registerWidth(guaranteed, in: 8...32), registerWidth(desired, in: 8...32),
+    registerWidth(minimum, in: 8...32), registerWidth(maximum, in: 8...32),
+    registerWidth(reductionTolerance, in: 8...32), registerWidth(timeWindow, in: 8...32),
+    registerWidth(performanceLimited, atLeast: 2), registerWidth(enable, atLeast: 1),
+    registerWidth(autonomousSelection, atLeast: 1), registerWidth(activityWindow, in: 10...10),
+    registerWidth(energyPreference, in: 4...8), registerWidth(referencePerformance, in: 8...32),
+    registerWidth(lowestFrequency, in: 32...32), registerWidth(nominalFrequency, in: 32...32),
+    reference.bitWidth == 32 || reference.bitWidth == 64,
+    delivered.bitWidth == 32 || delivered.bitWidth == 64
+  else { return nil }
+  // Minimum and Maximum Performance are one optional facility in ACPI: the
+  // platform implements both or neither, never one half of the bounds pair.
+  guard (minimum == .absent) == (maximum == .absent) else { return nil }
+  if case .value(let selection) = autonomousSelection {
+    guard selection <= 1 else { return nil }
+  }
+  if case .register(let wraparoundRegister) = wraparound {
+    guard wraparoundRegister.bitWidth == 32 || wraparoundRegister.bitWidth == 64 else { return nil }
+  }
+  // Desired Performance can be absent only in the autonomous-selection form
+  // ACPI defines. Whether the machine also negotiated CPPC2 through `_OSC` is
+  // composition evidence, but without even the integer-one autonomous marker
+  // there is no possible valid absent-desired package.
+  guard desired != .absent || autonomousSelection == .value(1) else { return nil }
   // Lowest ≤ lowest nonlinear ≤ nominal ≤ highest, wherever two neighbours
   // are both stated as numbers.
   let levels = [lowest, lowestNonlinear, nominal, highest]
@@ -517,9 +663,12 @@ private func collaborativeControl<Host: AcpiHost>(
   return AcpiCollaborativeControl(
     revision: UInt8(revision), highestPerformance: highest, nominalPerformance: nominal,
     lowestNonlinearPerformance: lowestNonlinear, lowestPerformance: lowest,
-    guaranteedPerformance: optional(6), desiredPerformance: optional(7),
-    minimumPerformance: optional(8), maximumPerformance: optional(9),
-    referenceCounter: reference, deliveredCounter: delivered, enable: optional(16),
-    referencePerformance: optional(20), lowestFrequencyMHz: optional(21),
-    nominalFrequencyMHz: optional(22))
+    guaranteedPerformance: guaranteed, desiredPerformance: desired,
+    minimumPerformance: minimum, maximumPerformance: maximum,
+    performanceReductionTolerance: reductionTolerance, timeWindow: timeWindow,
+    counterWraparoundTime: wraparound, referenceCounter: reference,
+    deliveredCounter: delivered, performanceLimited: performanceLimited, enable: enable,
+    autonomousSelectionEnable: autonomousSelection, autonomousActivityWindow: activityWindow,
+    energyPerformancePreference: energyPreference, referencePerformance: referencePerformance,
+    lowestFrequencyMHz: lowestFrequency, nominalFrequencyMHz: nominalFrequency)
 }

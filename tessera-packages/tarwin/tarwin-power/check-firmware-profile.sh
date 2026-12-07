@@ -1,8 +1,11 @@
 #!/bin/sh
-# Builds the devicetree idle-state, thermal-zone, operating-point, clock,
-# assigned-clock, wake-source, power-domain and regulator decoders
-# (Sources/TarwinPowerFirmware) as non-allocating Embedded Swift for the
-# three ISAs, with profile/FirmwareProfile.swift instantiating them over a
+# Builds the devicetree idle-state, thermal-zone, thermal-cooling,
+# operating-point, operating-point-dependency, clock, assigned-clock,
+# basic-clock and basic-clock-rate resolution, interconnect, wake-source,
+# power-domain, regulator, system-power decoders and terminal-handler chain projections
+# (Sources/TarwinPowerFirmware) as
+# non-allocating Embedded Swift for the three ISAs, with
+# profile/FirmwareProfile.swift instantiating them over a
 # pinned blob so the specialized code is checked too.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

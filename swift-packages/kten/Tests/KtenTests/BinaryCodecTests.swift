@@ -73,4 +73,19 @@ struct BinaryCodecTests {
     // Magic and version, the string tag, one length byte, three UTF-8 bytes.
     #expect(Array(data) == [0x4b, 0x54, 0x45, 0x4e, 1, 6, 3, 0x61, 0x62, 0x63])
   }
+
+  /// A volume's file index holds hundreds of thousands of entries: a long
+  /// array of objects and an object of as many members both come back whole
+  /// and in order.
+  @Test func aDocumentOfManyMembersRoundTrips() throws {
+    var entries: [KtenValue] = []
+    var byPath: [String: KtenValue] = [:]
+    for index in 0 ..< 50_000 {
+      let entry = KtenValue.object(["path": .string("files/\(index)"), "size": .unsigned(UInt64(index)), "chunks": .array([.string("c\(index)")])])
+      entries.append(entry)
+      byPath["files/\(index)"] = entry
+    }
+    let document = KtenValue.object(["entries": .array(entries), "byPath": .object(byPath)])
+    #expect(try KtenBinaryCodec.decode(KtenBinaryCodec.encode(document)) == document)
+  }
 }

@@ -4,6 +4,25 @@ import TarwinPowerACPI
 import TarwinSched
 import XCTest
 
+private func validCollaborativeEntries() -> [CpcFixtureEntry] {
+  func register(
+    _ address: UInt64, width: UInt8 = 32, access: UInt8 = 4, space: UInt8 = 0x7f
+  ) -> CpcFixtureEntry {
+    .register(space: space, bitWidth: width, bitOffset: 0, address: address, accessSize: access)
+  }
+  return [
+    .integer(23), .integer(3),
+    .integer(300), .integer(200), .integer(100), .integer(50),
+    register(0x1000), register(0x1004), register(0x1008), register(0x100c),
+    register(0x1010), register(0x1014), .integer(90),
+    register(0x1020, width: 64), register(0x1028, width: 64),
+    register(0x1030, width: 8, access: 1), register(0x1031, width: 1, access: 1),
+    .integer(1), register(0x1032, width: 10, access: 2),
+    register(0x1034, width: 8, access: 1),
+    .integer(150), .integer(800), .integer(2_400),
+  ]
+}
+
 final class AcpiPerformanceStateTests: XCTestCase {
   func testAProcessorsStatesAscendInFrequencyWithTheirPower() throws {
     var acpi = loaded(perfTable)
@@ -135,6 +154,48 @@ final class AcpiPerformanceStateTests: XCTestCase {
     }
   }
 
+  func testDepthLimitsFormPassiveControlRangeAndPresentCapabilitiesWinConflicts() throws {
+    func range(_ depth: UInt32?, _ body: (AcpiPerformanceControlRange?) throws -> Void) throws {
+      let tables = depth.map {
+        [perfTable, processorIntegerScopeBlock(device: "PR01", name: "_PDL", value: $0)]
+      } ?? [perfTable]
+      var acpi = tables.count > 1 ? loaded(tables[0], tables[1]) : loaded(tables[0])
+      let decoded = try performance(&acpi, uids: [0, 1]).get()
+      try decoded.states.withUnsafeBufferPointer { states in
+        try body(acpiPerformanceControlRange(&acpi, cpu: decoded.cpus[1], states: states))
+      }
+    }
+
+    // No depth object: passive control may use the whole `_PSS`, while the
+    // method `_PPC` of PR01 still excludes its fastest state.
+    try range(nil) { range in
+      let range = try XCTUnwrap(range)
+      XCTAssertEqual(range.minimumFrequencyHz, 1_000_000_000)
+      XCTAssertEqual(range.maximumFrequencyHz, 2_000_000_000)
+    }
+    // `_PDL` positions count in firmware order: 2 is the slowest state and
+    // therefore no extra restriction below the existing ceiling.
+    try range(2) { range in
+      let range = try XCTUnwrap(range)
+      XCTAssertEqual(range.minimumFrequencyHz, 1_000_000_000)
+      XCTAssertEqual(range.maximumFrequencyHz, 2_000_000_000)
+    }
+    // Position 1 forbids the slowest state, producing a genuine floor.
+    try range(1) { range in
+      let range = try XCTUnwrap(range)
+      XCTAssertEqual(range.minimumFrequencyHz, 2_000_000_000)
+      XCTAssertEqual(range.maximumFrequencyHz, 2_000_000_000)
+    }
+    // A contradictory shallow floor cannot make passive control choose the
+    // fastest state forbidden by the present-capability ceiling.
+    try range(0) { range in
+      let range = try XCTUnwrap(range)
+      XCTAssertEqual(range.minimumFrequencyHz, 2_000_000_000)
+      XCTAssertEqual(range.maximumFrequencyHz, 2_000_000_000)
+    }
+    try range(3) { range in XCTAssertNil(range) }
+  }
+
   func testCollaborativeControlStatesLevelsAndRegisters() throws {
     var acpi = loaded(perfTable)
     let decoded = try performance(&acpi, uids: [3, 4, 6]).get()
@@ -178,6 +239,172 @@ final class AcpiPerformanceStateTests: XCTestCase {
     XCTAssertEqual(first.revision, 1)
     XCTAssertEqual(first.enable, .absent)
     XCTAssertEqual(decoded.cpus[2].stateCount, 3)
+  }
+
+  func testCollaborativeControlCarriesEveryRevisionThreeControlField() throws {
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: validCollaborativeEntries()))
+    let decoded = try performance(&acpi, uids: [0]).get()
+    let control = try XCTUnwrap(decoded.cpus[0].collaborative)
+
+    XCTAssertEqual(control.revision, 3)
+    guard case .register(let guaranteed) = control.guaranteedPerformance,
+      case .register(let desired) = control.desiredPerformance,
+      case .register(let minimum) = control.minimumPerformance,
+      case .register(let maximum) = control.maximumPerformance,
+      case .register(let reduction) = control.performanceReductionTolerance,
+      case .register(let timeWindow) = control.timeWindow,
+      case .register(let limited) = control.performanceLimited,
+      case .register(let enable) = control.enable,
+      case .register(let activity) = control.autonomousActivityWindow,
+      case .register(let preference) = control.energyPerformancePreference
+    else { return XCTFail("register evidence was not preserved") }
+    XCTAssertEqual(guaranteed.address, 0x1000)
+    XCTAssertEqual(desired.address, 0x1004)
+    XCTAssertEqual(minimum.address, 0x1008)
+    XCTAssertEqual(maximum.address, 0x100c)
+    XCTAssertEqual(reduction.address, 0x1010)
+    XCTAssertEqual(timeWindow.address, 0x1014)
+    XCTAssertEqual(control.counterWraparoundTime, .value(90))
+    XCTAssertEqual(control.referenceCounter.address, 0x1020)
+    XCTAssertEqual(control.referenceCounter.bitWidth, 64)
+    XCTAssertEqual(control.deliveredCounter.address, 0x1028)
+    XCTAssertEqual(limited.address, 0x1030)
+    XCTAssertEqual(enable.address, 0x1031)
+    XCTAssertEqual(control.autonomousSelectionEnable, .value(1))
+    XCTAssertEqual(activity.address, 0x1032)
+    XCTAssertEqual(activity.bitWidth, 10)
+    XCTAssertEqual(preference.address, 0x1034)
+    XCTAssertEqual(control.referencePerformance, .value(150))
+    XCTAssertEqual(control.lowestFrequencyMHz, .value(800))
+    XCTAssertEqual(control.nominalFrequencyMHz, .value(2_400))
+
+    let request = try XCTUnwrap(acpiCollaborativeRequest(control))
+    XCTAssertEqual(request.desired?.address, 0x1004)
+    XCTAssertEqual(request.minimum?.address, 0x1008)
+    XCTAssertEqual(request.maximum?.address, 0x100c)
+    XCTAssertEqual(request.performanceReductionTolerance?.address, 0x1010)
+    XCTAssertEqual(request.timeWindow?.address, 0x1014)
+    XCTAssertEqual(request.performanceLimited?.address, 0x1030)
+    XCTAssertEqual(request.enable?.address, 0x1031)
+    XCTAssertNil(request.autonomousSelection)
+    XCTAssertEqual(request.autonomousActivityWindow?.address, 0x1032)
+    XCTAssertEqual(request.energyPerformancePreference?.address, 0x1034)
+  }
+
+  func testRegisterOnlyCollaborativeEntriesRejectScalarControlValues() {
+    for position in [6, 7, 8, 9, 10, 11, 15, 16, 18, 19] {
+      var entries = validCollaborativeEntries()
+      entries[position] = .integer(7)
+      var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+      XCTAssertEqual(
+        performance(&acpi, uids: [0]).failure, .malformedTable, "entry \(position)")
+    }
+  }
+
+  func testFeedbackCountersRequireTheirArchitecturalWidths() {
+    for position in [13, 14] {
+      var entries = validCollaborativeEntries()
+      entries[position] = .register(
+        space: 0x7f, bitWidth: 16, bitOffset: 0, address: 0x2000, accessSize: 2)
+      var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+      XCTAssertEqual(performance(&acpi, uids: [0]).failure, .malformedTable)
+    }
+
+    var entries = validCollaborativeEntries()
+    entries[12] = .register(
+      space: 0x7f, bitWidth: 8, bitOffset: 0, address: 0x2008, accessSize: 1)
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    XCTAssertEqual(performance(&acpi, uids: [0]).failure, .malformedTable)
+  }
+
+  func testCollaborativeRegisterWidthsAndBoundPairingAreValidated() throws {
+    for (position, width) in [(2, 64), (6, 64), (15, 1), (18, 9), (19, 9)] {
+      var entries = validCollaborativeEntries()
+      entries[position] = .register(
+        space: 0x7f, bitWidth: UInt8(width), bitOffset: 0, address: 0x3000, accessSize: 4)
+      var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+      XCTAssertEqual(
+        performance(&acpi, uids: [0]).failure, .malformedTable, "entry \(position)")
+    }
+
+    // Minimum and maximum are implemented together or not at all.
+    var entries = validCollaborativeEntries()
+    entries[8] = .nullRegister
+    var half = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    XCTAssertEqual(performance(&half, uids: [0]).failure, .malformedTable)
+    entries[9] = .nullRegister
+    var neither = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    _ = try performance(&neither, uids: [0]).get()
+
+    entries[17] = .integer(2)
+    var selection = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    XCTAssertEqual(performance(&selection, uids: [0]).failure, .malformedTable)
+  }
+
+  func testAbsentDesiredPerformanceRequiresIntegerAutonomousSelection() throws {
+    var entries = validCollaborativeEntries()
+    entries[7] = .nullRegister
+    var autonomous = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let decoded = try performance(&autonomous, uids: [0]).get()
+    XCTAssertEqual(decoded.cpus[0].collaborative?.desiredPerformance, .absent)
+    XCTAssertEqual(decoded.cpus[0].collaborative?.autonomousSelectionEnable, .value(1))
+
+    entries[17] = .integer(0)
+    var manual = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    XCTAssertEqual(performance(&manual, uids: [0]).failure, .malformedTable)
+  }
+
+  func testPerformanceCounterArithmeticFollowsTheCPCContract() {
+    XCTAssertEqual(
+      acpiPerformanceCounterDelta(from: 0xffff_fff0, to: 7, bitWidth: 32), 23)
+    XCTAssertEqual(
+      acpiPerformanceCounterDelta(from: UInt64.max - 3, to: 3, bitWidth: 64), 7)
+    XCTAssertNil(acpiPerformanceCounterDelta(from: 0x1_0000_0000, to: 0, bitWidth: 32))
+    XCTAssertNil(acpiPerformanceCounterDelta(from: 0, to: 0, bitWidth: 16))
+
+    XCTAssertEqual(
+      acpiCollaborativeDeliveredPerformance(
+        referenceDelta: 1_000, deliveredDelta: 500, referencePerformance: 200), 100)
+    XCTAssertEqual(
+      acpiCollaborativeDeliveredPerformance(
+        referenceDelta: 3, deliveredDelta: 2, referencePerformance: 300), 200)
+    XCTAssertNil(
+      acpiCollaborativeDeliveredPerformance(
+        referenceDelta: 0, deliveredDelta: 2, referencePerformance: 300))
+    XCTAssertNil(
+      acpiCollaborativeDeliveredPerformance(
+        referenceDelta: 1, deliveredDelta: UInt64.max, referencePerformance: UInt32.max))
+    XCTAssertFalse(acpiPerformanceCountersMayHaveWrapped(elapsedSeconds: 90, counterWraparoundTime: 90))
+    XCTAssertTrue(acpiPerformanceCountersMayHaveWrapped(elapsedSeconds: 91, counterWraparoundTime: 90))
+    XCTAssertFalse(acpiPerformanceCountersMayHaveWrapped(elapsedSeconds: UInt64.max, counterWraparoundTime: 0))
+  }
+
+  func testAutonomousActivityWindowEncodingIsExactAndRejectsRounding() throws {
+    XCTAssertEqual(acpiAutonomousActivityWindowNanoseconds(0), 0)
+    XCTAssertEqual(acpiAutonomousActivityWindowNanoseconds(1), 1_000)
+    XCTAssertEqual(acpiAutonomousActivityWindowNanoseconds(0x3ff), 1_270_000_000_000)
+    XCTAssertNil(acpiAutonomousActivityWindowNanoseconds(0x400))
+    XCTAssertNil(acpiAutonomousActivityWindowNanoseconds(0x80))
+
+    for nanoseconds: UInt64 in [1_000, 1_000_000, 1_270_000_000_000] {
+      let encoded = try XCTUnwrap(acpiAutonomousActivityWindowEncoding(nanoseconds: nanoseconds))
+      XCTAssertEqual(acpiAutonomousActivityWindowNanoseconds(UInt64(encoded)), nanoseconds)
+    }
+    XCTAssertEqual(acpiAutonomousActivityWindowEncoding(nanoseconds: 0), 0)
+    XCTAssertNil(acpiAutonomousActivityWindowEncoding(nanoseconds: 1_500))
+    XCTAssertNil(acpiAutonomousActivityWindowEncoding(nanoseconds: 1_271_000_000_000))
+  }
+
+  func testPerformanceLimitedBitsAreDecodedWithoutMaskingReservedInput() {
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 0), AcpiPerformanceLimitation(rawValue: 0))
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 1)?.desiredExcursion, true)
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 1)?.minimumExcursion, false)
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 2)?.desiredExcursion, false)
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 2)?.minimumExcursion, true)
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 3)?.desiredExcursion, true)
+    XCTAssertEqual(AcpiPerformanceLimitation(rawValue: 3)?.minimumExcursion, true)
+    XCTAssertNil(AcpiPerformanceLimitation(rawValue: 4))
+    XCTAssertNil(AcpiPerformanceLimitation(rawValue: UInt64.max))
   }
 
   func testOnlyAProcessorsOwnObjectsCount() throws {
@@ -293,4 +520,83 @@ final class AcpiPerformanceStateTests: XCTestCase {
     // a shared machine; a quadratic decode would be 16 times slower).
     XCTAssertLessThan(large, max(small, 50) * 8)
   }
+
+  /// Runtime CPPC resolution reads register-backed levels as one coherent
+  /// numeric snapshot, including capacity evidence the static integer-only
+  /// convenience property cannot manufacture.
+  func testCollaborativeResolutionReadsRegisterLevelsAsOneSnapshot() throws {
+    func register(_ address: UInt64, offset: UInt8 = 0, width: UInt8 = 32) -> CpcFixtureEntry {
+      .register(space: 0x7f, bitWidth: width, bitOffset: offset, address: address, accessSize: 4)
+    }
+    var entries = validCollaborativeEntries()
+    for (index, address) in [(2, 0x4000), (3, 0x4004), (4, 0x4008), (5, 0x400c), (6, 0x4010)] {
+      entries[index] = register(UInt64(address))
+    }
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let decoded = try performance(&acpi, uids: [0]).get()
+    let control = try XCTUnwrap(decoded.cpus[0].collaborative)
+    XCTAssertNil(control.firmwareCapacity)
+    let values: [UInt64: UInt64] = [
+      0x4000: 300, 0x4004: 200, 0x4008: 100, 0x400c: 50, 0x4010: 250,
+    ]
+    let resolved = try acpiResolveCollaborativePerformanceLevels(control) { register in
+      values[register.address]
+    }.get()
+    XCTAssertEqual(resolved.highestPerformance, 300)
+    XCTAssertEqual(resolved.nominalPerformance, 200)
+    XCTAssertEqual(resolved.lowestNonlinearPerformance, 100)
+    XCTAssertEqual(resolved.lowestPerformance, 50)
+    XCTAssertEqual(resolved.guaranteedPerformance, 250)
+    XCTAssertEqual(resolved.referencePerformance, 150)
+    XCTAssertEqual(resolved.lowestFrequencyHz, 800_000_000)
+    XCTAssertEqual(resolved.nominalFrequencyHz, 2_400_000_000)
+    XCTAssertEqual(
+      resolved.firmwareCapacity,
+      .acpiCPPC(highestPerformance: 300, nominalPerformance: 200))
+  }
+
+  /// Register bit offsets select exactly the descriptor's field, while a
+  /// field that cannot live in the port word or cannot currently be read is
+  /// invalid input rather than a stale or zero performance level.
+  func testCollaborativeResolutionExtractsBitfieldsAndFailsClosed() throws {
+    var entries = validCollaborativeEntries()
+    entries[6] = .register(
+      space: 0x7f, bitWidth: 8, bitOffset: 4, address: 0x4100, accessSize: 4)
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let decoded = try performance(&acpi, uids: [0]).get()
+    let control = try XCTUnwrap(decoded.cpus[0].collaborative)
+    let resolved = try acpiResolveCollaborativePerformanceLevels(control) { register in
+      register.address == 0x4100 ? 0xabcd : 0
+    }.get()
+    XCTAssertEqual(resolved.guaranteedPerformance, 0xbc)
+
+    var unavailable = acpiResolveCollaborativePerformanceLevels(control) { _ in nil }
+    XCTAssertEqual(
+      unavailable.failure,
+      .registerUnavailable(.guaranteedPerformance))
+
+    entries[6] = .register(
+      space: 0x7f, bitWidth: 8, bitOffset: 60, address: 0x4100, accessSize: 4)
+    var malformedACPI = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let malformedControl = try XCTUnwrap(
+      performance(&malformedACPI, uids: [0]).get().cpus[0].collaborative)
+    unavailable = acpiResolveCollaborativePerformanceLevels(malformedControl) { _ in 0 }
+    XCTAssertEqual(
+      unavailable.failure,
+      .malformedRegister(.guaranteedPerformance))
+  }
+
+  /// Numeric input that violates ACPI's performance ordering is not a
+  /// capacity or frequency input the power composer may consume.
+  func testCollaborativeResolutionRejectsInconsistentLevelOrdering() throws {
+    var entries = validCollaborativeEntries()
+    entries[2] = .register(space: 0x7f, bitWidth: 32, bitOffset: 0, address: 0x4200, accessSize: 4)
+    var acpi = loaded(collaborativeControlBlock(uid: 0, entries: entries))
+    let control = try XCTUnwrap(performance(&acpi, uids: [0]).get().cpus[0].collaborative)
+    let resolved = acpiResolveCollaborativePerformanceLevels(control) { register in
+      register.address == 0x4200 ? 199 : 0
+    }
+    XCTAssertEqual(resolved.failure, .inconsistentOrdering)
+  }
+
 }

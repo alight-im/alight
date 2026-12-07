@@ -39,7 +39,8 @@ func treeStringList<S: ByteSource>(_ tree: S, _ item: FdtItem, holds text: Stati
   var found = false
   while at < end {
     var stop = at
-    while tree.byteAt(stop) != 0 { stop += 1 }
+    while stop < end && tree.byteAt(stop) != 0 { stop += 1 }
+    guard stop < end else { return nil }
     if treeBytesEqual(tree, at: at, length: stop - at, text) { found = true }
     at = stop + 1
   }

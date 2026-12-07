@@ -21,6 +21,8 @@ public struct AcpiPerformanceEventSlot {
   fileprivate var binding: AcpiPerformanceEventBinding?
   fileprivate var ceilingHz: UInt64 = 0
   fileprivate var ceilingValid = true
+  fileprivate var collaborativeControl: AcpiCollaborativeControl?
+  fileprivate var collaborativeLevels: AcpiCollaborativePerformanceLevels?
   fileprivate var nextFree = 0
   fileprivate var nodePrevious = -1, nodeNext = -1
   fileprivate var cpuPrevious = -1, cpuNext = -1
@@ -40,6 +42,42 @@ public struct AcpiPerformanceClusterCeiling: Equatable, Sendable {
     self.valid = valid
     self.hertz = hertz
   }
+}
+
+/// Why collaborative-control evidence could not be bound to a processor's
+/// event-table slot.
+public enum AcpiCollaborativeBindingFailure: Equatable, Sendable, Error {
+  /// No live node/CPU/cluster binding names the kernel CPU.
+  case unboundCPU
+  /// CPPC evidence was already bound; replacement after firmware notification
+  /// belongs to `refreshCollaborative` so the change is explicit evidence.
+  case alreadyBound
+  /// The numeric resolution of integer and register-backed evidence failed.
+  case invalidEvidence(AcpiCollaborativePerformanceResolutionFailure)
+}
+
+/// What refreshing one processor's CPPC evidence after Notify 0x83 or 0x85
+/// found. A refresh carries the complete resolved levels, not only the field
+/// named by the notification, because capacity, guaranteed-performance and
+/// frequency conversion inputs must never be mixed from different evaluations.
+public enum AcpiCollaborativeRefreshOutcome: Equatable, Sendable {
+  /// No live binding names the kernel CPU.
+  case unboundCPU
+  /// The processor's event binding has no CPPC evidence.
+  case noCollaborativeControl
+  /// The newly resolved valid levels are exactly those already in force.
+  case unchanged(cpu: UInt32, levels: AcpiCollaborativePerformanceLevels)
+  /// Valid replacement evidence changed highest performance, guaranteed
+  /// performance or both. A return from invalid input is a change even when
+  /// the numbers equal the last valid numbers: the intervening input was not
+  /// trustworthy.
+  case changed(
+    cpu: UInt32, levels: AcpiCollaborativePerformanceLevels,
+    highestChanged: Bool, guaranteedChanged: Bool)
+  /// The replacement control or one of its registers could not be resolved.
+  /// The slot's valid levels were cleared before this answer, so composition
+  /// cannot keep running on stale CPPC input.
+  case invalidated(cpu: UInt32, failure: AcpiCollaborativePerformanceResolutionFailure)
 }
 
 /// What one ACPI processor `Notify` did to performance input. Frequency
@@ -108,6 +146,7 @@ public struct AcpiPerformanceEventTable: ~Copyable {
     }
     for index in 0..<slots.count {
       guard slots[index].binding == nil, slots[index].nextFree == 0,
+        slots[index].collaborativeControl == nil, slots[index].collaborativeLevels == nil,
         slots[index].nodePrevious == -1, slots[index].nodeNext == -1,
         slots[index].cpuPrevious == -1, slots[index].cpuNext == -1,
         slots[index].clusterPrevious == -1, slots[index].clusterNext == -1
@@ -196,6 +235,79 @@ public struct AcpiPerformanceEventTable: ~Copyable {
     return slots[found].binding
   }
 
+  /// The valid resolved CPPC levels currently bound to one kernel CPU. Nil
+  /// means no CPPC binding or input invalidated by a failed refresh; it never
+  /// means stale levels are still safe to use.
+  public func collaborativeLevels(cpu: UInt32) -> AcpiCollaborativePerformanceLevels? {
+    guard let found = slot(cpu: cpu) else { return nil }
+    return slots[found].collaborativeLevels
+  }
+
+  /// Bind the first valid CPPC evidence of an already bound kernel CPU.
+  /// `readRegister` is the machine's synchronous register-port read of the
+  /// enclosing word. Integer and register-backed inputs are resolved as one
+  /// atomic snapshot; a resolution failure publishes nothing.
+  @discardableResult
+  public mutating func bindCollaborative(
+    cpu: UInt32, control: AcpiCollaborativeControl,
+    readRegister: (AcpiPerformanceRegister) -> UInt64?
+  ) -> Result<AcpiCollaborativePerformanceLevels, AcpiCollaborativeBindingFailure> {
+    guard let found = slot(cpu: cpu) else { return .failure(.unboundCPU) }
+    guard slots[found].collaborativeControl == nil else { return .failure(.alreadyBound) }
+    switch acpiResolveCollaborativePerformanceLevels(control, readRegister: readRegister) {
+    case .success(let levels):
+      slots[found].collaborativeControl = control
+      slots[found].collaborativeLevels = levels
+      return .success(levels)
+    case .failure(let failure):
+      return .failure(.invalidEvidence(failure))
+    }
+  }
+
+  /// Replace one processor's CPPC evidence after Notify 0x83 or 0x85.
+  /// Composition owns any AML re-evaluation of `_CPC` and passes the exact
+  /// replacement control here; register-backed fields are then read through
+  /// the same machine port as at bind time. Valid input is compared
+  /// atomically with the previous valid snapshot. Unresolvable input clears
+  /// the valid snapshot fail closed, exactly as an unreadable `_PPC` does for
+  /// the frequency ceiling.
+  public mutating func refreshCollaborative(
+    cpu: UInt32, control: AcpiCollaborativeControl,
+    readRegister: (AcpiPerformanceRegister) -> UInt64?
+  ) -> AcpiCollaborativeRefreshOutcome {
+    guard let found = slot(cpu: cpu) else { return .unboundCPU }
+    guard slots[found].collaborativeControl != nil else { return .noCollaborativeControl }
+    switch acpiResolveCollaborativePerformanceLevels(control, readRegister: readRegister) {
+    case .failure(let failure):
+      slots[found].collaborativeControl = control
+      slots[found].collaborativeLevels = nil
+      return .invalidated(cpu: cpu, failure: failure)
+    case .success(let levels):
+      let previous = slots[found].collaborativeLevels
+      let highestChanged = previous?.highestPerformance != levels.highestPerformance
+      let guaranteedChanged = previous?.guaranteedPerformance != levels.guaranteedPerformance
+      slots[found].collaborativeControl = control
+      slots[found].collaborativeLevels = levels
+      if highestChanged || guaranteedChanged {
+        return .changed(
+          cpu: cpu, levels: levels,
+          highestChanged: highestChanged, guaranteedChanged: guaranteedChanged)
+      }
+      return .unchanged(cpu: cpu, levels: levels)
+    }
+  }
+
+  /// Invalidate CPPC input when firmware reported a change but the
+  /// replacement `_CPC` object itself could not be evaluated. False means no
+  /// live binding for the CPU. The immutable control evidence is kept for
+  /// diagnosis, but no valid level survives.
+  @discardableResult
+  public mutating func invalidateCollaborative(cpu: UInt32) -> Bool {
+    guard let found = slot(cpu: cpu), slots[found].collaborativeControl != nil else { return false }
+    slots[found].collaborativeLevels = nil
+    return true
+  }
+
   /// The aggregate firmware ceiling of one cluster, or nil when no bound
   /// CPU belongs to it. Aggregation follows the cluster chain only. Any
   /// invalid member makes the whole cluster invalid because a coordinated
@@ -267,6 +379,8 @@ public struct AcpiPerformanceEventTable: ~Copyable {
     slots[slot].binding = nil
     slots[slot].ceilingHz = 0
     slots[slot].ceilingValid = true
+    slots[slot].collaborativeControl = nil
+    slots[slot].collaborativeLevels = nil
     slots[slot].nextFree = freeHead
     freeHead = slot
     count -= 1

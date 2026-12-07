@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree regulator links and operating constraints, exact devicetree/ACPI wake-capability firmware evidence, exact ACPI device power-resource, control-method battery and power-source firmware evidence, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, control-method battery and power-source firmware evidence, validated runtime ACPI device/power-resource control and system-power transition surfaces, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -22,6 +22,10 @@ An early wake or device refusal rolls back the suspended prefix in reverse order
 
 `SystemShutdown` implements the Off half of the state table through the same validated dependent-before-provider plane. Power-off and restart arm no wake sources, quiesce every device in order, and invoke the platform primitive once only after the plane is down. A device refusal or a definite pre-effect platform refusal resumes the prefix in reverse order with the same cursor recovery rule; once the platform reports the point of no return the transition is terminal and the old kernel instance never resumes devices or admits another shutdown. Both sleep and shutdown transactions consume exactly the validated node prefix even when the caller pins larger order storage.
 
+`deviceTreeSystemPowerMethods` supplies the devicetree register primitive that platform shutdown closure needs on syscon boards. It validates `syscon-poweroff` and `syscon-reboot` nodes in two immutable passes, resolves each legacy `regmap` phandle to an enabled node whose compatible strings include `syscon` and also accepts the modern child-of-syscon structural form, preserves exact method/provider node identity, and rejects unknown or disabled register maps, duplicate evidence, unaligned offsets, zero masks and values outside their mask before any method row is published. Either an explicit byte `offset` or the address of one exact-width `reg` tuple supplies the register offset, with `offset` winning when both appear. The legacy mask-only form uses the mask as the value of a whole-register write; an absent mask is also a whole-register write. `SystemPowerRegisterWrite.write(at:read:write:)` performs that validated little-endian masked write through composition-owned aperture accessors: the decoder never maps registers, synchronizes access or decides whether the write returns, and machine composition must still connect the method to `SystemShutdown`'s exact pre-effect/point-of-no-return contract.
+
+`deviceTreeGPIOPowerOffMethods` supplies the other reset-binding primitive. It validates a singular `gpios` tuple against an enabled controller carrying empty `gpio-controller` and one-cell `#gpio-cells`, requires at least the two-cell form needed for the standard final polarity/flag cell, preserves the exact immutable specifier bytes, distinguishes explicit active/inactive/timeout delays from omission, and applies the binding's 100 ms/100 ms/3,000 ms defaults only through the row's resolved timing. The empty `input` property remains exact firmware evidence: composition initially leaves the line as an input until power-off rather than driving inactive at boot. `SystemPowerGPIOPulse` turns the resolved timing into the binding's exact drive-active, drive-inactive, drive-active, timeout step sequence with saturating Boot-time deadlines; GPIO controller ownership, physical polarity, line actuation, timer execution and the same shutdown point-of-no-return decision remain machine composition.
+
 WakeLock creation receives the resolved process, kind, scope, entitlement decision, an already copied fixed-size audit reason and absolute Boot-time deadline. The process is audit attribution, not close authority: WakeLock handles are ordinary transferable capability handles, and the kernel object layer owns duplicate/transferred references in every process. It calls `release` exactly once when the last handle closes; this table never destroys an object merely because the acquiring process exited. The table itself occupies caller-pinned fixed slots; acquire, lookup, final release, expiry and revocation never allocate and handles carry a slot generation so recycling cannot validate a stale handle. Finite deadlines also occupy one intrusive fixed-storage heap, so `nextExpiry` and expiry are proportional to due locks rather than empty table capacity, while a counted system scope lets system-suspend admission answer without scanning. Active assertions form an intrusive list, so the complete who-holds-what snapshot never walks expired or revoked objects merely retained by handles. Device/subsystem scopes occupy another intrusive chain in caller-pinned power-of-two hash buckets, so DeviceKit's exact slot-power query does not scan unrelated locks or empty capacity. A CPU lock without a finite deadline is refused; the power service resolves LibTessera's zero timeout to its default before creation. Expiry and power-policy revocation end the power assertion before delivering attribution, but not the WakeLock object: it remains queryable as `.expired` or `.revoked` so the object layer can assert PEER_CLOSED and serve Object.info until the last handle closes, at which point `release` recycles the slot. The returned holder gives the service the audit and notification attribution; `SystemSleep.admit`'s `expired` callback preserves those notices when admission performs the atomic expiry check. Scope is exact: a device/subsystem lock blocks that slot's low-power transition without by itself refusing system admission; a system-scoped lock blocks system sleep and every dependent slot. DeviceKit's slot suspend path therefore evaluates the device scope while `SystemSleep` evaluates only the system scope.
 
 `ThermalZones` is the serialized fixed-slot registry for zones discovered in firmware tables and zones supplied by sensor drivers. Each registration carries its authenticated owner, origin, platform/skin role, strictly ordered thresholds and Boot-time freshness window; only the owner can refresh or remove it, generationed handles reject stale hot-plug IDs, and out-of-order samples are refused. Evaluation follows the live-zone list rather than empty capacity. Skin zones participate on handheld hardware, including when docked, and are ignored elsewhere. Missing, future, stale or incomplete input fails closed to Critical rather than dropping a thermal constraint.
@@ -29,6 +33,8 @@ WakeLock creation receives the resolved process, kind, scope, entitlement decisi
 For a zone described by firmware, build its `ThermalTrip` table (devicetree millidegrees, or ACPI tenths of a kelvin through `ThermalTrip(kind:deciKelvin:)`) and call `ThermalZones.registerFirmwareZone`, or `thermalThresholds(fromFirmwareTrips:margins:)` for the thresholds alone. Critical is the lowest `critical` trip (else the lowest `hot`, else the highest trip), Serious the lowest `hot` trip below it, Fair the lowest `passive` trip below that; a missing trip is placed a board-supplied `ThermalTripMargins` step below the next threshold, and fan (`active`) trips never lower a throttling threshold. `thermalFreshnessWindow(pollingMilliseconds:missedPolls:)` turns the firmware polling period into the zone's freshness window, `thermalPollingPeriod` turns it into Boot-time nanoseconds, and `ThermalPoll.registerFirmwareZone` installs zone and poll entries as one boot registration (rolling the zone back when the fixed poll table is full). A zero ACPI `_TZP` period is firmware's event-driven answer: `AcpiThermalEventTable` binds exact thermal-zone namespace nodes to generationed kernel zones, routes Notify 0x80 to a fresh `_TMP` sample, routes Notify 0x81 to a complete re-read and replacement of the trip-derived thresholds while preserving the sample, and reports Notify 0x82 for cooling-device association re-reading. If replacement evidence cannot be evaluated or represented, the router invalidates the old sample so the next evaluation fails closed instead of treating obsolete input as fresh. `ClusterGovernor.throttlePercent` is the share of nominal frequency the cap withholds, for `PowerSample.cpuThrottle`.
 
 `ThermalPoll` is the fixed backing that turns those firmware polling periods into Boot-time deadlines. A boot composition normally registers each firmware zone with its first read due immediately, then services bounded due batches through the board's sensor-read callback; missed periods coalesce to the next future boundary, a failed read leaves the previous sample to go stale, and a zone that no longer accepts records loses its poll entry. The due heap makes `nextDue` constant work and exact zone/owner hash chains keep removal and firmware-owner teardown off unrelated capacity.
+
+`deviceTreeThermalCooling` reads the separate devicetree cooling topology. Nodes carrying `#cooling-cells` become sorted provider rows (only the binding's two- and three-cell forms), valid trip children retain their exact temperature, hysteresis and type, and each cooling map binds a same-zone trip to exact cooling-device tuples. A three-cell tuple preserves its thermal-mitigation-device index; minimum/maximum state cells and the all-ones no-limit marker remain exact rather than being rewritten into policy. Forward provider references resolve, references to unknown or disabled providers are malformed, ordered concrete state ranges must not invert, contribution ratios are preserved unnormalised, and fixed map/reference output is validated before publication. The decoder does not actuate fans or processors: cooling ownership and contribution policy remain machine composition.
 
 ClusterGovernor programs a board-supplied frequency ceiling before admitting dispatches, either from caller-pinned zone snapshots or directly from a `ThermalZoneEvaluation`. Share one serialized governor per cluster. Its fixed-window CPU-ns reservations are pooled across the cluster's CPUs, charged to the class cap even when admitted before a band change, and stop at the window boundary. The worst applicable firmware/sensor zone wins. A failed actuator denies new dispatch slices. The platform must enforce the ceiling on already running CPUs, preempt at the admitted slice boundary, and supply certified OPPs and budget parameters. `thermalThrottlePolicy` exports the same escalation to the scheduler: frequency-only pressure in Fair, Background/Utility restriction in Serious, an added UserInitiated cap in Critical, and never a quota for UserInteractive or Deadline work.
 
@@ -78,7 +84,25 @@ converted into a false zero. AC adapters and other ACPI power sources are
 likewise exact topology: `acpiPowerSources` validates `_PIF` ratings and
 state bits, `_PCL` powered-consumer references and `_PRL` redundancy groups
 into fixed rows, strings and reference tables, while `acpiPowerSourceOnline`
-is the separate mutable `_PSR` zero/one read (PW-178). Intrusive inverse CPU
+is the separate mutable `_PSR` zero/one read (PW-178). Their runtime control
+halves are equally exact: battery charge-time and time-at-rate estimates,
+measurement averaging/sampling, maintenance calibration and charge control,
+peak-power characteristics/state/thresholds, thermal charge throttling and
+remaining-capacity trip points validate caller input before invoking
+firmware and preserve ACPI's exact status/result DWORDs rather than turning
+failure or unknown values into zero (PW-196). Power sources add `_PCS`
+current-output evidence and `_PST` output threshold programming with the
+same reserved-shape and exact-status treatment (PW-197). ACPI power meters
+are decoded as measured-energy input rather than policy: `acpiPowerMeters`
+validates revision-independent `_PMC` capability/unit/accuracy/averaging
+and hardware-limit words, identity strings and `_PMD` metered-device
+references atomically into caller-pinned output; `_PMM`, `_GAI` and `_GHL`
+preserve unavailable markers, while `_PTP`, `_PAI` and `_SHL` validate
+ranges and preserve exact status words (PW-198). Wireless Power Calibration
+devices add an atomically validated ACPI0014 scan, exact `_WPC` operational
+state, `_WPP` no-poll/tenths-of-second cadence evidence and strict Notify
+action-family classification without inventing participant-radio routing
+(PW-199). Intrusive inverse CPU
 lists and reference counts keep a
 per-process sample or close proportional to that process's active accounting
 state rather than to the machine's CPU and driver-counter capacity. Battery
@@ -184,10 +208,21 @@ state, and C1 through one is the halt (PW-066). The wait is put before a
 table that does not start with a state keeping the timer and the context. A
 malformed package, a failed method or a kernel CPU without exactly one
 processor object refuses the read with an `AcpiIdleFailure` (PW-067).
-`acpiThermalZones` hands every `ThermalZone` object to the board with its
+`acpiIdleDependencyDomains` decodes each processor's `_CSD` into one fixed
+row per kernel CPU in the kernel's CPU order, carrying the namespace node so
+the composition joins it with the same CPU's idle tables: the coordination
+vocabulary is `_PSD`'s, processors of one domain must agree about it
+exactly, and every CPU validates before the first output write (PW-189). A
+processor without `_CSD` enters idle independently. `acpiThermalZones` hands
+every `ThermalZone` object to the board with its
 `_CRT`, `_HOT`, `_PSV` and `_AC0`…`_AC9` trips and its `_TZP` period, and
 `acpiThermalTemperature` evaluates a zone's `_TMP` for `ThermalZones.record`
-(PW-068). `acpiPerformanceStates` reads the CPU energy model there: each
+(PW-068). A nonzero `_RTV` flags the zone's values as relative to a basis
+firmware does not publish — ordering inside the zone still applies because
+the policy is comparison-only, but the composition never publishes the
+zone's numbers as temperatures — and `_NTT` decodes as the notification
+granularity in decikelvin, a delta and never a threshold; a non-integer
+`_RTV` or a malformed `_NTT` fails the zone closed (PW-190). `acpiPerformanceStates` reads the CPU energy model there: each
 processor's `_PSS` (megahertz and milliwatts as hertz and microwatts,
 ascending in frequency, a state without stated power left out of the model)
 into the `energyPoints` and `energyRanges` that `CPUEnergyModelSet` takes,
@@ -196,17 +231,50 @@ status registers, its `_PSD` domain and coordination type, and its `_CPC`
 (revisions 1 to 3) as `AcpiCollaborativeControl`, whose entries are numbers
 or the registers the port reads (PW-076 to PW-078). `acpiPerformanceLimit`
 evaluates a processor's `_PPC` to the highest frequency firmware allows now,
+`acpiPerformanceDepthLimit` evaluates the positional `_PDL` passive-control
+floor and `acpiPerformanceControlRange` joins the two with `_PPC` precedence
+when firmware contradicts itself (PW-195),
 `acpiSchedulerPowerStates` gives the scheduler's firmware power states and
 `AcpiCollaborativeControl.firmwareCapacity` its CPPC capacity evidence.
+`_CPC` evidence is the complete revision 1…3 control vocabulary (PW-194):
+performance-reduction tolerance, the feedback time window, counter
+wraparound, the sticky performance-limited register and the autonomous
+selection, activity-window and energy-performance-preference controls beside
+the levels, counters and frequencies. Register-only entries reject nonzero
+integer control values, while integer zero remains the unsupported marker.
+Register widths are validated against the contract: scalar performance
+controls 8…32 bits, feedback and wraparound counters 32/64 bits, the
+activity window exactly ten bits and energy preference 4…8 bits, with
+minimum/maximum performance implemented only as a pair. Pure CPPC arithmetic
+decodes performance-limited bits without masking
+reserved input, computes 32/64-bit wrapping counter deltas and
+overflow-checked delivered performance, and encodes/decodes autonomous
+activity windows exactly without rounding. Desired Performance may be absent
+only with integer-one Autonomous Selection Enable; the separate platform-wide
+`_OSC` CPPC2 negotiation, register access and autonomous policy remain
+machine composition.
 `AcpiPerformanceEventTable` routes processor `Notify` events with fixed
 node/CPU/cluster chains: Notify 0x80 re-reads `_PPC`, aggregates the lowest
 valid limit over a coordinated frequency cluster and invalidates the cluster
 input when firmware says the limit changed but no trustworthy replacement
 evaluates; Notify 0x81 through 0x85 keep their distinct idle, throttling and
-CPPC meanings for their owning compositions (PW-164). Legacy duty-cycle input
+CPPC meanings for their owning compositions (PW-164). Runtime CPPC input is
+not limited to integer packages: `acpiResolveCollaborativePerformanceLevels`
+resolves integer and register-backed highest, nominal, lowest-nonlinear,
+lowest, guaranteed and reference performance plus revision-3 frequencies as
+one atomic numeric snapshot through the machine's register-port closure, and
+the event table keeps that valid snapshot beside the processor binding. After
+Notify 0x83 or 0x85 the composition re-evaluates `_CPC` when the object is
+dynamic and calls `refreshCollaborative`; valid replacement input reports
+highest/guaranteed changes atomically, while an unevaluable object or
+unreadable register clears the valid snapshot rather than letting stale
+capacity or sustained-performance evidence run the machine (PW-202). Legacy duty-cycle input
 is represented separately: `acpiThrottlingStates` validates `_TSS`, `_PTC` and
 `_TSD` into shared caller-pinned state slices, `acpiThrottlingLimit` evaluates
-the positional `_TPC` ceiling, `acpiThrottlingStateIndex` chooses the greatest
+the positional `_TPC` ceiling, `acpiThrottlingDepthLimit` evaluates the
+positional `_TDL` passive-control floor and `acpiThrottlingControlRange` joins
+the two with the same power-limiting precedence (PW-195),
+`acpiThrottlingStateIndex` chooses the greatest
 certified percentage not above a policy ceiling, and
 `AcpiThrottlingEventTable` consumes processor Notify 0x82 through fixed
 node/CPU/domain chains. Coordinated domains aggregate their lowest valid
@@ -217,10 +285,27 @@ evaluates `_PRW` and `_S0W` at most once each, preserves fixed-GPE and
 GPE-block forms, validates the deepest sleep and S0 device state numbers and
 writes each device's ordered `PowerResource` references into flat
 caller-pinned storage only after the whole namespace validates (PW-175).
-`acpiDevicePowerResources` separately decodes `_PR0`…`_PR3` into exact
+Package references keep AML's exact root, caret, multi-name, upward-search
+and forward-reference semantics through one shared resolver rather than
+being mistaken for dotted textual paths (PW-181). `acpiDevicePowerResources`
+separately decodes `_PR0`…`_PR3` into exact
 D-state rows and flat power-resource references, preserving empty packages
 and firmware order without executing `_PSn` state-control methods (PW-176).
-Malformed performance objects refuse the read with an
+The runtime control half is explicit rather than hidden in that read-only
+decoder: `acpiDevicePowerState` validates `_PSC`, `acpiSetDevicePowerState`
+invokes `_PS0`…`_PS3`, `acpiSetDeviceEnumerationPower` passes `_PSE`'s exact
+boolean integer, `acpiDeviceWakeControl` prefers three-argument `_DSW` and
+uses deprecated `_PSW` only when `_DSW` is absent, and power-resource
+`_STA`/`_ON`/`_OFF` plus reset `_RST` validate their exact method shapes
+(PW-179). Root system-power evidence is likewise exact: `acpiSystemPowerStates`
+decodes `_S0`…`_S5` atomically, `acpiTransitionToState` and
+`acpiPrepareToSleep` validate `_TTS`/`_PTS`, `acpiSystemWake` decodes `_WAK`,
+and `acpiSystemWakeSource` preserves the scope-dependent meaning of `_SWS`
+only for root `\_GPE`, root `\_SB` or an `ACPI0006` GPE block device
+(PW-180). Neither surface writes PM1 or hardware-reduced sleep registers;
+the board primitive owns the point of no return. The system-state read is
+measured at 16 and 1,024 unrelated root devices, so its fixed six-object
+lookup cannot silently become a per-state namespace rescan. Malformed performance objects refuse the read with an
 `AcpiPerformanceFailure` (PW-079).
 A processor with `_CPC` alone has no energy model: CPPC states no power.
 The board's part stays what only it knows: what a register's address means
@@ -368,7 +453,11 @@ The port, `PerformanceRequestPort`, is the architecture's:
 performance levels. From ACPI, `TarwinPowerACPI` gives the pieces:
 `acpiFrequencyControlPoints` (a `_PSS` table's control values),
 `acpiFrequencyCoordination` (`_PSD`), `acpiCollaborativeScale` and
-`acpiCollaborativeRequest` (`_CPC`). `acpiFrequencyClusters` forms the
+`acpiCollaborativeRequest` (`_CPC`). The collaborative request is the complete
+writable register inventory — desired/minimum/maximum performance, reduction
+tolerance and time window, CPPC/autonomous enables, activity and
+energy-preference controls, and the sticky-limit clear — not only a desired
+value (PW-194). `acpiFrequencyClusters` forms the
 actuator's three tables from the decoded `_PSS`/`_PSD` machine: the CPUs of
 one `_PSD` domain share a cluster only while they share the same decoded
 state slice, `SW_ANY` becomes the one-write coordination, every other CPU
@@ -615,22 +704,45 @@ A plane cannot be built while a hot-plug is being reconciled, and
 plane and new controllers then, and admit no transition on a stale one.
 `node(of:)` finds a device's node in one probe run.
 
-`deviceTreePowerDomains`, `deviceTreeClocks` and `deviceTreeRegulators` in
+`deviceTreePowerDomains`, `deviceTreeClocks`, `deviceTreeResets`,
+`deviceTreeInterconnects` and `deviceTreeRegulators` in
 `TarwinPowerFirmware` are the boot-time readers for the firmware half of
-those extra dependencies. The first two validate provider phandles and
-specifier widths, preserve variable-length clock/domain specifiers by
-immutable-tree offset and decode the consumer's names as positions. The
-regulator reader treats every enabled consumer's `<supply>-supply` property
-as one exact single-phandle link, preserves the supply prefix as its position
-and includes chained regulator inputs such as `vin-supply`, so a regulator
-depends on the rail feeding it just as a device depends on the rail feeding
-the device. All three report providers and references in caller-pinned fixed
-storage. `deviceTreeFirmwareLinkDependencies` heapsorts and compacts those
-references into unique consumer-to-provider ordering facts by firmware-node
-identity. A board composition maps those node identities to DeviceKit registry
+those extra dependencies. The first four validate provider phandles and
+specifier widths, preserve variable-length clock/domain/reset/interconnect
+specifiers by immutable-tree offset and decode the consumer's names as
+positions; reset decoding deliberately does not infer assert, deassert or
+pulse semantics that belong to the reset-controller binding (PW-182), and
+interconnect decoding likewise preserves the provider's exact path endpoint
+cells without inventing a bandwidth policy (PW-191). The regulator reader
+treats every enabled consumer's
+`<supply>-supply` property as one exact single-phandle link, preserves the
+supply prefix as its position and includes chained regulator inputs such as
+`vin-supply`, so a regulator depends on the rail feeding it just as a device
+depends on the rail feeding the device. All five report providers and
+references in caller-pinned fixed storage.
+`deviceTreeFirmwareLinkDependencies` heapsorts and compacts those references
+into unique consumer-to-provider ordering facts by firmware-node identity. A
+board composition maps those node identities to DeviceKit registry
 identifiers and supplies the resulting `DevicePowerDependency` list; the
 decoder deliberately does not invent that registry mapping or treat a clock
-index or supply name as a power edge of its own.
+index, reset index or supply name as a power edge of its own.
+
+`deviceTreePowerDomainIdleStates` reads the power-domain binding's low-power
+state namespace. State nodes are exact leaf children of `domain-idle-states`
+containers: their required node-name prefix, exact `domain-idle-state`
+compatible string, entry/exit latency and minimum-residency cells, optional
+PSCI parameter and optional descriptive name are validated under the
+binding's closed property vocabulary. A power-domain provider's
+`domain-idle-states` phandles resolve forward against the complete
+handle-sorted state table, while references from nodes without
+`#power-domain-cells` or references to unknown, invalid or disabled states
+are malformed. Rows preserve provider and target immutable node identity,
+phandles, the provider's exact domain specifier width, property ordinal and
+reference-cell offset in caller-pinned storage. Semantic validation finishes
+before reference output is written; choosing a domain idle state or issuing
+its controller operation remains machine composition (PW-188). The tests
+cover exact forward evidence, the closed state shape, disabled endpoints,
+failure atomicity and 64/1,024-reference scaling.
 
 `deviceTreeAssignedClocks` reads the separate boot-time clock configuration
 namespace over the validated clock providers of the same tree. Each
@@ -646,6 +758,52 @@ decoder only reports firmware's requested initial parent/rate facts — it
 never reparents or programs a clock controller itself (PW-173). The tests
 check exact endpoint widths, zero markers, failure atomicity and 64/4,096-row
 scaling.
+
+`deviceTreeBasicClocks` adds the rate semantics of the two clock-provider
+bindings whose rates are completely described in firmware. A `fixed-clock`
+row requires `#clock-cells` zero and `clock-frequency`, preserves optional
+accuracy and output-name evidence, and rejects parent or factor properties.
+A `fixed-factor-clock` row requires exactly one enabled non-self parent tuple,
+multiplier and nonzero divider, preserves the parent's variable-width
+specifier in immutable tree memory and exposes exact truncating full-width
+rate arithmetic without wrapping overflow into a false frequency. Validation
+and counting complete before rows are published; disabled providers remain
+inert evidence (PW-206). `deviceTreeResolveBasicClockRates` is the shared
+allocation-free resolver over those rows: it heapsorts handle lookup evidence,
+walks each functional fixed-factor chain once in reverse topological effect,
+preserves row order in its answers, propagates exact frequencies downstream,
+and fails chains closed as cyclic, disabled, externally parented or
+unrepresentable rather than wrapping or inventing a parent rate. Clock-controller
+ownership, resolution of a parent outside the basic-clock family and actuation
+stay in machine composition (PW-207). The tests cover exact rates, chain order,
+external/disabled/cyclic answers, overflow propagation, nonzero-width parent
+specifiers, malformed shapes, failure atomicity and 64/1,024-row scaling.
+
+`deviceTreeOperatingPointDependencies` reads the OPP namespace's other power
+relationship: the `required-opps` links inside operating-point nodes. It
+preserves every point's immutable table/node identity, phandle, exact
+`opp-hz` entry bytes, optional `opp-level`, exact `opp-supported-hw`
+subgroups and exact `opp-peak-kBps` / `opp-avg-kBps` interconnect
+bandwidth arrays. Frequency, level or peak bandwidth is the point's
+performance identity; average bandwidth without peak, mismatched bandwidth
+cardinalities and overlong arrays are malformed (PW-192). Hardware
+filtering implements the binding's subgroup semantics directly: a subgroup
+matches only when every hierarchy level shares a nonzero bit with the
+machine mask, any matching subgroup enables the point, and unrestricted
+points match (PW-193). The decoder then reports each dependency
+with source and target identity, target phandle, property ordinal and
+immutable reference-cell offset. Forward references resolve because the
+whole point namespace is collected and handle-sorted before validation;
+duplicate nonzero phandles, unknown or disabled targets, a target in the
+source's own table and two targets of one table in one property are
+malformed. Disabled source points remain visible in the point table but
+produce no dependency rows and do not validate targets they cannot use.
+Validation uses a caller-pinned scratch dependency table before the final
+fixed output is written, so a malformed graph never publishes output rows;
+the decoder still chooses no voltage, frequency or power-domain programming
+order itself (PW-187). The tests cover exact source/target evidence,
+forward references, failure atomicity, disabled endpoints, malformed shapes
+and 64/1,024-edge scaling.
 
 `deviceTreeRegulatorConstraints` reads the operating envelope of the same
 regulator namespace in two allocation-free linear passes: the first validates
@@ -698,7 +856,63 @@ S0 device-state bound in fixed output after whole-namespace validation. The
 same ACPI boot pass can use `acpiDevicePowerResources` for `_PR0`…`_PR3`:
 exact D-state resource lists, empty packages and firmware order are retained
 so the power plane can order the rails a transition must keep or release
-(PW-176).
+(PW-176). `acpiDevicePowerSupportResources` completes that topology with
+`_PRE` enumeration rails and the one validated `_PRR` reset resource, whose
+target must carry a zero-argument `_RST` method object (PW-183).
+`acpiDevicePowerStateEvidence` separately preserves the integer power-state
+constraints `_S1D`…`_S4D`, `_S0W`…`_S4W`, presence-only `_IRC` and `_DSC`,
+including the required wake-depth ordering and the `_DSC` support/D3cold
+rules, without choosing ACPI's policy result for the machine (PW-184).
+Runtime transition control remains a serialized composition operation. The
+ACPI invokers validate `_PSC`, `_PS0`…`_PS3`, `_PSE`,
+`_DSW`/`_PSW`, power-resource `_STA`/`_ON`/`_OFF` and reset `_RST` at the
+firmware boundary (PW-179), but they deliberately do not infer that shared
+rails or dependent devices changed merely because one method completed.
+`AcpiPowerTopology` indexes the decoded `_PRn` rows and unique power
+resources in caller-pinned direct-index storage; `acpiPlanPowerTransition`
+then turns a complete serialized current/target device-state batch into the
+exact ordered `_ON`, `_PSn` and `_OFF` effects (PW-185). It preserves
+firmware list order for power-up, reverse order for release, shares each
+physical rail once even when firmware duplicates a reference, keeps a rail
+on until the last current user leaves it, retains enumeration/wake/reset
+holds, models D3cold as D3hot plus power removal, and keeps a target-hot
+entry rail powered across every device method that needs it rather than
+cycling it once per device. The planner invokes no AML and chooses no
+policy state: the machine composition supplies the ordered batch, executes
+the operations through the runtime invokers and commits its accounting only
+as effects complete. Root
+`_S0`…`_S5` sleep-type evidence, `_TTS`, `_PTS`, `_WAK` and scoped `_SWS`
+are available for the board's sleep/shutdown primitive (PW-180); the final
+PM1 or hardware-reduced register write stays outside this generic package.
+The transition-plan tests cover shared-rail retention, cold-entry ordering,
+external holds, unchanged occupants, contradictory input, duplicate rows and
+64/1,024-device planning cost.
+
+Devicetree terminal platform primitives are exact fixed evidence rather than
+last-minute property parsing. `deviceTreeSystemPowerMethods` validates
+`syscon-poweroff`/`syscon-reboot` provider structure and masked little-endian
+write shape (PW-200); `deviceTreeGPIOPowerOffMethods` and
+`deviceTreeGPIORestartMethods` validate singular variable-width GPIO
+specifiers, polarity, initial-line ownership, timing and handler priority for
+GPIO-controlled boards (PW-201, PW-203). `SystemPowerRegisterWrite` performs
+only a prevalidated syscon write through composition-owned accessors, while
+`SystemPowerGPIOPulse` supplies the shared active/inactive/active/wait step
+program. GPIO restart keeps its binding's distinct `open-source`,
+non-suffixed delay properties and priority-129 default instead of borrowing
+power-off evidence; a completed wait means the CPU survived and the machine
+may fall through to lower-priority restart handlers. `deviceTreeRestartChain`
+joins the enabled syscon and GPIO restart rows into one fixed priority-ordered
+chain with deterministic tie evidence, filtering power-off and disabled rows
+before publication and sorting in caller-pinned storage (PW-204).
+`deviceTreePowerOffChain` is the matching terminal-off projection: enabled
+`syscon-poweroff` rows carry the handler family's normal priority of zero
+because their binding has no priority property, GPIO rows use their exact
+binding-resolved priority, restart and disabled rows never enter the chain,
+and equal priorities use only a deterministic syscon-before-GPIO ordering
+rather than invented firmware preference (PW-205). Controller lookup, aperture
+mapping, physical line actuation, serialized hardware access, handler
+sufficiency and the shutdown/restart point of no return remain machine
+composition.
 
 `DeviceSleepDriver` asks the manager to suspend or resume one node and waits
 for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and

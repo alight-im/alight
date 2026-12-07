@@ -97,19 +97,24 @@ private func throttlingDomainObject(revision: UInt32 = 0) -> [UInt8] {
 
 private func throttlingFixture(
   duplicatePercent: Bool = false, invalidPercent: Bool = false, missingControl: Bool = false,
-  orphanDomain: Bool = false, badDomainRevision: Bool = false, outOfRangeLimit: Bool = false
+  orphanDomain: Bool = false, badDomainRevision: Bool = false, outOfRangeLimit: Bool = false,
+  depthLimit: UInt32? = nil
 ) -> [UInt8] {
-  func processor(_ name: String, uid: UInt32, limit: UInt32?, domain: Bool) -> [UInt8] {
+  func processor(
+    _ name: String, uid: UInt32, limit: UInt32?, depth: UInt32?, domain: Bool
+  ) -> [UInt8] {
     var body = throttleName("_HID", [0x0d] + Array("ACPI0007".utf8) + [0])
     body += throttleName("_UID", throttleInteger(uid))
     body += throttlingStatesObject(duplicate: duplicatePercent, invalidPercent: invalidPercent)
     if !missingControl { body += throttlingControlObject() }
     if let limit { body += throttleName("_TPC", throttleInteger(limit)) }
+    if let depth { body += throttleName("_TDL", throttleInteger(depth)) }
     if domain { body += throttlingDomainObject(revision: badDomainRevision ? 1 : 0) }
     return throttleDevice(name, body)
   }
-  var objects = processor("PR00", uid: 0, limit: outOfRangeLimit ? 3 : 1, domain: true)
-  objects += processor("PR01", uid: 1, limit: 0, domain: true)
+  var objects = processor(
+    "PR00", uid: 0, limit: outOfRangeLimit ? 3 : 1, depth: depthLimit, domain: true)
+  objects += processor("PR01", uid: 1, limit: 0, depth: depthLimit, domain: true)
   if orphanDomain {
     var body = throttleName("_HID", [0x0d] + Array("ACPI0007".utf8) + [0])
     body += throttleName("_UID", throttleInteger(2))
@@ -212,6 +217,53 @@ final class AcpiThrottlingTests: XCTestCase {
       XCTAssertEqual(states[at100].percent, 100)
       XCTAssertNil(acpiThrottlingStateIndex(notAbove: 49, cpu: decoded.cpus[0], states: states))
       XCTAssertNil(acpiThrottlingStateIndex(notAbove: 0, cpu: decoded.cpus[0], states: states))
+    }
+  }
+
+  func testDepthLimitsFormPassiveControlRangeAndPresentCapabilitiesWinConflicts() throws {
+    var shallow = loaded(throttlingFixture(depthLimit: 1))
+    var decoded = try throttling(&shallow, uids: [0, 1, 2]).get()
+    try decoded.states.withUnsafeBufferPointer { states in
+      XCTAssertEqual(
+        acpiThrottlingDepthLimit(&shallow, cpu: decoded.cpus[0], states: states), 75)
+      let range = try XCTUnwrap(
+        acpiThrottlingControlRange(&shallow, cpu: decoded.cpus[0], states: states))
+      XCTAssertEqual(range.minimumPercent, 75)
+      XCTAssertEqual(range.maximumPercent, 75)
+
+      // CPU1 has no ceiling, so the same depth limit admits every state down
+      // to T1 but not deeper T2.
+      let uncapped = try XCTUnwrap(
+        acpiThrottlingControlRange(&shallow, cpu: decoded.cpus[1], states: states))
+      XCTAssertEqual(uncapped.minimumPercent, 75)
+      XCTAssertEqual(uncapped.maximumPercent, 100)
+    }
+
+    // A contradictory shallow floor cannot make passive control choose the
+    // faster state forbidden by the present-capability ceiling.
+    var contradictory = loaded(throttlingFixture(depthLimit: 0))
+    decoded = try throttling(&contradictory, uids: [0]).get()
+    try decoded.states.withUnsafeBufferPointer { states in
+      let range = try XCTUnwrap(
+        acpiThrottlingControlRange(&contradictory, cpu: decoded.cpus[0], states: states))
+      XCTAssertEqual(range.minimumPercent, 75)
+      XCTAssertEqual(range.maximumPercent, 75)
+    }
+
+    var absent = loaded(throttlingFixture())
+    decoded = try throttling(&absent, uids: [1]).get()
+    try decoded.states.withUnsafeBufferPointer { states in
+      let range = try XCTUnwrap(
+        acpiThrottlingControlRange(&absent, cpu: decoded.cpus[0], states: states))
+      XCTAssertEqual(range.minimumPercent, 50)
+      XCTAssertEqual(range.maximumPercent, 100)
+    }
+
+    var outside = loaded(throttlingFixture(depthLimit: 3))
+    decoded = try throttling(&outside, uids: [0]).get()
+    try decoded.states.withUnsafeBufferPointer { states in
+      XCTAssertNil(acpiThrottlingDepthLimit(&outside, cpu: decoded.cpus[0], states: states))
+      XCTAssertNil(acpiThrottlingControlRange(&outside, cpu: decoded.cpus[0], states: states))
     }
   }
 

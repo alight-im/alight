@@ -13,6 +13,31 @@ public struct AcpiThermalZone: Equatable, Sendable {
   public let pollingMilliseconds: UInt32
   /// How many trips the zone has: the leading elements of the scratch.
   public let tripCount: Int
+  /// `_RTV` nonzero (ACPI 6.5 §11.4): the zone's temperature values are
+  /// relative to a basis firmware does not publish rather than absolute
+  /// decikelvin. Ordering inside the zone is preserved — every sample and
+  /// trip of one zone shares the basis — so the comparison-only thermal
+  /// policy still applies, but the composition must never publish the zone's
+  /// numbers as temperatures or compare them with another zone's. False for
+  /// an absent or zero `_RTV`.
+  public let relativeTemperatures: Bool
+  /// `_NTT` in decikelvin (ACPI 6.5 §11.4): the temperature change firmware
+  /// uses as its notification granularity for this zone, when it states one.
+  /// A zone polling composition can use it as the least change worth an
+  /// evaluation rather than re-evaluating on every sample; it is a delta,
+  /// never an absolute threshold.
+  public let notificationDeciKelvin: UInt32?
+
+  public init(
+    node: AcpiNodeID, pollingMilliseconds: UInt32, tripCount: Int,
+    relativeTemperatures: Bool = false, notificationDeciKelvin: UInt32? = nil
+  ) {
+    self.node = node
+    self.pollingMilliseconds = pollingMilliseconds
+    self.tripCount = tripCount
+    self.relativeTemperatures = relativeTemperatures
+    self.notificationDeciKelvin = notificationDeciKelvin
+  }
 }
 
 /// Why an ACPI namespace's thermal zones could not be read.
@@ -106,8 +131,35 @@ public func acpiThermalZones<Host: AcpiHost>(
       }
       polling = tenths * 100
     }
+    var relative = false
+    switch acpi.ownValue(node, acpiName("_RTV")) {
+    case .absent: break
+    case .failed: return .failure(.evaluation)
+    case .value(let value):
+      // An integer of which only zero means absolute. Anything that is not
+      // an integer cannot state the values' basis, so the zone's samples
+      // could never be trusted as either absolute or relative.
+      guard case .integer(let basis) = value else { return .failure(.malformedZone) }
+      relative = basis != 0
+    }
+
+    var notification: UInt32?
+    switch acpi.ownValue(node, acpiName("_NTT")) {
+    case .absent: break
+    case .failed: return .failure(.evaluation)
+    case .value(let value):
+      // Tenths of a kelvin of change. Zero is no granularity at all, which
+      // cannot be what firmware means by a threshold.
+      guard let deciKelvin = acpiUInt32(value), deciKelvin != 0 else {
+        return .failure(.malformedZone)
+      }
+      notification = deciKelvin
+    }
+
     zone(
-      AcpiThermalZone(node: node, pollingMilliseconds: polling, tripCount: tripCount),
+      AcpiThermalZone(
+        node: node, pollingMilliseconds: polling, tripCount: tripCount,
+        relativeTemperatures: relative, notificationDeciKelvin: notification),
       UnsafeBufferPointer(rebasing: trips[0..<tripCount]))
   }
   return .success(zones.count)

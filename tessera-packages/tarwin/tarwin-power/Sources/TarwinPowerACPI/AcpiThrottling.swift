@@ -290,6 +290,69 @@ public func acpiThrottlingLimit<Host: AcpiHost>(
   return highest == 0 ? nil : highest
 }
 
+/// The lowest performance percentage ACPI passive thermal control may
+/// select through `_TDL`.
+///
+/// `_TDL` is positional in the original `_TSS`: it names the entry number of
+/// the lowest-power throttling state OSPM may use. The decoded slice is
+/// descending in percentage while `firmwareIndex` preserves that original
+/// position. A processor without `_TDL` may use the lowest-percentage state
+/// in its table. Nil means the CPU has no states, evaluation failed, the
+/// object is not an integer or the position is outside the table.
+public func acpiThrottlingDepthLimit<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, cpu: AcpiCPUThrottling,
+  states: UnsafeBufferPointer<AcpiThrottlingState>
+) -> UInt32? {
+  guard cpu.stateCount > 0, cpu.stateStart >= 0, cpu.stateCount <= states.count - cpu.stateStart
+  else { return nil }
+  let position: UInt64
+  switch acpi.ownValue(cpu.node, acpiName("_TDL")) {
+  case .absent: return states[cpu.stateStart + cpu.stateCount - 1].percent
+  case .failed: return nil
+  case .value(.integer(let value)): position = value
+  case .value: return nil
+  }
+  guard position < UInt64(cpu.stateCount) else { return nil }
+  for index in cpu.stateStart..<cpu.stateStart + cpu.stateCount
+  where UInt64(states[index].firmwareIndex) == position {
+    return states[index].percent
+  }
+  return nil
+}
+
+/// The duty-cycle performance range ACPI passive thermal control may use
+/// after joining `_TPC` and `_TDL`.
+public struct AcpiThrottlingControlRange: Equatable, Sendable {
+  /// The lowest percentage `_TDL` permits, clamped to `_TPC` on conflict.
+  public let minimumPercent: UInt32
+  /// The highest percentage `_TPC` permits.
+  public let maximumPercent: UInt32
+
+  public init(minimumPercent: UInt32, maximumPercent: UInt32) {
+    self.minimumPercent = minimumPercent
+    self.maximumPercent = maximumPercent
+  }
+}
+
+/// Evaluate the `_TPC`/`_TDL` control range of one processor.
+///
+/// `_TDL` bounds how far passive thermal control may reduce duty-cycle
+/// performance and `_TPC` bounds the fastest currently usable state. ACPI
+/// gives `_TPC` precedence when firmware contradicts itself because that is
+/// the power-limiting answer; a contradictory floor above the ceiling
+/// therefore collapses to the ceiling. Nil means either object is malformed
+/// or unevaluable, or the CPU has no throttling table.
+public func acpiThrottlingControlRange<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, cpu: AcpiCPUThrottling,
+  states: UnsafeBufferPointer<AcpiThrottlingState>
+) -> AcpiThrottlingControlRange? {
+  guard let maximum = acpiThrottlingLimit(&acpi, cpu: cpu, states: states),
+    let floor = acpiThrottlingDepthLimit(&acpi, cpu: cpu, states: states)
+  else { return nil }
+  return AcpiThrottlingControlRange(
+    minimumPercent: min(floor, maximum), maximumPercent: maximum)
+}
+
 /// The flat state index that provides the greatest firmware-certified
 /// performance percentage not above `ceilingPercent`. Nil when the CPU or
 /// slice is invalid, the ceiling is zero, or no state satisfies it. The

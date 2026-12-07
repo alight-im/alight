@@ -68,7 +68,7 @@ func wakeString(_ text: String) -> [UInt8] {
 // A zero-argument method whose body is one Return of the encoded value.
 func wakeMethod0(_ name: String, returning value: [UInt8]) -> [UInt8] {
   precondition(name.utf8.count == 4)
-  return [0x5b, 0x14] + wakePackageLength(Array(name.utf8) + [0] + [0xa4] + value)
+  return [0x14] + wakePackageLength(Array(name.utf8) + [0] + [0xa4] + value)
 }
 
 func wakeRootReference(_ segments: [String]) -> [UInt8] {

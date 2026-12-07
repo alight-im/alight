@@ -171,15 +171,19 @@ public enum KtenBinaryCodec {
 
     /// A container whose members are still being read. `remaining` counts the
     /// members the document has not yet delivered, key and value each counting
-    /// one object member once read together.
+    /// one object member once read together. The members read so far are not
+    /// held here but on ``readValue()``'s own stacks of arrays and objects,
+    /// one per open container of that kind, where each is grown in place: a
+    /// collection carried in an enum payload is copied whole on every member
+    /// added, which made a document of n members cost n² to read.
     private enum PartialContainer {
       /// An array collecting its elements in order.
-      case array(remaining: Int, values: [KtenValue])
+      case array(remaining: Int)
       /// An object waiting for the next member name; `lastKey` is the name of
       /// the member just completed, for the sorted-order check.
-      case objectKey(remaining: Int, fields: [String: KtenValue], lastKey: String?)
+      case objectKey(remaining: Int, lastKey: String?)
       /// An object whose member name was read, waiting for its value.
-      case objectValue(remaining: Int, fields: [String: KtenValue], key: String)
+      case objectValue(remaining: Int, key: String)
     }
 
     /// Reads one complete value, iterating over an explicit stack of partial
@@ -189,11 +193,14 @@ public enum KtenBinaryCodec {
     /// containers enclosing the value being read, which the stack counts.
     mutating func readValue() throws -> KtenValue {
       var containers: [PartialContainer] = []
+      // The members of the open arrays and objects, innermost last.
+      var arrays: [[KtenValue]] = []
+      var objects: [[String: KtenValue]] = []
       var completed: KtenValue?
       while true {
         if completed == nil {
           // An object expecting a member name reads it before the value.
-          if case .objectKey(let remaining, let fields, let lastKey) = containers.last {
+          if case .objectKey(let remaining, let lastKey) = containers.last {
             let key = try readString()
             // An encoder writes member names in sorted UTF-8 order. Names that
             // repeat or step backwards are not an encoding one produces, so the
@@ -202,7 +209,7 @@ public enum KtenBinaryCodec {
               if key == last { throw KtenError.duplicateKey(key) }
               if key.utf8.lexicographicallyPrecedes(last.utf8) { throw KtenError.nonCanonicalEncoding }
             }
-            containers[containers.count - 1] = .objectValue(remaining: remaining, fields: fields, key: key)
+            containers[containers.count - 1] = .objectValue(remaining: remaining, key: key)
           }
           // The value about to be read sits inside every open container.
           guard containers.count <= KtenBinaryCodec.maximumDepth else { throw KtenError.nestingLimitExceeded }
@@ -224,7 +231,8 @@ public enum KtenBinaryCodec {
             } else {
               var values: [KtenValue] = []
               values.reserveCapacity(count)
-              containers.append(.array(remaining: count, values: values))
+              arrays.append(values)
+              containers.append(.array(remaining: count))
             }
           case 9:
             let count = try readLength()
@@ -234,7 +242,8 @@ public enum KtenBinaryCodec {
             } else {
               var fields: [String: KtenValue] = [:]
               fields.reserveCapacity(count)
-              containers.append(.objectKey(remaining: count, fields: fields, lastKey: nil))
+              objects.append(fields)
+              containers.append(.objectKey(remaining: count, lastKey: nil))
             }
           default:
             throw KtenError.invalidTag(tag)
@@ -244,21 +253,21 @@ public enum KtenBinaryCodec {
           guard let frame = containers.last else { return value }
           completed = nil
           switch frame {
-          case .array(let remaining, var values):
-            containers.removeLast()
-            values.append(value)
+          case .array(let remaining):
+            arrays[arrays.count - 1].append(value)
             if remaining == 1 {
-              completed = .array(values)
+              containers.removeLast()
+              completed = .array(arrays.removeLast())
             } else {
-              containers.append(.array(remaining: remaining - 1, values: values))
+              containers[containers.count - 1] = .array(remaining: remaining - 1)
             }
-          case .objectValue(let remaining, var fields, let key):
-            containers.removeLast()
-            fields[key] = value
+          case .objectValue(let remaining, let key):
+            objects[objects.count - 1][key] = value
             if remaining == 1 {
-              completed = .object(fields)
+              containers.removeLast()
+              completed = .object(objects.removeLast())
             } else {
-              containers.append(.objectKey(remaining: remaining - 1, fields: fields, lastKey: key))
+              containers[containers.count - 1] = .objectKey(remaining: remaining - 1, lastKey: key)
             }
           case .objectKey:
             // A value never completes while its object still waits for the

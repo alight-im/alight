@@ -91,12 +91,7 @@ private struct PendingDeviceWake {
 private func acpiWakeReferenceNode<Host: AcpiHost>(
   _ value: AcpiValue, in acpi: inout AcpiInterpreter<Host>
 ) -> AcpiNodeID? {
-  guard case .reference(let reference) = value else { return nil }
-  switch reference {
-  case .node(let node): return acpi.path(of: node) == nil ? nil : node
-  case .unresolved(let path, let scope): return acpi.lookup(path.bytes, from: scope)
-  case .local(_, _), .argument(_, _), .element(_, _), .byte(_, _): return nil
-  }
+  acpi.acpiPackageObjectNode(value)
 }
 
 private func acpiWakeUInt32<Host: AcpiHost>(

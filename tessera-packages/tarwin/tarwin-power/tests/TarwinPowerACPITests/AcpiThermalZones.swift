@@ -28,7 +28,57 @@ private func read(_ acpi: inout Firmware, tripCapacity: Int = 16)
   }
 }
 
+// A thermal zone object holding `body`, encoded inline over the wake*
+// helpers of AcpiDeviceWake.swift: the ThermalZone opcode is 0x5b 0x85.
+private func wakeThermalZone(_ name: String, _ body: [UInt8]) -> [UInt8] {
+  precondition(name.utf8.count == 4)
+  return [0x5b, 0x85] + wakePackageLength(Array(name.utf8) + body)
+}
+
+private func zoneBlock(_ zones: [UInt8]) -> [UInt8] {
+  wakeDefinitionBlock(zones)
+}
+
+private func baseZoneBody() -> [UInt8] {
+  wakeName("_TMP", wakeInteger(3_032)) + wakeName("_CRT", wakeInteger(3_782))
+}
+
 final class AcpiThermalZoneTests: XCTestCase {
+  /// `_RTV` zero and absent `_RTV`/`_NTT` are the absolute-temperature
+  /// defaults; a nonzero `_RTV` flags the zone relative, and `_NTT` decodes
+  /// as decikelvin of change.
+  func testRelativeValuesAndNotificationThresholdDecode() throws {
+    let relative = wakeThermalZone(
+      "TZ00",
+      baseZoneBody() + wakeName("_RTV", wakeInteger(1)) + wakeName("_NTT", wakeInteger(40)))
+    let absolute = wakeThermalZone(
+      "TZ01",
+      baseZoneBody() + wakeName("_RTV", wakeInteger(0)))
+    let unstated = wakeThermalZone("TZ02", baseZoneBody())
+    var acpi = loaded(zoneBlock(relative + absolute + unstated))
+    let zones = try read(&acpi).get()
+    XCTAssertEqual(zones.count, 3)
+    XCTAssertTrue(zones[0].zone.relativeTemperatures)
+    XCTAssertEqual(zones[0].zone.notificationDeciKelvin, 40)
+    XCTAssertFalse(zones[1].zone.relativeTemperatures)
+    XCTAssertNil(zones[1].zone.notificationDeciKelvin)
+    XCTAssertFalse(zones[2].zone.relativeTemperatures)
+    XCTAssertNil(zones[2].zone.notificationDeciKelvin)
+  }
+
+  /// A non-integer `_RTV` cannot state the values' basis and a zero `_NTT`
+  /// is no granularity; either fails the zone closed rather than letting
+  /// its samples be read as absolute temperatures.
+  func testMalformedBasisObjectsFailTheZoneClosed() {
+    for extra in [
+      wakeName("_RTV", wakeString("rel")), wakeName("_NTT", wakeInteger(0)),
+      wakeName("_NTT", wakeString("4")),
+    ] {
+      var acpi = loaded(zoneBlock(wakeThermalZone("TZ00", baseZoneBody() + extra)))
+      XCTAssertEqual(read(&acpi).failure, .malformedZone)
+    }
+  }
+
   func testEveryZoneIsHandedOverWithItsTrips() throws {
     var acpi = loaded(x64Table)
     let zones = try read(&acpi).get()

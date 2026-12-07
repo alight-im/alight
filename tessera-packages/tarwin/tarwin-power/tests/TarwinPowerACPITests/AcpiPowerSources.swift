@@ -68,6 +68,21 @@ private func validPowerSourceTable() -> [UInt8] {
           + wakeName("_PRL", wakePackage([psu0]))))
 }
 
+private func runtimePowerSourceTable() -> [UInt8] {
+  var body = powerSourceMethod() + powerSourceInformation()
+  body += wakeMethod0(
+    "_PCS",
+    returning: wakePackage([wakeInteger(1), wakeInteger(0), wakeInteger(0xffff_ffff)]))
+  body += wakeName("PSRV", wakeInteger(0xaaaa_2001))
+  body += wakeName("PSTY", wakeInteger(0xaaaa_2002))
+  body += wakeName("PSVA", wakeInteger(0xaaaa_2003))
+  body += wakeMethod(
+    "_PST", argumentCount: 3,
+    body: wakeStoreArgument(0, to: "PSRV") + wakeStoreArgument(1, to: "PSTY")
+      + wakeStoreArgument(2, to: "PSVA") + wakeReturn(wakeInteger(4)))
+  return wakeDefinitionBlock(wakeDevice("PSU0", body))
+}
+
 private func sourceSlice(_ bytes: [UInt8], _ start: Int, _ count: Int) -> String {
   String(decoding: bytes[start..<(start + count)], as: UTF8.self)
 }
@@ -113,6 +128,40 @@ final class AcpiPowerSourceTests: XCTestCase {
     XCTAssertEqual(decoded.sources[0].redundancyCount, 0)
   }
 
+  private func objectInteger(_ acpi: inout Firmware, _ path: String) -> UInt64? {
+    guard let node = acpi.lookup(Array(path.utf8)),
+      case .success(.integer(let value)) = acpi.evaluate(node)
+    else { return nil }
+    return value
+  }
+
+  func testPowerSourceRuntimeStatusAndThresholdsPreserveExactDwords() throws {
+    var acpi = loaded(runtimePowerSourceTable())
+    let source = try XCTUnwrap(acpi.lookup(Array("\\_SB.PSU0".utf8)))
+
+    let status = try acpiPowerSourceCurrentStatus(&acpi, powerSource: source).get()
+    XCTAssertTrue(status.outputIsUnavailable)
+    XCTAssertEqual(status.currentOutputMilliwatts, 0xffff_ffff)
+    XCTAssertEqual(
+      try acpiPowerSourceSetStatusThreshold(
+        &acpi, powerSource: source, threshold: .currentOutputPower, value: 150_000,
+        maximumOutputMilliwatts: 180_000
+      ).get(), 4)
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.PSU0.PSRV"), 1)
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.PSU0.PSTY"), 1)
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.PSU0.PSVA"), 150_000)
+
+    XCTAssertEqual(
+      acpiPowerSourceSetStatusThreshold(
+        &acpi, powerSource: source, threshold: .clearAll, value: 1,
+        maximumOutputMilliwatts: 180_000), .failure(.invalidInput))
+    XCTAssertEqual(
+      acpiPowerSourceSetStatusThreshold(
+        &acpi, powerSource: source, threshold: .currentOutputPower, value: 180_001,
+        maximumOutputMilliwatts: 180_000), .failure(.invalidInput))
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.PSU0.PSVA"), 150_000)
+  }
+
   func testMalformedPowerSourceShapesAreRefused() throws {
     let missingOnline = wakeDefinitionBlock(wakeDevice("PSU0", powerSourceInformation()))
     var first = loaded(missingOnline)
@@ -138,6 +187,22 @@ final class AcpiPowerSourceTests: XCTestCase {
         + wakeDevice("PSU0", powerSourceMethod() + wakeName("_PRL", wakePackage([lcd]))))
     var acpi = loaded(table)
     XCTAssertEqual(decodePowerSources(&acpi).failure, .malformedPowerSource)
+  }
+
+  func testForwardRelativeRedundancyReferencesResolveWithAmlNameSemantics() throws {
+    // The peer is declared after the consumer and the reference is one
+    // relative NameSeg, not an absolute dotted path. It remains unresolved
+    // when the package is built and must resolve upward in `_SB` afterward.
+    let relativePeer = Array("PSU1".utf8)
+    let table = wakeDefinitionBlock(
+      wakeDevice("PSU0", powerSourceMethod() + wakeName("_PRL", wakePackage([relativePeer])))
+        + wakeDevice("PSU1", powerSourceMethod()))
+    var acpi = loaded(table)
+    let decoded = try decodePowerSources(&acpi).get()
+    XCTAssertEqual(decoded.counts.redundancyReferenceCount, 1)
+    XCTAssertEqual(
+      decoded.redundancy.map { String(decoding: acpi.path(of: $0) ?? [], as: UTF8.self) },
+      ["\\_SB_.PSU1"])
   }
 
   func testCapacityFailureLeavesOutputStorageUntouched() throws {

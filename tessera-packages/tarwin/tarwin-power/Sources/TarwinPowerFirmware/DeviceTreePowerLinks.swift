@@ -1,24 +1,27 @@
 import KCore
 import TarwinBoot
 
-// Devicetree clock and power-domain links (Tarwin §26.3's device power
-// dependency input). The flattened tree carries those facts as phandle-led,
-// variable-length specifier tuples; these readers validate the whole shape
-// and preserve the exact specifier bytes by offset rather than inventing a
-// fixed-width clock or domain numbering. Regulator supplies share the output
-// vocabulary but are scanned in DeviceTreeRegulatorLinks.swift because their
-// facts live in one single-phandle property per supply.
+// Devicetree clock, reset, interconnect and power-domain links (Tarwin
+// §26.3's device power dependency input). The flattened tree carries those
+// facts as phandle-led, variable-length specifier tuples; these readers
+// validate the whole shape and preserve the exact specifier bytes by offset
+// rather than inventing a fixed-width clock, reset, path or domain numbering.
+// Regulator supplies share the output vocabulary but are scanned in
+// DeviceTreeRegulatorLinks.swift because their facts live in one
+// single-phandle property per supply.
 
-/// One provider node found while scanning clock, power-domain or regulator links.
+/// One provider node found while scanning clock, reset, interconnect,
+/// power-domain or regulator links.
 ///
 /// `nodeNameOffset` is the byte offset of the node name in the immutable
 /// flattened tree. It is unique even when two nodes have the same text and is
 /// therefore the decoder's opaque node identity. `handle` is the node's
 /// `phandle`, or zero when it has none; zero is never a valid reference.
-/// `specifierCells` is the provider's `#clock-cells` or `#power-domain-cells`
-/// value, and zero for a single-phandle regulator supply. Disabled providers
-/// are reported so duplicate-handle and exact firmware evidence remain
-/// visible, but references to them are malformed.
+/// `specifierCells` is the provider's `#clock-cells`, `#reset-cells`,
+/// `#interconnect-cells` or `#power-domain-cells` value, and zero for a
+/// single-phandle regulator supply. Disabled providers are reported so
+/// duplicate-handle and exact firmware evidence remain visible, but
+/// references to them are malformed.
 public struct DeviceTreeFirmwareProvider: Equatable, Sendable {
   public let nodeNameOffset: UInt64
   public let nodeNameLength: UInt64
@@ -43,16 +46,18 @@ public struct DeviceTreeFirmwareProvider: Equatable, Sendable {
   }
 }
 
-/// One consumer reference to a clock, power-domain or regulator provider.
+/// One consumer reference to a clock, reset, interconnect, power-domain or
+/// regulator provider.
 ///
 /// The specifier is not copied: `specifierOffset` is the absolute offset of
 /// its first cell in the immutable tree and `specifierCells` is the provider's
 /// declared cell count. `referenceIndex` is the zero-based ordinal of this
-/// reference inside the consumer's `clocks` or `power-domains` property, or
-/// the ordinal of a regulator supply property. `nameOffset` and `nameLength`
-/// are the corresponding entry of `clock-names` or `power-domain-names`, the
-/// supply prefix of a regulator property, or zero when the consumer has no
-/// names property.
+/// reference inside the consumer's `clocks`, `resets`, `interconnects` or
+/// `power-domains` property, or the ordinal of a regulator supply property.
+/// `nameOffset` and `nameLength` are the corresponding entry of
+/// `clock-names`, `reset-names`, `interconnect-names` or
+/// `power-domain-names`, the supply prefix of a regulator property, or zero
+/// when the consumer has no names property.
 public struct DeviceTreeFirmwareReference: Equatable, Sendable {
   public let consumerNameOffset: UInt64
   public let consumerNameLength: UInt64
@@ -108,7 +113,8 @@ public struct DeviceTreeFirmwareLinkTables: Equatable, Sendable {
   }
 }
 
-/// Why clock, power-domain or regulator links could not be read from a devicetree.
+/// Why clock, reset, interconnect, power-domain or regulator links could not
+/// be read from a devicetree.
 public enum DeviceTreeFirmwareLinkFailure: UInt8, Equatable, Sendable, Error {
   /// The blob is not a well-formed flattened devicetree, or a relevant
   /// property occurs twice in one node.
@@ -583,9 +589,53 @@ public func deviceTreeClocks<Tree: ByteSource>(
     references: references, scratchNodes: scratchNodes)
 }
 
+/// Read a flattened devicetree's consumer `resets` links.
+///
+/// Every node with `#reset-cells` is a provider record. Enabled consumers'
+/// `resets` tuples are validated against provider phandles and cell widths;
+/// `reset-names`, when present, must contain exactly one nonempty string per
+/// reference. The decoder does not infer assert, deassert or pulse semantics
+/// from an index or name: it preserves the exact specifier bytes and
+/// consumer-supplied name positions so a machine composition can bind them to
+/// its reset-controller driver. Output ordering, scratch and failure
+/// ownership are the same as for `deviceTreePowerDomains`.
+public func deviceTreeResets<Tree: ByteSource>(
+  _ tree: Tree,
+  providers: UnsafeMutableBufferPointer<DeviceTreeFirmwareProvider>,
+  references: UnsafeMutableBufferPointer<DeviceTreeFirmwareReference>,
+  scratchNodes: UnsafeMutableBufferPointer<DeviceTreeFirmwareLinkScanFrame>
+) -> Result<DeviceTreeFirmwareLinkTables, DeviceTreeFirmwareLinkFailure> {
+  readFirmwareLinks(
+    tree, providerCellsName: "#reset-cells", referenceName: "resets",
+    referenceNamesName: "reset-names", providers: providers,
+    references: references, scratchNodes: scratchNodes)
+}
+
+/// Read a flattened devicetree's consumer `interconnects` links.
+///
+/// Every node with `#interconnect-cells` is a provider record. Enabled
+/// consumers' `interconnects` tuples are validated against provider phandles
+/// and cell widths; `interconnect-names`, when present, must contain exactly
+/// one nonempty string per interconnect path. The specifier often names the
+/// master and slave endpoints of a path, but the binding leaves that meaning
+/// to the provider: this decoder preserves the exact cells and never invents
+/// a fixed endpoint width or bandwidth policy. Output ordering, scratch and
+/// failure ownership are the same as for `deviceTreePowerDomains`.
+public func deviceTreeInterconnects<Tree: ByteSource>(
+  _ tree: Tree,
+  providers: UnsafeMutableBufferPointer<DeviceTreeFirmwareProvider>,
+  references: UnsafeMutableBufferPointer<DeviceTreeFirmwareReference>,
+  scratchNodes: UnsafeMutableBufferPointer<DeviceTreeFirmwareLinkScanFrame>
+) -> Result<DeviceTreeFirmwareLinkTables, DeviceTreeFirmwareLinkFailure> {
+  readFirmwareLinks(
+    tree, providerCellsName: "#interconnect-cells", referenceName: "interconnects",
+    referenceNamesName: "interconnect-names", providers: providers,
+    references: references, scratchNodes: scratchNodes)
+}
+
 /// The provider record for `handle` in the initialized, sorted provider
-/// prefix returned by `deviceTreePowerDomains`, `deviceTreeClocks` or
-/// `deviceTreeRegulators`.
+/// prefix returned by `deviceTreePowerDomains`, `deviceTreeClocks`,
+/// `deviceTreeResets`, `deviceTreeInterconnects` or `deviceTreeRegulators`.
 ///
 /// The lookup is binary and performs no scan of unused output capacity. Nil
 /// means the handle is zero, `.max` or not a provider in that prefix; it does
@@ -630,8 +680,9 @@ public struct DeviceTreeFirmwareLinkDependency: Equatable, Sendable {
 /// edges.
 ///
 /// `references` and `providers` must be the initialized prefixes produced by
-/// one successful call to `deviceTreePowerDomains`, `deviceTreeClocks` or
-/// `deviceTreeRegulators` (or a consistent pair of such prefixes).
+/// one successful call to `deviceTreePowerDomains`, `deviceTreeClocks`,
+/// `deviceTreeResets`, `deviceTreeInterconnects` or `deviceTreeRegulators`
+/// (or a consistent pair of such prefixes).
 /// `dependencies` must have room for every reference; the returned count is
 /// normally smaller because duplicate
 /// consumer/provider pairs are compacted. The projection validates every

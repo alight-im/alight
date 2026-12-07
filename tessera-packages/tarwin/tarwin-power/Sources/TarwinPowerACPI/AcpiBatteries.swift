@@ -135,6 +135,9 @@ public enum AcpiBatteryFailure: UInt8, Equatable, Sendable, Error {
   case capacity = 3
   /// A status read named a node that is not a device or has no `_BST`.
   case absent = 4
+  /// The caller asked for a control input outside the range ACPI defines,
+  /// so no firmware method was invoked.
+  case invalidInput = 5
 }
 
 private struct PendingBattery {
