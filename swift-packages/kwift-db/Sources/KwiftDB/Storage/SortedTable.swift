@@ -279,10 +279,10 @@ internal final class SortedTable: @unchecked Sendable {
     var index = firstBlock(whoseLastKeyIsAtLeast: key)
     while index < handles.count {
       let handle = handles[index]
-      let entries = try readEntries(in: index, cache: cache)
-      for entry in entries[Self.firstEntry(atLeast: key, in: entries)...] {
-        guard entry.key == key else { return nil }
-        if entry.sequence <= snapshot { return entry.version }
+      let block = try readBlock(index, cache: cache)
+      for position in block.firstIndex(atLeast: key)..<block.count {
+        guard block.compareKey(at: position, with: key) == 0 else { return nil }
+        if block.sequence(at: position) <= snapshot { return block.entry(at: position).version }
       }
       if handle.lastKey != key { return nil }
       index += 1
@@ -299,11 +299,9 @@ internal final class SortedTable: @unchecked Sendable {
     var index = firstBlock(whoseLastKeyIsAtLeast: key)
     while index < handles.count {
       let handle = handles[index]
-      let entries = try readEntries(in: index, cache: cache)
-      for entry in entries[Self.firstEntry(atLeast: key, in: entries)...] {
-        guard entry.key == key else { return false }
-        return true
-      }
+      let block = try readBlock(index, cache: cache)
+      let position = block.firstIndex(atLeast: key)
+      if position < block.count { return block.compareKey(at: position, with: key) == 0 }
       if handle.lastKey != key { return false }
       index += 1
     }
@@ -322,10 +320,10 @@ internal final class SortedTable: @unchecked Sendable {
     var index = firstBlock(whoseLastKeyIsAtLeast: start)
     while index < handles.count {
       let handle = handles[index]
-      let entries = try readEntries(in: index, cache: cache)
-      for entry in entries[Self.firstEntry(atLeast: start, in: entries)...] {
-        guard KeyOrder.precedes(entry.key, end) else { break }
-        result.append(entry)
+      let block = try readBlock(index, cache: cache)
+      for position in block.firstIndex(atLeast: start)..<block.count {
+        guard block.compareKey(at: position, with: end) < 0 else { break }
+        result.append(block.entry(at: position))
       }
       if !KeyOrder.precedes(handle.lastKey, end) { break }
       index += 1
@@ -339,7 +337,14 @@ internal final class SortedTable: @unchecked Sendable {
   /// Reads one data block's entries in table order, for merges that stream.
   func entries(inBlock number: Int, cache: KeptBlocks) throws -> [Entry] {
     if let error = unavailableError() { throw error }
-    return try readEntries(in: number, cache: cache)
+    return try readBlock(number, cache: cache).entries()
+  }
+
+  /// Reads one data block, packed, for cursors that decode an entry at a
+  /// time.
+  func block(_ number: Int, cache: KeptBlocks) throws -> PackedBlock {
+    if let error = unavailableError() { throw error }
+    return try readBlock(number, cache: cache)
   }
 
   /// The last key of data block `number`, inclusive: with the previous
@@ -357,7 +362,7 @@ internal final class SortedTable: @unchecked Sendable {
     if let error = unavailableError() { throw error }
     var previous: Entry?
     for index in handles.indices {
-      for entry in try readEntries(in: index, cache: cache) {
+      for entry in try readBlock(index, cache: cache).entries() {
         if let previous, !previous.precedes(key: entry.key, sequence: entry.sequence) {
           throw KwiftDBError.corruptStorage("sorted-table entries are out of order across data blocks")
         }
@@ -371,7 +376,7 @@ internal final class SortedTable: @unchecked Sendable {
     if let error = unavailableError() { throw error }
     var result: [Entry] = []
     for index in handles.indices {
-      result.append(contentsOf: try readEntries(in: index, cache: cache))
+      result.append(contentsOf: try readBlock(index, cache: cache).entries())
     }
     return result
   }
@@ -417,20 +422,9 @@ internal final class SortedTable: @unchecked Sendable {
     return lower
   }
 
-  private func readEntries(in number: Int, cache: KeptBlocks) throws -> [Entry] {
+  private func readBlock(_ number: Int, cache: KeptBlocks) throws -> PackedBlock {
     guard let file else { throw unavailableError() ?? KwiftDBError.corruptStorage("table \(record.number) has no file") }
-    return try cache.entries(table: record.number, number: number, handle: handles[number], file: file, format: format)
-  }
-
-  /// The index of the first entry in `entries` whose key is not before `key`.
-  private static func firstEntry(atLeast key: [UInt8], in entries: [Entry]) -> Int {
-    var lower = 0
-    var upper = entries.count
-    while lower < upper {
-      let middle = lower + (upper - lower) / 2
-      if KeyOrder.precedes(entries[middle].key, key) { lower = middle + 1 } else { upper = middle }
-    }
-    return lower
+    return try cache.block(table: record.number, number: number, handle: handles[number], file: file, format: format)
   }
 
   private static func appendDataBlock(

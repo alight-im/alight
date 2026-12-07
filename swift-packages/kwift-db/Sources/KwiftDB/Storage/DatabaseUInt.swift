@@ -25,6 +25,12 @@ internal struct DatabaseUInt: Sendable, Hashable, Comparable, CustomStringConver
     self.init(normalizedDigits: Array(String(value).utf8))
   }
 
+  /// Recreates a value from the ``digits`` of one, already normalized
+  /// (``PackedBlock`` keeps them so).
+  init(keptDigits: [UInt8]) {
+    digits = keptDigits
+  }
+
   private init(normalizedDigits: [UInt8]) {
     let firstNonzero = normalizedDigits.firstIndex(where: { $0 != 48 }) ?? normalizedDigits.endIndex
     let significant = Array(normalizedDigits[firstNonzero...])

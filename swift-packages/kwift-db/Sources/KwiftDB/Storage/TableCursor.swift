@@ -2,8 +2,11 @@
 struct TableCursor {
   let table: SortedTable
   private var block = 0
-  private var entries: [Entry] = []
+  private var packed: PackedBlock?
   private var index = 0
+  /// The entry under the cursor once decoded, at ``decodedIndex``.
+  private var decoded: Entry?
+  private var decodedIndex = -1
 
   init(_ table: SortedTable) { self.table = table }
 
@@ -19,13 +22,18 @@ struct TableCursor {
   mutating func current(cache: KeptBlocks) throws -> Entry? {
     // An unavailable table has no blocks to walk; its keys must not read as absent.
     if let error = table.unavailableError() { throw error }
-    while index >= entries.count {
+    while index >= (packed?.count ?? 0) {
       guard block < table.blockCount else { return nil }
-      entries = try table.entries(inBlock: block, cache: cache)
+      packed = try table.block(block, cache: cache)
       block += 1
       index = 0
+      decodedIndex = -1
     }
-    return entries[index]
+    if decodedIndex != index, let packed {
+      decoded = packed.entry(at: index)
+      decodedIndex = index
+    }
+    return decoded
   }
 
   mutating func advance() { index += 1 }

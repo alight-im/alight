@@ -18,7 +18,7 @@ internal final class KeptBlocks: @unchecked Sendable {
   private struct Slot {
     var table: DatabaseUInt
     var block: Int
-    var entries: [Entry]
+    var packed: PackedBlock
     /// What the decoded block holds in memory (``BlockCacheBudget``).
     var cost: Int
   }
@@ -70,15 +70,15 @@ internal final class KeptBlocks: @unchecked Sendable {
     budget.release(held)
   }
 
-  /// Returns a block's entries in table order, from its slot or read,
-  /// checked, decoded and installed there.
-  func entries(
+  /// Returns a block's entries in table order, packed, from its slot or
+  /// read, checked, decoded and installed there.
+  func block(
     table: DatabaseUInt,
     number: Int,
     handle: BlockHandle,
     file: StorageFile,
     format: TableCodec.Format
-  ) throws -> [Entry] {
+  ) throws -> PackedBlock {
     let tablePart = table.remainder(dividingBy: UInt64(slots.count))
     let slotIndex = (number % slots.count + 61 * Int(tablePart) % slots.count)
       % slots.count
@@ -86,7 +86,7 @@ internal final class KeptBlocks: @unchecked Sendable {
     state.lock.lock()
     defer { state.lock.unlock() }
     if let slot = state.slot, slot.table == table, slot.block == number {
-      return slot.entries
+      return slot.packed
     }
 
     let checkedLength = handle.length.addingReportingOverflow(4)
@@ -108,15 +108,14 @@ internal final class KeptBlocks: @unchecked Sendable {
     case .v1: block = Data(content)
     case .v2: block = try BlockCompression.load(Data(content))
     }
-    let entries = try Self.decode(block, format: format)
+    let packed = PackedBlock(try Self.decode(block, format: format))
     // A block far over the target size holds a large value (a blob chunk is
     // 256 KiB): kept, it would make a slot cost several times what the cache
     // is sized for, and a cache of them grew to hundreds of megabytes in
     // Cairn's server (2026-12-07). Reading one again costs one read and
     // decode, which a value that size dwarfs anyway.
-    // Every entry is two arrays besides its bytes; with the bytes, about
-    // what the decoded block holds.
-    let cost = block.count + entries.count * 128
+    // Exactly what the packed block holds.
+    let cost = packed.heldBytes
     // Past the budget, a random kept block somewhere (in any store) makes
     // room: without that, whichever blocks came first stayed forever and a
     // newly hot block was decoded again on every read (the 2026-12-07
@@ -132,9 +131,9 @@ internal final class KeptBlocks: @unchecked Sendable {
       }
     }
     if kept {
-      state.slot = Slot(table: table, block: number, entries: entries, cost: cost)
+      state.slot = Slot(table: table, block: number, packed: packed, cost: cost)
     }
-    return entries
+    return packed
   }
 
   /// Decodes a checked, decompressed data block into its entries.
@@ -163,8 +162,8 @@ internal final class KeptBlocks: @unchecked Sendable {
 /// hold together.
 ///
 /// Each store keeps a point-read cache of 2,048 blocks and a scan cache of
-/// 256, sized for 64 MiB of block bytes; decoded, a block of small entries
-/// takes about twice that (two arrays per entry), and a process with five
+/// 256, sized for 64 MiB of block bytes; before blocks were kept packed
+/// (``PackedBlock``) a block of small entries took about twice that, and a process with five
 /// stores (Cairn's records, blobs, accounts, replication log) and the
 /// compactions' own caches could hold well over a gigabyte that way. On
 /// 2026-12-07 Cairn's server reached 1.9 GiB under load, most of it decoded
