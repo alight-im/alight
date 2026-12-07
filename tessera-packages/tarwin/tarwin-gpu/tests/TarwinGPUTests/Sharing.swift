@@ -101,7 +101,7 @@ final class GpuShareTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: source, name: manage, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: source.member.fixedFootprint, tree: tree, retire: retire))
       var contextStorage = [GpuContextSlot](repeating: GpuContextSlot(), count: 2)
       var resourceStorage = [GpuResourceSlot](repeating: GpuResourceSlot(), count: 2)
       var exportStorage = [GpuResourceExportSlot](repeating: GpuResourceExportSlot(), count: 2)
@@ -210,6 +210,19 @@ final class GpuShareTests: XCTestCase {
                   client: recipient, tree: tree),
                 "closing the export revoked a live imported alias")
 
+              var invalidRemovalPolls = 0
+              let malformedRemoval = shares.removeImport(0) {
+                invalidRemovalPolls += 1
+                return true
+              }
+              let exportTagRemoval = shares.removeImport(exported) {
+                invalidRemovalPolls += 1
+                return true
+              }
+              XCTAssertEqual(
+                [invalidRemovalPolls, malformedRemoval ? 1 : 0, exportTagRemoval ? 1 : 0],
+                [0, 0, 0],
+                "drain evidence was polled for a malformed or wrong-tag alias ticket")
               XCTAssertFalse(shares.removeImport(alias.resource, referencesDrained: { false }))
               XCTAssertTrue(shares.removeImport(alias.resource, referencesDrained: { true }))
               XCTAssertNil(
@@ -257,7 +270,7 @@ final class GpuShareTests: XCTestCase {
               XCTAssertEqual(shares.importCount, 0)
               XCTAssertTrue(
                 footprint.release(
-                  &allocation, nonGpu: 0, tree: tree,
+                  &allocation, nonGpu: source.member.fixedFootprint, tree: tree,
                   isRetired: { $0 == 90 }),
                 "single owner charge did not retire after aliases drained")
             }
@@ -281,11 +294,11 @@ final class GpuShareTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: source, name: manage, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: source.member.fixedFootprint, tree: tree, retire: retire))
       XCTAssertTrue(
         footprint.charge(
           &other, client: source, name: manage, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: source.member.fixedFootprint, tree: tree, retire: retire))
       var contextStorage = [GpuContextSlot](repeating: GpuContextSlot(), count: 2)
       var resourceStorage = [GpuResourceSlot](repeating: GpuResourceSlot(), count: 1)
       var exportStorage = [GpuResourceExportSlot](repeating: GpuResourceExportSlot(), count: 1)
@@ -353,9 +366,9 @@ final class GpuShareTests: XCTestCase {
               XCTAssertTrue(shares.removeImport(alias.resource, referencesDrained: { true }))
               XCTAssertTrue(shares.removeExport(exported))
               XCTAssertTrue(
-                footprint.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 91 }))
+                footprint.release(&allocation, nonGpu: source.member.fixedFootprint, tree: tree, isRetired: { $0 == 91 }))
               XCTAssertTrue(
-                footprint.release(&other, nonGpu: 0, tree: tree, isRetired: { $0 == 92 }))
+                footprint.release(&other, nonGpu: source.member.fixedFootprint, tree: tree, isRetired: { $0 == 92 }))
             }
           }
         }
@@ -392,7 +405,7 @@ final class GpuShareScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 94, bytes: 4096, backing: .system)!
       guard footprint.charge(
         &allocation, client: source, name: manage, driver: driver.reader,
-        nonGpu: 0, tree: tree, retire: retire)
+        nonGpu: source.member.fixedFootprint, tree: tree, retire: retire)
       else {
         XCTFail("allocation charge rejected")
         return
@@ -471,7 +484,7 @@ final class GpuShareScaleBenchmarkTests: XCTestCase {
               XCTAssertLessThan(Double(second) / Double(batch), 200_000)
               XCTAssertTrue(shares.removeExport(exported))
               XCTAssertTrue(
-                footprint.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 94 }))
+                footprint.release(&allocation, nonGpu: source.member.fixedFootprint, tree: tree, isRetired: { $0 == 94 }))
             }
           }
         }

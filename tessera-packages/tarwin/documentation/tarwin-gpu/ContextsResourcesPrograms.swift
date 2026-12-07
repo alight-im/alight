@@ -22,6 +22,14 @@ enum GpuContextsResourcesProgramsGuide {
         The registry issues direct-index generation tickets over fixed slots, and a proof must be resolved for every single use against the current device epoch, the live process and the current executable/job entitlement intersection. This is the load-bearing rule of the whole subsystem: a copied proof is identity and epoch evidence, never continuing authority after a job ceiling tightens. Reset, driver restart, process death and device removal invalidate the epoch, and a stale command, completion or mapping must not affect a replacement context — old-epoch proofs simply fail composition rather than being reinterpreted. Exact removal requires positive drain evidence, so a slot generation cannot be reused while anything still names it.
         """#)
 
+        DocText(#"""
+        Drain evidence itself is scoped evidence. Removal and retirement operations first resolve the ticket to the exact live generation and lifecycle state that can retire; only then do they poll the driver or platform callback. A malformed ticket, a stale generation, an import/export ticket of the wrong kind, a still executing batch or an execution whose command-buffer lease has not ended never consumes or perturbs drain state. That ordering matters because positive drain evidence is often one-way device or memory-owner state: it must belong to one exact object lifetime rather than being spendable by an invalid request.
+        """#)
+
+        DocText(#"""
+        The driver has the same boundary on its own side. `KMetalAdapterEpoch` freezes one adapter's exact capability facts for one device epoch, ends admission into that epoch, accounts for exactly one reset or loss indication per still-open enrolled context, and rebinds only after that count reaches zero; escalation from reset to loss is a fresh indication, not a silent edit of what a client was told. `KMetalContextTable` then creates generationed driver contexts only for the live epoch, required family features and the current kernel entitlement intersection. Every use resolves process, epoch, operation class and the fresh entitlement query again, and the proof handed to object tables is narrowed to the operations still entitled. Close is immediate for admission but drain-gated for slot reuse. This keeps the driver from treating a client-visible context object as continuing authority while still avoiding an epoch-end scan of unrelated contexts.
+        """#)
+
         DocText("Resources carry explicit usage").docHeading(1).tocID("resources")
 
         DocText(#"""

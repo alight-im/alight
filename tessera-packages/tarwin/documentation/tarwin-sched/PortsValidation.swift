@@ -17,6 +17,10 @@ enum TarwinSchedulerPortsValidation {
         aarch64 keeps user FP/SIMD state eager and SVE or SME state lazy. Access control is changed only when a thread is enabled or released, save areas are pinned before use and restore order preserves the architectural exception and streaming-mode invariants. x64 owns the XSAVE component mask and AMX tile state. A unit that expands architectural state is enabled only after the matching pinned area exists, and a released unit is removed from the active mask before its storage can be reused.
         """#)
 
+        DocText(#"""
+        `LazyVectorComposition` is the machine-wide boot boundary for that storage. A target supplies at most one pinned backing slab, descriptor span, record span and bank-state word for each unit it actually has; omitting a unit is the exact representation of absence, and an empty input is the exact composition of a machine with no lazy units. The composer derives the aligned fixed slot plan, proves every memory role disjoint with overflow-checked address arithmetic and only then populates descriptors and initializes intrusive banks. It allocates nothing itself, so composition cost is the unavoidable one-time cost of initializing pinned slot bookkeeping, independent of CPU count. Duplicate unit evidence, invalid geometry, undersized bookkeeping, misaligned backing or overlapping memory rejects the whole generation rather than leaving a partial bank that later first-use traps could trust.
+        """#)
+
         DocText("Portability boundary").docHeading(1).tocID("portability-boundary")
 
         DocText(#"""
@@ -24,11 +28,11 @@ enum TarwinSchedulerPortsValidation {
         """#)
 
         DocText(#"""
-        The energy gate instantiates the same coordinator operations a cluster pass uses: frequency selection, capacity-weighted frequency selection, thermal pressure, capacity-weighted thermal pressure, placement-environment publication, normalized performance-state construction, exact state-content class construction and board member selection. It therefore covers the generic machine and frequency-hardware boundaries as well as the allocation-sensitive table and class algorithms. It is compile-only by design and must not be weakened into a hosted-only mock test.
+        The energy gate instantiates the same coordinator operations a cluster pass uses: frequency selection, capacity-weighted frequency selection, thermal pressure, capacity-weighted thermal pressure, placement-environment publication, normalized performance-state construction, exact state-content class construction, board member selection and section 26.5 accounting-model construction, validation and exact lookup. It therefore covers the generic machine and frequency-hardware boundaries as well as the allocation-sensitive table, class and process-energy evidence algorithms. It is compile-only by design and must not be weakened into a hosted-only mock test.
         """#)
 
         DocText(#"""
-        The ports gate instantiates the kernel floating-point machine twice on each target: once over a fixed model bracket so every forwarded operation is specialized, and once over that target's production lane so the architecture conformance and adapter generic are compiled together. It also instantiates the scheduler idle table and production idle lane of the target: PSCI state resolution and WFI fallback on aarch64, SBI hart-suspend resolution and WFI fallback on rv64, and HLT, MONITOR/MWAIT, ACPI port and local-timer-retention fallback decisions on x64. On rv64 this gate is also what prevents the port package from degenerating into an empty target: the rv64 architecture dependency, production lane conformance and adapter instantiation are all required before the target can compile.
+        The ports gate instantiates the kernel floating-point machine twice on each target: once over a fixed model bracket so every forwarded operation is specialized, and once over that target's production lane so the architecture conformance and adapter generic are compiled together. It instantiates whole-machine lazy-vector memory composition over caller-supplied pinned buffers, including overlap validation, descriptor population and bank construction. It also instantiates the scheduler idle table and production idle lane of the target: PSCI state resolution and WFI fallback on aarch64, SBI hart-suspend resolution and WFI fallback on rv64, and HLT, MONITOR/MWAIT, ACPI port and local-timer-retention fallback decisions on x64. On rv64 this gate is also what prevents the port package from degenerating into an empty target: the rv64 architecture dependency, production lane conformance and adapter instantiation are all required before the target can compile.
         """#)
 
         DocText("Behavioral evidence").docHeading(1).tocID("behavioral-evidence")

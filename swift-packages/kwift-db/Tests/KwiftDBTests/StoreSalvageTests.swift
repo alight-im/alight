@@ -127,7 +127,8 @@ struct StoreSalvageTests {
     #expect(found.indexFailure != nil)
     #expect(found.lost.count == 1)
 
-    _ = try Store.salvageTable(number: number, in: root)
+    let salvaged = try Store.salvageTable(number: number, in: root)
+    #expect(salvaged == found)
     #expect(try Store.damagedTables(in: root).isEmpty)
     let after = try Database(directory: root)
     try await after.verify()
@@ -143,5 +144,16 @@ struct StoreSalvageTests {
     #expect(throws: KwiftDBError.self) {
       _ = try Store.salvageTable(number: String(tableName.dropLast(".table".count)), in: root)
     }
+  }
+
+  @Test("inspect a closed production-size checkpoint", .enabled(if: ProcessInfo.processInfo.environment["KWIFTDB_INSPECTION_BENCHMARK_CHECKPOINT"] != nil))
+  func inspectProductionSizeCheckpoint() throws {
+    let path = try #require(ProcessInfo.processInfo.environment["KWIFTDB_INSPECTION_BENCHMARK_CHECKPOINT"])
+    let checkpoint = URL(fileURLWithPath: path, isDirectory: true)
+    let clock = ContinuousClock()
+    let started = clock.now
+    let damaged = try Store.damagedTables(in: checkpoint)
+    print("Closed checkpoint inspection took \(started.duration(to: clock.now))")
+    #expect(damaged.isEmpty)
   }
 }

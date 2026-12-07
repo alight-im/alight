@@ -608,7 +608,14 @@ final class Host: @unchecked Sendable {
       }
     }
     func isolate(group: UInt64, epoch: UInt64) -> Bool { host.board.isolate(group, epoch) }
-    func teardown() -> HostTeardown { HostTeardown(board: BoardTeardown(board: host.board), machine: self) }
+    func teardown() -> HostTeardown {
+      HostTeardown(
+        base: BoardTeardown(board: host.board),
+        lifecycle: KernelGpuLifecycle(
+          fences: UnsafePointer(host.fences), memory: UnsafePointer(host.deviceMemory),
+          doorbells: UnsafePointer(host.doorbells), addresses: UnsafePointer(host.addresses)),
+        machine: self)
+    }
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
       host.board.note { $0.recorded.append(lease) }
     }
@@ -619,7 +626,10 @@ final class Host: @unchecked Sendable {
     func exitCurrentThread(code: Int64) { XCTFail("a device call exited its thread") }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       host.footprints.pointee.terminated(process.pointee.header)
-      host.addresses.pointee.withdraw(client: process.pointee.header, machine: self)
+      _ = KernelGpuLifecycle(
+        fences: UnsafePointer(host.fences), memory: UnsafePointer(host.deviceMemory),
+        doorbells: UnsafePointer(host.doorbells), addresses: UnsafePointer(host.addresses)
+      ).withdrawClient(client: process.pointee.header, machine: self)
     }
     func prepareThread(
       _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
@@ -681,24 +691,7 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
   }
 }
 
-/// The composition's group teardown: the fences of the group are revoked
-/// before its interrupts are reported masked (Tarwin §19.6 step 1) and its
-/// doorbell grants and device-local memory before its mappings are reported
-/// revoked, then the board
-/// does the rest.
-struct HostTeardown: GroupTeardown {
-  var board: BoardTeardown
-  let machine: Host.Machine
-  mutating func maskInterrupts(group: UInt64) -> Bool {
-    machine.host.fences.pointee.revoke(group: group, machine: machine)
-    return board.maskInterrupts(group: group)
-  }
-  mutating func revokeMaps(group: UInt64) -> Bool {
-    let doorbells = machine.host.doorbells.pointee.revoke(group: group, machine: machine)
-    let memory = machine.host.deviceMemory.pointee.revoke(group: group, machine: machine)
-    machine.host.addresses.pointee.revoke(group: group, machine: machine)
-    return doorbells && memory && board.revokeMaps(group: group)
-  }
-  mutating func retireDma(group: UInt64) -> Bool { board.retireDma(group: group) }
-  mutating func reset(group: UInt64) -> Bool { board.reset(group: group) }
-}
+/// The test machine's teardown is exactly the production GPU composition
+/// adapter over the board teardown, so slot and hot-unplug tests exercise
+/// the same ordering a kernel image registers.
+typealias HostTeardown = KernelGpuGroupTeardown<BoardTeardown, Host.Machine>

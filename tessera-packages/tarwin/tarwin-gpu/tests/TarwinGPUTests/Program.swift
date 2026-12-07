@@ -1,4 +1,4 @@
-import TarwinGPU
+@testable import TarwinGPU
 import TarwinObject
 import XCTest
 
@@ -17,11 +17,11 @@ func programSlots<T>(
 func programEvidence(
   form: GpuProgramForm = .verifiedBinary, verifier: UInt64 = 12, family: UInt16 = 6,
   revision: UInt32 = 2, engine: UInt64 = 1, digest: GpuProgramDigest = .init(1, 2, 3, 4),
-  bytes: UInt64 = 4096
+  bytes: UInt64 = 4096, debugInformation: Bool = false
 ) -> GpuProgramEvidence {
   GpuProgramEvidence(
     form: form, verifier: verifier, family: family, revision: revision, engine: engine,
-    digest: digest, bytes: bytes)
+    digest: digest, bytes: bytes, debugInformation: debugInformation)
 }
 
 final class GpuProgramTests: XCTestCase {
@@ -152,6 +152,74 @@ final class GpuProgramTests: XCTestCase {
           programs.proof(
             for: program.program, context: context, engine: 1, client: client, tree: tree),
           "a removed program resolved")
+      }
+    }
+  }
+
+  func testInspectionProofAdmitsOnlyLiveDebuggableProgramsToExactInspectors() {
+    guard let render = TarwinEntitlement.kmetal(0) else { return XCTFail() }
+    protectedPresentationFixture(operations: both) {
+      client, tree, child, adapter, context, _, _, _, allocation in
+      programSlots(2) { storage in
+        guard var programs = GpuProgramRegistry(slots: storage),
+          let family = GpuAdapterFamily(adapter: adapter, family: 6, revision: 2, engines: 1),
+          let stripped = programs.admit(
+            context: context, family: family, evidence: programEvidence(),
+            allocation: allocation, operation: GpuOperationClass.compute, client: client,
+            tree: tree),
+          let debuggable = programs.admit(
+            context: context, family: family,
+            evidence: programEvidence(
+              digest: .init(5, 6, 7, 8), debugInformation: true),
+            allocation: allocation, operation: GpuOperationClass.compute, client: client,
+            tree: tree)
+        else { return XCTFail("setup rejected") }
+        let owner = GpuInspector.owner(context.process)
+        XCTAssertNil(
+          programs.inspectionProof(for: stripped.program, context: context, inspector: owner),
+          "a binary without debug information resolved for inspection")
+        guard
+          let proof = programs.inspectionProof(
+            for: debuggable.program, context: context, inspector: owner)
+        else { return XCTFail("owner inspection of a debuggable program rejected") }
+        XCTAssertEqual(proof.program, debuggable.program)
+        XCTAssertTrue(proof.debugInformation)
+        XCTAssertNotNil(
+          programs.inspectionProof(
+            for: debuggable.program, context: context,
+            inspector: .tool(target: context.process, rights: TarwinRights.inspect)))
+        XCTAssertNil(
+          programs.inspectionProof(
+            for: debuggable.program, context: context,
+            inspector: .tool(target: context.process, rights: TarwinRights.read)),
+          "a handle without inspect rights resolved a debug session")
+        XCTAssertNil(
+          programs.inspectionProof(
+            for: 0, context: context, inspector: owner),
+          "a program ticket outside the registry resolved")
+        let wrongEpoch = GpuContextProof(
+          process: context.process, context: context.context, adapter: context.adapter,
+          device: context.device, slotEpoch: context.slotEpoch + 1,
+          operations: context.operations,
+          effectiveEntitlements: context.effectiveEntitlements)
+        XCTAssertNil(
+          programs.inspectionProof(
+            for: debuggable.program, context: wrongEpoch, inspector: owner),
+          "a stale device epoch resolved a program for inspection")
+        var narrowed = tree.policy(child)!
+        narrowed.entitlements = render
+        XCTAssertTrue(tree.tighten(child, to: narrowed))
+        XCTAssertNil(
+          programs.proof(
+            for: debuggable.program, context: context, engine: 1, client: client, tree: tree),
+          "a narrowed compute entitlement still executed the program")
+        XCTAssertNotNil(
+          programs.inspectionProof(for: debuggable.program, context: context, inspector: owner),
+          "inspection wrongly required the program's execution entitlement")
+        XCTAssertTrue(programs.remove(debuggable.program, referencesDrained: { true }))
+        XCTAssertNil(
+          programs.inspectionProof(for: debuggable.program, context: context, inspector: owner),
+          "a removed program remained inspectable")
       }
     }
   }

@@ -73,6 +73,21 @@ public enum KernelSchedulerWakeResult: Equatable, Sendable {
   case refused
 }
 
+/// The scheduler mutation inside one job-reservation transaction, and
+/// whether that mutation committed. The platform commits the job-side
+/// replacement only for `commit`; a refused scheduler mutation publishes no
+/// job-accounting change either.
+public struct KernelDeadlineReservationMutationResult: Equatable, Sendable {
+  public let outcome: SchedulerDeadlineMutationOutcome
+  public let commit: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(outcome: SchedulerDeadlineMutationOutcome, commit: Bool) {
+    self.outcome = outcome
+    self.commit = commit
+  }
+}
+
 /// The boundary under the scheduler: one processor's counter, interrupt
 /// mask, timer and register switch, the interrupt that tells another
 /// processor its run queue changed, and the scheduler's record in each
@@ -212,10 +227,23 @@ public protocol KernelSchedulerPlatform {
   /// performs the per-CPU write/observation split of section 26.5: only the
   /// owning CPU may close its own old-rate energy interval. The hook is
   /// bounded, allocation-free and non-sleeping, and must not re-enter the
-  /// scheduler. Implementations without coordinated pending frequency
-  /// requests use the default no-boundary answer.
+  /// scheduler. Each call consumes at most one boundary; implementations
+  /// without coordinated pending frequency requests use the default
+  /// no-boundary answer.
   @_semantics("tarwin.context.any")
   static func applyPendingFrequency(on cpu: Int) -> UInt64?
+
+  /// Apply pending frequency work on this processor and invoke `report`
+  /// once for every certified control-point boundary newly crossed, in the
+  /// order the CPU crossed it. Coordinated hardware can catch up through
+  /// several published requests in one pass; collapsing them to the newest
+  /// frequency would skip exact section 26.5 accounting boundaries, so this
+  /// reporting form is the one the scheduler drains. The implementation is
+  /// bounded, allocation-free and non-sleeping and must not re-enter the
+  /// scheduler. The default adapts the single-boundary hook for platforms
+  /// whose hardware can cross at most one boundary in one pass.
+  @_semantics("tarwin.context.any")
+  static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void)
 
   /// The scheduler's record in a thread, or nil for a thread that does not
   /// exist. The record stays where it is while the run queues hold the
@@ -224,9 +252,38 @@ public protocol KernelSchedulerPlatform {
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>?
 
   /// What placement must know of a thread: its job, the processor features
-  /// it needs, its demand and its job's reservation figures.
+  /// it needs, its demand and its job's reservation figures. The job total
+  /// excludes that thread's present reservation, because replacement and
+  /// migration admission must not charge the same reservation twice.
   @_semantics("tarwin.context.any")
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement
+
+  /// Run one scheduler deadline mutation inside the job object's reservation
+  /// transaction. `oldPpb` is the reservation the thread already holds (zero
+  /// for admission) and `newPpb` is the reservation it will hold (zero for
+  /// revocation or teardown). The implementation validates that exact
+  /// replacement against the job's aggregate and inherited caps, invokes
+  /// `mutation` exactly once while the job-side serialization that makes the
+  /// validation true is still held, commits the job-side replacement only
+  /// when the mutation result says the scheduler committed, and returns the
+  /// mutation's outcome. It returns nil only when it refused before invoking
+  /// the mutation.
+  ///
+  /// This is the atomic cross-package edge of section 12.3 rule 3. Neither
+  /// half may become visible without the other: the scheduler invokes this
+  /// under the scheduler lock, while the platform/job owner keeps the job
+  /// accounting serialization across validation, scheduler mutation and
+  /// commit. That owner must never enter the scheduler while already holding
+  /// its reservation serialization: the only valid order is scheduler lock,
+  /// then job serialization inside this hook. `JobReservationLedger.transact`
+  /// is the portable fixed-memory accounting implementation an owner can use
+  /// inside that serialization. The default is fail-closed because silently
+  /// succeeding would admit realtime capacity without charging the job.
+  @_semantics("tarwin.context.any")
+  static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome?
 
   /// Exact normalized performance-state evidence for `cpu` at one wake or
   /// balancing demand, evaluated under the cluster's current thermal ceiling.
@@ -326,6 +383,14 @@ extension KernelSchedulerPlatform {
     cpu: Int, demandPpb: UInt32
   ) -> SchedulerWakeEnergyEvaluation? { nil }
 
+  /// No platform may accidentally opt out of job accounting: a composition
+  /// that does not implement the transaction cannot admit deadline work.
+  @_semantics("tarwin.context.any")
+  public static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? { nil }
+
   @_semantics("tarwin.context.any")
   public static func workIntervalThreadExited(_ thread: UInt64) {}
 
@@ -374,6 +439,16 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func applyPendingFrequency(on cpu: Int) -> UInt64? { nil }
+
+  /// Drain the single-boundary compatibility hook. A correct implementation
+  /// consumes one boundary per non-nil answer, so the sequence terminates
+  /// when the CPU has no more accepted writes to observe.
+  @_semantics("tarwin.context.any")
+  public static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
+    while let hz = applyPendingFrequency(on: cpu) {
+      report(hz)
+    }
+  }
 
   @_semantics("tarwin.context.any")
   public static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
@@ -445,6 +520,10 @@ public struct KernelSchedulerCluster {
   var frequencyDue = false
   /// The cluster's frequency governor and what its hardware last accepted.
   public internal(set) var frequency = ClusterFrequencyControl()
+  /// Whether the last thermal reaction installed a runtime cap on any
+  /// scheduler class. Even an unconstrained frequency is not placement
+  /// headroom while section 26.4 is restricting the cluster's work.
+  var runtimeCapsActive = false
   /// Passes run, threads periodic balancing moved, and frequency passes.
   public internal(set) var passes: UInt64 = 0
   public internal(set) var balanceMoves: UInt64 = 0
@@ -519,6 +598,11 @@ public struct KernelSchedulerProcessor {
   public internal(set) var rescheduleInterrupts: UInt64 = 0
   /// Threads this processor pulled when it became idle.
   public internal(set) var pulls: UInt64 = 0
+  /// The platform's independent thermal evidence, written under the
+  /// scheduler lock by the processor publishing that evidence. The scheduler
+  /// combines it with positive frequency-enforcement evidence before
+  /// publishing the placement environment's headroom bit.
+  var platformThermalHeadroom = true
   /// Section 12.9: the window in which this processor cannot be preempted.
   /// The processor is inside the body of a direct operation, and it holds
   /// the scheduler lock for an operation that may be asked for again inside

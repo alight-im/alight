@@ -235,4 +235,27 @@ final class GpuContextTests: XCTestCase {
       }
     }
   }
+
+  func testRemovalDoesNotPollDrainEvidenceForInvalidOrStaleTickets() {
+    let render = kmetal(0)
+    accounting(entitlements: render, executableEntitlements: render) {
+      client, _, tree, _, _, _ in
+      storage(1) { slots in
+        guard var registry = GpuContextRegistry(slots: slots), let facts = adapter(
+          operations: GpuOperationClass.render, capabilities: 0),
+          let context = registry.create(
+            client: client, tree: tree, adapter: facts,
+            operations: GpuOperationClass.render)
+        else { return XCTFail("valid context rejected") }
+        var calls = 0
+        let probe = {
+          calls += 1
+          return true
+        }
+        let malformed = registry.remove(0, referencesDrained: probe)
+        let stale = registry.remove(context.context &+ (1 << 12), referencesDrained: probe)
+        XCTAssertEqual([calls, malformed ? 1 : 0, stale ? 1 : 0], [0, 0, 0])
+      }
+    }
+  }
 }

@@ -339,6 +339,17 @@ final class SMPCoordinatorTests: XCTestCase {
             fixture.residentIfAny(of: thread)
           })
       }
+      // Exact equality still fits the deadline window, so it is not a boost.
+      var classes: [UInt8] = []
+      fixture.heart(1).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      XCTAssertEqual(classes, [SchedClass.background, SchedClass.normal])
+
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(
+          coordinator.applyWorkIntervalBoosts(interval, now: 191) { thread in
+            fixture.residentIfAny(of: thread)
+          })
+      }
       XCTAssertTrue(fixture.heart(1).pointee.machine.recorded.isEmpty)
       XCTAssertEqual(fixture.heart(1).pointee.dispatch(now: 191), .switched(from: 2, to: 1))
       XCTAssertEqual(fixture.heart(1).pointee.machine.recorded.count, 1)
@@ -397,6 +408,75 @@ final class SMPCoordinatorTests: XCTestCase {
       fixture.withCoordinator { coordinator in
         XCTAssertEqual(
           coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 180), 0)
+      }
+    }
+  }
+
+  func testMaximumWorkIntervalFrequencyDemandScansOnlyActiveIntervals() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+
+    var firstMembers = [UInt64](repeating: 0, count: 1)
+    var secondMembers = [UInt64](repeating: 0, count: 1)
+    firstMembers.withUnsafeMutableBufferPointer { firstStorage in
+      secondMembers.withUnsafeMutableBufferPointer { secondStorage in
+        guard var first = WorkInterval(owner: 9, referenceCapacity: 100, members: firstStorage),
+          var second = WorkInterval(owner: 9, referenceCapacity: 100, members: secondStorage)
+        else { return XCTFail() }
+        XCTAssertTrue(first.join(1, by: 9))
+        XCTAssertTrue(second.join(2, by: 9))
+
+        guard let firstEpoch = first.begin(by: 9, start: 0, deadline: 100) else {
+          return XCTFail()
+        }
+        XCTAssertTrue(first.charge(1, epoch: firstEpoch, from: 0, to: 80, capacity: 100))
+        XCTAssertTrue(first.complete(by: 9, epoch: firstEpoch, now: 100))
+        guard let firstCurrent = first.begin(by: 9, start: 100, deadline: 200) else {
+          return XCTFail()
+        }
+        XCTAssertTrue(first.charge(1, epoch: firstCurrent, from: 100, to: 140, capacity: 100))
+
+        guard let secondEpoch = second.begin(by: 9, start: 0, deadline: 100) else {
+          return XCTFail()
+        }
+        XCTAssertTrue(second.charge(2, epoch: secondEpoch, from: 0, to: 40, capacity: 100))
+        XCTAssertTrue(second.complete(by: 9, epoch: secondEpoch, now: 100))
+        guard let secondCurrent = second.begin(by: 9, start: 100, deadline: 200) else {
+          return XCTFail()
+        }
+        XCTAssertTrue(second.charge(2, epoch: secondCurrent, from: 100, to: 110, capacity: 100))
+
+        fixture.withCoordinator { coordinator in
+          var visits = 0
+          XCTAssertNil(
+            coordinator.maximumWorkIntervalFrequencyDemand(cluster: 7, at: 150) { visit in
+              visits += 1
+              visit(first)
+            })
+          XCTAssertEqual(visits, 0)
+          XCTAssertEqual(
+            coordinator.maximumWorkIntervalFrequencyDemand(cluster: 0, at: 150) { _ in }, 0)
+          XCTAssertEqual(
+            coordinator.maximumWorkIntervalFrequencyDemand(cluster: 0, at: 150) { visit in
+              visit(first)
+              visit(second)
+            }, 800_000_000)
+          XCTAssertEqual(
+            coordinator.maximumWorkIntervalFrequencyDemand(cluster: 1, at: 150) { visit in
+              visit(first)
+              visit(second)
+            }, 600_000_000)
+          XCTAssertEqual(
+            coordinator.maximumWorkIntervalFrequencyDemand(cluster: 0, at: 150) { visit in
+              visit(second)
+            }, 0)
+        }
       }
     }
   }

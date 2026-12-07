@@ -936,13 +936,16 @@ public struct GpuAcceleratorScheduler: ~Copyable {
   /// driver attached to it has drained. Execution ownership is already gone
   /// when the batch reaches this point; the callback guards scanout, capture,
   /// family bookkeeping and any other lifetime the surrounding composition
-  /// attached to the batch.
+  /// attached to the batch. It is polled only after the ticket has resolved
+  /// to a live drained batch with no execution lanes outstanding, never for
+  /// a malformed, stale or still executing ticket.
   public mutating func retire(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let unpacked = unpack(ticket) else { return false }
+    guard let unpacked = unpack(ticket) else { return false }
     let index = unpacked.index
     guard batches[index].live, batches[index].generation == unpacked.generation,
       batches[index].phase == gpuAcceleratorBatchDrained,
-      batches[index].outstanding == 0
+      batches[index].outstanding == 0,
+      referencesDrained()
     else { return false }
     clearLanes(in: index, releaseQueueReferences: true)
     retireBatch(index)

@@ -33,6 +33,8 @@ public enum KMetalCommandKind: UInt8 {
   case videoEncode = 13
   /// Order execution and memory visibility between pipeline stages.
   case barrier = 14
+  /// Invoke one verified accelerator program over explicit tensor memory.
+  case acceleratorInvoke = 15
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -70,6 +72,9 @@ public enum KMetalCommandRefusal: Equatable {
   /// The barrier names no ordered work on one side or asks for a visibility
   /// outside the contract's bits.
   case invalidBarrier
+  /// The accelerator invocation shape, memory set or object pairing is not
+  /// one explicit accelerator invocation of this context.
+  case invalidAcceleratorInvocation
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -488,6 +493,101 @@ extension KMetalRecordedVideoOperation: Equatable {
   }
 }
 
+
+/// One exact byte extent of a buffer an accelerator invocation may use.
+/// The family decides the tensor or parameter meaning of the bytes; this
+/// generic contract validates only ownership, direction and lifetime.
+public struct KMetalAcceleratorMemorySlice: Equatable {
+  public let buffer: KMetalBuffer
+  public let offset: UInt64
+  public let bytes: UInt64
+
+  public init(buffer: KMetalBuffer, offset: UInt64 = 0, bytes: UInt64) {
+    self.buffer = buffer
+    self.offset = offset
+    self.bytes = bytes
+  }
+}
+
+/// The fixed direct tensor-list capacity of one accelerator invocation.
+/// Larger models name a family-private descriptor array in device memory;
+/// the direct list is for the objects whose individual ownership the command
+/// must prove. Eight is the contract's fixed storage bound, not a scan of
+/// client memory.
+public enum KMetalAcceleratorInvocationLimits {
+  public static let maximumTensorRanges = 8
+}
+
+/// Validated buffer ranges of one input or output tensor list. Entries past
+/// `count` are nil and never inspected.
+public struct KMetalAcceleratorRangeList {
+  public let ranges: InlineArray<8, KMetalBufferRange?>
+  public let count: Int
+
+  internal init(
+    ranges: InlineArray<8, KMetalBufferRange?>, count: Int
+  ) {
+    self.ranges = ranges
+    self.count = count
+  }
+
+  /// The range at `index`, or nil when outside the admitted list.
+  public func range(_ index: Int) -> KMetalBufferRange? {
+    guard index >= 0, index < count else { return nil }
+    return ranges[index]
+  }
+}
+
+extension KMetalAcceleratorRangeList: Equatable {
+  public static func == (a: Self, b: Self) -> Bool {
+    guard a.count == b.count else { return false }
+    for index in 0..<KMetalAcceleratorInvocationLimits.maximumTensorRanges
+    where a.ranges[index] != b.ranges[index] {
+      return false
+    }
+    return true
+  }
+}
+
+/// The private, validated copy of one accelerator invocation. The pipeline is
+/// the same verified compute-program admission a dispatch uses, but the work
+/// is not a thread-grid dispatch: tensor accelerators consume a family-private
+/// invocation descriptor plus explicit input/output/scratch memory. Those
+/// descriptor bytes are never copied or interpreted here; the record carries
+/// their exact validated device range, so mutable client memory cannot become
+/// authority after encoding.
+public struct KMetalRecordedAcceleratorInvocation {
+  public let pipeline: KMetalRecordedPipeline
+  /// Family-private invocation parameters, device-read at execution time.
+  public let parameters: KMetalBufferRange
+  /// Tensor inputs, each device-read.
+  public let inputs: KMetalAcceleratorRangeList
+  /// Tensor outputs, each device-written and pairwise disjoint.
+  public let outputs: KMetalAcceleratorRangeList
+  /// Optional scratch memory with device read/write access. It overlaps no
+  /// parameter, input or output range of the same binding.
+  public let scratch: KMetalBufferRange?
+
+  internal init(
+    pipeline: KMetalRecordedPipeline, parameters: KMetalBufferRange,
+    inputs: KMetalAcceleratorRangeList, outputs: KMetalAcceleratorRangeList,
+    scratch: KMetalBufferRange?
+  ) {
+    self.pipeline = pipeline
+    self.parameters = parameters
+    self.inputs = inputs
+    self.outputs = outputs
+    self.scratch = scratch
+  }
+}
+
+extension KMetalRecordedAcceleratorInvocation: Equatable {
+  public static func == (a: Self, b: Self) -> Bool {
+    a.pipeline == b.pipeline && a.parameters == b.parameters
+      && a.inputs == b.inputs && a.outputs == b.outputs && a.scratch == b.scratch
+  }
+}
+
 /// Pipeline stages a barrier orders. The values are the bit positions of
 /// KMetal's stage mask; bits not listed here are carried exactly for the
 /// family backend to accept or reject, since `all` is a wildcard rather than
@@ -574,6 +674,8 @@ public struct KMetalRecordedCommand: Equatable {
   public let videoOperation: KMetalRecordedVideoOperation?
   /// The frozen barrier; nil for every other command.
   public let barrier: KMetalRecordedBarrier?
+  /// The frozen accelerator invocation; nil for every other command.
+  public let acceleratorInvocation: KMetalRecordedAcceleratorInvocation?
 }
 
 /// Caller-owned storage of one command.
@@ -595,6 +697,7 @@ public struct KMetalCommandSlot {
   internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
   internal var videoOperation: KMetalRecordedVideoOperation?
   internal var barrier: KMetalRecordedBarrier?
+  internal var acceleratorInvocation: KMetalRecordedAcceleratorInvocation?
 
   public init() {}
 }
@@ -693,7 +796,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
       textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy,
       mipmapGeneration: slot.mipmapGeneration, videoOperation: slot.videoOperation,
-      barrier: slot.barrier)
+      barrier: slot.barrier, acceleratorInvocation: slot.acceleratorInvocation)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -715,7 +818,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil,
     mipmapGeneration: KMetalRecordedMipmapGeneration? = nil,
     videoOperation: KMetalRecordedVideoOperation? = nil,
-    barrier: KMetalRecordedBarrier? = nil
+    barrier: KMetalRecordedBarrier? = nil,
+    acceleratorInvocation: KMetalRecordedAcceleratorInvocation? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -734,6 +838,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].mipmapGeneration = mipmapGeneration
     slots[count].videoOperation = videoOperation
     slots[count].barrier = barrier
+    slots[count].acceleratorInvocation = acceleratorInvocation
     count += 1
     return nil
   }
@@ -1057,6 +1162,123 @@ public struct KMetalCommandBuffer: ~Copyable {
     return recordIndirectDispatch(
       pipeline: pipeline, description: description, form: .threads,
       threadsPerThreadgroup: nil, arguments: range)
+  }
+
+
+  private static func acceleratorRange(
+    _ slice: KMetalAcceleratorMemorySlice, access: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable
+  ) -> KMetalBufferRange? {
+    buffers.range(
+      of: slice.buffer, offset: slice.offset, bytes: slice.bytes,
+      access: access, context: context)
+  }
+
+  private static func acceleratorRanges(
+    _ slices: UnsafeBufferPointer<KMetalAcceleratorMemorySlice>, access: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable
+  ) -> KMetalAcceleratorRangeList? {
+    guard slices.count <= KMetalAcceleratorInvocationLimits.maximumTensorRanges else { return nil }
+    var ranges = InlineArray<8, KMetalBufferRange?>(repeating: nil)
+    for index in slices.indices {
+      guard let range = acceleratorRange(slices[index], access: access, context: context, buffers: buffers)
+      else { return nil }
+      ranges[index] = range
+    }
+    return KMetalAcceleratorRangeList(ranges: ranges, count: slices.count)
+  }
+
+  private static func spansOverlap(_ first: KMetalBufferRange, _ second: KMetalBufferRange) -> Bool {
+    guard first.binding == second.binding, first.bytes != 0, second.bytes != 0 else { return false }
+    return first.offset < second.offset + second.bytes
+      && second.offset < first.offset + first.bytes
+  }
+
+  private static func acceleratorRangeOverlaps(
+    _ range: KMetalBufferRange, list: KMetalAcceleratorRangeList
+  ) -> Bool {
+    for index in 0..<list.count {
+      if let other = list.ranges[index], spansOverlap(range, other) { return true }
+    }
+    return false
+  }
+
+  /// Record one explicit accelerator invocation through a compute pipeline
+  /// (Tarwin.md sections 22.5, 22.6, 22.7, 22.8 and 22.11 rule 2). Unlike a
+  /// GPU thread-grid dispatch, an accelerator program consumes a family-private
+  /// invocation descriptor and tensor memory. Encoding validates the live
+  /// context and compute class, resolves the compute pipeline again, validates
+  /// every direct input as device-read memory, every direct output as
+  /// device-write memory, the invocation descriptor as device-read memory and
+  /// optional scratch as device-read/write memory of the same context. It
+  /// rejects writable ranges that overlap under one binding: outputs are
+  /// pairwise disjoint, outputs overlap no input or descriptor, and scratch
+  /// overlaps none of them. Inputs may alias one another or the descriptor
+  /// because read-sharing has no write-after-read hazard.
+  ///
+  /// The descriptor bytes, tensor shapes, data types, operator semantics and
+  /// hardware limits remain family validation of the private command copy at
+  /// execution submission; they are execution-time data and are never copied
+  /// or trusted here. What this command proves is the part portable correctness
+  /// depends on: verified-program ownership, exact context/epoch, explicit
+  /// memory direction, disjoint writable ownership and object lifetime. A
+  /// family-private descriptor array can name further tensors indirectly, but
+  /// the family must prove those objects through the same admission and drain
+  /// rules before publication.
+  public mutating func invokeAccelerator(
+    pipeline: KMetalPipeline,
+    parameters: KMetalAcceleratorMemorySlice,
+    inputs: UnsafeBufferPointer<KMetalAcceleratorMemorySlice>,
+    outputs: UnsafeBufferPointer<KMetalAcceleratorMemorySlice>,
+    scratch: KMetalAcceleratorMemorySlice? = nil,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsComputeDispatch(context) { return refusal }
+    guard !inputs.isEmpty || !outputs.isEmpty,
+      inputs.count <= KMetalAcceleratorInvocationLimits.maximumTensorRanges,
+      outputs.count <= KMetalAcceleratorInvocationLimits.maximumTensorRanges
+    else { return .invalidAcceleratorInvocation }
+    guard let description = computePipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let parameterRange = Self.acceleratorRange(
+        parameters, access: KMetalBufferAccess.deviceRead, context: context, buffers: buffers),
+      let inputRanges = Self.acceleratorRanges(
+        inputs, access: KMetalBufferAccess.deviceRead, context: context, buffers: buffers),
+      let outputRanges = Self.acceleratorRanges(
+        outputs, access: KMetalBufferAccess.deviceWrite, context: context, buffers: buffers)
+    else { return .invalidRange }
+    for outputIndex in 0..<outputRanges.count {
+      guard let output = outputRanges.ranges[outputIndex] else { return .invalidAcceleratorInvocation }
+      if Self.spansOverlap(output, parameterRange)
+        || Self.acceleratorRangeOverlaps(output, list: inputRanges)
+      { return .overlapping }
+      for otherIndex in 0..<outputIndex {
+        if let other = outputRanges.ranges[otherIndex], Self.spansOverlap(output, other) {
+          return .overlapping
+        }
+      }
+    }
+    var scratchRange: KMetalBufferRange? = nil
+    if let scratch {
+      guard let range = Self.acceleratorRange(
+        scratch, access: KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite,
+        context: context, buffers: buffers)
+      else { return .invalidRange }
+      if Self.spansOverlap(range, parameterRange)
+        || Self.acceleratorRangeOverlaps(range, list: inputRanges)
+        || Self.acceleratorRangeOverlaps(range, list: outputRanges)
+      { return .overlapping }
+      scratchRange = range
+    }
+    let invocation = KMetalRecordedAcceleratorInvocation(
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description),
+      parameters: parameterRange, inputs: inputRanges, outputs: outputRanges,
+      scratch: scratchRange)
+    return record(
+      kind: .acceleratorInvoke, destination: Self.emptyRange(), source: nil, value: 0,
+      acceleratorInvocation: invocation)
   }
 
   private static func mipDimension(_ base: UInt32, level: UInt32) -> UInt64 {
@@ -1476,7 +1698,8 @@ public struct KMetalCommandBuffer: ~Copyable {
 
   private static func isPipelineWork(_ kind: KMetalCommandKind) -> Bool {
     switch kind {
-    case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
+    case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw,
+      .acceleratorInvoke:
       return true
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
       .videoDecode, .videoEncode, .barrier:
@@ -1705,11 +1928,36 @@ public struct KMetalCommandBuffer: ~Copyable {
       indices: indices, arguments: arguments)
   }
 
+  private static func validateAcceleratorBufferUses(
+    of invocation: KMetalRecordedAcceleratorInvocation,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable
+  ) -> Bool {
+    guard buffers.resolve(invocation.parameters.buffer, context: context) != nil else { return false }
+    for index in 0..<invocation.inputs.count {
+      guard let range = invocation.inputs.ranges[index],
+        buffers.resolve(range.buffer, context: context) != nil
+      else { return false }
+    }
+    for index in 0..<invocation.outputs.count {
+      guard let range = invocation.outputs.ranges[index],
+        buffers.resolve(range.buffer, context: context) != nil
+      else { return false }
+    }
+    if let scratch = invocation.scratch,
+      buffers.resolve(scratch.buffer, context: context) == nil
+    { return false }
+    return true
+  }
+
   private static func validateBufferUses(
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
     if slot.kind == .barrier { return slot.barrier != nil }
+    if slot.kind == .acceleratorInvoke {
+      guard let invocation = slot.acceleratorInvocation else { return false }
+      return validateAcceleratorBufferUses(of: invocation, context: context, buffers: buffers)
+    }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if Self.isVideoWork(slot.kind) {
       guard let operation = slot.videoOperation else { return false }
@@ -1772,6 +2020,9 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
+    case .acceleratorInvoke:
+      pipeline = slot.acceleratorInvocation?.pipeline
+      render = false
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
       .videoDecode, .videoEncode, .barrier:
       return true
@@ -1790,11 +2041,70 @@ public struct KMetalCommandBuffer: ~Copyable {
     return true
   }
 
+  private static func endAcceleratorBufferUses(
+    of invocation: KMetalRecordedAcceleratorInvocation,
+    buffers: inout KMetalBufferTable,
+    parameters: Bool, inputs: Int, outputs: Int, scratch: Bool
+  ) {
+    if scratch, let range = invocation.scratch { buffers.endUse(range.buffer) }
+    for index in 0..<outputs {
+      if let range = invocation.outputs.ranges[index] { buffers.endUse(range.buffer) }
+    }
+    for index in 0..<inputs {
+      if let range = invocation.inputs.ranges[index] { buffers.endUse(range.buffer) }
+    }
+    if parameters { buffers.endUse(invocation.parameters.buffer) }
+  }
+
+  private static func beginAcceleratorBufferUses(
+    of invocation: KMetalRecordedAcceleratorInvocation,
+    context: borrowing KMetalContext, buffers: inout KMetalBufferTable
+  ) -> Bool {
+    guard buffers.beginUse(invocation.parameters.buffer, context: context) else { return false }
+    var inputCount = 0
+    while inputCount < invocation.inputs.count {
+      guard let range = invocation.inputs.ranges[inputCount],
+        buffers.beginUse(range.buffer, context: context)
+      else {
+        endAcceleratorBufferUses(
+          of: invocation, buffers: &buffers, parameters: true,
+          inputs: inputCount, outputs: 0, scratch: false)
+        return false
+      }
+      inputCount += 1
+    }
+    var outputCount = 0
+    while outputCount < invocation.outputs.count {
+      guard let range = invocation.outputs.ranges[outputCount],
+        buffers.beginUse(range.buffer, context: context)
+      else {
+        endAcceleratorBufferUses(
+          of: invocation, buffers: &buffers, parameters: true,
+          inputs: inputCount, outputs: outputCount, scratch: false)
+        return false
+      }
+      outputCount += 1
+    }
+    if let scratch = invocation.scratch,
+      !buffers.beginUse(scratch.buffer, context: context)
+    {
+      endAcceleratorBufferUses(
+        of: invocation, buffers: &buffers, parameters: true,
+        inputs: inputCount, outputs: outputCount, scratch: false)
+      return false
+    }
+    return true
+  }
+
   private static func beginBufferUses(
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
     if slot.kind == .barrier { return slot.barrier != nil }
+    if slot.kind == .acceleratorInvoke {
+      guard let invocation = slot.acceleratorInvocation else { return false }
+      return beginAcceleratorBufferUses(of: invocation, context: context, buffers: &buffers)
+    }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if Self.isVideoWork(slot.kind) {
       guard let operation = slot.videoOperation else { return false }
@@ -1839,6 +2149,15 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
     if slot.kind == .barrier { return }
+    if slot.kind == .acceleratorInvoke {
+      if let invocation = slot.acceleratorInvocation {
+        endAcceleratorBufferUses(
+          of: invocation, buffers: &buffers, parameters: true,
+          inputs: invocation.inputs.count, outputs: invocation.outputs.count,
+          scratch: invocation.scratch != nil)
+      }
+      return
+    }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return }
     if Self.isVideoWork(slot.kind) {
       if let operation = slot.videoOperation { buffers.endUse(operation.bitstream.buffer) }
@@ -1892,6 +2211,8 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.indirectDraw?.pipeline.ticket
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
+    case .acceleratorInvoke:
+      ticket = slot.acceleratorInvocation?.pipeline.ticket
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
       .videoDecode, .videoEncode, .barrier:
       return true
@@ -1915,6 +2236,8 @@ public struct KMetalCommandBuffer: ~Copyable {
       pipelines.endUse(draw.pipeline.ticket)
     } else if slot.kind == .indirectIndexedDraw, let draw = slot.indirectIndexedDraw {
       pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .acceleratorInvoke, let invocation = slot.acceleratorInvocation {
+      pipelines.endUse(invocation.pipeline.ticket)
     }
   }
 

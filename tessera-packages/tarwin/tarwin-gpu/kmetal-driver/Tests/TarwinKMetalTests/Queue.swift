@@ -548,7 +548,7 @@ final class KMetalPresentationQueueTests: XCTestCase {
 
       queue.withBackend { $0.outputProtection = .unprotected }
       XCTAssertEqual(
-        queue.service(textures: &textures, reached: { _ in true }, signal: { _ in }),
+        queue.service(now: 2, textures: &textures, reached: { _ in true }, signal: { _ in }),
         .protectionFailed(frame))
       XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0, "the device saw protected content")
       XCTAssertEqual(queue.event.outcome(of: frame.signalValue), .failed)
@@ -586,7 +586,7 @@ final class KMetalPresentationQueueTests: XCTestCase {
       queue.withBackend { $0.outputProtection = .protected(level: 3) }
       guard
         case .deferredPublication(let published) = queue.service(
-          textures: &textures, reached: { _ in true }, signal: { _ in })
+          now: 2, textures: &textures, reached: { _ in true }, signal: { _ in })
       else { return XCTFail("a still-protected frame was not published") }
       XCTAssertEqual(published.signalValue, frame.signalValue)
       XCTAssertEqual(queue.withBackend { $0.submitted }, [.binding(9)])

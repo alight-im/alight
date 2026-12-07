@@ -59,6 +59,41 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   private var openEnergyAccountStorage: [EnergyAccount?] = [nil, nil]
   private let accountingAdvanceLock = NSLock()
   private var accountingBeginAdvanceStorage: UInt64 = 0
+  private let frequencyBoundaryLock = NSLock()
+  private var pendingFrequencyBoundaryStorage: [UInt64] = []
+  private let realtimeLock = NSLock()
+  private var realtimeUsedPpb: UInt64 = 0
+  private var realtimeHeldByThread: [UInt64: UInt64] = [:]
+
+  var realtimeUsed: UInt64 {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    return realtimeUsedPpb
+  }
+
+  func realtimePlacement(thread: UInt64) -> UInt64 {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    let held = realtimeHeldByThread[thread] ?? 0
+    return realtimeUsedPpb >= held ? realtimeUsedPpb - held : 0
+  }
+
+  func transactRealtime(
+    thread: UInt64, old: UInt64, new: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    guard realtimeHeldByThread[thread] ?? 0 == old, realtimeUsedPpb >= old else { return nil }
+    let excluding = realtimeUsedPpb - old
+    guard new <= 1_000_000_000 - min(excluding, 1_000_000_000) else { return nil }
+    let result = mutation()
+    if result.commit {
+      realtimeHeldByThread[thread] = new == 0 ? nil : new
+      realtimeUsedPpb = excluding + new
+    }
+    return result.outcome
+  }
 
   func setAccountingBeginAdvance(_ advance: UInt64) {
     accountingAdvanceLock.lock()
@@ -70,6 +105,23 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     accountingAdvanceLock.lock()
     defer { accountingAdvanceLock.unlock() }
     return accountingBeginAdvanceStorage
+  }
+
+  /// The fixture's owner-level actuator model treats an accepted hosted
+  /// request as synchronous write evidence and queues its certified control
+  /// point until the owning CPU's scheduler pass drains it.
+  func noteFrequencyWriteAccepted(_ hz: UInt64) {
+    frequencyBoundaryLock.lock()
+    pendingFrequencyBoundaryStorage.append(hz)
+    frequencyBoundaryLock.unlock()
+  }
+
+  func takeFrequencyWriteBoundaries() -> [UInt64] {
+    frequencyBoundaryLock.lock()
+    defer { frequencyBoundaryLock.unlock() }
+    let pending = pendingFrequencyBoundaryStorage
+    pendingFrequencyBoundaryStorage.removeAll()
+    return pending
   }
 
   /// Open once, then reuse, one fixture process-energy account. The account
@@ -256,11 +308,33 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     SchedulerThreadPlacement(
-      job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+      job: 1, requiredFeatures: 0, demand: 0,
+      jobUsedPpb: fixture.realtimePlacement(thread: thread),
       jobLimitPpb: 1_000_000_000, entitled: true)
   }
 
+  static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? {
+    fixture.transactRealtime(thread: thread, old: oldPpb, new: newPpb, mutation: mutation)
+  }
+
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
+
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    guard let index = Int(exactly: cluster),
+      case .accepted(let effectiveAt) = fixture.machine.requestFrequency(cluster: index, hz: hz)
+    else { return nil }
+    fixture.noteFrequencyWriteAccepted(hz)
+    return effectiveAt
+  }
+
+  static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
+    guard cpu >= 0, cpu < fixture.machine.cpuCount else { return }
+    for hz in fixture.takeFrequencyWriteBoundaries() { report(hz) }
+  }
+
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 { 0 }
   static func workIntervalSlice(
     thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32
@@ -390,6 +464,28 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNotNil(lanes.schedulerSource(on: 0))
     XCTAssertNotNil(lanes.schedulerSource(on: 1))
     XCTAssertNil(lanes.schedulerSource(on: 2))
+  }
+
+  /// Timer-retention evidence is copied beside the governor's rows rather
+  /// than rediscovered after the scheduler has chosen a state.
+  func testHostedTablesPreserveIdleTimerStoppingEvidence() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 1_000)))
+    let deep = try XCTUnwrap(HostedIdleState(
+      entryLatency: 100, wakeLatency: 500, minResidency: 2_000,
+      localTimerStops: true, losesContext: false))
+    XCTAssertTrue(machine.installIdleStates([.architectural, deep], cpus: 0..<1))
+    let boost = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+    let latency = IdleLatencyPolicy(
+      background: .max, utility: .max, normal: .max, initiated: .max,
+      interactive: .max, deadline: .max)
+    let tables = try XCTUnwrap(HostedKernelSchedulerTables(
+      machine: machine, frequencyBoost: boost, idlePower: [[10, 1]], idleLatencyPolicy: latency))
+
+    XCTAssertEqual(tables.idleStateStopsLocalTimer(on: 0, state: 0), false)
+    XCTAssertEqual(tables.idleStateStopsLocalTimer(on: 0, state: 1), true)
+    XCTAssertNil(tables.idleStateStopsLocalTimer(on: 0, state: 2))
+    XCTAssertNil(tables.idleStateStopsLocalTimer(on: 1, state: 0))
   }
 
   /// Boot can compose the kernel scheduler against the hosted machine and
@@ -622,17 +718,31 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertFalse(lane.pointee.cancel(key, clock: clock, counter: machine.counter()))
   }
 
-  /// A frequency hook reaches the cluster actuator and observes the same
-  /// transition latency the hosted hardware applies.
+  /// A frequency hook reaches the owner actuator, while exact accepted-write
+  /// evidence remains pending until the owning CPU's serialized pass drains
+  /// it. Draining reports every certified control point once, in write order.
   func testHostedPlatformRequestsMachineFrequency() throws {
-    let machine = HostedKernelPlatformOwner.fixture.machine
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    _ = fixture.takeFrequencyWriteBoundaries()
     let askedAt = machine.counter()
     let effectiveAt = try XCTUnwrap(
       HostedTestPlatform.requestFrequency(cluster: 0, hz: 1_200, now: askedAt))
     XCTAssertEqual(effectiveAt, askedAt + 40)
     XCTAssertEqual(machine.frequency(ofCPU: 0), 600)
+
+    var first: [UInt64] = []
+    HostedTestPlatform.applyPendingFrequency(on: 0) { first.append($0) }
+    XCTAssertEqual(first, [1_200])
+
     machine.advanceCounter(by: 40)
     XCTAssertEqual(machine.frequency(ofCPU: 0), 1_200)
+    XCTAssertNotNil(HostedTestPlatform.requestFrequency(cluster: 0, hz: 600, now: machine.counter()))
+    XCTAssertNotNil(HostedTestPlatform.requestFrequency(cluster: 0, hz: 1_200, now: machine.counter()))
+    var catchUp: [UInt64] = []
+    HostedTestPlatform.applyPendingFrequency(on: 0) { catchUp.append($0) }
+    XCTAssertEqual(catchUp, [600, 1_200])
+    XCTAssertTrue(machine.advanceCounter(by: 40))
     XCTAssertNil(HostedTestPlatform.requestFrequency(cluster: 2, hz: 1_200, now: askedAt))
   }
 

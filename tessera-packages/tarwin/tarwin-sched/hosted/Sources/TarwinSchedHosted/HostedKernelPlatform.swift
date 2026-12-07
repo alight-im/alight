@@ -29,6 +29,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
   private struct CopiedTables {
     var frequency: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
     var idle: [UnsafeMutableBufferPointer<IdleState>] = []
+    var idleTimerStops: [UnsafeMutableBufferPointer<Bool>] = []
     var capacities: [CPUCapacityModel] = []
     var staticEnergy: [CPUStaticEnergyModel] = []
     var wakeStates: [CPUPerformanceState] = []
@@ -40,6 +41,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
 
   private let frequencyPointStorage: [UnsafeMutableBufferPointer<FrequencyPoint>]
   private let idleStateStorage: [UnsafeMutableBufferPointer<IdleState>]
+  private let idleTimerStopStorage: [UnsafeMutableBufferPointer<Bool>]
   /// Machine-wide normalized capacity of every CPU, empty when the hosted
   /// machine has no frequency model from which capacity can be derived.
   public let capacityModels: [CPUCapacityModel]
@@ -72,6 +74,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     guard let copied = Self.copyTables(machine: machine, idlePower: idlePower) else {
       frequencyPointStorage = []
       idleStateStorage = []
+      idleTimerStopStorage = []
       capacityModels = []
       staticEnergyModels = []
       cpuClusters = []
@@ -84,6 +87,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     }
     frequencyPointStorage = copied.frequency
     idleStateStorage = copied.idle
+    idleTimerStopStorage = copied.idleTimerStops
     capacityModels = copied.capacities
     staticEnergyModels = copied.staticEnergy
     cpuClusters = copied.clusters
@@ -172,6 +176,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     var copied = CopiedTables()
     var frequencyBuffers: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
     var idleBuffers: [UnsafeMutableBufferPointer<IdleState>] = []
+    var idleTimerStopBuffers: [UnsafeMutableBufferPointer<Bool>] = []
     var complete = false
     defer {
       if !complete {
@@ -180,6 +185,10 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
           buffer.deallocate()
         }
         for buffer in idleBuffers {
+          buffer.deinitialize()
+          buffer.deallocate()
+        }
+        for buffer in idleTimerStopBuffers {
           buffer.deinitialize()
           buffer.deallocate()
         }
@@ -257,15 +266,24 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       }
     }
     idleBuffers.reserveCapacity(machine.cpuCount)
+    idleTimerStopBuffers.reserveCapacity(machine.cpuCount)
     for cpu in 0..<machine.cpuCount {
       guard let states = machine.schedulerIdleStates(cpu: cpu, power: idlePower[cpu]),
         !states.isEmpty
       else { return nil }
+      var timerStops: [Bool] = []
+      timerStops.reserveCapacity(states.count)
+      for index in states.indices {
+        guard let state = machine.idleState(cpu: cpu, index: index) else { return nil }
+        timerStops.append(state.localTimerStops)
+      }
       idleBuffers.append(copy(states))
+      idleTimerStopBuffers.append(copy(timerStops))
     }
     complete = true
     copied.frequency = frequencyBuffers
     copied.idle = idleBuffers
+    copied.idleTimerStops = idleTimerStopBuffers
     return copied
   }
 
@@ -275,6 +293,10 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       buffer.deallocate()
     }
     for buffer in idleStateStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+    for buffer in idleTimerStopStorage {
       buffer.deinitialize()
       buffer.deallocate()
     }
@@ -300,6 +322,17 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       return UnsafeBufferPointer(start: nil, count: 0)
     }
     return UnsafeBufferPointer(idleStateStorage[cpu])
+  }
+
+  /// Whether the machine's evidence for one pinned idle row says the CPU's
+  /// own timer stops. This is parallel boot evidence, not a second table
+  /// lookup in the idle loop: nil means the CPU or row is outside the
+  /// composed machine.
+  public func idleStateStopsLocalTimer(on cpu: Int, state: Int) -> Bool? {
+    guard cpu >= 0, cpu < idleTimerStopStorage.count else { return nil }
+    let states = idleTimerStopStorage[cpu]
+    guard state >= 0, state < states.count else { return nil }
+    return states[state]
   }
 
   /// One CPU's machine-wide topology capacity, the same unit placement and
@@ -378,6 +411,15 @@ public protocol HostedKernelSchedulerOwner {
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>?
   /// What placement must know of a thread.
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement
+  /// Run one scheduler deadline mutation inside the owner's job-reservation
+  /// transaction, with exactly the contract of
+  /// `KernelSchedulerPlatform.transactDeadlineReservation`. The owner is the
+  /// job object graph, so it owns the serialization that makes validation,
+  /// scheduler mutation and commit atomic.
+  static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome?
   /// Exact energy evidence for one CPU and demand, or nil where the CPU is
   /// unmodelled. Calls under the scheduler lock are proportional to examined
   /// placement classes, never to CPU count.
@@ -420,6 +462,19 @@ public protocol HostedKernelSchedulerOwner {
   /// unknown or unmodelled; the hosted default is the machine's delivered
   /// frequency evidence.
   static func energyFrequencyHz(on cpu: Int) -> UInt64
+  /// Publish a cluster frequency decision through the owner's frequency
+  /// actuator. The default uses the hosted machine's simple cluster model;
+  /// a kernel that composes coordinated performance-request hardware must
+  /// override this together with `applyPendingFrequency(on:report:)` so the
+  /// exact accepted-write evidence reaches process-energy accounting.
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64?
+  /// Apply pending coordinated-frequency work on the owning CPU and report
+  /// every certified control-point boundary newly crossed, in hardware order.
+  /// The owner normally forwards this to the power package's actuator. It is
+  /// bounded, allocation-free and non-sleeping, and must not re-enter the
+  /// scheduler; the default means the simple hosted frequency model has no
+  /// pending per-CPU write boundary to observe.
+  static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void)
   /// A non-preemptible window ended.
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int)
   /// The earliest instant a timer object needs a processor at.
@@ -448,6 +503,13 @@ public protocol HostedKernelSchedulerOwner {
 }
 
 extension HostedKernelSchedulerOwner {
+  /// As at the scheduler-platform boundary, an owner that has not implemented
+  /// its job-side transaction cannot admit realtime work.
+  public static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? { nil }
+
   /// A composition with no normalized wake tables keeps the placement
   /// summary published in its CPU descriptions.
   public static func wakeEnergyEvaluation(
@@ -469,6 +531,17 @@ extension HostedKernelSchedulerOwner {
   public static func energyFrequencyHz(on cpu: Int) -> UInt64 {
     Self.machine.frequency(ofCPU: cpu) ?? 0
   }
+
+  /// The machine-only fallback publishes the request but has no per-CPU
+  /// register evidence from which exact write boundaries can be reconstructed.
+  public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    guard let index = Int(exactly: cluster),
+      case .accepted(let effectiveAt) = Self.machine.requestFrequency(cluster: index, hz: hz)
+    else { return nil }
+    return effectiveAt
+  }
+
+  public static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {}
 }
 
 /// The hosted machine's invariant counter as the CPU-accounting counter.
@@ -795,6 +868,18 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       machine.waitForInterrupt()
       return
     }
+    let cpu = currentCPU()
+    if plan.wakeAt != nil,
+      Owner.schedulerTables.idleStateStopsLocalTimer(on: cpu, state: state) != false
+    {
+      // The composed wake is held by this CPU's comparator. Entering a state
+      // that stops that timer would discard the deadline that bounded the
+      // idle prediction. Until a composition proves and programs an exact
+      // independent wake source, the architectural wait is the deepest
+      // correct state.
+      machine.waitForInterrupt()
+      return
+    }
     if case .refused = machine.enterIdleState(state) {
       // The governor's table names this state, so a refusal is the machine's
       // own entry constraint rather than a bad index. The architectural wait
@@ -816,10 +901,14 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   }
 
   public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
-    guard let index = Int(exactly: cluster),
-      case .accepted(let effectiveAt) = machine.requestFrequency(cluster: index, hz: hz)
-    else { return nil }
-    return effectiveAt
+    Owner.requestFrequency(cluster: cluster, hz: hz, now: now)
+  }
+
+  /// Forward coordinated catch-up exactly once per CPU pass. The owner owns
+  /// the actuator's register state; the scheduler owns the serialized point
+  /// at which this CPU may close its old-rate process-energy interval.
+  public static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
+    Owner.applyPendingFrequency(on: cpu, report: report)
   }
 
   /// Program through the processor's deep deadline center when the owner
@@ -916,6 +1005,14 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
 
   public static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     Owner.placement(of: thread)
+  }
+
+  public static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? {
+    Owner.transactDeadlineReservation(
+      thread: thread, oldPpb: oldPpb, newPpb: newPpb, mutation: mutation)
   }
 
   public static func wakeEnergyEvaluation(

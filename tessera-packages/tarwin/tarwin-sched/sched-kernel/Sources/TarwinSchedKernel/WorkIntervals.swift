@@ -63,6 +63,62 @@ extension KernelScheduler {
     return true
   }
 
+  /// Wake a thread using its interval's completion-history demand as a floor
+  /// over the thread's independent placement demand. This is the core-choice
+  /// half of section 12.4: an active interval whose remaining work needs a
+  /// faster core can move its member onto one, while the interval never
+  /// overrides ISA, job, deadline, sibling-isolation or thermal admission.
+  /// Membership is exact fail-closed evidence: asking this composition for a
+  /// thread the interval does not contain wakes nothing rather than silently
+  /// using an interval-unaware demand.
+  ///
+  /// The caller holds the scheduler lock and the interval object owner's
+  /// serialization. When several intervals contain the thread, their owner
+  /// must first fold the others into the platform's independent placement
+  /// demand; this operation adds exactly the one interval passed here as a
+  /// maximum, never a sum that would double-charge shared work.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  // `interval` remains borrowed and immutable for the whole placement.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func wakeLocked(
+    _ thread: UInt64, now: UInt64, owedAt: UInt64 = .max, from here: Int,
+    workInterval interval: borrowing WorkInterval
+  ) -> Bool {
+    guard let record = unsafe Platform.record(of: thread) else { return false }
+    let resident = unsafe record.pointee.resident
+    let facts = Platform.placement(of: thread)
+    let outcome = unsafe coordinator.pointee.wake(
+      thread: thread, resident: resident, now: now, job: facts.job,
+      requiredFeatures: facts.requiredFeatures, baseDemand: facts.demand,
+      workInterval: interval,
+      jobUsedPpb: facts.jobUsedPpb, jobLimitPpb: facts.jobLimitPpb,
+      entitled: facts.entitled, environments: environmentBuffer,
+      ledger: &ledger.pointee, owedAt: owedAt,
+      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
+      migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
+    return unsafe finishWakeLocked(outcome, record: record, from: here)
+  }
+
+  /// Wake a thread with one interval's placement demand and complete the
+  /// scheduler operation on the caller's processor. The interval object
+  /// owner uses this when a completion event wakes a member and it does not
+  /// already hold the scheduler lock; the same fail-closed membership and
+  /// admission rules as the locked form apply.
+  // Invariant: as this file's header states; the interval remains serialized
+  // by its object owner for the duration of the operation.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func wake(_ thread: UInt64, workInterval interval: borrowing WorkInterval) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let woke = wakeLocked(
+      thread, now: monotonic(), from: cpu, workInterval: interval)
+    settle(cpu)
+    leave(mask)
+    return woke
+  }
+
   /// Apply one interval's boost decision and complete the scheduler
   /// operation on the caller's processor. This is the unlocked form for an
   /// owner that does not already hold the scheduler lock; the object-call

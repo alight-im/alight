@@ -21,9 +21,9 @@ final class SchedulerIdleTableTests: XCTestCase {
     let secondPower = ArmPSCIPowerState(rawValue: 0x4000_0002, extendedFormat: true)!
     let entries = [
       ArmSchedulerIdleState(
-        scheduler: idle(power: 20, entry: 40, exit: 60, residency: 200), powerState: firstPower),
+        scheduler: idle(power: 20, entry: 40, exit: 60, residency: 200), powerState: firstPower, localTimerStops: false),
       ArmSchedulerIdleState(
-        scheduler: idle(power: 5, entry: 400, exit: 600, residency: 2_000), powerState: secondPower),
+        scheduler: idle(power: 5, entry: 400, exit: 600, residency: 2_000), powerState: secondPower, localTimerStops: false),
     ]
     var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 2)
 
@@ -41,7 +41,7 @@ final class SchedulerIdleTableTests: XCTestCase {
     XCTAssertNil(table?.powerState(at: 2))
 
     let duplicateRows = [
-      ArmSchedulerIdleState(scheduler: entries[0].scheduler, powerState: secondPower),
+      ArmSchedulerIdleState(scheduler: entries[0].scheduler, powerState: secondPower, localTimerStops: false),
       entries[1],
     ]
     let duplicate = duplicateRows.withUnsafeBufferPointer { entryStorage in
@@ -56,7 +56,7 @@ final class SchedulerIdleTableTests: XCTestCase {
     let power = ArmPSCIPowerState(rawValue: 1, extendedFormat: false)!
     let entries = [
       ArmSchedulerIdleState(
-        scheduler: idle(power: 1, entry: UInt64.max, exit: 1, residency: 0), powerState: power)
+        scheduler: idle(power: 1, entry: UInt64.max, exit: 1, residency: 0), powerState: power, localTimerStops: false)
     ]
     var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 1)
     let table = entries.withUnsafeBufferPointer { entryStorage in
@@ -169,9 +169,9 @@ final class SchedulerIdleTableTests: XCTestCase {
     let secondPower = ArmPSCIPowerState(rawValue: 2, extendedFormat: false)!
     let entries = [
       ArmSchedulerIdleState(
-        scheduler: idle(power: 30, entry: 10, exit: 10, residency: 30), powerState: firstPower),
+        scheduler: idle(power: 30, entry: 10, exit: 10, residency: 30), powerState: firstPower, localTimerStops: false),
       ArmSchedulerIdleState(
-        scheduler: idle(power: 3, entry: 100, exit: 200, residency: 600), powerState: secondPower),
+        scheduler: idle(power: 3, entry: 100, exit: 200, residency: 600), powerState: secondPower, localTimerStops: false),
     ]
     var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 2)
     let table = entries.withUnsafeBufferPointer { entryStorage in
@@ -195,7 +195,8 @@ final class SchedulerIdleTableTests: XCTestCase {
           scheduler: idle(
             power: UInt32(count - index), entry: UInt64(index + 1), exit: 1,
             residency: UInt64(index + 2)),
-          powerState: ArmPSCIPowerState(rawValue: UInt32(index + 1), extendedFormat: false)!))
+          powerState: ArmPSCIPowerState(rawValue: UInt32(index + 1), extendedFormat: false)!,
+          localTimerStops: false))
     }
     var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: count)
     let table = entries.withUnsafeBufferPointer { entryStorage in
@@ -216,9 +217,9 @@ final class SchedulerIdleTableTests: XCTestCase {
     let secondType = RvHartSuspendType(rawValue: 0x9000_0001)!
     let entries = [
       RvSchedulerIdleState(
-        scheduler: idle(power: 12, entry: 30, exit: 20, residency: 100), suspendType: firstType),
+        scheduler: idle(power: 12, entry: 30, exit: 20, residency: 100), suspendType: firstType, localTimerStops: false),
       RvSchedulerIdleState(
-        scheduler: idle(power: 2, entry: 300, exit: 500, residency: 1_500), suspendType: secondType),
+        scheduler: idle(power: 2, entry: 300, exit: 500, residency: 1_500), suspendType: secondType, localTimerStops: false),
     ]
     var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 2)
 
@@ -233,7 +234,7 @@ final class SchedulerIdleTableTests: XCTestCase {
 
     let duplicate = [
       entries[0],
-      RvSchedulerIdleState(scheduler: entries[1].scheduler, suspendType: firstType),
+      RvSchedulerIdleState(scheduler: entries[1].scheduler, suspendType: firstType, localTimerStops: false),
     ]
     let refused = duplicate.withUnsafeBufferPointer { entryStorage in
       output.withUnsafeMutableBufferPointer { states in
@@ -241,5 +242,105 @@ final class SchedulerIdleTableTests: XCTestCase {
       }
     }
     XCTAssertNil(refused)
+  }
+
+  func testArmTimerStoppingStateIsRefusedOnlyWhileAWakeIsProgrammed() {
+    let standby = ArmPSCIPowerState(rawValue: 1, extendedFormat: false)!
+    let powerDown = ArmPSCIPowerState(rawValue: 0x0001_0002, extendedFormat: false)!
+    let entries = [
+      ArmSchedulerIdleState(
+        scheduler: idle(power: 10, entry: 1, exit: 1, residency: 4), powerState: standby, localTimerStops: false),
+      ArmSchedulerIdleState(
+        scheduler: idle(power: 1, entry: 20, exit: 30, residency: 100), powerState: powerDown,
+        localTimerStops: true),
+    ]
+    var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 2)
+    let table = entries.withUnsafeBufferPointer { entryStorage in
+      output.withUnsafeMutableBufferPointer { states in
+        unsafe ArmSchedulerIdleTable(entries: entryStorage, into: states)
+      }
+    }!
+
+    XCTAssertEqual(table.localTimerStops(at: 0), false)
+    XCTAssertEqual(table.localTimerStops(at: 1), true)
+    XCTAssertEqual(table.entryResolution(at: 1, programmedWake: nil), .enter(powerDown))
+    XCTAssertEqual(table.entryResolution(at: 1, programmedWake: 500), .timerUnsafeFallback)
+    XCTAssertEqual(table.entryResolution(at: 0, programmedWake: 500), .enter(standby))
+    XCTAssertEqual(table.entryResolution(at: nil, programmedWake: nil), .architecturalWait)
+    XCTAssertEqual(table.entryResolution(at: 2, programmedWake: nil), .architecturalWait)
+  }
+
+  func testRvTimerStoppingStateIsRefusedOnlyWhileAWakeIsProgrammed() {
+    let retentive = RvHartSuspendType.defaultRetentive
+    let nonRetentive = RvHartSuspendType.defaultNonRetentive
+    let entries = [
+      RvSchedulerIdleState(
+        scheduler: idle(power: 10, entry: 1, exit: 1, residency: 4), suspendType: retentive, localTimerStops: false),
+      RvSchedulerIdleState(
+        scheduler: idle(power: 1, entry: 20, exit: 30, residency: 100), suspendType: nonRetentive,
+        localTimerStops: true),
+    ]
+    var output = [IdleState](repeating: idle(power: 0, entry: 0, exit: 0, residency: 0), count: 2)
+    let table = entries.withUnsafeBufferPointer { entryStorage in
+      output.withUnsafeMutableBufferPointer { states in
+        unsafe RvSchedulerIdleTable(entries: entryStorage, into: states)
+      }
+    }!
+
+    XCTAssertEqual(table.localTimerStops(at: 0), false)
+    XCTAssertEqual(table.localTimerStops(at: 1), true)
+    XCTAssertEqual(table.entryResolution(at: 1, programmedWake: nil), .enter(nonRetentive))
+    XCTAssertEqual(table.entryResolution(at: 1, programmedWake: 500), .timerUnsafeFallback)
+    XCTAssertEqual(table.entryResolution(at: 0, programmedWake: 500), .enter(retentive))
+    XCTAssertEqual(table.entryResolution(at: nil, programmedWake: nil), .architecturalWait)
+    XCTAssertEqual(table.entryResolution(at: 2, programmedWake: nil), .architecturalWait)
+  }
+
+  func testX64EntryDecisionSeparatesTimerSafetyFromMonitorEvidence() {
+    let mutableRetention = X64IdleRetention(cpuid6EAX: 0, cpuid80000007EDX: 0)
+    let immutableTimerRetention = X64IdleRetention(cpuid6EAX: 4, cpuid80000007EDX: 0)
+    let deep = X64IdleHint(cState: 3, subState: 0)!
+    let port = X64PortIdleState(port: 0x414)!
+
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: nil, programmedWake: nil, retention: mutableRetention,
+        wakeWordAvailable: true, monitorExpected: 1),
+      .missingStateFallback)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .halt, programmedWake: 100, retention: mutableRetention,
+        wakeWordAvailable: false, monitorExpected: nil),
+      .enterHalt)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: 100, retention: mutableRetention,
+        wakeWordAvailable: true, monitorExpected: 7),
+      .timerUnsafeFallback)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: 100,
+        retention: immutableTimerRetention, wakeWordAvailable: true, monitorExpected: 7),
+      .enterMonitor(deep, .heldPending, expected: 7))
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: nil,
+        retention: immutableTimerRetention, wakeWordAvailable: false, monitorExpected: 7),
+      .monitorObservationUnavailable)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: nil,
+        retention: immutableTimerRetention, wakeWordAvailable: true, monitorExpected: nil),
+      .monitorObservationUnavailable)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .port(port, stopsLocalTimer: true), programmedWake: 100,
+        retention: immutableTimerRetention, wakeWordAvailable: false, monitorExpected: nil),
+      .timerUnsafeFallback)
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .port(port, stopsLocalTimer: true), programmedWake: nil,
+        retention: immutableTimerRetention, wakeWordAvailable: false, monitorExpected: nil),
+      .enterPort(port))
   }
 }

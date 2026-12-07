@@ -320,7 +320,7 @@ enum CoverageSourceFidelityAudit {
         DocMarkdown("Evidence-class index audit").docHeading(1).tocID("evidence-class-index-audit")
 
         DocMarkdown(#"""
-        `tarwin/coverage/evidence-classes` is additive navigation, not another evidence ledger. At the audited snapshot it carries 126 verbatim classification-sentence instances from the thirty-five sequence supplements. Each indexed sentence occurs verbatim in the supplement range named after it, and its node carries `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines` identifying the exact source bullet. Those provenance attributes are deliberately distinct from `tarwin.coverage.source-lines` because the quotation is the bullet's terminal sentence rather than the whole bullet. Repeated boilerplate is counted once per supplement instance rather than deduplicated, because the count audits how many supplement bullets close with that classification.
+        `tarwin/coverage/evidence-classes` is additive navigation, not another evidence ledger. At the audited snapshot it carries 131 verbatim classification-sentence instances from the thirty-five sequence supplements. Each indexed sentence occurs verbatim in the supplement range named after it, and its node carries `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines` identifying the exact source bullet. The visible range after each quotation is an additive `doc:` link to that supplement page; because the node is unattributed additive navigation, that link is outside the twenty-seven-source-link inventory and never rewrites a source target. The 131 additive links span thirty-three unique supplement pages: sequences 18015–18031 and 17986–18014 have no terminal classification sentence under the extraction rule, so their bullets remain canonical without index entries. Those provenance attributes are deliberately distinct from `tarwin.coverage.source-lines` because the quotation is the bullet's terminal sentence rather than the whole bullet. Repeated boilerplate is counted once per supplement instance rather than deduplicated, because the count audits how many supplement bullets close with that classification.
         """#)
 
         DocMarkdown(#"""
@@ -328,7 +328,7 @@ enum CoverageSourceFidelityAudit {
         """#)
 
         DocMarkdown(#"""
-        The audited replay dimension for that index is 211 supplement bullets examined and 126 indexed terminal-classification instances. Those 126 instances contain 117 distinct sentences; the repetitions are the intentional per-supplement instances of shared boilerplate. Each indexed quotation was compared byte for byte, after the same hard-wrap joining rule, with the terminal sentence of a bullet in the supplement range named after it, and no quotation appeared without that verbatim terminal occurrence. The provenance triple on each entry resolves to that same terminal occurrence, giving 126 distinct bullet positions. The other 85 supplement bullets have no index entry at this snapshot.
+        The audited replay dimension for that index is 211 supplement bullets examined and 131 indexed terminal-classification instances. Those 131 instances contain 122 distinct sentences; the repetitions are the intentional per-supplement instances of shared boilerplate. Each indexed quotation was compared byte for byte, after the same hard-wrap joining rule, with the terminal sentence of a bullet in the supplement range named after it, and no quotation appeared without that verbatim terminal occurrence. The provenance triple on each entry resolves to that same terminal occurrence, giving 131 distinct bullet positions. The navigation distribution is ten development evidence-class statements, twenty native-or-reference-ISA boundary statements, twenty-nine physical-hardware boundary statements, twenty-seven booted-kernel, firmware-boot or target boundary statements, two interoperability boundary statements, twenty-six release-or-suite boundary statements and seventeen machine-behaviour or machine-contract boundary statements. The other 80 supplement bullets have no index entry at this snapshot. Their exclusion was audited rather than accidental: their terminal sentences only narrate mechanism, proof, validation or harness execution, use evidence as an input, define implementation responsibility or feature scope, or leave the classification in a non-terminal sentence. For example, sequences 18947–18995 bullet 5 carries its `tarwin-hosted` and reference-ISA caveat before the terminal root-gate execution sentence, sequences 18540–18572 bullet 3 carries its host fake-device scale caveat before the terminal GPT-scanning mechanism sentence and sequences 17966–17985 bullet 1 ends by explaining real linked-kernel fixture construction rather than assigning an evidence class. Those caveats and mechanisms remain canonical in their sequence pages; the additive index does not relocate or broaden them.
         """#)
 
         DocMarkdown("Open-gate preservation gate").docHeading(1).tocID("open-gate-preservation-gate")
@@ -344,11 +344,11 @@ enum CoverageSourceFidelityAudit {
         DocMarkdown("DocKit pipeline replay gate").docHeading(1).tocID("dokit-pipeline-replay-gate")
 
         DocMarkdown(#"""
-        The source-text audit above is necessary but not sufficient: the conversion is complete only when DocKit's own extractor sees the same ledger. At the audited snapshot, `dockit build --symbols <empty-symbol-input> --pages tessera-packages/tarwin/documentation/coverage --output <validation-output> --strict` completed with zero warnings. The extracted catalog contained forty pages and no empty page: the requirement ledger, the closing evidence page, the additive evidence-class index, the two conversion-audit pages and all thirty-five sequence-supplement pages.
+        The source-text audit above is necessary but not sufficient: the conversion is complete only when DocKit's own extractor sees the same ledger. At the audited snapshot, `dockit build --symbols <empty-symbol-input> --pages tessera-packages/tarwin/documentation/coverage --output <validation-output> --strict` completed with zero warnings. The extracted catalog contained forty pages and no empty page: the requirement ledger, the closing evidence page, the additive evidence-class index, the two conversion-audit pages and all thirty-five sequence-supplement pages. Its navigation closure is explicit rather than implicit: forty-three typed `doc:` links cover all forty page destinations exactly, and the evidence-class index's 131 inline `doc:` range links resolve to the thirty-three sequence pages that have indexed entries.
         """#)
 
         DocMarkdown(#"""
-        Across those forty pages the pipeline extracts 783 nodes, including 94 headings with 94 explicit table-of-contents anchors. Exactly 357 nodes carry `tarwin.coverage.source-lines` and exactly 18 carry `tarwin.coverage.link-base`; both counts match the source replay dimensions rather than merely the input file count. Replaying every one of those 357 catalog nodes against the audited markdown snapshot through the documented table, paragraph and bullet transformations produces zero text mismatches and zero source-line-attribute mismatches.
+        Across those forty pages the pipeline extracts 788 nodes, including 94 headings with 94 explicit table-of-contents anchors. Exactly 357 nodes carry `tarwin.coverage.source-lines` and exactly 18 carry `tarwin.coverage.link-base`; both counts match the source replay dimensions rather than merely the input file count. Replaying every one of those 357 catalog nodes against the audited markdown snapshot through the documented table, paragraph and bullet transformations produces zero text mismatches and zero source-line-attribute mismatches.
         """#)
 
         DocMarkdown(#"""
@@ -357,12 +357,12 @@ enum CoverageSourceFidelityAudit {
 
         DocMarkdown("Canonical pages").docHeading(1).tocID("canonical-pages")
 
-        DocLink(title: "`tarwin/coverage` — requirement-by-requirement status and release caveat.", destination: "tarwin/coverage")
+        DocLink(title: "`tarwin/coverage` — requirement-by-requirement status and release caveat.", destination: "doc:tarwin/coverage")
 
-        DocLink(title: "`tarwin/coverage/evidence-open-gates` — closing caveats, hosted-QEMU matrix, host-test repetition and composition inputs.", destination: "tarwin/coverage/evidence-open-gates")
+        DocLink(title: "`tarwin/coverage/evidence-open-gates` — closing caveats, hosted-QEMU matrix, host-test repetition and composition inputs.", destination: "doc:tarwin/coverage/evidence-open-gates")
 
-        DocLink(title: "`tarwin/coverage/evidence-classes` — additive verbatim evidence-class navigation.", destination: "tarwin/coverage/evidence-classes")
+        DocLink(title: "`tarwin/coverage/evidence-classes` — additive verbatim evidence-class navigation.", destination: "doc:tarwin/coverage/evidence-classes")
 
-        DocLink(title: "`tarwin/coverage/conversion-integrity` — transformation contract, exactness invariants and source-line provenance.", destination: "tarwin/coverage/conversion-integrity")
+        DocLink(title: "`tarwin/coverage/conversion-integrity` — transformation contract, exactness invariants and source-line provenance.", destination: "doc:tarwin/coverage/conversion-integrity")
     }
 }

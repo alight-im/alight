@@ -18,6 +18,11 @@ struct FlatState {
   /// order. Keeping the compact list is what lets a scale test drain exact
   /// interrupt work without scanning every processor of a maximum-size machine.
   var pendingOrder: [Int] = []
+  /// Exact accepted-frequency evidence waiting for each processor's next
+  /// serialized pass. Real coordinated hardware has a bounded small queue;
+  /// the benchmark drains its full width beside a maximum-size scheduler.
+  var pendingFrequencyWrites: [[UInt64]] = []
+  var frequencyWritesForwarded = 0
   var records: UnsafeMutablePointer<KernelSchedulerThread>?
   var threadLimit = 0
   var scheduler: KernelScheduler<FlatPlatform>?
@@ -100,6 +105,14 @@ enum FlatPlatform: KernelSchedulerPlatform {
     state.frequencyRequests += 1
     return now
   }
+
+  static func applyPendingFrequency(on cpu: Int) -> UInt64? {
+    guard cpu >= 0, cpu < state.pendingFrequencyWrites.count,
+      !state.pendingFrequencyWrites[cpu].isEmpty
+    else { return nil }
+    state.frequencyWritesForwarded += 1
+    return state.pendingFrequencyWrites[cpu].removeFirst()
+  }
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
     guard cpu >= 0, cpu < state.pending.count, let handles = state.targetMeterHandles else {
       return nil
@@ -141,7 +154,9 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     let records = UnsafeMutablePointer<KernelSchedulerThread>.allocate(capacity: residents + 1)
     records.initialize(repeating: KernelSchedulerThread(), count: residents + 1)
     FlatPlatform.state = FlatState(
-      pending: [Bool](repeating: false, count: cpus), records: records, threadLimit: residents)
+      pending: [Bool](repeating: false, count: cpus),
+      pendingFrequencyWrites: [[UInt64]](repeating: [], count: cpus),
+      records: records, threadLimit: residents)
     let meterWords = UnsafeMutablePointer<UInt64>.allocate(
       capacity: SchedulerTargetMeter.storageWords * (cpus + 1))
     let meterHandles = UnsafeMutablePointer<SchedulerTargetMeter>.allocate(capacity: cpus + 1)
@@ -205,6 +220,25 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     XCTAssertEqual(FlatPlatform.state.programWakes, 1)
   }
 
+
+  /// Draining the bounded frequency catch-up queue is a constant-width
+  /// operation even beside a maximum-size scheduler: one pass forwards every
+  /// queued certified boundary and later passes find the queue empty.
+  func testFrequencyBoundaryDrainBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    measure {
+      for _ in 0..<1_024 {
+        FlatPlatform.state.pendingFrequencyWrites[0] = [
+          900_000_000, 1_400_000_000, 1_100_000_000, 1_800_000_000,
+        ]
+        XCTAssertFalse(scheduler.create(thread: UInt64(residents) + 1, qos: SchedClass.normal))
+        XCTAssertTrue(FlatPlatform.state.pendingFrequencyWrites[0].isEmpty)
+      }
+    }
+    XCTAssertEqual(FlatPlatform.state.frequencyWritesForwarded % 4, 0)
+    XCTAssertGreaterThanOrEqual(FlatPlatform.state.frequencyWritesForwarded, 1_024 * 4)
+  }
+
   /// Wake a thread onto whichever processor placement gives it, let that
   /// processor take its interrupt, and block the thread again.
   func testWakeAndBlockBenchmarkAtThreadLimit() {
@@ -216,6 +250,37 @@ final class KernelSchedulerBenchmarks: XCTestCase {
         FlatPlatform.drain()
         XCTAssertTrue(scheduler.block(thread))
         thread = thread % UInt64(residents) + 1
+      }
+    }
+  }
+
+  /// Wake and block through the work-interval-aware kernel composition beside
+  /// the thread limit's worth of residents. The interval branch adds a binary
+  /// membership lookup and one demand evaluation to the same bounded board
+  /// probe as an ordinary wake; it does not scan interval history, threads
+  /// or processors.
+  func testWorkIntervalWakeBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    let members = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    members.initialize(repeating: 0)
+    defer { members.deallocate() }
+    guard var interval = WorkInterval(owner: 1, referenceCapacity: 1_000, members: members)
+    else { return XCTFail() }
+    XCTAssertTrue(interval.join(1, by: 1))
+    let start = scheduler.monotonic()
+    let deadline = start + 50
+    guard interval.begin(by: 1, start: start, deadline: deadline) != nil else {
+      return XCTFail()
+    }
+    while scheduler.monotonic() <= deadline { _ = scheduler.monotonic() }
+    withUnsafeMutablePointer(to: &interval) { intervalPointer in
+      measure {
+        for _ in 0..<1_024 {
+          XCTAssertTrue(scheduler.wake(1, workInterval: intervalPointer.pointee))
+          FlatPlatform.drain()
+          XCTAssertTrue(scheduler.block(1))
+          FlatPlatform.drain()
+        }
       }
     }
   }

@@ -125,6 +125,28 @@ public func checkRv64KernelFloatingPointProductionInstance() -> UInt64 {
 }
 #endif
 
+/// Instantiate whole-machine lazy-vector memory composition. The inputs are
+/// deliberately caller-supplied: this function is compile evidence only and
+/// is never linked or run, while the specialized body proves the fixed,
+/// allocation-free validation, overlap rejection, descriptor population and
+/// bank-construction path for the target profile.
+@_semantics("tarwin.context.any")
+@unsafe public func checkLazyVectorCompositionInstance(
+  inputs: UnsafeBufferPointer<LazyVectorUnitBootStorage>
+) -> UInt64 {
+  switch unsafe LazyVectorComposition.build(units: inputs) {
+  case let .success(composition):
+    let areas = composition.areas
+    var mask = areas.ownedUnitMask(thread: 1)
+    mask &+= UInt8(composition.sveSlots & 0xff)
+    mask &+= UInt8(composition.smeSlots & 0xff)
+    mask &+= UInt8(composition.amxSlots & 0xff)
+    return UInt64(mask)
+  case .failure:
+    return 0
+  }
+}
+
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
 /// Instantiate validated scheduler-to-PSCI table composition. This is
 /// compile evidence only; the buffers are composition inputs and the

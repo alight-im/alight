@@ -452,7 +452,7 @@ public struct KMetalExecutionEngine: ~Copyable {
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
       .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
       return KMetalOperation.render
-    case .dispatch, .indirectDispatch:
+    case .dispatch, .indirectDispatch, .acceleratorInvoke:
       return KMetalOperation.compute
     case .videoDecode:
       return KMetalOperation.videoDecode
@@ -479,6 +479,7 @@ public struct KMetalExecutionEngine: ~Copyable {
     if let draw = command.indexedDraw { return draw.pipeline }
     if let draw = command.indirectDraw { return draw.pipeline }
     if let draw = command.indirectIndexedDraw { return draw.pipeline }
+    if let invocation = command.acceleratorInvocation { return invocation.pipeline }
     return nil
   }
 
@@ -905,12 +906,16 @@ public struct KMetalExecutionEngine: ~Copyable {
   /// The exact command-buffer execution lease must already have ended through
   /// ``releaseExecution(_:buffer:)``. The caller's proof covers software
   /// publication references, completion-ring references, tracing and diagnostic
-  /// references. Retirement releases the fixed command and timeline-operation
-  /// storage and the generation ticket; it does not finish the command buffer
-  /// or its objects because only the family knows which finish overload applies.
+  /// references. It is polled only after the ticket resolves to that exact
+  /// drained execution whose buffer lease ended, never for malformed, stale,
+  /// active or still leased work. Retirement releases the fixed command and
+  /// timeline-operation storage and the generation ticket; it does not finish
+  /// the command buffer or its objects because only the family knows which
+  /// finish overload applies.
   public mutating func retire(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let index = index(of: ticket),
-      slots[index].phase == .drained, slots[index].executionUseEnded
+    guard let index = index(of: ticket),
+      slots[index].phase == .drained, slots[index].executionUseEnded,
+      referencesDrained()
     else { return false }
     for operationIndex in 0..<slots[index].operationCount {
       let position = operationPosition(index, operationIndex)

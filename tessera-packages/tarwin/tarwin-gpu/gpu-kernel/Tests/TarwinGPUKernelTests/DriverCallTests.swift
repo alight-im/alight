@@ -14,32 +14,22 @@ import XCTest
 /// numbers in `FenceSpaceTests`, `DeviceMemorySpaceTests` and
 /// `AddressReservationSpaceTests`.
 final class DriverCallTests: XCTestCase {
-  typealias Router = CallProviderRouter<
-    CallProviderRouter<
-      CallProviderRouter<FenceCalls<Fences>, FenceDriverCalls<Fences>>,
-      DeviceMemoryCalls<DeviceMemory>
-    >,
-    AddressReservationCalls<Addresses>
-  >
+  typealias Router = KernelGpuCallProvider<Host.Machine>
 
   private func router(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int)
     -> Router
   {
-    let context = host.context(process, thread: thread)
-    let fences = Fences(calls: context, space: UnsafePointer(host.fences))
-    let memory = DeviceMemory(calls: context, space: UnsafePointer(host.deviceMemory))
-    let addresses = Addresses(calls: context, space: UnsafePointer(host.addresses))
-    return CallProviderRouter(
-      first: CallProviderRouter(
-        first: CallProviderRouter(first: FenceCalls(fences), second: FenceDriverCalls(fences)),
-        second: DeviceMemoryCalls(memory)),
-      second: AddressReservationCalls(addresses))
+    Router(
+      calls: host.context(process, thread: thread),
+      fenceSpace: UnsafePointer(host.fences), memorySpace: UnsafePointer(host.deviceMemory),
+      doorbellSpace: UnsafePointer(host.doorbells), addressSpace: UnsafePointer(host.addresses))
   }
 
   private static let driverCalls = [
     TarwinCall.fenceCreate, TarwinCall.deviceSlotSetCompletionThread,
     TarwinCall.mmioRangeDescribeMemory, TarwinCall.mmioRangeReleaseMemory,
     TarwinCall.mmioRangeMapMemory, TarwinCall.mmioRangeUnmapMemory,
+    TarwinCall.mmioRangeGrantDoorbell,
     TarwinCall.deviceSlotReserveAddresses, TarwinCall.deviceSlotReleaseAddresses,
   ]
 

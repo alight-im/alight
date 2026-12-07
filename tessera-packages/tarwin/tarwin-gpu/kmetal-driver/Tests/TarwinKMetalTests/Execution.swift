@@ -179,10 +179,25 @@ final class KMetalExecutionTests: XCTestCase {
       XCTAssertFalse(queues.inUse(queue))
       XCTAssertEqual(engine.state(of: ticket)?.phase, .drained)
 
+      var prematureRetirePolls = 0
+      let leasedRetire = engine.retire(ticket) {
+        prematureRetirePolls += 1
+        return true
+      }
       XCTAssertFalse(batch.finish(buffers: &buffers), "the execution lease blocks early finish")
       XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
       XCTAssertFalse(engine.releaseExecution(ticket, buffer: &batch))
       XCTAssertTrue(batch.finish(buffers: &buffers))
+      var malformedRetirePolls = 0
+      let malformedRetire = engine.retire(0) {
+        malformedRetirePolls += 1
+        return true
+      }
+      XCTAssertEqual(
+        [prematureRetirePolls, leasedRetire ? 1 : 0, malformedRetirePolls,
+          malformedRetire ? 1 : 0],
+        [0, 0, 0, 0],
+        "drain evidence was polled for leased or malformed execution tickets")
       XCTAssertFalse(engine.retire(ticket, referencesDrained: { false }))
       XCTAssertTrue(engine.retire(ticket, referencesDrained: { true }))
       XCTAssertNil(engine.state(of: ticket))

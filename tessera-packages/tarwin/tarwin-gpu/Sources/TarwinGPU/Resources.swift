@@ -296,11 +296,16 @@ public struct GpuResourceRegistry: ~Copyable {
 
   /// Exact object removal requires positive evidence that command references,
   /// translations, scanout uses, video sessions and shared exports have
-  /// drained. A removed generation never becomes live again.
+  /// drained. A removed generation never becomes live again. Drain evidence
+  /// is polled only after the ticket has resolved to that exact live object
+  /// generation, so a malformed or stale ticket cannot consume or perturb
+  /// evidence belonging to another lifetime.
   public mutating func remove(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let unpacked = unpack(ticket) else { return false }
+    guard let unpacked = unpack(ticket) else { return false }
     let index = unpacked.index
-    guard slots[index].live, slots[index].generation == unpacked.generation else { return false }
+    guard slots[index].live, slots[index].generation == unpacked.generation,
+      referencesDrained()
+    else { return false }
     slots[index].live = false
     slots[index].process = nil
     slots[index].context = 0

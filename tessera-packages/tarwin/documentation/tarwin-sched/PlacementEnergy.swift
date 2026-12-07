@@ -27,6 +27,20 @@ enum TarwinSchedulerPlacementEnergy {
         The frequency governor combines measured utilization, the maximum QoS boost currently running in the cluster and active WorkInterval demand, then chooses the least-energy coordinated point that meets demand. If none meets it, the greatest capacity is chosen. Hardware is asked at most once per pass and only when the wanted point differs from the last accepted point. A refusal records no acceptance and is retried; it is never treated as enforcement evidence.
         """#)
 
+        DocText("Exact process energy evidence").docHeading(1).tocID("process-energy-evidence")
+
+        DocText(#"""
+        Section 26.5 accounting uses a different energy value from placement. Placement ranks states by microwatts per machine-reference CPU of throughput so heterogeneous work can be compared; process accounting needs the total sustained power of the CPU at the frequency actually observed. `buildSchedulerCPUEnergyAccountingModel` therefore derives dense per-CPU frequency/power tables from the same normalized firmware evidence and `SchedulerCPUEnergyAccountingModel` answers only exact certified frequencies. `KernelSchedulerFirmwareComposition` performs that derivation in the same fail-closed boot generation as placement, so scheduling and accounting cannot accidentally consume different firmware versions. A frequency absent from the table is unmodelled time, never an interpolation invented by the kernel.
+        """#)
+
+        DocText(#"""
+        The accounting copy is one compact table per CPU even where input owners share firmware rows. That ownership boundary prevents a later correction for one CPU from rewriting another CPU's certified evidence, while binary search inside the CPU's own static table keeps a dispatch or frequency boundary independent of machine CPU count, process count and accounting history. Empty tables are meaningful: they mark a CPU unmodelled rather than letting a guessed rate contaminate battery reporting.
+        """#)
+
+        DocText(#"""
+        Scheduler and power packaging keep their model types separate so neither layer acquires a forbidden dependency. Composition must therefore translate representation, never evidence. `copySchedulerCPUEnergyAccountingModel` is that edge in the hosted scheduler composition: it copies exact per-CPU frequency/power rows from the validated scheduler model into caller-pinned `CPUEnergyModelSet` storage, preserves empty unmodelled CPUs and validates the finished power model before it can charge a process. Undersized or malformed output refuses the whole copy. This boot-time linear copy is the point at which firmware evidence enters the power package; dispatch and frequency boundaries only perform the model's exact per-CPU lookup.
+        """#)
+
         DocText("Energy-aware wake ranking").docHeading(1).tocID("energy-aware-wake-ranking")
 
         DocText(#"""
@@ -51,6 +65,14 @@ enum TarwinSchedulerPlacementEnergy {
         Wake evaluation alone is not enough to make a representative truthful: the scheduler must also know which CPUs have equivalent evaluation inputs. `KernelEnergyPlacementClasses` is the allocation-free boot proof for that fact. It requires the kernel CPU description and energy placement description to agree in order and in static facts, compares normalized state-table content rather than flattened storage positions, and publishes nonzero class identifiers while preserving zero as the explicit unrefined composition. `KernelEnergyBootComposition` joins the two proofs, writing finished scheduler CPU descriptions only after both the evaluation tables and the classification validate. A contradictory machine, malformed state range or preassigned class rejects boot instead of silently letting one CPU's energy result stand for a non-equivalent sibling.
         """#)
 
+        DocText(#"""
+        `KernelSchedulerFirmwareComposition` is the complete decoded-firmware boundary above those proofs. One build consumes parallel kernel-ordered capacity, performance-state, feature, core and sibling-vulnerability facts; normalizes invariant capacities; intersects coordinated frequency states; derives static placement energy and exact per-frequency process-energy tables; constructs matching scheduler and energy CPU descriptions; classifies exact placement equivalence; and publishes the finished topology for `KernelScheduler.compose`. Boot therefore cannot wire a fast hand-written scheduler topology beside slower energy tables, or classify one firmware machine while scheduling another. The build is fail closed over the whole machine: overlapping flattened ranges, unused state rows, noncompact frequency clusters, contradictory capacity or power evidence and classification failure discard the entire output generation rather than leaving a partially normalized machine in pinned memory.
+        """#)
+
+        DocText(#"""
+        Firmware table sharing has an explicit ownership rule. The coordination output is position-correlated, so overlap is valid only when two CPUs name exactly the same range and exactly equal capacity evidence, making every normalized output byte identical. That is genuine sharing of one immutable firmware table and needs no duplicate copy. Every partial overlap, or a shared range attached to different capacity evidence, is refused rather than letting the second CPU overwrite the first CPU's normalization and then comparing whichever table happened to be written last.
+        """#)
+
         DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")
 
         DocText(#"""
@@ -62,7 +84,7 @@ enum TarwinSchedulerPlacementEnergy {
         """#)
 
         DocText(#"""
-        Placement reads headroom from the same reaction object that enforced thermal policy. Headroom exists only for an unconstrained nominal reaction with positive evidence that an accepted frequency point is in force at or below the ceiling. A request attempt, unknown boot frequency or hardware refusal is not headroom. This prevents discretionary Utility work from being moved onto performance cores on the strength of merely attempted thermal control.
+        Placement reads headroom from the enforcement evidence, never from a request attempt. In the energy coordinator this is the reaction object that enforced thermal policy; in the kernel scheduler it is the derived placement environment republished after each frequency or thermal pass. Headroom exists only for an unconstrained nominal state with positive evidence that an accepted frequency point is in force at or below the ceiling. A request attempt, unknown boot frequency, pending transition or hardware refusal is not headroom. This prevents discretionary Utility work from being moved onto performance cores on the strength of merely attempted thermal control.
         """#)
     }
 }

@@ -12,8 +12,10 @@ import Foundation
 enum SortedTableRecovery {
   /// What the walk recovered.
   struct Recovered {
-    /// Every entry of every recovered block, in table order.
+    /// The recovered entries in table order, when requested for salvage.
     var entries: [Entry]
+    /// The last recovered key, also available when inspecting without salvage.
+    var lastKey: [UInt8]?
     /// How many blocks were recovered.
     var blocks: Int
     /// The byte offset the walk stopped at.
@@ -28,32 +30,48 @@ enum SortedTableRecovery {
   static let longestBlock = 16 * 1_048_576
 
   /// Walks the table file at `url`, whose footer must still be readable.
-  static func recover(at url: URL) throws -> Recovered {
-    let bytes: [UInt8]
-    do { bytes = Array(try Data(contentsOf: url)) }
-    catch { throw KwiftDBError.io("could not read \(url.path): \(error)") }
-    guard bytes.count >= TableCodec.footerBytes else {
+  static func recover(at url: URL, keepingEntries: Bool) throws -> Recovered {
+    let file = try StorageFile.openUncachedReader(at: url)
+    let size = try file.size()
+    guard size >= UInt64(TableCodec.footerBytes) else {
       throw KwiftDBError.corruptStorage("table is shorter than its footer")
     }
-    let footer = Array(bytes.suffix(TableCodec.footerBytes))
+    let footerOffset = size - UInt64(TableCodec.footerBytes)
+    let footer = Array(try file.read(at: footerOffset, count: TableCodec.footerBytes))
     let format = try TableCodec.format(magic: Array(footer[16...]))
-    let filterOffset = Int(footer[0]) << 24 | Int(footer[1]) << 16 | Int(footer[2]) << 8 | Int(footer[3])
-    let dataEnd = min(filterOffset, bytes.count - TableCodec.footerBytes)
+    let filterOffset = UInt64(footer[0]) << 24 | UInt64(footer[1]) << 16 | UInt64(footer[2]) << 8 | UInt64(footer[3])
+    guard let dataEnd = Int(exactly: min(filterOffset, footerOffset)) else {
+      throw KwiftDBError.corruptStorage("table's data length exceeds this platform's file offsets")
+    }
 
     var entries: [Entry] = []
+    var previous: Entry?
     var blocks = 0
     var start = 0
+    // Keep room for several blocks so inspecting a damaged index reads the
+    // file sequentially without retaining the file or rereading each window.
+    let blockReadLimit = longestBlock + 4
+    var windowStart = 0
+    var bytes: [UInt8] = []
     walk: while start < dataEnd {
+      let candidateBytes = min(dataEnd - start, blockReadLimit)
+      if start - windowStart + candidateBytes > bytes.count {
+        windowStart = start
+        let length = min(dataEnd - start, 2 * blockReadLimit)
+        bytes = Array(try file.read(at: UInt64(start), count: length))
+      }
+      let blockStart = start - windowStart
+      let limit = blockStart + candidateBytes
       var state = CRC32C.initialState
-      let limit = min(dataEnd, start + longestBlock + 4)
-      var end = start
+      var end = blockStart
       while end + 4 <= limit {
-        if end > start {
+        if end > blockStart {
           let stored = UInt32(bytes[end]) << 24 | UInt32(bytes[end + 1]) << 16 | UInt32(bytes[end + 2]) << 8 | UInt32(bytes[end + 3])
-          if ~state == stored, let decoded = decode(bytes[start..<end], format: format, after: entries.last) {
-            entries.append(contentsOf: decoded)
+          if ~state == stored, let decoded = decode(bytes[blockStart..<end], format: format, after: previous) {
+            previous = decoded.last
+            if keepingEntries { entries.append(contentsOf: decoded) }
             blocks += 1
-            start = end + 4
+            start = windowStart + end + 4
             continue walk
           }
         }
@@ -62,7 +80,8 @@ enum SortedTableRecovery {
       }
       break
     }
-    return Recovered(entries: entries, blocks: blocks, stoppedAt: start, dataEnd: dataEnd)
+    try file.close()
+    return Recovered(entries: entries, lastKey: previous?.key, blocks: blocks, stoppedAt: start, dataEnd: dataEnd)
   }
 
   /// The block's entries when the candidate bytes decode, in order, after

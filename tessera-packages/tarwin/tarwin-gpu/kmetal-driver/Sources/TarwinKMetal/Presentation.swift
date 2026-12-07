@@ -199,6 +199,11 @@ public enum KMetalPresentationEvent: Equatable {
   case protectionFailed(KMetalFrame)
   /// The queue failed with no frame whose GPU completion was outstanding.
   case queueLost
+  /// A frame held behind timeline operations did not reach the device
+  /// before its presentation deadline. It failed explicitly without
+  /// execution, its timeline point advanced as failed, its source is client
+  /// memory again and the queue itself remains usable.
+  case deadlineMissed(KMetalFrame)
   /// A frame held behind timeline waits was published to the device; its
   /// serial is what completion evidence now matches.
   case deferredPublication(KMetalFrame)
@@ -270,7 +275,6 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   private var preFrameOperations = 0
   /// The validated publication of a frame held behind timeline waits.
   private var pendingSource: KMetalBackendSource?
-  private var pendingNow: UInt64 = 0
   /// The protection level a waiting protected source needs when publication
   /// is reached; nil for an unprotected source.
   private var pendingProtectionLevel: UInt32?
@@ -367,7 +371,6 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       // it first, because the device has not seen the command.
       preFrameOperations = operationCount
       pendingSource = backendSource
-      pendingNow = now
       pendingProtectionLevel = protectionLevel
       let waiting = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
       frame = waiting
@@ -457,12 +460,32 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// it. An operation ordered after the frame in flight executes only once
   /// that frame's GPU completion or failure is known, because completion is
   /// what work ordered before it proving itself is (section 22.9 rule 1).
+  /// `now` is the monotonic clock of the frame deadline's domain. A waiting
+  /// frame that reaches its deadline before publication never enters the
+  /// device: it fails explicitly instead of being dropped, reordered or
+  /// published too late (section 22.9 rule 4).
   public mutating func service(
+    now: UInt64,
     textures: inout KMetalTextureTable,
     reached: (KMetalTimelinePoint) -> Bool,
     signal deliver: (KMetalTimelinePoint) -> Void
   ) -> KMetalPresentationEvent {
     guard !lost else { return .none }
+    if flight == .waiting, let current = frame, now >= current.deadline {
+      // The device never saw this frame. Failure is explicit and terminal
+      // for the frame, but it is not transport corruption and does not lose
+      // the queue. Operations ordered around it remain ordered operations;
+      // with no frame behind them the leading count collapses to zero.
+      fail(current.signalValue)
+      if let texture = source { textures.release(texture) }
+      source = nil
+      frame = nil
+      pendingSource = nil
+      pendingProtectionLevel = nil
+      preFrameOperations = 0
+      flight = .idle
+      return .deadlineMissed(current)
+    }
     operationLoop: while operationCount > 0, let head = timelineOperations[0] {
       // An operation the frame in flight precedes executes only once that
       // frame's work is complete; compositor ownership is past completion.
@@ -495,7 +518,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       return .protectionFailed(current)
     }
     switch backend.submit(
-      process: process, epoch: epoch, now: pendingNow, deadline: current.deadline,
+      process: process, epoch: epoch, now: now, deadline: current.deadline,
       source: backendSource)
     {
     case .accepted(let serial):
@@ -508,7 +531,8 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       return .deferredPublication(published)
     case .full:
       // A full valid ring is definite non-submission (section 22.8 rule 7):
-      // the frame stays waiting and the next service tries again.
+      // the frame stays waiting and the next service either retries before
+      // the deadline or fails the frame explicitly once it has passed.
       return .none
     case .fault:
       fail(current.signalValue)

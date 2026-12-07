@@ -47,6 +47,51 @@ final class JobReservationTests: XCTestCase {
     }
   }
 
+  /// The transaction primitive is atomic at the foreign object's commit
+  /// boundary: cap refusal does not invoke the object mutation at all, object
+  /// refusal publishes no ledger charge, and object commit publishes exactly
+  /// the replacement through the job ancestry.
+  func testTransactionCommitsOnlyWhenTheForeignMutationCommits() {
+    withLedger(jobs: 2) { ledger in
+      XCTAssertTrue(ledger.register(job: 0, parent: nil, limitPpb: 500))
+      XCTAssertTrue(ledger.register(job: 1, parent: 0, limitPpb: .max))
+      var mutations = 0
+
+      let refused: String? = ledger.transact(0, with: 501, in: 1) {
+        mutations += 1
+        return (result: "unreachable", commit: true)
+      }
+      XCTAssertNil(refused)
+      XCTAssertEqual(mutations, 0)
+      XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+
+      let admitted: String? = ledger.transact(0, with: 400, in: 1) {
+        mutations += 1
+        return (result: "admitted", commit: true)
+      }
+      XCTAssertEqual(admitted, "admitted")
+      XCTAssertEqual(ledger.usedPpb(of: 0), 400)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 400)
+
+      let objectRefused: String? = ledger.transact(400, with: 500, in: 1) {
+        mutations += 1
+        return (result: "queue-refused", commit: false)
+      }
+      XCTAssertEqual(objectRefused, "queue-refused")
+      XCTAssertEqual(ledger.usedPpb(of: 0), 400)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 400)
+
+      let released: String? = ledger.transact(400, with: 0, in: 1) {
+        mutations += 1
+        return (result: "released", commit: true)
+      }
+      XCTAssertEqual(released, "released")
+      XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 0)
+      XCTAssertEqual(mutations, 3)
+    }
+  }
+
   func testReplacingAReservationGivesTheOldOneBackFirst() {
     withLedger(jobs: 2) { ledger in
       XCTAssertTrue(ledger.register(job: 0, parent: nil, limitPpb: 500))
@@ -116,14 +161,17 @@ final class JobReservationTests: XCTestCase {
 
       func reserve(_ id: UInt64, budget: UInt64, now: UInt64) -> Bool {
         let old = cpu.realtimeReservationPpb(of: id) ?? 0
-        guard let terms = ledger.terms(for: 1, replacing: old),
-          cpu.reclassifyDeadline(
+        let request = reservationPpb(budget, 10_000_000, 10_000_000)
+        guard let terms = ledger.terms(for: 1, replacing: old) else { return false }
+        let admitted: Bool? = ledger.transact(old, with: request, in: 1) {
+          guard cpu.reclassifyDeadline(
             id, budget: budget, period: 10_000_000, deadline: 10_000_000, now: now,
             jobUsedPpb: terms.usedPpb, jobLimitPpb: terms.limitPpb, entitled: true),
-          let new = cpu.realtimeReservationPpb(of: id)
-        else { return false }
-        XCTAssertTrue(ledger.replace(old, with: new, in: 1))
-        return true
+            cpu.realtimeReservationPpb(of: id) == request
+          else { return (result: false, commit: false) }
+          return (result: true, commit: true)
+        }
+        return admitted == true
       }
 
       XCTAssertTrue(reserve(1, budget: 2_000_000, now: 1))
@@ -157,7 +205,13 @@ final class JobReservationTests: XCTestCase {
         let clock = ContinuousClock()
         let start = clock.now
         for _ in 0..<rounds {
-          guard ledger.charge(1_000, to: leaf), ledger.release(1_000, from: leaf) else {
+          let admitted: Bool? = ledger.transact(0, with: 1_000, in: leaf) {
+            (result: true, commit: true)
+          }
+          let released: Bool? = ledger.transact(1_000, with: 0, in: leaf) {
+            (result: true, commit: true)
+          }
+          guard admitted == true, released == true else {
             XCTFail("admission refused")
             return best
           }

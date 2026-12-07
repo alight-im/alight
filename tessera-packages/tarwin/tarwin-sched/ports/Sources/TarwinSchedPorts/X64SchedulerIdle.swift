@@ -135,6 +135,55 @@ public struct X64SchedulerIdleObservation: Equatable, Sendable {
   }
 }
 
+/// The timer- and observation-safe entry decision for one x64 row. This is
+/// deliberately separable from the embedded wait instructions so hosted
+/// tests exercise the same branch conditions the production lane executes.
+public enum X64SchedulerIdleEntryDecision: Equatable, Sendable {
+  /// No valid governed row was selected.
+  case missingStateFallback
+  /// Enter the architectural halt wait as the selected state.
+  case enterHalt
+  /// The selected state may stop the local timer while the scheduler has a
+  /// programmed wake.
+  case timerUnsafeFallback
+  /// MONITOR/MWAIT lacks the exact wake word or fresh pre-decision
+  /// observation needed to avoid missing a store-only wake.
+  case monitorObservationUnavailable
+  /// Enter MONITOR/MWAIT with this hint, interrupt delivery and consumed
+  /// expected wake-word value.
+  case enterMonitor(X64IdleHint, X64IdleInterruptDelivery, expected: UInt64)
+  /// Enter this ACPI port state.
+  case enterPort(X64PortIdleState)
+}
+
+/// Resolve the part of x64 idle entry that depends only on validated machine
+/// evidence. Hardware refusal can still occur later; this function answers
+/// whether entry is semantically allowed at all. A nil wake word makes
+/// MONITOR/MWAIT unavailable even when an observation exists, and a nil
+/// observation does so even when a wake word exists.
+@_semantics("tarwin.context.any")
+public func x64SchedulerIdleEntryDecision(
+  kind: X64SchedulerIdleKind?, programmedWake: UInt64?, retention: X64IdleRetention,
+  wakeWordAvailable: Bool, monitorExpected: UInt64?
+) -> X64SchedulerIdleEntryDecision {
+  guard let kind else { return .missingStateFallback }
+  switch kind {
+  case .halt:
+    return .enterHalt
+  case .monitor(let hint, let delivery):
+    if programmedWake != nil, retention.stopsLocalTimer(hint) {
+      return .timerUnsafeFallback
+    }
+    guard wakeWordAvailable, let expected = monitorExpected else {
+      return .monitorObservationUnavailable
+    }
+    return .enterMonitor(hint, delivery, expected: expected)
+  case .port(let port, let stopsLocalTimer):
+    if programmedWake != nil, stopsLocalTimer { return .timerUnsafeFallback }
+    return .enterPort(port)
+  }
+}
+
 /// What one x64 idle entry did. Fallback cases still mean the CPU idled in
 /// the architectural halt wait; they are distinguished so validation does
 /// not mistake a refused deep state for a successful deep residency.
@@ -215,46 +264,48 @@ public struct X64SchedulerIdleLane {
     } else {
       monitorExpected = nil
     }
-    guard let selected = plan.state, let kind = table.kind(at: selected) else {
+    let selected = plan.state
+    let decision = x64SchedulerIdleEntryDecision(
+      kind: selected.flatMap { table.kind(at: $0) }, programmedWake: plan.wakeAt,
+      retention: retention, wakeWordAvailable: wakeWord != nil,
+      monitorExpected: monitorExpected)
+    switch decision {
+    case .missingStateFallback:
       _ = x64HaltWait(clearBuffers: clearBuffers)
       return .missingStateFallback
-    }
-    switch kind {
-    case .halt:
+    case .enterHalt:
       _ = x64HaltWait(clearBuffers: clearBuffers)
       return .haltWoke
-    case .monitor(let hint, let delivery):
-      if plan.wakeAt != nil, retention.stopsLocalTimer(hint) {
+    case .timerUnsafeFallback:
+      _ = x64HaltWait(clearBuffers: clearBuffers)
+      return .timerUnsafeFallback(state: selected ?? -1)
+    case .monitorObservationUnavailable:
+      _ = x64HaltWait(clearBuffers: clearBuffers)
+      return .monitorRefusedFallback(state: selected ?? -1)
+    case .enterMonitor(let hint, let delivery, let expected):
+      guard let word = wakeWord else {
         _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .timerUnsafeFallback(state: selected)
-      }
-      guard let word = wakeWord, let expected = monitorExpected else {
-        _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .monitorRefusedFallback(state: selected)
+        return .monitorRefusedFallback(state: selected ?? -1)
       }
       switch x64MonitorWait(
         hint, capabilities: capabilities, word: word, expected: expected,
         delivery: delivery, clearBuffers: clearBuffers)
       {
       case .signalled:
-        return .monitorWoke(state: selected, signalled: true)
+        return .monitorWoke(state: selected ?? -1, signalled: true)
       case .woke:
-        return .monitorWoke(state: selected, signalled: false)
+        return .monitorWoke(state: selected ?? -1, signalled: false)
       case .refused:
         _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .monitorRefusedFallback(state: selected)
+        return .monitorRefusedFallback(state: selected ?? -1)
       }
-    case .port(let port, let stopsLocalTimer):
-      if plan.wakeAt != nil, stopsLocalTimer {
-        _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .timerUnsafeFallback(state: selected)
-      }
+    case .enterPort(let port):
       switch x64PortWait(port, clearBuffers: clearBuffers) {
       case .woke:
-        return .portWoke(state: selected)
+        return .portWoke(state: selected ?? -1)
       case .refused:
         _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .portRefusedFallback(state: selected)
+        return .portRefusedFallback(state: selected ?? -1)
       }
     }
   }

@@ -87,7 +87,8 @@ private func withPlacementClasses<R>(
                       representativeOfClass: representativeBuffer)
                     else { return nil }
                     return body(
-                      classes, classOf, members, offsets, counts, representatives)
+                      classes, Array(classOfBuffer), Array(memberBuffer),
+                      Array(offsetBuffer), Array(countBuffer), Array(representativeBuffer))
                   }
                 }
               }
@@ -150,7 +151,7 @@ private func withBootComposition<R>(
                             memberCounts: countBuffer,
                             representativeOfClass: representativeBuffer)
                           else { return nil }
-                          return body(composition, output)
+                          return body(composition, Array(outputBuffer))
                         }
                       }
                     }
@@ -222,7 +223,9 @@ final class KernelEnergyPlacementCompositionTests: XCTestCase {
         matchesFinished: finished.compactMap { $0 }.withUnsafeBufferPointer {
           classes.matchesSchedulerCPUs($0)
         },
-        matchesBase: classes.matchesSchedulerCPUs(machine),
+        matchesBase: machine.withUnsafeBufferPointer {
+          classes.matchesSchedulerCPUs($0)
+        },
         classOf: classOf, members: members,
         outOfRange: classes.placementClass(ofCPU: machine.count)
       )

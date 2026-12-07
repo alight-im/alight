@@ -76,7 +76,7 @@ extension Store {
 
   /// Opens one table tolerating a bad filter and reads every data block.
   private static func inspect(_ record: TableRecord, in directory: URL) throws -> DamagedTable? {
-    let report = try readable(record, in: directory).report
+    let report = try readable(record, in: directory, keepingEntries: false).report
     let damaged = report.filterFailure != nil || report.indexFailure != nil || !report.lost.isEmpty
     return damaged ? report : nil
   }
@@ -84,20 +84,22 @@ extension Store {
   /// Every readable entry of a table and what could not be read. A table
   /// whose index is unreadable has its blocks recovered by walking the file
   /// (``SortedTableRecovery``).
-  private static func readable(_ record: TableRecord, in directory: URL) throws -> (entries: [Entry], report: DamagedTable) {
+  private static func readable(
+    _ record: TableRecord, in directory: URL, keepingEntries: Bool = true
+  ) throws -> (entries: [Entry], report: DamagedTable) {
     let url = tableURL(directory, number: record.number)
     let table: SortedTable
     do {
       table = try SortedTable.open(record: record, at: url, toleratingFilter: true)
     } catch let error as KwiftDBError {
       guard case .corruptStorage = error else { throw error }
-      let recovered = try SortedTableRecovery.recover(at: url)
+      let recovered = try SortedTableRecovery.recover(at: url, keepingEntries: keepingEntries)
       var lost: [LostBlock] = []
       if recovered.stoppedAt < recovered.dataEnd {
         lost.append(LostBlock(
           block: recovered.blocks,
-          keysAfter: recovered.entries.last?.key ?? record.smallest,
-          firstIsInclusive: recovered.entries.isEmpty,
+          keysAfter: recovered.lastKey ?? record.smallest,
+          firstIsInclusive: recovered.lastKey == nil,
           lastKey: record.largest,
           reason: "no block ends between byte \(recovered.stoppedAt) and the data's end at \(recovered.dataEnd)"))
       }
@@ -105,13 +107,14 @@ extension Store {
         number: "\(record.number)", level: record.level, blocks: recovered.blocks + lost.count,
         filterFailure: nil, lost: lost, indexFailure: "\(error)"))
     }
-    let cache = KeptBlocks()
+    let cache = KeptBlocks(count: 1)
     var entries: [Entry] = []
     var lost: [LostBlock] = []
     do {
       for block in 0..<table.blockCount {
         do {
-          entries.append(contentsOf: try table.entries(inBlock: block, cache: cache))
+          let decoded = try table.entries(inBlock: block, cache: cache)
+          if keepingEntries { entries.append(contentsOf: decoded) }
         } catch let error as KwiftDBError {
           guard case .corruptStorage = error else { throw error }
           lost.append(lostBlock(block, of: table, reason: "\(error)"))

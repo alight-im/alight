@@ -374,6 +374,18 @@ final class GpuAcceleratorTests: XCTestCase {
           publish: { events.append($0) }),
         .published)
       XCTAssertEqual(events.count, 2)
+      var invalidRetirePolls = 0
+      let malformedRetire = scheduler.retire(0) {
+        invalidRetirePolls += 1
+        return true
+      }
+      let staleRetire = scheduler.retire(firstBatch &+ (1 << 12)) {
+        invalidRetirePolls += 1
+        return true
+      }
+      XCTAssertEqual(
+        [invalidRetirePolls, malformedRetire ? 1 : 0, staleRetire ? 1 : 0], [0, 0, 0],
+        "drain evidence was polled before a batch was exact drained retirement state")
       XCTAssertFalse(scheduler.retire(firstBatch, referencesDrained: { false }))
       XCTAssertTrue(scheduler.retire(firstBatch, referencesDrained: { true }))
       XCTAssertTrue(scheduler.retire(secondBatch, referencesDrained: { true }))

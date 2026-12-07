@@ -218,7 +218,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       else { return nil }
       unsafe (queues + cpu).initialize(to: queue)
       unsafe (environments + cpu).initialize(
-        to: SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0))
+        to: SchedulerCPUEnvironment(online: true, thermalHeadroom: false, runningSiblingJob: 0))
     }
     let coreSlots = unsafe reserve(SchedulerCoreSlot.self, count)
     let coreLanes = unsafe reserve(SchedulerCPULane.self, count)
@@ -412,6 +412,21 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
 
   // MARK: The scheduler lock
 
+  /// Drain every exact accepted-frequency boundary this processor's
+  /// hardware reports. The platform owns the hardware writes; the scheduler
+  /// owns the forwarding into this processor's machine so process-energy
+  /// accounting closes intervals on the CPU that executed them. A zero
+  /// frequency is invalid machine composition.
+  // Invariant: as the accessors above; `cpu` is the caller's processor and
+  // the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func applyFrequencyBoundaries(on cpu: Int) {
+    Platform.applyPendingFrequency(on: cpu) { hz in
+      guard hz != 0 else { Platform.fault(.machineCompositionInvalid) }
+      unsafe heart(cpu).pointee.frequencyWriteAccepted(cpu: cpu, hz: hz)
+    }
+  }
+
   /// Mask interrupts and take the scheduler lock. The result is the
   /// interrupt state to restore.
   // Invariant: as the accessors above; the processor is the caller's, with
@@ -441,10 +456,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     // control point. Putting the boundary here also covers idle re-entry,
     // timer interrupts and reschedule catch-up, which reacquire this same
     // lock rather than going only through `enter`.
-    if let hz = Platform.applyPendingFrequency(on: cpu) {
-      guard hz != 0 else { Platform.fault(.machineCompositionInvalid) }
-      unsafe heart(cpu).pointee.frequencyWriteAccepted(cpu: cpu, hz: hz)
-    }
+    applyFrequencyBoundaries(on: cpu)
     return mask
   }
 
@@ -690,6 +702,31 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     unsafe record.pointee.resident = cpu
   }
 
+  /// Publish the scheduler-effects of one wake placement outcome. A thread
+  /// that migrated has its owner-visible resident processor updated exactly
+  /// here, after the run queues accepted the move, and every processor whose
+  /// queue changed is told. Rejection publishes nothing.
+  // Invariant: as the accessors above and `setResident`; the caller holds
+  // the scheduler lock and `record` is the platform's stable record of the
+  // thread named by the outcome.
+  @_semantics("tarwin.context.any")
+  func finishWakeLocked(
+    _ outcome: SchedulerWakeOutcome,
+    record: UnsafeMutablePointer<KernelSchedulerThread>, from here: Int
+  ) -> Bool {
+    switch outcome {
+    case .woke(let cpu, _):
+      notify(cpu, from: here)
+      return true
+    case .migrated(_, let to, _):
+      unsafe record.pointee.resident = to
+      notify(to, from: here)
+      return true
+    case .rejected:
+      return false
+    }
+  }
+
   /// Wake a sleeping or suspended thread wherever section 12.8 puts it, and
   /// tell that processor. The caller holds the scheduler lock on processor
   /// `here`. A thread that sleeps to a deadline keeps its timer: the thread
@@ -713,17 +750,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       environments: environmentBuffer, ledger: &ledger.pointee, owedAt: owedAt,
       energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
-    switch outcome {
-    case .woke(let cpu, _):
-      notify(cpu, from: here)
-      return true
-    case .migrated(_, let to, _):
-      unsafe record.pointee.resident = to
-      notify(to, from: here)
-      return true
-    case .rejected:
-      return false
-    }
+    return unsafe finishWakeLocked(outcome, record: record, from: here)
   }
 
   // MARK: Interrupts

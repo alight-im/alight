@@ -5,6 +5,56 @@ import TarwinSchedKernel
 import TarwinTime
 import XCTest
 
+/// Fixed storage a test lends to one WorkInterval object for the object's
+/// lifetime.
+private final class WorkIntervalMemberStorage: @unchecked Sendable {
+  let buffer: UnsafeMutableBufferPointer<UInt64>
+
+  init(capacity: Int) {
+    buffer = .allocate(capacity: capacity)
+    buffer.initialize(repeating: 0)
+  }
+
+  deinit { buffer.deallocate() }
+}
+
+/// A minimal platform that relies on the protocol's default deadline
+/// transaction. The default is safety-critical: without an implementation
+/// backed by the job object, realtime admission must fail closed rather than
+/// consume unaccounted cluster bandwidth.
+private enum NoDeadlineTransactionPlatform: KernelSchedulerPlatform {
+  typealias Machine = HostMachine
+
+  nonisolated(unsafe) static var now: UInt64 = 0
+  nonisolated(unsafe) static var recordStorage: UnsafeMutablePointer<KernelSchedulerThread>?
+
+  static func counterTicks() -> UInt64 {
+    now += 1_000
+    return now
+  }
+  static func maskInterrupts() -> UInt64 { 0 }
+  static func restoreInterrupts(_ state: UInt64) {}
+  static func enableInterrupts() {}
+  static func currentCPU() -> Int { 0 }
+  static func setDeadline(_ monotonic: UInt64?) -> Bool { true }
+  static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {}
+  static func sendReschedule(to cpu: Int) -> Bool { true }
+  static func spinHint() {}
+  static func waitForInterrupt() {}
+  static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
+    guard thread == 1, let recordStorage else { return nil }
+    return recordStorage
+  }
+  static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
+    SchedulerThreadPlacement(
+      job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+      jobLimitPpb: 1_000_000_000, entitled: true)
+  }
+  static func fault(_ fault: KernelSchedulerFault) -> Never {
+    fatalError("scheduler fault \(fault)")
+  }
+}
+
 final class KernelSchedulerTests: XCTestCase {
   private let millisecond: UInt64 = 1_000_000
 
@@ -31,6 +81,75 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(spread.load(ordering: .relaxed))
   }
 
+  /// Section 12.4 composed into the kernel's wake placement: an overdue
+  /// interval member uses the interval's demand floor, so a wake chooses the
+  /// faster high-power core even though the member's independent demand would
+  /// fit the cheaper core.
+  func testWorkIntervalWakeChoosesCoreFromKernelComposition() {
+    let world = HostWorld(
+      cpus: 2, capacities: [2_000, 500], energies: [10, 1])
+    let storage = WorkIntervalMemberStorage(capacity: 1)
+    let woke = Mutex<Bool>(false)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertTrue(world.spawnSuspended(2, qos: SchedClass.normal) { world in
+        world.done.signal()
+      })
+      guard var interval = WorkInterval(
+        owner: 1, referenceCapacity: 1_000, members: storage.buffer)
+      else {
+        XCTFail("interval storage refused")
+        world.done.signal()
+        return
+      }
+      XCTAssertTrue(interval.join(2, by: 1))
+      let start = scheduler.monotonic()
+      guard interval.begin(by: 1, start: start, deadline: start + 1_000) != nil else {
+        XCTFail("interval begin refused")
+        world.done.signal()
+        return
+      }
+      while scheduler.monotonic() <= start + 1_000 { world.poll() }
+      woke.withLock { $0 = scheduler.wake(2, workInterval: interval) }
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertTrue(woke.withLock { $0 })
+    let entries = world.contextSwitches.filter { $0.to == 2 }
+    XCTAssertEqual(entries.first?.cpu, 0)
+  }
+
+  /// Interval-aware wake composition fails closed on membership evidence:
+  /// passing an interval that does not contain the thread neither wakes nor
+  /// migrates it, and the unchanged thread remains wakeable by the ordinary
+  /// operation afterwards.
+  func testWorkIntervalWakeRejectsNonmemberWithoutPublishingAWake() {
+    let world = HostWorld(cpus: 2, capacities: [2_000, 500], energies: [10, 1])
+    let storage = WorkIntervalMemberStorage(capacity: 1)
+    let outcomes = Mutex<(intervalWake: Bool, ordinaryWake: Bool)?>(nil)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertTrue(world.spawnSuspended(2, qos: SchedClass.normal) { world in
+        world.done.signal()
+      })
+      guard var interval = WorkInterval(
+        owner: 1, referenceCapacity: 1_000, members: storage.buffer)
+      else {
+        XCTFail("interval storage refused")
+        world.done.signal()
+        return
+      }
+      XCTAssertTrue(interval.join(3, by: 1))
+      let intervalWake = scheduler.wake(2, workInterval: interval)
+      let switchedAfterRejection = world.contextSwitches.contains { $0.to == 2 }
+      let ordinaryWake = scheduler.wake(2)
+      outcomes.withLock { $0 = (intervalWake, ordinaryWake) }
+      XCTAssertFalse(switchedAfterRejection)
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(outcomes.withLock { $0 }?.intervalWake, false)
+    XCTAssertEqual(outcomes.withLock { $0 }?.ordinaryWake, true)
+    XCTAssertTrue(world.contextSwitches.contains { $0.to == 2 })
+  }
 
   /// Section 12.2: a local reclassification still dispatches the caller's own
   /// heart. The coordinator mutates queue state only; without this local
@@ -75,6 +194,26 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertEqual(world.exactFrequencyWrites.count, 1)
     XCTAssertEqual(world.exactFrequencyWrites.first?.cpu, 0)
     XCTAssertEqual(world.exactFrequencyWrites.first?.hz, hz)
+  }
+
+  /// A coordinated catch-up pass can cross several accepted writes before a
+  /// thread runs again. Every certified boundary reaches the owning CPU's
+  /// machine in hardware order; collapsing the catch-up to only the newest
+  /// frequency would skip the exact section 26.5 interval transitions.
+  func testPendingFrequencyCatchUpReportsEveryBoundaryInOrder() {
+    let world = HostWorld(cpus: 1)
+    world.boot { world in
+      world.setPendingFrequencyWrite(on: 0, hz: 900_000_000)
+      world.setPendingFrequencyWrite(on: 0, hz: 1_400_000_000)
+      world.setPendingFrequencyWrite(on: 0, hz: 1_100_000_000)
+      XCTAssertFalse(world.scheduler.create(thread: 99, qos: SchedClass.normal))
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(world.exactFrequencyWrites.map(\.cpu), [0, 0, 0])
+    XCTAssertEqual(
+      world.exactFrequencyWrites.map(\.hz),
+      [900_000_000, 1_400_000_000, 1_100_000_000])
   }
 
   /// Section 25.8 composed into section 17.2: on a vulnerable physical core,
@@ -252,6 +391,196 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertLessThan(seen.admitted, 38)
     XCTAssertTrue(seen.refusedAgain)
     XCTAssertTrue(seen.afterRemoval)
+  }
+
+  /// A platform that does not implement the cross-owner transaction cannot
+  /// admit realtime work at all. This is the fail-closed half of section
+  /// 12.3 rule 3: scheduler capacity alone is never authority to reserve
+  /// deadline bandwidth outside the job ledger.
+  func testDeadlineAdmissionFailsClosedWithoutAJobReservationTransaction() {
+    typealias Scheduler = KernelScheduler<NoDeadlineTransactionPlatform>
+    let record = UnsafeMutablePointer<KernelSchedulerThread>.allocate(capacity: 1)
+    record.initialize(to: KernelSchedulerThread())
+    let clocks = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
+    clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
+    let byteCount = Scheduler.storageBytes(cpus: 1, threadsPerCPU: 2, timerSlots: 1)!
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 64)
+    NoDeadlineTransactionPlatform.now = 0
+    NoDeadlineTransactionPlatform.recordStorage = record
+    defer {
+      NoDeadlineTransactionPlatform.recordStorage = nil
+      memory.deallocate()
+      clocks.deallocate()
+      record.deallocate()
+    }
+
+    let cpus = [KernelSchedulerCPU(
+      cluster: 0, features: 0, capacity: 1_000, energy: 1, efficiency: false)]
+    let scheduler = cpus.withUnsafeBufferPointer { cpus in
+      Scheduler.compose(
+        in: memory, cpus: cpus, clocks: UnsafePointer(clocks), threadsPerCPU: 2,
+        timerSlots: 1, now: 0, machine: { _ in HostMachine() })
+    }
+    XCTAssertNotNil(scheduler)
+    let outcome = scheduler?.createDeadline(
+      thread: 1, budget: millisecond, period: 10 * millisecond,
+      deadline: 10 * millisecond)
+    XCTAssertEqual(outcome, .rejected(.admissionRejected))
+    XCTAssertNil(scheduler?.resident(of: 1))
+  }
+
+  /// Section 12.3 rule 3: the scheduler admission and the job object's
+  /// aggregate reservation commit as one transaction, replacement nets the
+  /// old charge and revocation repays it exactly.
+  func testDeadlineJobReservationCommitsReplacementAndRevocationExactly() {
+    let world = HostWorld(cpus: 1)
+    let result = Mutex<(first: UInt64, replaced: UInt64, released: UInt64, commits: Int)?>(nil)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      guard case .admitted = scheduler.createDeadline(
+        thread: 2, budget: 4 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      else {
+        world.done.signal()
+        return
+      }
+      let first = world.realtimeUsed(job: 1)
+      guard case .reclassified = scheduler.reclassifyDeadline(
+        2, budget: 2 * millisecond, period: 10 * millisecond, deadline: 10 * millisecond)
+      else {
+        world.done.signal()
+        return
+      }
+      let replaced = world.realtimeUsed(job: 1)
+      guard case .reclassified = scheduler.reclassify(2, qos: SchedClass.normal) else {
+        world.done.signal()
+        return
+      }
+      let released = world.realtimeUsed(job: 1)
+      result.withLock {
+        $0 = (first, replaced, released, world.realtimeCommitLog.count)
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertEqual(seen?.first, 400_000_000)
+    XCTAssertEqual(seen?.replaced, 200_000_000)
+    XCTAssertEqual(seen?.released, 0)
+    XCTAssertEqual(seen?.commits, 3)
+  }
+
+  /// The job cap is enforced independently of cluster utilization: capacity
+  /// the cluster could honor is refused when it would pass the job's cap, and
+  /// the atomic refusal neither charges the job nor disturbs the reservation
+  /// already admitted inside the cap.
+  func testDeadlineJobCapRefusalIsAtomicAndIndependentOfClusterCapacity() {
+    let world = HostWorld(cpus: 2, jobs: [2: 7, 3: 7], jobLimits: [7: 500_000_000])
+    let result = Mutex<(used: UInt64, replacedRefused: Bool, commits: Int)?>(nil)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      guard case .admitted = scheduler.createDeadline(
+        thread: 2, budget: 4 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      else {
+        world.done.signal()
+        return
+      }
+      let admittedRefused = scheduler.createDeadline(
+        thread: 3, budget: 2 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      let replacementRefused = scheduler.reclassifyDeadline(
+        2, budget: 6 * millisecond, period: 10 * millisecond, deadline: 10 * millisecond)
+      result.withLock {
+        $0 = (
+          world.realtimeUsed(job: 7),
+          admittedRefused == .rejected(.admissionRejected)
+            && replacementRefused == .rejected(.admissionRejected),
+          world.realtimeCommitLog.count
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertEqual(seen?.used, 400_000_000)
+    XCTAssertEqual(seen?.replacedRefused, true)
+    XCTAssertEqual(seen?.commits, 1)
+  }
+
+  /// A parent's cap bounds the aggregate of its descendant jobs, not each
+  /// child independently: two child admissions that would fit their own caps
+  /// are still one atomic job-tree reservation ledger.
+  func testDeadlineJobReservationCapAggregatesAcrossDescendantJobs() {
+    let world = HostWorld(
+      cpus: 2, jobs: [2: 7, 3: 8], jobParents: [7: 5, 8: 5],
+      jobLimits: [5: 550_000_000, 7: 400_000_000, 8: 400_000_000])
+    let result = Mutex<(parent: UInt64, sibling: UInt64, refused: Bool)?>(nil)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      guard case .admitted = scheduler.createDeadline(
+        thread: 2, budget: 4 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      else {
+        world.done.signal()
+        return
+      }
+      let siblingOutcome = scheduler.createDeadline(
+        thread: 3, budget: 2 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      result.withLock {
+        $0 = (
+          world.realtimeUsed(job: 5), world.realtimeUsed(job: 8),
+          siblingOutcome == .rejected(.admissionRejected)
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertEqual(seen?.parent, 400_000_000)
+    XCTAssertEqual(seen?.sibling, 0)
+    XCTAssertEqual(seen?.refused, true)
+  }
+
+  /// A scheduler-side admission refusal commits no job-side charge; teardown
+  /// of the admitted thread later releases exactly the charge it made.
+  func testDeadlineJobReservationRefusalAndRemovalAreExact() {
+    let world = HostWorld(cpus: 1)
+    let result = Mutex<(afterRefusal: UInt64, afterRemoval: UInt64, commits: Int)?>(nil)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      guard case .admitted = scheduler.createDeadline(
+        thread: 2, budget: 8 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      else {
+        world.done.signal()
+        return
+      }
+      if case .admitted = scheduler.createDeadline(
+        thread: 3, budget: 2 * millisecond, period: 10 * millisecond,
+        deadline: 10 * millisecond)
+      {
+        // The cluster's 90% admission bound must reject this second 20%.
+        world.done.signal()
+        return
+      }
+      let afterRefusal = world.realtimeUsed(job: 1)
+      guard case .removed = scheduler.remove(2) else {
+        world.done.signal()
+        return
+      }
+      let afterRemoval = world.realtimeUsed(job: 1)
+      result.withLock {
+        $0 = (afterRefusal, afterRemoval, world.realtimeCommitLog.count)
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertEqual(seen?.afterRefusal, 800_000_000)
+    XCTAssertEqual(seen?.afterRemoval, 0)
+    XCTAssertEqual(seen?.commits, 2)
   }
 
   /// A blocked thread is off its processor when `block` returns and gets no
@@ -885,13 +1214,16 @@ final class KernelSchedulerTests: XCTestCase {
         return XCTFail("thermal reaction refused a valid cluster")
       }
       let capped = world.frequencyRequests.last?.hz == low
+      // A synchronous accepted write is exact frequency evidence before the
+      // reaction can resume execution, not on some later unrelated pass.
+      let synchronousBoundary = world.exactFrequencyWrites.contains { $0.cpu == 0 && $0.hz == low }
       let requests = world.frequencyRequests.count
       let invalid = scheduler.applyThermalReaction(
         cluster: 0, policy: ThermalThrottlePolicy(windowNS: 0, backgroundCapPpb: 0))
       let unknown = scheduler.applyThermalReaction(cluster: 1, policy: policy)
       result.withLock {
         $0 = (
-          capped, step.throttle.complete,
+          capped && synchronousBoundary, step.throttle.complete,
           invalid == nil && world.frequencyRequests.count == requests,
           unknown == nil)
       }
@@ -904,6 +1236,65 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(seen.complete)
     XCTAssertTrue(seen.invalidUnchanged)
     XCTAssertTrue(seen.unknownRefused)
+  }
+
+  /// Sections 12.6 and 26.4: placement headroom is not a static platform
+  /// boolean. It appears only after frequency hardware has accepted an
+  /// in-force point inside an unconstrained ceiling, disappears with a
+  /// lowered ceiling or an active class cap, and remains conjunctive with
+  /// the platform's independent thermal evidence.
+  func testThermalPlacementHeadroomRequiresFrequencyEnforcementEvidence() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 1,
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000, energy: 3),
+      ])
+    let result = Mutex<(
+      enforced: Bool, constrained: Bool, recovered: Bool, capped: Bool,
+      platformEvidence: Bool
+    )>((false, false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertEqual(scheduler.processorEnvironment(0)?.thermalHeadroom, false)
+      precondition(scheduler.setThermalHeadroom(0, true))
+      XCTAssertEqual(scheduler.processorEnvironment(0)?.thermalHeadroom, false)
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      let enforced = world.spin {
+        scheduler.processorEnvironment(0)?.thermalHeadroom == true
+      }
+
+      world.thermalCeilingHz = low
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      let constrained = scheduler.processorEnvironment(0)?.thermalHeadroom == false
+
+      world.thermalCeilingHz = .max
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      let recovered = scheduler.processorEnvironment(0)?.thermalHeadroom == true
+
+      let policy = ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0)
+      XCTAssertNotNil(scheduler.applyThermalReaction(cluster: 0, policy: policy))
+      let capped = scheduler.processorEnvironment(0)?.thermalHeadroom == false
+      XCTAssertNotNil(scheduler.applyThermalReaction(cluster: 0, policy: nil))
+
+      precondition(scheduler.setThermalHeadroom(0, false))
+      let platformWithheld = scheduler.processorEnvironment(0)?.thermalHeadroom == false
+      precondition(scheduler.setThermalHeadroom(0, true))
+      let platformRestored = scheduler.processorEnvironment(0)?.thermalHeadroom == true
+      result.withLock {
+        $0 = (enforced, constrained, recovered, capped, platformWithheld && platformRestored)
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.enforced)
+    XCTAssertTrue(seen.constrained)
+    XCTAssertTrue(seen.recovered)
+    XCTAssertTrue(seen.capped)
+    XCTAssertTrue(seen.platformEvidence)
   }
 
   /// Compact cluster identifiers need not appear in numeric processor order:
@@ -926,9 +1317,11 @@ final class KernelSchedulerTests: XCTestCase {
       seen.withLock { $0 = (ids, reactions, unknownRefused) }
       world.done.signal()
     }
+    XCTAssertTrue(world.finish())
     let result = seen.withLock { $0 }
-    XCTAssertTrue(
-      world.finish() && result.ids && result.reactions && result.unknownRefused)
+    XCTAssertTrue(result.ids, "cluster records are addressed by compact identifier, not first-CPU order")
+    XCTAssertTrue(result.reactions, "both shuffled compact clusters accept thermal policy")
+    XCTAssertTrue(result.unknownRefused, "an identifier outside the compact population is refused")
   }
 
   /// Section 12.9: sleepers due together are woken a bounded number to an

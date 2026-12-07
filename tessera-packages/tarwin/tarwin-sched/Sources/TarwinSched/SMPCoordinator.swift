@@ -692,6 +692,45 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     return found ? demand : 0
   }
 
+  /// Maximum frequency demand every active work interval places on one
+  /// cluster at `now`. `forEachActive` is the object owner's serialized
+  /// active-list visit, normally the work-interval object space's serialized
+  /// `forEachActive`; the coordinator does not know that object space and
+  /// must never scan inactive objects. The maximum is exact rather than a
+  /// sum: concurrent
+  /// presentation intervals require the cluster to meet the most demanding
+  /// deadline, while their parallel work is already represented in measured
+  /// utilization. An interval with no resident demanding member in this
+  /// cluster contributes zero, exactly as the single-interval primitive
+  /// defines. An unknown cluster fails closed without invoking the object
+  /// owner's visit.
+  ///
+  /// The cost is proportional to the intervals actually active, their
+  /// membership and the selected cluster's CPUs. Demand is time-dependent:
+  /// estimated remaining work and the remaining window both change between
+  /// frequency passes, so an exact answer cannot be cached as a boot or
+  /// membership summary. It is never proportional to the number of inactive
+  /// interval objects or threads outside those intervals.
+  // Invariant: `forEachActive` is non-escaping and is invoked only after the
+  // cluster is validated. The object owner serializes its active list under
+  // the same scheduler composition lock as the coordinator, so each borrowed
+  // interval passed to the single-interval primitive is a stable object for
+  // the duration of its visit.
+  @_semantics("tarwin.context.any")
+  public borrowing func maximumWorkIntervalFrequencyDemand(
+    cluster: UInt32, at now: UInt64,
+    forEachActive: (_ body: (borrowing WorkInterval) -> Void) -> Void
+  ) -> UInt32? {
+    guard firstCPU(inCluster: cluster) != nil else { return nil }
+    var maximum = UInt32(0)
+    forEachActive { interval in
+      if let demand = workIntervalFrequencyDemand(
+        cluster: cluster, interval: interval, now: now)
+      { maximum = max(maximum, demand) }
+    }
+    return maximum
+  }
+
   /// Maximum platform frequency boost among the scheduling contexts currently
   /// running on CPUs in one cluster. The maximum, rather than a sum, is the
   /// urgency floor: concurrent running threads already appear in measured

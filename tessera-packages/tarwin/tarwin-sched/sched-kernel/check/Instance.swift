@@ -30,6 +30,12 @@ struct CheckMachine: SchedulerMachine {
 @_extern(c, "check_reschedule") func checkReschedule(_ cpu: Int) -> Bool
 @_extern(c, "check_pause") func checkPause()
 @_extern(c, "check_record") func checkRecord(_ thread: UInt64) -> UnsafeMutableRawPointer?
+@_extern(c, "check_reservation_validate") func checkReservationValidate(
+  _ thread: UInt64, _ old: UInt64, _ new: UInt64
+) -> Bool
+@_extern(c, "check_reservation_commit") func checkReservationCommit(
+  _ thread: UInt64, _ old: UInt64, _ new: UInt64
+)
 @_extern(c, "check_fault") func checkFault(_ fault: UInt8)
 
 enum CheckPlatform: KernelSchedulerPlatform {
@@ -55,6 +61,21 @@ enum CheckPlatform: KernelSchedulerPlatform {
     SchedulerThreadPlacement(
       job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: 0, entitled: false)
   }
+
+  // The validation and commit symbols are the external job owner's serialized
+  // transaction in a real kernel. This instance is never linked or run; it
+  // exists so the embedded compiler instantiates the closure-crossing path a
+  // real platform must be able to compile without allocation.
+  static func transactDeadlineReservation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    mutation: () -> KernelDeadlineReservationMutationResult
+  ) -> SchedulerDeadlineMutationOutcome? {
+    guard checkReservationValidate(thread, oldPpb, newPpb) else { return nil }
+    let result = mutation()
+    if result.commit { checkReservationCommit(thread, oldPpb, newPpb) }
+    return result.outcome
+  }
+
   static func fault(_ fault: KernelSchedulerFault) -> Never {
     checkFault(fault.rawValue)
     while true { checkPause() }

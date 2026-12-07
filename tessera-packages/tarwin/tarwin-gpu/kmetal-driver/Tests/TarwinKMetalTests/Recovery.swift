@@ -1,0 +1,546 @@
+import TarwinKMetal
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func recoveryNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+}
+
+private let recoveryCommands: UInt64 = 0xFFFF
+
+/// Recording state the harness closures write and the test reads.
+private final class RecoveryRecord {
+  var signals: [(KMetalTimelinePoint, KMetalExecutionOutcome)] = []
+  var events: [KMetalExecutionEvent] = []
+  var drainPolls: [KMetalRecoveryStage] = []
+  var drainsOpen: Set<KMetalRecoveryStage> = []
+}
+
+/// One recovery harness: a real execution engine, real queues, buffers and
+/// address space, and the coordinator over fixed storage. The engine is the
+/// package's own, so the failure hook in the tests is the real
+/// `drainForReset` and the outcomes are the real exactly-once terminal
+/// ownership rather than a restatement of it.
+private func withRecoveryHarness(
+  _ body: (
+    inout KMetalExecutionEngine, inout KMetalCommandQueueTable, inout KMetalBufferTable,
+    inout KMetalAddressAllocator, inout KMetalRecoveryCoordinator,
+    UnsafeMutableBufferPointer<KMetalCommandSlot>, RecoveryRecord
+  ) -> Void
+) {
+  var submissionSlots = [KMetalExecutionSlot](repeating: KMetalExecutionSlot(), count: 8)
+  var commandStates = [KMetalExecutionCommandSlot](
+    repeating: KMetalExecutionCommandSlot(), count: 32)
+  var operationStates = [KMetalExecutionOperationSlot](
+    repeating: KMetalExecutionOperationSlot(), count: 32)
+  var timelineStates = [KMetalExecutionTimelineState](
+    repeating: KMetalExecutionTimelineState(), count: 16)
+  var queueStates = [KMetalExecutionQueueState](repeating: KMetalExecutionQueueState(), count: 8)
+  var queueSlots = [KMetalCommandQueueSlot](repeating: KMetalCommandQueueSlot(), count: 8)
+  var bufferSlots = [KMetalBufferSlot](repeating: KMetalBufferSlot(), count: 8)
+  var addressSlots = [KMetalAddressSlot](repeating: KMetalAddressSlot(), count: 16)
+  var commandSlots = [KMetalCommandSlot](repeating: KMetalCommandSlot(), count: 32)
+  var recoverySlots = [KMetalRecoveryExecutionSlot](
+    repeating: KMetalRecoveryExecutionSlot(), count: 16)
+  var hashHeads = [Int32](repeating: -1, count: 16)
+  var contextHeads = [Int32](repeating: -1, count: 4)
+  var engineHeads = [Int32](repeating: -1, count: 2)
+  let record = RecoveryRecord()
+
+  submissionSlots.withUnsafeMutableBufferPointer { submissions in
+    commandStates.withUnsafeMutableBufferPointer { commands in
+      operationStates.withUnsafeMutableBufferPointer { operations in
+        timelineStates.withUnsafeMutableBufferPointer { timelines in
+          queueStates.withUnsafeMutableBufferPointer { queueStates in
+            queueSlots.withUnsafeMutableBufferPointer { queueSlots in
+              bufferSlots.withUnsafeMutableBufferPointer { bufferSlots in
+                addressSlots.withUnsafeMutableBufferPointer { addressSlots in
+                  commandSlots.withUnsafeMutableBufferPointer { commandSlots in
+                    recoverySlots.withUnsafeMutableBufferPointer { recoverySlots in
+                      hashHeads.withUnsafeMutableBufferPointer { hashHeads in
+                        contextHeads.withUnsafeMutableBufferPointer { contextHeads in
+                          engineHeads.withUnsafeMutableBufferPointer { engineHeads in
+                            guard
+                              var engine = KMetalExecutionEngine(
+                                facts: KMetalExecutionFacts(
+                                  adapter: 31, engine: 3, epoch: 7,
+                                  supportedCommands: recoveryCommands),
+                                submissions: submissions, commands: commands,
+                                timelineOperations: operations, timelineStates: timelines,
+                                queueStates: queueStates),
+                              var queues = KMetalCommandQueueTable(slots: queueSlots),
+                              var buffers = KMetalBufferTable(slots: bufferSlots),
+                              var space = KMetalAddressAllocator(
+                                base: 0x5000_0000_0000, bytes: 1 << 22, granuleBytes: 0x1000,
+                                slots: addressSlots),
+                              var coordinator = KMetalRecoveryCoordinator(
+                                slots: recoverySlots, hashHeads: hashHeads,
+                                contextHeads: contextHeads, engineHeads: engineHeads)
+                            else { return XCTFail("harness setup refused") }
+                            body(
+                              &engine, &queues, &buffers, &space, &coordinator, commandSlots,
+                              record)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Submit one real one-command execution for `contextIndex` and register it
+/// with the coordinator. Answers the execution ticket or nil. The batch is
+/// deliberately not finished or released in these tests; execution lease
+/// retirement is exercised only through `retireExecution` below.
+private func recoverySubmit(
+  engine: inout KMetalExecutionEngine, queues: inout KMetalCommandQueueTable,
+  buffers: inout KMetalBufferTable, space: inout KMetalAddressAllocator,
+  coordinator: inout KMetalRecoveryCoordinator,
+  commandSlots: UnsafeMutableBufferPointer<KMetalCommandSlot>,
+  contextIndex: Int, serial: UInt64, engineIndex: Int = 0,
+  timeline: UInt64, value: UInt64
+) -> UInt64? {
+  guard
+    let context = KMetalContext(
+      process: UInt64(5 + contextIndex), adapter: 31, id: UInt64(44 + contextIndex),
+      epoch: 7, operations: KMetalOperation.render | KMetalOperation.compute),
+    let queue = queues.create(
+      context: context, engine: 3,
+      operations: KMetalOperation.render | KMetalOperation.compute,
+      priority: .default, realtimeAuthority: false, workInterval: 91),
+    let destination = buffers.create(
+      context: context, space: &space, binding: UInt64(100 + contextIndex * 16 + Int(serial)),
+      bytes: 0x1000, access: KMetalBufferAccess.deviceWrite)
+  else { return nil }
+  let slice = UnsafeMutableBufferPointer(
+    start: commandSlots.baseAddress!.advanced(by: (Int(serial) - 1) * 4), count: 4)
+  guard var batch = KMetalCommandBuffer(context: context, slots: slice),
+    batch.fill(
+      destination, offset: 0, bytes: 8, value: 7, context: context, buffers: buffers) == nil,
+    batch.commit(context: context, buffers: &buffers)
+  else { return nil }
+  var ticket: UInt64?
+  let operations = [KMetalTimelineOperation.signal(KMetalTimelinePoint(
+    timeline: timeline, value: value))]
+  operations.withUnsafeBufferPointer { buffer in
+    ticket = engine.submit(
+      queue: queue, serial: serial, buffer: &batch, timelineOperations: buffer,
+      schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+      admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
+  }
+  guard let ticket else { return nil }
+  guard coordinator.enrollExecution(
+    ticket: ticket, contextIndex: contextIndex, engineIndex: engineIndex)
+  else { return nil }
+  return ticket
+}
+
+/// Drive one coordinator pass with the real engine behind the failure hook
+/// and the test's drain evidence behind the drain hook.
+private func recoveryAdvance(
+  engine: inout KMetalExecutionEngine, queues: inout KMetalCommandQueueTable,
+  coordinator: inout KMetalRecoveryCoordinator, record: RecoveryRecord
+) -> KMetalRecoveryStage? {
+  coordinator.advance(
+    failExecution: { ticket, _, _ in
+      // The family hook's exact verdict: an execution that already holds
+      // terminal ownership — a positive completion of before the recovery
+      // included — is `.terminal`, because `drainForReset` has nothing
+      // left to fail for it.
+      let phase = engine.state(of: ticket)?.phase
+      guard phase == .formed || phase == .waiting || phase == .executing else {
+        return .terminal
+      }
+      return engine.drainForReset(
+        ticket: ticket, queues: &queues,
+        deliverSignal: { point, outcome in record.signals.append((point, outcome)) },
+        publishEvent: { record.events.append($0) }) ? .failed : .pending
+    },
+    drainComplete: { stage in
+      record.drainPolls.append(stage)
+      return !record.drainsOpen.contains(stage)
+    })
+}
+
+private func recoveryReport(
+  scope: KMetalFaultScope, context: UInt64 = 0, queue: UInt64 = 0, serial: UInt64 = 0
+) -> KMetalFaultReport {
+  KMetalFaultReport(
+    scope: scope, adapter: 31, context: context, queue: queue, serial: serial,
+    kind: .hang, addressClass: .none, recoveryPossible: true)!
+}
+
+/// The section 22.10 rule 1 recovery composition: exact scope selection,
+/// the one stage order, exactly-once timeline failure with positive
+/// evidence preserved, escalation that only widens, terminal removal and
+/// indication before rebind.
+final class KMetalRecoveryTests: XCTestCase {
+  func testContextRecoveryFailsExactlyTheTargetContextsWorkInOrder() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        let first = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9),
+        let second = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 1, serial: 2, timeline: 72, value: 5)
+      else { return XCTFail("admission refused") }
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      XCTAssertTrue(coordinator.quarantined(contextIndex: 0, engineIndex: 0))
+      XCTAssertFalse(coordinator.quarantined(contextIndex: 1, engineIndex: 0))
+
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      // Exactly the target context's execution was failed; the other
+      // context's execution was never touched.
+      XCTAssertEqual(record.events.count, 1)
+      XCTAssertEqual(record.events[0].ticket, first)
+      XCTAssertEqual(record.events[0].outcome, .reset)
+      XCTAssertEqual(record.signals.count, 1)
+      XCTAssertEqual(record.signals[0].0, KMetalTimelinePoint(timeline: 71, value: 9))
+      XCTAssertEqual(record.signals[0].1, .reset)
+      // The drains were polled in their one order after the failure stage.
+      XCTAssertEqual(record.drainPolls, [.drainGpu, .drainCpu, .drainScanout])
+      XCTAssertEqual(coordinator.indication, .reset)
+      XCTAssertEqual(coordinator.indicationState(), .indicating)
+
+      XCTAssertTrue(coordinator.reconcileIndications())
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .rebind)
+      XCTAssertFalse(coordinator.finish(freshEpoch: 7),
+        "the failed execution is still registered: its references have not drained")
+      XCTAssertTrue(coordinator.retireExecution(ticket: first))
+      XCTAssertTrue(coordinator.finish(freshEpoch: 7),
+        "a context recovery keeps the device epoch")
+
+      // The surviving context's execution completes positively afterwards,
+      // untouched by the recovery.
+      _ = engine.service(reached: { _ in true }, publish: { _ in })
+      let completed = engine.complete(
+        ticket: second,
+        evidence: KMetalExecutionCommandEvidence(
+          queueSerial: 2, commandIndex: 0, terminal: .finished),
+        queues: &queues,
+        deliverSignal: { point, outcome in record.signals.append((point, outcome)) },
+        publishEvent: { record.events.append($0) })
+      XCTAssertEqual(completed, .finished)
+      XCTAssertEqual(record.events.count, 2)
+      XCTAssertEqual(record.events[1].outcome, .finished)
+      XCTAssertEqual(record.signals.count, 2)
+      XCTAssertEqual(record.signals[1].1, .finished)
+    }
+  }
+
+  func testDrainEvidenceIsPolledMonotonicallyAndNeverRepollsAFinishedStage() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9) != nil
+      else { return XCTFail() }
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: false))
+      record.drainsOpen = [.drainGpu]
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .drainGpu)
+      XCTAssertEqual(record.drainPolls, [.drainGpu])
+      // A still-open drain keeps the stage; scanout is never polled early.
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .drainGpu)
+      XCTAssertEqual(record.drainPolls, [.drainGpu, .drainGpu])
+      record.drainsOpen = []
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      // drainGpu completed once and is never polled again; cpu and scanout
+      // were each polled exactly once, in order.
+      XCTAssertEqual(
+        record.drainPolls, [.drainGpu, .drainGpu, .drainGpu, .drainCpu, .drainScanout])
+      // A non-reconstructible context recovery still tells reset, because a
+      // hardware context replacement is not loss of the device.
+      XCTAssertEqual(coordinator.indication, .reset)
+    }
+  }
+
+  func testEngineRecoveryFailsEveryContextOnThatEngineOnly() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        let first = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9),
+        let second = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 1, serial: 2, engineIndex: 1, timeline: 72, value: 5)
+      else { return XCTFail() }
+      XCTAssertTrue(coordinator.begin(
+        scope: .engine, report: recoveryReport(scope: .engine),
+        engineIndex: 0, reconstructible: false))
+      XCTAssertTrue(coordinator.quarantined(contextIndex: 0, engineIndex: 0))
+      XCTAssertTrue(coordinator.quarantined(contextIndex: 1, engineIndex: 0))
+      XCTAssertFalse(coordinator.quarantined(contextIndex: 0, engineIndex: 1))
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertEqual(record.events.count, 1)
+      XCTAssertEqual(record.events[0].ticket, first)
+      // An engine recovery that cannot reconstruct device state is loss,
+      // not reset.
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+      _ = second
+    }
+  }
+
+  func testEscalationOnlyWidensAndNeverRefails() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        let first = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9),
+        let second = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 1, serial: 2, timeline: 72, value: 5)
+      else { return XCTFail() }
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertEqual(record.events.count, 1)
+
+      // Containment fails: the recovery widens to the device. The already
+      // failed execution is not failed again — exactly-once survives the
+      // scope change — and the drains start over for the wider scope.
+      XCTAssertTrue(coordinator.escalate(to: .device, reconstructible: false))
+      XCTAssertFalse(coordinator.escalate(to: .engine, engineIndex: 0, reconstructible: false),
+        "recovery never narrows")
+      let pollsBeforeEscalation = record.drainPolls.count
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertEqual(record.events.count, 2)
+      XCTAssertEqual(Set(record.events.map(\.ticket)), [first, second])
+      XCTAssertEqual(record.events.filter { $0.ticket == first }.count, 1,
+        "the context-scoped failure was not repeated")
+      XCTAssertEqual(record.drainPolls.count, pollsBeforeEscalation + 3,
+        "the drains ran again exactly once each for the wider scope")
+      XCTAssertEqual(coordinator.indication, .deviceLost,
+        "escalation truthfully widens what clients must be told")
+    }
+  }
+
+  func testRemovalIsTerminalAndNeverRebinds() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9) != nil
+      else { return XCTFail() }
+      coordinator.removeDevice()
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      XCTAssertTrue(coordinator.reconcileIndications())
+      // A removed device never reaches rebind: the composition is lost.
+      XCTAssertNil(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record))
+      XCTAssertTrue(coordinator.isLost)
+      XCTAssertFalse(coordinator.finish(freshEpoch: 8))
+      XCTAssertTrue(coordinator.finishLoss())
+    }
+  }
+
+  func testAdmissionValidationAndRegistrationExactness() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      // The scope may never be narrower than the report's honest floor.
+      XCTAssertFalse(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .engine),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      XCTAssertFalse(coordinator.begin(
+        scope: .engine, report: recoveryReport(scope: .device),
+        engineIndex: 0, reconstructible: true))
+      XCTAssertFalse(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 7, engineIndex: 0, reconstructible: true),
+        "a context outside the head storage is not a recovery target")
+      XCTAssertTrue(coordinator.begin(
+        scope: .engine, report: recoveryReport(scope: .engine),
+        engineIndex: 0, reconstructible: true))
+      XCTAssertFalse(coordinator.begin(
+        scope: .device, report: recoveryReport(scope: .device), reconstructible: true),
+        "a second recovery cannot begin over the first")
+
+      XCTAssertTrue(coordinator.enrollExecution(ticket: 0xABC0, contextIndex: 2, engineIndex: 1))
+      XCTAssertFalse(coordinator.enrollExecution(ticket: 0xABC0, contextIndex: 2, engineIndex: 1),
+        "a duplicate registration is refused rather than chained twice")
+      XCTAssertFalse(coordinator.retireExecution(ticket: 0xFFFF))
+      XCTAssertTrue(coordinator.retireExecution(ticket: 0xABC0))
+      XCTAssertFalse(coordinator.retireExecution(ticket: 0xABC0))
+    }
+  }
+
+  func testPositiveCommandEvidenceIsPreservedThroughResetFailure() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
+      guard
+        let first = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 1, timeline: 71, value: 9)
+      else { return XCTFail() }
+      // Finish the first execution positively through its one command.
+      // The later reset must not rewrite it as failed or re-fail it.
+      _ = engine.service(reached: { _ in true }, publish: { _ in })
+      XCTAssertEqual(
+        engine.complete(
+          ticket: first,
+          evidence: KMetalExecutionCommandEvidence(
+            queueSerial: 1, commandIndex: 0, terminal: .finished),
+          queues: &queues,
+          deliverSignal: { _, _ in }, publishEvent: { _ in }), .finished)
+      guard
+        let second = recoverySubmit(
+          engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+          coordinator: &coordinator, commandSlots: commandSlots,
+          contextIndex: 0, serial: 2, timeline: 71, value: 10)
+      else { return XCTFail("second serial admission refused") }
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      XCTAssertEqual(
+        recoveryAdvance(
+          engine: &engine, queues: &queues, coordinator: &coordinator, record: record),
+        .indicate)
+      // The first execution reached terminal ownership before the recovery
+      // began, so drainForReset refuses it: exactly the unfinished second
+      // execution is failed.
+      let resets = record.events.filter { $0.outcome == .reset || $0.outcome == .faulted }
+      XCTAssertEqual(resets.count, 1)
+      XCTAssertEqual(resets[0].ticket, second)
+      XCTAssertEqual(record.signals.count, 1)
+      XCTAssertEqual(record.signals[0].0, KMetalTimelinePoint(timeline: 71, value: 10))
+      XCTAssertEqual(record.signals[0].1, .reset,
+        "a reset never signals success for work that did not finish")
+    }
+  }
+}
+
+/// Recovery lifecycle cost: the composition is on no hot path, but its
+/// fixed storage must keep registration, failure and retirement costs
+/// independent of retired-history depth, or a long-lived driver would slow
+/// under sustained reset rates.
+final class KMetalRecoveryScaleBenchmarkTests: XCTestCase {
+  func testRecoveryLifecycleCostDoesNotGrowWithGenerations() {
+    var slots = [KMetalRecoveryExecutionSlot](repeating: KMetalRecoveryExecutionSlot(), count: 64)
+    var hashHeads = [Int32](repeating: -1, count: 64)
+    var contextHeads = [Int32](repeating: -1, count: 8)
+    var engineHeads = [Int32](repeating: -1, count: 2)
+    slots.withUnsafeMutableBufferPointer { slots in
+      hashHeads.withUnsafeMutableBufferPointer { hashHeads in
+        contextHeads.withUnsafeMutableBufferPointer { contextHeads in
+          engineHeads.withUnsafeMutableBufferPointer { engineHeads in
+            guard
+              var coordinator = KMetalRecoveryCoordinator(
+                slots: slots, hashHeads: hashHeads,
+                contextHeads: contextHeads, engineHeads: engineHeads)
+            else { return XCTFail() }
+            var times: [UInt64] = []
+            let iterations = 4_000, batch = 400
+            var failures = 0
+            var start = recoveryNanoseconds()
+            for iteration in 0..<iterations {
+              // One full device-recovery generation over eight live
+              // executions: enroll, fail through the chains, drain,
+              // indicate, retire and finish.
+              var tickets: [UInt64] = []
+              for index in 0..<8 {
+                let ticket = UInt64(iteration &+ 1) &* 16 &+ UInt64(index)
+                guard coordinator.enrollExecution(
+                  ticket: ticket, contextIndex: index % 8, engineIndex: index % 2)
+                else { XCTFail("enroll"); return }
+                tickets.append(ticket)
+              }
+              let report = KMetalFaultReport(
+                scope: .device, adapter: 31, kind: .hang, addressClass: .none,
+                recoveryPossible: true)!
+              guard coordinator.begin(
+                scope: .device, report: report, reconstructible: true)
+              else { XCTFail("begin"); return }
+              failures = 0
+              var guard_ = 0
+              while true {
+                guard_ += 1
+                if guard_ > 100 { XCTFail("recovery did not converge"); return }
+                let stage = coordinator.advance(
+                  failExecution: { _, _, _ in failures &+= 1; return .failed },
+                  drainComplete: { _ in true })
+                if stage == .indicate {
+                  guard coordinator.reconcileIndications() else { XCTFail(); return }
+                }
+                if stage == .rebind || stage == nil { break }
+              }
+              XCTAssertEqual(failures, 8)
+              for ticket in tickets {
+                guard coordinator.retireExecution(ticket: ticket) else { XCTFail(); return }
+              }
+              guard coordinator.finish(freshEpoch: UInt64(iteration &+ 8))
+              else { XCTFail("finish"); return }
+              if (iteration + 1) % batch == 0 {
+                let end = recoveryNanoseconds()
+                times.append(end - start)
+                start = end
+              }
+            }
+            let half = times.count / 2
+            guard let first = times[1..<half].min(), let second = times[half...].min() else {
+              return XCTFail()
+            }
+            print(
+              "kmetal recovery lifecycle: \(Double(second) / Double(batch)) ns; batches \(times)")
+            XCTAssertLessThanOrEqual(
+              second, first * 3, "recovery lifecycle grew from \(first) to \(second) ns")
+          }
+        }
+      }
+    }
+  }
+}

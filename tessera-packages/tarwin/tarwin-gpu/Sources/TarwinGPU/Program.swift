@@ -229,6 +229,31 @@ public struct GpuProgramRegistry: ~Copyable {
     return proofAt(index)
   }
 
+  /// Resolve a live program for shader inspection rather than execution
+  /// (Tarwin.md section 22.10 rule 4). The program must belong to the exact
+  /// context and device epoch in `context`; `GpuInspection.debugAdmits` then
+  /// requires both debug information in the verified binary and current owner
+  /// or inspect-tool authority. This proof does not authorize execution and
+  /// does not expose the program's bytes or any other GPU memory. It is the
+  /// resolution a driver debugging composition repeats for every debug
+  /// operation, including for an external tool that cannot use the execution
+  /// proof path because that path requires the owning client. Inspection does
+  /// not require the program's render or compute entitlement: those classes
+  /// authorize execution, while ownership or the inspect right authorizes
+  /// debugging of a program that already exists.
+  public func inspectionProof(
+    for ticket: UInt64, context: GpuContextProof, inspector: GpuInspector
+  ) -> GpuProgramProof? {
+    guard let index = unpack(ticket) else { return nil }
+    let slot = slots[index]
+    guard slot.process == context.process, slot.context == context.context,
+      slot.device == context.device, slot.slotEpoch == context.slotEpoch,
+      let proof = proofAt(index),
+      GpuInspection.debugAdmits(program: proof, inspector: inspector)
+    else { return nil }
+    return proof
+  }
+
   /// Remove a program after every execution reference and translation of its
   /// binary drained.
   public mutating func remove(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {

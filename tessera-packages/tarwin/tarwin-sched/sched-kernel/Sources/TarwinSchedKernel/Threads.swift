@@ -13,6 +13,47 @@ import TarwinTime
 // while the run queues hold the thread, and it is read and written under the
 // scheduler lock, which every operation here holds from `enter` to `leave`.
 extension KernelScheduler {
+  /// Whether a deadline mutation outcome means scheduler state committed.
+  /// The platform commits the matching job reservation only for these cases.
+  @_semantics("tarwin.context.any")
+  func deadlineMutationCommitted(_ outcome: SchedulerDeadlineMutationOutcome) -> Bool {
+    switch outcome {
+    case .admitted, .reclassified, .removed: return true
+    case .rejected: return false
+    }
+  }
+
+  /// Run `mutation` inside the platform's exact job-reservation transaction.
+  /// `refusal` is the scheduler outcome when the job side refuses before the
+  /// mutation; the mutation and commit ordering themselves belong to the
+  /// platform hook documented on `KernelSchedulerPlatform`.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func transactDeadlineMutation(
+    thread: UInt64, oldPpb: UInt64, newPpb: UInt64,
+    refusal: SchedulerDeadlineRejection,
+    mutation: () -> SchedulerDeadlineMutationOutcome
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard let outcome = Platform.transactDeadlineReservation(
+      thread: thread, oldPpb: oldPpb, newPpb: newPpb,
+      mutation: {
+        let outcome = mutation()
+        return KernelDeadlineReservationMutationResult(
+          outcome: outcome, commit: deadlineMutationCommitted(outcome))
+      })
+    else { return .rejected(refusal) }
+    return outcome
+  }
+
+  /// The reservation currently charged in the resident run queue, zero for
+  /// a live non-deadline thread and nil when the thread is not there.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func realtimeReservationPpb(thread: UInt64, resident: Int) -> UInt64? {
+    guard resident >= 0, resident < cpuCount else { return nil }
+    return unsafe heart(resident).pointee.realtimeReservationPpb(of: thread)
+  }
+
   /// Put a new thread in the caller's processor's run queue, asleep. The
   /// owner prepares its first register frame and then calls `wake`. False
   /// when the thread has no record or the run queue refuses it.
@@ -49,10 +90,16 @@ extension KernelScheduler {
       return .rejected(.unknownThread)
     }
     let facts = Platform.placement(of: thread)
-    let outcome = unsafe coordinator.pointee.createDeadline(
-      thread: thread, cpu: cpu, budget: budget, period: period, deadline: deadline,
-      priority: priority, slice: slice, jobUsedPpb: facts.jobUsedPpb,
-      jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    let request = reservationPpb(budget, period, deadline)
+    guard request != 0 else { return .rejected(.invalidRequest) }
+    let outcome = transactDeadlineMutation(
+      thread: thread, oldPpb: 0, newPpb: request, refusal: .admissionRejected
+    ) {
+      unsafe coordinator.pointee.createDeadline(
+        thread: thread, cpu: cpu, budget: budget, period: period, deadline: deadline,
+        priority: priority, slice: slice, jobUsedPpb: facts.jobUsedPpb,
+        jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    }
     if case .admitted(let at) = outcome {
       unsafe record.pointee = KernelSchedulerThread()
       unsafe record.pointee.resident = at
@@ -312,8 +359,23 @@ extension KernelScheduler {
       return .rejected(.unknownThread)
     }
     let resident = unsafe record.pointee.resident
-    let outcome = unsafe coordinator.pointee.removeThread(
-      thread, resident: resident, now: monotonic(), ledger: &ledger.pointee)
+    guard let reservation = realtimeReservationPpb(thread: thread, resident: resident) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let now = monotonic()
+    let outcome: SchedulerDeadlineMutationOutcome
+    if reservation == 0 {
+      outcome = unsafe coordinator.pointee.removeThread(
+        thread, resident: resident, now: now, ledger: &ledger.pointee)
+    } else {
+      outcome = transactDeadlineMutation(
+        thread: thread, oldPpb: reservation, newPpb: 0, refusal: .ledgerRejected
+      ) {
+        unsafe coordinator.pointee.removeThread(
+          thread, resident: resident, now: now, ledger: &ledger.pointee)
+      }
+    }
     guard case .removed(let from, _) = outcome else {
       leave(mask)
       return outcome
@@ -380,10 +442,26 @@ extension KernelScheduler {
       leave(mask)
       return .rejected(.unknownThread)
     }
+    let resident = unsafe record.pointee.resident
+    guard let reservation = realtimeReservationPpb(thread: thread, resident: resident) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
     let now = monotonic()
-    let outcome = unsafe coordinator.pointee.reclassify(
-      thread: thread, resident: record.pointee.resident, qos: qos, now: now,
-      ledger: &ledger.pointee)
+    let outcome: SchedulerDeadlineMutationOutcome
+    if reservation == 0 {
+      outcome = unsafe coordinator.pointee.reclassify(
+        thread: thread, resident: resident, qos: qos, now: now,
+        ledger: &ledger.pointee)
+    } else {
+      outcome = transactDeadlineMutation(
+        thread: thread, oldPpb: reservation, newPpb: 0, refusal: .ledgerRejected
+      ) {
+        unsafe coordinator.pointee.reclassify(
+          thread: thread, resident: resident, qos: qos, now: now,
+          ledger: &ledger.pointee)
+      }
+    }
     if case .reclassified(let at) = outcome {
       settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
@@ -432,12 +510,26 @@ extension KernelScheduler {
       leave(mask)
       return .rejected(.unknownThread)
     }
+    let resident = unsafe record.pointee.resident
+    guard let old = realtimeReservationPpb(thread: thread, resident: resident) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let request = reservationPpb(budget, period, deadline)
+    guard request != 0 else {
+      leave(mask)
+      return .rejected(.invalidRequest)
+    }
     let facts = Platform.placement(of: thread)
     let now = monotonic()
-    let outcome = unsafe coordinator.pointee.reclassifyDeadline(
-      thread: thread, resident: record.pointee.resident, budget: budget, period: period,
-      deadline: deadline, now: now, jobUsedPpb: facts.jobUsedPpb,
-      jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    let outcome = transactDeadlineMutation(
+      thread: thread, oldPpb: old, newPpb: request, refusal: .admissionRejected
+    ) {
+      unsafe coordinator.pointee.reclassifyDeadline(
+        thread: thread, resident: resident, budget: budget, period: period,
+        deadline: deadline, now: now, jobUsedPpb: facts.jobUsedPpb,
+        jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
+    }
     if case .reclassified(let at) = outcome {
       settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
@@ -488,17 +580,45 @@ extension KernelScheduler {
     return true
   }
 
-  /// Record whether a processor has thermal headroom, which energy-aware
-  /// placement requires of a performance core (section 12.6).
+  /// The processor's current placement environment. The thermal-headroom
+  /// bit is derived state: positive only when the platform's independent
+  /// thermal evidence and the cluster's frequency-enforcement evidence both
+  /// hold at the latest publication boundary.
+  // Invariant: The storage and indices are as this file's header states,
+  // read under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func processorEnvironment(_ cpu: Int) -> SchedulerCPUEnvironment? {
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    let mask = enter()
+    defer { leave(mask) }
+    return unsafe environments[cpu]
+  }
+
+  /// Record the platform's independent thermal evidence for a processor;
+  /// a processor is nominally unconstrained until the platform says
+  /// otherwise here. The placement environment is republished as the
+  /// conjunction of that
+  /// evidence and the cluster's exact frequency-enforcement evidence; this
+  /// call cannot manufacture headroom while a frequency request is pending,
+  /// a ceiling constrains the operating range or a class runtime cap is
+  /// active (sections 12.6 and 26.4).
   // Invariant: The storage, the processor indices and the thread's record
   // are as this file's header states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
   public func setThermalHeadroom(_ cpu: Int, _ headroom: Bool) -> Bool {
     guard cpu >= 0, cpu < cpuCount else { return false }
     let mask = enter()
-    let old = unsafe environments[cpu]
-    unsafe environments[cpu] = SchedulerCPUEnvironment(
-      online: old.online, thermalHeadroom: headroom, runningSiblingJob: old.runningSiblingJob)
+    unsafe processor(cpu).pointee.platformThermalHeadroom = headroom
+    let cluster = unsafe clusterRecord(of: cpu)
+    let id = unsafe cluster.pointee.id
+    let now = monotonic()
+    if let domain = Platform.frequencyDomain(cluster: id) {
+      unsafe publishThermalHeadroom(
+        cluster, points: domain.points, now: now,
+        ceiling: Platform.thermalCeilingHz(cluster: id))
+    } else {
+      unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
+    }
     leave(mask)
     return true
   }

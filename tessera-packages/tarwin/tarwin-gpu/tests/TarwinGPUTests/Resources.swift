@@ -327,4 +327,42 @@ final class GpuResourceTests: XCTestCase {
       }
     }
   }
+
+  func testRemovalDoesNotPollDrainEvidenceForInvalidOrStaleTickets() {
+    let render = kmetalBit(0)
+    accounting(entitlements: render, executableEntitlements: render) {
+      client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail("process handle rejected")
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      var allocation = GpuAllocation(id: 75, bytes: 4096, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader,
+          nonGpu: 0, tree: tree, retire: retire))
+      contextStorage(1) { contextSlots in
+        resourceStorage(1) { resourceSlots in
+          guard let context = makeContext(
+            client: client, tree: tree, slots: contextSlots,
+            operations: GpuOperationClass.render),
+            var resources = GpuResourceRegistry(slots: resourceSlots),
+            let object = resources.createBuffer(
+              context: context, allocation: allocation, offset: 0, bytes: 4096,
+              usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
+              client: client, tree: tree)
+          else { return XCTFail("valid resource rejected") }
+          var calls = 0
+          let probe = {
+            calls += 1
+            return true
+          }
+          let malformed = resources.remove(0, referencesDrained: probe)
+          let stale = resources.remove(object.resource &+ (1 << 12), referencesDrained: probe)
+          XCTAssertEqual([calls, malformed ? 1 : 0, stale ? 1 : 0], [0, 0, 0])
+        }
+      }
+    }
+  }
 }

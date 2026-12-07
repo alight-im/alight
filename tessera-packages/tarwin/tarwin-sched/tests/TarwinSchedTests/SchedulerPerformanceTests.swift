@@ -451,6 +451,21 @@ final class SchedulerPerformanceTests: XCTestCase {
               cluster: 1, interval: interval, now: 150) ?? 0
           }
         }
+        // Eight in-progress intervals of this shape cost eight exact
+        // evaluations, never one scan of inactive objects or unrelated
+        // clusters. Repeating one interval is the fixed-memory benchmark
+        // representation of that active-list width: noncopyable interval
+        // objects cannot be heap-arrayed merely to make measurement look
+        // different while performing the same resident-member work.
+        measureOperations {
+          for _ in 0..<16 {
+            observed = coordinator.maximumWorkIntervalFrequencyDemand(
+              cluster: 1, at: 150
+            ) { visit in
+              for _ in 0..<8 { visit(interval) }
+            } ?? 0
+          }
+        }
       }
       XCTAssertEqual(observed, 1_000_000_000)
     }

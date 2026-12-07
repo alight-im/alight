@@ -27,8 +27,8 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   drain-gated retirement (section 22.7), explicit video session admission
   (sections 22.6 and 22.11), accelerator firmware batching with exact
   ownership isolation and power draining (section 22.11), performance
-  counters as device resources, ordered logging control and frame capture
-  (section 22.10).
+  counters as device resources, ordered logging control, frame capture
+  and program-scoped shader debugging (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -41,6 +41,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
 - `tarwin-sharing/` (`TarwinKMetalSharing`): explicit-rights export/import
   composition between Tarwin's GPU sharing registry and KMetal buffer and
   texture tables, including atomic family translation/admission publication.
+- `tarwin-debug/` (`TarwinKMetalDebugging`): kernel-authoritative shader-debug
+  composition between Tarwin program/context inspection proofs and the KMetal
+  shader-debug table.
 
 No KMetal family in `kios/KMetal` uses these modules yet: KMetal has no
 `tessera.tvgpu` family, so nothing here has run beneath KMetal's
@@ -61,6 +64,38 @@ or interrupts. The conformance guest (`tarwin/conformance/guest`, case
 nice -n 10 swift test -j 2 --filter TarwinKMetalTests
 sh check-embedded.sh
 ```
+
+## Driver contexts and adapter epochs
+
+`KMetalAdapterEpoch` is the driver-side owner of one adapter's current
+device epoch. Its `KMetalAdapterEpochFacts` freeze the exact supported
+operation set and family-private capability bits for that epoch: a missing
+feature is reported, never emulated with weaker isolation, coherence,
+precision or memory lifetime. Ending the epoch admits no new work. Every
+enrolled open context is owed exactly one reset or device-loss indication;
+escalating reset to loss is a new indication generation, so a client told
+the narrower truth is told the wider truth exactly once more. Rebind is
+refused until the pending count reaches zero, then installs a strictly newer
+epoch and a new enrollment generation without scanning the contexts of the
+old one. Removal never rebinds.
+
+`KMetalContextTable` is the fixed-slot driver-side context registry beneath
+that epoch owner (Tarwin.md sections 22.5 and 22.6). Creation composes one
+authenticated process, the live adapter epoch, required family features and
+the operation classes admitted by the kernel's current executable/job
+entitlement intersection. Because this target is family-independent it does
+not know Tarwin's process or job types: `entitledOperations` is the driver
+service's fresh kernel proof for the exact process at the instant of the
+call, never a client mask or a creation-time cache. Every resolution repeats
+the epoch, process, operation and entitlement composition and returns a
+`KMetalContext` narrowed to the operations still entitled, so tightening a
+job ceiling cannot authorize more object creation through a copied proof.
+`beginUse`/`endUse` count exact object, translation, execution and scanout
+uses. Closing ends admission immediately while the slot remains drain-gated
+behind those uses and positive caller evidence. Create, resolve, indication,
+close and use counting are direct-index generation operations whose cost is
+independent of unrelated contexts. Tests: `KMetalContextTableTests`; scale
+evidence: `KMetalContextTableScaleBenchmarkTests`.
 
 ## Command buffers
 
@@ -190,6 +225,21 @@ format and compression support, and the device/host execution choice remain
 the family backend's execution concern. Texture-aware commit revalidates the
 frozen facts and holds the texture until exactly that batch finishes, so a
 closed texture's memory cannot leave while the device may still name it.
+`invokeAccelerator` is the explicit non-thread-grid accelerator invocation
+command for GPUs, NPUs and other tensor accelerators (Tarwin.md sections
+22.5, 22.6, 22.7, 22.8 and 22.11 rule 2). It uses the same verified compute
+pipeline admission as a dispatch while encoding validates a family-private
+invocation-descriptor range as device-read memory, direct inputs as
+device-read memory, direct outputs as device-write memory and optional
+scratch as device-read/write memory of the same live context and epoch. It
+rejects writable overlap under one binding: outputs are pairwise disjoint,
+outputs overlap no input or descriptor, and scratch overlaps none of them.
+The descriptor bytes, tensor shapes, operator semantics, indirect descriptor
+arrays and hardware limits remain family validation of the private command
+copy; the generic command freezes program, object, direction, writable
+disjointness, context and epoch evidence. Commit counts every direct tensor
+range and the pipeline, so closing any object in flight drains behind exact
+completion and closing one before submission refuses the batch whole.
 `KMetalCommandBufferTests` runs the recorded blit commands through a memory
 executor keyed by GPU address and checks the bytes, the refusals and the
 drain, plus flat encode/commit/finish cost over thousands of retired
@@ -205,13 +255,16 @@ boundaries, object lifetime drain and capture evidence.
 `KMetalMipmapGenerationTests` checks frozen texture evidence, usage and
 multisample refusals, the one-level no-op, drain-gated lifetime, exact
 capture evidence and flat lifecycle cost over thousands of retired batches.
-`KMetalComputeDispatchTests` checks exact direct and indirect
+`KMetalAcceleratorInvocationTests` checks exact frozen invocation evidence,
+memory-direction and overlap refusals, drain-gated tensor and pipeline
+lifetime, whole-batch refusal after pre-commit close and flat lifecycle cost
+over thousands of retired batches. `KMetalComputeDispatchTests` checks exact direct and indirect
 dispatch geometry, frozen pipeline evidence, GPU-address resolution,
 pipeline-aware lifetime drain of both pipeline and indirect arguments
 memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
 holds indirect-draw encode, commit and finish cost flat over thousands of
 retired batches. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalAcceleratorInvocation|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
 ## Memory pressure
 
@@ -270,6 +323,46 @@ releases the whole session and its storage. `KMetalCaptureTests` checks
 exact command and payload recording, every refusal, the one-at-a-time rule,
 saturation honesty and epoch-end behaviour. Run
 `nice -n 10 swift test -j 2 --filter KMetalCapture`.
+
+## Shader debugging
+
+`KMetalShaderDebugTable` is the program-scoped shader-debug boundary of
+Tarwin.md section 22.10 rule 4. A session opens only for a live verified
+program whose binary was built with debug information, in a live context of
+the adapter, and only when the driver supplies current inspection authority
+for the authenticated process or tool. That authority is rechecked on every
+state read and breakpoint operation, so a copied session ticket is identity
+rather than continuing authority after a grant or job ceiling tightens. At
+most one session attaches to a program generation.
+
+The surface deliberately has no GPU-memory read or write operation: debug
+state is an ordinal family interface and a breakpoint is an aligned
+instruction offset inside the frozen verified program bytes, never an
+address, buffer range or arbitrary byte extent. Opening holds one program
+use, so closing the client program reference cannot reuse bytes the device
+still debugs. Breakpoint capacity is the trusted hardware capacity of that
+one program; duplicate, misaligned, out-of-program or excess breakpoints
+are refused before the device is touched, and a failed removal remains
+recorded rather than being rewritten as removal. A fixed program-to-session map makes
+the at-most-one-session rule a direct lookup without restricting scarce
+hardware sessions to low-numbered program slots. Closing or a context epoch
+end detaches the device before the program use ends. If detach evidence is
+not positive, the generation stays occupied but inactive: it accepts no
+operation and is never reused with uncertain breakpoints, watchpoints or
+halted execution state.
+
+The kernel-authoritative composition lives in the separate `tarwin-debug`
+package: `KMetalKernelShaderDebugging` compares the kernel context and
+program proofs with the frozen driver resolution: digest, byte count,
+operation class, engine and debug-information bit. It then uses the kernel program registry's live inspection-proof resolution
+and evaluates `GpuInspection.debugAdmits` again before every open, state
+read and breakpoint mutation. Revoked inspection authority therefore cannot reuse an
+open session, while close and epoch-end teardown remain authority-free so a
+revoked debugger cannot strand device debug state. Tests:
+`KMetalShaderDebugTests` and `TarwinKMetalDebuggingTests`; scale evidence:
+`KMetalShaderDebugScaleBenchmarkTests` and
+`TarwinKMetalDebuggingScaleBenchmarkTests` (run the latter with
+`--filter TarwinKMetalDebugging` in `tarwin-debug/`).
 
 ## Verified programs
 
@@ -493,18 +586,25 @@ rule 3). Recording moves nothing: a frame presented while operations ordered
 before it have not executed is submitted to the queue exactly as a published
 one is — timeline point reserved, source retained — but the device never
 sees it; its serial is zero until publication because completion evidence
-can never match first. `service(textures:reached:signal:)` runs the ordering machine:
+can never match first. `service(now:textures:reached:signal:)` runs the ordering machine:
 the driver answers each wait from its own resolution of the timeline (a
 coherent fence word or another event of the driver, never client bytes),
 each signal whose turn has come is delivered exactly once in submission
 order, and a frame whose preceding operations have all passed is published
 then, reported as `deferredPublication` with the serial completion evidence
-now matches. An operation ordered after the frame in flight executes only
-once that frame's GPU completion or failure is known, because completion is
-what work ordered before it proving itself is; compositor ownership is past
-completion. A full ring at deferred publication is definite non-submission
-(section 22.8 rule 7) and is retried at the next service, while a transport
-fault fails the frame's point exactly as a synchronous fault does. The
+now matches. Publication uses the service call's current monotonic time, not
+the stale instant at which the client first queued the frame. If that time
+has reached the frame's deadline, the device never sees the frame: its
+timeline point fails, its never-submitted source is released, the queue
+reports `deadlineMissed`, and the ordered timeline operations remain
+ordered rather than being dropped or reordered (section 22.9 rule 4). An
+operation ordered after the frame in flight executes only once that frame's
+GPU completion or failure is known, because completion is what work ordered
+before it proving itself is; compositor ownership is past completion. A full
+ring at deferred publication is definite non-submission (section 22.8 rule 7)
+and is retried at the next service until the deadline rule fails the frame,
+while a transport fault fails the frame's point exactly as a synchronous
+fault does. The
 operation storage is fixed at sixteen slots per queue, bounded exactly like
 the ring geometry, and a full store refuses recording with nothing ordered.
 Queue loss discards the operations with the queue and fails the waiting

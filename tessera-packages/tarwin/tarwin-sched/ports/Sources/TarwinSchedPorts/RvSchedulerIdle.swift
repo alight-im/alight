@@ -11,11 +11,19 @@ import TarwinSched
 public struct RvSchedulerIdleState: Equatable, Sendable {
   public let scheduler: IdleState
   public let suspendType: RvHartSuspendType
+  /// Whether platform evidence says the hart's own timer stops in this
+  /// state. An exact external wake-timer replacement is machine-composition
+  /// evidence outside this port; without it a programmed scheduler wake
+  /// makes the state unsafe.
+  public let localTimerStops: Bool
 
   @_semantics("tarwin.context.any")
-  public init(scheduler: IdleState, suspendType: RvHartSuspendType) {
+  public init(
+    scheduler: IdleState, suspendType: RvHartSuspendType, localTimerStops: Bool
+  ) {
     self.scheduler = scheduler
     self.suspendType = suspendType
+    self.localTimerStops = localTimerStops
   }
 }
 
@@ -72,6 +80,43 @@ public struct RvSchedulerIdleTable {
     guard index >= 0, index < (unsafe entries.count) else { return nil }
     return unsafe entries[index].suspendType
   }
+
+  /// Whether the selected row's local timer stops. Nil only for an index
+  /// outside the validated table.
+  // Invariant: as `suspendType(at:)`.
+  @_semantics("tarwin.context.any")
+  public func localTimerStops(at index: Int) -> Bool? {
+    guard index >= 0, index < (unsafe entries.count) else { return nil }
+    return unsafe entries[index].localTimerStops
+  }
+
+  /// Resolve a governor choice before any firmware or architectural wait is
+  /// entered. A programmed wake dominates a row whose local timer stops:
+  /// entering it could erase the deadline that made the deep-state
+  /// prediction safe. With no programmed wake the state remains valid
+  /// because work wakes are interrupts.
+  // Invariant: as `suspendType(at:)`; no storage is written.
+  @_semantics("tarwin.context.any")
+  public func entryResolution(
+    at index: Int?, programmedWake: UInt64?
+  ) -> RvSchedulerIdleEntryResolution {
+    guard let index, let type = suspendType(at: index),
+      let stopsTimer = localTimerStops(at: index)
+    else { return .architecturalWait }
+    if programmedWake != nil, stopsTimer { return .timerUnsafeFallback }
+    return .enter(type)
+  }
+}
+
+/// The timer-safe entry decision of one rv64 idle row.
+public enum RvSchedulerIdleEntryResolution: Equatable, Sendable {
+  /// No valid governed row was selected; use the architectural wait.
+  case architecturalWait
+  /// Enter this exact firmware suspend type.
+  case enter(RvHartSuspendType)
+  /// The row is valid but unsafe with a programmed wake; use the
+  /// architectural wait instead.
+  case timerUnsafeFallback
 }
 
 /// What one rv64 idle entry did. As on the other architectures, a fallback
@@ -80,6 +125,9 @@ public struct RvSchedulerIdleTable {
 public enum RvSchedulerIdleOutcome: Equatable, Sendable {
   case architecturalWait
   case firmwareWoke(state: Int, contextLost: Bool)
+  /// The selected state could stop the hart timer while the scheduler had
+  /// a programmed wake, so the architectural wait was used instead.
+  case timerUnsafeFallback(state: Int)
   case firmwareRefusedFallback
   case firmwareFailureFallback(RvHartSuspendError)
   case malformedFallback
@@ -105,22 +153,28 @@ public struct RvSchedulerIdleLane {
   /// correct because the scheduler's work wake is an enabled interrupt.
   @_semantics("tarwin.context.any")
   public func enter(plan: IdleGovernorPlan) -> RvSchedulerIdleOutcome {
-    guard let selected = plan.state, let type = table.suspendType(at: selected) else {
+    let selected = plan.state
+    switch table.entryResolution(at: selected, programmedWake: plan.wakeAt) {
+    case .architecturalWait:
       rv64WaitForInterrupt()
       return .architecturalWait
-    }
-    switch enterRvFirmwareIdle(type, context: context) {
-    case .woke(let contextLost):
-      return .firmwareWoke(state: selected, contextLost: contextLost)
-    case .refused:
+    case .timerUnsafeFallback:
       rv64WaitForInterrupt()
-      return .firmwareRefusedFallback
-    case .failure(let error):
-      rv64WaitForInterrupt()
-      return .firmwareFailureFallback(error)
-    case .malformed:
-      rv64WaitForInterrupt()
-      return .malformedFallback
+      return .timerUnsafeFallback(state: selected ?? -1)
+    case .enter(let type):
+      switch enterRvFirmwareIdle(type, context: context) {
+      case .woke(let contextLost):
+        return .firmwareWoke(state: selected ?? -1, contextLost: contextLost)
+      case .refused:
+        rv64WaitForInterrupt()
+        return .firmwareRefusedFallback
+      case .failure(let error):
+        rv64WaitForInterrupt()
+        return .firmwareFailureFallback(error)
+      case .malformed:
+        rv64WaitForInterrupt()
+        return .malformedFallback
+      }
     }
   }
 }

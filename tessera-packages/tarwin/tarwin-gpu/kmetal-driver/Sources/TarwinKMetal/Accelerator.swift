@@ -604,13 +604,16 @@ public struct KMetalAcceleratorScheduler: ~Copyable {
   /// Retire a fully drained batch after every non-execution reference the
   /// driver attached to it has drained. The callback guards family command
   /// storage, firmware bookkeeping, capture references and translations; this
-  /// scheduler owns execution ordering, not those lifetimes.
+  /// scheduler owns execution ordering, not those lifetimes. The callback is
+  /// polled only after the ticket resolves to a live drained batch with no
+  /// outstanding execution lanes, never for malformed, stale or active work.
   public mutating func retire(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let unpacked = unpack(ticket) else { return false }
+    guard let unpacked = unpack(ticket) else { return false }
     let index = unpacked.index
     guard batches[index].live, batches[index].generation == unpacked.generation,
       batches[index].phase == kmetalAcceleratorDrained,
-      batches[index].outstanding == 0
+      batches[index].outstanding == 0,
+      referencesDrained()
     else { return false }
     clearLanes(in: index, releaseQueueReferences: true)
     retireBatch(index)

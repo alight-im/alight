@@ -39,7 +39,7 @@ enum CoverageConversionIntegrity {
         """#)
 
         DocMarkdown(#"""
-        Evidence-class index: `tarwin/coverage/evidence-classes` is additive navigation rather than conversion. It quotes the terminal classification sentences of supplement bullets verbatim, each followed by its source supplement range in visible navigation metadata and carrying `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines` for the exact source bullet. They are grouped under a stable acceptance-boundary navigation lattice whose headings are navigation labels rather than reclassifications; the verbatim sentence governs the gates it names. The index carries no evidence of its own, indexes no requirement-table, paragraph or closing-section classification statements and defers to the canonical pages wherever the two could differ. Its sentence count is an audit fact counting one instance per source supplement, including repeated boilerplate, and is maintained in the same request as any supplement change.
+        Evidence-class index: `tarwin/coverage/evidence-classes` is additive navigation rather than conversion. It quotes the terminal classification sentences of supplement bullets verbatim, each followed by its source supplement range as a visible documentation-link navigation marker and carrying `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines` for the exact source bullet. They are grouped under a stable acceptance-boundary navigation lattice whose headings are navigation labels rather than reclassifications; the verbatim sentence governs the gates it names. The index carries no evidence of its own, indexes no requirement-table, paragraph or closing-section classification statements and defers to the canonical pages wherever the two could differ. Its sentence count is an audit fact counting one instance per source supplement, including repeated boilerplate, and is maintained in the same request as any supplement change.
         """#)
 
         DocMarkdown("Exactness invariants").docHeading(1).tocID("exactness-invariants")
@@ -513,7 +513,7 @@ enum CoverageConversionIntegrity {
         """#).docListItem()
 
         DocMarkdown(#"""
-        Check every evidence-class index entry verbatim against the supplement range named after it, count one entry per source-supplement instance including repeated boilerplate, and keep the prose count equal to the number of indexed entries.
+        Check every evidence-class index entry verbatim against the supplement range named after it, count one entry per source-supplement instance including repeated boilerplate, keep the prose count equal to the number of indexed entries and verify that every additive range link resolves to the sequence-supplement page for the same provenance attributes.
         """#).docListItem()
 
         DocMarkdown(#"""
@@ -521,7 +521,7 @@ enum CoverageConversionIntegrity {
         """#).docListItem()
 
         DocMarkdown(#"""
-        Audit inline-link semantics as well as prose: count the source's inline-link instances and unique destinations, preserve every target spelling exactly, verify that each source-attributed node containing an inline link carries `tarwin.coverage.link-base` and resolve repository-relative spellings against that attribute's `tessera-packages/tarwin/docs` base rather than the DocKit page path. `tarwin/coverage/source-fidelity-audit` carries the audited source digest, replay dimensions and destination inventory for this check.
+        Audit inline-link semantics as well as prose: count the source's inline-link instances and unique destinations, preserve every target spelling exactly, verify that each source-attributed node containing an inline link carries `tarwin.coverage.link-base` and resolve repository-relative spellings against that attribute's `tessera-packages/tarwin/docs` base rather than the DocKit page path. Audit additive navigation separately: typed page links and evidence-class range links must use the validated `doc:` scheme rather than bare repository-path spellings, and every one must resolve to its intended coverage page. `tarwin/coverage/source-fidelity-audit` carries the audited source digest, replay dimensions and destination inventory for this check.
         """#).docListItem()
 
         DocMarkdown(#"""

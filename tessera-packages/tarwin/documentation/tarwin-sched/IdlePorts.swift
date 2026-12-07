@@ -32,7 +32,11 @@ enum TarwinSchedulerIdlePorts {
         """#)
 
         DocText(#"""
-        x64 has two additional machine invariants. States deeper than C1 may stop the local APIC timer, so when the governor has programmed a deadline wake a state for which CPUID or platform evidence says the timer may stop is refused and the lane uses HLT instead. MONITOR/MWAIT also requires the expected wake-word value to have been read before the scheduler decided there was no work. `KernelSchedulerPlatform.prepareIdleWait(on:)` is the kernel hook for that bounded observation; the x64 lane arms a pinned one-shot record there and consumes it on entry. If the hook did not run, the lane falls back rather than reusing stale evidence.
+        Every architecture carries the local-timer fact into its idle row. When the governor has programmed a deadline wake, a state for which CPUID, ACPI or device-tree evidence says the CPU's own timer stops is refused and the lane uses its architectural wait instead: entering it could erase the deadline that bounded the prediction. With no programmed wake the same state remains valid because work wakes are interrupts. The hosted kernel composition follows the same rule with timer-retention evidence copied beside its pinned idle rows. An always-on or broadcast wake timer can relax this refusal only after a machine composition proves that replacement wake exact; the port does not invent it from a deep-state flag.
+        """#)
+
+        DocText(#"""
+        x64 has one further machine invariant. MONITOR/MWAIT requires the expected wake-word value to have been read before the scheduler decided there was no work. `KernelSchedulerPlatform.prepareIdleWait(on:)` is the kernel hook for that bounded observation; the x64 lane arms a pinned one-shot record there and consumes it on entry. If the hook did not run, the lane falls back rather than reusing stale evidence.
         """#)
 
         DocText("Context and evidence boundaries").docHeading(1).tocID("context-boundaries")
@@ -42,7 +46,7 @@ enum TarwinSchedulerIdlePorts {
         """#)
 
         DocText(#"""
-        Hosted tests prove table copying, duplicate and malformed-row refusal, CPUID admission and index parity between the portable governor's selection and the architecture row. Embedded compile checks instantiate the production entry lanes for aarch64-none, x64-none and rv64-none. Neither form of evidence claims physical power behavior: acceptance still requires native firmware tables, measured wake latency, timer retention, residency accounting and energy measurement on reference hardware.
+        Hosted tests prove table copying, duplicate and malformed-row refusal, CPUID admission, index parity between the portable governor's selection and the architecture row, and the shared entry predicates: timer-stopping rows are admitted only without a programmed wake and x64 MONITOR/MWAIT is admitted only with both a wake word and a fresh observation. Embedded compile checks instantiate the production entry lanes for aarch64-none, x64-none and rv64-none, whose thin entry switches consume those same decisions. Neither form of evidence claims physical power behavior: acceptance still requires native firmware tables, measured wake latency, timer retention, residency accounting and energy measurement on reference hardware.
         """#)
     }
 }

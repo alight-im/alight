@@ -380,11 +380,13 @@ public struct GpuShareRegistry: ~Copyable {
   /// CPU/GPU translations, mappings, scanout uses and video sessions drain.
   /// The unique allocation's charge is not touched here; memory retirement is
   /// the allocation owner's separate terminal operation after every alias.
+  /// Drain evidence is polled only for the exact live import generation;
+  /// malformed, export-tag or stale tickets cannot consume drain state.
   public mutating func removeImport(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let unpacked = unpack(ticket, tag: Self.importTag)
-    else { return false }
+    guard let unpacked = unpack(ticket, tag: Self.importTag) else { return false }
     let index = unpacked.index
-    guard importSlots[index].live, importSlots[index].generation == unpacked.generation
+    guard importSlots[index].live, importSlots[index].generation == unpacked.generation,
+      referencesDrained()
     else { return false }
     importSlots[index].live = false
     importSlots[index].process = nil

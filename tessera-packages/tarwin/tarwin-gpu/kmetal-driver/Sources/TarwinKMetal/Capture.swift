@@ -65,6 +65,7 @@ public struct KMetalCaptureRecordSlot {
   internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
   internal var videoOperation: KMetalRecordedVideoOperation?
   internal var barrier: KMetalRecordedBarrier?
+  internal var acceleratorInvocation: KMetalRecordedAcceleratorInvocation?
   /// A payload record's validated source memory.
   internal var payloadRange = KMetalBufferRange(
     buffer: KMetalBuffer(raw: 0), binding: 0, offset: 0, address: 0, bytes: 0)
@@ -119,9 +120,9 @@ public struct KMetalCaptureSlot {
 ///   process's command payload or memory;
 /// - commands are recorded only from a committed, unfinished batch: capture
 ///   records work exactly as submitted, and what it copies is the batch's
-///   own validated private copies — GPU addresses, bindings, dispatch
-///   geometry and frozen pipeline facts — never client memory re-read at
-///   capture time;
+///   own validated private copies — GPU addresses, bindings, dispatch or
+///   accelerator-invocation memory and frozen pipeline facts — never client
+///   memory re-read at capture time;
 /// - payload bytes are copied only through `recordPayload`, only for a
 ///   range that resolves as device-read memory of the capturing context,
 ///   and only when the composition evidences the memory is not protected.
@@ -247,6 +248,7 @@ public struct KMetalCaptureTable: ~Copyable {
       records[index].mipmapGeneration = command.mipmapGeneration
       records[index].videoOperation = command.videoOperation
       records[index].barrier = command.barrier
+      records[index].acceleratorInvocation = command.acceleratorInvocation
       slot.pointee.records = index + 1
       recorded += 1
     }
@@ -314,7 +316,7 @@ public struct KMetalCaptureTable: ~Copyable {
       indirectDraw: entry.indirectDraw, indirectIndexedDraw: entry.indirectIndexedDraw,
       textureCopy: entry.textureCopy, bufferTextureCopy: entry.bufferTextureCopy,
       mipmapGeneration: entry.mipmapGeneration, videoOperation: entry.videoOperation,
-      barrier: entry.barrier)
+      barrier: entry.barrier, acceleratorInvocation: entry.acceleratorInvocation)
     return KMetalCaptureRecord(
       kind: entry.kind, batch: entry.batch, command: entry.command,
       recordedCommand: entry.kind == .command ? command : nil,

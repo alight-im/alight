@@ -71,7 +71,8 @@ private struct MemoryExecutor {
       case .barrier:
         continue
       case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw,
-        .textureCopy, .bufferTextureCopy, .mipmapGeneration, .videoDecode, .videoEncode:
+        .textureCopy, .bufferTextureCopy, .mipmapGeneration, .videoDecode, .videoEncode,
+        .acceleratorInvoke:
         return false
       }
     }

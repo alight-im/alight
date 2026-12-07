@@ -224,3 +224,39 @@ public func checkEnergyPlacementInstance(
   }
   return seen
 }
+
+// Instantiate section 26.5 accounting-model construction, validation and
+// exact lookup in the same allocation-free profile. The caller pins separate
+// dense output storage even when input performance-state ranges are shared.
+// Invariant: Every pointer is valid for its count for the duration of the
+// call. `points` and `ranges` need not be initialized before the build; the
+// model is formed only over the prefix the successful build initialized.
+public func checkEnergyAccountingModelInstance(
+  cpus: UnsafePointer<PerformanceCPUInput>, cpuCount: Int,
+  normalizedStates: UnsafePointer<CPUPerformanceState>, normalizedStateCount: Int,
+  points: UnsafeMutablePointer<SchedulerCPUEnergyPoint>, pointCapacity: Int,
+  ranges: UnsafeMutablePointer<SchedulerCPUEnergyRange>, rangeCapacity: Int
+) -> UInt64 {
+  let build = unsafe buildSchedulerCPUEnergyAccountingModel(
+    cpus: UnsafeBufferPointer(start: cpus, count: cpuCount),
+    normalizedStates: UnsafeBufferPointer(
+      start: normalizedStates, count: normalizedStateCount),
+    points: UnsafeMutableBufferPointer(start: points, count: pointCapacity),
+    ranges: UnsafeMutableBufferPointer(start: ranges, count: rangeCapacity))
+  guard case .built(let builtCPUCount, let pointCount) = build else { return 0 }
+  var seen = UInt64(builtCPUCount + pointCount)
+  guard let model = unsafe SchedulerCPUEnergyAccountingModel(
+    points: UnsafeBufferPointer(start: points, count: pointCount),
+    ranges: UnsafeBufferPointer(start: ranges, count: builtCPUCount))
+  else { return 0 }
+  if let table = unsafe model.frequencyPoints(cpu: 0) {
+    seen &+= UInt64(table.count)
+    if let first = unsafe table.baseAddress?.pointee {
+      if let power = unsafe model.powerMicrowatts(cpu: 0, frequencyHz: first.frequencyHz) {
+        seen &+= UInt64(power)
+      }
+    }
+  }
+  if unsafe model.powerMicrowatts(cpu: builtCPUCount, frequencyHz: 1) == nil { seen &+= 1 }
+  return seen
+}

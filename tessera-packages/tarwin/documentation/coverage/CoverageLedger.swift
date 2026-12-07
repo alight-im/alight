@@ -201,79 +201,79 @@ enum TarwinCoverageLedger {
         `tarwin/coverage/conversion-integrity` records the transformation contract, exactness invariants and source-line provenance for auditing this conversion when later evidence lands. `tarwin/coverage/source-fidelity-audit` records the audited source digest, replay dimensions, line-coverage reconciliation, per-page replay shape and relative-link resolution inventory.
         """#)
 
-        DocLink(title: "`tarwin/coverage/conversion-integrity` — transformation contract, exactness invariants and source-line provenance.", destination: "tarwin/coverage/conversion-integrity")
+        DocLink(title: "`tarwin/coverage/conversion-integrity` — transformation contract, exactness invariants and source-line provenance.", destination: "doc:tarwin/coverage/conversion-integrity")
 
-        DocLink(title: "`tarwin/coverage/source-fidelity-audit` — exact source snapshot, replay dimensions, line-coverage reconciliation, per-page replay shape and link-resolution inventory.", destination: "tarwin/coverage/source-fidelity-audit")
+        DocLink(title: "`tarwin/coverage/source-fidelity-audit` — exact source snapshot, replay dimensions, line-coverage reconciliation, per-page replay shape and link-resolution inventory.", destination: "doc:tarwin/coverage/source-fidelity-audit")
 
-        DocLink(title: "`tarwin/coverage/sequences-19105-19160` — Landed evidence supplement: sequences 19105–19160.", destination: "tarwin/coverage/sequences-19105-19160")
+        DocLink(title: "`tarwin/coverage/sequences-19105-19160` — Landed evidence supplement: sequences 19105–19160.", destination: "doc:tarwin/coverage/sequences-19105-19160")
 
-        DocLink(title: "`tarwin/coverage/sequences-19053-19104` — Landed evidence supplement: sequences 19053–19104.", destination: "tarwin/coverage/sequences-19053-19104")
+        DocLink(title: "`tarwin/coverage/sequences-19053-19104` — Landed evidence supplement: sequences 19053–19104.", destination: "doc:tarwin/coverage/sequences-19053-19104")
 
-        DocLink(title: "`tarwin/coverage/sequences-19035-19052` — Landed evidence supplement: sequences 19035–19052.", destination: "tarwin/coverage/sequences-19035-19052")
+        DocLink(title: "`tarwin/coverage/sequences-19035-19052` — Landed evidence supplement: sequences 19035–19052.", destination: "doc:tarwin/coverage/sequences-19035-19052")
 
-        DocLink(title: "`tarwin/coverage/sequences-19022-19034` — Landed evidence supplement: sequences 19022–19034.", destination: "tarwin/coverage/sequences-19022-19034")
+        DocLink(title: "`tarwin/coverage/sequences-19022-19034` — Landed evidence supplement: sequences 19022–19034.", destination: "doc:tarwin/coverage/sequences-19022-19034")
 
-        DocLink(title: "`tarwin/coverage/sequences-18996-19021` — Landed evidence supplement: sequences 18996–19021.", destination: "tarwin/coverage/sequences-18996-19021")
+        DocLink(title: "`tarwin/coverage/sequences-18996-19021` — Landed evidence supplement: sequences 18996–19021.", destination: "doc:tarwin/coverage/sequences-18996-19021")
 
-        DocLink(title: "`tarwin/coverage/sequences-18947-18995` — Landed evidence supplement: sequences 18947–18995.", destination: "tarwin/coverage/sequences-18947-18995")
+        DocLink(title: "`tarwin/coverage/sequences-18947-18995` — Landed evidence supplement: sequences 18947–18995.", destination: "doc:tarwin/coverage/sequences-18947-18995")
 
-        DocLink(title: "`tarwin/coverage/sequences-18863-18946` — Landed evidence supplement: sequences 18863–18946.", destination: "tarwin/coverage/sequences-18863-18946")
+        DocLink(title: "`tarwin/coverage/sequences-18863-18946` — Landed evidence supplement: sequences 18863–18946.", destination: "doc:tarwin/coverage/sequences-18863-18946")
 
-        DocLink(title: "`tarwin/coverage/sequences-18820-18862` — Landed evidence supplement: sequences 18820–18862.", destination: "tarwin/coverage/sequences-18820-18862")
+        DocLink(title: "`tarwin/coverage/sequences-18820-18862` — Landed evidence supplement: sequences 18820–18862.", destination: "doc:tarwin/coverage/sequences-18820-18862")
 
-        DocLink(title: "`tarwin/coverage/sequences-18789-18819` — Landed evidence supplement: sequences 18789–18819.", destination: "tarwin/coverage/sequences-18789-18819")
+        DocLink(title: "`tarwin/coverage/sequences-18789-18819` — Landed evidence supplement: sequences 18789–18819.", destination: "doc:tarwin/coverage/sequences-18789-18819")
 
-        DocLink(title: "`tarwin/coverage/sequences-18716-18788` — Landed evidence supplement: sequences 18716–18788.", destination: "tarwin/coverage/sequences-18716-18788")
+        DocLink(title: "`tarwin/coverage/sequences-18716-18788` — Landed evidence supplement: sequences 18716–18788.", destination: "doc:tarwin/coverage/sequences-18716-18788")
 
-        DocLink(title: "`tarwin/coverage/sequences-18649-18715` — Landed evidence supplement: sequences 18649–18715.", destination: "tarwin/coverage/sequences-18649-18715")
+        DocLink(title: "`tarwin/coverage/sequences-18649-18715` — Landed evidence supplement: sequences 18649–18715.", destination: "doc:tarwin/coverage/sequences-18649-18715")
 
-        DocLink(title: "`tarwin/coverage/sequences-18573-18648` — Landed evidence supplement: sequences 18573–18648.", destination: "tarwin/coverage/sequences-18573-18648")
+        DocLink(title: "`tarwin/coverage/sequences-18573-18648` — Landed evidence supplement: sequences 18573–18648.", destination: "doc:tarwin/coverage/sequences-18573-18648")
 
-        DocLink(title: "`tarwin/coverage/sequences-18540-18572` — Landed evidence supplement: sequences 18540–18572.", destination: "tarwin/coverage/sequences-18540-18572")
+        DocLink(title: "`tarwin/coverage/sequences-18540-18572` — Landed evidence supplement: sequences 18540–18572.", destination: "doc:tarwin/coverage/sequences-18540-18572")
 
-        DocLink(title: "`tarwin/coverage/sequences-18510-18539` — Landed evidence supplement: sequences 18510–18539.", destination: "tarwin/coverage/sequences-18510-18539")
+        DocLink(title: "`tarwin/coverage/sequences-18510-18539` — Landed evidence supplement: sequences 18510–18539.", destination: "doc:tarwin/coverage/sequences-18510-18539")
 
-        DocLink(title: "`tarwin/coverage/sequences-18487-18509` — Landed evidence supplement: sequences 18487–18509.", destination: "tarwin/coverage/sequences-18487-18509")
+        DocLink(title: "`tarwin/coverage/sequences-18487-18509` — Landed evidence supplement: sequences 18487–18509.", destination: "doc:tarwin/coverage/sequences-18487-18509")
 
-        DocLink(title: "`tarwin/coverage/sequences-18472-18486` — Landed evidence supplement: sequences 18472–18486.", destination: "tarwin/coverage/sequences-18472-18486")
+        DocLink(title: "`tarwin/coverage/sequences-18472-18486` — Landed evidence supplement: sequences 18472–18486.", destination: "doc:tarwin/coverage/sequences-18472-18486")
 
-        DocLink(title: "`tarwin/coverage/sequences-18365-18471` — Landed evidence supplement: sequences 18365–18471.", destination: "tarwin/coverage/sequences-18365-18471")
+        DocLink(title: "`tarwin/coverage/sequences-18365-18471` — Landed evidence supplement: sequences 18365–18471.", destination: "doc:tarwin/coverage/sequences-18365-18471")
 
-        DocLink(title: "`tarwin/coverage/sequences-18293-18364` — Landed evidence supplement: sequences 18293–18364.", destination: "tarwin/coverage/sequences-18293-18364")
+        DocLink(title: "`tarwin/coverage/sequences-18293-18364` — Landed evidence supplement: sequences 18293–18364.", destination: "doc:tarwin/coverage/sequences-18293-18364")
 
-        DocLink(title: "`tarwin/coverage/sequences-18265-18292` — Landed evidence supplement: sequences 18265–18292.", destination: "tarwin/coverage/sequences-18265-18292")
+        DocLink(title: "`tarwin/coverage/sequences-18265-18292` — Landed evidence supplement: sequences 18265–18292.", destination: "doc:tarwin/coverage/sequences-18265-18292")
 
-        DocLink(title: "`tarwin/coverage/sequences-18102-18264` — Landed evidence supplement: sequences 18102–18264.", destination: "tarwin/coverage/sequences-18102-18264")
+        DocLink(title: "`tarwin/coverage/sequences-18102-18264` — Landed evidence supplement: sequences 18102–18264.", destination: "doc:tarwin/coverage/sequences-18102-18264")
 
-        DocLink(title: "`tarwin/coverage/sequences-18032-18101` — Landed evidence supplement: sequences 18032–18101.", destination: "tarwin/coverage/sequences-18032-18101")
+        DocLink(title: "`tarwin/coverage/sequences-18032-18101` — Landed evidence supplement: sequences 18032–18101.", destination: "doc:tarwin/coverage/sequences-18032-18101")
 
-        DocLink(title: "`tarwin/coverage/sequences-18015-18031` — Landed evidence supplement: sequences 18015–18031.", destination: "tarwin/coverage/sequences-18015-18031")
+        DocLink(title: "`tarwin/coverage/sequences-18015-18031` — Landed evidence supplement: sequences 18015–18031.", destination: "doc:tarwin/coverage/sequences-18015-18031")
 
-        DocLink(title: "`tarwin/coverage/sequences-17986-18014` — Landed evidence supplement: sequences 17986–18014.", destination: "tarwin/coverage/sequences-17986-18014")
+        DocLink(title: "`tarwin/coverage/sequences-17986-18014` — Landed evidence supplement: sequences 17986–18014.", destination: "doc:tarwin/coverage/sequences-17986-18014")
 
-        DocLink(title: "`tarwin/coverage/sequences-17966-17985` — Landed evidence supplement: sequences 17966–17985.", destination: "tarwin/coverage/sequences-17966-17985")
+        DocLink(title: "`tarwin/coverage/sequences-17966-17985` — Landed evidence supplement: sequences 17966–17985.", destination: "doc:tarwin/coverage/sequences-17966-17985")
 
-        DocLink(title: "`tarwin/coverage/sequences-17943-17965` — Landed evidence supplement: sequences 17943–17965.", destination: "tarwin/coverage/sequences-17943-17965")
+        DocLink(title: "`tarwin/coverage/sequences-17943-17965` — Landed evidence supplement: sequences 17943–17965.", destination: "doc:tarwin/coverage/sequences-17943-17965")
 
-        DocLink(title: "`tarwin/coverage/sequences-17900-17942` — Landed evidence supplement: sequences 17900–17942.", destination: "tarwin/coverage/sequences-17900-17942")
+        DocLink(title: "`tarwin/coverage/sequences-17900-17942` — Landed evidence supplement: sequences 17900–17942.", destination: "doc:tarwin/coverage/sequences-17900-17942")
 
-        DocLink(title: "`tarwin/coverage/sequences-17880-17899` — Landed evidence supplement: sequences 17880–17899.", destination: "tarwin/coverage/sequences-17880-17899")
+        DocLink(title: "`tarwin/coverage/sequences-17880-17899` — Landed evidence supplement: sequences 17880–17899.", destination: "doc:tarwin/coverage/sequences-17880-17899")
 
-        DocLink(title: "`tarwin/coverage/sequences-17865-17879` — Landed evidence supplement: sequences 17865–17879.", destination: "tarwin/coverage/sequences-17865-17879")
+        DocLink(title: "`tarwin/coverage/sequences-17865-17879` — Landed evidence supplement: sequences 17865–17879.", destination: "doc:tarwin/coverage/sequences-17865-17879")
 
-        DocLink(title: "`tarwin/coverage/sequences-17837-17864` — Landed evidence supplement: sequences 17837–17864.", destination: "tarwin/coverage/sequences-17837-17864")
+        DocLink(title: "`tarwin/coverage/sequences-17837-17864` — Landed evidence supplement: sequences 17837–17864.", destination: "doc:tarwin/coverage/sequences-17837-17864")
 
-        DocLink(title: "`tarwin/coverage/sequences-17816-17836` — Landed evidence supplement: sequences 17816–17836.", destination: "tarwin/coverage/sequences-17816-17836")
+        DocLink(title: "`tarwin/coverage/sequences-17816-17836` — Landed evidence supplement: sequences 17816–17836.", destination: "doc:tarwin/coverage/sequences-17816-17836")
 
-        DocLink(title: "`tarwin/coverage/sequences-17697-17815` — Landed evidence supplement: sequences 17697–17815.", destination: "tarwin/coverage/sequences-17697-17815")
+        DocLink(title: "`tarwin/coverage/sequences-17697-17815` — Landed evidence supplement: sequences 17697–17815.", destination: "doc:tarwin/coverage/sequences-17697-17815")
 
-        DocLink(title: "`tarwin/coverage/sequences-17645-17696` — Landed evidence supplement: sequences 17645–17696.", destination: "tarwin/coverage/sequences-17645-17696")
+        DocLink(title: "`tarwin/coverage/sequences-17645-17696` — Landed evidence supplement: sequences 17645–17696.", destination: "doc:tarwin/coverage/sequences-17645-17696")
 
-        DocLink(title: "`tarwin/coverage/sequences-17593-17644` — Landed evidence supplement: sequences 17593–17644.", destination: "tarwin/coverage/sequences-17593-17644")
+        DocLink(title: "`tarwin/coverage/sequences-17593-17644` — Landed evidence supplement: sequences 17593–17644.", destination: "doc:tarwin/coverage/sequences-17593-17644")
 
-        DocLink(title: "`tarwin/coverage/sequences-17543-17592` — Landed evidence supplement: sequences 17543–17592.", destination: "tarwin/coverage/sequences-17543-17592")
+        DocLink(title: "`tarwin/coverage/sequences-17543-17592` — Landed evidence supplement: sequences 17543–17592.", destination: "doc:tarwin/coverage/sequences-17543-17592")
 
-        DocLink(title: "`tarwin/coverage/sequences-17489-17542` — Landed evidence supplement: sequences 17489–17542.", destination: "tarwin/coverage/sequences-17489-17542")
+        DocLink(title: "`tarwin/coverage/sequences-17489-17542` — Landed evidence supplement: sequences 17489–17542.", destination: "doc:tarwin/coverage/sequences-17489-17542")
 
         DocMarkdown("Evidence classes, open gates and repetition").docHeading(1).tocID("open-gates-page")
 
@@ -281,8 +281,8 @@ enum TarwinCoverageLedger {
         `tarwin/coverage/evidence-open-gates` carries the source ledger's closing sections exactly: I/O evidence and open gates, how to repeat host tests, and required composition inputs. `tarwin/coverage/evidence-classes` is additive navigation over the terminal classification sentences in the supplement pages; it adds no evidence and never weakens an open gate.
         """#)
 
-        DocLink(title: "`tarwin/coverage/evidence-open-gates` — closing I/O evidence, open gates, host-test repetition and composition inputs.", destination: "tarwin/coverage/evidence-open-gates")
+        DocLink(title: "`tarwin/coverage/evidence-open-gates` — closing I/O evidence, open gates, host-test repetition and composition inputs.", destination: "doc:tarwin/coverage/evidence-open-gates")
 
-        DocLink(title: "`tarwin/coverage/evidence-classes` — verbatim evidence-class navigation by open gate.", destination: "tarwin/coverage/evidence-classes")
+        DocLink(title: "`tarwin/coverage/evidence-classes` — verbatim evidence-class navigation by open gate.", destination: "doc:tarwin/coverage/evidence-classes")
     }
 }

@@ -158,6 +158,44 @@ public struct JobReservationLedger: ~Copyable {
     return request <= room
   }
 
+  /// Commit a replacement already validated by `canReplace`. The walk is
+  /// shared by direct replacement and transactional replacement so neither
+  /// can invent a different accounting rule.
+  // Invariant: as `replace`; validation has established every subtraction
+  // and cap inequality, so the additions cannot overflow.
+  @_semantics("tarwin.context.any")
+  private mutating func commitReplace(_ old: UInt64, with request: UInt64, in job: Int) {
+    var cursor = job
+    while cursor >= 0 {
+      unsafe slots[cursor].usedPpb = unsafe slots[cursor].usedPpb - old + request
+      cursor = unsafe slots[cursor].parent
+    }
+  }
+
+  /// Validate a reservation replacement, run the object mutation that owns
+  /// the reservation, and commit the ledger replacement only when that
+  /// mutation commits. The caller holds the job accounting lock from before
+  /// this call until after it returns; that serialization is what makes the
+  /// validation, foreign-object mutation and commit one transaction. Nil
+  /// means admission was refused before `mutation` ran. A mutation result
+  /// with `commit == false` is returned with the ledger unchanged.
+  ///
+  /// This is the portable accounting half of a cross-object atomic realtime
+  /// transaction. It does not itself know which object reserves processor
+  /// time; the closure supplies that object's mutation and its commit truth.
+  // Invariant: as `replace`; the caller's serialization means validation is
+  // still true when `commitReplace` runs.
+  @_semantics("tarwin.context.any")
+  public mutating func transact<Result>(
+    _ old: UInt64, with request: UInt64, in job: Int,
+    mutation: () -> (result: Result, commit: Bool)
+  ) -> Result? {
+    guard canReplace(old, with: request, in: job) else { return nil }
+    let produced = mutation()
+    if produced.commit { commitReplace(old, with: request, in: job) }
+    return produced.result
+  }
+
   /// Exchange the reservation `old` of a thread of `job` for `request`,
   /// in the job's total and in every ancestor's. Admission is `old == 0`,
   /// release is `request == 0`; a release always fits. The caller holds the
@@ -171,11 +209,7 @@ public struct JobReservationLedger: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func replace(_ old: UInt64, with request: UInt64, in job: Int) -> Bool {
     guard canReplace(old, with: request, in: job) else { return false }
-    var cursor = job
-    while cursor >= 0 {
-      unsafe slots[cursor].usedPpb = unsafe slots[cursor].usedPpb - old + request
-      cursor = unsafe slots[cursor].parent
-    }
+    commitReplace(old, with: request, in: job)
     return true
   }
 

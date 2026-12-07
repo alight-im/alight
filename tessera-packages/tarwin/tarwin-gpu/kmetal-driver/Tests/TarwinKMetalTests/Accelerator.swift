@@ -246,6 +246,14 @@ final class KMetalAcceleratorTests: XCTestCase {
       XCTAssertEqual(scheduler.drainForReset(batch, publish: { events.append($0) }), 2)
       XCTAssertEqual(Set(events.map(\.terminal)), [.faulted])
       XCTAssertEqual(events.map(\.publication.queueSerial).sorted(), [1, 1])
+      var invalidRetirePolls = 0
+      let malformedRetire = scheduler.retire(0) {
+        invalidRetirePolls += 1
+        return true
+      }
+      XCTAssertEqual(
+        [invalidRetirePolls, malformedRetire ? 1 : 0], [0, 0],
+        "drain evidence was polled for a malformed accelerator batch ticket")
       XCTAssertTrue(scheduler.retire(batch, referencesDrained: { false }) == false)
       XCTAssertTrue(scheduler.retire(batch, referencesDrained: { true }))
       XCTAssertNil(scheduler.state(of: batch))

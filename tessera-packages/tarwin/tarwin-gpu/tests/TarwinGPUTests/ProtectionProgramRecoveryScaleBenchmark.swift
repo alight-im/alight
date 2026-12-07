@@ -81,20 +81,23 @@ final class GpuProtectionProgramRecoveryScaleBenchmarkTests: XCTestCase {
         for _ in 0..<1023 {
           guard
             programs.admit(
-              context: context, family: family, evidence: programEvidence(),
+              context: context, family: family, evidence: programEvidence(debugInformation: true),
               allocation: allocation, operation: GpuOperationClass.compute, client: client,
               tree: tree) != nil
           else { return XCTFail() }
         }
-        flat("gpu program admit+proof+remove") { _ in
+        flat("gpu program admit+proof+inspection+remove") { _ in
           guard
             let program = programs.admit(
-              context: context, family: family, evidence: programEvidence(),
+              context: context, family: family, evidence: programEvidence(debugInformation: true),
               allocation: allocation, operation: GpuOperationClass.compute, client: client,
               tree: tree),
             programs.proof(
               for: program.program, context: context, engine: 1, client: client, tree: tree)
-              != nil
+              != nil,
+            programs.inspectionProof(
+              for: program.program, context: context,
+              inspector: .owner(context.process)) != nil
           else { return false }
           return programs.remove(program.program, referencesDrained: { true })
         }

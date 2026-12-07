@@ -61,6 +61,55 @@ extension KernelScheduler {
     unsafe clusters + processor(cpu).pointee.cluster
   }
 
+  /// Publish the cluster's exact placement headroom to every member CPU.
+  /// Positive evidence requires all of section 12.6's facts at once: the
+  /// platform itself reports no thermal constraint, frequency hardware has
+  /// accepted a point that is in force now, that point is inside the present
+  /// ceiling, the ceiling leaves the whole operating range available, and no
+  /// thermal runtime cap is active. A missing frequency table, a refused or
+  /// still-pending request and a class cap are all negative evidence. This
+  /// deliberately starts negative at boot: a performance core must never
+  /// attract discretionary Utility work merely because no frequency pass has
+  /// had time to prove the machine cool.
+  // Invariant: as this file's header; the cluster's processor list links
+  // only valid member indices and the environment storage is exclusive under
+  // the scheduler lock.
+  @_semantics("tarwin.context.any")
+  func publishThermalHeadroom(
+    _ cluster: UnsafeMutablePointer<KernelSchedulerCluster>,
+    points: UnsafeBufferPointer<FrequencyPoint>?, now: UInt64, ceiling: UInt64
+  ) {
+    var enforced = false
+    if let points = unsafe points {
+      let pointCount = points.count
+      if pointCount != 0, unsafe !cluster.pointee.runtimeCapsActive {
+        var maximum = UInt64(0)
+        for index in points.indices {
+          maximum = max(maximum, unsafe points[index].hz)
+        }
+        if ceiling >= maximum,
+          let point = unsafe cluster.pointee.frequency.requestedPoint,
+          point >= 0, point < pointCount,
+          unsafe cluster.pointee.frequency.effectiveAt <= now
+        {
+          enforced = unsafe points[point].hz <= ceiling
+        }
+      }
+    }
+    var cpu = unsafe cluster.pointee.firstCPU
+    while cpu >= 0 {
+      let platformHeadroom = unsafe processor(cpu).pointee.platformThermalHeadroom
+      let headroom = enforced && platformHeadroom
+      let old = unsafe environments[cpu]
+      if old.thermalHeadroom != headroom {
+        unsafe environments[cpu] = SchedulerCPUEnvironment(
+          online: old.online, thermalHeadroom: headroom,
+          runningSiblingJob: old.runningSiblingJob)
+      }
+      cpu = unsafe processor(cpu).pointee.nextInCluster
+    }
+  }
+
   /// The periodic work of the cluster a processor belongs to: its counts,
   /// its frequency governor and what its hardware last accepted.
   // Invariant: as this file's header; `cpu` is checked.
@@ -146,6 +195,24 @@ extension KernelScheduler {
     unsafe cluster.pointee.passes &+= 1
     let id = unsafe cluster.pointee.id
 
+    // Re-evaluate the enforcement evidence already held before balancing:
+    // a ceiling lowered since the last pass must not let one more migration
+    // use stale headroom. The frequency selection below may tighten or
+    // restore that evidence again in the same serialization.
+    var frequencyDomain: KernelFrequencyDomain?
+    if unsafe cluster.pointee.governed {
+      frequencyDomain = Platform.frequencyDomain(cluster: id)
+      if let domain = frequencyDomain {
+        unsafe publishThermalHeadroom(
+          cluster, points: domain.points, now: now,
+          ceiling: Platform.thermalCeilingHz(cluster: id))
+      } else {
+        unsafe cluster.pointee.governed = false
+        unsafe cluster.pointee.frequencyDue = false
+        unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
+      }
+    }
+
     // Section 12.8: one round of balancing within the cluster.
     let outcome = unsafe coordinator.pointee.balanceCluster(
       id, now: now, environments: environmentBuffer, ledger: &ledger.pointee,
@@ -160,12 +227,7 @@ extension KernelScheduler {
     }
 
     // Section 12.7 rule 1: the cluster's frequency.
-    guard unsafe cluster.pointee.governed else { return }
-    guard let domain = Platform.frequencyDomain(cluster: id) else {
-      unsafe cluster.pointee.governed = false
-      unsafe cluster.pointee.frequencyDue = false
-      return
-    }
+    guard unsafe cluster.pointee.governed, let domain = frequencyDomain else { return }
     unsafe cluster.pointee.frequencyPasses &+= 1
     let ceiling = Platform.thermalCeilingHz(cluster: id)
     let intervals = Platform.workIntervalDemandPpb(cluster: id, at: now)
@@ -176,6 +238,12 @@ extension KernelScheduler {
       utilizationSamples: UnsafeMutableBufferPointer(start: utilizationSamples, count: cpuCount),
       workIntervalPpb: intervals, points: domain.points, thermalCeilingHz: ceiling,
       boostPolicy: domain.boost, control: &cluster.pointee.frequency, hardware: &hardware)
+    // A coordinated local write accepted inside the request is exact
+    // frequency evidence too. Drain it before this pass can resume a thread;
+    // waiting for an unrelated later pass would charge the intervening
+    // execution to the old control point.
+    applyFrequencyBoundaries(on: cpu)
+    unsafe publishThermalHeadroom(cluster, points: domain.points, now: now, ceiling: ceiling)
     let atRest: Bool
     switch step.outcome {
     case .requested, .refused:
@@ -245,9 +313,13 @@ extension KernelScheduler {
     }
 
     var frequencyStep: ClusterFrequencyStep?
+    var reactionPoints: UnsafeBufferPointer<FrequencyPoint>?
+    var reactionCeiling = UInt64(0)
     if let domain = Platform.frequencyDomain(cluster: cluster) {
       unsafe record.pointee.governed = true
       let ceiling = Platform.thermalCeilingHz(cluster: cluster)
+      unsafe reactionPoints = unsafe domain.points
+      reactionCeiling = ceiling
       let intervals = Platform.workIntervalDemandPpb(cluster: cluster, at: now)
       var hardware = PlatformFrequencyHardware<Platform>()
       let step = unsafe coordinator.pointee.runClusterFrequencyPass(
@@ -255,6 +327,7 @@ extension KernelScheduler {
         utilizationSamples: UnsafeMutableBufferPointer(start: utilizationSamples, count: cpuCount),
         workIntervalPpb: intervals, points: domain.points, thermalCeilingHz: ceiling,
         boostPolicy: domain.boost, control: &record.pointee.frequency, hardware: &hardware)
+      applyFrequencyBoundaries(on: cpu)
       frequencyStep = step
       unsafe record.pointee.frequencyPasses &+= 1
       if step.outcome == .refused {
@@ -271,6 +344,11 @@ extension KernelScheduler {
       leave(mask)
       return nil
     }
+    unsafe record.pointee.runtimeCapsActive = policy.map {
+      $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
+    } ?? false
+    unsafe publishThermalHeadroom(
+      record, points: reactionPoints, now: now, ceiling: reactionCeiling)
     settle(cpu)
     leave(mask)
     return KernelThermalReactionStep(frequency: frequencyStep, throttle: throttleStep)
@@ -292,7 +370,16 @@ extension KernelScheduler {
     let cluster = unsafe clusterRecord(of: cpu)
     unsafe cluster.pointee.governed = true
     unsafe cluster.pointee.frequencyDue = true
-    unsafe armClusterPass(cluster, now: monotonic(), from: here)
+    let now = monotonic()
+    let id = unsafe cluster.pointee.id
+    if let domain = Platform.frequencyDomain(cluster: id) {
+      unsafe publishThermalHeadroom(
+        cluster, points: domain.points, now: now,
+        ceiling: Platform.thermalCeilingHz(cluster: id))
+    } else {
+      unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
+    }
+    unsafe armClusterPass(cluster, now: now, from: here)
     settle(here)
     leave(mask)
     return true

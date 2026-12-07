@@ -46,7 +46,11 @@ enum GpuAndAccelerationGuide {
         """#)
 
         DocText(#"""
-        Compute is the generic accelerator execution surface: GPUs, NPUs and other accelerator engines admit verified programs through the same boundary, with family-private command encoding and hardware-limit validation remaining in the family backend. Video is different because bitstream state, reference frames, reconstruction images and entropy state have object lifetime and protection rules of their own; decode and encode therefore use explicit session admission rather than ambient commands. Generic matrix, neural-network or media fast paths may be family commands only when they resolve the same validated memory, program, context, epoch and lifetime evidence; they may not bypass verification or infer authority from a hardware queue.
+        Compute is the generic accelerator execution surface: GPUs, NPUs and other accelerator engines admit verified programs through the same boundary, with family-private operator interpretation and hardware-limit validation remaining in the family backend. Video is different because bitstream state, reference frames, reconstruction images and entropy state have object lifetime and protection rules of their own; decode and encode therefore use explicit session admission rather than ambient commands. Generic matrix, neural-network or media fast paths may extend the family command meaning only when they resolve the same validated memory, program, context, epoch and lifetime evidence; they may not bypass verification or infer authority from a hardware queue.
+        """#)
+
+        DocText(#"""
+        `invokeAccelerator` is the explicit non-thread-grid accelerator command. It uses the same verified compute pipeline admission as a dispatch but does not invent a thread space for hardware whose program is a firmware operator or tensor graph. Encoding validates a family-private parameter range as device-read memory, each direct input as device-read memory, each direct output as device-write memory and optional scratch as device-read/write memory of the same live context and epoch. Writable ranges cannot overlap one another, an input or the parameters under one binding. The descriptor bytes, tensor element types, operator semantics and indirect descriptor arrays remain family validation because they are execution-time data; what the generic contract freezes is verified-program ownership, exact object bindings, access direction, writable disjointness and drain-covered lifetime. Commit therefore counts every direct tensor object and the pipeline once per command, and closing any of them before submission refuses the whole batch rather than partially admitting it.
         """#)
 
         DocText(#"""
@@ -164,7 +168,7 @@ enum GpuAndAccelerationGuide {
         """#)
 
         DocText(#"""
-        Presentation has two distinct completion facts. GPU completion means the device finished rendering and ownership passes to the compositor. Compositor release means the compositor no longer samples the source. A copy into private scanout storage releases inputs only after the copy itself completes on the GPU. Queueing, dispatch, a deadline's arrival or a host command-buffer callback is never a substitute for those exact ownership transitions.
+        Presentation has two distinct completion facts. GPU completion means the device finished rendering and ownership passes to the compositor. Compositor release means the compositor no longer samples the source. A copy into private scanout storage releases inputs only after the copy itself completes on the GPU. Queueing, dispatch, a deadline's arrival or a host command-buffer callback is never a substitute for those exact ownership transitions. A frame still hidden behind queue timeline waits when its deadline arrives never enters the device: its timeline point fails explicitly, its never-submitted source is released, and the serial queue remains usable. A late GPU completion is only a performance miss once the frame was already published honestly; it is never licence to publish after the deadline, drop ownership or reuse memory early.
         """#)
 
         DocText("MosaicDisplay profile 1").docHeading(1).tocID("mosaicdisplay-profile-1")

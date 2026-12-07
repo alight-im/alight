@@ -244,11 +244,15 @@ public struct GpuContextRegistry: ~Copyable {
   /// translations, mappings, scanout uses and object registry references. A
   /// false answer leaves the context live; a removed generation is never
   /// resurrected. Slots whose tag space would wrap retire permanently rather
-  /// than reusing a ticket.
+  /// than reusing a ticket. The evidence callback is not polled for a
+  /// malformed, stale or already removed ticket: drain evidence belongs only
+  /// to the exact live generation it would retire.
   public mutating func remove(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
-    guard referencesDrained(), let unpacked = unpack(ticket) else { return false }
+    guard let unpacked = unpack(ticket) else { return false }
     let index = unpacked.index
-    guard slots[index].live, slots[index].generation == unpacked.generation else { return false }
+    guard slots[index].live, slots[index].generation == unpacked.generation,
+      referencesDrained()
+    else { return false }
     slots[index].live = false
     slots[index].process = nil
     slots[index].adapter = 0

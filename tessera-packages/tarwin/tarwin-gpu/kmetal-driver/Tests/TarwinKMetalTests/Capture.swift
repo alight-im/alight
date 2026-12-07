@@ -96,6 +96,15 @@ final class KMetalCaptureTests: XCTestCase {
         let arguments = buffers.create(
           context: context, space: &space, binding: 74, bytes: 0x1000,
           access: KMetalBufferAccess.deviceRead),
+        let acceleratorParameters = buffers.create(
+          context: context, space: &space, binding: 75, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceRead),
+        let acceleratorInput = buffers.create(
+          context: context, space: &space, binding: 76, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceRead),
+        let acceleratorOutput = buffers.create(
+          context: context, space: &space, binding: 77, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceWrite),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
@@ -116,15 +125,33 @@ final class KMetalCaptureTests: XCTestCase {
           afterStages: KMetalStage.vertex, beforeStages: KMetalStage.fragment,
           visibility: KMetalVisibility.device | KMetalVisibility.resourceAlias,
           context: context))
+      let acceleratorInputs = [
+        KMetalAcceleratorMemorySlice(buffer: acceleratorInput, offset: 0x80, bytes: 0x100)
+      ]
+      let acceleratorOutputs = [
+        KMetalAcceleratorMemorySlice(buffer: acceleratorOutput, offset: 0x40, bytes: 0x180)
+      ]
+      let invocationRefusal = acceleratorInputs.withUnsafeBufferPointer { inputs in
+        acceleratorOutputs.withUnsafeBufferPointer { outputs in
+          batch.invokeAccelerator(
+            pipeline: pipeline,
+            parameters: KMetalAcceleratorMemorySlice(
+              buffer: acceleratorParameters, offset: 0x20, bytes: 0x60),
+            inputs: inputs, outputs: outputs,
+            context: context, buffers: buffers, pipelines: pipelines)
+        }
+      }
+      XCTAssertNil(invocationRefusal)
       XCTAssertTrue(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
 
       XCTAssertNil(capture.record(batch: batch, capture: session, context: context))
-      XCTAssertEqual(capture.recordCount(session), 4)
+      XCTAssertEqual(capture.recordCount(session), 5)
       guard
         let first = capture.record(session, at: 0),
         let second = capture.record(session, at: 1),
         let third = capture.record(session, at: 2),
-        let fourth = capture.record(session, at: 3)
+        let fourth = capture.record(session, at: 3),
+        let fifth = capture.record(session, at: 4)
       else { return XCTFail("records missing") }
       XCTAssertEqual(first.kind, .command)
       XCTAssertEqual(first.batch, 1)
@@ -150,6 +177,17 @@ final class KMetalCaptureTests: XCTestCase {
       XCTAssertEqual(fourth.batch, 1)
       XCTAssertEqual(fourth.command, 3)
       XCTAssertEqual(fourth.recordedCommand?.kind, .barrier)
+      XCTAssertEqual(fifth.batch, 1)
+      XCTAssertEqual(fifth.command, 4)
+      XCTAssertEqual(fifth.recordedCommand?.kind, .acceleratorInvoke)
+      XCTAssertEqual(
+        fifth.recordedCommand?.acceleratorInvocation?.parameters.binding, 75)
+      XCTAssertEqual(
+        fifth.recordedCommand?.acceleratorInvocation?.inputs.range(0)?.binding, 76)
+      XCTAssertEqual(
+        fifth.recordedCommand?.acceleratorInvocation?.outputs.range(0)?.binding, 77)
+      XCTAssertEqual(
+        fifth.recordedCommand?.acceleratorInvocation?.pipeline.ticket, pipeline)
       XCTAssertEqual(fourth.recordedCommand?.barrier?.afterStages, KMetalStage.vertex)
       XCTAssertEqual(fourth.recordedCommand?.barrier?.beforeStages, KMetalStage.fragment)
       XCTAssertEqual(
