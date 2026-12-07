@@ -5,10 +5,33 @@ import TarwinSecurity
 import XCTest
 
 final class BootSignatureAuthenticationTests: XCTestCase {
-  private struct Source: ByteSource {
+  private final class TransportRecorder {
+    var byteReads = 0
+    var bulkReads = 0
+    var maximumBulkRead = 0
+  }
+
+  private struct Source: BootBulkByteSource {
     let bytes: UnsafeRawBufferPointer
+    var recorder: TransportRecorder?
     func byteCount() -> UInt64 { UInt64(bytes.count) }
-    func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+    func byteAt(_ offset: UInt64) -> UInt8 {
+      recorder?.byteReads += 1
+      return bytes[Int(offset)]
+    }
+    func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+      recorder?.bulkReads += 1
+      recorder?.maximumBulkRead = max(recorder?.maximumBulkRead ?? 0, output.count)
+      guard offset <= UInt64(bytes.count),
+        UInt64(output.count) <= UInt64(bytes.count) - offset,
+        output.count == 0 || output.baseAddress != nil
+      else { return false }
+      if output.count != 0 {
+        output.baseAddress!.copyMemory(
+          from: bytes.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+      }
+      return true
+    }
   }
 
   /// Trusted instant inside the recorded fixture chain's validity window;
@@ -43,7 +66,7 @@ final class BootSignatureAuthenticationTests: XCTestCase {
   private func authenticate(
     archive: Data, signature: Data, time: Int64,
     enrolledRoot: [UInt8]?, capturedRoot: inout [UInt8],
-    overlappingTranscript: Bool = false
+    overlappingTranscript: Bool = false, recorder: TransportRecorder? = nil
   ) -> BootSignerClass? {
     var result: BootSignerClass?
     archive.withUnsafeBytes { archiveBytes in
@@ -82,7 +105,7 @@ final class BootSignatureAuthenticationTests: XCTestCase {
                               chainWorkB: workBBuffer,
                               mldsaWork: mldsaBuffer)
                             return verifyBootSetArchiveSignature(
-                              archive: Source(bytes: archiveBytes),
+                              archive: Source(bytes: archiveBytes, recorder: recorder),
                               envelope: signatureBytes,
                               revocations: wire,
                               at: time,
@@ -150,17 +173,23 @@ final class BootSignatureAuthenticationTests: XCTestCase {
     XCTAssertFalse(capturedRoot.isEmpty)
 
     // The same signature authenticates once the installation has enrolled
-    // that exact root.
+    // that exact root. Its complete-archive digest uses exact bounded bulk
+    // transport rather than one source dispatch per archive byte.
+    let transport = TransportRecorder()
     var capturedAgain: [UInt8] = []
     guard
       let signer = authenticate(
         archive: fixture.archive, signature: fixture.signature,
-        time: fixtureTime, enrolledRoot: capturedRoot, capturedRoot: &capturedAgain)
+        time: fixtureTime, enrolledRoot: capturedRoot, capturedRoot: &capturedAgain,
+        recorder: transport)
     else {
       return XCTFail("valid hybrid chain and signatures must authenticate")
     }
     if case .tesseraRelease = signer {} else { XCTFail("wrong signer class") }
     XCTAssertEqual(capturedAgain, capturedRoot)
+    XCTAssertGreaterThan(transport.bulkReads, 0)
+    XCTAssertEqual(transport.byteReads, 0)
+    XCTAssertLessThanOrEqual(transport.maximumBulkRead, 1024)
   }
 
   func testAuthenticationRefusesTamperingAndUntrustedEvidence() throws {

@@ -138,6 +138,27 @@ public func authenticateBootKernelImage(
     revocations: revocations, at: at, workspace: workspace, trustStore: trustStore)
 }
 
+/// Authenticate any native boot image with the production kernel-image
+/// boundary. The transcript, build-identifier and hybrid-proof format are the
+/// native-image format of section 7.1; the kernel-specific name of the
+/// implementation is historical. Boot-set early images use this wrapper so
+/// image-role wording cannot become a second verification implementation.
+public func authenticateBootNativeImage(
+  image: UnsafeRawBufferPointer,
+  notes: ImageNotes,
+  revocations: RevocationWireList,
+  at: Int64,
+  transcriptScratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  workspace: BootSignatureAuthenticationWorkspace,
+  trustStore: (UnsafeRawBufferPointer) -> BootSignerClass?
+) -> BootSignerClass? {
+  authenticateBootKernelImage(
+    kernel: image, notes: notes, revocations: revocations, at: at,
+    transcriptScratch: transcriptScratch, digestScratch: &digestScratch,
+    workspace: workspace, trustStore: trustStore)
+}
+
 /// Exact workspace sizes for the kernel image's note 2 envelope, or nil when
 /// the image carries no structurally valid signature note.
 public func bootKernelAuthenticationBufferSizes(

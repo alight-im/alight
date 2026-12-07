@@ -281,13 +281,33 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   return fadtACPIVersion(fadt)
 }
 
+/// The exact number of RIMT node-index entries the caller must pin before
+/// asking whether firmware covers all devices, or nil when no sole reachable
+/// RIMT supplies a physically possible node-array envelope. Capacity is
+/// evidence-sized rather than a machine-specific cap: a RISC-V boot loader can
+/// reserve scratch before admission without heap allocation, while other
+/// architectures can treat nil as zero because their witness never consumes
+/// the scratch.
+@unsafe public func firmwareRIMTNodeIndexCapacity(_ locations: FirmwareTableLocations,
+  in map: UnsafeBufferPointer<FirmwareRegion>) -> Int? {
+  guard locations.rsdp != 0,
+    let rimt = childTable(locations.rsdp, signature: 0x544d_4952, in: map)
+  else { return nil }
+  return rimtNodeIndexCapacity(rimt)
+}
+
 /// Section 5.2 on UEFI systems: whether ACPI places every DMA-capable device
 /// behind a remapping unit (decisions BO-056, BO-071). Exactly one of DMAR,
 /// IVRS, IORT and RIMT must be present, reached through the validated
 /// RSDP/XSDT chain; DMAR, IVRS and RIMT are judged against the sole MCFG.
-/// Absent, duplicate or malformed tables are not coverage.
+/// Absent, duplicate or malformed tables are not coverage. `rimtNodeIndex` is
+/// caller-pinned mutable scratch whose count is at least
+/// `firmwareRIMTNodeIndexCapacity`; it is overwritten while RIMT references
+/// are validated and may be reused only after being indexed again.
 @unsafe public func firmwareIOMMUCoversAllDevices(_ locations: FirmwareTableLocations,
-  in map: UnsafeBufferPointer<FirmwareRegion>) -> Bool {
+  in map: UnsafeBufferPointer<FirmwareRegion>,
+  rimtNodeIndex scratch: UnsafeMutableBufferPointer<RIMTNodeIndexEntry>
+) -> Bool {
   guard locations.rsdp != 0, rootDirectory(locations.rsdp, in: map) != nil else { return false }
   let dmar = childTable(locations.rsdp, signature: 0x5241_4d44, in: map)
   let ivrs = childTable(locations.rsdp, signature: 0x5352_5649, in: map)
@@ -305,7 +325,7 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
     return iortCoversAllDevices(iort: iort)
   case (nil, nil, nil, let rimt?):
     guard let mcfg else { return false }
-    return rimtCoversAllDevices(rimt: rimt, mcfg: mcfg)
+    return rimtCoversAllDevices(rimt: rimt, mcfg: mcfg, nodeIndexEntries: scratch)
   default: return false
   }
 }

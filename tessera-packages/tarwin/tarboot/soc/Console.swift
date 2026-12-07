@@ -4,7 +4,7 @@ import TarwinBoot
 
 /// Physical memory as the payload sees it with the MMU off: addresses are
 /// pointers. A `PhysicalBytes` is read-only evidence over one extent.
-struct PhysicalBytes: ByteSource {
+struct PhysicalBytes: BootBulkByteSource {
   let base: UInt64
   let count: UInt64
 
@@ -13,6 +13,23 @@ struct PhysicalBytes: ByteSource {
     UnsafeRawPointer(bitPattern: UInt(base + offset)).unsafelyUnwrapped
       .load(as: UInt8.self)
   }
+
+  /// Copy one exact extent of ordinary physical memory. The raw payload runs
+  /// before paging, but its boot-set bytes are contiguous memory rather than
+  /// a device register window, so a bounded raw-memory copy is the same bytes
+  /// as the byte-source contract with less dispatch overhead.
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard count <= UInt64(Int.max), base <= UInt64(UInt.max),
+      count <= UInt64(UInt.max) - base,
+      offset <= count, UInt64(output.count) <= count - offset,
+      output.count == 0 || output.baseAddress != nil
+    else { return false }
+    guard output.count != 0 else { return true }
+    guard let source = UnsafeRawPointer(bitPattern: UInt(base + offset)) else { return false }
+    output.baseAddress!.copyMemory(from: source, byteCount: output.count)
+    return true
+  }
+
   var raw: UnsafeRawBufferPointer {
     UnsafeRawBufferPointer(
       start: UnsafeRawPointer(bitPattern: UInt(base)), count: Int(count))

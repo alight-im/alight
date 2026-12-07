@@ -71,7 +71,7 @@ public func secureElementKeySlotAdmitted(
 /// provisioned. The keyring itself rejects a storage pair whose two XTS
 /// halves are equal; doing the same before a non-volatile slot write keeps
 /// provisioning from spending a slot on a key no kernel custody can accept.
-private func secureElementKeyMaterialShapeValid(
+func secureElementKeyMaterialShapeValid(
   _ secret: UnsafeMutableRawBufferPointer, as keyClass: KeyringKeyClass
 ) -> Bool {
   guard keyClass == .storagePair else { return true }

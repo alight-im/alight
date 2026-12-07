@@ -18,7 +18,7 @@ private final class UserKeyLifecycleFixture {
 private final class UserKeyRandom {
   var byte: UInt8 = 0
   var calls = 0
-  let failing: Bool
+  var failing: Bool
 
   init(failing: Bool = false) { self.failing = failing }
 
@@ -58,6 +58,39 @@ private func enrolledReference(
     return nil
   }
   return reference
+}
+
+private func changeCredentialOutcome(
+  keyring: inout KernelKeyring,
+  target: UInt64,
+  record: [UInt8],
+  currentCredential: [UInt8],
+  newCredential: [UInt8],
+  newIterations: UInt32,
+  output: inout [UInt8],
+  manageAuthorized: Bool = true,
+  random: UserKeyRandom
+) -> SecurityServiceUserKeyOutcome {
+  record.withUnsafeBytes { record in
+    currentCredential.withUnsafeBytes { current in
+      newCredential.withUnsafeBytes { new in
+        output.withUnsafeMutableBytes { output in
+          runUserKeyOperation(
+            keyring: &keyring,
+            operation: .changeCredential(
+              target: KernelKeyObjectCapability(
+                reference: target, rights: KernelKeyRights.authenticate),
+              manageAuthorized: manageAuthorized,
+              record: record,
+              currentCredential: current,
+              newCredential: new,
+              newIterations: newIterations,
+              into: output),
+            random: random.fill)
+        }
+      }
+    }
+  }
 }
 
 final class UserKeyLifecycleServiceTests: XCTestCase {
@@ -313,5 +346,260 @@ final class UserKeyLifecycleServiceTests: XCTestCase {
     }
     XCTAssertEqual(full, .failed(.keyringFull))
     XCTAssertFalse(crowded.keyring.usable(crowdedKey))
+  }
+
+  /// Rotation changes only the at-rest wrapping. Backend identity, generation
+  /// and key material survive, while the old record and credential stop
+  /// opening the still-locked object.
+  func testChangeCredentialRewrapsLockedKeyWithoutChangingKeyOrIdentity() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let key = enrolledReference(enroll(fixture, random: random, record: &record))
+    else { return }
+    let message: [UInt8] = [4, 5, 6, 7]
+    var beforeTag = [UInt8](repeating: 0, count: 32)
+    XCTAssertTrue(
+      message.withUnsafeBytes { message in
+        beforeTag.withUnsafeMutableBytes {
+          fixture.keyring.authenticate(message, with: key, into: $0)
+        }
+      })
+    XCTAssertTrue(fixture.keyring.lock(key))
+    var replacement = [UInt8](repeating: 0xc3, count: record.count)
+    let randomBefore = random.calls
+    let newCredential: [UInt8] = [1, 3, 5, 7, 9]
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: key,
+      record: record,
+      currentCredential: credential,
+      newCredential: newCredential,
+      newIterations: 2_000,
+      output: &replacement,
+      random: random)
+    XCTAssertEqual(outcome, .changedCredential)
+    XCTAssertFalse(fixture.keyring.usable(key))
+    XCTAssertEqual(random.calls, randomBefore + 1, "rotation draws only its replacement salt")
+    XCTAssertNotNil(fixture.keyring.keyClass(of: key))
+    let oldFacts = record.withUnsafeBytes { userKeyEnrollmentFacts($0) }!
+    let newFacts = replacement.withUnsafeBytes { userKeyEnrollmentFacts($0) }!
+    XCTAssertEqual(newFacts.keyClass, .authentication)
+    XCTAssertEqual(newFacts.iterations, 2_000)
+    XCTAssertNotEqual(
+      Array(replacement[newFacts.saltRange]), Array(record[oldFacts.saltRange]))
+
+    let oldStillOpens = record.withUnsafeBytes { record in
+      credential.withUnsafeBytes { credential in
+        unlockEnrolledUserKey(
+          key, record: record, credential: credential, keyring: &fixture.keyring)
+      }
+    }
+    XCTAssertFalse(oldStillOpens)
+    let newOpens = replacement.withUnsafeBytes { replacement in
+      newCredential.withUnsafeBytes { newCredential in
+        unlockEnrolledUserKey(
+          key, record: replacement, credential: newCredential, keyring: &fixture.keyring)
+      }
+    }
+    XCTAssertTrue(newOpens)
+    var afterTag = [UInt8](repeating: 0, count: 32)
+    XCTAssertTrue(
+      message.withUnsafeBytes { message in
+        afterTag.withUnsafeMutableBytes {
+          fixture.keyring.authenticate(message, with: key, into: $0)
+        }
+      })
+    XCTAssertEqual(afterTag, beforeTag)
+  }
+
+  /// A wrong current credential pays the rotation attempt but writes no
+  /// replacement record and leaves the original custody exactly usable by the
+  /// real current credential.
+  func testChangeCredentialWithWrongCurrentCredentialWritesNothingAndKeepsOldRecord() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let key = enrolledReference(enroll(fixture, random: random, record: &record))
+    else { return }
+    XCTAssertTrue(fixture.keyring.lock(key))
+    var output = [UInt8](repeating: 0x3c, count: record.count)
+    let originalOutput = output
+    let wrong: [UInt8] = [8, 6, 4, 2]
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: key,
+      record: record,
+      currentCredential: wrong,
+      newCredential: [1, 2, 3],
+      newIterations: 2_000,
+      output: &output,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.operationFailed))
+    XCTAssertEqual(output, originalOutput)
+    XCTAssertFalse(fixture.keyring.usable(key))
+    let realCurrentOpens = record.withUnsafeBytes { record in
+      credential.withUnsafeBytes { credential in
+        unlockEnrolledUserKey(
+          key, record: record, credential: credential, keyring: &fixture.keyring)
+      }
+    }
+    XCTAssertTrue(realCurrentOpens)
+  }
+
+  /// Shape is proved before replacement entropy. An unusable iteration count
+  /// therefore costs no random draw and writes no output byte.
+  func testChangeCredentialRejectsBadIterationCountBeforeEntropyOrOutput() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let key = enrolledReference(enroll(fixture, random: random, record: &record))
+    else { return }
+    XCTAssertTrue(fixture.keyring.lock(key))
+    var output = [UInt8](repeating: 0x99, count: record.count)
+    let randomBefore = random.calls
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: key,
+      record: record,
+      currentCredential: credential,
+      newCredential: [1, 2, 3],
+      newIterations: 999,
+      output: &output,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.malformedRequest))
+    XCTAssertEqual(random.calls, randomBefore)
+    XCTAssertEqual(output, [UInt8](repeating: 0x99, count: record.count))
+  }
+
+  /// Rotation is not a second unlock operation. An already usable key is
+  /// refused before entropy is consumed; callers must lock it first.
+  func testChangeCredentialRefusesAnUnlockedKeyBeforeEntropyOrOutput() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let key = enrolledReference(enroll(fixture, random: random, record: &record))
+    else { return }
+    XCTAssertTrue(fixture.keyring.usable(key))
+    var output = [UInt8](repeating: 0x77, count: record.count)
+    let randomBefore = random.calls
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: key,
+      record: record,
+      currentCredential: credential,
+      newCredential: [1, 2, 3],
+      newIterations: 2_000,
+      output: &output,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.operationFailed))
+    XCTAssertEqual(random.calls, randomBefore)
+    XCTAssertEqual(output, [UInt8](repeating: 0x77, count: record.count))
+  }
+
+  /// Randomness is needed only for the replacement salt. If the machine
+  /// cannot supply it, rotation writes no record and does not stretch either
+  /// credential or disturb the existing locked custody.
+  func testChangeCredentialRandomFailureWritesNothingBeforeStretching() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let key = enrolledReference(enroll(fixture, random: random, record: &record))
+    else { return }
+    XCTAssertTrue(fixture.keyring.lock(key))
+    random.failing = true
+    var output = [UInt8](repeating: 0x2d, count: record.count)
+    let randomBefore = random.calls
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: key,
+      record: record,
+      currentCredential: credential,
+      newCredential: [1, 2, 3],
+      newIterations: 2_000,
+      output: &output,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.randomUnavailable))
+    XCTAssertEqual(random.calls, randomBefore + 1)
+    XCTAssertEqual(output, [UInt8](repeating: 0x2d, count: record.count))
+    XCTAssertFalse(fixture.keyring.usable(key))
+    let oldStillOpens = record.withUnsafeBytes { record in
+      credential.withUnsafeBytes { credential in
+        unlockEnrolledUserKey(
+          key, record: record, credential: credential, keyring: &fixture.keyring)
+      }
+    }
+    XCTAssertTrue(oldStillOpens)
+  }
+
+  /// Rotation needs both credential-derived wrapping keys at once. A ring
+  /// without two free slots is a distinct capacity refusal before the salt
+  /// draw, not a cryptographic failure after expensive password stretching.
+  func testChangeCredentialFullKeyringIsRefusedBeforeEntropyOrStretching() {
+    let large = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    var record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    guard let largeKey = enrolledReference(enroll(large, random: random, record: &record))
+    else { return }
+    XCTAssertTrue(large.keyring.lock(largeKey))
+    let facts = record.withUnsafeBytes { userKeyEnrollmentFacts($0) }!
+    let wrapped = Array(record[facts.wrappedRange])
+    let crowded = UserKeyLifecycleFixture(capacity: 1)
+    let key = wrapped.withUnsafeBytes {
+      crowded.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    XCTAssertEqual(crowded.keyring.liveCount, crowded.keyring.capacity)
+    var output = [UInt8](repeating: 0x81, count: record.count)
+    let randomBefore = random.calls
+
+    let outcome = changeCredentialOutcome(
+      keyring: &crowded.keyring,
+      target: key,
+      record: record,
+      currentCredential: credential,
+      newCredential: [1, 2, 3],
+      newIterations: 2_000,
+      output: &output,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.keyringFull))
+    XCTAssertEqual(random.calls, randomBefore)
+    XCTAssertEqual(output, [UInt8](repeating: 0x81, count: record.count))
+    XCTAssertFalse(crowded.keyring.usable(key))
+  }
+
+  /// Generic Manage evidence precedes target lookup even for rotation, so a
+  /// missing right reveals nothing about whether a reference exists.
+  func testChangeCredentialMissingManageIsNotAnExistenceOracle() {
+    let fixture = UserKeyLifecycleFixture()
+    let random = UserKeyRandom()
+    let record = [UInt8](
+      repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+    var output = [UInt8](repeating: 0x55, count: record.count)
+    let randomBefore = random.calls
+
+    let outcome = changeCredentialOutcome(
+      keyring: &fixture.keyring,
+      target: 9999,
+      record: record,
+      currentCredential: credential,
+      newCredential: [1, 2, 3],
+      newIterations: 2_000,
+      output: &output,
+      manageAuthorized: false,
+      random: random)
+    XCTAssertEqual(outcome, .failed(.missingManageRight))
+    XCTAssertEqual(random.calls, randomBefore)
+    XCTAssertEqual(output, [UInt8](repeating: 0x55, count: record.count))
   }
 }

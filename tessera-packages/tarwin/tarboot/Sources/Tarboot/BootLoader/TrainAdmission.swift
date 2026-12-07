@@ -1,64 +1,19 @@
+import TarwinSecurity
+
 /// A Tarwin train or TIR version (`YY.M.W`) in its native-image wire form.
-public struct LoaderTrainVersion: Equatable, Comparable, Sendable {
-  public let year: UInt8
-  public let month: UInt8
-  public let week: UInt8
-
-  public init?(year: UInt8, month: UInt8, week: UInt8) {
-    guard (1...99).contains(year), (1...12).contains(month), (1...5).contains(week),
-      week <= thursdaysInMonth(year, month)
-    else { return nil }
-    self.year = year
-    self.month = month
-    self.week = week
-  }
-
-  public static func < (_ left: Self, _ right: Self) -> Bool {
-    if left.year != right.year { return left.year < right.year }
-    if left.month != right.month { return left.month < right.month }
-    return left.week < right.week
-  }
-}
-
-private func leapYear(_ year: Int) -> Bool {
-  year.isMultiple(of: 4)
-}
-
-private func daysInMonth(_ year: Int, _ month: Int) -> Int {
-  switch month {
-  case 2: return leapYear(year) ? 29 : 28
-  case 4, 6, 9, 11: return 30
-  default: return 31
-  }
-}
-
-/// Days since 1970-01-01 in the proleptic Gregorian calendar. Only positive
-/// modern years occur here, so the divisions are exact truncating divisions.
-private func daysFromCivil(_ year: Int, _ month: Int, _ day: Int) -> Int {
-  let adjustedYear = month <= 2 ? year - 1 : year
-  let era = adjustedYear / 400
-  let yearOfEra = adjustedYear - era * 400
-  let adjustedMonth = (month + 9) % 12
-  let dayOfYear = (153 * adjustedMonth + 2) / 5 + day - 1
-  let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
-  return era * 146097 + dayOfEra - 719468
-}
-
-private func thursdaysInMonth(_ year: UInt8, _ month: UInt8) -> UInt8 {
-  let y = 2000 + Int(year)
-  let m = Int(month)
-  var count: UInt8 = 0
-  for day in 1...daysInMonth(y, m) {
-    // The epoch day was a Thursday. Weekday zero means Thursday here.
-    if (daysFromCivil(y, m, day) + 3) % 7 == 3 { count += 1 }
-  }
-  return count
-}
+/// The canonical calendar type lives in the security package so boot-image
+/// admission and revocation evidence cannot implement the calendar twice.
+public typealias LoaderTrainVersion = TarwinSecurity.TarwinTrainVersion
 
 private func nextTrain(_ version: LoaderTrainVersion) -> LoaderTrainVersion? {
-  if version.week < thursdaysInMonth(version.year, version.month) {
-    return LoaderTrainVersion(year: version.year, month: version.month, week: version.week + 1)
-  }
+  // The canonical initializer is the only Thursday-calendar implementation.
+  // A representable later week in the same month is the next train; when none
+  // exists the first week of the next month is. This keeps expiry arithmetic
+  // exact without a second copy of leap-year, month-length or weekday rules.
+  if version.week < 5,
+    let laterWeek = LoaderTrainVersion(
+      year: version.year, month: version.month, week: version.week + 1)
+  { return laterWeek }
   if version.month == 12 {
     guard version.year != 99 else { return nil }
     return LoaderTrainVersion(year: version.year + 1, month: 1, week: 1)

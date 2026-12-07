@@ -29,6 +29,13 @@ public enum KernelImageInstallationRefusal: Equatable, Sendable {
   case malformedLoaderRecords
   /// The kernel profile carries loader records forbidden for that profile.
   case forbiddenLoaderRecords
+  /// A `.tirinit` section is present but is not a well-formed version-one
+  /// initializer table for this immutable image.
+  case malformedInitializers(BootImageInitializerRefusal)
+  /// The kernel profile carries initializers. tarboot enters the kernel only
+  /// at its signed kernel entry and has no initializer execution phase, so
+  /// such records can never have the meaning their producer encoded.
+  case forbiddenInitializers
   /// Segment copying, memory extent or relative-relocation validation failed.
   case stagingValidationRefused
 }
@@ -70,6 +77,15 @@ public func installKernelImageAdmission(
   guard actualProfile == 3, actualKind == 4 else {
     return fail(.wrongKernelProfile(profile: actualProfile, kind: actualKind))
   }
+  let reader = ELFReader(bytes: file)
+  let machine = reader.u16(18)
+  var initializerRefusal: BootImageInitializerRefusal?
+  guard let initializerCount = bootImageInitializerCount(
+    image, file: file, machine: machine, refusal: &initializerRefusal)
+  else {
+    return fail(.malformedInitializers(initializerRefusal ?? .malformedSection))
+  }
+  guard initializerCount == 0 else { return fail(.forbiddenInitializers) }
   guard let sectionRange = image.loaderRecords,
     sectionRange.lowerBound >= 0, sectionRange.upperBound <= file.count
   else { return fail(.malformedLoaderRecordLocation) }
@@ -78,8 +94,7 @@ public func installKernelImageAdmission(
   guard headers.lowerBound >= 64, headers.upperBound <= file.count,
     headers.count > 0, headers.count % 56 == 0
   else { return fail(.malformedProgramHeaderTable) }
-  let reader = ELFReader(bytes: file)
-  let page = imagePage(reader.u16(18))
+  let page = imagePage(machine)
   guard page != 0, virtualBase >= 1 << 63, physicalBase % page == 0,
     physicalBase <= UInt64.max - UInt64(memory.count - 1),
     imageContains(UInt64(memory.count), image.entry, 1)

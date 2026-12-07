@@ -4,7 +4,7 @@
 # mitigation lookup, canonical entitlement admission and operation decisions,
 # sandbox authority, IOMMU grant evidence, user-copy gating, protected-data
 # gating, executable mapping policy, key objects, volume keys, measurements,
-# cryptography and train revocation lookup. The source glob is deliberate:
+# cryptography, speculation-safe reference tables and train revocation lookup. The source glob is deliberate:
 # every file in the kernel module is part of this gate, so a new security file
 # cannot accidentally sit outside the no-allocation proof. It is not a
 # linked-kernel proof.

@@ -303,7 +303,8 @@ public struct MachineCache: Sendable {
     }
     candidates.sort { $0.lastUse < $1.lastUse }
     let total = survey.blobBytes
-    var toFree = total > policy.blobLimit ? total - policy.blobLimit : 0
+    let budget = policy.budget(cached: total, available: survey.availableBytes)
+    var toFree = total > budget ? total - budget : 0
     if let available = survey.availableBytes {
       let afterOtherRemovals = available + plan.snapshotBytes + plan.treeListingBytes + plan.strayBytes
       if afterOtherRemovals < policy.freeSpaceFloor {
@@ -342,11 +343,13 @@ public struct MachineCache: Sendable {
   /// one a reader holds open (`BlobCache.openForReading`) stays.
   public func trim(_ plan: Plan) -> Outcome {
     var outcome = Outcome()
+    let index = CacheIndex(store: store)
     for blob in plan.evictedBlobs {
       switch BlobCache.removeUnlessOpen(blob.file) {
       case .removed:
         outcome.evictedBlobs += 1
         outcome.evictedBytes += blob.size
+        index.removed(size: blob.size)
       case .inUse:
         outcome.blobsInUse += 1
       case .failed(let reason):
@@ -363,6 +366,7 @@ public struct MachineCache: Sendable {
       if removeFile(listing.file, failures: &outcome.failures) {
         outcome.removedTreeListings += 1
         outcome.treeListingBytes += listing.size
+        index.removed(size: listing.size)
         removeEmptyTreeShardDirectories(of: listing.file)
       }
     }
@@ -375,11 +379,151 @@ public struct MachineCache: Sendable {
     return outcome
   }
 
-  /// Survey, plan and trim in one step: what the daemon runs after a sync
-  /// and every hour.
+  /// Survey, plan and trim in one step: `cairn cache trim`. It measures
+  /// the whole cache, so it also sets the eviction index's ledger to what
+  /// it measured (and builds the index on a home from before it).
   @discardableResult
   public func trim(workspaces: [WorkspaceState], pinned: Set<String> = []) -> Outcome {
-    trim(plan(survey(), workspaces: workspaces, pinned: pinned))
+    let measured = survey()
+    let index = CacheIndex(store: store)
+    if index.exists {
+      index.setBytes(measured.blobBytes + measured.treeListingBytes)
+    } else {
+      index.rebuild(from: measured)
+    }
+    return trim(plan(measured, workspaces: workspaces, pinned: pinned))
+  }
+
+  // MARK: - per workspace
+
+  /// What Cairn keeps on this machine for one workspace, beside the shared
+  /// cache. Its folder's own files (sources it changed, build output) are
+  /// the workspace's, not Cairn's, and are not measured here.
+  public struct WorkspaceUsage: Sendable, Equatable {
+    public var id: String
+    public var repo: String
+    public var root: String
+    /// The record (`<id>.kten`).
+    public var recordBytes: UInt64
+    /// The file-hash cache (`<id>.hashes`), rebuilt when lost.
+    public var hashBytes: UInt64
+    /// The snapshot list of its base, shared by every workspace on that base.
+    public var baseSnapshot: String?
+
+    public var bytes: UInt64 { recordBytes + hashBytes }
+  }
+
+  /// Per-workspace usage: a few `lstat`s per workspace.
+  public func workspaceUsage(_ workspaces: [WorkspaceState]) -> [WorkspaceUsage] {
+    workspaces.map { state in
+      WorkspaceUsage(
+        id: state.id, repo: state.repo, root: state.root,
+        recordBytes: statusOf(store.workspaceFile(id: state.id))?.size ?? 0,
+        hashBytes: statusOf(store.hashesFile(id: state.id))?.size ?? 0,
+        baseSnapshot: "\(sanitize(state.repo))@\(state.base)")
+    }
+  }
+
+  // MARK: - routine maintenance
+
+  /// Partial downloads older than this belong to a process that is gone.
+  static let partialMinimumAge: TimeInterval = 60 * 60
+
+  /// What the daemon's routine maintenance did.
+  public struct Maintenance: Sendable, Equatable {
+    /// The eviction, when the cache was over its budget.
+    public var eviction = CacheIndex.Eviction()
+    /// The budget the cache was held to, and what it held before.
+    public var budget: UInt64 = 0
+    public var cachedBefore: UInt64 = 0
+    public var removedSnapshots = 0
+    public var snapshotBytes: UInt64 = 0
+    public var removedStrayFiles = 0
+    public var strayBytes: UInt64 = 0
+    /// Whether this run built the index (once per home).
+    public var rebuiltIndex = false
+
+    public var freedBytes: UInt64 { eviction.removedBytes + snapshotBytes + strayBytes }
+  }
+
+  /// The daemon's routine maintenance, costing what it removes rather than
+  /// what the cache holds:
+  ///
+  /// - least recently used blobs and folder listings go through the
+  ///   eviction index until the cache is within its budget (never a blob a
+  ///   conflict, a pinned folder or this machine needs, never one open);
+  /// - snapshot lists no workspace needs go (the list folder holds a few per
+  ///   repository);
+  /// - records of gone workspaces and partial downloads of dead processes go.
+  ///
+  /// Only the first run on a home from before the index measures the whole
+  /// cache, to build it.
+  public func maintain(workspaces: [WorkspaceState]) -> Maintenance {
+    var outcome = Maintenance()
+    let index = CacheIndex(store: store)
+    if !index.exists {
+      index.rebuild(from: survey())
+      outcome.rebuiltIndex = true
+    }
+
+    // Snapshot lists and stray records: small folders, listed whole.
+    var small = Survey()
+    for name in listDirectory(store.snapshotsDirectory) ?? [] {
+      let file = store.snapshotsDirectory.appendingPathComponent(name)
+      guard let status = statusOf(file), status.isFile else { continue }
+      small.snapshots.append(Self.snapshotRecord(file: file, size: status.size))
+    }
+    small.strayRecords = strayRecords(workspaces: workspaces)
+    let partials = BlobCache.partialDirectory(in: store.blobsDirectory)
+    for name in listDirectory(partials) ?? [] {
+      let file = partials.appendingPathComponent(name)
+      guard let status = statusOf(file), status.isFile,
+        Date().timeIntervalSince(status.modified) > Self.partialMinimumAge
+      else { continue }
+      small.partialBlobs.append(StrayRecord(file: file, size: status.size))
+    }
+    let smallPlan = plan(small, workspaces: workspaces)
+    let smallOutcome = trim(smallPlan)
+    outcome.removedSnapshots = smallOutcome.removedSnapshots
+    outcome.snapshotBytes = smallOutcome.snapshotBytes
+    outcome.removedStrayFiles = smallOutcome.removedStrayFiles
+    outcome.strayBytes = smallOutcome.strayBytes
+
+    // The budget: one ledger read and one `statvfs`.
+    let cached = index.bytes()
+    let available = availableSpace(at: store.home)
+    outcome.cachedBefore = cached
+    outcome.budget = policy.budget(cached: cached, available: available)
+    let toFree = policy.bytesToFree(cached: cached, available: available)
+    guard toFree > 0 else { return outcome }
+    let pins = Self.pinnedBlobs(in: workspaces).union(pinnedFolderBlobs(in: workspaces))
+    outcome.eviction = index.evict(bytesToFree: toFree) { relative in
+      let name = (relative as NSString).lastPathComponent
+      if pins.contains(name) { return true }
+      // A blob made here may have been downloaded first and journaled then.
+      return relative.hasPrefix("blobs/")
+        && hasXattr(index.root.appendingPathComponent(relative), BlobCache.localAttribute)
+    }
+    return outcome
+  }
+
+  /// Files under `workspaces/` that no workspace record claims and that are
+  /// old enough not to belong to a mount in progress: one listing of a
+  /// folder that holds a few files per workspace.
+  func strayRecords(workspaces: [WorkspaceState]) -> [StrayRecord] {
+    let records = Set(workspaces.map(\.id))
+    var strays: [StrayRecord] = []
+    for name in listDirectory(store.workspacesDirectory) ?? [] {
+      let file = store.workspacesDirectory.appendingPathComponent(name)
+      guard let status = statusOf(file), !status.isDirectory else { continue }
+      let isTemporary = name.hasPrefix(".") && name.contains(".tmp")
+      let workspaceId = String(name.prefix { $0 != "." })
+      if (!isTemporary && records.contains(workspaceId)) || name == ".DS_Store" { continue }
+      if name.hasSuffix(".kten") || name.hasSuffix(".json") { continue }
+      guard Date().timeIntervalSince(status.modified) > Self.strayFileMinimumAge else { continue }
+      strays.append(StrayRecord(file: file, size: status.size))
+    }
+    return strays
   }
 
   private func removeFile(_ file: URL, failures: inout [String]) -> Bool {

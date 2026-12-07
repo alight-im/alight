@@ -93,8 +93,24 @@ public enum AArch64BootOptionalFeatureBit {
   public static let i8mm: UInt64 = 1 << 25
 }
 
-/// x64 optional-feature positions whose evidence the boot loader can encode
-/// as TVISA feature names (decision BO-088).
+
+/// Canonical machine-wide x64 optional-feature evidence after pairwise
+/// intersection. AVX10 vector-length rows participate in the intersection so
+/// a heterogeneous machine cannot keep the AVX10 publication closure when no
+/// one vector length is common to every CPU. The width rows themselves are
+/// machine evidence, never TVISA feature names.
+public func x64CanonicalCommonOptionalFeatures(_ bits: UInt64) -> UInt64 {
+  var canonical = bits
+  let widths = bits & ((1 << 4) | (1 << 5) | (1 << 6))
+  if widths == 0 { canonical &= ~X64BootOptionalFeatureBit.avx10Closure }
+  return canonical
+}
+
+/// x64 optional-feature positions preserved by boot-time processor admission.
+/// The closure positions are TVISA feature evidence (decisions BO-088 through
+/// BO-100); the AVX10 width positions are machine evidence used only to make
+/// the closure's machine-wide intersection exact and are never encoded as
+/// feature names.
 public enum X64BootOptionalFeatureBit {
   /// Evidence for the complete feature set `x64.v4` adds to `x64.v3`: the
   /// AVX-512 foundation, byte and word, conflict, doubleword and quadword
@@ -106,12 +122,21 @@ public enum X64BootOptionalFeatureBit {
   /// configuration and tile-data state components.
   public static let amxClosure: UInt64 = 1 << 1
   /// Evidence for the complete AVX10.2 publication closure: the AVX10
-  /// architecture bit and version, every AVX-512 subset `x64.avx10_2`
-  /// names, and the wide-vector XSAVE state components.
+  /// architecture bit, version at least two, at least one implemented vector
+  /// length, every AVX-512 subset `x64.avx10_2` names, and the wide-vector
+  /// XSAVE state components. Machine-wide use additionally requires a vector
+  /// length common to every CPU, canonicalized by
+  /// `x64CanonicalCommonOptionalFeatures`.
   public static let avx10Closure: UInt64 = 1 << 2
   /// Evidence for the complete APX feature closure: the APX instruction
   /// bit and the XSAVE extended-register state component.
   public static let apxClosure: UInt64 = 1 << 3
+  /// AVX10 vector-length machine evidence. These rows are intersected across
+  /// CPUs but never encoded as TVISA feature names; they exist so disjoint
+  /// per-CPU widths cannot leave the publication closure looking machine-wide.
+  public static let avx10Vector128: UInt64 = 1 << 4
+  public static let avx10Vector256: UInt64 = 1 << 5
+  public static let avx10Vector512: UInt64 = 1 << 6
 }
 
 /// rv64 optional-feature positions whose evidence the boot loader can encode
@@ -171,17 +196,18 @@ private func x64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int)
   // The AVX10 evidence bit denotes its complete publication closure,
   // including the x64.v4 vector closure, even when a caller did not also
   // pass the redundant bit-0 evidence.
-  let avx512Publication = featureBit(bits, X64BootOptionalFeatureBit.avx512Closure)
-    || featureBit(bits, X64BootOptionalFeatureBit.avx10Closure)
-  if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
+  let canonical = x64CanonicalCommonOptionalFeatures(bits)
+  let avx512Publication = featureBit(canonical, X64BootOptionalFeatureBit.avx512Closure)
+    || featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure)
+  if featureBit(canonical, X64BootOptionalFeatureBit.amxClosure) {
     addFeatureToEncodingShape("amx_bf16", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("amx_int8", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("amx_tile", bytes: &bytes, count: &count)
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.apxClosure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.apxClosure) {
     addFeatureToEncodingShape("apx_f", bytes: &bytes, count: &count)
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     addFeatureToEncodingShape("avx10_1", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx10_2", bytes: &bytes, count: &count)
   }
@@ -192,7 +218,7 @@ private func x64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int)
     addFeatureToEncodingShape("avx512f", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512vl", bytes: &bytes, count: &count)
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     addFeatureToEncodingShape("avx512bf16", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512bitalg", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512fp16", bytes: &bytes, count: &count)
@@ -226,7 +252,10 @@ private func rv64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int
 /// whose admitted common optional-feature bits are `commonOptionalFeatures`.
 /// Unknown machines have no encoding. Bits this tarboot does not know as
 /// TVISA feature names are simply not encoded: omitting a feature is
-/// conservative evidence and can only refuse, never admit, a target.
+/// conservative evidence and can only refuse, never admit, a target. On x64
+/// the AVX10 vector-width rows are such machine evidence; the writer first
+/// canonicalizes the machine-wide intersection so disjoint widths cannot
+/// release the publication closure.
 public func admittedCPUFeatureSetByteCount(
   machine: UInt16, commonOptionalFeatures: UInt64
 ) -> Int {
@@ -345,36 +374,37 @@ private func writeX64FeatureSequence(
   output[0] = UInt8(truncatingIfNeeded: shape.count)
   output[1] = UInt8(truncatingIfNeeded: shape.count >> 8)
   var position = 2
-  let avx512Publication = featureBit(bits, X64BootOptionalFeatureBit.avx512Closure)
-    || featureBit(bits, X64BootOptionalFeatureBit.avx10Closure)
+  let canonical = x64CanonicalCommonOptionalFeatures(bits)
+  let avx512Publication = featureBit(canonical, X64BootOptionalFeatureBit.avx512Closure)
+    || featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure)
   // Canonical TVISA order: the x64.v3 names, with the APX, AMX, AVX10
   // and AVX-512 publication features inserted exactly where the sorted
   // wire format puts them.
   guard writeFeatureName("aes", into: output, position: &position) else { return nil }
-  if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.amxClosure) {
     guard writeFeatureName("amx_bf16", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.amxClosure) {
     guard writeFeatureName("amx_int8", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.amxClosure) {
     guard writeFeatureName("amx_tile", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.apxClosure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.apxClosure) {
     guard writeFeatureName("apx_f", into: output, position: &position) else { return nil }
   }
   guard writeFeatureName("avx", into: output, position: &position) else { return nil }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx10_1", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx10_2", into: output, position: &position) else { return nil }
   }
   guard writeFeatureName("avx2", into: output, position: &position) else { return nil }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512bf16", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512bitalg", into: output, position: &position) else { return nil }
   }
   if avx512Publication {
@@ -389,25 +419,25 @@ private func writeX64FeatureSequence(
   if avx512Publication {
     guard writeFeatureName("avx512f", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512fp16", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512ifma", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512vbmi", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512vbmi2", into: output, position: &position) else { return nil }
   }
   if avx512Publication {
     guard writeFeatureName("avx512vl", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512vnni", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+  if featureBit(canonical, X64BootOptionalFeatureBit.avx10Closure) {
     guard writeFeatureName("avx512vpopcntdq", into: output, position: &position) else { return nil }
   }
   guard writeFeatureName("bmi1", into: output, position: &position) else { return nil }
@@ -499,8 +529,10 @@ private func writeRV64FeatureSequence(
 /// Write the canonical trusted CPU-feature set established by boot-time
 /// processor admission. The input bits must be the intersection in
 /// `PlatformAdmission.commonOptionalFeatures`, so a heterogeneous machine
-/// reports only what every core has. This is an encoding primitive only; it
-/// establishes no CPU support itself. The output is strictly sorted wire
+/// reports only what every core has. x64 input is canonicalized with
+/// `x64CanonicalCommonOptionalFeatures`, so callers do not duplicate the
+/// vector-width rule. This is an encoding primitive only; it establishes no
+/// CPU support itself. The output is strictly sorted wire
 /// format and includes baseline features because the admission token exists
 /// only after every core passed its architecture's mandatory evidence.
 /// Nothing is written when the output is too small or its extent wraps.

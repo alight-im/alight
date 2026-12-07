@@ -12,9 +12,13 @@ import TarwinBoot
 ///
 /// - word 0: format version, exactly 1
 /// - words 1...3: extension presence bits 0...191, using AR-011's numbering
-/// - word 4: exact `sbi_get_spec_version` return, zero-extended
+/// - word 4: exact successful `sbi_get_spec_version` value, zero-extended;
+///   bit 31 and every upper word bit are reserved and must be zero
 /// - word 5: mmu-type bitmask, bit 0 Sv48 and bit 1 Sv57
 /// - word 6: architectural `vlenb` byte count
+///
+/// Version one is exactly these seven words; a later format must advance the
+/// version rather than appending unversioned tail evidence.
 ///
 /// The snapshot says what the hart implements. Whether the platform gives
 /// the hart an IMSIC interrupt file and an APLIC that delivers to it is not
@@ -218,11 +222,14 @@ public let rv64SupervisorIntegrityWords = 9
 /// it sets to one when the record is complete, and the integrity record.
 public let rv64HartProbeWords = 2 + rv64SupervisorIntegrityWords
 
-/// Reduce one hart's record. Nil when the record is not that long.
+/// Reduce one hart's record. Nil unless the record is exactly nine words:
+/// trailing bytes are not harmless padding in a fixed wire record, so a
+/// probe that produced them did not produce the evidence format tarboot is
+/// entitled to trust.
 public func rv64SupervisorIntegrityEvidence(
   _ raw: UnsafeBufferPointer<UInt64>
 ) -> RV64SupervisorIntegrityEvidence? {
-  guard raw.count >= rv64SupervisorIntegrityWords else { return nil }
+  guard raw.count == rv64SupervisorIntegrityWords else { return nil }
   let firmwareFeatures = raw[1] == 0 && raw[2] != 0
   func feature(observed: Bool, at index: Int) -> RV64SupervisorFeature {
     if observed { return .inForce }
@@ -247,7 +254,10 @@ public func admitRV64ProcessorEvidence(
   _ raw: UnsafeBufferPointer<UInt64>, interrupts: RV64InterruptEvidence,
   integrity: RV64SupervisorIntegrityEvidence
 ) -> RV64ProcessorAdmission? {
-  guard raw.count >= 7, raw[0] == 1 else { return nil }
+  // `sbi_get_spec_version` is a 32-bit successful value. Its bit 31 is
+  // reserved and the zero-extended snapshot cannot carry upper word bits;
+  // either one means the caller did not reduce firmware's answer exactly.
+  guard raw.count == 7, raw[0] == 1, raw[4] <= 0x7fff_ffff else { return nil }
   func has(_ bit: UInt64) -> Bool {
     let word = 1 + bit / 64
     return word < 4 && raw[Int(word)] & (UInt64(1) << (bit % 64)) != 0

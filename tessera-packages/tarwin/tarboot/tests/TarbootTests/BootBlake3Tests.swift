@@ -4,6 +4,45 @@ import KCore
 import XCTest
 
 final class BootBlake3Tests: XCTestCase {
+  private final class InstrumentedBulkSource: BootBulkByteSource {
+    var bytes: [UInt8]
+    var byteReads = 0
+    var bulkReads = 0
+    var maximumBulkRead = 0
+    var failBulkReads = false
+
+    init(bytes: [UInt8]) { self.bytes = bytes }
+
+    func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+    func byteAt(_ offset: UInt64) -> UInt8 {
+      byteReads += 1
+      return bytes[Int(offset)]
+    }
+
+    func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+      bulkReads += 1
+      maximumBulkRead = max(maximumBulkRead, output.count)
+      guard !failBulkReads, offset <= UInt64(bytes.count),
+        UInt64(output.count) <= UInt64(bytes.count) - offset,
+        output.count == 0 || output.baseAddress != nil
+      else { return false }
+      if output.count != 0 {
+        bytes.withUnsafeBytes { source in
+          output.baseAddress!.copyMemory(
+            from: source.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+        }
+      }
+      return true
+    }
+  }
+
+  private func digestBytes(_ digest: InlineArray<32, UInt8>) -> [UInt8] {
+    var bytes: [UInt8] = []
+    for index in 0..<32 { bytes.append(digest[index]) }
+    return bytes
+  }
+
   private func digestHex(_ count: Int) -> String {
     var bytes = [UInt8](repeating: 0, count: count)
     for index in 0..<count { bytes[index] = UInt8((index * 37 + count) & 0xff) }
@@ -54,6 +93,86 @@ final class BootBlake3Tests: XCTestCase {
         XCTAssertEqual(hex, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
       }
     }
+  }
+
+  func testBulkDigestMatchesByteDigestAcrossChunkTreeAndOffsetBoundaries() {
+    for count in [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 4097] {
+      var bytes = [UInt8](repeating: 0, count: count + 52)
+      for index in bytes.indices {
+        bytes[index] = UInt8((index &* 37 &+ count &+ 11) & 0xff)
+      }
+      let source = InstrumentedBulkSource(bytes: bytes)
+      var scratch = BootBlake3Scratch()
+      for offset in [0, 7, 52] {
+        let length = UInt64(count)
+        guard let expected = bootBlake3(
+          source, offset: UInt64(offset), length: length, scratch: &scratch)
+        else {
+          XCTFail("byte-source digest rejected count \(count) at offset \(offset)")
+          return
+        }
+        source.byteReads = 0
+        source.bulkReads = 0
+        source.maximumBulkRead = 0
+        guard let bulk = bootBlake3Bulk(
+          source, offset: UInt64(offset), length: length, scratch: &scratch)
+        else {
+          XCTFail("bulk digest rejected count \(count) at offset \(offset)")
+          return
+        }
+        XCTAssertEqual(digestBytes(bulk), digestBytes(expected), "count \(count), offset \(offset)")
+        XCTAssertEqual(source.byteReads, 0, "bulk transport must not fall back to byte reads")
+        XCTAssertLessThanOrEqual(source.maximumBulkRead, 1024)
+        XCTAssertEqual(source.bulkReads, count == 0 ? 0 : (count + 1023) / 1024)
+      }
+    }
+  }
+
+  func testBulkDigestFailureAndScratchReuseAreExactRefusalBehavior() {
+    let count = 2049
+    var bytes = [UInt8](repeating: 0, count: count)
+    for index in bytes.indices { bytes[index] = UInt8((index &* 41 &+ 3) & 0xff) }
+    let source = InstrumentedBulkSource(bytes: bytes)
+    var scratch = BootBlake3Scratch()
+    guard let digest = bootBlake3Bulk(source, offset: 0, length: UInt64(count), scratch: &scratch)
+    else {
+      XCTFail("initial bulk digest must succeed")
+      return
+    }
+    digestBytes(digest).withUnsafeBytes { expected in
+      XCTAssertTrue(bootMemberDigestMatchesBulk(
+        source, offset: 0, length: UInt64(count), expected: expected, scratch: &scratch))
+      // Frontier reuse must not alter either digest or comparison behavior.
+      XCTAssertTrue(bootMemberDigestMatchesBulk(
+        source, offset: 0, length: UInt64(count), expected: expected, scratch: &scratch))
+      source.failBulkReads = true
+      XCTAssertNil(bootBlake3Bulk(source, offset: 0, length: UInt64(count), scratch: &scratch))
+      XCTAssertFalse(bootMemberDigestMatchesBulk(
+        source, offset: 0, length: UInt64(count), expected: expected, scratch: &scratch))
+      source.failBulkReads = false
+      XCTAssertTrue(bootMemberDigestMatchesBulk(
+        source, offset: 0, length: UInt64(count), expected: expected, scratch: &scratch))
+    }
+    XCTAssertNil(bootBlake3Bulk(source, offset: 1, length: UInt64(count), scratch: &scratch))
+  }
+
+  func testFourMiBBulkDigestUsesLinearBoundedTransport() {
+    let count = 4 << 20
+    var bytes = [UInt8](repeating: 0, count: count)
+    for index in bytes.indices { bytes[index] = UInt8((index &* 37 &+ 11) & 0xff) }
+    let source = InstrumentedBulkSource(bytes: bytes)
+    var scratch = BootBlake3Scratch()
+    guard let digest = bootBlake3Bulk(source, offset: 0, length: UInt64(count), scratch: &scratch)
+    else {
+      XCTFail("4 MiB bulk member must hash")
+      return
+    }
+    var nonzero = false
+    for byte in digestBytes(digest) where byte != 0 { nonzero = true }
+    XCTAssertTrue(nonzero)
+    XCTAssertEqual(source.byteReads, 0)
+    XCTAssertEqual(source.bulkReads, count / 1024)
+    XCTAssertLessThanOrEqual(source.maximumBulkRead, 1024)
   }
 
   func testBootSetAuthenticationUsesStreamingBlake3Members() {

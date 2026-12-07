@@ -80,6 +80,10 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   guard let acpi = firmwareACPIVersion(tables, in: snapshot) else {
     return refuseMachine(console, "no ACPI version")
   }
+  guard let rimtNodeIndex = arena.array(
+    RIMTNodeIndexEntry.self,
+    max(1, firmwareRIMTNodeIndexCapacity(tables, in: snapshot) ?? 0))
+  else { return efiUnsupported }
   // Firmware closed the platform hierarchy before starting this application:
   // the counter is the index its own password writes (decision BO-067).
   let floor = firmware.securityVersionFloor(
@@ -98,7 +102,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
     firmwareMajor: UInt16(mode.revision >> 16),
     firmwareMinor: UInt16((mode.revision & 0xffff) / 10),
     tableMajor: UInt16(acpi.major), tableMinor: UInt16(acpi.minor),
-    iommuCoversAll: firmwareIOMMUCoversAllDevices(tables, in: snapshot),
+    iommuCoversAll: firmwareIOMMUCoversAllDevices(tables, in: snapshot, rimtNodeIndex: rimtNodeIndex),
     protectedRoot: protectedRoot, monotonicCounter: floor != nil,
     sealedStorage: sealedStorage, entropySource: entropy,
     memoryBytes: firmwareInstalledMemoryBytes(tables, in: snapshot),
@@ -228,19 +232,33 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
       archiveSignature: { archive, signature in
         guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: signature),
           let buffers = workspace(sizes)
-        else { return false }
+        else { return nil }
         var scratch = BootBlake3Scratch()
         signer = verifyBootSetArchiveSignature(
           archive: MemoryBytes(archive), envelope: signature, revocations: revocations,
           at: now, transcriptScratch: transcript, digestScratch: &scratch,
           workspace: buffers, trustStore: enrolled)
-        return signer != nil
+        return signer
       },
       machine: ElfMachine.rv64,
       currentTrain: train,
       architectureBaselineSupported: true,
       trustedFeatures: UnsafeRawBufferPointer(rebasing: features[..<featureBytes]),
       processVScale: bootVectorScale(machine: ElfMachine.rv64),
+      nativeImageAdmission: { _, image, notes in
+        // Section 7.1 for every early native image: its own embedded proof.
+        // The archive signature proves membership, never certificate-chain
+        // enrollment, revocation or the hybrid signatures of the member.
+        guard let sizes = bootKernelAuthenticationBufferSizes(kernel: image, notes: notes),
+          let buffers = workspace(sizes),
+          let count = bootKernelSigningTranscriptBytes(kernel: image, notes: notes),
+          let message = arena.bytes(count)
+        else { return nil }
+        return authenticateBootNativeImage(
+          image: image, notes: notes, revocations: revocations, at: now,
+          transcriptScratch: message, digestScratch: &kernelDigestScratch,
+          workspace: buffers, trustStore: enrolled)
+      },
       kernelAdmission: { kernel, notes in
         // Decision BO-052: the kernel's own signature, by the boot set's signer.
         guard let signer,

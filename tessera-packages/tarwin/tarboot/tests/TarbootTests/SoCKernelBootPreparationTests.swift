@@ -162,10 +162,14 @@ private func withSoCKernelBootResult(
                               defer { entropyPhase += 1 }
                               if entropyPhase == 0 {
                                 events.append("entropyVirtual")
-                              } else {
-                                events.append("entropyPhysical")
+                                return 0
                               }
-                              return 0
+                              events.append("entropyPhysical")
+                              // In this fixture the uniform position space has a
+                              // three-word rejection tail. A word just beyond it
+                              // selects rank zero on the first physical draw,
+                              // while zero itself is correctly rejected.
+                              return 3
                             },
                             memoryForPhysical: memoryForPhysical,
                             initialBootInfo: initialBootInfo,
@@ -179,8 +183,9 @@ private func withSoCKernelBootResult(
                               events.append("signature")
                               // The class is known once the signature verified.
                               verified = signer
-                              return bytes.count == fixture.archive.data.count
+                              let authenticated = bytes.count == fixture.archive.data.count
                                 && bytes.baseAddress == archive.baseAddress
+                              return authenticated ? (signer ?? .tesseraRelease) : nil
                             },
                             measure: { bootSet, configuration in
                               events.append("measure")
@@ -192,6 +197,7 @@ private func withSoCKernelBootResult(
                             architectureBaselineSupported: true,
                             trustedFeatures: trusted,
                             processVScale: scale,
+                            nativeImageAdmission: { _, _, _ in .tesseraRelease },
                             kernelAdmission: { file, notes in
                               events.append(
                                 physical[0x22000] == 0x54 ? "kernelAfterHandoff" : "kernelBeforeHandoff")
@@ -277,10 +283,10 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
   #expect(events == [
     "signature", "floor", "measure", "entropyVirtual", "entropyPhysical", "kernelAfterHandoff",
   ])
-  #expect(prepared?.installed.physicalBase == 0x26000)
-  #expect(prepared?.installed.entryPhysical == 0x26002)
+  #expect(prepared?.installed.physicalBase == 0x29000)
+  #expect(prepared?.installed.entryPhysical == 0x29002)
   #expect(prepared?.bootInfo.kernelVirtual == 0xffff_8000_0000_0000)
-  #expect(prepared?.bootInfo.kernelPhysical == 0x26000)
+  #expect(prepared?.bootInfo.kernelPhysical == 0x29000)
   #expect(prepared?.bootInfo.bootSet == 0x1000)
   #expect(prepared?.bootInfo.bootSetSize == UInt64(fixture.archive.data.count))
   #expect(prepared?.bootInfo.mapAddress == 0x23000)
@@ -291,8 +297,8 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
     let map = UnsafeRawBufferPointer(rebasing: physical[0x23000..<0x26000])
     #expect(readHandoff(block: block, at: 0x22000, map: map, at: 0x23000) != nil)
   }
-  #expect(Array(memory[0x26000..<0x26004]) == [1, 2, 3, 4])
-  #expect(Array(memory[0x28000..<0x28008]) == [
+  #expect(Array(memory[0x29000..<0x29004]) == [1, 2, 3, 4])
+  #expect(Array(memory[0x2b000..<0x2b008]) == [
     0x10, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff,
   ])
 }
@@ -582,7 +588,7 @@ private struct SoCTransferPhysicalMemory: ByteSource {
     let status = deviceTreeProperty(tree, path: "/soc/serial@9000000", name: "status")
     #expect(status.map { Array($0) } == Array("okay".utf8) + [0])
   }
-  #expect(Array(memory[0x26000..<0x26004]) == [1, 2, 3, 4])
+  #expect(Array(memory[0x29000..<0x29004]) == [1, 2, 3, 4])
 }
 
 @Test func soCKernelBootRefusesABootSetWhoseOverlayDoesNotApplyBeforeInstallingAnything() {
@@ -683,7 +689,7 @@ private func soCSecurityState(
   // signing classes, and the filtered word reaches the block at offset 200
   // exactly as the configuration asked (decision BO-095).
   let fixture = SoCPreparationFixture(
-    configuration: soCBootConfiguration(options: "0,1,2,3,4"))
+    configuration: soCBootConfiguration(flags: "\"debug\"", options: "0,1,2,3,4"))
   var events: [String] = []
   var memory: [UInt8] = []
   var prepared = false

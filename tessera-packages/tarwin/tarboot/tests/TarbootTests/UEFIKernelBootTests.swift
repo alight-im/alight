@@ -60,3 +60,118 @@ import Testing
   #expect(!covered(adjacent, base: p, length: 0))
   #expect(!covered(adjacent, base: UInt64.max - p + 1, length: p))
 }
+
+#if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
+  private typealias BootPairRelease = @convention(c) (UInt64, UInt) -> UInt
+  private typealias BootPairMap = @convention(c) (
+    UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt>,
+    UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt32>
+  ) -> UInt
+  private typealias BootPairExit = @convention(c) (UnsafeRawPointer, UInt) -> UInt
+
+  nonisolated(unsafe) private var bootPairReleaseCalls: [(base: UInt64, count: UInt)] = []
+  nonisolated(unsafe) private var bootPairReleaseRefusedBase: UInt64 = 0
+
+  private let bootPairRelease: BootPairRelease = { base, count in
+    bootPairReleaseCalls.append((base, count))
+    return base == bootPairReleaseRefusedBase ? 1 : 0
+  }
+  private let bootPairMap: BootPairMap = { _, _, _, _, _ in 1 }
+  private let bootPairExit: BootPairExit = { _, _ in 1 }
+
+  private func bootPairTableHeader(_ bytes: UnsafeMutableRawBufferPointer, _ signature: UInt64) {
+    bytes.storeBytes(of: signature, as: UInt64.self)
+    bytes.storeBytes(of: UInt32(bytes.count), toByteOffset: 12, as: UInt32.self)
+    var crc = UInt32.max
+    for byte in bytes {
+      crc ^= UInt32(byte)
+      for _ in 0..<8 { crc = crc & 1 == 1 ? (crc >> 1) ^ 0xedb8_8320 : crc >> 1 }
+    }
+    bytes.storeBytes(of: ~crc, toByteOffset: 16, as: UInt32.self)
+  }
+
+  private func withBootPairFirmware<R>(
+    _ body: (borrowing FirmwareBootServices) throws -> R
+  ) rethrows -> R? {
+    var boot = [UInt64](repeating: 0, count: 41)
+    var system = [UInt64](repeating: 0, count: 15)
+    var image: UInt = 0
+    return try boot.withUnsafeMutableBytes { bootBytes in
+      bootBytes.storeBytes(of: bootPairRelease, toByteOffset: 48, as: BootPairRelease.self)
+      bootBytes.storeBytes(of: bootPairMap, toByteOffset: 56, as: BootPairMap.self)
+      bootBytes.storeBytes(of: bootPairExit, toByteOffset: 232, as: BootPairExit.self)
+      bootPairTableHeader(bootBytes, 0x5652_4553_544f_4f42)
+      return try system.withUnsafeMutableBytes { systemBytes in
+        systemBytes.storeBytes(
+          of: bootBytes.baseAddress!, toByteOffset: 96, as: UnsafeMutableRawPointer.self)
+        bootPairTableHeader(systemBytes, 0x5453_5953_2049_4249)
+        return try withUnsafePointer(to: &image) { imagePointer in
+          guard let firmware = FirmwareBootServices(
+            image: UnsafeRawPointer(imagePointer), system: systemBytes.baseAddress!)
+          else { return nil }
+          return try body(firmware)
+        }
+      }
+    }
+  }
+
+  private func bootPairForReleaseTest(
+    archiveBase: UInt64, signatureBase: UInt64
+  ) -> UEFIBootSetPair {
+    UEFIBootSetPair(
+      archivePages: FirmwareBootServices.LoaderPages(base: archiveBase, count: 2),
+      archiveBytes: 5000,
+      signaturePages: FirmwareBootServices.LoaderPages(base: signatureBase, count: 1),
+      signatureBytes: 300)
+  }
+
+  @Test func uefiOverlayRefusalIsExactAndChargeableUnlikeMachinePreparationFailure() {
+    for overlayRefused in [false, true] {
+      let outcome = uefiMeasuredKernelPreparationFailure(
+        .handoffPreparationRefused, deviceTreeOverlayRefused: overlayRefused)
+      if overlayRefused {
+        guard case .deviceTreeOverlayRefused = outcome else {
+          Issue.record("an overlay refusal was erased as generic preparation failure")
+          continue
+        }
+      } else {
+        guard case .handoffPreparationRefused = outcome else {
+          Issue.record("a machine preparation failure acquired overlay provenance")
+          continue
+        }
+      }
+      #expect(
+        uefiPreparationChargesRefusedBootSet(
+          .handoffPreparationRefused, deviceTreeOverlayRefused: overlayRefused)
+          == overlayRefused)
+    }
+
+    for preparation in [KernelBootPreparation.rollback, .slotMismatch,
+      .authenticationRefused(.archiveSignatureInvalid)]
+    {
+      #expect(uefiPreparationChargesRefusedBootSet(preparation, deviceTreeOverlayRefused: false))
+    }
+    #expect(
+      !uefiPreparationChargesRefusedBootSet(
+        .kernelReservationUnavailable, deviceTreeOverlayRefused: false))
+  }
+
+  @Test func rejectedUEFIBootSetPairAlwaysAttemptsBothOwnedReleases() {
+    for (archiveBase, signatureBase, firstRefused, expected) in [
+      (UInt64(0x20_0000), UInt64(0x40_0000), false, true),
+      (UInt64(0x60_0000), UInt64(0x80_0000), true, false),
+    ] {
+      bootPairReleaseCalls = []
+      bootPairReleaseRefusedBase = firstRefused ? signatureBase : 0
+      let released = withBootPairFirmware { firmware in
+        releaseUEFIBootSetPair(
+          firmware: firmware,
+          pair: bootPairForReleaseTest(archiveBase: archiveBase, signatureBase: signatureBase))
+      }
+      #expect(released == expected)
+      #expect(bootPairReleaseCalls.count == 2)
+      #expect(bootPairReleaseCalls.contains { $0.base == archiveBase && $0.count == 2 })
+      #expect(bootPairReleaseCalls.contains { $0.base == signatureBase && $0.count == 1 })
+    }
+  }
+#endif

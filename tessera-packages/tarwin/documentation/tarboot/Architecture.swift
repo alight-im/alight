@@ -23,6 +23,28 @@ enum TarbootArchitectureGuide {
         This division is deliberate. A declaration is not evidence merely because firmware wrote it into memory, and an observation is not portable merely because one boot chain can provide it. Shared policy consumes normalized facts; each entry form is responsible for proving those facts on its own machine boundary.
         """#)
 
+        DocText("Subsystem guides").docHeading(1).tocID("subsystem-guides")
+
+        DocText(#"""
+        The subsystem is documented by evidence boundary rather than by file layout. Read platform admission for the machine facts and exact refusal evidence, firmware IOMMU evidence for the four architectural DMA-isolation witnesses and the raw-device-tree corroboration rule, boot-set archive and slots for the immutable TIRA/TSG1 object and durable selection protocol, native-image admission evidence for ELF/train/target/initializer inspection, measured boot and handoff for PCR ownership and the kernel transition, kernel command options for signed policy bits, kernel placement for randomized image ownership, and diagnostics and the panic-record handoff for normative `TARWIN-B` responses and warm-reset panic evidence.
+        """#)
+
+        DocLink(title: "Platform admission", destination: "doc:tarwin/tarboot/platform-admission")
+
+        DocLink(title: "Firmware IOMMU evidence", destination: "doc:tarwin/tarboot/firmware-iommu-evidence")
+
+        DocLink(title: "Boot-set archive and protected slots", destination: "doc:tarwin/tarboot/boot-set-archive-and-slots")
+
+        DocLink(title: "Native-image admission evidence", destination: "doc:tarwin/tarboot/image-admission-evidence")
+
+        DocLink(title: "Measured boot and handoff", destination: "doc:tarwin/tarboot/measured-boot-handoff")
+
+        DocLink(title: "Kernel command options", destination: "doc:tarwin/tarboot/kernel-command-options")
+
+        DocLink(title: "Kernel placement", destination: "doc:tarwin/tarboot/kernel-placement")
+
+        DocLink(title: "Diagnostics and the panic-record handoff", destination: "doc:tarwin/tarboot/diagnostics-and-panic-record")
+
         DocText("The shared implementation core").docHeading(1).tocID("shared-core")
 
         DocText(#"""
@@ -33,10 +55,20 @@ enum TarbootArchitectureGuide {
         Parity is therefore structural, not a test nicety. A rule implemented in only one entry form is a boot-chain divergence. New boot policy belongs in the shared core unless the machine interface itself differs; when it must differ, the behavioral test needs to name the reason and prove the same external contract at both boundaries that can express it.
         """#)
 
+        DocText("Bounded bulk transport").docHeading(1).tocID("bulk-transport")
+
+        DocText(#"""
+        Boot-set members can be large even when the archive directory is small. Reading those members one byte at a time would make authenticated boot cost depend on the dispatch overhead of whichever firmware, file or memory object supplied the archive rather than on the cryptographic work tarboot must perform. The shared core therefore separates the archive `ByteSource` contract from the narrower `BootBulkByteSource` proof: a bulk source bounds-checks an exact destination extent and either fills it completely or fails the read. Contiguous pinned archives satisfy that proof directly; byte-only sources keep the original exact fallback.
+        """#)
+
+        DocText(#"""
+        Bulk transport is never a second digest format. Every chunk admitted to BLAKE3 keeps the same 1024-byte chunk boundaries, root handling and caller-owned chaining frontier as the byte-source path, and a failed or out-of-range copy is digest failure evidence rather than zero padding. The detached boot-set signature composition uses the same specialized transport for the complete-archive identity digest, so signature authority and member authorization cannot diverge in either bytes or failure treatment. The streaming file-backed producer uses the boundary in reverse: before an archive can be renamed into place, its synchronized bytes are read back as one complete TIRA and every member digest is verified, so structural readability cannot launder a short write or damaged payload into publication. The same discipline applies inside boot memory: stream appends copy bounded extents into fixed chunk storage, kernel reservations are zeroed as one raw-memory extent before segment bytes are copied, and relocation slots are written as whole little-endian words. These are transport implementations of the same wire and image semantics, not permission to skip exact comparison, validation or atomic refusal ordering.
+        """#)
+
         DocText("Failure ownership").docHeading(1).tocID("failure-ownership")
 
         DocText(#"""
-        tarboot distinguishes machine refusal, boot-set rejection and kernel-handoff failure. Machine refusal is raised before a platform token exists and carries TARWIN-B0004. Boot-set rejection is tied to the selected slot and spends the one boot try the slot protocol allows. Handoff failure happens after authentication when memory ownership, the copied device tree, the measurement log or the boot information block cannot be published completely. Before boot services exit, every allocation made for a rejected object is returned unless the specification deliberately pins it for a successful handoff; in particular a half-read archive/signature pair and an unfinished device-tree copy are not left as anonymous loader memory.
+        tarboot distinguishes machine refusal, boot-set rejection and kernel-handoff failure. Machine refusal is raised before a platform token exists and carries TARWIN-B0004. Boot-set rejection is tied to the selected slot and spends the one boot try the slot protocol allows. Handoff failure happens after authentication when memory ownership, the copied device tree, the measurement log or the boot information block cannot be published completely. Before boot services exit, every allocation made for a rejected object is returned unless the specification deliberately pins it for a successful handoff; in particular a half-read or fully read archive/signature pair for a rejected object and an unfinished device-tree copy are not left as anonymous loader memory. `releaseUEFIBootSetPair` is the explicit pre-exit ownership counterpart for the pair and attempts both archive and signature releases even if one fails; releasing that exact object storage never makes post-measurement, post-installation or post-exit-attempt failure recoverable. The same reverse-order rule applies to the handoff and event-log page reservations when log capture cannot complete: terminal failure does not convert exact pre-exit loader ownership into anonymous memory.
         """#)
 
         DocText(#"""

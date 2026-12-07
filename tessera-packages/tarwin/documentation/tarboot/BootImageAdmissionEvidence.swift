@@ -30,6 +30,10 @@ enum TarbootBootImageAdmissionEvidenceGuide {
         """#)
 
         DocText(#"""
+        Train evidence has one calendar implementation. tarboot's `LoaderTrainVersion` is the security package's `TarwinTrainVersion`, not a parallel struct with the same fields, so native-image train admission and cumulative revocation lists consume the same validated value type. The note-admission state machine remains loader-local because profiles and expiry windows are image policy; the YY.M.W calendar, Thursday-week validity rule and successor arithmetic used by expiry windows are shared security evidence.
+        """#)
+
+        DocText(#"""
         The evidence is not an operator sentence and not a recovery instruction. It is stable input to boot diagnostics. User-facing text can be localized or revised without changing admission semantics, while tests can compare enum values directly instead of depending on prose.
         """#)
 
@@ -41,12 +45,14 @@ enum TarbootBootImageAdmissionEvidenceGuide {
 
         DocText(#"""
         Signature absence is evaluated after structural inspection because a signed-image API must first know that it is looking at a coherent Tessera image. `.missingSignature` therefore means the rest of the structural contract passed. It does not mean the image may execute unsigned; the unsigned diagnostic inspector has a separate self-contained build-ID rule and never grants launch authority.
+
+        Initializer evidence is validated at the same pre-measurement boundary when `.tirinit` is present. tarboot never runs those initializers and never stores an execution plan; it proves the version-one `TINI` header, exact record count, zero reserved fields, canonical strictly ascending priority/function order and every tagged architecture-specific local function entry in the immutable image. An absent section is an empty initializer list. A malformed table refuses the boot-set member with typed `BootImageInitializerRefusal` evidence before its embedded signer proof is even consulted, because a later early-process start failure would otherwise be hidden inside an already measured archive. Kernel-profile staging is stricter because there is no process initializer phase at kernel entry: even a well-formed nonempty table is exact `forbiddenInitializers` evidence rather than dead content silently carried into the measured handoff.
         """#)
 
         DocText("Propagation through boot composition").docHeading(1).tocID("composition-propagation")
 
         DocText(#"""
-        Exact evidence does not stop at the ELF parser. Boot-set native-image admission returns `BootSetNativeImageRefusal`, which identifies the deterministic inventory role and separates archive-member substitution, structural ELF failure, wrong profile or kind bytes, malformed or unsupported CPU-feature evidence, scalable-vector incompatibility and executable/library entry-shape mismatch. `prepareMeasuredKernelBoot` carries that enum through `.nativeImageRefused` rather than reducing it to a role or boolean.
+        Exact evidence does not stop at the ELF parser. Boot-set native-image admission returns `BootSetNativeImageRefusal`, which identifies the deterministic inventory role and separates archive-member substitution, structural ELF failure, wrong profile or kind bytes, malformed train evidence, wrong-train and expired-delivery refusal, malformed or unsupported CPU-feature evidence, scalable-vector incompatibility, malformed initializer-table evidence, executable/library entry-shape mismatch and refusal of the member's own embedded proof or signer class. Train admission precedes CPU evidence, matching the loader's section 7.2 order. Embedded-proof authentication returns the enrolled signer class rather than a boolean, and the composition applies section 25.3 before measurement: the release key signs any early profile, the user platform key only system-profile images of the standard installation its archive signature establishes, a developer key only in measured developer mode, and a device key never passes this unfinalized early-boot boundary. `prepareMeasuredKernelBoot` carries the refusal enum through `.nativeImageRefused` rather than reducing it to a role or boolean.
         """#)
 
         DocText(#"""
@@ -60,7 +66,7 @@ enum TarbootBootImageAdmissionEvidenceGuide {
         DocText("Testing expectations").docHeading(1).tocID("testing")
 
         DocText(#"""
-        Tests should damage one artifact fact and expect the one typed refusal for that fact, then independently prove that the erasing optional API and exact-evidence API agree across systematic byte damage. Scale tests should place large but valid inventories in front of the parser, such as hundreds of unrelated note records, and prove admission remains correct without copying or recursion. Tests must not assert formatting strings, note wire numbers or performance constants as product behavior.
+        Tests should damage one artifact fact and expect the one typed refusal for that fact, then independently prove that the erasing optional API and exact-evidence API agree across systematic byte damage. Initializer tests additionally hold validation equal to the kernel loader's initializer inspector across systematic table damage, while composition tests prove a malformed table is refused before measurement. Scale tests should place large but valid inventories in front of the parser, such as hundreds of unrelated note records or thousands of canonical initializer records, and prove admission remains correct without copying or recursion. Tests must not assert formatting strings, note wire numbers or performance constants as product behavior.
         """#)
     }
 }

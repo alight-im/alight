@@ -218,6 +218,24 @@ public struct LocalStore: Sendable {
     workspacesDirectory.appendingPathComponent("\(workspaceId).lock")
   }
 
+  /// Removes what this machine keeps for a workspace beside its record and
+  /// can rebuild: its file-hash cache, and once the record is gone its lock
+  /// file. Answers the bytes freed. Nothing of the workspace's own files is
+  /// touched.
+  @discardableResult
+  public func removeDerivedState(id workspaceId: String, includingLock: Bool) -> UInt64 {
+    var files = [hashesFile(id: workspaceId)]
+    if includingLock { files.append(workspaceLockFile(id: workspaceId)) }
+    var freed: UInt64 = 0
+    for file in files {
+      let size = statusOf(file)?.size ?? 0
+      if unlink(file.path(percentEncoded: false)) == 0 {
+        freed += size
+      }
+    }
+    return freed
+  }
+
   /// The state of workspace `workspaceId`, or `nil` when absent or damaged.
   /// A `.json` file left by the Rust daemon still reads.
   public func loadWorkspace(id workspaceId: String) -> WorkspaceState? {
@@ -299,12 +317,65 @@ public struct LocalStore: Sendable {
     } catch {
       return [:]
     }
+    if bytes.starts(with: rootedFileHashCacheMagic) {
+      guard let (root, rows) = decodeRootedFileHashCache(bytes) else { return [:] }
+      return Dictionary(
+        rows.map { key, row in
+          var row = row
+          row.path = joinFileSystemPath(root, key)
+          return (row.path, row)
+        },
+        uniquingKeysWith: { _, last in last })
+    }
     if bytes.starts(with: fileHashCacheMagic) {
       return decodeFileHashCache(bytes)
     }
     guard let rows: [CachedFileHash] = load([CachedFileHash].self, from: url)
     else { return [:] }
     return Dictionary(rows.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+  }
+
+  /// The cached hashes of the files under `root`, keyed by their path
+  /// relative to it: what a workspace keeps in memory. A row's own `path` is
+  /// empty, since the key already is that path; a second copy of every path
+  /// doubled the cache's string footprint. Rows of files outside `root` (a
+  /// workspace whose folder moved) are dropped.
+  public func loadFileHashes(id workspaceId: String, root: String) -> [String: CachedFileHash] {
+    let bytes: Data
+    do {
+      bytes = try Data(contentsOf: hashesFile(id: workspaceId))
+    } catch {
+      return [:]
+    }
+    if bytes.starts(with: rootedFileHashCacheMagic) {
+      guard let (storedRoot, rows) = decodeRootedFileHashCache(bytes), storedRoot == root
+      else { return [:] }
+      return rows
+    }
+    var relative: [String: CachedFileHash] = [:]
+    for row in loadFileHashes(id: workspaceId).values {
+      guard let path = relativeWorkspacePath(row.path, root: root) else { continue }
+      var row = row
+      row.path = ""
+      relative[path] = row
+    }
+    return relative
+  }
+
+  /// Persists the hash cache of the files under `root`, keyed by their path
+  /// relative to it (a row's own `path` is not read). The root is written
+  /// once and blob ids as 32 bytes, so a row costs its relative path and 76
+  /// bytes: about half of a row that repeats the workspace's absolute path
+  /// and a hex id. With fifty mounts of one large repository this is the
+  /// per-mount state that adds up. Rows are encoded straight from the sorted
+  /// keys, with no second dictionary or copy of every path.
+  public func saveFileHashes(
+    id workspaceId: String, root: String, relative rows: [String: CachedFileHash]
+  ) throws {
+    let url = hashesFile(id: workspaceId)
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try writeAtomically(encodeRootedFileHashCache(root: root, rows), to: url)
   }
 
   /// Persists the hash cache beside the workspace state — written aside and
@@ -315,25 +386,6 @@ public struct LocalStore: Sendable {
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try writeAtomically(encodeFileHashCache(rows, count: rows.count), to: url)
-  }
-
-  /// Persists hashes whose in-memory keys are relative to `root` in the
-  /// persisted absolute-path format. Encoding straight from the sorted keys
-  /// avoids materializing a second large dictionary (and a second copy of
-  /// every path) solely to satisfy the on-disk compatibility format.
-  public func saveRelativeFileHashes(
-    id workspaceId: String, root: String, _ hashes: [String: CachedFileHash]
-  ) throws {
-    let keys = hashes.keys.sorted()
-    let rows = keys.lazy.compactMap { key -> CachedFileHash? in
-      guard var row = hashes[key] else { return nil }
-      row.path = joinFileSystemPath(root, key)
-      return row
-    }
-    let url = hashesFile(id: workspaceId)
-    try FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try writeAtomically(encodeFileHashCache(rows, count: keys.count), to: url)
   }
 
   // -- the snapshot index -----------------------------------------------------------
@@ -616,6 +668,107 @@ private func encodeFileHashCache<Rows: Sequence>(
   }
   bytes.append(cacheDigest(bytes))
   return bytes
+}
+
+/// Version 3: `CAIRNH03`, the root once, then rows with paths relative to
+/// it and binary blob ids, and the BLAKE3 digest of all of it.
+private let rootedFileHashCacheMagic = Data([0x43, 0x41, 0x49, 0x52, 0x4E, 0x48, 0x30, 0x33])
+
+/// The 32 bytes a 64-digit hex blob id stands for.
+private func blobIdBytes(_ id: String) -> [UInt8]? {
+  guard isBlobId(id) else { return nil }
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(32)
+  var high: UInt8?
+  for unit in id.utf8 {
+    let nibble: UInt8
+    switch unit {
+    case 48 ... 57: nibble = unit - 48
+    case 65 ... 70: nibble = unit - 55
+    default: nibble = unit - 87
+    }
+    if let first = high {
+      bytes.append(first << 4 | nibble)
+      high = nil
+    } else {
+      high = nibble
+    }
+  }
+  return bytes
+}
+
+private func encodeRootedFileHashCache(root: String, _ rows: [String: CachedFileHash]) -> Data {
+  var bytes = Data()
+  bytes.reserveCapacity(1024 + rows.count * 120)
+  bytes.append(rootedFileHashCacheMagic)
+  appendLengthPrefixed(root, to: &bytes)
+  let kept = rows.keys.sorted().compactMap { path in
+    rows[path].flatMap { row in blobIdBytes(row.blobId).map { (path, row, $0) } }
+  }
+  appendLittleEndian(UInt64(kept.count), to: &bytes)
+  for (path, row, id) in kept {
+    appendLengthPrefixed(path, to: &bytes)
+    bytes.append(contentsOf: id)
+    appendLittleEndian(row.length, to: &bytes)
+    appendLittleEndian(row.seconds, to: &bytes)
+    appendLittleEndian(row.nanoseconds, to: &bytes)
+    appendLittleEndian(row.inode, to: &bytes)
+    appendLittleEndian(row.changedSeconds, to: &bytes)
+    appendLittleEndian(row.changedNanoseconds, to: &bytes)
+    appendLittleEndian(row.mode, to: &bytes)
+  }
+  bytes.append(cacheDigest(bytes))
+  return bytes
+}
+
+/// The root and the rows keyed by relative path (each row's own `path`
+/// empty), or nil when the file is damaged.
+private func decodeRootedFileHashCache(_ bytes: Data) -> (String, [String: CachedFileHash])? {
+  guard bytes.count >= rootedFileHashCacheMagic.count + 4 + 8 + 32 else { return nil }
+  let contentCount = bytes.count - 32
+  let expected = cacheDigest(bytes, count: contentCount)
+  guard expected.count == 32 else { return nil }
+  var digestDifference = 0
+  for index in 0..<32 {
+    digestDifference |= Int(bytes[bytes.startIndex + contentCount + index] ^ expected[index])
+  }
+  guard digestDifference == 0 else { return nil }
+  var reader = FileHashCacheReader(
+    bytes: bytes, offset: rootedFileHashCacheMagic.count, end: contentCount)
+  guard let root = reader.readText(), let count = reader.read(UInt64.self) else { return nil }
+  // A row is at least a one-byte path with its prefix, 32 id bytes and 44
+  // metadata bytes (81 in all).
+  guard count <= UInt64(max(0, contentCount - reader.offset) / 81) else { return nil }
+  let hex = Array("0123456789abcdef".utf8)
+  var rows: [String: CachedFileHash] = [:]
+  rows.reserveCapacity(Int(count))
+  for _ in 0 ..< count {
+    guard let path = reader.readText(), !path.isEmpty, reader.offset + 32 <= contentCount
+    else { return nil }
+    var idText = [UInt8]()
+    idText.reserveCapacity(64)
+    for index in reader.offset ..< reader.offset + 32 {
+      let byte = bytes[bytes.startIndex + index]
+      idText.append(hex[Int(byte >> 4)])
+      idText.append(hex[Int(byte & 0x0F)])
+    }
+    reader.offset += 32
+    guard let length = reader.read(UInt64.self),
+      let seconds = reader.read(Int64.self),
+      let nanoseconds = reader.read(UInt32.self),
+      let inode = reader.read(UInt64.self),
+      let changedSeconds = reader.read(Int64.self),
+      let changedNanoseconds = reader.read(UInt32.self),
+      let mode = reader.read(UInt32.self)
+    else { return nil }
+    rows[path] = CachedFileHash(
+      path: "", length: length, seconds: seconds, nanoseconds: nanoseconds,
+      inode: inode, changedSeconds: changedSeconds,
+      changedNanoseconds: changedNanoseconds, mode: mode,
+      blobId: String(decoding: idText, as: UTF8.self))
+  }
+  guard reader.offset == contentCount else { return nil }
+  return (root, rows)
 }
 
 private struct FileHashCacheReader {

@@ -186,3 +186,112 @@ public func unlockUserKey(
   }
   return locked
 }
+
+/// Change the credential wrapping of an already enrolled locked user key and
+/// write its replacement canonical `TUK1` record.
+///
+/// The target is never unlocked for use. After both credential-derived
+/// wrapping keys exist temporarily in the keyring, the keyring's atomic
+/// `rewrapLocked` transition authenticates the old wrapped bytes, rewraps the
+/// same key under the new credential key, replaces its stored wrapped form
+/// and only then produces the wrapped range of the new record. A wrong
+/// current credential is therefore indistinguishable from a tampered current
+/// record and neither unlocks nor exposes the user key. Both temporary
+/// credential keys are destroyed on every path.
+///
+/// `newSalt` is exactly sixteen fresh random bytes drawn for this one record
+/// and `newIterations` is the record's new stretching count; changing either
+/// changes the temporary wrapping key. The complete replacement record is
+/// staged in fixed storage and copied to `output` only after the keyring
+/// transition has succeeded, so false writes no output byte. Output must be
+/// exactly the canonical record length for the target's class and disjoint
+/// from every caller input and the keyring backing. The caller's storage
+/// provider must atomically replace the old record with this output before
+/// treating the rotation as durable; until that commit the old credential
+/// may still be the one a later boot can prove. The target stays locked
+/// throughout. Its keyring entry preserves object identity and generation;
+/// only the wrapping of its at-rest bytes changes.
+public func rewrapEnrolledUserKey(
+  _ key: UInt64,
+  currentRecord: UnsafeRawBufferPointer,
+  currentCredential: UnsafeRawBufferPointer,
+  newCredential: UnsafeRawBufferPointer,
+  newSalt: UnsafeRawBufferPointer,
+  newIterations: UInt32,
+  keyring: inout KernelKeyring,
+  into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard keyring.storageIsDisjoint(from: currentRecord),
+    keyring.storageIsDisjoint(from: currentCredential),
+    keyring.storageIsDisjoint(from: newCredential),
+    keyring.storageIsDisjoint(from: newSalt),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+    !newCredential.isEmpty,
+    newSalt.count == userCredentialSaltBytes,
+    userCredentialIterationsAdmissible(newIterations),
+    let facts = userKeyEnrollmentFacts(currentRecord),
+    keyring.keyClass(of: key) == facts.keyClass
+  else { return false }
+  let recordBytes = userKeyEnrollmentByteCount(facts.keyClass)
+  guard output.count == recordBytes, recordBytes <= 100,
+    outputDisjoint(from: currentRecord, into: output),
+    outputDisjoint(from: currentCredential, into: output),
+    outputDisjoint(from: newCredential, into: output),
+    outputDisjoint(from: newSalt, into: output)
+  else { return false }
+
+  var recordStorage = InlineArray<100, UInt8>(repeating: 0)
+  var succeeded = false
+  withUnsafeMutableBytes(of: &recordStorage) { wholeRecord in
+    let record = UnsafeMutableRawBufferPointer(rebasing: wholeRecord[0..<recordBytes])
+    let wrappedRange = userKeyEnrollmentHeaderBytes..<recordBytes
+
+    var currentStretched = InlineArray<32, UInt8>(repeating: 0)
+    let currentReference: UInt64? = withUnsafeMutableBytes(of: &currentStretched) { bytes in
+      guard userCredentialStretch(
+        credential: currentCredential,
+        salt: UnsafeRawBufferPointer(rebasing: currentRecord[facts.saltRange]),
+        iterations: facts.iterations,
+        into: bytes)
+      else { return nil }
+      return keyring.install(material: bytes, as: .wrapping)
+    }
+    withUnsafeMutableBytes(of: &currentStretched) { eraseServiceKeyBytes($0) }
+    guard let currentWrapping = currentReference else { return }
+    defer { _ = keyring.destroy(currentWrapping) }
+
+    var newStretched = InlineArray<32, UInt8>(repeating: 0)
+    let newReference: UInt64? = withUnsafeMutableBytes(of: &newStretched) { bytes in
+      guard userCredentialStretch(
+        credential: newCredential,
+        salt: newSalt,
+        iterations: newIterations,
+        into: bytes)
+      else { return nil }
+      return keyring.install(material: bytes, as: .wrapping)
+    }
+    withUnsafeMutableBytes(of: &newStretched) { eraseServiceKeyBytes($0) }
+    guard let newWrapping = newReference else { return }
+    defer { _ = keyring.destroy(newWrapping) }
+
+    guard keyring.rewrapLocked(
+      key,
+      from: currentWrapping,
+      under: newWrapping,
+      into: UnsafeMutableRawBufferPointer(rebasing: record[wrappedRange]))
+    else { return }
+
+    record[0] = userKeyEnrollmentMagic0
+    record[1] = userKeyEnrollmentMagic1
+    record[2] = userKeyEnrollmentMagic2
+    record[3] = userKeyEnrollmentMagic3
+    writeEnrollmentLe32(newIterations, into: record, at: 4)
+    record[8] = facts.keyClass.rawValue
+    for byte in 9..<12 { record[byte] = 0 }
+    for byte in 0..<userCredentialSaltBytes { record[12 + byte] = newSalt[byte] }
+    for byte in 0..<recordBytes { output[byte] = record[byte] }
+    succeeded = true
+  }
+  withUnsafeMutableBytes(of: &recordStorage) { eraseServiceKeyBytes($0) }
+  return succeeded
+}

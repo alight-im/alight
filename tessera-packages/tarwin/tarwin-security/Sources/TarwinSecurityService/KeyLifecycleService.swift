@@ -47,6 +47,15 @@ public enum SecurityServiceKeyLifecycleOperation {
   /// Return a lockable key to wrapped-only custody. `manageAuthorized` is
   /// the provider's generic Manage evidence for the target handle.
   case lock(target: KernelKeyObjectCapability, manageAuthorized: Bool)
+  /// Atomically replace the wrapping of a locked target while it remains
+  /// locked. `manageAuthorized` is generic Manage evidence for the target;
+  /// the current wrapping capability must carry `unwrap` and the replacement
+  /// wrapping capability must carry `wrap`. The output receives exactly the
+  /// replacement wrapped bytes and may become the target's new at-rest form.
+  case rewrapLocked(
+    target: KernelKeyObjectCapability, manageAuthorized: Bool,
+    from: KernelKeyObjectCapability, under: KernelKeyObjectCapability,
+    into: UnsafeMutableRawBufferPointer)
   /// Erase clear and wrapped backend bytes and retire the backend generation.
   /// `deleteAuthorized` is the provider's generic Delete evidence.
   case destroy(target: KernelKeyObjectCapability, deleteAuthorized: Bool)
@@ -64,6 +73,7 @@ public enum SecurityServiceKeyLifecycleOutcome: Equatable, Sendable {
   case installedLocked(reference: UInt64)
   case unlocked
   case locked
+  case rewrapped(byteCount: Int)
   case destroyed
   case failed(SecurityServiceKeyOperationFailure)
 }
@@ -164,11 +174,15 @@ private func lifecycleOutputShapeValid(
 /// transition, generic Manage/Delete evidence is required before the target
 /// keyring lookup so the answer cannot be an existence oracle for a caller
 /// without lifecycle authority. Exact type capabilities are revalidated for
-/// derivation, wrapping, unwrapping and export use, keyring capacity is
-/// proved before creation, and only then does the service consume randomness
-/// or mutate keyring state. Export output length is the one class-dependent
-/// shape fact: it is validated immediately after the source capability has
-/// been admitted and before the wrapping capability or output is consumed.
+/// derivation, wrapping, unwrapping, locked rewrapping and export use,
+/// keyring capacity is proved before creation, and only then does the
+/// service consume randomness or mutate keyring state. Locked rewrapping
+/// requires target Manage evidence plus independent old-`unwrap` and
+/// new-`wrap` authority; it mutates only locked custody and never makes the
+/// target usable. Export and rewrap output length are class-dependent shape
+/// facts: they are validated immediately after target existence or source
+/// capability admission and before the wrapping capability or output is
+/// consumed.
 ///
 /// Every failure leaves key custody unchanged and writes no caller-visible
 /// output byte. Cryptographic unwrap failure and wrong-credential unlock are
@@ -301,6 +315,37 @@ public func performSecurityServiceKeyLifecycleOperation(
       target.reference, targetManageAuthorized: manageAuthorized)
     else { return lifecycleFailure(.operationFailed) }
     return .locked
+
+  case .rewrapLocked(let target, let manageAuthorized, let current, let new, let output):
+    if let failure = lifecycleTargetShapeFailure(target: target) {
+      return lifecycleFailure(failure)
+    }
+    guard manageAuthorized else { return lifecycleFailure(.missingManageRight) }
+    if let failure = lifecycleTargetKeyFailure(keyring: keyring, target: target) {
+      return lifecycleFailure(failure)
+    }
+    guard lifecycleOutputShapeValid(keyring: keyring, output: output),
+      let targetClass = keyring.keyClass(of: target.reference),
+      output.count == KernelKeyring.wrappedByteCount(targetClass)
+    else { return lifecycleFailure(.malformedRequest) }
+    if let failure = lifecycleCapabilityAdmission(
+      keyring: keyring, capability: current, use: .unwrap)
+    {
+      return lifecycleFailure(failure)
+    }
+    if let failure = lifecycleCapabilityAdmission(
+      keyring: keyring, capability: new, use: .wrap)
+    {
+      return lifecycleFailure(failure)
+    }
+    guard keyring.rewrapLockedWithCapability(
+      target.reference,
+      targetManageAuthorized: manageAuthorized,
+      from: current,
+      under: new,
+      into: output)
+    else { return lifecycleFailure(.operationFailed) }
+    return .rewrapped(byteCount: output.count)
 
   case .destroy(let target, let deleteAuthorized):
     if let failure = lifecycleTargetShapeFailure(target: target) {

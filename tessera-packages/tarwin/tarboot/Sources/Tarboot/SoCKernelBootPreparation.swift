@@ -233,7 +233,13 @@ private func validSoCBootLayout(
 /// authentication, measurement, entropy draw or write. `afterAdmission` is the
 /// same mandatory post-admission anti-rollback composition point as in
 /// `prepareMeasuredKernelBoot`; it runs before measurement and a false result
-/// leaves the raw payload without a boot. `cuts` is caller-owned scratch for
+/// leaves the raw payload without a boot. `nativeImageAdmission` is the raw
+/// chain's per-member embedded-proof authentication boundary for every early
+/// native image and returns the enrolled signer class; the shared preparation
+/// then applies the section 25.3 signer matrix. Archive membership proves
+/// integrity but not the member's own enrolled, unrevoked section 7.1 proof.
+/// `kernelAdmission` remains the stricter kernel
+/// boundary. `cuts` is caller-owned scratch for
 /// `writeSoCMemoryMap` over the supplied inventories. Placement itself is a
 /// constant-memory two-pass sweep and uses no scratch. Entropy words are
 /// never reused after `.drawAgain`; at most
@@ -254,13 +260,14 @@ private func validSoCBootLayout(
   digestScratch: inout BootBlake3Scratch,
   allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
-  archiveSignature: (UnsafeRawBufferPointer) -> Bool,
+  archiveSignature: (UnsafeRawBufferPointer) -> BootSignerClass?,
   measure: (_ bootSet: UnsafeRawBufferPointer, _ configuration: UnsafeRawBufferPointer) -> Bool,
   machine: UInt16,
   currentTrain: LoaderTrainVersion,
   architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer,
   processVScale: UInt8?,
+  nativeImageAdmission: (BootSetMemberRole, UnsafeRawBufferPointer, ImageNotes) -> BootSignerClass?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
   afterAdmission: (ProtectedBootSetAdmission) -> Bool,
   standardInstallation: () -> Bool = { false },
@@ -294,6 +301,8 @@ private func validSoCBootLayout(
     architectureBaselineSupported: architectureBaselineSupported,
     trustedFeatures: trustedFeatures,
     processVScale: processVScale,
+    developerMode: (initialBootInfo.security & 4) != 0,
+    nativeImageAdmission: nativeImageAdmission,
     kernelAdmission: kernelAdmission,
     afterAdmission: afterAdmission,
     beforeKernelInstallation: { measured, geometry, reservation in

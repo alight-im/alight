@@ -22,15 +22,19 @@ final class KernelImageAuthenticationTests: XCTestCase {
 
   private let fixtureTime: Int64 = 1_796_510_602
 
-  private func kernelImage() throws -> [UInt8] {
+  private func memberImage(_ path: String) throws -> [UInt8] {
     let root = try XCTUnwrap(Bundle.module.resourceURL)
     let archive = [UInt8](
       try Data(contentsOf: root.appendingPathComponent("SignedBootSet/BOOT.TIR")))
     return try archive.withUnsafeBytes { bytes in
-      let member = findBootMember(Source(bytes: bytes), name: Name(text: Array("kernel".utf8)))
+      let member = findBootMember(Source(bytes: bytes), name: Name(text: Array(path.utf8)))
       try XCTSkipUnless(member.validArchive && member.found && member.compression == 0)
       return Array(bytes[Int(member.offset)..<Int(member.offset + member.stored)])
     }
+  }
+
+  private func kernelImage() throws -> [UInt8] {
+    try memberImage("kernel")
   }
 
   private func revocations(revoking build: [UInt8]? = nil) -> [UInt8] {
@@ -53,7 +57,7 @@ final class KernelImageAuthenticationTests: XCTestCase {
   private func authenticate(
     _ kernel: [UInt8], time: Int64, enrolledRoot: [UInt8]?,
     capturedRoot: inout [UInt8], revocationBytes: [UInt8]? = nil,
-    shortTranscript: Bool = false
+    shortTranscript: Bool = false, requiresEntry: Bool = true
   ) -> Outcome {
     var outcome = Outcome.notInspectable
     let list = revocationBytes ?? revocations()
@@ -61,7 +65,7 @@ final class KernelImageAuthenticationTests: XCTestCase {
       var inspected: InspectedImage?
       for machine in [ElfMachine.aarch64, ElfMachine.x64, ElfMachine.rv64] where inspected == nil {
         inspected = inspectELF(
-          bytes, target: machine, addressLimit: 1 << 40, finalized: false, requiresEntry: true)
+          bytes, target: machine, addressLimit: 1 << 40, finalized: false, requiresEntry: requiresEntry)
       }
       guard let image = inspected,
         let sizes = bootKernelAuthenticationBufferSizes(kernel: bytes, notes: image.notes),
@@ -190,6 +194,28 @@ final class KernelImageAuthenticationTests: XCTestCase {
         kernel, time: fixtureTime, enrolledRoot: root, capturedRoot: &ignored,
         shortTranscript: true),
       .refused)
+  }
+
+
+  func testEverySignedEarlyBootImageAuthenticatesAgainstItsEnrolledRoot() throws {
+    let kernel = try kernelImage()
+    var releaseRoot: [UInt8] = []
+    _ = authenticate(kernel, time: fixtureTime, enrolledRoot: nil, capturedRoot: &releaseRoot)
+    XCTAssertFalse(releaseRoot.isEmpty)
+
+    for (path, requiresEntry) in [
+      ("tessera.init", true), ("devicekit.manager", true), ("LibTessera", false),
+      ("drivers/nvme", true), ("drivers/ufs", true),
+    ] {
+      let image = try memberImage(path)
+      var captured: [UInt8] = []
+      XCTAssertEqual(
+        authenticate(
+          image, time: fixtureTime, enrolledRoot: releaseRoot, capturedRoot: &captured,
+          requiresEntry: requiresEntry),
+        .signed(release: true), path)
+      XCTAssertEqual(captured, releaseRoot, path)
+    }
   }
 
   func testKernelImageAuthenticationBenchmark() throws {

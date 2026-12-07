@@ -100,7 +100,9 @@ public enum Control {
   /// 13: the daemon never blocks on a volume: mount checks read the mount
   /// table, mount and unmount run with a time limit, `convert` never waits,
   /// and a vanished volume is mounted again.
-  public static let `protocol`: UInt64 = 13
+  /// 14: the daemon follows `config.json` (server and token) while it runs;
+  /// `ping` reports its `server`, `binary` and `binaryModified`.
+  public static let `protocol`: UInt64 = 14
 
   /// A path as one comparable string: absolute, no `\\?\`, lower case on
   /// Windows (where paths ignore case) — Rust `norm`.
@@ -142,9 +144,66 @@ public enum Control {
 
   // -- the client ----------------------------------------------------------
 
+  /// What the command line does with the daemon that answered a ping.
+  public enum DaemonVerdict: Equatable, Sendable {
+    /// Use it.
+    case keep
+    /// Use it, but tell the person it talks to another server than
+    /// `config.json` names (an environment override it started with).
+    case keepButWarn(String)
+    /// Stop it and start a fresh one, for this reason.
+    case replace(String)
+  }
+
+  /// Whether the daemon that answered `ping` serves this command line, given
+  /// the config this command runs with and the `cairnd` beside it (its path
+  /// and modification time, when found).
+  public static func verdict(
+    ping: JSONValue, config: ClientConfig, sibling: (path: String, modified: Double)?
+  ) -> DaemonVerdict {
+    if ping["stopping"]?.boolean == true {
+      return .replace("it is stopping")
+    }
+    // A daemon of an older build would ignore what this command sends
+    // (pathspecs, for one) and answer for the whole workspace.
+    if ping["protocol"]?.unsignedInteger != Self.`protocol` {
+      return .replace("it speaks an older protocol")
+    }
+    if ping["token"]?.string != fingerprint(config.token) {
+      return .replace("it is signed in with another token")
+    }
+    // The same `cairnd` file rewritten since the daemon started: an update
+    // installed a newer build. Another install's daemon is left alone.
+    if let sibling, let binary = ping["binary"]?.string, binary == sibling.path,
+      let started = ping["binaryModified"]?.double, sibling.modified > started
+    {
+      return .replace("\(binary) was updated after it started")
+    }
+    let configured = config.normalizedServer
+    if let server = ping["server"]?.string, server != configured {
+      return .keepButWarn(
+        "the workspace daemon talks to \(server), but this command is configured for "
+          + "\(configured) (CAIRN_SERVER set differently when it started?); "
+          + "run `cairn daemon restart` to start it with this configuration")
+    }
+    return .keep
+  }
+
+  /// The `cairnd` beside this executable and when it was last modified.
+  static func siblingDaemon() -> (path: String, modified: Double)? {
+    do {
+      let path = try daemonExecutable().path(percentEncoded: false)
+      guard let modified = modificationTime(path) else { return nil }
+      return (path, modified)
+    } catch {
+      return nil
+    }
+  }
+
   /// The running daemon, starting or replacing it as needed. A daemon running
-  /// with another token (the account changed, or its token was replaced) is
-  /// restarted with this one.
+  /// with another token or protocol, or from a `cairnd` updated since it
+  /// started, is restarted; one talking to another server than the config
+  /// names is used with a warning.
   private static func readyDaemon() async throws -> DaemonInfo {
     if let info = DaemonInfo.load() {
       var ping: JSONValue?
@@ -154,26 +213,14 @@ public enum Control {
         ping = nil
       }
       if let ping {
-        // A daemon of an older build would ignore what this command sends
-        // (pathspecs, for one) and answer for the whole workspace, so it is
-        // replaced too.
-        let sameToken = ping["token"]?.string == fingerprint(ClientConfig.load().token)
-        let sameProtocol = ping["protocol"]?.unsignedInteger == Self.`protocol`
-        let stopping = ping["stopping"]?.boolean == true
-        if sameToken && sameProtocol && !stopping {
+        switch verdict(ping: ping, config: ClientConfig.load(), sibling: siblingDaemon()) {
+        case .keep:
           return info
-        }
-        if !stopping {
-          do {
-            _ = try await tryCall(info, "stop", .object([:]))
-          } catch {
-            // A daemon we cannot stop is still replaced by a fresh one below.
-          }
-        }
-        // A stopping daemon first finishes what it is doing (a sync, a push).
-        let deadline = ContinuousClock.now + .seconds(120)
-        while await alive(info) && ContinuousClock.now < deadline {
-          try await Task.sleep(nanoseconds: 100_000_000)
+        case .keepButWarn(let warning):
+          FileHandle.standardError.write(Data("cairn: warning: \(warning)\n".utf8))
+          return info
+        case .replace:
+          try await stop(info, ping: ping)
         }
       }
     }
@@ -182,6 +229,45 @@ public enum Control {
       throw ClientError("the daemon did not start")
     }
     return info
+  }
+
+  /// Asks the daemon to stop and waits until it is gone. A stopping daemon
+  /// first finishes what it is doing (a sync, a push).
+  private static func stop(_ info: DaemonInfo, ping: JSONValue) async throws {
+    if ping["stopping"]?.boolean != true {
+      do {
+        _ = try await tryCall(info, "stop", .object([:]))
+      } catch {
+        // A daemon we cannot stop is still replaced by a fresh one.
+      }
+    }
+    let deadline = ContinuousClock.now + .seconds(120)
+    while await alive(info) && ContinuousClock.now < deadline {
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+  }
+
+  /// `cairn daemon restart`: stops the running daemon once its operations
+  /// finish, starts the `cairnd` beside this executable, and returns the new
+  /// daemon's ping.
+  public static func restartDaemon() async throws -> JSONValue {
+    if let info = DaemonInfo.load() {
+      let ping: JSONValue?
+      do {
+        ping = try await tryCall(info, "ping", .object([:]))
+      } catch {
+        // None answers: there is nothing to stop.
+        ping = nil
+      }
+      if let ping {
+        try await stop(info, ping: ping)
+      }
+    }
+    try await startDaemon()
+    guard let info = DaemonInfo.load() else {
+      throw ClientError("the daemon did not start")
+    }
+    return try await tryCall(info, "ping", .object([:]))
   }
 
   /// Calls the daemon, starting it first when none answers.
@@ -291,12 +377,12 @@ public enum Control {
     }
   }
 
-  /// Starts `cairnd` in the background (beside this executable) and waits
-  /// until it answers.
-  public static func startDaemon() async throws {
-    // Resolve symlinks (~/.local/bin/cairn, Cairn.app/Contents/Helpers/cairn)
-    // so the daemon started is the one beside the real binary.
-    let executablePath: String
+  /// This process's executable, symlinks resolved.
+  public static func executablePath() throws -> String {
+    canonical(try unresolvedExecutablePath())
+  }
+
+  private static func unresolvedExecutablePath() throws -> String {
     #if canImport(Darwin)
       var buffer = [CChar](repeating: 0, count: 4096)
       var length = UInt32(buffer.count)
@@ -304,7 +390,7 @@ public enum Control {
         throw ClientError("find this executable")
       }
       let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
-      executablePath = String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      return String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     #elseif canImport(Glibc)
       var buffer = [CChar](repeating: 0, count: 4096)
       let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int in
@@ -314,18 +400,70 @@ public enum Control {
       guard count >= 0 else {
         throw ClientError("find this executable")
       }
-      executablePath = String(decoding: buffer[..<count].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      return String(decoding: buffer[..<count].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     #else
       throw ClientError("find this executable")
     #endif
-    let executable = URL(fileURLWithPath: canonical(executablePath))
+  }
+
+  /// When the file at `path` was last modified, in seconds since 1970, or
+  /// nil when it cannot be read.
+  public static func modificationTime(_ path: String) -> Double? {
+    let attributes: [FileAttributeKey: Any]
+    do {
+      attributes = try FileManager.default.attributesOfItem(atPath: path)
+    } catch {
+      return nil
+    }
+    return (attributes[.modificationDate] as? Date)?.timeIntervalSince1970
+  }
+
+  /// The `cairnd` beside this executable. Symlinks are resolved
+  /// (~/.local/bin/cairn, Cairn.app/Contents/Helpers/cairn), so it is the
+  /// one beside the real binary.
+  static func daemonExecutable() throws -> URL {
+    let executable = URL(fileURLWithPath: try executablePath())
     let daemon = executable.deletingLastPathComponent()
       .appendingPathComponent("cairnd", isDirectory: false)
     guard FileManager.default.fileExists(atPath: daemon.path(percentEncoded: false)) else {
       throw ClientError("cairnd is not next to \(executable.path(percentEncoded: false))")
     }
+    return daemon
+  }
+
+  /// The most `daemon.log` grows to before it is rotated: one previous log
+  /// (`daemon.log.1`) is kept, so the logs hold at most twice this.
+  public static let daemonLogLimit: UInt64 = 8 << 20
+
+  /// Rotates `<home>/daemon.log` when it is over `daemonLogLimit`: it
+  /// becomes `daemon.log.1`, replacing the previous one. With
+  /// `reopenOutput`, this process's standard output and error (the daemon's,
+  /// which write the log) move to the fresh file. Answers whether it rotated.
+  @discardableResult
+  public static func rotateDaemonLog(home: URL, reopenOutput: Bool) -> Bool {
+    let log = home.appendingPathComponent("daemon.log").path(percentEncoded: false)
+    guard let status = statusOf(URL(fileURLWithPath: log)), status.size > daemonLogLimit else {
+      return false
+    }
+    guard rename(log, log + ".1") == 0 else { return false }
+    if reopenOutput {
+      let descriptor = open(log, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+      if descriptor >= 0 {
+        _ = dup2(descriptor, STDOUT_FILENO)
+        _ = dup2(descriptor, STDERR_FILENO)
+        close(descriptor)
+      }
+    }
+    return true
+  }
+
+  /// Starts `cairnd` in the background (beside this executable) and waits
+  /// until it answers.
+  public static func startDaemon() async throws {
+    let daemon = try daemonExecutable()
     let home = ClientConfig.home()
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    rotateDaemonLog(home: home, reopenOutput: false)
     let log = home.appendingPathComponent("daemon.log").path(percentEncoded: false)
 
     // posix_spawn with SETSID: its own process group, so closing the
@@ -681,9 +819,13 @@ public actor Daemon {
   /// (`Workspace.platform`), as Rust's `Live._connection` held it.
   /// The engine-facing view of `api` — `ClientApi` itself is the
   /// `WorkspaceApi` the engine wants (the `Arc<Api>` the Rust `Mount` holds).
-  private let api: ClientApi
-  /// Which token the daemon talks to the server with (a hash of it).
-  private let token: String
+  private let api: any WorkspaceApi
+  /// The server group and token the daemon talks with, as `ping` reports them.
+  private let settings: @Sendable () async -> (server: String, token: String)
+  /// The executable this daemon runs, and when that file was last
+  /// modified as it started: a newer file there is a newer build.
+  private let binary: String?
+  private let binaryModified: Double?
   private let cache: BlobCache
   private let store: LocalStore
   private var live: [Workspace] = []
@@ -698,11 +840,32 @@ public actor Daemon {
   private var lastRequestAt = Control.nowSecs()
 
   public init() throws {
-    let config = ClientConfig.load()
-    self.api = try ClientApi(config: config)
-    self.token = Control.fingerprint(config.token)
+    // Following the file, not a copy read once: a daemon runs for days,
+    // and `cairn login` to another server must reach it without a restart.
+    let api = try ClientApi(following: FollowedConfig())
+    self.api = api
+    self.settings = { await api.settings() }
+    do {
+      let binary = try Control.executablePath()
+      self.binary = binary
+      self.binaryModified = Control.modificationTime(binary)
+    } catch {
+      self.binary = nil
+      self.binaryModified = nil
+    }
     self.cache = BlobCache()
     self.store = LocalStore()
+  }
+
+  /// A daemon over the Cairn home `store` talking to `api`: for tests,
+  /// which drive `handle` the way the command line does.
+  init(store: LocalStore, api: any WorkspaceApi) {
+    self.api = api
+    self.settings = { ("test", "") }
+    self.binary = nil
+    self.binaryModified = nil
+    self.cache = BlobCache(directory: store.blobsDirectory)
+    self.store = store
   }
 
   /// Reconnects every workspace mounted before.
@@ -765,14 +928,18 @@ public actor Daemon {
   }
 
   private func reconnectAll() async {
-    for state in store.loadWorkspaces() {
+    // A pruned workspace has no folder until it is mounted again.
+    for state in store.loadWorkspaces() where state.pruned == nil {
       // A mount left by a daemon that stopped answers nothing, so the
       // folder looks gone; its files are what count.
       if !FileManager.default.fileExists(atPath: state.root)
         && !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
       {
+        // Its hash cache describes files that are gone: freed now. The
+        // record stays (the folder may be on a volume not mounted yet).
+        let freed = store.removeDerivedState(id: state.id, includingLock: false)
         FileHandle.standardError.write(Data(
-          "cairnd: \(state.root) is gone; run `cairn unmount` to forget it\n".utf8))
+          "cairnd: \(state.root) is gone (freed \(formatByteSize(freed)) of its cache); run `cairn unmount` to forget it\n".utf8))
         continue
       }
       let started = ContinuousClock.now
@@ -860,7 +1027,10 @@ public actor Daemon {
     let deadline = ContinuousClock.now + .seconds(120)
     while true {
       do {
-        return try await findLive(cwd)
+        let mount = try await findLive(cwd)
+        // A command for a workspace is a use of it.
+        mount.noteUse()
+        return mount
       } catch {
         if await !restoringFlag() || ContinuousClock.now > deadline {
           throw error
@@ -930,13 +1100,19 @@ public actor Daemon {
       let slash = prefix.lastIndex(of: "/")
       let parent = slash.map { String(prefix[..<$0]) } ?? ""
       let name = slash.map { String(prefix[prefix.index(after: $0)...]) } ?? prefix
-      let view = View(repo: repository, prefix: prefix)
+      let view = View(repo: repository, prefix: prefix, store: store)
       let entries = try await view.list(api: api, at: base, directory: parent)
       guard entries.contains(where: { $0.name == name && $0.isDirectory }) else {
         throw ClientError("`\(prefix)` is not a folder of \(repository) at sequence \(base)")
       }
     }
-    let workspaceId = paddedHex(UInt64.random(in: .min ... .max), width: 16)
+    // A workspace pruned from this folder comes back as it was recorded:
+    // its id, request and pins. Its folder is filled again from its base.
+    let revived = store.loadWorkspaces().first { state in
+      state.pruned != nil && state.repo == repository && state.prefix == prefix
+        && Control.norm(state.requestedRoot ?? state.root) == wanted
+    }
+    let workspaceId = revived?.id ?? paddedHex(UInt64.random(in: .min ... .max), width: 16)
     var state = WorkspaceState(
       id: workspaceId,
       repo: repository,
@@ -949,6 +1125,13 @@ public actor Daemon {
       full: full,
       projection: body["fskit"]?.boolean == true ? .fskit : .folder
     )
+    if let revived {
+      state.base = body["at"]?.unsignedInteger ?? revived.base
+      state.changeset = revived.changeset
+      state.task = revived.task
+      state.pinned = revived.pinned
+      if body["fskit"]?.boolean != true { state.projection = revived.projection }
+    }
     let platform = self.platform(for: state.projection)
     if !full {
       state.requestedRoot = root.path(percentEncoded: false)
@@ -1026,11 +1209,10 @@ public actor Daemon {
         throw error
       }
     }
-    do {
-      try FileManager.default.removeItem(at: store.hashesFile(id: state.id))
-    } catch {
-      // No hashes were kept for it.
-    }
+    // Its hash cache and lock go with the record: an unmounted workspace
+    // leaves nothing of Cairn's behind but the folder itself.
+    store.removeDerivedState(id: state.id, includingLock: true)
+    WorkspaceActivity(store: store).forget(id: state.id)
     var kept: [Workspace] = []
     for entry in live {
       if await entry.state().id != state.id {
@@ -1135,14 +1317,19 @@ public actor Daemon {
     }
     switch command {
     case "ping":
-      return .object([
+      let settings = await self.settings()
+      var answer: [String: JSONValue] = [
         "ok": .bool(true),
         "pid": .number(Double(ProcessInfo.processInfo.processIdentifier)),
         "workspaces": .number(Double(live.count)),
-        "token": .string(token),
+        "token": .string(Control.fingerprint(settings.token)),
+        "server": .string(settings.server),
         "protocol": .number(Double(Control.`protocol`)),
         "stopping": .bool(stopping),
-      ])
+      ]
+      if let binary { answer["binary"] = .string(binary) }
+      if let binaryModified { answer["binaryModified"] = .number(binaryModified) }
+      return .object(answer)
     case "stop":
       // Answer first; then let every running operation finish, start no
       // new one, and go. Exiting mid-sync would leave a workspace half
@@ -1163,6 +1350,15 @@ public actor Daemon {
       return .object(["stopping": .bool(true)])
     case "mount":
       return try await mountWorkspace(body)
+    case "trim-output":
+      let idle = body["idle"]?.double ?? CachePolicy.load(from: store).outputMinimumIdle
+      return try await freeOutput(
+        bytesToFree: nil, minimumIdle: idle, dryRun: body["dry_run"]?.boolean == true
+      ).json
+    case "prune":
+      let idle = body["idle"]?.double ?? CachePolicy.load(from: store).pruneIdle
+      return .array(
+        await prune(idle: idle, dryRun: body["dry_run"]?.boolean == true).map(\.json))
     case "unmount":
       return try await unmount(body)
     case "workspaces":
@@ -1676,18 +1872,19 @@ public actor Daemon {
     }
   #endif
 
-  /// A minute after the start and then every hour, the machine cache is
-  /// trimmed to its policy (`MachineCache`): stale snapshot lists go, and
-  /// least recently used blobs while the store is over its limit or the
-  /// volume is short of space. `CAIRN_CACHE_TRIM_SECONDS` sets the period;
-  /// 0 turns it off.
+  /// A minute after the start and then every ten minutes, the machine
+  /// cache is held to its budget (`MachineCache.maintain`): least recently
+  /// used content goes through the eviction index, stale snapshot lists,
+  /// records of gone workspaces and dead downloads go, and the daemon's log
+  /// is rotated. Each run costs what it removes. `CAIRN_CACHE_TRIM_SECONDS`
+  /// sets the period; 0 turns it off.
   private func trimCacheRegularly() {
     let configured = ProcessInfo.processInfo.environment["CAIRN_CACHE_TRIM_SECONDS"]
       .flatMap { UInt64($0) }
-    let period = configured ?? 3600
+    let period = configured ?? 600
     guard period > 0 else { return }
     let store = self.store
-    Task.detached {
+    Task.detached { [self] in
       var wait: UInt64 = min(60, period)
       while true {
         do {
@@ -1696,17 +1893,219 @@ public actor Daemon {
           return
         }
         wait = period
-        let cache = MachineCache(store: store, policy: CachePolicy.load(from: store))
-        let outcome = cache.trim(workspaces: store.loadWorkspaces())
-        if outcome.freedBytes > 0 {
+        Control.rotateDaemonLog(home: store.home, reopenOutput: true)
+        let policy = CachePolicy.load(from: store)
+        let cache = MachineCache(store: store, policy: policy)
+        let outcome = cache.maintain(workspaces: store.loadWorkspaces())
+        // Then generated output, idlest workspace first, while the volume is
+        // short of its free-space target; then workspaces idle past the
+        // prune age with nothing unpushed.
+        let toFree = policy.outputBytesToFree(
+          available: availableSpace(at: store.home), capacity: volumeCapacity(at: store.home))
+        let output = await self.freeOutput(bytesToFree: toFree, minimumIdle: policy.outputMinimumIdle)
+        if output.freed > 0 {
           FileHandle.standardError.write(Data(
-            "cairnd: cache trim freed \(formatByteSize(outcome.freedBytes)): \(outcome.evictedBlobs) blobs, \(outcome.removedSnapshots) snapshot lists, \(outcome.removedTreeListings) folder listings, \(outcome.removedStrayFiles) stray files\n".utf8))
+            "cairnd: removed \(formatByteSize(output.freed)) of build output in \(output.folders.count) folder(s), least recently used workspace first\n".utf8))
         }
-        for failure in outcome.failures.prefix(5) {
-          FileHandle.standardError.write(Data("cairnd: cache trim: \(failure)\n".utf8))
+        // A prune checks each idle workspace with a full status scan: once a day.
+        let prunes = await self.pruneIsDue() ? await self.prune(idle: policy.pruneIdle, dryRun: false) : []
+        for result in prunes {
+          FileHandle.standardError.write(Data(
+            (result.pruned
+              ? "cairnd: pruned \(result.root) (idle, nothing unpushed; freed \(formatByteSize(result.freed))); `cairn mount \(result.repo) \(result.root)` brings it back\n"
+              : "cairnd: kept idle \(result.root): \(result.reason ?? "")\n").utf8))
+        }
+        if outcome.freedBytes > 0 || outcome.rebuiltIndex {
+          FileHandle.standardError.write(Data(
+            "cairnd: cache maintenance freed \(formatByteSize(outcome.freedBytes)) (budget \(formatByteSize(outcome.budget)), held \(formatByteSize(outcome.cachedBefore))): \(outcome.eviction.removed) evicted after reading \(outcome.eviction.linesRead) journal lines, \(outcome.removedSnapshots) snapshot lists, \(outcome.removedStrayFiles) stray files\n".utf8))
+        }
+        for failure in outcome.eviction.failures.prefix(5) {
+          FileHandle.standardError.write(Data("cairnd: cache maintenance: \(failure)\n".utf8))
         }
       }
     }
+  }
+
+  // MARK: - generated output and idle workspaces
+
+  /// What removing generated output did.
+  public struct OutputRemoval: Sendable {
+    public var freed: UInt64 = 0
+    /// Folder paths (under each workspace root) removed, or that would be.
+    public var folders: [(root: String, path: String, bytes: UInt64)] = []
+    /// Folders left because the base has them now.
+    public var kept: [(root: String, path: String)] = []
+
+    var json: JSONValue {
+      .object([
+        "freed": .number(Double(freed)),
+        "folders": .array(folders.map { folder in
+          .object([
+            "root": .string(folder.root), "path": .string(folder.path),
+            "bytes": .number(Double(folder.bytes)),
+          ])
+        }),
+        "kept": .array(kept.map { .object(["root": .string($0.root), "path": .string($0.path)]) }),
+      ])
+    }
+  }
+
+  /// Removes generated output, the least recently used workspace first,
+  /// until `bytesToFree` are freed (all of it when nil). A workspace used
+  /// within `minimumIdle` keeps its output. Victims come from each
+  /// workspace's `<id>.outputs` record, so choosing them reads no tree; the
+  /// only walk is the removal. Each folder is removed through the
+  /// workspace's own folder, after its base is asked once more that it
+  /// tracks nothing there: tracked files and edits are never touched.
+  func freeOutput(bytesToFree: UInt64?, minimumIdle: TimeInterval, dryRun: Bool = false) async
+    -> OutputRemoval
+  {
+    var removal = OutputRemoval()
+    if bytesToFree == 0 { return removal }
+    let activity = WorkspaceActivity(store: store)
+    var mounts: [String: Workspace] = [:]
+    for mount in live { mounts[await mount.state().id] = mount }
+    let order = outputEvictionOrder(
+      store.loadWorkspaces().filter { $0.pruned == nil }, activity: activity,
+      minimumIdle: minimumIdle)
+    workspaces: for candidate in order {
+      guard let mount = mounts[candidate.id] else { continue }
+      var remaining = candidate.folders
+      for folder in candidate.folders {
+        if let bytesToFree, removal.freed >= bytesToFree { break workspaces }
+        if await mount.baseHas(folder) {
+          removal.kept.append((candidate.root, folder))
+          continue
+        }
+        let full = URL(fileURLWithPath: candidate.root, isDirectory: true)
+          .appendingPathComponent(folder, isDirectory: true)
+        let bytes = dryRun ? treeBytes(full) : removeTree(full)
+        removal.freed += bytes
+        removal.folders.append((candidate.root, folder, bytes))
+        remaining.removeAll { $0 == folder }
+      }
+      if !dryRun {
+        var outputs = activity.outputs(id: candidate.id)
+        outputs.folders = remaining
+        activity.record(outputs, id: candidate.id)
+      }
+    }
+    return removal
+  }
+
+  private var lastAutomaticPrune: Date?
+
+  /// Whether the daemon's own daily prune is due, marking it done if so.
+  private func pruneIsDue() -> Bool {
+    if let last = lastAutomaticPrune, Date().timeIntervalSince(last) < 24 * 60 * 60 { return false }
+    lastAutomaticPrune = Date()
+    return true
+  }
+
+  /// What pruning did with one idle workspace.
+  public struct PruneResult: Sendable {
+    public var root: String
+    public var repo: String
+    public var pruned: Bool
+    /// Why it was kept, when it was.
+    public var reason: String?
+    public var freed: UInt64
+
+    var json: JSONValue {
+      .object([
+        "root": .string(root), "repo": .string(repo), "pruned": .bool(pruned),
+        "reason": reason.map(JSONValue.string) ?? .null, "freed": .number(Double(freed)),
+      ])
+    }
+  }
+
+  /// Prunes every workspace unused for `idle` seconds that holds nothing
+  /// unpushed: no change, no sync waiting on conflicts, no ignored local
+  /// file. Its folder (with its build output) is removed and its record
+  /// kept, so `cairn mount` with the same folder brings it back at once. A
+  /// workspace with unpushed work stays, with the reason reported.
+  func prune(idle: TimeInterval, dryRun: Bool) async -> [PruneResult] {
+    guard idle > 0 else { return [] }
+    let activity = WorkspaceActivity(store: store)
+    var results: [PruneResult] = []
+    for mount in live {
+      let state = await mount.state()
+      guard Date().timeIntervalSince(activity.lastUse(of: state)) >= idle else { continue }
+      var result = PruneResult(
+        root: state.root, repo: state.repo, pruned: false, reason: nil, freed: 0)
+      if let reason = await unpushedWork(mount, state: state) {
+        result.reason = reason
+        results.append(result)
+        continue
+      }
+      if dryRun {
+        result.pruned = true
+        results.append(result)
+        continue
+      }
+      do {
+        result.freed = try await pruneWorkspace(mount, state: state)
+        result.pruned = true
+      } catch {
+        result.reason = "could not prune: \(error)"
+      }
+      results.append(result)
+    }
+    return results
+  }
+
+  /// Why `mount` cannot be pruned, or nil when nothing in it is unpushed.
+  private func unpushedWork(_ mount: Workspace, state: WorkspaceState) async -> String? {
+    if state.merge != nil { return "a sync is waiting on conflicts" }
+    let status: Status
+    do {
+      status = try await mount.status()
+    } catch {
+      return "its status could not be read: \(error)"
+    }
+    if !status.changes.isEmpty {
+      return "\(status.changes.count) unpushed change(s), first \(status.changes[0].path)"
+    }
+    // The status scan just recorded what is ignored and local.
+    let outputs = WorkspaceActivity(store: store).outputs(id: state.id)
+    if outputs.holdsLocalData {
+      return "ignored local data nothing makes again (\(outputs.ignoredFolders.count) folder(s), \(outputs.ignoredFileCount) file(s)), first \(outputs.localData.first ?? "?")"
+    }
+    return nil
+  }
+
+  /// Unmounts `mount`, removes its folder and every rebuildable record, and
+  /// marks its record pruned. Answers the bytes freed.
+  private func pruneWorkspace(_ mount: Workspace, state: WorkspaceState) async throws -> UInt64 {
+    await mount.retire()
+    let root = state.requestedRootURL ?? state.rootURL
+    if !state.full {
+      connections.removeValue(forKey: state.id)
+      do {
+        try await platform(for: state.projection).unregister(
+          root: root, id: state.id, files: state.filesURL)
+      } catch {
+        await mount.reinstate()
+        throw error
+      }
+    }
+    var freed = removeTree(root)
+    freed += store.removeDerivedState(id: state.id, includingLock: true)
+    freed += WorkspaceActivity(store: store).forget(id: state.id)
+    var record = state
+    record.pruned = UInt64(Date().timeIntervalSince1970)
+    record.root = root.path(percentEncoded: false)
+    record.requestedRoot = nil
+    record.files = nil
+    record.populated = []
+    record.fetched = []
+    try store.saveWorkspace(record)
+    var kept: [Workspace] = []
+    for entry in live where await entry.state().id != state.id {
+      kept.append(entry)
+    }
+    live = kept
+    return freed
   }
 
   private func liveWorkspaces() -> [Workspace] {

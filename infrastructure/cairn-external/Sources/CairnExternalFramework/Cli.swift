@@ -425,8 +425,21 @@ public enum Cli {
       summary: "remove a workspace (unpushed edits are lost with the folder)",
       min: 1, max: 1, flags: []),
     Spec(
-      name: "workspaces", group: "Workspaces", usage: "", summary: "list the workspaces on this machine",
-      min: 0, max: 0, flags: [jsonFlag]),
+      name: "workspaces", group: "Workspaces", usage: "[prune [--idle 7d] [--dry-run]]",
+      summary: "list the workspaces on this machine, or prune idle ones",
+      details: """
+        `prune` removes the folder of every workspace unused for --idle (default: the policy's
+        seven days) that holds nothing unpushed (no change, no conflicted sync, no ignored local
+        file or folder), keeping its record: `cairn mount <repo> <folder>` with the same folder brings it
+        back at once. A workspace with unpushed work stays and is reported. The daemon prunes
+        once a day by itself.
+        """,
+      min: 0, max: 1,
+      flags: [
+        jsonFlag,
+        Flag(long: "idle", value: "AGE", help: "prune: unused at least this long (3d, 12h, 90m)"),
+        Flag(long: "dry-run", help: "prune: report what would go, remove nothing"),
+      ]),
     Spec(
       name: "status", group: "Workspaces", usage: "[--json] [--] [<path>...]",
       summary: "show the workspace's base and its local changes",
@@ -548,11 +561,21 @@ public enum Cli {
       flags: [
         Flag(long: "dry-run", help: "trim: show what would go, remove nothing"),
         Flag(long: "limit", value: "SIZE", help: "trim: use this limit instead of the saved one"),
+        Flag(
+          long: "build-output",
+          help: "trim: remove the workspaces' build output (untracked .build, DerivedData, node_modules, folders tagged CACHEDIR.TAG), idlest first; ignored folders stay"),
+        Flag(long: "idle", value: "AGE", help: "trim --build-output: spare workspaces used within this (default 1h)"),
       ]),
     Spec(
-      name: "daemon", group: "Workspaces", usage: "",
-      summary: "run the workspace daemon in this terminal (it starts by itself otherwise)",
-      min: 0, max: 0, flags: []),
+      name: "daemon", group: "Workspaces", usage: "[restart]",
+      summary: "run the workspace daemon in this terminal, or restart the background one",
+      details: """
+        Bare, runs the daemon in this terminal (it starts by itself otherwise).
+        `restart` lets the running daemon finish its operations, stops it and starts the
+        cairnd beside this command. Commands already restart a daemon that is older than
+        them or signed in with another token; the daemon follows config.json's server by itself.
+        """,
+      min: 0, max: 1, flags: [jsonFlag]),
     // -- review --------------------------------------------------------------------------
     Spec(
       name: "changesets", aliases: ["prs"], group: "Review", usage: "<repo> [--state STATE]",

@@ -459,6 +459,96 @@ final class KeyLifecycleServiceTests: XCTestCase {
     XCTAssertEqual(exactOutput, [UInt8](repeating: 0x66, count: exactOutput.count))
   }
 
+  /// Generic lifecycle rewrapping composes target Manage evidence with the
+  /// two independent wrapping rights. It moves the same locked object to the
+  /// replacement wrapping key without consuming randomness.
+  func testRewrapLockedLifecycleMovesLockedKeyUnderReplacementWrapping() {
+    let fixture = KeyLifecycleFixture()
+    let current = fixture.install(wrappingBytes, .wrapping)!
+    let replacement = fixture.install([UInt8](96..<128), .wrapping)!
+    let original = fixture.install(authBytes, .authentication)!
+    var initial = [UInt8](
+      repeating: 0, count: KernelKeyring.wrappedByteCount(.authentication))
+    XCTAssertTrue(
+      initial.withUnsafeMutableBytes {
+        fixture.keyring.wrap(original, under: current, into: $0)
+      })
+    let target = initial.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    let random = KeyLifecycleRandom()
+    var output = [UInt8](repeating: 0xd7, count: initial.count)
+
+    let outcome = output.withUnsafeMutableBytes {
+      runLifecycle(
+        keyring: &fixture.keyring,
+        operation: .rewrapLocked(
+          target: fixture.capability(target, 0),
+          manageAuthorized: true,
+          from: fixture.capability(current, KernelKeyRights.unwrap),
+          under: fixture.capability(replacement, KernelKeyRights.wrap),
+          into: $0),
+        random: random.fill)
+    }
+    XCTAssertEqual(outcome, .rewrapped(byteCount: initial.count))
+    XCTAssertEqual(random.calls, 0)
+    XCTAssertFalse(fixture.keyring.usable(target))
+    XCTAssertFalse(fixture.keyring.unlock(target, under: current))
+    XCTAssertTrue(fixture.keyring.unlock(target, under: replacement))
+    var tag = [UInt8](repeating: 0, count: 32)
+    XCTAssertTrue(
+      [UInt8](repeating: 8, count: 5).withUnsafeBytes { message in
+        tag.withUnsafeMutableBytes { fixture.keyring.authenticate(message, with: target, into: $0) }
+      })
+    var originalTag = [UInt8](repeating: 0, count: 32)
+    XCTAssertTrue(
+      [UInt8](repeating: 8, count: 5).withUnsafeBytes { message in
+        originalTag.withUnsafeMutableBytes {
+          fixture.keyring.authenticate(message, with: original, into: $0)
+        }
+      })
+    XCTAssertEqual(tag, originalTag)
+  }
+
+  /// Both wrapping capabilities are independent authorities. Losing either
+  /// the old `unwrap` or new `wrap` right is an exact write-nothing failure.
+  func testRewrapLockedLifecycleRequiresBothWrappingRightsBeforeWriting() {
+    let fixture = KeyLifecycleFixture()
+    let current = fixture.install(wrappingBytes, .wrapping)!
+    let replacement = fixture.install([UInt8](96..<128), .wrapping)!
+    let original = fixture.install(authBytes, .authentication)!
+    var initial = [UInt8](
+      repeating: 0, count: KernelKeyring.wrappedByteCount(.authentication))
+    XCTAssertTrue(
+      initial.withUnsafeMutableBytes {
+        fixture.keyring.wrap(original, under: current, into: $0)
+      })
+    let target = initial.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    let random = KeyLifecycleRandom()
+    var output = [UInt8](repeating: 0x44, count: initial.count)
+
+    for (currentRights, replacementRights) in [
+      (UInt64(0), KernelKeyRights.wrap), (KernelKeyRights.unwrap, UInt64(0)),
+    ] {
+      let outcome = output.withUnsafeMutableBytes {
+        runLifecycle(
+          keyring: &fixture.keyring,
+          operation: .rewrapLocked(
+            target: fixture.capability(target, 0),
+            manageAuthorized: true,
+            from: fixture.capability(current, currentRights),
+            under: fixture.capability(replacement, replacementRights),
+            into: $0),
+          random: random.fill)
+      }
+      XCTAssertEqual(outcome, .failed(.insufficientRights))
+    }
+    XCTAssertEqual(output, [UInt8](repeating: 0x44, count: output.count))
+    XCTAssertTrue(fixture.keyring.unlock(target, under: current))
+  }
+
   func testFullKeyringRefusesCreationBeforeEntropy() {
     let fixture = KeyLifecycleFixture(capacity: 1)
     XCTAssertNotNil(fixture.install(authBytes, .authentication))

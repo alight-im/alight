@@ -1,13 +1,25 @@
 import KCore
 import Tarboot
 
-struct ArchiveBytes: ByteSource {
+struct ArchiveBytes: BootBulkByteSource {
   var data: [UInt8]
   var size: UInt64
   func byteCount() -> UInt64 { return self.size }
   func byteAt(_ offset: UInt64) -> UInt8 {
     if offset >= self.size { preconditionFailure() }
     return data[Int(offset)]
+  }
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset <= size, UInt64(output.count) <= size - offset,
+      output.count == 0 || output.baseAddress != nil
+    else { return false }
+    if output.count != 0 {
+      data.withUnsafeBytes { bytes in
+        output.baseAddress!.copyMemory(
+          from: bytes.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+      }
+    }
+    return true
   }
   mutating func set(_ offset: UInt64, value: UInt8) {
     if offset >= self.size { preconditionFailure() }

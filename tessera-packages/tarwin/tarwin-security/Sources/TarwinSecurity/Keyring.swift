@@ -422,6 +422,71 @@ public struct KernelKeyring: ~Copyable {
     return true
   }
 
+  /// Replace the wrapping of a locked key without ever making it usable.
+  ///
+  /// This is the atomic custody transition credential rotation and recovery
+  /// rewrapping need. The target must already be locked and lockable. Its
+  /// stored wrapped form is opened only inside keyring storage under
+  /// `currentWrappingKey`, immediately wrapped again under `newWrappingKey`,
+  /// and the clear staging bytes are erased before the stored wrapped form is
+  /// replaced. The key's state remains locked throughout: there is no instant
+  /// at which rewrapping makes cryptographic use of the key possible. Only
+  /// after the keyring's own wrapped bytes have changed is the same wrapped
+  /// form copied to `output`, which the caller may store as the key's new
+  /// at-rest representation.
+  ///
+  /// False writes no output byte and leaves the stored wrapped form unchanged
+  /// when the target is not a locked lockable key, either wrapping key is not
+  /// usable, authentication of the existing wrapped form fails, the output is
+  /// not exactly the class's wrapped length or the output overlaps keyring
+  /// backing. Wrong wrapping bytes are indistinguishable from corruption at
+  /// this boundary. Every class length is bounded by the fixed staging area;
+  /// no allocation or second keyring slot is needed.
+  public mutating func rewrapLocked(
+    _ key: UInt64, from currentWrappingKey: UInt64, under newWrappingKey: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let index = index(of: key), slots[index].state == slotLocked,
+      slots[index].lockable,
+      let keyClass = KeyringKeyClass(rawValue: slots[index].keyClass),
+      output.count == Self.wrappedByteCount(keyClass),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      let currentWrappingIndex = readyIndex(of: currentWrappingKey, .wrapping),
+      let newWrappingIndex = readyIndex(of: newWrappingKey, .wrapping)
+    else { return false }
+    let count = keyClass.byteCount
+    let wrappedCount = count + 8
+    guard wrappedCount <= 72 else { return false }
+
+    var staged = InlineArray<72, UInt8>(repeating: 0)
+    defer { withUnsafeMutableBytes(of: &staged) { eraseSecretBytes($0) } }
+    let rewrapped = withUnsafeMutableBytes(of: &staged) { stagedBytes in
+      let stagedOutput = UnsafeMutableRawBufferPointer(
+        rebasing: stagedBytes[0..<wrappedCount])
+      let unwrapped = withClassWrappingKey(currentWrappingIndex, keyClass) { effective in
+        aesKeyUnwrap(
+          wrappingKey: effective,
+          wrapped: UnsafeRawBufferPointer(wrappedBytes(index, wrappedCount)),
+          into: material(index, count))
+      }
+      guard unwrapped, materialAcceptable(index, keyClass) else { return false }
+      return withClassWrappingKey(newWrappingIndex, keyClass) { effective in
+        aesKeyWrap(
+          wrappingKey: effective,
+          key: UnsafeRawBufferPointer(material(index, count)),
+          into: stagedOutput)
+      }
+    }
+    eraseSecretBytes(material(index, 64))
+    guard rewrapped else { return false }
+
+    for byte in 0..<wrappedCount {
+      slots[index].wrapped[byte] = staged[byte]
+      output[byte] = staged[byte]
+    }
+    return true
+  }
+
   // MARK: Operations
 
   /// The class of a live key, nil for a reference that names none.

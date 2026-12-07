@@ -54,12 +54,26 @@ func reserveFirstPanicRecord(
   }
 }
 
-/// Loader memory read as bytes.
-struct MemoryBytes: ByteSource {
+/// Loader memory read as bytes. The memory is contiguous and pinned for the
+/// whole authentication operation, so an exact bounded extent can be copied
+/// directly; failure is never padded into digest input.
+struct MemoryBytes: BootBulkByteSource {
   let raw: UnsafeRawBufferPointer
   init(_ raw: UnsafeRawBufferPointer) { self.raw = raw }
   func byteCount() -> UInt64 { UInt64(raw.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { raw[Int(offset)] }
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset <= UInt64(raw.count),
+      UInt64(output.count) <= UInt64(raw.count) - offset,
+      output.count == 0 || output.baseAddress != nil,
+      raw.count == 0 || raw.baseAddress != nil
+    else { return false }
+    if output.count != 0 {
+      output.baseAddress!.copyMemory(
+        from: raw.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+    }
+    return true
+  }
 }
 
 /// Firmware's text console (ConOut). A machine without one boots silently.

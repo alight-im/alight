@@ -19,6 +19,16 @@ enum TarbootPlatformAdmissionGuide {
         This distinction matters because section 5.2 has independent rows. A TPM transport that starts is not yet proof that the pinned rollback counter exists or that protected-slot storage answers. On UEFI the protected-root row is therefore the answering protected TCG transport itself, while the sealed-storage row is a complete non-mutating read of the exact pinned protected-slot object under its provisioned authorization. Opening a store object is not evidence: it copies policy parameters, but the object may never have existed in the TPM. A device-tree node that names a secure element is not proof that the element implements the counters Tarwin needs. tarboot reads the exact objects before issuing the platform token, so later slot and rollback code is not the first discovery of missing mandatory hardware capability.
         """#)
 
+        DocText("Raw SoC IOMMU corroboration").docHeading(1).tocID("soc-iommu-corroboration")
+
+        DocText(#"""
+        A raw flattened device tree cannot universally prove that every DMA-capable device is behind an IOMMU: there is no architectural property or compatible-string rule that enumerates all DMA masters. Tarwin therefore keeps `tarwin,iommu-covers-all` as an authenticated declaration of the verified chain rather than pretending the payload can replace it. What the payload can and must do is refuse positive contradictions. Before composing platform facts it walks the complete immutable tree into exact-sized caller-owned records and validates the explicit standard binding evidence: phandles are unique, `iommus` cell sequences resolve through enabled nodes carrying `#iommu-cells`, cell tails are not reinterpreted as further references, `iommu-map` rows are complete fixed four-cell translations whose targets are enabled one-cell translation units and whose nonzero input coverage is disjoint after sorting, and `iommu-map-mask` has the binding's single-cell shape and sixteen-bit PCI requester bound. Every enabled node that positively declares DMA capability with `dma-coherent` or `dma-noncoherent` must then have a direct `iommus` binding or be below a nearest nexus whose validated rows cover the complete masked child-requester domain.
+        """#)
+
+        DocText(#"""
+        This observation is deliberately honest about its boundary. `.consistent` is corroboration, not universal proof, because a DMA-capable device with no positive DMA marker still depends on the chain's declaration. `.noObservableDMAMasters` likewise neither proves nor disproves coverage. By contrast `.unboundDMAMaster`, malformed binding evidence, malformed tree input and insufficient observation scratch all contradict a positive coverage declaration and refuse admission before root-of-trust side effects. Scratch is counted from the actual tree rather than fixed at a small machine-specific node limit, and phandle lookup uses sorted fixed ordering storage so the check does not become quadratic as platform descriptions grow.
+        """#)
+
         DocText("Processor inventory").docHeading(1).tocID("processor-inventory")
 
         DocText(#"""
@@ -27,6 +37,14 @@ enum TarbootPlatformAdmissionGuide {
 
         DocText(#"""
         The inventory is fail closed. A CPU with missing mandatory evidence poisons admission rather than being silently ignored, because silently ignoring it would hide a machine shape firmware still enabled. The implementation supports up to 4,096 admitted processors; exceeding the bound is a refusal, not truncation. That bound is a protection against unbounded platform input, not a target machine size.
+        """#)
+
+        DocText(#"""
+        x64 AVX10 evidence is intersected at vector-length granularity before the `x64.avx10_2` publication closure is trusted. CPUID leaf 7 subleaf 1 supplies the architecture bit, while leaf 0x24 supplies the version and the implemented 128-bit, 256-bit and 512-bit rows. The independent encodings must agree when both rows are architecturally visible: a version with no implemented vector length, vector lengths without a version, or leaf-0x24 facts without the architecture bit refuse that CPU rather than becoming a narrower grant. On a heterogeneous machine the widths themselves participate in the intersection: two processors can each publish AVX10.2 and still have no machine-wide closure when one implements only 128-bit vectors and the other only 512-bit vectors. Width rows are machine evidence and are never emitted as TVISA feature names; they exist so target admission cannot execute a vector-length-specific image on a CPU where that width is absent.
+        """#)
+
+        DocText(#"""
+        Firmware answers are accepted only in their architectural encodings. On AArch64 CurrentEL may carry only its two architectural exception-level bits and CNTFRQ is a zero-extended 32-bit frequency; reserved capture bits are malformed evidence rather than a slower or lower-privileged CPU. On x64 every CPUID capture row is a zero-extended 32-bit register: upper bits are malformed evidence rather than implementation-defined feature space, while VMX capability rows remain the genuine 64-bit MSRs the architecture defines. On rv64 version one of the admitted snapshot is exactly seven words and carries the successful 32-bit SBI specification-version value zero-extended into a machine word: a trailing word, bit 31 or any upper bit is malformed evidence rather than harmless padding. The same fail-closed rule applies to the fixed nine-word supervisor-integrity record and to SBI firmware-feature state: a truncated or overlong record is malformed evidence, a nonzero probe answer is architectural presence evidence, but a feature-state value outside the architectural off/on pair cannot make control-flow integrity grantable. Future versions pass by ordering when the architecture defines them; malformed bits never do.
         """#)
 
         DocText("Exact refusal evidence").docHeading(1).tocID("exact-refusals")
@@ -56,7 +74,7 @@ enum TarbootPlatformAdmissionGuide {
         DocText("Testing expectations").docHeading(1).tocID("testing")
 
         DocText(#"""
-        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, exercise the processor intersection at the complete 4,096-processor boundary, prove boot entropy comes from TPM commands even when no UEFI RNG protocol exists, and prove UEFI root-of-trust evidence survives a failed protected-slot read while sealed-storage evidence does not. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
+        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, exercise the processor intersection at the complete 4,096-processor boundary, prove boot entropy comes from TPM commands even when no UEFI RNG protocol exists, and prove UEFI root-of-trust evidence survives a failed protected-slot read while sealed-storage evidence does not, and damage raw device-tree DMA/IOMMU bindings to prove positive contradictions refuse a covers-all declaration. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
         """#)
     }
 }

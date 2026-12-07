@@ -32,6 +32,20 @@ private func admission(_ raw: [UInt64]) -> AArch64ProcessorAdmission? {
   noTimer[9] = 0
   #expect(admission(noTimer)?.mandatory == false)
   #expect(admission(Array(words.prefix(11))) == nil)
+  // The defined extension ends at MMFR4. An unversioned tail is malformed
+  // evidence, never forward-compatible padding.
+  #expect(admission(words + [UInt64](repeating: 0, count: 6)) == nil)
+
+  // Reserved capture bits are malformed evidence, distinct from a real CPU
+  // at another exception level or one with a lower architected frequency.
+  var malformedEL = words
+  malformedEL[0] |= 1
+  #expect(admission(malformedEL) == nil)
+  malformedEL[0] = 8 | (UInt64(1) << 63)
+  #expect(admission(malformedEL) == nil)
+  var malformedFrequency = words
+  malformedFrequency[9] |= UInt64(1) << 32
+  #expect(admission(malformedFrequency) == nil)
 }
 
 @Test func aarch64BootAdmissionDecodesOptionalFeatureBits() {

@@ -48,17 +48,21 @@ public struct SecureElementKeyBindingSnapshot: Equatable, Sendable {
 /// The kernel or recovery composition pins storage for the life of the
 /// inventory. Entry zero is permanently spent for the same speculative-index
 /// reason as the keyring's entry zero: a transiently wrong binding reference
-/// may decode inert state, never a live association. Every other entry can be
+/// may decode inert state, never a live association. Secure-element slot `s`
+/// is always backing entry `s + 1`: the hardware namespace is already dense,
+/// and direct placement makes recording and duplicate detection indexed rather
+/// than a scan whose cost grows with the number of slots. An entry can be
 /// reused after a completed destruction, with its generation incremented so a
-/// stale binding reference cannot name a later key.
+/// stale binding reference cannot name a later key. An inventory that is to
+/// cover device erase must therefore have capacity for every slot of the part,
+/// not merely for the keys currently expected to exist.
 public struct SecureElementKeyInventory: ~Copyable {
   fileprivate let entries: UnsafeMutableBufferPointer<SecureElementKeyBinding>
-  fileprivate var firstFree: UInt32 = 0
   public private(set) var liveCount = 0
 
   /// Take uninitialized pinned `storage` as the binding inventory. Nil for
   /// fewer than two entries or more entries than a binding reference can
-  /// index. The capacity available for keys is `storage.count - 1` because
+  /// index. The capacity available for slots is `storage.count - 1` because
   /// entry zero is the sacrificial speculation entry.
   public init?(storage: UnsafeMutableBufferPointer<SecureElementKeyBinding>) {
     guard storage.count >= 2, storage.count < Int(UInt32.max) else { return nil }
@@ -67,13 +71,8 @@ public struct SecureElementKeyInventory: ~Copyable {
     sentinel.state = secureElementBindingSpent
     sentinel.generation = UInt32.max
     (storage.baseAddress!).initialize(to: sentinel)
-    var index = storage.count
-    while index > 1 {
-      index -= 1
-      var entry = SecureElementKeyBinding()
-      entry.nextFree = firstFree
-      (storage.baseAddress! + index).initialize(to: entry)
-      firstFree = UInt32(index + 1)
+    for index in 1..<storage.count {
+      (storage.baseAddress! + index).initialize(to: SecureElementKeyBinding())
     }
   }
 
@@ -97,10 +96,9 @@ public struct SecureElementKeyInventory: ~Copyable {
   }
 
   fileprivate mutating func take(slot: UInt32, keyringReference: UInt64) -> Int? {
-    guard firstFree != 0 else { return nil }
-    let index = Int(firstFree - 1)
-    firstFree = entries[index].nextFree
-    entries[index].nextFree = 0
+    guard UInt64(slot) < UInt64(capacity) else { return nil }
+    let index = Int(slot) + 1
+    guard entries[index].state == secureElementBindingFree else { return nil }
     entries[index].state = secureElementBindingLive
     entries[index].slot = slot
     entries[index].keyringReference = keyringReference
@@ -118,19 +116,16 @@ public struct SecureElementKeyInventory: ~Copyable {
     }
     entries[index].generation += 1
     entries[index].state = secureElementBindingFree
-    entries[index].nextFree = firstFree
-    firstFree = UInt32(index + 1)
+    entries[index].nextFree = 0
   }
 
   /// Whether one live binding already names `slot`. A slot has one
   /// non-volatile key, so duplicate destruction associations cannot represent
   /// two independent copies; they can only lose or multiply authority.
-  fileprivate func slotAlreadyLive(_ slot: UInt32) -> Bool {
-    for index in 1..<entries.count
-    where entries[index].state == secureElementBindingLive && entries[index].slot == slot {
-      return true
-    }
-    return false
+  func slotAlreadyLive(_ slot: UInt32) -> Bool {
+    guard UInt64(slot) < UInt64(capacity) else { return false }
+    let index = Int(slot) + 1
+    return entries[index].state == secureElementBindingLive && entries[index].slot == slot
   }
 
   /// Record that `slot` is part of the device-destruction inventory.

@@ -1,6 +1,7 @@
 import KCore
 import Tarboot
 import TarwinBoot
+import TarwinLoader
 
 import Testing
 
@@ -85,6 +86,8 @@ private func withPreparedKernelResult(
   physicalBase: UInt64 = 0x4000_0000,
   trustedFeatureBytes: [UInt8] = kernelX64FeatureSet,
   processVScale: UInt8? = 2,
+  nativeImageHook: ((BootSetMemberRole, UnsafeRawBufferPointer, Tarboot.ImageNotes) -> BootSignerClass?)? = nil,
+  archiveSigner: BootSignerClass = .tesseraRelease,
   events: inout [String],
   memory: inout [UInt8],
   body: (KernelBootPreparation) -> Void
@@ -112,19 +115,25 @@ private func withPreparedKernelResult(
                     flagBit: { _ in nil },
                     archiveSignature: { bytes in
                       events.append("signature")
-                      return bytes.count == fixture.archive.data.count
+                      let authenticated = bytes.count == fixture.archive.data.count
                         && bytes.baseAddress == archiveBytes.baseAddress
+                      return authenticated ? archiveSigner : nil
                     },
                     measure: { bootSet, configuration in
                       events.append("measure")
                       return measurementSucceeds && bootSet.count == archiveBytes.count
                         && configuration.count > 0 && configuration[0] == 123
                     },
-                    machine: ElfMachine.x64,
+                    machine: Tarboot.ElfMachine.x64,
                     currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
                     architectureBaselineSupported: true,
                     trustedFeatures: trusted,
                     processVScale: processVScale,
+                    developerMode: false,
+                    nativeImageAdmission: { role, file, notes in
+                      if let nativeImageHook { return nativeImageHook(role, file, notes) }
+                      return .tesseraRelease
+                    },
                     kernelAdmission: { file, notes in
                       events.append("kernel")
                       return file.count == kernelBytes.count && notes.signature != nil
@@ -349,6 +358,170 @@ private func withPreparedKernelResult(
   #expect(vectorMemory.allSatisfy { $0 == 0xa5 })
 }
 
+
+@Test func measuredKernelPreparationRefusesMalformedInitializersBeforeMeasurement() {
+  var initImage = imageWithValidInitializerSection()
+  initImage[0x4600] ^= 1  // the initializer section no longer starts with TINI
+  let fixture = PreparationFixture(
+    nativeMembers: bootSetNativeImageMembers(initProcess: initImage))
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var roles: [BootSetMemberRole] = []
+  var refusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    fixture,
+    nativeImageHook: { role, _, _ in
+      roles.append(role)
+      return .tesseraRelease
+    },
+    events: &events,
+    memory: &memory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { refusal = exact }
+  }
+
+  #expect(refusal == .invalidInitializers(.initProcess, .malformedHeader))
+  #expect(refusal?.role == .initProcess)
+  #expect(roles == [])
+  #expect(events == ["signature"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+}
+
+@Test func measuredKernelPreparationAuthenticatesEarlyImagesInRoleOrderBeforeMeasurement() {
+  let fixture = PreparationFixture()
+  var roles: [BootSetMemberRole] = []
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var refusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    fixture,
+    nativeImageHook: { role, _, notes in
+      roles.append(role)
+      return notes.signature != nil && role != .deviceKitManager ? .tesseraRelease : nil
+    },
+    events: &events,
+    memory: &memory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { refusal = exact }
+  }
+
+  #expect(roles == [.initProcess, .deviceKitManager])
+  #expect(refusal == .embeddedSignatureRefused(.deviceKitManager))
+  #expect(events == ["signature"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+}
+
+@Test func earlyBootNativeImageSignerMatrixFollowsInstallationAndProfile() {
+  #expect(bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .tesseraRelease,
+    standardInstallation: false, developerMode: false))
+  #expect(bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .userPlatform,
+    standardInstallation: true, developerMode: false))
+  #expect(!bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .userPlatform,
+    standardInstallation: false, developerMode: false))
+  #expect(!bootEarlyNativeImageSignerAdmission(
+    profile: 2, signerClass: .userPlatform,
+    standardInstallation: true, developerMode: false))
+  #expect(!bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .developer,
+    standardInstallation: true, developerMode: false))
+  #expect(bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .developer,
+    standardInstallation: false, developerMode: true))
+  // Device-key admission requires finalization evidence, while the early
+  // boot boundary admits only unfinalized images.
+  #expect(!bootEarlyNativeImageSignerAdmission(
+    profile: 1, signerClass: .device,
+    standardInstallation: true, developerMode: true))
+}
+
+@Test func earlyBootSignerMatrixMatchesLoaderMatrixForUnfinalizedImages() {
+  let pairs: [(BootSignerClass, TarwinLoader.LoaderSignerClass)] = [
+    (.tesseraRelease, .tesseraRelease), (.device, .device),
+    (.developer, .developer), (.userPlatform, .userPlatform),
+  ]
+  for (bootSigner, loaderSigner) in pairs {
+    for profile in [UInt8(1), 2] {
+      for standard in [false, true] {
+        for developer in [false, true] {
+          let expected = TarwinLoader.nativeImageSignerAdmission(
+            profile: profile, validatedFinalization: false, signerClass: loaderSigner,
+            context: TarwinLoader.LoaderSignerContext(
+              installationKind: standard ? .standard : .certified,
+              deviceKeyIsThisDevice: true, developerMode: developer))
+          #expect(bootEarlyNativeImageSignerAdmission(
+            profile: profile, signerClass: bootSigner,
+            standardInstallation: standard, developerMode: developer) == expected)
+        }
+      }
+    }
+  }
+}
+
+@Test func measuredKernelPreparationAppliesSignerMatrixBeforeMeasurement() {
+  let fixture = PreparationFixture()
+  var roles: [BootSetMemberRole] = []
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var refusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    fixture,
+    nativeImageHook: { role, _, _ in
+      roles.append(role)
+      return .userPlatform
+    },
+    archiveSigner: .userPlatform,
+    events: &events,
+    memory: &memory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { refusal = exact }
+  }
+
+  // The user platform key may sign system-profile members of its own
+  // standard installation, but section 25.3 does not let it sign drivers.
+  // The first driver is therefore the exact pre-measurement refusal.
+  #expect(roles == [.initProcess, .deviceKitManager, .libTessera, .bootDriver(0)])
+  #expect(refusal == .embeddedSignatureRefused(.bootDriver(0)))
+  #expect(events == ["signature"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+}
+
+@Test func measuredKernelPreparationAdmitsEarlyImageTrainBeforeCPUEvidence() {
+  var newerInit = kernelImageFixture(profile: [1, 0])
+  // The fixture's fourth note starts at 0x3064; its nine-byte payload starts
+  // twenty bytes later. Build it for a train after the booted one.
+  newerInit[0x3078] = 27
+  newerInit[0x3079] = 1
+  newerInit[0x307a] = 1
+  let fixture = PreparationFixture(
+    nativeMembers: bootSetNativeImageMembers(initProcess: newerInit))
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var roles: [BootSetMemberRole] = []
+  var refusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    fixture,
+    trustedFeatureBytes: [],
+    nativeImageHook: { role, _, _ in
+      roles.append(role)
+      return .tesseraRelease
+    },
+    events: &events,
+    memory: &memory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { refusal = exact }
+  }
+
+  // Train refusal precedes CPU-feature evidence: malformed trusted bytes and
+  // the signature boundary are never evaluated for the newer image.
+  #expect(refusal == .builtForAnotherTrain(.initProcess))
+  #expect(roles == [])
+  #expect(events == ["signature"])
+  #expect(memory.allSatisfy { $0 == 0xa5 })
+}
+
 private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 2, attrs: UInt64 = 8)
   -> FirmwareRegion
 {
@@ -374,13 +547,13 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.rsdp = page
       initial.uefiTable = 7 * page
       initial.entropy0 = 0x746f6f62
-      initial.logAddress = 30 * page
+      initial.logAddress = 48 * page
       initial.logSize = 64
       initial.security = 2
 
       var handoff = [UInt8](repeating: 0xaa, count: 8192)
       handoff.withUnsafeMutableBytes { handoffMemory in
-        let regions = [handoffTestRegion(page, 40 * page)]
+        let regions = [handoffTestRegion(page, 64 * page)]
         regions.withUnsafeBufferPointer { regionBuffer in
           guard
             let published = publishMeasuredKernelHandoffAfterFirmwareExit(
@@ -452,7 +625,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.rsdp = page
       initial.uefiTable = 7 * page
       initial.entropy0 = 0x746f6f62
-      initial.logAddress = 30 * page
+      initial.logAddress = 48 * page
       initial.logSize = 64
       let handoffArchiveLength = archiveLength
 
@@ -467,7 +640,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       ) -> (published: Bool, bytes: [UInt8]) {
         var handoff = [UInt8](repeating: 0xaa, count: handoffBytes)
         let published = handoff.withUnsafeMutableBytes { handoffMemory in
-          let mapRegions = regions ?? [handoffTestRegion(page, 40 * page)]
+          let mapRegions = regions ?? [handoffTestRegion(page, 64 * page)]
           return mapRegions.withUnsafeBufferPointer { regionBuffer in
             publishMeasuredKernelHandoffAfterFirmwareExit(
               preparation: preparation ?? result,
@@ -523,7 +696,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       #expect(!noUEFITable.published && noUEFITable.bytes.allSatisfy { $0 == 0xaa })
       initial.uefiTable = 7 * page
       initial.entropy0 = 0x746f6f62
-      initial.logAddress = 30 * page
+      initial.logAddress = 48 * page
       initial.logSize = 64
 
       initial.entropy0 = 0
@@ -544,7 +717,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.logAddress = 0
       let unownedEventLog = attempt(kernel: exact)
       #expect(!unownedEventLog.published && unownedEventLog.bytes.allSatisfy { $0 == 0xaa })
-      initial.logAddress = 30 * page
+      initial.logAddress = 48 * page
 
       let unmeasured = attempt(kernel: exact, preparation: .measurementFailed)
       #expect(!unmeasured.published && unmeasured.bytes.allSatisfy { $0 == 0xaa })
@@ -589,11 +762,11 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
       initial.rsdp = page
       initial.uefiTable = 7 * page
       initial.entropy0 = 0x746f6f62
-      initial.logAddress = 30 * page
+      initial.logAddress = 48 * page
       initial.logSize = 64
       var handoffBytes = [UInt8](repeating: 0, count: 8192)
       handoffBytes.withUnsafeMutableBytes { handoffMemory in
-        [handoffTestRegion(page, 40 * page)].withUnsafeBufferPointer { regions in
+        [handoffTestRegion(page, 64 * page)].withUnsafeBufferPointer { regions in
           guard let published = publishMeasuredKernelHandoffAfterFirmwareExit(
             preparation: result,
             processorHold: singleX64ProcessorHold(),
@@ -678,7 +851,9 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
         initial.rsdp = page
         initial.uefiTable = 7 * page
         initial.entropy0 = 0x746f6f62
-        initial.logAddress = 30 * page
+        // Keep the log outside the archive, kernel, handoff and panic-record
+        // objects named by this fixture; ownership overlap is refusal evidence.
+        initial.logAddress = memoryEnd - page
         initial.logSize = 64
         initial.security = 2
         initial.panicRecord = stated

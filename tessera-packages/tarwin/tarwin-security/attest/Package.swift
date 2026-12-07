@@ -23,6 +23,7 @@ let package = Package(
       name: "TarwinAttest",
       dependencies: [
         .product(name: "TarwinSecurity", package: "TarwinSecurity"),
+        .product(name: "TarwinSecurityService", package: "TarwinSecurity"),
         .product(name: "TarwinBoot", package: "TarwinBoot"),
         .product(name: "KCore", package: "KCore"),
       ]),

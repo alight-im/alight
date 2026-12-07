@@ -172,6 +172,64 @@ func scanBootArchive<S: ByteSource>(_ src: S, visit: (BootArchiveEntry) -> Void)
   return pos == end
 }
 
+/// Validate the complete TIRA structure and every member's BLAKE3 digest in
+/// one sorted archive walk.
+///
+/// The structural scan still runs to the final byte after a digest mismatch:
+/// malformed trailing directory bytes invalidate the whole archive and must
+/// not be hidden by an earlier payload result. The digest closure receives
+/// the member payload offset, uncompressed size and exact 32 directory digest
+/// bytes. It is the caller's constant-time cryptographic comparison boundary.
+/// Compressed container members are refusal evidence because boot validation
+/// authenticates only the exact uncompressed payload bytes it consumes. A
+/// true result means the complete archive is structurally valid and every
+/// member digest held; it does not authenticate the archive signature.
+public func validateBootArchiveMemberDigests<S: ByteSource>(
+  _ archive: S,
+  memberDigest: (S, UInt64, UInt64, UnsafeRawBufferPointer) -> Bool
+) -> Bool {
+  var digestsValid = true
+  let structureValid = scanBootArchive(archive) { entry in
+    var expected = InlineArray<32, UInt8>(repeating: 0)
+    withUnsafeMutableBytes(of: &expected) { bytes in
+      for index in 0..<32 {
+        bytes[index] = archive.byteAt(entry.member.digestAt + UInt64(index))
+      }
+    }
+    if entry.member.compression != 0 {
+      digestsValid = false
+    } else {
+      let matches = withUnsafeBytes(of: expected) { digest in
+        memberDigest(archive, entry.member.offset, entry.member.size, digest)
+      }
+      if !matches { digestsValid = false }
+    }
+  }
+  return structureValid && digestsValid
+}
+
+/// Validate every member digest with tarboot's streaming BLAKE3 implementation
+/// over the ordinary byte-source transport.
+public func bootArchiveMemberDigestsMatch<S: ByteSource>(
+  _ archive: S, scratch: inout BootBlake3Scratch
+) -> Bool {
+  validateBootArchiveMemberDigests(archive) { source, offset, size, expected in
+    bootMemberDigestMatches(
+      source, offset: offset, length: size, expected: expected, scratch: &scratch)
+  }
+}
+
+/// Validate every member digest with tarboot's streaming BLAKE3 implementation
+/// over exact bounded bulk source reads.
+public func bootArchiveMemberDigestsMatchBulk<S: BootBulkByteSource>(
+  _ archive: S, scratch: inout BootBlake3Scratch
+) -> Bool {
+  validateBootArchiveMemberDigests(archive) { source, offset, size, expected in
+    bootMemberDigestMatchesBulk(
+      source, offset: offset, length: size, expected: expected, scratch: &scratch)
+  }
+}
+
 // A malformed later member invalidates earlier matches. A valid miss is
 // distinct from an invalid archive. Paths are compared as unsigned UTF-8.
 public func findBootMember<S: ByteSource, N: ByteSource>(_ src: S, name: N) -> BootMember {

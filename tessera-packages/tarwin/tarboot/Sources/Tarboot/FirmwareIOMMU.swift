@@ -63,30 +63,31 @@ private func everyPCISegment<M: ByteSource>(_ mcfg: M, _ body: (UInt16) -> Bool)
 
 /// Intel VT-d: every PCI segment group has a remapping unit that includes
 /// all PCI devices of the segment (DRHD with INCLUDE_PCI_ALL).
+///
+/// PCI segment numbers are a fixed 16-bit space, so coverage is accumulated
+/// in one constant-sized bitmap during the table's single structural walk.
+/// The answer therefore stays linear in the evidence firmware publishes
+/// rather than rescanning every remapping unit once per MCFG segment.
 public func dmarCoversAllDevices<D: ByteSource, M: ByteSource>(dmar: D, mcfg: M) -> Bool {
   guard let length = acpiTable(dmar, signature: 0x5241_4d44, minimum: 48) else { return false }
-  // Walk once to prove the structure list is well formed.
+  var coveredSegments = InlineArray<1024, UInt64>(repeating: 0)
   var at: UInt64 = 48
   while at < length {
     guard length - at >= 4 else { return false }
     let size = little(dmar, at: at + 2, bytes: 2)
     guard size >= 4, size <= length - at else { return false }
-    if little(dmar, at: at, bytes: 2) == 0 { guard size >= 16 else { return false } }
+    if little(dmar, at: at, bytes: 2) == 0 {
+      guard size >= 16 else { return false }
+      if dmar.byteAt(at + 4) & 1 == 1, little(dmar, at: at + 8, bytes: 8) != 0 {
+        let segment = little(dmar, at: at + 6, bytes: 2)
+        coveredSegments[Int(segment >> 6)] |= UInt64(1) << (segment & 63)
+      }
+    }
     at += size
   }
   return everyPCISegment(mcfg) { segment in
-    var at: UInt64 = 48
-    while at < length {
-      let size = little(dmar, at: at + 2, bytes: 2)
-      if little(dmar, at: at, bytes: 2) == 0, dmar.byteAt(at + 4) & 1 == 1,
-        little(dmar, at: at + 6, bytes: 2) == UInt64(segment),
-        little(dmar, at: at + 8, bytes: 8) != 0
-      {
-        return true
-      }
-      at += size
-    }
-    return false
+    let id = UInt64(segment)
+    return coveredSegments[Int(id >> 6)] & (UInt64(1) << (id & 63)) != 0
   } ?? false
 }
 
@@ -130,27 +131,24 @@ public func ivrsCoversAllDevices<I: ByteSource, M: ByteSource>(ivrs: I, mcfg: M)
     }
     return false
   }
+  var coveredSegments = InlineArray<1024, UInt64>(repeating: 0)
   var at: UInt64 = 48
   while at < length {
     guard let (type, size) = block(at) else { return false }
+    let header: UInt64 = type == 0x10 ? 24 : 40
     if type == 0x10 { guard size >= 24 else { return false } }
     if type == 0x11 || type == 0x40 { guard size >= 40 else { return false } }
+    if type == 0x10 || type == 0x11 || type == 0x40,
+      little(ivrs, at: at + 8, bytes: 8) != 0, covers(at, size: size, header: header)
+    {
+      let segment = little(ivrs, at: at + 16, bytes: 2)
+      coveredSegments[Int(segment >> 6)] |= UInt64(1) << (segment & 63)
+    }
     at += size
   }
   return everyPCISegment(mcfg) { segment in
-    var at: UInt64 = 48
-    while at < length {
-      guard let (type, size) = block(at) else { return false }
-      let header: UInt64 = type == 0x10 ? 24 : 40
-      if type == 0x10 || type == 0x11 || type == 0x40,
-        little(ivrs, at: at + 16, bytes: 2) == UInt64(segment),
-        little(ivrs, at: at + 8, bytes: 8) != 0, covers(at, size: size, header: header)
-      {
-        return true
-      }
-      at += size
-    }
-    return false
+    let id = UInt64(segment)
+    return coveredSegments[Int(id >> 6)] & (UInt64(1) << (id & 63)) != 0
   } ?? false
 }
 
@@ -238,6 +236,165 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
   return devices > 0
 }
 
+/// One boundary node of a RIMT node array, copied into caller-pinned scratch.
+///
+/// RIMT mappings name their target IOMMU by byte offset. Validating those
+/// references by rescanning the node array would make admission quadratic in
+/// firmware-controlled table shape, so validation first copies the ascending
+/// node-boundary inventory into this fixed-width index. `offset` is the exact
+/// node start in the table; the function fields name the node when it is an
+/// IOMMU implemented as a PCIe function. Non-function nodes sort after every
+/// architectural `(segment, requester)` pair through the sentinel value
+/// `0x1_0000`.
+public struct RIMTNodeIndexEntry: Equatable, Sendable {
+  public var offset: UInt64
+  public var type: UInt8
+  public var size: UInt64
+  public var functionSegment: UInt64
+  public var functionID: UInt64
+
+  public init(offset: UInt64, type: UInt8, size: UInt64, functionSegment: UInt64, functionID: UInt64) {
+    self.offset = offset
+    self.type = type
+    self.size = size
+    self.functionSegment = functionSegment
+    self.functionID = functionID
+  }
+}
+
+/// The number of `RIMTNodeIndexEntry` values validation needs for `rimt`, or
+/// nil when the table envelope cannot even describe a physically possible
+/// node array. The count is exact rather than a fixed machine-specific cap:
+/// boot memory grows with the firmware evidence being validated and malformed
+/// evidence cannot force an unbounded allocation.
+public func rimtNodeIndexCapacity<R: ByteSource>(_ rimt: R) -> Int? {
+  guard let length = acpiTable(rimt, signature: 0x544d_4952, minimum: 48) else { return nil }
+  let count = little(rimt, at: 36, bytes: 4)
+  let first = little(rimt, at: 40, bytes: 4)
+  guard first >= 48, first <= length, count <= (length - first) / 8,
+    count <= UInt64(Int.max)
+  else { return nil }
+  return Int(count)
+}
+
+/// Copy the checksummed table's ascending node-boundary inventory into
+/// caller-owned scratch. This pass validates only the node-array envelope;
+/// type-specific validation happens against the completed index.
+private func indexRIMTNodes<R: ByteSource>(
+  _ rimt: R, into entries: UnsafeMutableBufferPointer<RIMTNodeIndexEntry>
+) -> Bool {
+  guard let length = acpiTable(rimt, signature: 0x544d_4952, minimum: 48),
+    let needed = rimtNodeIndexCapacity(rimt), needed <= entries.count
+  else { return false }
+  var at = little(rimt, at: 40, bytes: 4)
+  for index in 0..<needed {
+    guard at < length, length - at >= 8 else { return false }
+    let size = little(rimt, at: at + 2, bytes: 2)
+    guard size >= 8, size <= length - at else { return false }
+    let type = rimt.byteAt(at)
+    let pcieFunction = type == 0 && size >= 40 && little(rimt, at: at + 24, bytes: 4) & 1 != 0
+    entries[index] = RIMTNodeIndexEntry(
+      offset: at, type: type, size: size,
+      functionSegment: pcieFunction ? little(rimt, at: at + 32, bytes: 2) : 0x1_0000,
+      functionID: pcieFunction ? little(rimt, at: at + 34, bytes: 2) : 0x1_0000)
+    at += size
+  }
+  return true
+}
+
+/// Find the exact boundary node starting at `offset` by binary search. The
+/// index is ascending because RIMT nodes are serialized in physically
+/// ascending table order and their sizes are nonzero.
+private func rimtNodeAtOffset(
+  _ offset: UInt64, in entries: UnsafeBufferPointer<RIMTNodeIndexEntry>
+) -> RIMTNodeIndexEntry? {
+  var low = 0
+  var high = entries.count
+  while low < high {
+    let middle = low + (high - low) / 2
+    let entry = entries[middle]
+    if entry.offset == offset { return entry }
+    if entry.offset < offset {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  return nil
+}
+
+private func rimtFunctionEntryPrecedes(
+  _ left: RIMTNodeIndexEntry, _ right: RIMTNodeIndexEntry
+) -> Bool {
+  if left.functionSegment != right.functionSegment {
+    return left.functionSegment < right.functionSegment
+  }
+  if left.functionID != right.functionID { return left.functionID < right.functionID }
+  return left.offset < right.offset
+}
+
+/// Heap-sort the node index by architectural IOMMU-function identity. This
+/// in-place sort uses no growth or hidden allocation; after target references
+/// have been validated the offset ordering is no longer needed.
+private func sortRIMTFunctionIndex(_ entries: UnsafeMutableBufferPointer<RIMTNodeIndexEntry>) {
+  func siftDown(_ root: Int, heapCount: Int) {
+    var parent = root
+    while true {
+      let firstChild = parent * 2 + 1
+      guard firstChild < heapCount else { return }
+      var largest = parent
+      if rimtFunctionEntryPrecedes(entries[largest], entries[firstChild]) { largest = firstChild }
+      let secondChild = firstChild + 1
+      if secondChild < heapCount, rimtFunctionEntryPrecedes(entries[largest], entries[secondChild]) {
+        largest = secondChild
+      }
+      guard largest != parent else { return }
+      let entry = entries[parent]
+      entries[parent] = entries[largest]
+      entries[largest] = entry
+      parent = largest
+    }
+  }
+  let count = entries.count
+  guard count > 1 else { return }
+  var start = count / 2
+  while start > 0 {
+    start -= 1
+    siftDown(start, heapCount: count)
+  }
+  var end = count
+  while end > 1 {
+    end -= 1
+    let entry = entries[0]
+    entries[0] = entries[end]
+    entries[end] = entry
+    siftDown(0, heapCount: end)
+  }
+}
+
+/// Whether an IOMMU implemented as `segment:id` exists in the function-sorted
+/// index. Non-function entries carry sentinel keys above every architectural
+/// pair, so an exact match is necessarily a PCIe-function IOMMU node.
+private func rimtIOMMUFunctionIsPresent(
+  segment: UInt64, id: UInt64, in entries: UnsafeBufferPointer<RIMTNodeIndexEntry>
+) -> Bool {
+  var low = 0
+  var high = entries.count
+  while low < high {
+    let middle = low + (high - low) / 2
+    let entry = entries[middle]
+    if entry.functionSegment == segment, entry.functionID == id { return true }
+    if entry.functionSegment < segment
+      || (entry.functionSegment == segment && entry.functionID < id)
+    {
+      low = middle + 1
+    } else {
+      high = middle
+    }
+  }
+  return false
+}
+
 /// RISC-V RIMT (decision BO-071): there is at least one device node; every
 /// platform device node maps its IDs to an IOMMU node; every PCIe root
 /// complex node maps the whole requester-ID space of its segment,
@@ -246,107 +403,120 @@ public func iortCoversAllDevices<I: ByteSource>(iort: I) -> Bool {
 /// mapping covers `base ..< base + count`. The one requester ID a mapping may
 /// leave out is that of an IOMMU which is itself a PCIe function of the
 /// segment: it issues no DMA of its own to translate.
-public func rimtCoversAllDevices<R: ByteSource, M: ByteSource>(rimt: R, mcfg: M) -> Bool {
-  guard let length = acpiTable(rimt, signature: 0x544d_4952, minimum: 48) else { return false }
-  let count = little(rimt, at: 36, bytes: 4)
-  let first = little(rimt, at: 40, bytes: 4)
-  guard first >= 48 else { return false }
-  /// Calls `body` with each node's offset, type and size; false when the
-  /// node array is malformed or `body` refuses a node.
-  func everyNode(_ body: (UInt64, UInt8, UInt64) -> Bool) -> Bool {
-    var at = first
-    for _ in 0..<count {
-      guard at < length, length - at >= 8 else { return false }
-      let size = little(rimt, at: at + 2, bytes: 2)
-      guard size >= 8, size <= length - at, body(at, rimt.byteAt(at), size) else { return false }
-      at += size
+///
+/// `nodeIndexEntries` is caller-pinned scratch with at least
+/// `rimtNodeIndexCapacity(rimt)` entries. Validation fills it before reading
+/// any target reference, then uses binary indexed lookup for both forms of
+/// node reference. A short or unindexable table fails closed before coverage
+/// is evaluated; no allocation, growth or whole-array rescan per mapping is
+/// hidden inside admission.
+public func rimtCoversAllDevices<R: ByteSource, M: ByteSource>(
+  rimt: R, mcfg: M, nodeIndexEntries scratch: UnsafeMutableBufferPointer<RIMTNodeIndexEntry>
+) -> Bool {
+  guard let nodeCount = rimtNodeIndexCapacity(rimt), nodeCount <= scratch.count,
+    indexRIMTNodes(rimt, into: scratch)
+  else { return false }
+  let backing = UnsafeBufferPointer(scratch)
+  let nodes = UnsafeBufferPointer(rebasing: backing[..<nodeCount])
+
+  /// The node's mapping array, when both its location and count are wholly
+  /// inside the node. RIMT stores the offset from the node start and a count.
+  func mappingExtent(at: UInt64, size: UInt64, array: UInt64) -> (offset: UInt64, count: UInt64)? {
+    let offset = little(rimt, at: at + array, bytes: 2)
+    let mappings = little(rimt, at: at + array + 2, bytes: 2)
+    guard mappings > 0, offset >= array + 4, offset <= size,
+      (size - offset) / 20 >= mappings
+    else { return nil }
+    return (offset, mappings)
+  }
+
+  /// Every mapping in this node names a nonzero number of IDs and an exact
+  /// boundary node that is a structurally large enough IOMMU node. Target
+  /// validation is indexed: firmware cannot force a rescan of the node array
+  /// by alternating target references.
+  func mappingsReachIOMMUs(at: UInt64, size: UInt64, array: UInt64) -> Bool {
+    guard let (offset, mappings) = mappingExtent(at: at, size: size, array: array)
+    else { return false }
+    for index in 0..<mappings {
+      let map = at + offset + index * 20
+      let ids = little(rimt, at: map + 4, bytes: 4)
+      let target = little(rimt, at: map + 12, bytes: 4)
+      guard ids > 0, let node = rimtNodeAtOffset(target, in: nodes),
+        node.type == 0, node.size >= 40
+      else { return false }
     }
     return true
   }
-  func isIOMMU(_ offset: UInt64) -> Bool {
-    var found = false
-    return everyNode { at, type, size in
-      if at == offset { found = type == 0 && size >= 40 }
-      return true
-    } && found
-  }
-  /// Whether `id` in `segment` is the requester ID of a PCIe IOMMU node.
-  func isIOMMUFunction(_ id: UInt64, segment: UInt64) -> Bool {
-    var found = false
-    return everyNode { at, type, size in
-      if type == 0, size >= 40, little(rimt, at: at + 24, bytes: 4) & 1 != 0,
-        little(rimt, at: at + 32, bytes: 2) == segment, little(rimt, at: at + 34, bytes: 2) == id
-      {
-        found = true
-      }
-      return true
-    } && found
-  }
-  /// The node's ID mappings all reach IOMMU nodes; for a root complex they
-  /// also leave no requester ID of `segment` out. Coverage is a set property:
-  /// the serialization order of mapping records is not evidence.
-  func mapped(_ at: UInt64, size: UInt64, array: UInt64, segment: UInt64?) -> Bool {
-    let offset = little(rimt, at: at + array, bytes: 2)
-    let mappings = little(rimt, at: at + array + 2, bytes: 2)
-    guard mappings > 0, offset >= array + 4, offset <= size, (size - offset) / 20 >= mappings
-    else { return false }
-    var known: UInt64?  // the IOMMU node the last mapping was checked against
-    guard let segment else {
-      for index in 0..<mappings {
-        let map = at + offset + index * 20
-        let ids = little(rimt, at: map + 4, bytes: 4)
-        let target = little(rimt, at: map + 12, bytes: 4)
-        guard ids > 0, known == target || isIOMMU(target) else { return false }
-        known = target
-      }
-      return true
-    }
 
+  var devices = 0
+  // A root complex's segment is a sixteen-bit PCI segment group number, so
+  // coverage evidence can be accumulated in this fixed bitmap while the node
+  // inventory is validated once. Checking every MCFG segment against it
+  // afterwards avoids a second RIMT-node scan for each advertised segment.
+  var rootSegments = InlineArray<1024, UInt64>(repeating: 0)
+  for node in nodes {
+    switch node.type {
+    case 0:
+      guard node.size >= 40 else { return false }
+    case 1:
+      devices += 1
+      guard node.size >= 20,
+        mappingsReachIOMMUs(at: node.offset, size: node.size, array: 16)
+      else { return false }
+      let segment = little(rimt, at: node.offset + 14, bytes: 2)
+      rootSegments[Int(segment >> 6)] |= 1 << (segment & 63)
+    case 2:
+      devices += 1
+      guard node.size >= 12,
+        mappingsReachIOMMUs(at: node.offset, size: node.size, array: 8)
+      else { return false }
+    default: return false
+    }
+  }
+  guard devices > 0 else { return false }
+
+  // Offset lookup is finished. Reuse the same pinned entries as an exact
+  // architectural-function index, sorted in place without hidden allocation,
+  // so holes left for PCIe-resident IOMMUs are also indexed rather than
+  // scanned out of the node array.
+  let mutableNodes = UnsafeMutableBufferPointer(rebasing: scratch[..<nodeCount])
+  sortRIMTFunctionIndex(mutableNodes)
+  let functionIndex = UnsafeBufferPointer(mutableNodes)
+
+  /// A root complex's requester coverage. Coverage is a set property: the
+  /// serialization order of mapping records is not evidence. Every uncovered
+  /// requester must be the IOMMU's own PCIe function in this segment.
+  func rootCoversItsSegment(_ node: RIMTNodeIndexEntry) -> Bool {
+    guard let (offset, mappings) = mappingExtent(at: node.offset, size: node.size, array: 16)
+    else { return false }
+    let segment = little(rimt, at: node.offset + 14, bytes: 2)
     var covered = InlineArray<1024, UInt64>(repeating: 0)
     for index in 0..<mappings {
-      let map = at + offset + index * 20
+      let map = node.offset + offset + index * 20
       let base = little(rimt, at: map, bytes: 4)
       let ids = little(rimt, at: map + 4, bytes: 4)
-      let target = little(rimt, at: map + 12, bytes: 4)
-      guard ids > 0, known == target || isIOMMU(target) else { return false }
-      known = target
       markRequesterIDs(start: base, end: base + ids, into: &covered)
     }
 
     // Whole words pass without inspecting their bits. Only a word containing
-    // a hole is walked, and every uncovered ID must be the requester of an
-    // IOMMU PCIe function: that function is not DMA the IOMMU translates.
+    // a hole is walked, in ascending requester order.
     for word in 0..<1024 where covered[word] != UInt64.max {
       for bit in 0..<64 {
         let id = UInt64(word * 64 + bit)
         guard !requesterIDIsCovered(id, within: covered) else { continue }
-        guard isIOMMUFunction(id, segment: segment) else { return false }
+        guard rimtIOMMUFunctionIsPresent(segment: segment, id: id, in: functionIndex)
+        else { return false }
       }
     }
     return true
   }
-  var devices = 0
-  let wellFormed = everyNode { at, type, size in
-    switch type {
-    case 0: return size >= 40
-    case 1:
-      devices += 1
-      guard size >= 20 else { return false }
-      return mapped(at, size: size, array: 16, segment: little(rimt, at: at + 14, bytes: 2))
-    case 2:
-      devices += 1
-      guard size >= 12 else { return false }
-      return mapped(at, size: size, array: 8, segment: nil)
-    default: return false
-    }
+  for node in functionIndex where node.type == 1 {
+    guard rootCoversItsSegment(node) else { return false }
   }
-  guard wellFormed, devices > 0 else { return false }
+
   let segments = everyPCISegment(mcfg) { segment in
-    var found = false
-    return everyNode { at, type, _ in
-      if type == 1, little(rimt, at: at + 14, bytes: 2) == UInt64(segment) { found = true }
-      return true
-    } && found
+    let id = UInt64(segment)
+    return rootSegments[Int(id >> 6)] & (1 << (id & 63)) != 0
   }
   return segments == true
 }

@@ -100,6 +100,12 @@ public enum JSONValue: Sendable, Equatable {
     return UInt64(value)
   }
 
+  /// The number, when this is one — Rust `Value::as_f64`.
+  public var double: Double? {
+    guard case .number(let value) = self else { return nil }
+    return value
+  }
+
   /// The Boolean, when this is one — Rust `Value::as_bool`.
   public var boolean: Bool? {
     guard case .bool(let flag) = self else { return nil }

@@ -58,6 +58,8 @@ public actor BlobCache {
 
   /// The cache root (`<home>/blobs` by default).
   public let directory: URL
+  /// The eviction index every blob written or served is recorded in.
+  public nonisolated let index: CacheIndex
   /// Downloads already running, by blob id — one request per id at a time.
   private var inFlight: [String: Task<Data, Error>] = [:]
   /// Pack requests running across every workspace this cache serves. The
@@ -74,6 +76,47 @@ public actor BlobCache {
     } else {
       self.directory = LocalStore().blobsDirectory
     }
+    self.index = CacheIndex(blobsDirectory: self.directory)
+  }
+
+  /// Where downloads are written before they are renamed into place: one
+  /// folder, so leftovers of a process that died are found without walking
+  /// the store.
+  nonisolated public var partialDirectory: URL {
+    Self.partialDirectory(in: directory)
+  }
+
+  static func partialDirectory(in directory: URL) -> URL {
+    directory.appendingPathComponent(".partial", isDirectory: true)
+  }
+
+  /// A fresh temporary file for blob `id` in `partialDirectory`.
+  private func partialFile(for id: String) throws -> URL {
+    try FileManager.default.createDirectory(at: partialDirectory, withIntermediateDirectories: true)
+    return partialDirectory.appendingPathComponent(
+      "\(id).\(ProcessInfo.processInfo.processIdentifier).\(UInt32.random(in: .min ... .max)).part")
+  }
+
+  /// Moves a verified download into place and records it. Another process
+  /// may have put the same blob there first: a copy that verifies is kept
+  /// and this one dropped, so the ledger counts the blob once. A damaged
+  /// file there is replaced, and the ledger counts the difference.
+  private func install(_ temporary: URL, at path: URL, size: Int, evictable: Bool = true) throws {
+    let destination = path.path(percentEncoded: false)
+    let previous = statusOf(path)
+    if previous != nil, readIfValid(path, id: path.lastPathComponent) != nil {
+      _ = unlink(temporary.path(percentEncoded: false))
+      return
+    }
+    if rename(temporary.path(percentEncoded: false), destination) != 0 {
+      let failure = posixFailure("cache blob \(path.lastPathComponent)", path: path)
+      _ = unlink(temporary.path(percentEncoded: false))
+      throw failure
+    }
+    if let previous {
+      index.removed(size: previous.size)
+    }
+    index.added(path, size: UInt64(size), evictable: evictable)
   }
 
   /// `path`: the blob's file, `blobs/<first two>/<id>`.
@@ -94,7 +137,7 @@ public actor BlobCache {
     }
     let path = path(of: id)
     if let bytes = readIfValid(path, id: id) {
-      Self.noteUse(path)
+      Self.noteUse(path, index: index)
       return bytes
     }
     if let running = inFlight[id] {
@@ -107,23 +150,10 @@ public actor BlobCache {
       }
       try FileManager.default.createDirectory(
         at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-      // Write beside, then rename: a reader never sees half a blob.
-      let temporary = path.appendingPathExtension(
-        "\(ProcessInfo.processInfo.processIdentifier).part")
+      // Write aside, then rename: a reader never sees half a blob.
+      let temporary = try self.partialFile(for: id)
       try bytes.write(to: temporary)
-      if rename(
-        temporary.path(percentEncoded: false), path.path(percentEncoded: false)) != 0
-      {
-        let failure = errno
-        do {
-          try FileManager.default.removeItem(at: temporary)
-        } catch {
-          noteFailure("remove temporary blob", error)
-        }
-        throw ClientError(
-          "cache blob \(id)",
-          underlying: ClientError(String(cString: strerror(failure))))
-      }
+      try self.install(temporary, at: path, size: bytes.count)
       return bytes
     }
     inFlight[id] = download
@@ -216,18 +246,9 @@ public actor BlobCache {
     let path = path(of: id)
     try FileManager.default.createDirectory(
       at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let temporary = path.appendingPathExtension(
-      "\(ProcessInfo.processInfo.processIdentifier).part")
+    let temporary = try partialFile(for: id)
     try bytes.write(to: temporary)
-    if rename(temporary.path(percentEncoded: false), path.path(percentEncoded: false)) != 0 {
-      let failure = posixFailure("cache blob \(id)", path: path)
-      do {
-        try FileManager.default.removeItem(at: temporary)
-      } catch {
-        noteFailure("remove temporary blob", error)
-      }
-      throw failure
-    }
+    try install(temporary, at: path, size: bytes.count)
   }
 
   /// Opens the blob for reading and holds a shared lock on it until the
@@ -271,13 +292,11 @@ public actor BlobCache {
     }
     try FileManager.default.createDirectory(
       at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let temporary = path.appendingPathExtension(
-      "\(ProcessInfo.processInfo.processIdentifier).part")
+    let temporary = try partialFile(for: id)
     try bytes.write(to: temporary)
     try setXattr(temporary, Self.localAttribute, Data("1".utf8))
-    if rename(temporary.path(percentEncoded: false), path.path(percentEncoded: false)) != 0 {
-      throw posixFailure("cache blob \(id)", path: path)
-    }
+    // Counted, never journaled: the server may not have it.
+    try install(temporary, at: path, size: bytes.count, evictable: false)
     return path
   }
 
@@ -296,10 +315,11 @@ public actor BlobCache {
   /// Records that the blob was served: its access time becomes now when
   /// the recorded one is more than `useResolution` old. Neither APFS nor
   /// every Linux mount keeps access times on its own.
-  static func noteUse(_ file: URL) {
+  static func noteUse(_ file: URL, index: CacheIndex? = nil) {
     guard let status = statusOf(file),
       Date().timeIntervalSince(status.accessed) > useResolution
     else { return }
+    defer { index?.used(file) }
     #if canImport(Glibc)
       // glibc hides UTIME_NOW/UTIME_OMIT behind __USE_ATFILE, which
       // Swift's module does not enable. They are Linux ABI constants.

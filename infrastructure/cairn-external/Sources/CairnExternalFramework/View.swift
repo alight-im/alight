@@ -374,7 +374,13 @@ public actor View {
     do {
       try FileManager.default.createDirectory(
         at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try store.writePrivateFile(try JSONEncoder().encode(entries), to: file)
+      let existed = FileManager.default.fileExists(atPath: file.path(percentEncoded: false))
+      let bytes = try JSONEncoder().encode(entries)
+      try store.writePrivateFile(bytes, to: file)
+      // Indexed like a blob: evicted least recently used, within the budget.
+      if !existed {
+        CacheIndex(store: store).added(file, size: UInt64(bytes.count))
+      }
     } catch {
       noteFailure("keep folder \(treeId)", error)
     }
@@ -388,7 +394,7 @@ public actor View {
     }
     do {
       let entries = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: file))
-      BlobCache.noteUse(file)
+      BlobCache.noteUse(file, index: CacheIndex(store: store))
       return entries
     } catch {
       noteFailure("read kept folder \(treeId)", error)

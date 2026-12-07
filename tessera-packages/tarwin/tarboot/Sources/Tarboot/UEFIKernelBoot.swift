@@ -118,7 +118,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     public let signaturePages: FirmwareBootServices.LoaderPages
     public let signatureBytes: Int
 
-    fileprivate init(
+    init(
       archivePages: consuming FirmwareBootServices.LoaderPages, archiveBytes: Int,
       signaturePages: consuming FirmwareBootServices.LoaderPages, signatureBytes: Int
     ) {
@@ -137,6 +137,23 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       UnsafeRawBufferPointer(
         start: UnsafeRawPointer(bitPattern: UInt(signaturePages.base)), count: signatureBytes)
     }
+  }
+
+  /// Return both loader-page reservations of a boot-set pair before boot
+  /// services exit.
+  ///
+  /// This is the ownership counterpart of `readSelectedUEFIBootSetPair` for a
+  /// pair whose boot object was rejected or whose composition never started
+  /// kernel preparation. Both releases are attempted even when the first one
+  /// fails; the result is their conjunction. Do not use this operation after
+  /// the pair has become part of a measured handoff or after any boot-services
+  /// exit attempt.
+  public func releaseUEFIBootSetPair(
+    firmware: borrowing FirmwareBootServices, pair: consuming UEFIBootSetPair
+  ) -> Bool {
+    let signatureReleased = firmware.releaseLoaderPages(pair.signaturePages)
+    let archiveReleased = firmware.releaseLoaderPages(pair.archivePages)
+    return signatureReleased && archiveReleased
   }
 
   /// Read the selected archive/signature pair into independent exact-size
@@ -248,6 +265,44 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     /// The proof-bound architecture entry boundary rejected the handoff or
     /// reported failure. A production composition has no next boot action.
     case kernelEntryFailed
+    /// An authenticated overlay could not be merged into the loader-owned
+    /// copy of firmware's flattened device tree before kernel installation.
+    /// The malformed tree or overlay is part of the authenticated boot set's
+    /// platform payload, so this refusal is charged to the selected boot set
+    /// rather than treated as an unowned handoff-preparation failure.
+    case deviceTreeOverlayRefused
+  }
+
+  /// Whether a preparation refusal is chargeable to the selected boot set.
+  ///
+  /// Device-tree overlays are authenticated members of that set even though
+  /// they are applied by the shared `beforeKernelInstallation` hook: the hook
+  /// has only a Boolean result, so the composition carries this exact bit of
+  /// provenance across it. Ordinary handoff-preparation failures (memory-map,
+  /// entropy-publication or reservation evidence) are machine state and are
+  /// never charged as a bad slot.
+  func uefiPreparationChargesRefusedBootSet(
+    _ result: KernelBootPreparation, deviceTreeOverlayRefused: Bool
+  ) -> Bool {
+    if deviceTreeOverlayRefused { return true }
+    switch result {
+    case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused(_),
+      .kernelGeometryRefused(_):
+      return true
+    case .prepared, .selectionUnavailable, .securityFloorUnavailable,
+      .securityFloorAdvanceFailed, .measurementFailed, .kernelReservationUnavailable,
+      .handoffPreparationRefused, .kernelInstallationRefused(_):
+      return false
+    }
+  }
+
+  /// The exact UEFI outcome for a failed preparation. `deviceTreeOverlayRefused`
+  /// is provenance captured by the overlay hook, not a second failure result.
+  func uefiMeasuredKernelPreparationFailure(
+    _ result: KernelBootPreparation, deviceTreeOverlayRefused: Bool
+  ) -> UEFIMeasuredKernelBoot {
+    if deviceTreeOverlayRefused { return .deviceTreeOverlayRefused }
+    return uefiPreparationFailure(result)
   }
 
   private func uefiPreparationFailure(
@@ -317,6 +372,15 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// version (at most `floorIncrementBudget` increments, authorized by
   /// `platformAuthorization` or, with `securityFloorWriter` `.indexUntilLocked`,
   /// by the index, which is then write-locked for this boot) before measurement. Recovery raises nothing.
+  /// `nativeImageAdmission` is the boot chain's per-member embedded-proof
+  /// authentication boundary for init, the DeviceKit manager, LibTessera and
+  /// every boot driver, returning the enrolled signer class. It receives exact
+  /// archive-resident bytes after structural, train, CPU and scalable-vector
+  /// admission and before measurement; it must not treat archive membership
+  /// as a substitute for the member's own section 7.1 certificate-chain proof.
+  /// The shared preparation applies the section 25.3 signer matrix to the
+  /// returned class. `kernelAdmission` remains the stricter
+  /// kernel boundary, including boot-set signer equality under BO-052.
   /// `eventLogPages` is installation policy: capture either covers the complete
   /// pre-exit log plus final-events suffix or the boot fails; no truncated log
   /// is published. `processorHold` is invoked only after successful firmware
@@ -361,12 +425,13 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     flagBit: (UnsafeRawBufferPointer) -> UInt8?,
     archiveSignature: (
       _ archive: UnsafeRawBufferPointer, _ signature: UnsafeRawBufferPointer
-    ) -> Bool,
+    ) -> BootSignerClass?,
     machine: UInt16,
     currentTrain: LoaderTrainVersion,
     architectureBaselineSupported: Bool,
     trustedFeatures: UnsafeRawBufferPointer,
     processVScale: UInt8?,
+    nativeImageAdmission: (BootSetMemberRole, UnsafeRawBufferPointer, ImageNotes) -> BootSignerClass?,
     kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
     standardInstallation: () -> Bool = { false },
     kernelInstalled: () -> Void,
@@ -463,7 +528,13 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     })
     // The immutable TBIB copy is the only copy that may survive composition.
     for index in 0..<64 { seed[index] = 0 }
-    guard seedTransferred else { return .bootSeedUnavailable }
+    guard seedTransferred else {
+      // No measurement or kernel preparation has started. The rejected boot
+      // object must not remain as anonymous loader memory while boot services
+      // are still owned by firmware.
+      _ = releaseUEFIBootSetPair(firmware: firmware, pair: consume bootPair)
+      return .bootSeedUnavailable
+    }
 
     // Section 6.5 rule 3: the floor is the pinned TPM counter, read here and
     // never supplied by the caller; an unreadable counter is no floor at all.
@@ -493,6 +564,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       architectureBaselineSupported: architectureBaselineSupported,
       trustedFeatures: trustedFeatures,
       processVScale: processVScale,
+      developerMode: developerMode,
+      nativeImageAdmission: nativeImageAdmission,
       kernelAdmission: kernelAdmission,
       afterAdmission: { admission in
         // A slot the previous boot confirmed raises the counter to its
@@ -565,19 +638,25 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       // Decision BO-062: a set refused for what it holds is charged to its
       // slot, and the caller restarts the machine when that leaves another
       // selection to make. Boot services are still running here.
-      if deviceTreeOverlayRefused {
+      if uefiPreparationChargesRefusedBootSet(
+        preparation, deviceTreeOverlayRefused: deviceTreeOverlayRefused)
+      {
         refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
-      } else {
-        switch preparation {
-        case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused(_),
-          .kernelGeometryRefused(_):
-          refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
-        default: break
-        }
       }
-      return uefiPreparationFailure(preparation)
+      // The selected archive/signature pair is the rejected object's own
+      // storage, not successful-handoff memory. Kernel and device-tree
+      // reservations, when preparation reached them, deliberately remain
+      // terminal boot state; this exact object pair does not.
+      _ = releaseUEFIBootSetPair(firmware: firmware, pair: consume bootPair)
+      return uefiMeasuredKernelPreparationFailure(
+        preparation, deviceTreeOverlayRefused: deviceTreeOverlayRefused)
     }
-    guard let kernelReservation = ownedKernel else { return .kernelReservationUnavailable }
+    guard let kernelReservation = ownedKernel else {
+      // Successful preparation implies a reservation; if that internal proof
+      // is absent the object was nevertheless not handed off.
+      _ = releaseUEFIBootSetPair(firmware: firmware, pair: consume bootPair)
+      return .kernelReservationUnavailable
+    }
 
     // Decision BO-095 bit 0: a boot set signed for headless or manufacturing
     // contexts suppresses the splash. The bit is signed evidence, so it is
@@ -600,11 +679,23 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     kernelInstalled()
 
     guard let handoffPagesCount = uefiHandoffPageCount(regionCapacity: regions.count),
-      eventLogPages > 0, eventLogPages <= UInt.max >> 12,
-      let handoffPages = firmware.reserveLoaderPages(handoffPagesCount),
-      let logPages = firmware.reserveLoaderPages(eventLogPages),
-      let pendingLog = firmware.captureEventLog(storage: logPages, map: map, into: &regions)
+      eventLogPages > 0, eventLogPages <= UInt.max >> 12
     else { return .measurementLogUnavailable }
+    guard let handoffPages = firmware.reserveLoaderPages(handoffPagesCount)
+    else { return .measurementLogUnavailable }
+    guard let logPages = firmware.reserveLoaderPages(eventLogPages) else {
+      _ = firmware.releaseLoaderPages(handoffPages)
+      return .measurementLogUnavailable
+    }
+    guard let pendingLog = firmware.captureEventLog(storage: logPages, map: map, into: &regions)
+    else {
+      // The capture owns neither allocation. A partial or absent log is
+      // terminal for this boot, but its pages are still exact pre-exit loader
+      // ownership and are returned in reverse acquisition order.
+      _ = firmware.releaseLoaderPages(logPages)
+      _ = firmware.releaseLoaderPages(handoffPages)
+      return .measurementLogUnavailable
+    }
 
     guard case .exited(let regionCount) = firmware.finish(map: map, into: &regions),
       regionCount > 0, regionCount <= regions.count

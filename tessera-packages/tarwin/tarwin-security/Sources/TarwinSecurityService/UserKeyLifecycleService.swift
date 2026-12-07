@@ -37,6 +37,22 @@ public enum SecurityServiceUserKeyOperation {
     manageAuthorized: Bool,
     record: UnsafeRawBufferPointer,
     credential: UnsafeRawBufferPointer)
+  /// Change the credential of the already installed locked key `target` from
+  /// the credential proved by `record` and `currentCredential` to
+  /// `newCredential`, writing one replacement canonical `TUK1` record. The
+  /// service draws the replacement salt inside the operation after shape and
+  /// capacity admission; the target is atomically rewrapped while remaining
+  /// locked and is never made usable for cryptographic operations.
+  /// `manageAuthorized` is the provider's generic Manage evidence and the new
+  /// iteration count is independently validated before any stretching cost.
+  case changeCredential(
+    target: KernelKeyObjectCapability,
+    manageAuthorized: Bool,
+    record: UnsafeRawBufferPointer,
+    currentCredential: UnsafeRawBufferPointer,
+    newCredential: UnsafeRawBufferPointer,
+    newIterations: UInt32,
+    into: UnsafeMutableRawBufferPointer)
 }
 
 /// The successful outcome of one per-user key custody operation, or the
@@ -46,6 +62,7 @@ public enum SecurityServiceUserKeyOperation {
 public enum SecurityServiceUserKeyOutcome: Equatable, Sendable {
   case enrolled(reference: UInt64)
   case unlocked
+  case changedCredential
   case failed(SecurityServiceKeyOperationFailure)
 }
 
@@ -114,14 +131,19 @@ private func userKeyFreeSlots(keyring: borrowing KernelKeyring) -> Int {
 /// target-rights shape, demands generic Manage evidence before target
 /// lookup, validates the target's existence and class-valid type rights,
 /// validates the complete `TUK1` record and proves one temporary wrapping
-/// slot exists before password-stretching cost begins. A malformed record
-/// therefore costs nothing, while a wrong credential and a tampered record
-/// remain indistinguishable cryptographic failure.
+/// slot exists before password-stretching cost begins. Rotation repeats the
+/// same authority, target, canonical-record and capacity ordering, validates
+/// the replacement credential and iteration count independently, refuses an
+/// already unlocked key and only then draws the replacement record's salt.
+/// Both temporary credential keys are destroyed on every rotation path. A
+/// malformed record therefore costs nothing, while a wrong credential and a
+/// tampered record remain indistinguishable cryptographic failure.
 ///
 /// Every failure writes no enrollment output and leaves key custody
 /// unchanged. `.keyringFull` is distinct and is reported before entropy or
 /// credential stretching is consumed. The operation records no request
-/// history: cost is independent of prior enrollment or unlock traffic.
+/// history: cost is independent of prior enrollment, unlock or rotation
+/// traffic.
 public func performSecurityServiceUserKeyOperation(
   keyring: inout KernelKeyring,
   operation: SecurityServiceUserKeyOperation,
@@ -192,5 +214,58 @@ public func performSecurityServiceUserKeyOperation(
       keyring: &keyring)
     else { return userKeyFailure(.operationFailed) }
     return .unlocked
+
+  case .changeCredential(
+    let target, let manageAuthorized, let record, let currentCredential,
+    let newCredential, let newIterations, let output):
+    if let failure = userKeyTargetShapeFailure(target) {
+      return userKeyFailure(failure)
+    }
+    guard manageAuthorized else { return userKeyFailure(.missingManageRight) }
+    if let failure = userKeyTargetKeyFailure(keyring: keyring, target: target) {
+      return userKeyFailure(failure)
+    }
+    guard userKeyInputIsolated(keyring: keyring, record),
+      userKeyInputIsolated(keyring: keyring, currentCredential),
+      userKeyInputIsolated(keyring: keyring, newCredential),
+      userKeyOutputIsolated(keyring: keyring, output),
+      outputDisjoint(from: record, into: output),
+      outputDisjoint(from: currentCredential, into: output),
+      outputDisjoint(from: newCredential, into: output),
+      !newCredential.isEmpty,
+      userCredentialIterationsAdmissible(newIterations),
+      let facts = userKeyEnrollmentFacts(record),
+      keyring.keyClass(of: target.reference) == facts.keyClass,
+      output.count == userKeyEnrollmentByteCount(facts.keyClass)
+    else { return userKeyFailure(.malformedRequest) }
+    guard !keyring.usable(target.reference) else {
+      return userKeyFailure(.operationFailed)
+    }
+    guard userKeyFreeSlots(keyring: keyring) >= 2 else {
+      return userKeyFailure(.keyringFull)
+    }
+
+    var saltStorage = InlineArray<16, UInt8>(repeating: 0)
+    let saltReady = withUnsafeMutableBytes(of: &saltStorage) { salt in
+      random(salt)
+    }
+    guard saltReady else {
+      withUnsafeMutableBytes(of: &saltStorage) { eraseSecurityOperationBytes($0) }
+      return userKeyFailure(.randomUnavailable)
+    }
+    let changed = withUnsafeBytes(of: &saltStorage) { salt in
+      rewrapEnrolledUserKey(
+        target.reference,
+        currentRecord: record,
+        currentCredential: currentCredential,
+        newCredential: newCredential,
+        newSalt: salt,
+        newIterations: newIterations,
+        keyring: &keyring,
+        into: output)
+    }
+    withUnsafeMutableBytes(of: &saltStorage) { eraseSecurityOperationBytes($0) }
+    guard changed else { return userKeyFailure(.operationFailed) }
+    return .changedCredential
   }
 }

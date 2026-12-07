@@ -176,6 +176,7 @@ struct ResourceSample {
 func usage() -> Never {
   FileHandle.standardError.write(Data("""
   usage: cairn-bench [--files N] [--file-bytes N] [--repeats N] [--root DIR] [--label TEXT] [--keep]
+         cairn-bench machine-cache --help   (fifty mounts: disk use and eviction at scale)
 
   Writes one JSON object per benchmark case to stdout. Cases:
     status-cold           first scan, hashes every file
@@ -351,6 +352,16 @@ func measure<T>(
       + UInt64(elapsed.components.attoseconds / 1_000_000_000),
     resources: endResources, changes: changes(result), repeatIndex: repeatIndex)
   return result
+}
+
+if CommandLine.arguments.dropFirst().first == "machine-cache" {
+  do {
+    try await runMachineCacheBench(CommandLine.arguments.dropFirst(2))
+    exit(0)
+  } catch {
+    FileHandle.standardError.write(Data("cairn-bench machine-cache: \(error)\n".utf8))
+    exit(1)
+  }
 }
 
 let options = parseOptions()

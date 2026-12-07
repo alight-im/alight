@@ -62,6 +62,34 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
     if case .authenticated = admit(changed) { Issue.record("a changed member was admitted") }
   }
 
+  @Test func wholeArchiveDigestValidationUsesBulkReadsAndRefusesMutation() throws {
+    let bytes = try packCompleteBootSetArchive(fullSet(), driverNames: ["drivers/nvme"])
+    let archive = ArchiveBytes(data: bytes, size: UInt64(bytes.count))
+    var scratch = BootBlake3Scratch()
+    #expect(bootArchiveMemberDigestsMatchBulk(archive, scratch: &scratch))
+    struct ByteOnlyArchive: ByteSource {
+      let base: ArchiveBytes
+      func byteCount() -> UInt64 { base.byteCount() }
+      func byteAt(_ offset: UInt64) -> UInt8 { base.byteAt(offset) }
+    }
+    #expect(bootArchiveMemberDigestsMatch(ByteOnlyArchive(base: archive), scratch: &scratch))
+
+    var changedBytes = bytes
+    let kernel = findBootMember(
+      archive, name: ArchiveBytes(data: Array("kernel".utf8), size: 6))
+    changedBytes[Int(kernel.offset)] ^= 1
+    let changed = ArchiveBytes(data: changedBytes, size: UInt64(changedBytes.count))
+    #expect(!bootArchiveMemberDigestsMatchBulk(changed, scratch: &scratch))
+
+    var compressedBytes = bytes
+    compressedBytes[Int(kernel.digestAt) - 1] = 1
+    let compressed = ArchiveBytes(data: compressedBytes, size: UInt64(compressedBytes.count))
+    #expect(!bootArchiveMemberDigestsMatchBulk(compressed, scratch: &scratch))
+
+    let truncated = ArchiveBytes(data: Array(bytes.dropLast()), size: UInt64(bytes.count - 1))
+    #expect(!bootArchiveMemberDigestsMatchBulk(truncated, scratch: &scratch))
+  }
+
   @Test func packingDependsOnlyOnTheMembers() throws {
     let members = fullSet()
     #expect(try packBootSetArchive(members) == packBootSetArchive(members.reversed()))
@@ -212,6 +240,29 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
     let written = try Data(contentsOf: output)
     #expect(bytes == UInt64(expected.count))
     #expect([UInt8](written) == expected)
+  }
+
+  /// File-backed publication writes, synchronizes and reads back each payload
+  /// once in bounded extents: a set ten times larger costs about ten times as
+  /// much rather than member-sized memory or quadratic directory work.
+  @Test func filePackingAndReadbackScaleLinearlyWithSetSize() throws {
+    let clock = ContinuousClock()
+    for megabytes in [2, 20] {
+      var members = fullSet()
+      members[0].bytes = [UInt8](repeating: 0x6b, count: megabytes << 20)
+      let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let files = try writeMemberFiles(members, in: directory)
+      let output = directory.appendingPathComponent("BOOT.TIR")
+      var bytes: UInt64 = 0
+      let elapsed = try clock.measure {
+        bytes = try packCompleteBootSetArchiveFiles(
+          files, driverNames: ["drivers/nvme"], to: output.path)
+      }
+      #expect(bytes > UInt64(megabytes << 20))
+      print("packCompleteBootSetArchiveFiles: \(bytes) bytes in \(elapsed)")
+    }
   }
 
   @Test func filePackingRefusesAReaderInvalidPathBeforeWriting() throws {

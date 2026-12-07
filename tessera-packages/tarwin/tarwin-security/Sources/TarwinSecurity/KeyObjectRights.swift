@@ -277,6 +277,29 @@ extension KernelKeyring {
     return lock(key)
   }
 
+  /// Rewrap a locked key when the target handle's generic Manage right has
+  /// been proved, the current wrapping capability carries `unwrap` and the
+  /// replacement wrapping capability carries `wrap`. The target needs no
+  /// type-specific operation right because rewrapping is custody migration,
+  /// not cryptographic use of the target key. The keyring primitive keeps it
+  /// locked throughout and preserves write-nothing failure behavior.
+  public mutating func rewrapLockedWithCapability(
+    _ key: UInt64, targetManageAuthorized: Bool,
+    from currentWrappingKey: KernelKeyObjectCapability,
+    under newWrappingKey: KernelKeyObjectCapability,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard targetManageAuthorized,
+      keyUseAdmitted(keyring: self, capability: currentWrappingKey, use: .unwrap),
+      keyUseAdmitted(keyring: self, capability: newWrappingKey, use: .wrap)
+    else { return false }
+    return rewrapLocked(
+      key,
+      from: currentWrappingKey.reference,
+      under: newWrappingKey.reference,
+      into: output)
+  }
+
   /// Destroy a key when the target handle's generic Delete right has been
   /// proved by the object layer. Successful destruction erases both clear
   /// and wrapped backend bytes and changes the keyring generation so no

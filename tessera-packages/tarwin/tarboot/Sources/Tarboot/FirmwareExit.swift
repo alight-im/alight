@@ -79,7 +79,7 @@ public enum FirmwareExit {
       public let base: UInt64
       public let count: UInt
       public var length: UInt64 { UInt64(count) * 4096 }
-      fileprivate init(base: UInt64, count: UInt) {
+      init(base: UInt64, count: UInt) {
         self.base = base
         self.count = count
       }

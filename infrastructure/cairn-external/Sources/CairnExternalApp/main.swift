@@ -164,13 +164,29 @@ func run(_ raw: [String]) async throws {
   case "login":
     return try await login(arguments)
   case "daemon":
-    let daemon = try Daemon()
-    await daemon.restore()
-    return try await daemon.serve()
+    switch arguments.positionalArguments().first {
+    case nil:
+      let daemon = try Daemon()
+      await daemon.restore()
+      return try await daemon.serve()
+    case "restart":
+      let ping = try await Control.restartDaemon()
+      if arguments.has("json") {
+        print(try ping.prettyPrinted())
+      } else {
+        print(
+          "restarted the workspace daemon: pid \(shown(ping["pid"])), server \(ping["server"]?.string ?? "unknown")")
+      }
+      return
+    case let other?:
+      throw usage("daemon: unknown subcommand `\(other)` (run it bare, or `restart`)")
+    }
   case "hydrate":
     return try await hydrate(arguments)
   case "dedupe":
     return try dedupe(arguments)
+  case "cache" where arguments.has("build-output"):
+    return try await trimBuildOutput(arguments)
   case "cache":
     return try cache(arguments)
   default:
@@ -256,6 +272,26 @@ func run(_ raw: [String]) async throws {
       .object(["root": .string(try absolute(arg(arguments, 0, "folder")))]))
     print("unmounted \(result["root"]?.string ?? ""); the folder can be deleted")
     return
+  case "workspaces" where arguments.positionalArguments().first == "prune":
+    var request: [String: JSONValue] = ["dry_run": .bool(arguments.has("dry-run"))]
+    if let idle = arguments.value("idle") { request["idle"] = .number(try parseDuration(idle)) }
+    let results = try await Control.call("prune", .object(request))
+    if arguments.has("json") { return try printJson(results) }
+    let list = results.array ?? []
+    if list.isEmpty { print("no workspace has been idle that long") }
+    let verb = arguments.has("dry-run") ? "would prune" : "pruned"
+    for result in list {
+      let root = result["root"]?.string ?? ""
+      if result["pruned"]?.boolean == true {
+        let freed = result["freed"]?.unsignedInteger.map { ", freed \(formatByteSize($0))" } ?? ""
+        print("\(verb) \(root)\(arguments.has("dry-run") ? "" : freed); `cairn mount \(result["repo"]?.string ?? "") \(root)` brings it back")
+      } else {
+        print("kept \(root): \(result["reason"]?.string ?? "")")
+      }
+    }
+    return
+  case "workspaces" where !arguments.positionalArguments().isEmpty:
+    throw usage("workspaces: unknown action `\(arguments.positionalArguments()[0])` (prune)")
   case "workspaces":
     let result = try await Control.call("workspaces", .object([:]))
     if arguments.has("json") {
@@ -618,16 +654,18 @@ func run(_ raw: [String]) async throws {
     print("\(out) (\(bytes.count) bytes)")
   case "changesets":
     let state = arguments.value("state") ?? "open"
-    guard ["open", "review", "queued", "conflicted", "landed", "abandoned", "all"].contains(state)
+    guard [
+      "open", "review", "queued", "waiting", "blocked", "conflicted", "landed", "abandoned", "all",
+    ].contains(state)
     else {
       throw usage(
-        "--state must be open, review, queued, conflicted, landed, abandoned or all, not `\(state)`")
+        "--state must be open, review, queued, waiting, blocked, conflicted, landed, abandoned or all, not `\(state)`")
     }
     // Requests in play come a page at a time from the server's index of
     // active changesets, oldest first: list them all. History states come
     // newest first; one page of those is what a terminal can show.
     let listPath = "/repos/\(percentEncode(try arg(arguments, 0, "repository")))/changesets?state=\(state)&limit=500"
-    let inPlay = ["open", "review", "queued", "conflicted"].contains(state)
+    let inPlay = ["open", "review", "queued", "waiting", "blocked", "conflicted"].contains(state)
     var listed: [JSONValue] = []
     var cursor: UInt64? = nil
     repeat {
@@ -647,8 +685,14 @@ func run(_ raw: [String]) async throws {
       let approval = changeset["approval"]?["paths"]?.unsignedInteger
         .map { "\(shown(changeset["approval"]?["covered"]))/\($0)" }
         ?? ""
+      // A queued request its base holds back says so: `waiting` or
+      // `blocked` in the state column, and what it waits on after the
+      // title (`waiting on #12 (in review)`).
+      let queue = changeset["queue"]
+      let held = queue?["label"]?.string
+      let stateColumn = held != nil ? (queue?["standing"]?.string ?? "") : (changeset["stateLabel"]?.string ?? "")
       print(
-        "#\(padRight(shown(changeset["id"]), 5)) \(padRight(changeset["stateLabel"]?.string ?? "", 11)) r\(padRight(shown(changeset["revisions"]), 3)) \(padRight(approval, 6)) \(padRight(changeset["author"]?.string ?? "", 12)) \(changeset["title"]?.string ?? "")"
+        "#\(padRight(shown(changeset["id"]), 5)) \(padRight(stateColumn, 11)) r\(padRight(shown(changeset["revisions"]), 3)) \(padRight(approval, 6)) \(padRight(changeset["author"]?.string ?? "", 12)) \(changeset["title"]?.string ?? "")\(held.map { "  [\($0)]" } ?? "")"
       )
     }
   case "review":
@@ -1123,6 +1167,30 @@ func cache(_ arguments: Cli.Args) throws {
   }
 }
 
+/// `cairn cache trim --build-output`: the daemon removes the workspaces'
+/// build output, idlest workspace first, sparing any used within --idle.
+func trimBuildOutput(_ arguments: Cli.Args) async throws {
+  guard arguments.positionalArguments() == ["trim"] else {
+    throw usage("--build-output goes with `cairn cache trim`")
+  }
+  var request: [String: JSONValue] = ["dry_run": .bool(arguments.has("dry-run"))]
+  if let idle = arguments.value("idle") { request["idle"] = .number(try parseDuration(idle)) }
+  let result = try await Control.call("trim-output", .object(request))
+  let folders = result["folders"]?.array ?? []
+  for folder in folders {
+    print(
+      "\(padRight(formatByteSize(folder["bytes"]?.unsignedInteger ?? 0), 10)) \(folder["root"]?.string ?? "")/\(folder["path"]?.string ?? "")")
+  }
+  for kept in result["kept"]?.array ?? [] {
+    print("kept \(kept["root"]?.string ?? "")/\(kept["path"]?.string ?? ""): the base has it now")
+  }
+  let freed = formatByteSize(result["freed"]?.unsignedInteger ?? 0)
+  print(
+    arguments.has("dry-run")
+      ? "would free \(freed) in \(folders.count) folder(s)"
+      : "freed \(freed) in \(folders.count) folder(s)")
+}
+
 /// The report `cairn cache` prints.
 func printCacheReport(_ survey: MachineCache.Survey, _ plan: MachineCache.Plan, policy: CachePolicy) {
   let weekAgo = Date().addingTimeInterval(-7 * 24 * 60 * 60)
@@ -1146,6 +1214,51 @@ func printCacheReport(_ survey: MachineCache.Survey, _ plan: MachineCache.Plan, 
   }
   for folder in survey.unclaimedBackingFolders {
     print("no workspace owns \(folder.path(percentEncoded: false)); it may hold edits, so Cairn leaves it")
+  }
+  let store = LocalStore()
+  let workspaces = store.loadWorkspaces()
+  let usage = MachineCache(store: store, policy: policy).workspaceUsage(workspaces)
+  let index = CacheIndex(store: store)
+  let shared = survey.blobBytes + survey.snapshotBytes + survey.treeListingBytes
+  print(
+    "budget:     \(formatByteSize(policy.budget(cached: survey.blobBytes + survey.treeListingBytes, available: survey.availableBytes))) (the smaller of \(formatByteSize(policy.blobLimit)) and \(Int(policy.budgetFraction * 100))% of free space plus the cache); index \(index.exists ? "ledger \(formatByteSize(index.bytes()))" : "not built yet")"
+  )
+  print(
+    "shared:     \(formatByteSize(shared)) for \(workspaces.count) workspaces (each blob once, whatever the number of mounts)"
+  )
+  if !usage.isEmpty {
+    print("per workspace, least recently used first (Cairn's records; build output the last full status found, measured now):")
+    let activity = WorkspaceActivity(store: store)
+    var outputTotal: UInt64 = 0
+    let byState = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
+    let ordered = usage.sorted { first, second in
+      guard let a = byState[first.id], let b = byState[second.id] else { return first.id < second.id }
+      return activity.lastUse(of: a) < activity.lastUse(of: b)
+    }
+    let formatter = ISO8601DateFormatter()
+    for entry in ordered {
+      guard let state = byState[entry.id] else { continue }
+      let outputs = activity.outputs(id: entry.id)
+      let sizes = outputs.folders.map { folder in
+        (folder, workspaceOutputBytes(root: state.root, folder: folder))
+      }
+      let output = sizes.reduce(0) { $0 + $1.1 }
+      outputTotal += output
+      print(
+        "  \(entry.root)  \(entry.repo)\(state.pruned != nil ? "  (pruned)" : "")  last used \(formatter.string(from: activity.lastUse(of: state)))"
+      )
+      print(
+        "      records \(formatByteSize(entry.bytes)) (hashes \(formatByteSize(entry.hashBytes))); build output \(formatByteSize(output)) in \(outputs.folders.count) folder(s); ignored local data (never removed, blocks pruning): \(outputs.ignoredFolders.count) folder(s), \(outputs.ignoredFileCount) file(s)"
+      )
+      for folder in outputs.ignoredFolders.prefix(5) {
+        print("        ignored, kept: \(folder)/")
+      }
+      for (folder, bytes) in sizes.sorted(by: { $0.1 > $1.1 }).prefix(5) {
+        print("        \(padRight(formatByteSize(bytes), 10)) \(folder)")
+      }
+    }
+    print(
+      "  in all: records \(formatByteSize(usage.reduce(0) { $0 + $1.bytes })); build output \(formatByteSize(outputTotal)), which `cairn cache trim --build-output` frees")
   }
   if plan.freedBytes > 0 {
     print(

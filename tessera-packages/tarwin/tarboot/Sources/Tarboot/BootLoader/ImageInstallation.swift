@@ -12,7 +12,7 @@ public func installImageSegments(
   _ image: InspectedImage, file: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
 ) -> Bool {
   let headers = image.programHeaders
-  guard file.count >= 64, memory.count > 0, headers.lowerBound >= 64,
+  guard file.count >= 64, memory.count > 0, memory.baseAddress != nil, headers.lowerBound >= 64,
     headers.upperBound <= file.count, headers.count > 0, headers.count % 56 == 0,
     let sourceRange = relocationExtent(file.baseAddress, file.count),
     let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count),
@@ -33,7 +33,11 @@ public func installImageSegments(
     }
   }
   guard order.seen else { return false }
-  for i in 0..<memory.count { memory[i] = 0 }
+  // Zero the whole private reservation in one raw-memory initialization
+  // operation rather than one Swift byte write per hole and BSS byte. The
+  // reservation is uninitialized boot memory; holes, BSS and trailing bytes
+  // all become zero before any segment copy.
+  memory.baseAddress?.initializeMemory(as: UInt8.self, repeating: 0, count: memory.count)
   for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
   where reader.u32(at) == 1 {
     let count = Int(reader.u64(at + 32))
@@ -81,7 +85,7 @@ public func installImageWithRelativeRelocations(
 ) -> Bool {
   let headers = image.programHeaders
   let table = directory[.relative]
-  guard file.count >= 64, memory.count > 0, headers.lowerBound >= 64,
+  guard file.count >= 64, memory.count > 0, memory.baseAddress != nil, headers.lowerBound >= 64,
     headers.upperBound <= file.count, headers.count > 0, headers.count % 56 == 0,
     table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     table.bytes.count == Int(table.count) * 8,
@@ -113,9 +117,8 @@ public func installImageWithRelativeRelocations(
       let slot = Int(relr.take())
       let value = UInt64(littleEndian: memory.loadUnaligned(fromByteOffset: slot, as: UInt64.self))
         + imageBase
-      for byte in 0..<8 {
-        memory[slot + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
-      }
+      memory.baseAddress!.storeBytes(
+        of: value.littleEndian, toByteOffset: slot, as: UInt64.self)
     }
   }
   return true

@@ -54,38 +54,160 @@ public struct URLSessionTransport: ClientTransport {
   }
 }
 
+/// The `config.json` a long-lived client follows, so `cairn login` (or an
+/// edit of the file) takes effect on its next request without a restart.
+public struct FollowedConfig: Sendable {
+  /// The home holding `config.json`, resolved once: resolving it can
+  /// migrate the home, which is not work for every request.
+  public let homeDirectory: URL
+  /// The environment whose `CAIRN_SERVER` / `CAIRN_TOKEN` override the file.
+  public let environment: [String: String]
+
+  public init(
+    homeDirectory: URL = ClientConfig.home(),
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) {
+    self.homeDirectory = homeDirectory
+    self.environment = environment
+  }
+
+  /// What identifies one version of the file: a rewrite (always a rename
+  /// over it) changes the inode, and an edit in place the time or size.
+  struct Stamp: Equatable {
+    var device: UInt64
+    var inode: UInt64
+    var size: Int64
+    var seconds: Int
+    var nanoseconds: Int
+  }
+
+  /// The file's stamp, or nil when it cannot be read.
+  func stamp() -> Stamp? {
+    let path = homeDirectory.appendingPathComponent("config.json").path
+    #if canImport(Darwin) || canImport(Glibc)
+      var status = stat()
+      guard stat(path, &status) == 0 else { return nil }
+      #if canImport(Darwin)
+        let modified = status.st_mtimespec
+      #else
+        let modified = status.st_mtim
+      #endif
+      return Stamp(
+        device: UInt64(status.st_dev), inode: UInt64(status.st_ino), size: Int64(status.st_size),
+        seconds: Int(modified.tv_sec), nanoseconds: Int(modified.tv_nsec))
+    #else
+      let attributes: [FileAttributeKey: Any]
+      do {
+        attributes = try FileManager.default.attributesOfItem(atPath: path)
+      } catch {
+        return nil
+      }
+      guard let modified = attributes[.modificationDate] as? Date else { return nil }
+      let interval = modified.timeIntervalSince1970
+      return Stamp(
+        device: 0, inode: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0,
+        size: (attributes[.size] as? NSNumber)?.int64Value ?? 0,
+        seconds: Int(interval), nanoseconds: Int((interval - interval.rounded(.down)) * 1e9))
+    #endif
+  }
+}
+
 /// The HTTP client, Rust `Api`.
 public actor ClientApi {
   /// Every server's `/api`, in the order given.
-  public let roots: [String]
+  public private(set) var roots: [String]
+  /// The server group this client talks to, as `ClientConfig.normalizedServer`
+  /// spells it.
+  public private(set) var server: String
   /// The server that answered last — Rust's `AtomicUsize`.
   private var current = 0
-  private let token: String
+  private var token: String
   private let transport: any ClientTransport
+  /// The file this client follows, and the version of it last read.
+  private let followed: FollowedConfig?
+  private var followedStamp: FollowedConfig.Stamp?
 
   /// Rust `Api::new`.
   public init(
     config: ClientConfig,
     transport: any ClientTransport = URLSessionTransport()
   ) throws {
+    try self.init(config: config, transport: transport, followed: nil, stamp: nil)
+  }
+
+  private init(
+    config: ClientConfig,
+    transport: any ClientTransport,
+    followed: FollowedConfig?,
+    stamp: FollowedConfig.Stamp?
+  ) throws {
     guard !config.token.isEmpty else {
       throw ClientError(
         "not signed in: run `cairn login <server> <token>` or set CAIRN_TOKEN")
     }
-    let roots = config.server.split(separator: ",")
-      .map { piece -> String in
-        var root = piece.trimmingCharacters(in: .whitespaces)
-        while root.hasSuffix("/") { root.removeLast() }
-        return root
-      }
-      .filter { !$0.isEmpty }
-      .map { "\($0)/api" }
-    guard !roots.isEmpty else {
+    let servers = ClientConfig.serverRoots(config.server)
+    guard !servers.isEmpty else {
       throw ClientError("no server configured")
     }
-    self.roots = roots
+    self.roots = servers.map { "\($0)/api" }
+    self.server = servers.joined(separator: ",")
     self.token = config.token
     self.transport = transport
+    self.followed = followed
+    self.followedStamp = stamp
+  }
+
+  /// A client that follows `config.json`: before each request it checks
+  /// whether the file changed and, when it did, talks to the server and with
+  /// the token it now names. A daemon that runs for days uses this, so a
+  /// `cairn login` to another server reaches it at once. While the file is
+  /// missing, unreadable or names no server and token, the client keeps what
+  /// it last read.
+  public init(
+    following followed: FollowedConfig,
+    transport: any ClientTransport = URLSessionTransport()
+  ) throws {
+    // The stamp first: a rewrite landing between the two reads is then
+    // taken in by the first request.
+    let stamp = followed.stamp()
+    try self.init(
+      config: ClientConfig.load(
+        homeDirectory: followed.homeDirectory, environment: followed.environment),
+      transport: transport, followed: followed, stamp: stamp)
+  }
+
+  /// The server group and token in use, after taking in any change to the
+  /// followed `config.json`.
+  public func settings() -> (server: String, token: String) {
+    followConfig()
+    return (server, token)
+  }
+
+  /// Takes in the followed `config.json` when it changed since it was last
+  /// read. One `stat` when it did not.
+  private func followConfig() {
+    guard let followed else { return }
+    let stamp = followed.stamp()
+    guard let stamp, stamp != followedStamp else { return }
+    let config: ClientConfig
+    do {
+      config = try ClientConfig.read(
+        homeDirectory: followed.homeDirectory, environment: followed.environment)
+    } catch {
+      // Half-written or corrupt: keep what was read before and look again
+      // on the next request.
+      return
+    }
+    let servers = ClientConfig.serverRoots(config.server)
+    guard !servers.isEmpty, !config.token.isEmpty else { return }
+    followedStamp = stamp
+    let followedServer = servers.joined(separator: ",")
+    if followedServer != server {
+      roots = servers.map { "\($0)/api" }
+      server = followedServer
+      current = 0
+    }
+    token = config.token
   }
 
   /// Sends a request to the servers in turn until one answers with
@@ -93,6 +215,7 @@ public actor ClientApi {
   private func send(
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
+    followConfig()
     let start = current
     var lastError: Error? = nil
     for offset in 0..<roots.count {

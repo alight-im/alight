@@ -1,0 +1,302 @@
+//! The daemon end to end, driven the way the command line drives it: an
+//! unmount frees what Cairn kept, build output goes while every source
+//! edit and every ignored folder stays, and an idle workspace with nothing unpushed is pruned and
+//! mounts again as it was.
+
+import Foundation
+import Testing
+
+@testable import CairnExternalFramework
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
+/// A repository at sequence 1 holding exactly `files`: enough for mounting,
+/// listing folders, status and reading blobs.
+private actor RepositoryApi: WorkspaceApi {
+  let items: [SnapshotFile]
+  let blobs: [String: Data]
+
+  init(files: [String: Data]) {
+    blobs = Dictionary(
+      files.values.map { (blobId(of: $0), $0) }, uniquingKeysWith: { first, _ in first })
+    items = files.keys.sorted().map { path in
+      SnapshotFile(
+        path: path, blob: blobId(of: files[path] ?? Data()), executable: false,
+        size: UInt64(files[path]?.count ?? 0))
+    }
+  }
+
+  private func query(_ path: String, _ name: String) -> String? {
+    URLComponents(string: "http://repository\(path)")?.queryItems?.first { $0.name == name }?.value
+  }
+
+  func get(_ path: String) async throws -> JSONValue {
+    if path.contains("/files") {
+      let root = query(path, "path") ?? ""
+      return .object([
+        "items": .array(
+          items.filter { root.isEmpty || $0.path.hasPrefix(root + "/") }.map { item in
+            .object([
+              "path": .string(item.path), "blob": .string(item.blob),
+              "executable": .bool(false), "size": .number(Double(item.size ?? 0)),
+            ])
+          })
+      ])
+    }
+    if path.contains("/tree?") {
+      let folder = query(path, "path") ?? ""
+      let prefix = folder.isEmpty ? "" : folder + "/"
+      var entries: [String: JSONValue] = [:]
+      for item in items where item.path.hasPrefix(prefix) {
+        let rest = item.path.dropFirst(prefix.count)
+        if let slash = rest.firstIndex(of: "/") {
+          let name = String(rest[..<slash])
+          entries[name] = .object(["name": .string(name), "kind": .string("dir"), "id": .string("")])
+        } else {
+          entries[String(rest)] = .object([
+            "name": .string(String(rest)), "kind": .string("file"), "id": .string(item.blob),
+            "executable": .bool(false), "size": .number(Double(item.size ?? 0)),
+          ])
+        }
+      }
+      if entries.isEmpty && !folder.isEmpty { throw ClientError("not found: \(folder)") }
+      return .object(["entries": .array(entries.keys.sorted().compactMap { entries[$0] })])
+    }
+    return .null
+  }
+
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
+  func bytes(_ path: String) async throws -> Data { Data() }
+  func blob(_ id: String) async throws -> Data {
+    guard let bytes = blobs[id] else { throw ClientError("no blob \(id)") }
+    return bytes
+  }
+  func blobsPack(_ ids: [String]) async throws -> [Data]? { nil }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func main(repo: String) async throws -> UInt64 { 1 }
+}
+
+/// A daemon over a temporary Cairn home, and a folder to mount in.
+private final class DaemonFixture {
+  let scratch: URL
+  let store: LocalStore
+  let daemon: Daemon
+  let root: URL
+
+  init(files: [String: Data] = [
+    "README.md": Data("read me\n".utf8),
+    "Sources/App.swift": Data("let app = 1\n".utf8),
+    // A tracked folder named like build output is source, never output.
+    "Vendor/.build/kept.txt": Data("tracked\n".utf8),
+  ]) throws {
+    scratch = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+      .appendingPathComponent("cairn-daemon-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    // Symlinks resolved, as the daemon records roots.
+    let resolved = URL(fileURLWithPath: Control.normKeepCase(scratch.path), isDirectory: true)
+    store = LocalStore(home: resolved.appendingPathComponent("home", isDirectory: true))
+    daemon = Daemon(store: store, api: RepositoryApi(files: files))
+    root = resolved.appendingPathComponent("work", isDirectory: true)
+  }
+
+  deinit {
+    do {
+      try FileManager.default.removeItem(at: scratch)
+    } catch {
+      Issue.record("remove \(scratch.path): \(error)")
+    }
+  }
+
+  func mount() async throws -> String {
+    let answer = try await daemon.handle(
+      "mount", .object(["repo": .string("repo"), "root": .string(root.path), "path": .string("")]))
+    return try #require(answer["id"]?.string)
+  }
+
+  func status() async throws -> JSONValue {
+    try await daemon.handle("status", .object(["cwd": .string(root.path)]))
+  }
+
+  func write(_ path: String, _ text: String) throws {
+    let file = root.appendingPathComponent(path)
+    try FileManager.default.createDirectory(
+      at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: file)
+  }
+
+  func read(_ path: String) throws -> String {
+    String(decoding: try Data(contentsOf: root.appendingPathComponent(path)), as: UTF8.self)
+  }
+
+  func exists(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path)
+  }
+
+  /// Makes workspace `id` look unused for `days`.
+  func idle(_ id: String, days: Double) throws {
+    let then = Date().addingTimeInterval(-days * 86400).timeIntervalSince1970
+    var times = [timespec(tv_sec: Int(then), tv_nsec: 0), timespec(tv_sec: Int(then), tv_nsec: 0)]
+    let activity = WorkspaceActivity(store: store)
+    for file in [activity.usedFile(id: id), store.workspaceFile(id: id)] {
+      if !FileManager.default.fileExists(atPath: file.path) {
+        try Data().write(to: file)
+      }
+      #expect(utimensat(AT_FDCWD, file.path, &times, 0) == 0)
+    }
+  }
+}
+
+@Suite("the daemon frees what workspaces leave", .serialized)
+struct DaemonUpkeepTests {
+
+  @Test func anUnmountThroughTheDaemonLeavesNothingOfCairnsBehind() async throws {
+    let fixture = try DaemonFixture()
+    let id = try await fixture.mount()
+    _ = try await fixture.status()
+    let store = fixture.store
+    let activity = WorkspaceActivity(store: store)
+    #expect(FileManager.default.fileExists(atPath: store.workspaceFile(id: id).path))
+
+    _ = try await fixture.daemon.handle("unmount", .object(["root": .string(fixture.root.path)]))
+
+    for file in [
+      store.workspaceFile(id: id), store.hashesFile(id: id), store.workspaceLockFile(id: id),
+      activity.usedFile(id: id), activity.outputsFile(id: id),
+    ] {
+      #expect(!FileManager.default.fileExists(atPath: file.path), "\(file.lastPathComponent) stayed")
+    }
+    #expect(try await fixture.daemon.handle("workspaces", .object([:])).array?.isEmpty == true)
+  }
+
+  @Test func buildOutputGoesAndEverySourceEditStays() async throws {
+    let fixture = try DaemonFixture()
+    _ = try await fixture.mount()
+    try fixture.write("README.md", "an edit of a tracked file\n")
+    try fixture.write("Sources/New.swift", "let untracked = 2\n")
+    try fixture.write(".gitignore", "secrets.txt\nlogs/\n")
+    try fixture.write("secrets.txt", "an ignored local file\n")
+    try fixture.write("logs/run.log", "ignored, so kept\n")
+    try fixture.write(".build/debug/App.o", String(repeating: "x", count: 50_000))
+    try fixture.write("Sources/node_modules/left-pad/index.js", "module.exports = 1\n")
+    _ = try await fixture.status()
+
+    let removal = await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 0)
+
+    #expect(Set(removal.folders.map(\.path)) == [".build", "Sources/node_modules"])
+    #expect(removal.freed > 50_000)
+    #expect(!fixture.exists(".build") && !fixture.exists("Sources/node_modules"))
+    // Only the ignore rules name `logs/`: nothing says a build makes it again.
+    #expect(try fixture.read("logs/run.log") == "ignored, so kept\n")
+    #expect(try fixture.read("README.md") == "an edit of a tracked file\n")
+    #expect(try fixture.read("Sources/New.swift") == "let untracked = 2\n")
+    #expect(try fixture.read("secrets.txt") == "an ignored local file\n")
+    #expect(try fixture.read(".gitignore") == "secrets.txt\nlogs/\n")
+    // Status still sees exactly the edits.
+    let changes = try await fixture.status()["changes"]?.array?.compactMap { $0["path"]?.string } ?? []
+    #expect(Set(changes) == ["README.md", "Sources/New.swift", ".gitignore"])
+  }
+
+  @Test func outputOfTheWorkspaceUsedMostRecentlyIsSpared() async throws {
+    let fixture = try DaemonFixture()
+    let id = try await fixture.mount()
+    try fixture.write(".build/debug/App.o", "object\n")
+    _ = try await fixture.status()
+    // Used just now: a build may be running there.
+    let removal = await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 3600)
+    #expect(removal.folders.isEmpty)
+    #expect(fixture.exists(".build/debug/App.o"))
+
+    try fixture.idle(id, days: 1)
+    let later = await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 3600)
+    #expect(later.folders.map(\.path) == [".build"])
+  }
+
+  @Test func anIdleCleanWorkspaceIsPrunedAndMountsAgainAsItWas() async throws {
+    let fixture = try DaemonFixture()
+    let id = try await fixture.mount()
+    try fixture.write(".build/debug/App.o", String(repeating: "x", count: 20_000))
+    _ = try await fixture.status()
+    try fixture.idle(id, days: 10)
+
+    let results = await fixture.daemon.prune(idle: 7 * 86400, dryRun: false)
+
+    #expect(results.map(\.pruned) == [true])
+    #expect(!FileManager.default.fileExists(atPath: fixture.root.path))
+    let record = try #require(fixture.store.loadWorkspace(id: id))
+    #expect(record.pruned != nil)
+    #expect(try await fixture.daemon.handle("workspaces", .object([:])).array?.isEmpty == true)
+
+    let again = try await fixture.mount()
+    #expect(again == id)
+    #expect(fixture.store.loadWorkspace(id: id)?.pruned == nil)
+    #expect(FileManager.default.fileExists(atPath: fixture.root.path))
+    #expect(try await fixture.status()["changes"]?.array?.isEmpty == true)
+  }
+
+  @Test func anIdleWorkspaceWithUnpushedWorkIsKeptAndReported() async throws {
+    let fixture = try DaemonFixture()
+    let id = try await fixture.mount()
+    try fixture.write("Sources/Unpushed.swift", "let work = 3\n")
+    _ = try await fixture.status()
+    try fixture.idle(id, days: 10)
+
+    let results = await fixture.daemon.prune(idle: 7 * 86400, dryRun: false)
+
+    #expect(results.map(\.pruned) == [false])
+    #expect(results.first?.reason?.contains("unpushed") == true)
+    #expect(try fixture.read("Sources/Unpushed.swift") == "let work = 3\n")
+    #expect(fixture.store.loadWorkspace(id: id)?.pruned == nil)
+  }
+
+  @Test func anIgnoredLocalFileKeepsAnIdleWorkspace() async throws {
+    // The ignore rule is the repository's own, so the ignored file is the
+    // only thing local to this workspace.
+    let fixture = try DaemonFixture(files: [
+      ".gitignore": Data("secrets.txt\n".utf8),
+      "Sources/App.swift": Data("let app = 1\n".utf8),
+    ])
+    let id = try await fixture.mount()
+    // A plain folder fills a file when it is written; the same bytes are
+    // no change, and the rules now read from disk.
+    try fixture.write(".gitignore", "secrets.txt\n")
+    try fixture.write("secrets.txt", "nothing makes this again\n")
+    let changes = try await fixture.status()["changes"]?.array ?? []
+    #expect(changes.isEmpty, "\(changes)")
+    try fixture.idle(id, days: 10)
+
+    let results = await fixture.daemon.prune(idle: 7 * 86400, dryRun: false)
+
+    #expect(results.map(\.pruned) == [false])
+    #expect(results.first?.reason?.contains("ignored") == true)
+    #expect(try fixture.read("secrets.txt") == "nothing makes this again\n")
+  }
+
+  @Test func anIgnoredFolderSurvivesOutputFreeingAndPruning() async throws {
+    let fixture = try DaemonFixture(files: [
+      ".gitignore": Data("secrets/\n".utf8),
+      "Sources/App.swift": Data("let app = 1\n".utf8),
+    ])
+    let id = try await fixture.mount()
+    try fixture.write(".gitignore", "secrets/\n")
+    try fixture.write("secrets/key.pem", "nothing makes this again\n")
+    try fixture.write(".build/debug/App.o", String(repeating: "x", count: 20_000))
+    let changes = try await fixture.status()["changes"]?.array ?? []
+    #expect(changes.isEmpty, "\(changes)")
+    try fixture.idle(id, days: 10)
+
+    let removal = await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 0)
+    #expect(removal.folders.map(\.path) == [".build"])
+    #expect(try fixture.read("secrets/key.pem") == "nothing makes this again\n")
+
+    let results = await fixture.daemon.prune(idle: 7 * 86400, dryRun: false)
+    #expect(results.map(\.pruned) == [false])
+    #expect(results.first?.reason?.contains("secrets") == true)
+    #expect(try fixture.read("secrets/key.pem") == "nothing makes this again\n")
+    #expect(fixture.store.loadWorkspace(id: id)?.pruned == nil)
+  }
+}

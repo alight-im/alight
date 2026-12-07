@@ -22,6 +22,38 @@ private func bestOf(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
   return best
 }
 
+private func userKeyRotationOutcome(
+  keyring: inout KernelKeyring,
+  target: KernelKeyObjectCapability,
+  record: [UInt8],
+  currentCredential: [UInt8],
+  newCredential: [UInt8],
+  output: inout [UInt8],
+  random: (UnsafeMutableRawBufferPointer) -> Bool
+) -> SecurityServiceUserKeyOutcome {
+  record.withUnsafeBytes { record in
+    currentCredential.withUnsafeBytes { current in
+      newCredential.withUnsafeBytes { new in
+        output.withUnsafeMutableBytes { output in
+          performSecurityServiceUserKeyOperation(
+            keyring: &keyring,
+            operation: .changeCredential(
+              target: target,
+              manageAuthorized: true,
+              record: record,
+              currentCredential: current,
+              newCredential: new,
+              newIterations: 1_000,
+              into: output),
+            securityResourceAuthorized: true,
+            caller: .securityService,
+            random: random)
+        }
+      }
+    }
+  }
+}
+
 final class ScaleBenchmarkTests: XCTestCase {
   private func id(_ a: UInt64) -> RevokedBuildIdentifier {
     RevokedBuildIdentifier(w0: a, w1: 0, w2: 0, w3: 0)
@@ -781,6 +813,91 @@ final class ScaleBenchmarkTests: XCTestCase {
     let small = measure(occupiedKeys: 16)
     let large = measure(occupiedKeys: 1024)
     print("user-key unlock x5: \(small) ns at 16 keys, \(large) ns at 1024 keys")
+    XCTAssertLessThan(large, small * 3 + 10_000_000)
+  }
+
+  func testUserKeyCredentialRotationCostDoesNotGrowWithKeyringOccupancy() {
+    // Rotation pays the record's fixed password-stretching cost twice and
+    // the fixed AES rewrap once. Target and temporary custody lookups are
+    // generation-checked slot accesses, so unrelated enrolled keys cannot
+    // make credential change slower.
+    func measure(occupiedKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(
+        capacity: occupiedKeys + 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      var setupFailures = 0
+      for index in 0..<(occupiedKeys - 1) {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        let installed = material.withUnsafeMutableBytes {
+          keyring.install(material: $0, as: .authentication)
+        }
+        if installed == nil { setupFailures += 1 }
+      }
+      XCTAssertEqual(setupFailures, 0)
+
+      var randomByte: UInt8 = 0
+      func fill(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        for index in 0..<bytes.count {
+          randomByte &+= 1
+          bytes[index] = randomByte
+        }
+        return true
+      }
+      var currentCredential: [UInt8] = [5, 4, 3, 2, 1]
+      var nextCredential: [UInt8] = [9, 7, 5, 3, 1]
+      var record = [UInt8](
+        repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+      let enrolled = currentCredential.withUnsafeBytes { credential in
+        record.withUnsafeMutableBytes { output in
+          performSecurityServiceUserKeyOperation(
+            keyring: &keyring,
+            operation: .enrollGenerated(
+              keyClass: .authentication,
+              credential: credential,
+              iterations: 1_000,
+              into: output),
+            securityResourceAuthorized: true,
+            caller: .securityService,
+            random: fill)
+        }
+      }
+      guard case .enrolled(let reference) = enrolled else {
+        XCTFail("scale enrollment failed: \(enrolled)")
+        return UInt64.max
+      }
+      XCTAssertTrue(keyring.lock(reference))
+      let capability = KernelKeyObjectCapability(reference: reference, rights: 0)
+      var replacement = [UInt8](repeating: 0, count: record.count)
+
+      var rotationFailures = 0
+      let best = bestOf(2) {
+        for _ in 0..<3 {
+          let rotated = userKeyRotationOutcome(
+            keyring: &keyring,
+            target: capability,
+            record: record,
+            currentCredential: currentCredential,
+            newCredential: nextCredential,
+            output: &replacement,
+            random: fill)
+          if rotated != .changedCredential { rotationFailures += 1 }
+          record = replacement
+          swap(&currentCredential, &nextCredential)
+        }
+      }
+      XCTAssertEqual(rotationFailures, 0)
+      return best
+    }
+
+    let small = measure(occupiedKeys: 16)
+    let large = measure(occupiedKeys: 1024)
+    print("user-key credential rotation x3: \(small) ns at 16 keys, \(large) ns at 1024 keys")
     XCTAssertLessThan(large, small * 3 + 10_000_000)
   }
 

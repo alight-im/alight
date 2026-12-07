@@ -88,13 +88,17 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
     let regionCount = firmware.memoryMapSnapshot(map: map, into: &regions), regionCount > 0
   else { return refuse("no ACPI tables or memory map") }
   let snapshot = UnsafeBufferPointer(rebasing: regions[..<regionCount])
+  guard let rimtNodeIndex = arena.array(
+    RIMTNodeIndexEntry.self,
+    max(1, firmwareRIMTNodeIndexCapacity(tables, in: snapshot) ?? 0))
+  else { return refuse("no IOMMU index memory") }
   guard
     let processorCount = firmwareProcessors(
       tables, family: .arm64, in: snapshot, into: inventoryScratch), processorCount > 0
   else { return refuse("no processor inventory") }
   let inventory = UnsafeBufferPointer(rebasing: inventoryScratch[..<processorCount])
   line("AARCH64-PROBE processors=", UInt64(processorCount))
-  line("AARCH64-PROBE iommu-covers-all=", firmwareIOMMUCoversAllDevices(tables, in: snapshot) ? 1 : 0)
+  line("AARCH64-PROBE iommu-covers-all=", firmwareIOMMUCoversAllDevices(tables, in: snapshot, rimtNodeIndex: rimtNodeIndex) ? 1 : 0)
   line("AARCH64-PROBE started-currentel=", currentExceptionLevel())
 
   // Every CPU's evidence, and whether section 5.1 admits it. The transfer

@@ -298,6 +298,51 @@ public let bootSetSigningTranscriptBytes = 18 + 1 + 32
 /// exact archive, or nil for any failure. Callers booting only certified or
 /// device-release chains decide policy from the returned class; the
 /// cryptographic fact established here is class-independent.
+private func verifyBootSetArchiveSignatureWithDigest<S: ByteSource>(
+  archive: S,
+  envelope: UnsafeRawBufferPointer,
+  revocations: RevocationWireList,
+  at: Int64,
+  transcriptScratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  workspace: BootSignatureAuthenticationWorkspace,
+  digest: (S, inout BootBlake3Scratch) -> InlineArray<32, UInt8>?,
+  trustStore: (UnsafeRawBufferPointer) -> BootSignerClass?
+) -> BootSignerClass? {
+  let domain: StaticString = "Tarwin boot set v1"
+  guard transcriptScratch.count >= bootSetSigningTranscriptBytes,
+    transcriptScratch.baseAddress != nil
+  else { return nil }
+  let transcript = UnsafeMutableRawBufferPointer(
+    start: transcriptScratch.baseAddress, count: bootSetSigningTranscriptBytes)
+  guard bootTranscriptScratchDisjoint(transcript, envelope: envelope, workspace: workspace),
+    let archiveDigest = digest(archive, &digestScratch)
+  else { return nil }
+  var position = 0
+  while position < domain.utf8CodeUnitCount {
+    transcript[position] = domain.utf8Start[position]
+    position += 1
+  }
+  transcript[position] = 0
+  position += 1
+  for index in 0..<32 {
+    transcript[position + index] = archiveDigest[index]
+  }
+  let message = UnsafeRawBufferPointer(transcript)
+  defer {
+    for index in 0..<bootSetSigningTranscriptBytes { transcript[index] = 0 }
+  }
+  return authenticateBootDetachedSignature(
+    message: message, envelope: envelope, revocations: revocations, at: at,
+    workspace: workspace, trustStore: trustStore)
+}
+
+/// Verify a detached boot-set archive signature using the exact byte-source
+/// digest transport. This is the general form of the production composition
+/// documented above: it streams the complete immutable archive into the
+/// domain-separated transcript, authenticates the TSG1 hybrid proof and
+/// returns the enrolled signer class only when every proof holds. Any digest,
+/// scratch-validity, chain, revocation or signature failure returns nil.
 public func verifyBootSetArchiveSignature<S: ByteSource>(
   archive: S,
   envelope: UnsafeRawBufferPointer,
@@ -308,30 +353,39 @@ public func verifyBootSetArchiveSignature<S: ByteSource>(
   workspace: BootSignatureAuthenticationWorkspace,
   trustStore: (UnsafeRawBufferPointer) -> BootSignerClass?
 ) -> BootSignerClass? {
-  let domain: StaticString = "Tarwin boot set v1"
-  guard transcriptScratch.count >= bootSetSigningTranscriptBytes,
-    transcriptScratch.baseAddress != nil
-  else { return nil }
-  let transcript = UnsafeMutableRawBufferPointer(
-    start: transcriptScratch.baseAddress, count: bootSetSigningTranscriptBytes)
-  guard bootTranscriptScratchDisjoint(transcript, envelope: envelope, workspace: workspace),
-    let digest = bootBlake3(archive, offset: 0, length: archive.byteCount(), scratch: &digestScratch)
-  else { return nil }
-  var position = 0
-  while position < domain.utf8CodeUnitCount {
-    transcript[position] = domain.utf8Start[position]
-    position += 1
-  }
-  transcript[position] = 0
-  position += 1
-  for index in 0..<32 {
-    transcript[position + index] = digest[index]
-  }
-  let message = UnsafeRawBufferPointer(transcript)
-  defer {
-    for index in 0..<bootSetSigningTranscriptBytes { transcript[index] = 0 }
-  }
-  return authenticateBootDetachedSignature(
-    message: message, envelope: envelope, revocations: revocations, at: at,
-    workspace: workspace, trustStore: trustStore)
+  verifyBootSetArchiveSignatureWithDigest(
+    archive: archive, envelope: envelope, revocations: revocations, at: at,
+    transcriptScratch: transcriptScratch, digestScratch: &digestScratch,
+    workspace: workspace,
+    digest: { source, scratch in
+      bootBlake3(source, offset: 0, length: source.byteCount(), scratch: &scratch)
+    },
+    trustStore: trustStore)
+}
+
+/// Bulk-transport form of `verifyBootSetArchiveSignature` for archive sources
+/// that prove exact bounded copies. The complete-archive BLAKE3 tree, signing
+/// transcript, detached-envelope validation, workspace-disjointness rule and
+/// nil failure result are unchanged; only member-independent archive transport
+/// uses bounded bulk reads. A short, out-of-range or failed copy makes the
+/// archive digest unavailable and therefore fails signature verification
+/// closed rather than substituting partial bytes.
+public func verifyBootSetArchiveSignature<S: BootBulkByteSource>(
+  archive: S,
+  envelope: UnsafeRawBufferPointer,
+  revocations: RevocationWireList,
+  at: Int64,
+  transcriptScratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  workspace: BootSignatureAuthenticationWorkspace,
+  trustStore: (UnsafeRawBufferPointer) -> BootSignerClass?
+) -> BootSignerClass? {
+  verifyBootSetArchiveSignatureWithDigest(
+    archive: archive, envelope: envelope, revocations: revocations, at: at,
+    transcriptScratch: transcriptScratch, digestScratch: &digestScratch,
+    workspace: workspace,
+    digest: { source, scratch in
+      bootBlake3Bulk(source, offset: 0, length: source.byteCount(), scratch: &scratch)
+    },
+    trustStore: trustStore)
 }

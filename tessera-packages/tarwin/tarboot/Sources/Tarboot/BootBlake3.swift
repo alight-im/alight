@@ -1,5 +1,21 @@
 import KCore
 
+/// A byte source that can copy one bounded extent into caller-owned memory in
+/// a single implementation-defined bulk operation.
+///
+/// The contract is exactness, not best effort: `output.count` bytes must be
+/// written from `offset` or the method must return false. Implementations
+/// bounds-check both extents themselves and never write outside `output`.
+/// `output` must be caller-owned storage disjoint from the source extent, as
+/// it is in the fixed digest staging used by tarboot. Boot digest code uses
+/// this capability only as a transport optimization;
+/// the byte-at-a-time `ByteSource` path remains the exact semantic fallback
+/// for sources without bulk access.
+public protocol BootBulkByteSource: ByteSource {
+  @_semantics("tarwin.context.any")
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool
+}
+
 /// Eight little-endian words of BLAKE3 chaining state. Fixed-size scalar
 /// storage only: the boot profile has neither heap nor SIMD requirements.
 public struct BootBlake3CV: Equatable, Sendable {
@@ -190,6 +206,55 @@ private func bootBlake3ChunkCV(
   return cv
 }
 
+/// One BLAKE3 chunk whose bytes are already contiguous. Full little-endian
+/// message words are loaded as words rather than reassembled one byte at a
+/// time; only the trailing one to three bytes of a short block use byte lanes.
+/// The compression schedule, flags and tree semantics are exactly those of
+/// `bootBlake3ChunkCV`.
+private func bootBlake3ChunkCVFromBytes(
+  length: UInt64, chunk: UInt64, root: Bool,
+  bytes: UnsafeRawBufferPointer
+) -> BootBlake3CV? {
+  guard length <= 1024, length <= UInt64(bytes.count) else { return nil }
+  var cv = bootBlake3InitialCV()
+  var consumed: UInt64 = 0
+  var first = true
+  repeat {
+    let blockLength = min(UInt64(64), length - consumed)
+    let blockEnd = Int(blockLength)
+    let blockBase = Int(consumed)
+    var words = InlineArray<16, UInt32>(repeating: 0)
+    var byteIndex = 0
+    while byteIndex < blockEnd {
+      if byteIndex + 4 <= blockEnd {
+        words[byteIndex / 4] = UInt32(littleEndian: bytes.loadUnaligned(
+          fromByteOffset: blockBase + byteIndex, as: UInt32.self))
+        byteIndex += 4
+      } else {
+        words[byteIndex / 4] |= UInt32(bytes[blockBase + byteIndex])
+          << UInt32((byteIndex & 3) * 8)
+        byteIndex += 1
+      }
+    }
+    let message = BootBlake3Block(
+      low: BootBlake3CV(
+        w0: words[0], w1: words[1], w2: words[2], w3: words[3],
+        w4: words[4], w5: words[5], w6: words[6], w7: words[7]),
+      high: BootBlake3CV(
+        w0: words[8], w1: words[9], w2: words[10], w3: words[11],
+        w4: words[12], w5: words[13], w6: words[14], w7: words[15]))
+    consumed += blockLength
+    var flags: UInt32 = 0
+    if first { flags |= 1 }
+    if consumed == length { flags |= 2 }
+    if root && consumed == length { flags |= 8 }
+    cv = bootBlake3Compress(
+      cv, message, chunk, UInt32(blockLength), flags)
+    first = false
+  } while consumed < length
+  return cv
+}
+
 /// Push a non-final chunk chaining value into the right-to-left frontier.
 /// Merges in this phase are never root compressions; the root flag is applied
 /// only when the final chunk and complete frontier are folded together.
@@ -252,11 +317,11 @@ public struct BootBlake3Stream {
   /// root treatment, so a full chunk cannot be sealed merely because it filled.
   private mutating func sealFullChunk() -> Bool {
     guard chunkLength == 1024 else { return false }
-    let bytes = chunkBytes
-    guard
-      let cv = bootBlake3ChunkCV(
-        length: 1024, chunk: completedChunks, root: false,
-        byteAt: { bytes[Int($0)] }),
+    let maybeCV = withUnsafeBytes(of: &chunkBytes) { bytes in
+      bootBlake3ChunkCVFromBytes(
+        length: 1024, chunk: completedChunks, root: false, bytes: bytes)
+    }
+    guard let cv = maybeCV,
       bootBlake3Push(&scratch, cv: cv, chunk: completedChunks)
     else { return false }
     completedChunks += 1
@@ -264,10 +329,12 @@ public struct BootBlake3Stream {
     return true
   }
 
-  /// Append bytes in arrival order. False means the representable input
-  /// length was exceeded or the stream was already finished; the stream then
-  /// remains failed rather than producing a partial digest as if it were the
-  /// digest of the complete input.
+  /// Append bytes in arrival order. Arriving extents are copied into the
+  /// fixed partial chunk with raw-memory bulk copies, never one Swift byte
+  /// write per input byte. False means the representable input length was
+  /// exceeded, the input pointer was invalid for a nonempty extent, or the
+  /// stream was already finished; the stream then remains failed rather than
+  /// producing a partial digest as if it were the digest of the complete input.
   public mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard !finished, !failed else { return false }
     var position = 0
@@ -277,7 +344,22 @@ public struct BootBlake3Stream {
         return false
       }
       let count = min(1024 - chunkLength, bytes.count - position)
-      for index in 0..<count { chunkBytes[chunkLength + index] = bytes[position + index] }
+      if count != 0 {
+        guard let source = bytes.baseAddress else {
+          failed = true
+          return false
+        }
+        let copied = withUnsafeMutableBytes(of: &chunkBytes) { chunk in
+          guard let destination = chunk.baseAddress else { return false }
+          destination.advanced(by: chunkLength).copyMemory(
+            from: source.advanced(by: position), byteCount: count)
+          return true
+        }
+        guard copied else {
+          failed = true
+          return false
+        }
+      }
       chunkLength += count
       position += count
     }
@@ -291,12 +373,13 @@ public struct BootBlake3Stream {
   public mutating func finish() -> InlineArray<32, UInt8>? {
     guard !finished, !failed else { return nil }
     finished = true
-    guard
-      var cv = bootBlake3ChunkCV(
+    let maybeCV = withUnsafeBytes(of: &chunkBytes) { bytes in
+      bootBlake3ChunkCVFromBytes(
         length: UInt64(chunkLength), chunk: completedChunks,
         root: completedChunks == 0,
-        byteAt: { chunkBytes[Int($0)] })
-    else { return nil }
+        bytes: UnsafeRawBufferPointer(rebasing: bytes[..<chunkLength]))
+    }
+    guard var cv = maybeCV else { return nil }
     while scratch.count > 0 {
       scratch.count -= 1
       cv = bootBlake3Parent(
@@ -341,6 +424,72 @@ public func bootBlake3<S: ByteSource>(
     length: lastLength, chunk: last, root: chunks == 1,
     byteAt: { bytes.byteAt(offset + last * 1024 + $0) })
   else {
+    scratch.count = 0
+    return nil
+  }
+  while scratch.count > 0 {
+    scratch.count -= 1
+    cv = bootBlake3Parent(
+      scratch.nodes[scratch.count], cv, root: scratch.count == 0)
+  }
+
+  return bootBlake3Digest(cv)
+}
+
+/// BLAKE3-256 of bytes exposed through a bulk-capable archive source.
+///
+/// The digest is exactly the same BLAKE3 tree as `bootBlake3`: each source
+/// read is bounded to one 1024-byte chunk, the final chunk keeps BLAKE3's
+/// root treatment even when its length is zero or exactly 1024, and chaining
+/// values use the same caller-owned frontier. A short, out-of-range or failed
+/// bulk copy is digest failure evidence; no partial chunk is padded into a
+/// substitute input. Bulk access removes repeated source dispatch but never
+/// changes the bytes admitted to the compressor.
+public func bootBlake3Bulk<S: BootBulkByteSource>(
+  _ bytes: S, offset: UInt64, length: UInt64,
+  scratch: inout BootBlake3Scratch
+) -> InlineArray<32, UInt8>? {
+  guard offset <= bytes.byteCount(), length <= bytes.byteCount() - offset else {
+    return nil
+  }
+  let chunks = length == 0 ? UInt64(1) : (length - 1) / 1024 + 1
+  scratch.count = 0
+  var staging = InlineArray<1024, UInt8>(repeating: 0)
+
+  func copyChunk(_ index: UInt64, length chunkLength: UInt64) -> Bool {
+    guard chunkLength != 0 else { return true }
+    let count = Int(chunkLength)
+    return withUnsafeMutableBytes(of: &staging) { buffer in
+      bytes.copyBytes(
+        at: offset + index * 1024,
+        into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<count]))
+    }
+  }
+
+  func chunkCV(_ index: UInt64, length chunkLength: UInt64, root: Bool) -> BootBlake3CV? {
+    guard copyChunk(index, length: chunkLength) else { return nil }
+    let count = Int(chunkLength)
+    return withUnsafeBytes(of: &staging) { buffer in
+      bootBlake3ChunkCVFromBytes(
+        length: chunkLength, chunk: index, root: root,
+        bytes: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+    }
+  }
+
+  if chunks > 1 {
+    for chunk in 0..<(chunks - 1) {
+      guard let cv = chunkCV(chunk, length: 1024, root: false),
+        bootBlake3Push(&scratch, cv: cv, chunk: chunk)
+      else {
+        scratch.count = 0
+        return nil
+      }
+    }
+  }
+
+  let last = chunks - 1
+  let lastLength = length - last * 1024
+  guard var cv = chunkCV(last, length: lastLength, root: chunks == 1) else {
     scratch.count = 0
     return nil
   }
@@ -402,6 +551,27 @@ public func bootMemberDigestMatches<S: ByteSource>(
 ) -> Bool {
   guard expected.count == 32, expected.baseAddress != nil,
     let digest = bootBlake3(archive, offset: offset, length: length, scratch: &scratch)
+  else { return false }
+  var difference: UInt8 = 0
+  for index in 0..<32 { difference |= digest[index] ^ expected[index] }
+  return difference == 0
+}
+
+/// Compare one member digest using the source's bounded bulk reads.
+///
+/// This is transport-specialized, not a different admission rule: the digest
+/// tree, constant-time 32-byte comparison and failure value are exactly those
+/// of `bootMemberDigestMatches`. Use it when the archive representation can
+/// prove exact bounded copies through `BootBulkByteSource`; file, flash,
+/// decompression or firmware sources that cannot make that proof remain on
+/// the byte-source implementation.
+public func bootMemberDigestMatchesBulk<S: BootBulkByteSource>(
+  _ archive: S, offset: UInt64, length: UInt64,
+  expected: UnsafeRawBufferPointer,
+  scratch: inout BootBlake3Scratch
+) -> Bool {
+  guard expected.count == 32, expected.baseAddress != nil,
+    let digest = bootBlake3Bulk(archive, offset: offset, length: length, scratch: &scratch)
   else { return false }
   var difference: UInt8 = 0
   for index in 0..<32 { difference |= digest[index] ^ expected[index] }

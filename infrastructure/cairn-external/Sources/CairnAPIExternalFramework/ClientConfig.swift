@@ -136,15 +136,42 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   public static func load(
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> ClientConfig {
-    let file = home(environment: environment).appendingPathComponent("config.json")
-    var config: ClientConfig
+    load(homeDirectory: home(environment: environment), environment: environment)
+  }
+
+  /// The config saved under `homeDirectory`, with `CAIRN_SERVER` /
+  /// `CAIRN_TOKEN` taking precedence. A missing or unreadable file is the
+  /// default config.
+  public static func load(
+    homeDirectory: URL,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> ClientConfig {
     do {
+      return try read(homeDirectory: homeDirectory, environment: environment)
+    } catch {
       // A missing or corrupt config is the default config — Rust
       // `read(...).ok().and_then(|b| from_slice(&b).ok())`.
-      config = try JSONDecoder().decode(ClientConfig.self, from: Data(contentsOf: file))
-    } catch {
-      config = ClientConfig()
+      return ClientConfig().resolved(environment: environment)
     }
+  }
+
+  /// The config saved under `homeDirectory`, with the environment's
+  /// overrides, or an error when the file is missing or unreadable — for a
+  /// long-lived process that keeps what it has rather than fall back to the
+  /// defaults.
+  public static func read(
+    homeDirectory: URL,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) throws -> ClientConfig {
+    let file = homeDirectory.appendingPathComponent("config.json")
+    return try JSONDecoder().decode(ClientConfig.self, from: Data(contentsOf: file))
+      .resolved(environment: environment)
+  }
+
+  /// This config with the environment's overrides applied, the default
+  /// server filled in and trailing slashes dropped.
+  private func resolved(environment: [String: String]) -> ClientConfig {
+    var config = self
     if let server = environment["CAIRN_SERVER"] {
       config.server = server
     }
@@ -158,6 +185,25 @@ public struct ClientConfig: Codable, Sendable, Equatable {
       config.server.removeLast()
     }
     return config
+  }
+
+  /// The server group as `ClientApi` uses it: each address trimmed, without
+  /// trailing slashes, joined by commas. Two configs naming the same servers
+  /// spelled differently compare equal through it.
+  public var normalizedServer: String {
+    Self.serverRoots(server).joined(separator: ",")
+  }
+
+  /// Each server address of a comma-separated group, trimmed and without
+  /// trailing slashes; empty pieces are dropped.
+  static func serverRoots(_ server: String) -> [String] {
+    server.split(separator: ",")
+      .map { piece -> String in
+        var root = piece.trimmingCharacters(in: .whitespaces)
+        while root.hasSuffix("/") { root.removeLast() }
+        return root
+      }
+      .filter { !$0.isEmpty }
   }
 
   /// Rust `Config::save` — `config.json` under `home`, written like a

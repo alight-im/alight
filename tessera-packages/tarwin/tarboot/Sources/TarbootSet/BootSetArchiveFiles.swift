@@ -14,8 +14,8 @@ import Tarboot
 // Streaming production of the same TIRA bytes packBootSetArchive defines.
 // Member payloads pass through bounded chunks exactly once for output and
 // digesting, so a production boot set's size is not the producer's resident
-// memory size. The archive itself still carries every digest and is scanned
-// by tarboot's reader before it replaces the destination.
+// memory size. Before replacement the synchronized archive is read back as a
+// complete TIRA and every carried member digest is verified.
 
 public struct BootSetFileMember: Sendable {
   public var path: String
@@ -55,11 +55,24 @@ private struct InputMember {
   var validatedBytes: [UInt8]?
 }
 
-private struct BufferBytes: ByteSource {
+private struct BufferBytes: BootBulkByteSource {
   let bytes: UnsafeRawBufferPointer
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset <= UInt64(bytes.count),
+      UInt64(output.count) <= UInt64(bytes.count) - offset,
+      output.count == 0 || output.baseAddress != nil,
+      bytes.count == 0 || bytes.baseAddress != nil
+    else { return false }
+    if output.count != 0 {
+      output.baseAddress!.copyMemory(
+        from: bytes.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+    }
+    return true
+  }
 }
 
 private func inputMember(
@@ -226,11 +239,12 @@ private func copyMember(
   return digest
 }
 
-private final class RandomAccessFileBytes: ByteSource {
+private final class RandomAccessFileBytes: BootBulkByteSource {
   private let handle: FileHandle
   private let size: UInt64
   private var cacheBase: UInt64 = UInt64.max
   private var cache = Data()
+  fileprivate var failed = false
 
   init?(path: String, size: UInt64) {
     guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
@@ -251,26 +265,64 @@ private final class RandomAccessFileBytes: ByteSource {
       let count = Int(min(UInt64(4096), size - base))
       do {
         try handle.seek(toOffset: base)
-        guard let data = try handle.read(upToCount: count), data.count == count else { return 0 }
+        guard let data = try handle.read(upToCount: count), data.count == count else {
+          failed = true
+          return 0
+        }
         cache = data
         cacheBase = base
       } catch {
+        failed = true
         return 0
       }
     }
     return cache[Int(offset - base)]
   }
+
+  /// Read exactly `output.count` bytes at a random file offset. POSIX reads
+  /// may legitimately return short extents, so exactness is established by
+  /// continuing bounded reads until the destination is full; EOF, an error
+  /// or an oversized result is failure rather than padded input.
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset <= size, UInt64(output.count) <= size - offset,
+      output.count == 0 || output.baseAddress != nil
+    else {
+      failed = true
+      return false
+    }
+    guard output.count != 0 else { return true }
+    do {
+      try handle.seek(toOffset: offset)
+      var written = 0
+      while written < output.count {
+        let data = try handle.read(upToCount: output.count - written)
+        guard let data, !data.isEmpty, data.count <= output.count - written else {
+          failed = true
+          return false
+        }
+        data.withUnsafeBytes { bytes in
+          output.baseAddress!.advanced(by: written).copyMemory(
+            from: bytes.baseAddress!, byteCount: data.count)
+        }
+        written += data.count
+      }
+      return true
+    } catch {
+      failed = true
+      return false
+    }
+  }
 }
 
-private func writtenArchiveReadable(
-  path: String, bytes: UInt64, firstPath: String
-) -> Bool {
+/// Prove the synchronized temporary archive can be read back as one complete
+/// TIRA and that every member payload still matches the digest written in its
+/// directory. Structural validity alone is not enough publication evidence:
+/// a short write, media corruption or short read must be discovered before
+/// the atomic rename, not after a later boot depends on the artifact.
+private func writtenArchiveReadable(path: String, bytes: UInt64) -> Bool {
   guard let source = RandomAccessFileBytes(path: path, size: bytes) else { return false }
-  let first = Array(firstPath.utf8)
-  return first.withUnsafeBytes { name in
-    let member = findBootMember(source, name: BufferBytes(bytes: name))
-    return member.validArchive && member.found
-  }
+  var scratch = BootBlake3Scratch()
+  return bootArchiveMemberDigestsMatchBulk(source, scratch: &scratch) && !source.failed
 }
 
 #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
@@ -378,8 +430,8 @@ private func writeArchive(
     throw .unwritableArchive(destination)
   }
   output.closeFile()
-  guard writtenArchiveReadable(path: temporary, bytes: archiveBytes, firstPath: inputs[0].path)
-  else { throw .archive(.invalidPath(inputs[0].path)) }
+  guard writtenArchiveReadable(path: temporary, bytes: archiveBytes)
+  else { throw .unwritableArchive(destination) }
   try installArchive(temporary: temporary, destination: destination)
   installed = true
   return archiveBytes
@@ -388,6 +440,9 @@ private func writeArchive(
 /// Pack member files into one archive at `destination`, streaming every
 /// payload through bounded memory. The resulting bytes and ordering are the
 /// same canonical archive `packBootSetArchive` returns for equal contents.
+/// Before publication the synchronized temporary file is read back as a
+/// complete TIRA and every member digest is verified through bounded bulk
+/// reads, so write or readback damage cannot be renamed into the destination.
 /// On POSIX, replacement is one atomic rename followed by synchronization of
 /// the containing directory. A failed pack never installs a partial
 /// destination; `undurableArchive` is the exact outcome in which the atomic

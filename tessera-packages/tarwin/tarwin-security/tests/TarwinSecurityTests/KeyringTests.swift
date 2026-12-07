@@ -813,6 +813,103 @@ final class KeyringTests: XCTestCase {
     XCTAssertEqual(fixture.tag(original, message), expected)
   }
 
+  /// Rewrapping is an atomic custody transition: the key never becomes
+  /// usable, the output is exactly the deterministic wrapped form under the
+  /// replacement key, and the old wrapping key no longer opens the entry.
+  func testRewrapLockedMovesKeyToReplacementWrappingWithoutUnlocking() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let current = fixture.derive(root, Array("current".utf8), .wrapping)!
+    let replacement = fixture.derive(root, Array("replacement".utf8), .wrapping)!
+    let created = fixture.derive(root, [7], .authentication)!
+    let message = Array("rewrapped".utf8)
+    let expectedTag = fixture.tag(created, message)!
+    let initialWrapped = fixture.wrap(created, under: current)!
+    let target = initialWrapped.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    var output = [UInt8](
+      repeating: 0xa5, count: KernelKeyring.wrappedByteCount(.authentication))
+
+    let rewrapped = output.withUnsafeMutableBytes {
+      fixture.keyring.rewrapLocked(target, from: current, under: replacement, into: $0)
+    }
+    XCTAssertTrue(rewrapped)
+    XCTAssertFalse(fixture.keyring.usable(target))
+    XCTAssertFalse(fixture.keyring.unlock(target, under: current))
+    XCTAssertTrue(fixture.keyring.unlock(target, under: replacement))
+    XCTAssertEqual(fixture.tag(target, message), expectedTag)
+    XCTAssertEqual(fixture.wrap(target, under: replacement), output)
+    XCTAssertTrue(fixture.keyring.lock(target))
+  }
+
+  /// A wrong current wrapping key is indistinguishable from corruption: no
+  /// output byte changes and the old wrapped form remains the key's custody.
+  func testRewrapLockedWithWrongCurrentKeyWritesNothingAndPreservesOldWrapping() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let current = fixture.derive(root, Array("current".utf8), .wrapping)!
+    let wrong = fixture.derive(root, Array("wrong".utf8), .wrapping)!
+    let replacement = fixture.derive(root, Array("replacement".utf8), .wrapping)!
+    let created = fixture.derive(root, [8], .authentication)!
+    let target = fixture.wrap(created, under: current)!.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    var output = [UInt8](
+      repeating: 0x5a, count: KernelKeyring.wrappedByteCount(.authentication))
+
+    let rewrapped = output.withUnsafeMutableBytes {
+      fixture.keyring.rewrapLocked(target, from: wrong, under: replacement, into: $0)
+    }
+    XCTAssertFalse(rewrapped)
+    XCTAssertEqual(
+      output,
+      [UInt8](repeating: 0x5a, count: KernelKeyring.wrappedByteCount(.authentication)))
+    XCTAssertFalse(fixture.keyring.usable(target))
+    XCTAssertTrue(fixture.keyring.unlock(target, under: current))
+  }
+
+  /// Rewrap custody migration is not a way to rewrap a ready key or bypass
+  /// its unlocked state; only a locked lockable key enters the primitive.
+  func testRewrapLockedRefusesAReadyKeyBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 8)
+    let root = fixture.install(rootBytes, .derivation)!
+    let current = fixture.derive(root, Array("current".utf8), .wrapping)!
+    let replacement = fixture.derive(root, Array("replacement".utf8), .wrapping)!
+    let ready = fixture.derive(root, [9], .authentication)!
+    var output = [UInt8](
+      repeating: 0x66, count: KernelKeyring.wrappedByteCount(.authentication))
+
+    let rewrapped = output.withUnsafeMutableBytes {
+      fixture.keyring.rewrapLocked(ready, from: current, under: replacement, into: $0)
+    }
+    XCTAssertFalse(rewrapped)
+    XCTAssertEqual(
+      output,
+      [UInt8](repeating: 0x66, count: KernelKeyring.wrappedByteCount(.authentication)))
+  }
+
+  /// The output is caller storage, never a view into keyring backing; even
+  /// the atomic internal transition is refused before touching that backing.
+  func testRewrapLockedRefusesOutputOverlappingBackingBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 8)
+    let root = fixture.install(rootBytes, .derivation)!
+    let current = fixture.derive(root, Array("current".utf8), .wrapping)!
+    let replacement = fixture.derive(root, Array("replacement".utf8), .wrapping)!
+    let created = fixture.derive(root, [10], .authentication)!
+    let target = fixture.wrap(created, under: current)!.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    let backing = keyringBacking(fixture)
+    let output = UnsafeMutableRawBufferPointer(
+      rebasing: backing[0..<KernelKeyring.wrappedByteCount(.authentication)])
+    let before = Array(UnsafeRawBufferPointer(output))
+
+    XCTAssertFalse(
+      fixture.keyring.rewrapLocked(target, from: current, under: replacement, into: output))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
   /// Slot zero is reserved as the sacrificial target of a transiently
   /// mispredicted masked index: even after fills, destroys and reuse, no key
   /// material ever enters it.
@@ -951,6 +1048,52 @@ final class KeyringScaleBenchmarkTests: XCTestCase {
     let large = measure(liveKeys: 100_000)
     print("keyring derive+tag+destroy x500: \(small) ns at 16 keys, \(large) ns at 100000 keys")
     XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
+  /// Atomic rewrapping looks up the target and both wrapping keys by their
+  /// generation-checked slots and does fixed AES work. Unrelated keyring
+  /// occupancy must not change that cost.
+  func testRewrapCostDoesNotGrowWithUnrelatedKeyringOccupancy() {
+    func measure(liveKeys: Int) -> UInt64 {
+      let fixture = KeyringFixture(capacity: liveKeys + 8)
+      let root = fixture.install(rootBytes, .derivation)!
+      let current = fixture.derive(root, [1], .wrapping)!
+      let replacement = fixture.derive(root, [2], .wrapping)!
+      let created = fixture.derive(root, [3], .authentication)!
+      let target = fixture.wrap(created, under: current)!.withUnsafeBytes {
+        fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+      }!
+      var setupFailures = 0
+      for index in 0..<liveKeys {
+        var context = UInt64(index)
+        let derived = withUnsafeBytes(of: &context) {
+          fixture.keyring.derive(from: root, context: $0, as: .authentication)
+        }
+        if derived == nil { setupFailures += 1 }
+      }
+      XCTAssertEqual(setupFailures, 0)
+      var output = [UInt8](
+        repeating: 0, count: KernelKeyring.wrappedByteCount(.authentication))
+      var rewrapFailures = 0
+      let best = output.withUnsafeMutableBytes { output in
+        bestOf(3) {
+          var from = current
+          var under = replacement
+          for _ in 0..<100 {
+            if !fixture.keyring.rewrapLocked(target, from: from, under: under, into: output) {
+              rewrapFailures += 1
+            }
+            swap(&from, &under)
+          }
+        }
+      }
+      XCTAssertEqual(rewrapFailures, 0)
+      return best
+    }
+    let small = measure(liveKeys: 16)
+    let large = measure(liveKeys: 100_000)
+    print("keyring locked rewrap x100: \(small) ns at 16 keys, \(large) ns at 100000 keys")
+    XCTAssertLessThan(large, small * 3 + 2_000_000)
   }
 
   /// Unlocking a user's key is the constant-time key unwrap; it is rare, but

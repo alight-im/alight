@@ -92,8 +92,21 @@ private func integrity(
   #expect(integrity(landingPads: claimed, shadowStacks: claimed) == neither)
   // Answers for a feature count only from firmware that has the extension.
   #expect(integrity(extension: [notSupported, 1]) == neither)
-  // A record cut short is no evidence.
+  // A larger nonzero probe value is still architectural presence evidence
+  // (BO-126's probe rule), never absence.
+  #expect(
+    integrity(extension: [0, 2])
+      == RV64SupervisorIntegrityEvidence(landingPads: .grantable, shadowStacks: .grantable))
+  // A firmware-feature value outside the architectural off/on pair is not
+  // grantable evidence either.
+  let malformedValue = [0, 2, notCalled]
+  #expect(integrity(landingPads: malformedValue, shadowStacks: malformedValue) == neither)
+  // A record cut short or carrying trailing words is no evidence: the probe
+  // contract is fixed-width and malformed captures fail closed.
   #expect([UInt64](repeating: 0, count: 8).withUnsafeBufferPointer {
+    rv64SupervisorIntegrityEvidence($0)
+  } == nil)
+  #expect([UInt64](repeating: 0, count: 10).withUnsafeBufferPointer {
     rv64SupervisorIntegrityEvidence($0)
   } == nil)
 }
@@ -179,6 +192,23 @@ private func integrity(
   #expect(rvAdmission(version) == nil)
   version[0] = 2
   #expect(rvAdmission(version) == nil)
+  // Version one defines a seven-word snapshot. An unversioned tail is
+  // malformed evidence, never forward-compatible padding.
+  #expect(rvAdmission(snapshot + [0]) == nil)
+
+  // The exact successful SBI version value is a 32-bit encoding whose
+  // reserved bit and zero-extension bits cannot carry firmware evidence.
+  var reservedSBI = snapshot
+  reservedSBI[4] |= UInt64(1) << 31
+  #expect(rvAdmission(reservedSBI) == nil)
+  var extendedSBI = snapshot
+  extendedSBI[4] |= UInt64(1) << 32
+  #expect(rvAdmission(extendedSBI) == nil)
+  // A valid later major version in the architectural field still passes by
+  // ordering rather than equality to the SBI 2.0 floor.
+  var sbi3 = snapshot
+  sbi3[4] = 3 << 24
+  #expect(rvAdmission(sbi3)?.mandatory == true)
 }
 
 @Test func rv64BootAdmissionDecodesOptionalFactsWithoutWeakeningMandatoryOnes() {

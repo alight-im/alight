@@ -410,3 +410,35 @@ private func validMember(_ member: BootMember) -> BootMember {
         scratch: &digestScratch)
     })
 }
+
+/// Authenticate a boot set whose archive source proves exact bounded bulk
+/// copies, using tarboot's streaming BLAKE3-256 member digest implementation.
+///
+/// This is the same authentication state machine and digest semantics as the
+/// unconstrained `authenticateBootSetWithBlake3`. The specialization only
+/// changes transport cost: each member is read in bounded chunks rather than
+/// through one source call per byte, and a failed bulk copy is digest failure
+/// evidence. Archive-structure parsing still uses the byte-source interface
+/// because TIRA directory fields are small scalar and path records.
+@unsafe public func authenticateBootSetWithBlake3<S: BootBulkByteSource>(
+  archive: S,
+  driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+  scratch: UnsafeMutableRawBufferPointer,
+  digestScratch: inout BootBlake3Scratch,
+  allowedKernelOptions: () -> UInt64,
+  flagBit: (UnsafeRawBufferPointer) -> UInt8?,
+  archiveSignature: (S) -> Bool
+) -> BootSetAuthentication {
+  authenticateBootSet(
+    archive: archive,
+    driverNames: driverNames,
+    scratch: scratch,
+    allowedKernelOptions: allowedKernelOptions,
+    flagBit: flagBit,
+    archiveSignature: archiveSignature,
+    memberDigest: { source, offset, size, expected in
+      bootMemberDigestMatchesBulk(
+        source, offset: offset, length: size, expected: expected,
+        scratch: &digestScratch)
+    })
+}

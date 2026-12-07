@@ -106,7 +106,9 @@ func surveyProcessors(
     return nil
   }
   if let refusal = survey.refusal { return .refused(refusal) }
-  return .admitted(intersection, bootHardwareID: survey.bootHardwareID)
+  var machineWide = intersection
+  machineWide.common = x64CanonicalCommonOptionalFeatures(machineWide.common)
+  return .admitted(machineWide, bootHardwareID: survey.bootHardwareID)
 }
 
 /// Physical memory as the processor reads it while every address tarboot

@@ -7,9 +7,10 @@
 /// The input layout is the boot snapshot's exact little-endian word order:
 /// 0 CurrentEL, 1 ID_AA64PFR0, 2 ID_AA64PFR1, 3 ID_AA64ISAR0,
 /// 4 ID_AA64ISAR1, 5 ID_AA64ISAR2, 6 ID_AA64MMFR0, 7 ID_AA64MMFR1,
-/// 8 ID_AA64MMFR2, 9 CNTFRQ, 10 MIDR and 11 MPIDR. Words 12–16 may extend it
-/// with PFR2, ZFR0, SMFR0, MMFR3 and MMFR4; absent extension words have the
-/// architectural zero reset meaning for the optional features decoded here.
+/// 8 ID_AA64MMFR2, 9 the 32-bit CNTFRQ zero-extended, 10 MIDR and 11 MPIDR.
+/// Words 12–16 may extend it with PFR2, ZFR0, SMFR0, MMFR3 and MMFR4; absent
+/// extension words have the architectural zero reset meaning for the optional
+/// features decoded here.
 /// The caller must have obtained the words on the CPU being admitted; this
 /// function establishes no SMP-wide uniformity by itself.
 public struct AArch64ProcessorAdmission: Equatable, Sendable {
@@ -41,7 +42,14 @@ public struct AArch64ProcessorAdmission: Equatable, Sendable {
 public func admitAArch64ProcessorEvidence(
   _ raw: UnsafeBufferPointer<UInt64>
 ) -> AArch64ProcessorAdmission? {
-  guard raw.count >= 12 else { return nil }
+  // CurrentEL has architectural meaning only in bits 3...2; every other bit
+  // is reserved zero. CNTFRQ is a 32-bit frequency register zero-extended in
+  // this snapshot. Reserved capture bits are malformed evidence, not a CPU
+  // that merely lacks a mandatory feature. A tail past MMFR4 is likewise not
+  // ignorable: this snapshot has no version word that could define it.
+  guard raw.count >= 12, raw.count <= 17, raw[0] & ~UInt64(0xc) == 0,
+    raw[9] <= UInt64(UInt32.max)
+  else { return nil }
 
   let panField = field(raw, 7, 20)
   let gicField = field(raw, 1, 24)
@@ -56,7 +64,7 @@ public func admitAArch64ProcessorEvidence(
   let pan2 = (2...3).contains(panField)
   let translationGranule16 = (1...2).contains(granule16Field)
   let gicv3 = gicField == 1 || gicField == 3
-  let genericTimer = raw[9] > 0 && raw[9] <= UInt32.max
+  let genericTimer = raw[9] > 0 && raw[9] <= UInt64(UInt32.max)
 
   let baseline =
     field(raw, 1, 16) == 1 && field(raw, 1, 20) == 1

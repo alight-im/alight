@@ -21,10 +21,14 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
   /// `x64.v4` publication target adds to `x64.v3` (decision BO-088); bit 1
   /// is the complete AMX closure of the `amx` modifier (decision BO-089);
   /// bit 2 is the complete AVX10.2 closure of `x64.avx10_2` and bit 3 the
-  /// complete APX feature closure (decision BO-099). LA57,
-  /// confidential-computing and other optional machine-control acceleration
-  /// require separate architecture-owned proof before use; they are never
-  /// inferred from target-admission evidence.
+  /// complete APX feature closure (decision BO-100). Bits 4, 5 and 6 are
+  /// the AVX10 128-bit, 256-bit and 512-bit vector-length evidence rows.
+  /// They are machine evidence rather than TVISA feature names: intersecting
+  /// them is what keeps a machine whose CPUs share no vector length from
+  /// retaining the closure bit. LA57, confidential-computing and other
+  /// optional machine-control acceleration require separate
+  /// architecture-owned proof before use; they are never inferred from
+  /// target-admission evidence.
   public let optionalFeatures: UInt64
 
   // Individual mandatory evidence, retained for diagnostics and for the
@@ -71,8 +75,12 @@ public func admitX64ProcessorEvidence(
   _ raw: UnsafeBufferPointer<UInt64>
 ) -> X64ProcessorAdmission? {
   guard raw.count == 44, raw[42] == 0, raw[43] == 0 else { return nil }
+  // Words 0...39 are zero-extended CPUID register results. Upper bits are
+  // malformed capture evidence, never implementation-defined feature space;
+  // words 40 and 41 are deliberately whole VMX capability MSR values.
+  for index in 0..<40 where raw[index] > UInt64(UInt32.max) { return nil }
 
-  let standardMaximum = raw[0] <= UInt64(UInt32.max) ? raw[0] : 0
+  let standardMaximum = raw[0]
   let extendedMaximum = raw[4] <= UInt64(UInt32.max) ? raw[4] : 0
   let haveLeaf7 = standardMaximum >= 7
   let haveLeafD = standardMaximum >= 0xd
@@ -141,21 +149,47 @@ public func admitX64ProcessorEvidence(
   // TVISA `x64.avx10_2` adds every AVX-512 subset of its closure beside
   // the two AVX10 version names. Leaf 7:0 EAX is the maximum supported
   // subleaf of leaf 7, so a row for subleaf 1 is evidence only when that
-  // maximum covers it. Leaf 0x24:0 EBX bits 7...0 report the AVX10 version;
-  // version 2 includes version 1. The instruction bits are leaf 7:0 EBX
+  // maximum covers it. Leaf 0x24:0 EBX bits 7...0 report the AVX10 version
+  // and bits 18...16 its implemented vector lengths; version 2 includes
+  // version 1. A presence bit without a nonzero version and at least one
+  // vector length is malformed evidence, never a partial grant. The
+  // instruction bits are leaf 7:0 EBX
   // bit 21 (IFMA), ECX bits 1, 6, 11, 12 and 14 (VBMI, VBMI2, VNNI,
   // BITALG and VPOPCNTDQ), EDX bit 23 (FP16), and leaf 7:1 EAX bit 5
   // (BF16), beside the x64.v4 closure and its wide-vector XSAVE state.
   let haveLeaf7Subleaf1 = haveLeaf7 && raw[12] >= 1
   let haveLeaf24 = standardMaximum >= 0x24
+
+  // When both AVX10 rows are architecturally visible, their independent
+  // encodings must agree. A hypervisor or capture path that reports a
+  // version without a vector length, vector lengths without a version, or
+  // either leaf-0x24 fact without the leaf-7 architecture bit has produced
+  // contradictory machine evidence. Refusing the CPU is fail-closed
+  // admission: it is never correct to launder that corruption into a
+  // narrower optional feature grant.
+  let avx10ArchitectureBit = haveLeaf7Subleaf1 && has(raw, 35, 1 << 19)
+  if haveLeaf7Subleaf1 && haveLeaf24 {
+    let avx10Version = raw[37] & 0xff
+    let avx10WidthEvidence = raw[37] & ((1 << 16) | (1 << 17) | (1 << 18))
+    let anyAVX10Evidence = avx10ArchitectureBit || avx10Version != 0 || avx10WidthEvidence != 0
+    guard !anyAVX10Evidence
+      || (avx10ArchitectureBit && avx10Version != 0 && avx10WidthEvidence != 0)
+    else { return nil }
+  }
+
   let avx512PublicationClosure = avx512Closure
     && has(raw, 13, 1 << 21)
     && has(raw, 14, (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14))
     && has(raw, 15, 1 << 23)
     && has(raw, 32, 1 << 5)
-  let avx10Closure = haveLeaf7Subleaf1 && haveLeaf24
+  let avx10Foundation = haveLeaf7Subleaf1 && haveLeaf24 && has(raw, 35, 1 << 19)
+  let avx10Vector128 = avx10Foundation && raw[37] & (1 << 16) != 0
+  let avx10Vector256 = avx10Foundation && raw[37] & (1 << 17) != 0
+  let avx10Vector512 = avx10Foundation && raw[37] & (1 << 18) != 0
+  let avx10Usable = avx10Foundation && raw[37] & 0xff != 0
+    && (avx10Vector128 || avx10Vector256 || avx10Vector512)
+  let avx10Closure = avx10Usable
     && avx512PublicationClosure
-    && has(raw, 35, 1 << 19)
     && raw[37] & 0xff >= 2
 
   // APX's feature bit is leaf 7:1 EDX bit 21. Its extended general-purpose
@@ -170,9 +204,13 @@ public func admitX64ProcessorEvidence(
   if amxClosure { optionalFeatures |= 1 << 1 }
   if avx10Closure { optionalFeatures |= 1 << 2 }
   if apxClosure { optionalFeatures |= 1 << 3 }
+  if avx10Vector128 { optionalFeatures |= 1 << 4 }
+  if avx10Vector256 { optionalFeatures |= 1 << 5 }
+  if avx10Vector512 { optionalFeatures |= 1 << 6 }
 
   let mandatory = namedBaseline && invariantCounter && deadlineTimer && x2APICAndTSC
     && supervisorMemoryProtections && virtualization
+
   return X64ProcessorAdmission(
     mandatory: mandatory, optionalFeatures: optionalFeatures,
     namedBaseline: namedBaseline, shadowStack: shadowStack,

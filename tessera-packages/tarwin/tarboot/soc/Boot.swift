@@ -244,6 +244,27 @@ public func payloadMain(
   var memoryBytes: UInt64 = 0
   for index in 0..<inventory.bankCount { memoryBytes += banks[index].length }
 
+  // Section 5.2's IOMMU fact is still the verified chain's declaration, but
+  // it is no longer blind text: the payload independently validates every
+  // explicit DMA/IOMMU binding in the immutable tree. A positive DMA device
+  // without a valid binding, or a binding the fixed scratch cannot even
+  // represent, contradicts `tarwin,iommu-covers-all` before platform facts
+  // are composed. Trees that declare no positive DMA master still need the
+  // chain declaration because device trees do not architecturally enumerate
+  // every DMA-capable device.
+  guard let iommuCapacity = countSoCDeviceTreeIOMMUObservationCapacity(tree),
+    let iommuNodes = arenaState.pointee.array(
+      SoCIOMMUObservationNode.self, iommuCapacity.nodes),
+    let iommuOrdering = arenaState.pointee.array(Int.self, iommuCapacity.nodes),
+    let iommuMapRows = arenaState.pointee.array(
+      SoCIOMMUMapRowObservation.self, max(iommuCapacity.mapRows, 1))
+  else { refuseMachine(console, "the device tree cannot supply IOMMU evidence") }
+  let iommuObservation = observeSoCDeviceTreeIOMMUBindings(
+    tree, nodes: iommuNodes, ordering: iommuOrdering, mapRows: iommuMapRows)
+  if chain.iommuCoversAll && soCIOMMUObservationContradictsCoverage(iommuObservation) {
+    refuseMachine(console, "the device tree contradicts IOMMU coverage")
+  }
+
   let root = PayloadRoot.open(tree, console, arenaState)
   var sample = InlineArray<32, UInt8>(repeating: 0)
   let entropySource = root.entropy32(into: &sample)
@@ -486,7 +507,7 @@ public func payloadMain(
     archiveSignature: { bytes in
       guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: signature),
         let buffers = workspace(sizes)
-      else { return false }
+      else { return nil }
       var scratch = BootBlake3Scratch()
       signer = verifyBootSetArchiveSignature(
         archive: PhysicalBytes(
@@ -494,7 +515,7 @@ public func payloadMain(
         envelope: signature, revocations: revocations, at: chain.trustedUTC,
         transcriptScratch: transcript, digestScratch: &scratch, workspace: buffers,
         trustStore: enrolled)
-      return signer != nil
+      return signer
     },
     measure: { bootSet, configuration in
       root.measure(
@@ -506,6 +527,20 @@ public func payloadMain(
     architectureBaselineSupported: true,
     trustedFeatures: UnsafeRawBufferPointer(rebasing: features[..<featureBytes]),
     processVScale: bootVectorScale(machine: payloadMachine),
+    nativeImageAdmission: { _, image, notes in
+      // Section 7.1 for every early native image: its own embedded proof.
+      // The archive signature proves membership, never certificate-chain
+      // enrollment, revocation or the hybrid signatures of the member.
+      guard let sizes = bootKernelAuthenticationBufferSizes(kernel: image, notes: notes),
+        let buffers = workspace(sizes),
+        let count = bootKernelSigningTranscriptBytes(kernel: image, notes: notes),
+        let message = arenaState.pointee.bytes(count)
+      else { return nil }
+      return authenticateBootNativeImage(
+        image: image, notes: notes, revocations: revocations, at: chain.trustedUTC,
+        transcriptScratch: message, digestScratch: &kernelDigestScratch,
+        workspace: buffers, trustStore: enrolled)
+    },
     kernelAdmission: { kernel, notes in
       // Decision BO-052: the kernel's own signature, by the boot set's signer.
       guard let signer,

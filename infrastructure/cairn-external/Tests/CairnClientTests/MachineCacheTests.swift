@@ -81,7 +81,9 @@ private struct TemporaryHome: ~Copyable {
 private func policy(limit: UInt64, newestKept: Int = 2, treeListingsKept: Int? = nil) -> CachePolicy {
   CachePolicy(
     blobLimit: limit, freeSpaceFloor: 0, newestSnapshotsKept: newestKept,
-    treeListingsKept: treeListingsKept ?? CachePolicy.defaultTreeListingsKept)
+    treeListingsKept: treeListingsKept ?? CachePolicy.defaultTreeListingsKept,
+    // The cap alone: the tests must not depend on this volume's free space.
+    budgetFraction: 0)
 }
 
 private func workspace(repo: String = "tessera", base: UInt64, merge: MergeState? = nil)

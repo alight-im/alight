@@ -43,6 +43,16 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   #expect(admission(nonzeroReserved) == nil)
   #expect(admission(words + [0]) == nil)
 
+  // CPUID rows are zero-extended register captures. Upper bits are malformed
+  // evidence even when they do not overlap a feature bit this decoder reads.
+  for index in 0..<40 {
+    var extendedCPUID = words
+    extendedCPUID[index] |= UInt64(1) << 32
+    #expect(admission(extendedCPUID) == nil)
+  }
+  // The VMX capability rows are genuine 64-bit MSRs and remain interpretable.
+  #expect(admission(words)?.virtualization == true)
+
   var missingVAES = words
   missingVAES[14] &= ~(1 << 9)
   #expect(admission(missingVAES)?.mandatory == false)
@@ -202,8 +212,12 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   words[24] |= 7 << 5
   words[32] |= 1 << 5
   words[35] |= 1 << 19
-  words[37] = 2
-  #expect((admission(words)?.optionalFeatures ?? 0) & 4 == 4)
+  words[37] = 2 | (1 << 16) | (1 << 17) | (1 << 18)
+  let admitted = admission(words)?.optionalFeatures ?? 0
+  #expect(admitted & 4 == 4)
+  #expect(admitted & (1 << 4) != 0)
+  #expect(admitted & (1 << 5) != 0)
+  #expect(admitted & (1 << 6) != 0)
 
   // Every publication-closure instruction subset, the AVX10 architecture
   // bit, version 2 and the wide-vector XSAVE state are needed.
@@ -219,8 +233,31 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   missing[35] &= ~(1 << 19)
   #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
   missing = words
-  missing[37] = 1
+  missing[37] = 1 | (1 << 16) | (1 << 17) | (1 << 18)
   #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  // A version without any implemented vector length, vector lengths without
+  // the architectural version, and leaf-0x24 facts without the leaf-7
+  // foundation bit are contradictory evidence. The CPU is refused rather
+  // than receiving a narrower publication closure.
+  missing = words
+  missing[37] = 2
+  #expect(admission(missing) == nil)
+  missing = words
+  missing[37] = 1 << 16
+  #expect(admission(missing) == nil)
+  missing = words
+  missing[37] = 0
+  #expect(admission(missing) == nil)
+  missing = words
+  missing[35] &= ~(1 << 19)
+  #expect(admission(missing) == nil)
+
+  // AVX10 version 1 is coherent evidence even though it is not enough for
+  // the AVX10.2 publication closure.
+  missing = words
+  missing[37] = 1 | (1 << 16)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & (1 << 4) != 0)
 
   // Rows outside the CPU-reported maximum leaf or subleaf are not evidence.
   missing = words
@@ -249,4 +286,27 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   missing = words
   missing[12] = 0
   #expect((admission(missing)?.optionalFeatures ?? 0) & 8 == 0)
+}
+
+
+@Test func x64AVX10PublicationSurvivesOnlyACommonVectorLength() {
+  let closure = X64BootOptionalFeatureBit.avx10Closure
+  let first = closure | X64BootOptionalFeatureBit.avx10Vector128
+    | X64BootOptionalFeatureBit.avx10Vector256
+  let second = closure | X64BootOptionalFeatureBit.avx10Vector256
+    | X64BootOptionalFeatureBit.avx10Vector512
+  #expect(x64CanonicalCommonOptionalFeatures(first & second) & closure == closure)
+
+  // Each CPU can publish AVX10.2 for itself, but one has only 128-bit
+  // vectors and the other only 512-bit vectors. Their pairwise bit
+  // intersection still contains the closure bit, so canonical machine-wide
+  // evidence must remove it when no vector length is common.
+  let disjointFirst = closure | X64BootOptionalFeatureBit.avx10Vector128
+  let disjointSecond = closure | X64BootOptionalFeatureBit.avx10Vector512
+  let disjoint = x64CanonicalCommonOptionalFeatures(disjointFirst & disjointSecond)
+  #expect(disjoint & closure == 0)
+
+  // The closure bit without vector rows is malformed evidence even before
+  // any target encoding is asked to trust it.
+  #expect(x64CanonicalCommonOptionalFeatures(closure) & closure == 0)
 }

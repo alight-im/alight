@@ -244,6 +244,7 @@ final class BaselineFeatureSetTests: XCTestCase {
     // Bit 2 itself denotes the complete publication closure; the redundant
     // x64.v4 bit is not a second prerequisite for encoding it.
     let avx10Bits = X64BootOptionalFeatureBit.avx10Closure
+      | X64BootOptionalFeatureBit.avx10Vector256
     let capacity = admittedCPUFeatureSetByteCount(
       machine: ElfMachine.x64, commonOptionalFeatures: avx10Bits)
     var bytes = [UInt8](repeating: 0xA5, count: capacity)
@@ -264,6 +265,24 @@ final class BaselineFeatureSetTests: XCTestCase {
         XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
       }
     }
+
+    // The architecture row alone is not machine-wide evidence: after a CPU
+    // intersection in which the vector lengths are disjoint, no common width
+    // remains and the trusted feature set must omit the whole publication
+    // closure even though the pairwise closure bit survived the bitwise AND.
+    let disjointWidths = (X64BootOptionalFeatureBit.avx10Closure
+      | X64BootOptionalFeatureBit.avx10Vector128)
+      & (X64BootOptionalFeatureBit.avx10Closure
+        | X64BootOptionalFeatureBit.avx10Vector512)
+    XCTAssertEqual(
+      admittedCPUFeatureSetByteCount(
+        machine: ElfMachine.x64, commonOptionalFeatures: disjointWidths), baselineCapacity)
+    var disjointBytes = [UInt8](repeating: 0, count: baselineCapacity)
+    XCTAssertEqual(disjointBytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: disjointWidths, into: $0)
+    }, baselineCapacity)
+    XCTAssertEqual(disjointBytes, baselineBytes)
 
     // APX is independent evidence; without it the same vector machine does
     // not gain the extended-general-purpose-register target feature.

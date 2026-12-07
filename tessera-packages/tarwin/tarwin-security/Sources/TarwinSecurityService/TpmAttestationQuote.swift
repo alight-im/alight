@@ -56,35 +56,6 @@ public func tarwinTpmQuoteParts(
     signature: (signatureLengthAt + 2)..<quote.count)
 }
 
-private func writeMeasurementCanonicalBytes(
-  _ measurement: Measurement256, into output: inout InlineArray<32, UInt8>
-) {
-  // Measurement256 is Tarwin's word form of a 32-byte measurement. Its byte
-  // spelling is the canonical transcript spelling: four little-endian u64s.
-  var position = 0
-  for word in [measurement.w0, measurement.w1, measurement.w2, measurement.w3] {
-    for byte in 0..<8 {
-      output[position] = UInt8(truncatingIfNeeded: word >> UInt64(byte * 8))
-      position += 1
-    }
-  }
-}
-
-private func tpmPcrDigest(
-  _ measurements: BootMeasurements, into output: UnsafeMutableRawBufferPointer
-) {
-  var state = SHA256()
-  var measurementBytes = InlineArray<32, UInt8>(repeating: 0)
-  for measurement in [
-    measurements.bootSet, measurements.bootConfiguration, measurements.earlyProcesses,
-    measurements.systemSnapshot, measurements.softRebootBootSet,
-  ] {
-    writeMeasurementCanonicalBytes(measurement, into: &measurementBytes)
-    withUnsafeBytes(of: &measurementBytes) { state.update($0) }
-  }
-  state.finalize(into: output)
-}
-
 private func subrange(
   _ bytes: UnsafeRawBufferPointer, _ range: Range<Int>
 ) -> UnsafeRawBufferPointer {
@@ -166,7 +137,7 @@ public func validTarwinTpmQuote(
   var pcrDigestStorage = InlineArray<32, UInt8>(repeating: 0)
   var pcrDigestValid = true
   withUnsafeMutableBytes(of: &pcrDigestStorage) { expected in
-    tpmPcrDigest(measurements, into: expected)
+    _ = writeTarwinTpmMeasuredBootPCRDigest(measurements, into: expected)
     pcrDigestValid = bytesEqual(
       quote, digest.lowerBound,
       UnsafeRawBufferPointer(start: expected.baseAddress, count: expected.count))

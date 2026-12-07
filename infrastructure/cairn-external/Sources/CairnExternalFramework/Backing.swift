@@ -1353,6 +1353,8 @@ public struct Backing: Sendable {
 
   /// The path of inode `ino` — `backing.rs`'s `path`.
   public func path(ofInode inode: UInt64) async throws -> String {
+    // Every operation through the mount names an inode: the workspace is in use.
+    workspace.noteUse()
     guard let path = await inodes.path(of: inode) else {
       throw FileSystemFailure(ENOENT, "no such inode \(inode)")
     }

@@ -101,6 +101,24 @@ private func iort(_ nodes: [[UInt8]]) -> Table {
   table("IORT", le(UInt64(nodes.count), 4) + le(48, 4) + le(0, 4) + nodes.flatMap { $0 })
 }
 
+@Test func ivrsCoverageBenchmark() {
+  // 1,024 segment groups, each satisfied by the final unit in table order.
+  // Coverage must remain a single table pass plus one bitmap probe per MCFG
+  // segment even when the segment inventory is large and adversarially
+  // ordered.
+  let segments = (0..<1024).map { UInt16($0) }
+  let units = segments.reversed().map { ivhd(type: 0x10, segment: $0, entries: [1, 0, 0, 0]) }
+  let large = ivrs(units)
+  let map = mcfg(segments)
+  let clock = ContinuousClock()
+  var covered = false
+  let elapsed = clock.measure {
+    for _ in 0..<100 { covered = ivrsCoversAllDevices(ivrs: large, mcfg: map) }
+  }
+  #expect(covered)
+  print("IVRS coverage, 1,024 segments x 1,024 units, 100 passes: \(elapsed)")
+}
+
 @Test func iortCoverageNeedsEveryDeviceBehindAnSMMU() {
   // Node offsets: ITS group at 48 (24 bytes), SMMUv3 at 72 (68 bytes), then devices at 140.
   let its = iortNode(type: 0, body: 8, maps: [])
@@ -155,6 +173,32 @@ private func rimtIOMMU(id: UInt16, function: (segment: UInt16, bdf: UInt16)? = n
   return node + le(0, 2) + le(40, 2)
 }
 
+/// Evaluate RIMT coverage with exactly the caller-pinned node-index scratch
+/// production admission uses. The table itself decides the scratch capacity;
+/// malformed tables simply fail closed.
+private func rimtCovers<R: ByteSource, M: ByteSource>(rimt: R, mcfg: M) -> Bool {
+  guard let count = rimtNodeIndexCapacity(rimt) else { return false }
+  var entries = [RIMTNodeIndexEntry](
+    repeating: RIMTNodeIndexEntry(offset: 0, type: 0, size: 0, functionSegment: 0, functionID: 0),
+    count: count)
+  return entries.withUnsafeMutableBufferPointer {
+    rimtCoversAllDevices(rimt: rimt, mcfg: mcfg, nodeIndexEntries: $0)
+  }
+}
+
+
+/// A byte source that counts validation reads without changing bytes.
+private final class CountingTable: ByteSource {
+  let table: Table
+  private(set) var reads = 0
+  init(_ table: Table) { self.table = table }
+  func byteCount() -> UInt64 { table.byteCount() }
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    reads += 1
+    return table.byteAt(offset)
+  }
+}
+
 private typealias RimtMap = (base: UInt32, count: UInt32, to: UInt32)
 
 private func rimtMaps(_ maps: [RimtMap]) -> [UInt8] {
@@ -190,48 +234,112 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
     rimtRoot(id: 1, segment: segment, maps: maps)
   }
   let whole = root([(0, 0x1_0000, 48)])
-  #expect(rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([0])))
-  #expect(rimtCoversAllDevices(
+  #expect(rimtCovers(rimt: rimt([unit, whole]), mcfg: mcfg([0])))
+  #expect(rimtCovers(
     rimt: rimt([unit, root([(0, 0x100, 48), (0x100, 0xff00, 48)]),
       rimtPlatform(id: 2, maps: [(0, 1, 48)])]),
     mcfg: mcfg([0])))
   // As with IORT, serialization order is not coverage. Reverse order and
   // overlaps describe the same requester set and must not become holes.
-  #expect(rimtCoversAllDevices(
+  #expect(rimtCovers(
     rimt: rimt([unit, root([(0x100, 0xff00, 48), (0, 0x100, 48)])]), mcfg: mcfg([0])))
-  #expect(rimtCoversAllDevices(
+  #expect(rimtCovers(
     rimt: rimt([unit, root([(0, 0x9000, 48), (0x8000, 0x8000, 48)])]), mcfg: mcfg([0])))
   // An IOMMU that is a PCIe function is the one requester ID its own
   // mappings may leave out, and only in its own segment.
   let onBus = rimtIOMMU(id: 0, function: (0, 0x0008))
   let around = root([(0, 8, 48), (9, 0xfff7, 48)])
-  #expect(rimtCoversAllDevices(rimt: rimt([onBus, around]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, around]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(
+  #expect(rimtCovers(rimt: rimt([onBus, around]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: rimt([unit, around]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(
     rimt: rimt([rimtIOMMU(id: 0, function: (1, 0x0008)), around]), mcfg: mcfg([0])))
   // A count is a count: one ID short at the top, a hole, a mapping to a node
   // that is not an IOMMU, a device with no mapping, no device at all and a
   // segment without a root complex node all leave a device untranslated.
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0xffff, 48)])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(
+  #expect(!rimtCovers(rimt: rimt([unit, root([(0, 0xffff, 48)])]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(
     rimt: rimt([unit, root([(0, 0x100, 48), (0x200, 0xfe00, 48)])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 88)])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 0)])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 50)])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(
+  #expect(!rimtCovers(rimt: rimt([unit, root([(0, 0x1_0000, 88)])]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: rimt([unit, root([(0, 0x1_0000, 0)])]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: rimt([unit, root([(0, 0x1_0000, 50)])]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(
     rimt: rimt([unit, whole, rimtPlatform(id: 2, maps: [])]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit]), mcfg: mcfg([0])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([0, 1])))
-  #expect(!rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([])))
+  #expect(!rimtCovers(rimt: rimt([unit]), mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: rimt([unit, whole]), mcfg: mcfg([0, 1])))
+  #expect(!rimtCovers(rimt: rimt([unit, whole]), mcfg: mcfg([])))
   var broken = rimt([unit, whole])
   broken.bytes[60] ^= 1
-  #expect(!rimtCoversAllDevices(rimt: broken, mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: broken, mcfg: mcfg([0])))
   // A node count that runs past the table is not a table.
   var long = rimt([unit, whole])
   long.bytes[36] = 3
   long.bytes[9] = 0
   long.bytes[9] = 0 &- long.bytes.reduce(0, &+)
-  #expect(!rimtCoversAllDevices(rimt: long, mcfg: mcfg([0])))
+  #expect(!rimtCovers(rimt: long, mcfg: mcfg([0])))
+}
+
+
+@Test func rimtTargetValidationUsesIndexedNodeBoundariesAndExactScratch() {
+  // Four IOMMUs make alternating target references. Every reference is to an
+  // exact node boundary, so coverage is independent of how often adjacent
+  // mappings switch targets.
+  let units = (0..<4).map { rimtIOMMU(id: UInt16($0)) }
+  var maps: [RimtMap] = []
+  for index in 0..<16 {
+    let base = UInt32(index) * 0x1000
+    let to = UInt32(48 + 40 * (index % 4))
+    maps.append((base: base, count: 0x1000, to: to))
+  }
+  let root = rimtRoot(id: 8, segment: 0, maps: maps)
+  let evidence = rimt(units + [root])
+  #expect(rimtCovers(rimt: evidence, mcfg: mcfg([0])))
+
+  // Target 50 lies inside the first IOMMU node rather than on any node
+  // boundary. Byte-level type probing must not turn it into an IOMMU.
+  let interior = rimt(units + [rimtRoot(id: 8, segment: 0, maps: [(0, 0x1_0000, 50)])])
+  #expect(!rimtCovers(rimt: interior, mcfg: mcfg([0])))
+
+  // Scratch is exact evidence memory: one entry short is refusal, not a
+  // silently partial index.
+  guard let capacity = rimtNodeIndexCapacity(evidence) else {
+    Issue.record("well-formed RIMT evidence has no index capacity")
+    return
+  }
+  var short = [RIMTNodeIndexEntry](
+    repeating: RIMTNodeIndexEntry(offset: 0, type: 0, size: 0, functionSegment: 0, functionID: 0),
+    count: capacity - 1)
+  let refused = short.withUnsafeMutableBufferPointer {
+    rimtCoversAllDevices(rimt: evidence, mcfg: mcfg([0]), nodeIndexEntries: $0)
+  }
+  #expect(!refused)
+}
+
+@Test func rimtValidationByteReadsScaleWithTableSize() {
+  func evidence(_ segments: Int) -> (rimt: Table, mcfg: Table) {
+    let units = (0..<segments).map { rimtIOMMU(id: UInt16($0)) }
+    var roots: [[UInt8]] = []
+    for segment in 0..<segments {
+      var maps: [RimtMap] = []
+      for index in 0..<16 {
+        let base = UInt32(index) * 0x1000
+        let to = UInt32(48 + 40 * segment)
+        maps.append((base: base, count: 0x1000, to: to))
+      }
+      roots.append(rimtRoot(id: UInt16(64 + segment), segment: UInt16(segment), maps: maps))
+    }
+    return (rimt(units + roots), mcfg((0..<segments).map { UInt16($0) }))
+  }
+  func reads(for segments: Int) -> Int {
+    let input = evidence(segments)
+    let rimt = CountingTable(input.rimt)
+    #expect(rimtCovers(rimt: rimt, mcfg: input.mcfg))
+    return rimt.reads
+  }
+  let small = reads(for: 16)
+  let large = reads(for: 32)
+  // Doubling the evidence may carry a small fixed-table overhead, but not the
+  // quadratic growth of rescanning the node array for each mapping target.
+  #expect(large * 2 < small * 5)
 }
 
 @Test func iortCoverageBenchmark() {
@@ -241,10 +349,14 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
   // table evaluates no per-segment remapping-unit search, so the pass should
   // stay linear in the evidence firmware publishes.
   let smmu = iortNode(type: 4, body: 52, maps: [])
-  let roots = (0..<64).map { _ in
-    iortNode(
-      type: 2, body: 20,
-      maps: (0..<16).map { (UInt32(15 - $0) * 0x1000, 0xfff, 48, false) })
+  var roots: [[UInt8]] = []
+  for _ in 0..<64 {
+    var maps: [(base: UInt32, count: UInt32, to: UInt32, single: Bool)] = []
+    for index in 0..<16 {
+      let base = UInt32(15 - index) * 0x1000
+      maps.append((base: base, count: 0xfff, to: 48, single: false))
+    }
+    roots.append(iortNode(type: 2, body: 20, maps: maps))
   }
   let large = iort([smmu] + roots)
   let clock = ContinuousClock()
@@ -260,20 +372,39 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
   // 64 segments, each with its own IOMMU and a root complex of 16 mappings.
   let segments = (0..<64).map { UInt16($0) }
   let units = segments.map { rimtIOMMU(id: $0) }
-  let roots = segments.map { segment in
-    rimtRoot(id: 64 + segment, segment: segment, maps: (0..<16).map {
-      (UInt32($0) * 0x1000, 0x1000, 48 + 40 * UInt32(segment))
-    })
+  var roots: [[UInt8]] = []
+  for segment in segments {
+    var maps: [RimtMap] = []
+    for index in 0..<16 {
+      let base = UInt32(index) * 0x1000
+      let to = 48 + 40 * UInt32(segment)
+      maps.append((base: base, count: 0x1000, to: to))
+    }
+    roots.append(rimtRoot(id: 64 + segment, segment: segment, maps: maps))
   }
   let large = rimt(units + roots)
   let map = mcfg(segments)
   let clock = ContinuousClock()
   var covered = false
   let elapsed = clock.measure {
-    for _ in 0..<100 { covered = rimtCoversAllDevices(rimt: large, mcfg: map) }
+    for _ in 0..<100 { covered = rimtCovers(rimt: large, mcfg: map) }
   }
   #expect(covered)
   print("RIMT coverage, 64 segments x 16 mappings, 100 passes: \(elapsed)")
+}
+
+/// Exercise firmware-table integration with the exact scratch contract a
+/// boot loader provides through its arena.
+private func integratedFirmwareIOMMUCoverage(
+  _ locations: FirmwareTableLocations, in map: UnsafeBufferPointer<FirmwareRegion>
+) -> Bool {
+  let count = max(1, firmwareRIMTNodeIndexCapacity(locations, in: map) ?? 0)
+  var entries = [RIMTNodeIndexEntry](
+    repeating: RIMTNodeIndexEntry(offset: 0, type: 0, size: 0, functionSegment: 0, functionID: 0),
+    count: count)
+  return entries.withUnsafeMutableBufferPointer {
+    firmwareIOMMUCoversAllDevices(locations, in: map, rimtNodeIndex: $0)
+  }
 }
 
 /// RSDP and XSDT in front of `tables`, all in one buffer firmware would
@@ -325,7 +456,7 @@ private func withFirmwareTables(
   let other = table("TEST", [1, 2, 3, 4])
   func covered(_ tables: [Table]) -> Bool {
     var verdict = false
-    withFirmwareTables(tables) { verdict = firmwareIOMMUCoversAllDevices($0, in: $1) }
+    withFirmwareTables(tables) { verdict = integratedFirmwareIOMMUCoverage($0, in: $1) }
     return verdict
   }
   #expect(covered([other, arm]))
@@ -346,14 +477,16 @@ private func withFirmwareTables(
     // Tables outside every region firmware reported are not read.
     let nothing: [FirmwareRegion] = []
     nothing.withUnsafeBufferPointer {
-      #expect(!firmwareIOMMUCoversAllDevices(locations, in: $0))
+      #expect(!integratedFirmwareIOMMUCoverage(locations, in: $0))
     }
   }
 }
 
 @Test func firmwareIOMMUCoverageBenchmark() {
-  // A large server: 64 segments, 64 remapping units, the match found last.
-  let segments = (0..<64).map { UInt16($0) }
+  // A large server: 1,024 segments, 1,024 remapping units, the matches
+  // ordered opposite the MCFG segment inventory. The fixed segment bitmap
+  // keeps this one table pass rather than a quadratic nested scan.
+  let segments = (0..<1024).map { UInt16($0) }
   let units = segments.reversed().map { drhd(all: true, segment: $0) }
   let large = dmar(units)
   let map = mcfg(segments)
@@ -363,5 +496,5 @@ private func withFirmwareTables(
     for _ in 0..<100 { covered = dmarCoversAllDevices(dmar: large, mcfg: map) }
   }
   #expect(covered)
-  print("DMAR coverage, 64 segments x 64 units, 100 passes: \(elapsed)")
+  print("DMAR coverage, 1,024 segments x 1,024 units, 100 passes: \(elapsed)")
 }

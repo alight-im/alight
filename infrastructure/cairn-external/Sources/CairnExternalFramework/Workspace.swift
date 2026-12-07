@@ -131,13 +131,19 @@ public struct WorkspaceState: Codable, Sendable {
   /// in the blob store, and no trim removes them. A hint, never needed to
   /// read a file.
   public var pinned: Set<String>
+  /// When `cairn workspaces prune` (or the daemon) removed the workspace's
+  /// folder, in seconds since 1970: it had nothing unpushed and was idle.
+  /// The record stays so `cairn mount` brings it back at once; a pruned
+  /// workspace is not connected.
+  public var pruned: UInt64?
 
   public init(
     id: String, repo: String, root: String, requestedRoot: String? = nil,
     prefix: String = "", base: UInt64, changeset: UInt64? = nil, task: UInt64? = nil,
     populated: Set<String> = [], fetched: Set<String> = [], files: String? = nil,
     keepDownloaded: Bool = false, full: Bool = false, merge: MergeState? = nil,
-    drift: Drift? = nil, projection: WorkspaceProjection = .folder, pinned: Set<String> = []
+    drift: Drift? = nil, projection: WorkspaceProjection = .folder, pinned: Set<String> = [],
+    pruned: UInt64? = nil
   ) {
     self.id = id
     self.repo = repo
@@ -156,11 +162,12 @@ public struct WorkspaceState: Codable, Sendable {
     self.drift = drift
     self.projection = projection
     self.pinned = pinned
+    self.pruned = pruned
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, repo, root, prefix, base, changeset, task, populated, fetched, files, merge, full, drift
-    case projection, pinned
+    case projection, pinned, pruned
     case requestedRoot = "requested_root"
     case keepDownloaded = "keep_downloaded"
   }
@@ -186,6 +193,7 @@ public struct WorkspaceState: Codable, Sendable {
     projection =
       try container.decodeIfPresent(WorkspaceProjection.self, forKey: .projection) ?? .folder
     pinned = Set(try container.decodeIfPresent([String].self, forKey: .pinned) ?? [])
+    pruned = try container.decodeIfPresent(UInt64.self, forKey: .pruned)
   }
 
   public func encode(to encoder: any Encoder) throws {
@@ -207,6 +215,7 @@ public struct WorkspaceState: Codable, Sendable {
     try container.encodeIfPresent(drift, forKey: .drift)
     try container.encode(projection, forKey: .projection)
     try container.encode(pinned.sorted(), forKey: .pinned)
+    try container.encodeIfPresent(pruned, forKey: .pruned)
   }
 
   /// `root` as a URL.
@@ -729,21 +738,35 @@ public actor Workspace {
     self.store = store
     self.workspaceId = state.id
     self.workspaceState = state
-    // In memory, hash rows key files relative to the workspace backing root.
-    // The persisted format remains absolute for compatibility, but retaining
-    // one long machine-specific prefix per file needlessly costs megabytes on
-    // large trees. The row's own path is empty here because the dictionary key
-    // is already that relative path; duplicating every path in the value
-    // roughly doubled the cache's path-string footprint across fleet lanes.
-    let hashRoot = state.filesRootURL.path(percentEncoded: false)
-    var relativeHashes: [String: CachedFileHash] = [:]
-    for row in store.loadFileHashes(id: state.id).values {
-      guard let relative = relativeWorkspacePath(row.path, root: hashRoot) else { continue }
-      var row = row
-      row.path = ""
-      relativeHashes[relative] = row
+    // Hash rows key files relative to the workspace backing root, in memory
+    // and on disk: one long machine-specific prefix per file cost megabytes
+    // per mount on large trees. A row's own path is empty in memory, since
+    // the key already is that path.
+    self.fileHashes = store.loadFileHashes(
+      id: state.id, root: state.filesRootURL.path(percentEncoded: false))
+  }
+
+  /// Whether the workspace's base has anything at `path` (relative to the
+  /// workspace root): asked just before generated output there is removed,
+  /// so a folder main has since gained is never taken for output. A question
+  /// that cannot be answered answers yes.
+  public func baseHas(_ path: String) async -> Bool {
+    var parts = path.split(separator: "/").map(String.init)
+    guard let name = parts.popLast() else { return true }
+    do {
+      let entries = try await view.list(
+        api: api, at: workspaceState.base, directory: parts.joined(separator: "/"))
+      return entries.contains { $0.name == name }
+    } catch {
+      return true
     }
-    self.fileHashes = relativeHashes
+  }
+
+  /// Records that the workspace was used now (`WorkspaceActivity`): at most
+  /// one stamp write a minute, so a file system can call it on every
+  /// operation.
+  public nonisolated func noteUse() {
+    WorkspaceActivity(store: store).noteUse(id: workspaceId)
   }
 
   /// Metadata of the current Kten state record, when it exists.
@@ -1565,6 +1588,8 @@ public actor Workspace {
     /// Dataless files whose blob xattrs were read. These rows let the next
     /// scan answer from its metadata cache without probing the xattr again.
     var placeholderRows: [CachedFileHash] = []
+    /// Generated output and ignored files met on the way (`LocalOutputs`).
+    var outputs = OutputsFound()
   }
 
   /// Every file under `directory` in an already materialized snapshot. This
@@ -1600,6 +1625,7 @@ public actor Workspace {
     var directories: [AddedDirectory] = []
     var changes: [String: Change] = [:]
     var pending: [PendingFileHash] = []
+    var outputs = OutputsFound()
   }
 
   /// Inspect the immediate children of one new directory. Subdirectories
@@ -1625,8 +1651,11 @@ public actor Workspace {
       let childFullPath = joinFileSystemPath(inputFullPath, name)
       guard let meta = try FileStat.lookup(path: childFullPath) else { continue }
       let child = input.full.appendingPathComponent(name, isDirectory: meta.isDirectory)
-      if junk(name) || (meta.isDirectory && buildOutput(name, at: child))
-        || skip.isIgnored(childPath, isDirectory: meta.isDirectory)
+      if junk(name) { continue }
+      if scanned.outputs.note(
+        childPath, isDirectory: meta.isDirectory,
+        isBuildOutput: meta.isDirectory && buildOutput(name, at: child),
+        isIgnored: skip.isIgnored(childPath, isDirectory: meta.isDirectory))
       {
         continue
       }
@@ -1663,9 +1692,10 @@ public actor Workspace {
     _ full: URL, at path: String, skip: Gitignore, only: Pathspecs,
     hashCache: [String: CachedFileHash], filesRootPath: String
   ) async throws -> (changes: [String: Change], pending: [PendingFileHash]) {
-    try await scanAddedRoots(
+    let scanned = try await scanAddedRoots(
       [AddedDirectory(full: full, path: path)], skip: skip, only: only, hashCache: hashCache,
       filesRootPath: filesRootPath)
+    return (scanned.changes, scanned.pending)
   }
 
   /// Inspect every added root with one bounded work-sharing group. New
@@ -1675,12 +1705,13 @@ public actor Workspace {
   private nonisolated static func scanAddedRoots(
     _ roots: [AddedDirectory], skip: Gitignore, only: Pathspecs,
     hashCache: [String: CachedFileHash], filesRootPath: String
-  ) async throws -> (changes: [String: Change], pending: [PendingFileHash]) {
-    if roots.isEmpty { return ([:], []) }
+  ) async throws -> (changes: [String: Change], pending: [PendingFileHash], outputs: OutputsFound) {
+    if roots.isEmpty { return ([:], [], OutputsFound()) }
     let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
     return try await withThrowingTaskGroup(of: ScannedAddedDirectory.self) { group in
       var changes: [String: Change] = [:]
       var pending: [PendingFileHash] = []
+      var outputs = OutputsFound()
       var directories = roots
       var next = 0
       var running = 0
@@ -1699,9 +1730,10 @@ public actor Workspace {
         running -= 1
         changes.merge(scanned.changes) { _, new in new }
         pending.append(contentsOf: scanned.pending)
+        outputs.merge(scanned.outputs)
         directories.append(contentsOf: scanned.directories)
       }
-      return (changes, pending)
+      return (changes, pending, outputs)
     }
   }
 
@@ -1800,12 +1832,15 @@ public actor Workspace {
         continue
       }
       let child = fullDirectory.appendingPathComponent(name, isDirectory: meta.isDirectory)
-      if base == nil
-        && (junk(name)
-          || (meta.isDirectory && buildOutput(name, at: child))
-          || skip.isIgnored(path, isDirectory: meta.isDirectory))
-      {
-        continue
+      if base == nil {
+        if junk(name) { continue }
+        if scanned.outputs.note(
+          path, isDirectory: meta.isDirectory,
+          isBuildOutput: meta.isDirectory && buildOutput(name, at: child),
+          isIgnored: skip.isIgnored(path, isDirectory: meta.isDirectory))
+        {
+          continue
+        }
       }
       if meta.isDirectory {
         if let base {
@@ -2051,6 +2086,7 @@ public actor Workspace {
       var placeholderRows: [CachedFileHash] = []
       var addedRoots: [AddedDirectory] = []
       var phantoms: [String] = []
+      var outputs = OutputsFound()
       // The folders to scan: the ones filled so far, and any real folder
       // found under them that main has but that was never filled, such as
       // one exact materialization made. Real folders are discovered again
@@ -2089,6 +2125,7 @@ public actor Workspace {
           ignored.append(contentsOf: scanned.ignored)
           pending.append(contentsOf: scanned.pending)
           placeholderRows.append(contentsOf: scanned.placeholderRows)
+          outputs.merge(scanned.outputs)
           addedRoots.append(contentsOf: scanned.addedRoots)
           for path in scanned.realDirectories where !queued.contains(path) {
             dirs.append(path)
@@ -2099,17 +2136,25 @@ public actor Workspace {
       }
       return (
         out: out, ignored: ignored, pending: pending, found: found,
-        placeholderRows: placeholderRows, addedRoots: addedRoots, phantoms: phantoms)
+        placeholderRows: placeholderRows, addedRoots: addedRoots, phantoms: phantoms,
+        outputs: outputs)
     }
 
     var out = scan.out
     var pending = scan.pending
+    var outputs = scan.outputs
     if !scan.addedRoots.isEmpty {
       let added = try await Self.scanAddedRoots(
         scan.addedRoots, skip: skip, only: pathspecs, hashCache: hashCache,
         filesRootPath: filesRoot.path(percentEncoded: false))
       out.merge(added.changes) { _, new in new }
       pending.append(contentsOf: added.pending)
+      outputs.merge(added.outputs)
+    }
+    // A whole-workspace scan saw every output folder: it is the record the
+    // daemon frees space from without walking the tree.
+    if only.isEmpty {
+      WorkspaceActivity(store: store).record(outputs.recorded, id: workspaceId)
     }
 
     for row in scan.placeholderRows {
@@ -2312,8 +2357,9 @@ public actor Workspace {
     fileHashesChanged = false
     fileHashesLastSaveAttempt = now
     do {
-      let root = workspaceState.filesRootURL.path(percentEncoded: false)
-      try store.saveRelativeFileHashes(id: workspaceState.id, root: root, fileHashes)
+      try store.saveFileHashes(
+        id: workspaceState.id, root: workspaceState.filesRootURL.path(percentEncoded: false),
+        relative: fileHashes)
     } catch {
       noteFailure("save file hashes of \(workspaceState.id)", error)
     }

@@ -73,7 +73,7 @@ public enum KernelBootPreparation {
   case kernelInstallationRefused(MeasuredKernelInstallationRefusal)
 }
 
-private struct ContiguousBootArchive: ByteSource {
+private struct ContiguousBootArchive: BootBulkByteSource {
   let bytes: UnsafeRawBufferPointer
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
@@ -81,6 +81,23 @@ private struct ContiguousBootArchive: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 {
     precondition(offset < UInt64(bytes.count))
     return bytes.load(fromByteOffset: Int(offset), as: UInt8.self)
+  }
+
+  /// Copy exactly the requested contiguous archive extent. The immutable
+  /// archive is already pinned memory, so a bounds-checked copy is the bulk
+  /// transport proof; failure writes no digest input rather than padding a
+  /// partial extent.
+  func copyBytes(at offset: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset <= UInt64(bytes.count),
+      UInt64(output.count) <= UInt64(bytes.count) - offset,
+      output.count == 0 || output.baseAddress != nil,
+      bytes.count == 0 || bytes.baseAddress != nil
+    else { return false }
+    if output.count != 0 {
+      output.baseAddress?.copyMemory(
+        from: bytes.baseAddress!.advanced(by: Int(offset)), byteCount: output.count)
+    }
+    return true
   }
 }
 
@@ -97,7 +114,9 @@ private struct ContiguousBootArchive: ByteSource {
 ///    monotonic security floor;
 /// 4. require every early process, library and boot-device driver to be an
 ///    unfinalized native image for the admitted CPU target in its role's
-///    profile and kind;
+///    profile and kind, admit its train before CPU evidence, authenticate its
+///    embedded proof through `nativeImageAdmission` and apply the early-boot
+///    signer matrix;
 /// 5. discharge the previous confirmed boot's anti-rollback advancement,
 ///    when the authenticated path has one;
 /// 6. measure the pinned archive then the canonical configuration;
@@ -120,8 +139,16 @@ private struct ContiguousBootArchive: ByteSource {
 /// measurement side effect. The archive must be pinned
 /// immutable memory for the whole call and remain unchanged until installation
 /// completes. `archiveSignature` is the platform key-chain boundary and
-/// receives exactly those pinned bytes, not a copied
-/// archive. `measure` is the PCR/DICE boundary and is called at most once.
+/// receives exactly those pinned bytes, not a copied archive; it returns the
+/// archive's enrolled signer class or nil. That class decides whether this is
+/// a standard installation before early-image signer policy is applied.
+/// `nativeImageAdmission` receives the deterministic member role, exact
+/// immutable member bytes and inspected notes of each early image; it must
+/// validate the embedded section 7.1 proof, certificate chain and revocation
+/// for those bytes and return their enrolled signer class. The composition
+/// itself then applies the section 25.3 early-boot signer matrix from the
+/// authenticated profile, installation kind and `developerMode`. `measure` is
+/// the PCR/DICE boundary and is called at most once.
 /// `reserveKernel` receives only proof-carrying measured geometry; it must
 /// not allocate a candidate before measurement or substitute geometry. Its
 /// returned memory count must equal `geometry.bytes` exactly. Returning nil
@@ -147,13 +174,15 @@ private struct ContiguousBootArchive: ByteSource {
   digestScratch: inout BootBlake3Scratch,
   allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
-  archiveSignature: (UnsafeRawBufferPointer) -> Bool,
+  archiveSignature: (UnsafeRawBufferPointer) -> BootSignerClass?,
   measure: (_ bootSet: UnsafeRawBufferPointer, _ configuration: UnsafeRawBufferPointer) -> Bool,
   machine: UInt16,
   currentTrain: LoaderTrainVersion,
   architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer,
   processVScale: UInt8?,
+  developerMode: Bool,
+  nativeImageAdmission: (BootSetMemberRole, UnsafeRawBufferPointer, ImageNotes) -> BootSignerClass?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
   afterAdmission: (ProtectedBootSetAdmission) -> Bool,
   beforeKernelInstallation: (
@@ -165,6 +194,7 @@ private struct ContiguousBootArchive: ByteSource {
     return .authenticationRefused(.invalidArchive)
   }
   let source = ContiguousBootArchive(bytes: archive)
+  var archiveSigner: BootSignerClass?
   let admission = admitSelectedBootSet(
     selection: selection,
     archive: source,
@@ -173,9 +203,12 @@ private struct ContiguousBootArchive: ByteSource {
     scratch: scratch,
     allowedKernelOptions: allowedKernelOptions,
     flagBit: flagBit,
-    archiveSignature: { _ in archiveSignature(archive) },
+    archiveSignature: { _ in
+      archiveSigner = archiveSignature(archive)
+      return archiveSigner != nil
+    },
     memberDigest: { source, offset, size, expected in
-      bootMemberDigestMatches(
+      bootMemberDigestMatchesBulk(
         source, offset: offset, length: size, expected: expected,
         scratch: &digestScratch)
     })
@@ -203,8 +236,11 @@ private struct ContiguousBootArchive: ByteSource {
     return .selectionUnavailable
   }
   switch admitBootSetNativeImages(
-    admittedSet, in: archive, machine: machine,
-    trustedFeatures: trustedFeatures, processVScale: processVScale)
+    admittedSet, in: archive, machine: machine, currentTrain: currentTrain,
+    trustedFeatures: trustedFeatures, processVScale: processVScale,
+    standardInstallation: bootIsStandardInstallation(signer: archiveSigner),
+    developerMode: developerMode,
+    nativeImageAdmission: nativeImageAdmission)
   {
   case .admitted:
     break

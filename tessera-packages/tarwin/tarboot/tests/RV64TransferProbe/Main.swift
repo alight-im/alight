@@ -101,13 +101,17 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
     let regionCount = firmware.memoryMapSnapshot(map: map, into: &regions), regionCount > 0
   else { return refuse("no ACPI tables or memory map") }
   let snapshot = UnsafeBufferPointer(rebasing: regions[..<regionCount])
+  guard let rimtNodeIndex = arena.array(
+    RIMTNodeIndexEntry.self,
+    max(1, firmwareRIMTNodeIndexCapacity(tables, in: snapshot) ?? 0))
+  else { return refuse("no IOMMU index memory") }
   guard
     let processorCount = firmwareProcessors(
       tables, family: .rv64, in: snapshot, into: inventoryScratch), processorCount > 0
   else { return refuse("no hart inventory") }
   let inventory = UnsafeBufferPointer(rebasing: inventoryScratch[..<processorCount])
   line("RV64-PROBE harts=", UInt64(processorCount))
-  line("RV64-PROBE iommu-covers-all=", firmwareIOMMUCoversAllDevices(tables, in: snapshot) ? 1 : 0)
+  line("RV64-PROBE iommu-covers-all=", firmwareIOMMUCoversAllDevices(tables, in: snapshot, rimtNodeIndex: rimtNodeIndex) ? 1 : 0)
   line("RV64-PROBE started-satp=", entryEvidence(bootHardwareID: 0, tbib: 0).satp)
 
   // Every hart's evidence, and what section 5.1 makes of it.
