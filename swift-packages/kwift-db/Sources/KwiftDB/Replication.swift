@@ -125,6 +125,13 @@ public enum ReplicationMessage: Sendable {
   /// candidate stands only once a majority would elect it, so a member cut
   /// off or starved of time cannot inflate the group's term and depose a
   /// working leader.
+  ///
+  /// Rolling upgrades: this message, ``preVoted(term:granted:)`` and the
+  /// transfer flag of ``vote(term:candidate:lastIndex:lastTerm:transfer:)``
+  /// (request #26091) came before receivers skipped unknown message types
+  /// (``decodeFrame(_:)``). A node from before both fails the connection on
+  /// them, so upgrade a group to #26091 all at once, or followers first and
+  /// the leader last.
   case preVote(term: Number, candidate: String, lastIndex: Number, lastTerm: Number)
   /// Answers a pre-vote: `term` is the asked term when granted, else the
   /// member's own.
@@ -187,11 +194,41 @@ public enum ReplicationMessage: Sendable {
     return try ValueCodec.encode(.document(Document(fields: fields)))
   }
 
+  /// A received frame: a message this node knows, or one a newer node sent.
+  public enum Decoded: Sendable {
+    /// A message of a type this node knows, with its fields validated.
+    case known(ReplicationMessage)
+    /// A typed message this node does not know, from a newer member. Raft
+    /// tolerates lost messages, so a receiver drops it as one: adding a
+    /// message type is then safe in a rolling upgrade.
+    case unknown(type: String)
+  }
+
   /// Decodes a complete replication message and validates its field order.
+  ///
+  /// - Throws: When the frame is not a typed document, when its type is
+  ///   unknown, or when a known type's fields are malformed. Receivers use
+  ///   ``decodeFrame(_:)``, which reports an unknown type instead.
   public static func decodeValue(_ data: Data) throws -> ReplicationMessage {
+    switch try decodeFrame(data) {
+    case .known(let message): return message
+    case .unknown(let type): throw KwiftDBError.invalidEncoding("unknown replication message type \(type)")
+    }
+  }
+
+  /// Decodes a received frame, reporting a well-formed message of an unknown
+  /// type as ``Decoded/unknown(type:)`` rather than failing.
+  ///
+  /// - Throws: When the frame is not a typed document, or a known type's
+  ///   fields are malformed: damage, not a newer peer.
+  public static func decodeFrame(_ data: Data) throws -> Decoded {
     guard case .document(let document) = try ValueCodec.decode(data), case .text(let type)? = document["type"] else {
       throw KwiftDBError.invalidEncoding("replication message is not a typed document")
     }
+    return try decodeKnown(type, document).map(Decoded.known) ?? .unknown(type: type)
+  }
+
+  private static func decodeKnown(_ type: String, _ document: Document) throws -> ReplicationMessage? {
     switch type {
     case "vote", "transferVote":
       try fields(document, ["type", "term", "candidate", "lastIndex", "lastTerm"])
@@ -253,7 +290,7 @@ public enum ReplicationMessage: Sendable {
       if case .number(let index)? = document["index"], document.fields[1].name == "index" { return .forwarded(index: index, failure: nil) }
       if case .text(let reason)? = document["failure"], document.fields[1].name == "failure" { return .forwarded(index: nil, failure: reason) }
       throw KwiftDBError.invalidEncoding("forwarded reply needs an index or failure")
-    default: throw KwiftDBError.invalidEncoding("unknown replication message type \(type)")
+    default: return nil
     }
   }
 

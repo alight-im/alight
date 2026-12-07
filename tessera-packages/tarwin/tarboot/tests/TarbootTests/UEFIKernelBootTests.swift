@@ -156,22 +156,35 @@ import Testing
         .kernelReservationUnavailable, deviceTreeOverlayRefused: false))
   }
 
-  @Test func rejectedUEFIBootSetPairAlwaysAttemptsBothOwnedReleases() {
-    for (archiveBase, signatureBase, firstRefused, expected) in [
-      (UInt64(0x20_0000), UInt64(0x40_0000), false, true),
-      (UInt64(0x60_0000), UInt64(0x80_0000), true, false),
-    ] {
-      bootPairReleaseCalls = []
-      bootPairReleaseRefusedBase = firstRefused ? signatureBase : 0
-      let released = withBootPairFirmware { firmware in
-        releaseUEFIBootSetPair(
-          firmware: firmware,
-          pair: bootPairForReleaseTest(archiveBase: archiveBase, signatureBase: signatureBase))
-      }
-      #expect(released == expected)
-      #expect(bootPairReleaseCalls.count == 2)
-      #expect(bootPairReleaseCalls.contains { $0.base == archiveBase && $0.count == 2 })
-      #expect(bootPairReleaseCalls.contains { $0.base == signatureBase && $0.count == 1 })
+  @Test func rejectedUEFIBootSetPairReturnsBothOwnedReservations() {
+    let archiveBase = UInt64(0x20_0000)
+    let signatureBase = UInt64(0x40_0000)
+    bootPairReleaseCalls = []
+    bootPairReleaseRefusedBase = 0
+    let released = withBootPairFirmware { firmware in
+      releaseUEFIBootSetPair(
+        firmware: firmware,
+        pair: bootPairForReleaseTest(archiveBase: archiveBase, signatureBase: signatureBase))
     }
+    #expect(released == true)
+    #expect(bootPairReleaseCalls.count == 2)
+    #expect(bootPairReleaseCalls.contains { $0.base == archiveBase && $0.count == 2 })
+    #expect(bootPairReleaseCalls.contains { $0.base == signatureBase && $0.count == 1 })
+  }
+
+  @Test func rejectedUEFIBootSetPairAttemptsTheSecondReleaseWhenTheFirstFails() {
+    let archiveBase = UInt64(0x60_0000)
+    let signatureBase = UInt64(0x80_0000)
+    bootPairReleaseCalls = []
+    bootPairReleaseRefusedBase = signatureBase
+    let released = withBootPairFirmware { firmware in
+      releaseUEFIBootSetPair(
+        firmware: firmware,
+        pair: bootPairForReleaseTest(archiveBase: archiveBase, signatureBase: signatureBase))
+    }
+    #expect(released == false)
+    #expect(bootPairReleaseCalls.count == 2)
+    #expect(bootPairReleaseCalls.contains { $0.base == archiveBase && $0.count == 2 })
+    #expect(bootPairReleaseCalls.contains { $0.base == signatureBase && $0.count == 1 })
   }
 #endif

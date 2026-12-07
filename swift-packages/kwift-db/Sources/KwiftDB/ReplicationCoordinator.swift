@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 
 /// A change to the database of record that a replication member applied.
 public enum ReplicatedChange: Sendable {
@@ -71,6 +72,9 @@ public actor ReplicationCoordinator {
   /// Requests followers forwarded to this member, in arrival order. One
   /// consumer, which answers each with `respond`.
   public nonisolated let forwardRequests: AsyncStream<ForwardedRequest>
+  /// Message types from newer members already logged as dropped.
+  private var unknownTypes: Set<String> = []
+  private static let logger = Logger(label: "kwiftdb.replication")
 
   /// The live members (spec section 9.5) each time the list changes.
   public nonisolated let liveMemberChanges: AsyncStream<[Member]>
@@ -142,6 +146,24 @@ public actor ReplicationCoordinator {
     for message in await node.heartbeat() { outgoingSink.yield(message) }
     _ = try await nodeGate.runIfFree { try await self.step { try await $0.tick() } }
     try await refreshLive()
+  }
+
+  /// Takes one received frame from another member: decodes it and hands it
+  /// to ``receive(from:message:)``. A message of a type this node does not
+  /// know (sent by a newer member) is dropped, as Raft tolerates lost
+  /// messages, and logged once per type.
+  ///
+  /// - Throws: When the frame is malformed, the sender is not a member, or
+  ///   the state machine fails.
+  public func receive(from sender: String, frame: Data) async throws {
+    switch try ReplicationMessage.decodeFrame(frame) {
+    case .known(let message):
+      try await receive(from: sender, message: message)
+    case .unknown(let type):
+      if unknownTypes.insert(type).inserted {
+        Self.logger.warning("dropping replication messages of unknown type \(type) from \(sender): a newer member sends them")
+      }
+    }
   }
 
   /// Takes one message from another member.

@@ -319,7 +319,7 @@ public actor ReplicationNode {
         try await beginElection(at: date, transfer: true)
       }
     case .forward(let payload, let notes):
-      try await handleForward(from: sender, payload: payload, notes: notes)
+      try await handleForward(from: sender, payload: payload, notes: notes, at: date)
     case .forwarded(let index, let failure):
       events.append(.forwarded(index: index, failure: failure))
     }
@@ -327,17 +327,21 @@ public actor ReplicationNode {
   }
 
   /// Appends a batch locally as leader or forwards it to the known leader.
-  public func submit(_ batch: WriteBatch, notes: [Value] = []) async throws -> ReplicationSubmission {
+  ///
+  /// - Parameter date: Now, on the clock ``tick(at:)`` and
+  ///   ``receive(from:message:at:)`` are given: the appends sent count as
+  ///   the leader's heartbeat.
+  public func submit(_ batch: WriteBatch, notes: [Value] = [], at date: Date = Date()) async throws -> ReplicationSubmission {
     try ensureStarted()
     guard !batch.isEmpty || !notes.isEmpty else { return .unavailable }
     if role == .leader {
-      guard transferTarget(at: Date()) == nil else { return .unavailable }
+      guard transferTarget(at: date) == nil else { return .unavailable }
       let index = try await appendLocal(batch, notes: notes)
       if members.count == 1 {
         commitIndex = index
         try await applyCommittedEntries()
       } else {
-        for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
+        for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
       }
       return .appended(index)
     }
@@ -347,10 +351,13 @@ public actor ReplicationNode {
   }
 
   /// Appends one addition or removal to the group membership through the log.
-  public func changeMembers(_ newMembers: [Member]) async throws -> Number {
+  ///
+  /// - Parameter date: Now, on the clock ``tick(at:)`` is given (see
+  ///   ``submit(_:notes:at:)``).
+  public func changeMembers(_ newMembers: [Member], at date: Date = Date()) async throws -> Number {
     try ensureStarted()
     guard role == .leader else { throw KwiftDBError.table("only the replication leader can change members") }
-    guard transferTarget(at: Date()) == nil else { throw ReplicationError.unavailable }
+    guard transferTarget(at: date) == nil else { throw ReplicationError.unavailable }
     guard !newMembers.isEmpty, Set(newMembers.map(\.id)).count == newMembers.count,
           newMembers.allSatisfy({ !$0.id.isEmpty }) else {
       throw KwiftDBError.invalidSchema("replication member ids must be unique and non-empty")
@@ -373,7 +380,7 @@ public actor ReplicationNode {
       commitIndex = index
       try await applyCommittedEntries()
     } else {
-      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
+      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
     }
     return index
   }
@@ -659,7 +666,7 @@ public actor ReplicationNode {
       // than an append still in flight; it never moves the next send back.
       nextIndex[sender] = max(nextIndex[sender] ?? .zero, try Self.incremented(last))
       let committedBefore = commitIndex
-      try await advanceCommitIndex()
+      try await advanceCommitIndex(at: date)
       // A byte-bounded append can be only the first piece of a long suffix.
       // Chain the next piece from the acknowledgement instead of waiting for
       // the next heartbeat; when commit advanced, `advanceCommitIndex` already
@@ -738,7 +745,7 @@ public actor ReplicationNode {
     try await sendAppend(to: sender, at: date)
   }
 
-  private func handleForward(from sender: String, payload: Data, notes: [Value]) async throws {
+  private func handleForward(from sender: String, payload: Data, notes: [Value], at date: Date) async throws {
     guard role == .leader else {
       if let knownLeader, knownLeader != group.me {
         outgoing.append(PeerMessage(member: knownLeader, message: .forward(batch: payload, notes: notes)))
@@ -747,7 +754,7 @@ public actor ReplicationNode {
       }
       return
     }
-    guard transferTarget(at: Date()) == nil else {
+    guard transferTarget(at: date) == nil else {
       outgoing.append(PeerMessage(member: sender, message: .forwarded(index: nil, failure: ReplicationError.unavailableText)))
       return
     }
@@ -758,7 +765,7 @@ public actor ReplicationNode {
       commitIndex = index
       try await applyCommittedEntries()
     } else {
-      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
+      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
     }
   }
 
@@ -830,7 +837,7 @@ public actor ReplicationNode {
     id == group.me || date.timeIntervalSince(lastHeard[id] ?? .distantPast) <= ReplicationTuning.electionSeconds
   }
 
-  private func advanceCommitIndex() async throws {
+  private func advanceCommitIndex(at date: Date) async throws {
     let start = try Self.incremented(commitIndex)
     if start > lastIndex { return }
     let acknowledged = members.map { member in
@@ -848,7 +855,7 @@ public actor ReplicationNode {
     if candidate > commitIndex {
       commitIndex = candidate
       try await applyCommittedEntries()
-      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
+      for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
     }
   }
 

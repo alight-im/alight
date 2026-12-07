@@ -83,10 +83,10 @@ struct ReplicationPeerSession {
       }
       defer { group.cancelAll() }
       do {
-        for frame in early { try await coordinator.receive(from: peer, message: try ReplicationMessage.decodeValue(frame)) }
+        for frame in early { try await coordinator.receive(from: peer, frame: frame) }
         while let bytes = try await iterator.next() {
           for frame in try splitter.append(Array(bytes.readableBytesView)) {
-            try await coordinator.receive(from: peer, message: try ReplicationMessage.decodeValue(frame))
+            try await coordinator.receive(from: peer, frame: frame)
           }
         }
         return .clean
