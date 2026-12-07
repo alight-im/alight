@@ -59,7 +59,7 @@ enum LibTesseraStartupRuntimeGuide {
         DocText("Entitlements").docHeading(1).tocID("entitlements")
 
         DocText(#"""
-        Entitlement pages are sorted for binary search, and replacement pages can arrive through System events. Searching a page is only discovery of whether a named entitlement is present. It is not a licence to pre-refuse an operation in the client: kernel and service policy can include job ceilings, object rights, resource ownership, audit requirements and time-varying state that the page alone cannot express.
+        Entitlement pages are sorted for binary search, and replacement pages arrive through System `entitlementChanged` events. The memory-handle overload of `entitlementSet` copies such a replacement object into separate caller storage and indexes it as one complete `EntitlementSet`; a runtime swaps that value into its own state rather than mutating the old borrowing snapshot underneath existing readers. Searching a page is only discovery of whether a named entitlement is present. It is not a licence to pre-refuse an operation in the client: kernel and service policy can include job ceilings, object rights, resource ownership, audit requirements and time-varying state that the page alone cannot express.
         """#)
 
         DocText(#"""

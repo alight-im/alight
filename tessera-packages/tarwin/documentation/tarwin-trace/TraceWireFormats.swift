@@ -59,6 +59,10 @@ enum TraceWireFormats {
     """#)
 
     DocText(#"""
+    The container is at version three. Fixed-header byte seven carries the crash's architecture-neutral cause class: zero for an ordinary synchronous exception, one for an uncorrectable memory error that ended user mappings. Only the memory-error cause appends the memory-error TLV, which holds the nonzero eight-byte physical base of the retired page. Cause and page are one relation, validated as a whole: an ordinary exception must carry no page, a memory error must name one, and canonical validation rejects unknown cause bytes, zero or missing memory-error pages, pages attached to ordinary exceptions and trailing or reordered memory-error sections. Ordinary exception reports keep exactly the section geometry and byte cost the format had before the cause class existed, so the common crash pays nothing for evidence it cannot have. Earlier container versions are not accepted as current evidence, because a consumer cannot tell which cause relation their bytes assert.
+    """#)
+
+    DocText(#"""
     The crash handler's transport region is a self-describing `TCRR` circular byte ring. Bytes zero through three are magic `54 43 52 52`; version one and a zero reserved halfword follow. The second header word carries the power-of-two circular byte capacity and the 262,144-byte maximum report size. Producer byte head is at byte 64, consumer byte tail at byte 128, lost reports at byte 192, the service sleeping indication at byte 256, and tightly packed report bytes begin at byte 4,096. Capacity is bounded from one maximum report through 16 MiB.
     """#)
 

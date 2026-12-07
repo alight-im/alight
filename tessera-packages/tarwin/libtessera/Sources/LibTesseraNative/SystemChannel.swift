@@ -249,12 +249,11 @@ public enum SystemProtocol {
   }
 
   public static func encodeThermalChangedEvent(
-    level: UInt32, into bytes: UnsafeMutableRawBufferPointer
+    level: ThermalLevel, into bytes: UnsafeMutableRawBufferPointer
   ) throws(TesseraError) -> Int {
-    guard level <= 3 else { throw TesseraError(.invalidArgument) }
     var e = eventEncoder(
       thermalChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
-    e.put(level)
+    e.putEnum(level.rawValue)
     return try e.finish()
   }
 
@@ -471,6 +470,52 @@ extension LibTessera {
     }
     return count
   }
+
+  /// Reads and strictly decodes one event from the process's System channel.
+  ///
+  /// Byte and handle storage are caller-owned exactly as in `channelRead`.
+  /// A short buffer leaves the message queued for a retry with more room.
+  /// Once a message is received its handles have already entered the caller's
+  /// table: if strict event validation then refuses the message, this
+  /// composition closes every handle it carried before rethrowing, so a
+  /// malformed broker or service cannot use an unparseable event to leak
+  /// capabilities. A valid `.unknown` event is returned instead; its handle
+  /// count is in the delivery and those entries remain owned by the caller.
+  public mutating func systemReadEvent(
+    _ system: Handle, bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle>
+  ) throws(TesseraError) -> SystemEventDelivery {
+    let received = try channelRead(system, bytes: bytes, handles: handles)
+    do throws(TesseraError) {
+      let event = try SystemEvent(
+        bytes: UnsafeRawBufferPointer(rebasing: bytes[..<received.bytes]),
+        handles: UnsafeBufferPointer(rebasing: handles[..<received.handles]))
+      return SystemEventDelivery(event: event, handles: received.handles)
+    } catch {
+      for index in 0..<received.handles {
+        if handles[index].isValid { try? handleClose(handles[index]) }
+        handles[index] = .invalid
+      }
+      throw error
+    }
+  }
+}
+
+/// One System-channel event plus the number of handles its message carried.
+///
+/// The count is significant for `.unknown`: a future event may carry handles
+/// this train does not know how to interpret. They are already in the handle
+/// storage the caller passed to `systemReadEvent`, so the count is the exact
+/// ownership boundary for inspecting or closing them. For a known event the
+/// strict decoder has already proved the count is the schema's zero or one.
+public struct SystemEventDelivery {
+  public let event: SystemEvent
+  public let handles: Int
+
+  public init(event: SystemEvent, handles: Int) {
+    self.event = event
+    self.handles = handles
+  }
 }
 
 public enum LifecycleState: UInt32, Sendable {
@@ -490,7 +535,7 @@ public enum SystemEvent {
   /// The replacement entitlement page.
   case entitlementChanged(Handle)
   case powerChanged(PowerInfo)
-  case thermalChanged(level: UInt32)
+  case thermalChanged(level: ThermalLevel)
   /// The summary's layout belongs to the network service; passed through.
   case networkChanged(summary: UnsafeRawBufferPointer)
   case deviceChanged(deviceClass: DeviceClass, deviceId: UInt64, added: Bool)
@@ -503,6 +548,14 @@ public enum SystemEvent {
 
   /// Decodes a message read from the System channel. Anything that is not
   /// a well-formed event throws `invalidArgument`.
+  ///
+  /// `handles` must be exactly the handles received with this message, not
+  /// the capacity of the caller's storage. A known event's schema has a fixed
+  /// handle count: one for `grantDelivered` and `entitlementChanged`, zero
+  /// for every other event this train defines. Extra capabilities are never
+  /// silently treated as decoration. An unknown ordinal remains opaque for
+  /// additive evolution; its handles remain the caller's ownership problem
+  /// because no schema of this train can say what they mean.
   public init(bytes: UnsafeRawBufferPointer, handles: UnsafeBufferPointer<Handle>)
     throws(TesseraError)
   {
@@ -523,6 +576,9 @@ public enum SystemEvent {
       return value
     }
     var exactBody = true
+    // Nil means an unknown future ordinal whose handle shape is intentionally
+    // opaque. A known event always has one exact handle count.
+    var expectedHandles: Int? = 0
     switch d.header.ordinal {
     case SystemProtocol.lifecycle:
       let sequence: UInt64 = try d.get()
@@ -536,6 +592,7 @@ public enum SystemEvent {
       let deadline: UInt64 = try d.get()
       self = .terminateSoon(deadline: deadline, reason: try d.get())
     case SystemProtocol.grantDelivered:
+      expectedHandles = 1
       let request: UInt64 = try d.get()
       guard let node = try d.getHandle() else { throw TesseraError(.invalidArgument) }
       self = .grantDelivered(requestId: request, node: node, grantId: try grantId(&d))
@@ -545,6 +602,7 @@ public enum SystemEvent {
     case SystemProtocol.grantExpired:
       self = .grantExpired(grantId: try grantId(&d))
     case SystemProtocol.entitlementChanged:
+      expectedHandles = 1
       guard let page = try d.getHandle() else { throw TesseraError(.invalidArgument) }
       self = .entitlementChanged(page)
     case SystemProtocol.powerChanged:
@@ -556,9 +614,7 @@ public enum SystemEvent {
       }
       self = .powerChanged(info)
     case SystemProtocol.thermalChanged:
-      let level: UInt32 = try d.get()
-      guard level <= 3 else { throw TesseraError(.invalidArgument) }
-      self = .thermalChanged(level: level)
+      self = .thermalChanged(level: try enumeration(&d, ThermalLevel.self))
     case SystemProtocol.networkChanged:
       exactBody = false
       self = .networkChanged(
@@ -580,7 +636,11 @@ public enum SystemEvent {
       self = .timeChanged(RealtimeDetails(wire: timeRecord))
     default:
       exactBody = false
+      expectedHandles = nil
       self = .unknown(ordinal: d.header.ordinal)
+    }
+    if let expectedHandles, handles.count != expectedHandles {
+      throw TesseraError(.invalidArgument)
     }
     if exactBody { try d.finish() }
   }

@@ -48,7 +48,8 @@ enum TarwinDriversUsbNetOperatorContract {
           configuration advertises remote wakeup is a wake source: network input
           resumes a suspended adapter, and the driver's own restart of its
           transfers follows the device's wake rather than a later host resume.
-        - `NetworkInterface` (its own target) is the `NetworkInterface` family
+        - `NetworkInterface` (the bus-independent `drivers/network-interface`
+          package) is the `NetworkInterface` family
           (DeviceKit.md 11.2) as a driver registers it: what the interface is
           (hardware address, transmission unit range, queues, offloads), its link
           and counters, the receive filter, and `framesWaiting(queue:)`, the

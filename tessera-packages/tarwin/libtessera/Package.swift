@@ -7,7 +7,10 @@ import PackageDescription
 let package = Package(
   name: "TarwinLibTessera",
   platforms: [.macOS(.v26)],
-  products: [.library(name: "LibTesseraNative", targets: ["LibTesseraNative"])],
+  products: [
+    .library(name: "LibTesseraNative", targets: ["LibTesseraNative"]),
+    .library(name: "LibTesseraServiceTransport", targets: ["LibTesseraServiceTransport"]),
+  ],
   dependencies: [
     .package(path: "../tarwin-syscall"),
     .package(path: "../tarwin-time"),
@@ -47,10 +50,16 @@ let package = Package(
     // Tests only: both ends of a stream are run against the kernel's Stream
     // objects and its providers for the client's and the device end's calls.
     .package(name: "TarwinStreamKernel", path: "../tarwin-syscall/streams"),
+    // The user-space transport adapters implement these production service
+    // protocols; tests run both ends through the kernel's channel objects.
+    .package(name: "TarwinIPCServices", path: "../tarwin-ipc/services"),
     .package(name: "TarwinChannelCalls", path: "../tarwin-syscall/channel-calls"),
     // Tests only: launch requests are run against the kernel's own provider
     // for the Launch resource's calls.
     .package(name: "TarwinLaunchKernel", path: "../tarwin-syscall/launch"),
+    // Tests only: attestation bytes are checked byte-for-byte against the
+    // security service's canonical transcript and statement-envelope writers.
+    .package(name: "TarwinSecurity", path: "../tarwin-security"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
     .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
     .package(
@@ -66,6 +75,7 @@ let package = Package(
       dependencies: [
         "LibTesseraCounter",
         .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinRandomCore", package: "TarwinRandom"),
@@ -74,13 +84,23 @@ let package = Package(
         .product(name: "LibTesseraRandom", package: "LibTesseraRandom"),
       ],
       swiftSettings: [.enableExperimentalFeature("Extern")]),
+    .target(
+      name: "LibTesseraServiceTransport",
+      dependencies: [
+        "LibTesseraNative",
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
+      ]),
     .executableTarget(
       name: "libtessera-bench",
       dependencies: [
         "LibTesseraNative",
+        "LibTesseraServiceTransport",
+        .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ],
       path: "Benchmarks/LibTesseraBench"),
@@ -88,6 +108,7 @@ let package = Package(
       name: "LibTesseraNativeTests",
       dependencies: [
         "LibTesseraNative",
+        "LibTesseraServiceTransport",
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
@@ -110,6 +131,7 @@ let package = Package(
         .product(name: "TarwinGPU", package: "TarwinGPU"),
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
         .product(name: "TarwinStreamKernel", package: "TarwinStreamKernel"),
+        .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
         .product(name: "TarwinLaunchKernel", package: "TarwinLaunchKernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
@@ -126,6 +148,8 @@ let package = Package(
         .product(name: "TarwinRandomCore", package: "TarwinRandom"),
         .product(name: "TarwinKernelRandom", package: "TarwinRandom"),
         .product(name: "TarwinRandomCalls", package: "TarwinRandom"),
+        .product(name: "TarwinSecurity", package: "TarwinSecurity"),
+        .product(name: "TarwinSecurityService", package: "TarwinSecurity"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ]),

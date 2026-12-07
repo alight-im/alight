@@ -19,7 +19,7 @@ enum LibTesseraGrantsPresenceGuide {
         """#)
 
         DocText(#"""
-        LibTessera copies the token by pointer into the kernel boundary in the same entry as the request. It does not inspect freshness, bind it to an application, or mint one. Software-synthesized input carries no token, and no client-side convenience API can manufacture one; that absence is the security mechanism.
+        LibTessera copies the token by pointer into the kernel boundary in the same entry as a synchronous request. A ring request names caller-pinned token storage instead, because publication and kernel consumption are separate moments. In both forms the library does not inspect freshness, bind it to an application, or mint one. Software-synthesized input carries no token, and no client-side convenience API can manufacture one; that absence is the security mechanism.
         """#)
 
         DocText("Picker modes and flags").docHeading(1).tocID("picker-modes-and-flags")
@@ -34,6 +34,10 @@ enum LibTesseraGrantsPresenceGuide {
 
         DocText(#"""
         The 96-byte `PickerOptions` record carries requested rights, lifetime, flags, optional brokered process, optional starting location, suggested name, allowed-kind list and title. Its final sixteen bytes are reserved wire space. The kernel copies the record and its referenced spans at entry; after the method returns, the caller's storage need not remain pinned for the asynchronous user decision. LibTessera first refuses local shapes no version-one request can carry: empty or reserved rights bits, text over the 4,096-byte Presence transport bound, a nonzero text length with no address, or malformed UTF-8. In a save mode a nonempty suggested name is additionally validated as exactly one namespace component, so separators, dot components, control bytes and overlong names fail with the same path errors a namespace call would report. It does not parse the kind-list grammar or sanitize the title; those are trusted-picker policy.
+        """#)
+
+        DocText(#"""
+        The ring form of the same operations changes only the lifetime rule, never the authority rule. Publication is not the kernel entry at which Presence can copy the token, options or referenced text, so the caller-owned token record, picker storage and wide-call argument tail remain valid and unchanged until the operation's completion. Grant list and info output buffers follow the same completion lifetime. Rights, entitlement, object type, token authenticity and brokering admission are still decided only when the kernel and Presence consume the request.
         """#)
 
         DocText("Grant lifetime and records").docHeading(1).tocID("grant-lifetime")
@@ -59,7 +63,7 @@ enum LibTesseraGrantsPresenceGuide {
         DocText("Evidence expectations").docHeading(1).tocID("evidence")
 
         DocText(#"""
-        Presence tests should use the production kernel boundary rather than a byte-level mock alone: exact mode and flag propagation, token copying, brokered-process validation, wrong object types, missing Grant rights, invalid completion ports, reserved flag refusal without kernel entry, strict grant-record decoding, malformed enumerants and malformed UTF-8. Scale-sensitive record walking must remain linear in the records actually consumed, with lookup and decoding never scanning unrelated grants.
+        Presence tests should use the production kernel boundary rather than a byte-level mock alone: exact mode and flag propagation, token copying, brokered-process validation, wrong object types, missing Grant rights, invalid completion ports, reserved flag refusal without kernel entry, strict grant-record decoding, malformed enumerants and malformed UTF-8. Ring coverage additionally proves the namespace-one call numbers, exact operand and tail order, canonical token and picker storage, and that malformed shapes publish no record. Scale-sensitive record walking must remain linear in the records actually consumed, with lookup and decoding never scanning unrelated grants.
         """#)
     }
 }

@@ -23,9 +23,11 @@ import Testing
 // `Debug.isAttached` and `Debug.break` (LibTessera 20.2) run on the same
 // context through `DebugCalls` (`DebugBreak.swift`, LT-045). The exception
 // lanes, the route a breakpoint takes and the exchange a handler answers
-// are the kernel's. The test binds the lanes, since no call does; it is the
-// entry path that knows the caller's saved state, and the debugger, whose
-// answer arrives while the message is being written to it.
+// are the kernel's. Some fixtures bind lanes through the kernel primitive
+// directly; the exception-control tests bind them through LibTessera's
+// train-private calls. The test is the entry path that knows the caller's
+// saved state, and the debugger, whose answer arrives while the message is
+// being written to it.
 
 /// What the machine under `TaskKernel` keeps for these calls.
 final class TaskServices: @unchecked Sendable {
@@ -100,7 +102,9 @@ final class TaskServices: @unchecked Sendable {
   /// LibTessera, keyed by the handler object's koid.
   private var answererProcesses: [UInt64: UnsafeMutablePointer<ProcessCallState>] = [:]
   private var answererHandles: [UInt64: Handle] = [:]
+  private var answererWrongHandles: [UInt64: Handle] = [:]
   private var answerErrors: [ErrorCode] = []
+  private var rejectedAnswerErrors: [ErrorCode] = []
   private var offers: [Offer] = []
   private var caller = CallerState(
     address: 0, registers: [UInt64](repeating: 0, count: 34), backtrace: [])
@@ -173,24 +177,30 @@ final class TaskServices: @unchecked Sendable {
   /// `handle` is `process`'s name for the handler object `handler`; a
   /// LibTessera-answering debugger uses exactly that capability.
   func answerer(
-    _ process: UnsafeMutablePointer<ProcessCallState>, handler: UInt64, handle: Handle
+    _ process: UnsafeMutablePointer<ProcessCallState>, handler: UInt64, handle: Handle,
+    wrongHandle: Handle? = nil
   ) {
     lock.withLock {
       answererProcesses[handler] = process
       answererHandles[handler] = handle
+      answererWrongHandles[handler] = wrongHandle
     }
   }
   func answerer(for handler: UInt64)
-    -> (process: UnsafeMutablePointer<ProcessCallState>, handle: Handle)?
+    -> (process: UnsafeMutablePointer<ProcessCallState>, handle: Handle, wrongHandle: Handle?)?
   {
     lock.withLock {
       guard let process = answererProcesses[handler], let handle = answererHandles[handler]
       else { return nil }
-      return (process, handle)
+      return (process, handle, answererWrongHandles[handler])
     }
   }
   func noteAnswerError(_ code: ErrorCode) { lock.withLock { answerErrors.append(code) } }
   var libTesseraAnswerErrors: [ErrorCode] { lock.withLock { answerErrors } }
+  func noteRejectedAnswerError(_ code: ErrorCode) {
+    lock.withLock { rejectedAnswerErrors.append(code) }
+  }
+  var libTesseraRejectedAnswerErrors: [ErrorCode] { lock.withLock { rejectedAnswerErrors } }
   /// The calling thread entered the kernel with this state.
   func entered(_ state: CallerState) { lock.withLock { caller = state } }
   var offeredExceptions: [Offer] { lock.withLock { offers } }
@@ -269,6 +279,28 @@ extension TaskKernel.Machine: ExceptionMachine {
       default: reply = .unhandled
       }
       var tessera = kernel.tessera(answerer.process, thread: message.threadKoid)
+      // Before the owning answer, the same live exchange must reject the
+      // three ways evidence can fail to identify it: another channel, another
+      // thread and another serial. `.ok` in the recorded outcome would mean
+      // one of those non-owning answers consumed the exchange.
+      if answer == .resumeThroughLibTessera, let wrongChannel = answerer.wrongHandle {
+        let probes = [
+          (wrongChannel, message.threadKoid, exchange),
+          (answerer.handle, message.threadKoid ^ 1, exchange),
+          (answerer.handle, message.threadKoid, exchange ^ 1),
+        ]
+        for probe in probes {
+          do {
+            try tessera.debugAnswerException(
+              channel: probe.0, thread: probe.1, exchange: probe.2, response: .terminateThread)
+            kernel.services.noteRejectedAnswerError(.ok)
+          } catch let error as TesseraError {
+            kernel.services.noteRejectedAnswerError(error.code)
+          } catch {
+            kernel.services.noteRejectedAnswerError(.internal)
+          }
+        }
+      }
       do {
         try tessera.debugAnswerException(
           channel: answerer.handle, thread: message.threadKoid, exchange: exchange,
@@ -1125,12 +1157,54 @@ private struct Debuggee {
           resource: unregistered, subject: subject, channel: channel.handle)
       } == .notEntitled)
     #expect(
+      code {
+        try tessera.debugBindException(
+          resource: .invalid, subject: subject, channel: channel.handle)
+      } == .invalidHandle)
+    #expect(
       code { try tessera.debugBindException(resource: resource, subject: event, channel: channel.handle) }
+        == .wrongType)
+    #expect(
+      code { try tessera.debugBindException(resource: resource, subject: .invalid, channel: channel.handle) }
+        == .invalidHandle)
+    #expect(
+      code { try tessera.debugBindException(resource: resource, subject: subject, channel: event) }
         == .wrongType)
     #expect(
       code { try tessera.debugBindException(resource: resource, subject: subject, channel: readOnly) }
         == .accessDenied)
     #expect(kernel.services.exceptions?.pointee.laneCount == 0)
+  }
+}
+
+@Test func debugAnswerExceptionProvesTheChannelCapabilityBeforeLookingForAnExchange() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions(lanes: 4)
+    let debuggee = try Debuggee(kernel, isa: isa)
+    var tessera = debuggee.watcher
+    let writeOnlyObject = kernel.object(TarwinKind.channel, rights: TarwinRights.genericMask)
+    let writeOnly = kernel.install(writeOnlyObject, rights: TarwinRights.write, in: debuggee.process)
+    let event = kernel.held(TarwinKind.event, by: debuggee.process).handle
+
+    // Answer authority is the selected channel capability itself. A writer
+    // that cannot read the offers cannot consume their exchanges, even when
+    // the serial it names is merely stale.
+    #expect(
+      code {
+        try tessera.debugAnswerException(
+          channel: writeOnly, thread: debuggee.threads[0].id, exchange: 1, response: .resumeThread)
+      } == .accessDenied)
+    #expect(
+      code {
+        try tessera.debugAnswerException(
+          channel: event, thread: debuggee.threads[0].id, exchange: 1, response: .resumeThread)
+      } == .wrongType)
+    #expect(
+      code {
+        try tessera.debugAnswerException(
+          channel: .invalid, thread: debuggee.threads[0].id, exchange: 1, response: .resumeThread)
+      } == .invalidHandle)
   }
 }
 
@@ -1145,8 +1219,11 @@ private struct Debuggee {
       resources.debug, rights: ResourceDirectory.maximumRights, in: debuggee.process)
     let subject = kernel.handle(to: debuggee.process, in: debuggee.process)
     let handler = try debuggee.handler()
+    let otherChannel = try debuggee.handler()
     try tessera.debugBindException(resource: resource, subject: subject, channel: handler.handle)
-    kernel.services.answerer(debuggee.process, handler: handler.koid, handle: handler.handle)
+    kernel.services.answerer(
+      debuggee.process, handler: handler.koid, handle: handler.handle,
+      wrongHandle: otherChannel.handle)
     kernel.services.debugger(handler.koid, answers: .resumeThroughLibTessera)
 
     let thread = debuggee.threads[0].id
@@ -1154,6 +1231,8 @@ private struct Debuggee {
 
     #expect(outcome == .resumed(.process(processKoid: debuggee.process.pointee.koid)))
     #expect(kernel.services.libTesseraAnswerErrors.isEmpty)
+    #expect(
+      kernel.services.libTesseraRejectedAnswerErrors == [.notFound, .notFound, .notFound])
     #expect(kernel.services.offeredExceptions.map(\.lane)
       == [.process(processKoid: debuggee.process.pointee.koid)])
     #expect(kernel.services.recordedCrashes.isEmpty)

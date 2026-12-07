@@ -59,12 +59,12 @@ public enum GrantState: UInt32, Sendable { case active, expired, revoked, releas
 /// The largest text span the Presence boundary carries in one request
 /// (EX-128/EX-187). This is a wire-size bound only; the meaning of a kind
 /// list or title remains the trusted picker's policy.
-private let maximumPresenceTextBytes: UInt64 = 4096
+let maximumPresenceTextBytes: UInt64 = 4096
 
 /// The memory a nonzero picker text buffer names, or nil when its address
 /// and length cannot describe readable caller memory. Empty buffers are
 /// valid regardless of address, as they are everywhere else on the wire.
-private func pickerTextView(_ buffer: Buffer) -> UnsafeRawBufferPointer? {
+func pickerTextView(_ buffer: Buffer) -> UnsafeRawBufferPointer? {
   guard buffer.length <= maximumPresenceTextBytes else { return nil }
   if buffer.length == 0 { return UnsafeRawBufferPointer(start: nil, count: 0) }
   guard let word = UInt(exactly: buffer.address), word != 0,
@@ -75,7 +75,7 @@ private func pickerTextView(_ buffer: Buffer) -> UnsafeRawBufferPointer? {
 
 /// Whether a picker text field has the wire type the portable API's String
 /// already proves: bounded, present when nonempty, and well-formed UTF-8.
-private func validPickerText(_ buffer: Buffer) -> Bool {
+func validPickerText(_ buffer: Buffer) -> Bool {
   guard let view = pickerTextView(buffer) else { return false }
   return wireValidUTF8(view)
 }
@@ -192,6 +192,35 @@ public struct GrantRecordList {
   }
 }
 
+/// Validates the shape facts every version-1 picker request must satisfy
+/// before transport, shared by the system-call and ring forms.
+func validatePickerRequest(mode: PickerMode, options: PickerOptions) throws(TesseraError) {
+  guard !options.rights.isEmpty, options.rights.rawValue & ~Rights.validMask.rawValue == 0,
+    options.flags.rawValue & ~PickerFlags.wireMask.rawValue == 0,
+    validPickerText(options.suggestedName), validPickerText(options.allowedKinds),
+    validPickerText(options.title)
+  else { throw TesseraError(.invalidArgument) }
+  if mode == .saveFile || mode == .saveInto, options.suggestedName.length != 0,
+    let suggested = pickerTextView(options.suggestedName)
+  {
+    try Path.validate(suggested, singleComponent: true)
+  }
+}
+
+/// Encodes the option and token records in their canonical adjacent layout.
+/// The two system-call operands still name the starts of the two records;
+/// adjacency is a convenience of this producer, not part of their meaning.
+func encodePickerRequest(
+  options: PickerOptions, token: InteractionToken, into bytes: UnsafeMutableRawBufferPointer,
+  zeroing: Bool = true
+) {
+  let byteCount = PickerOptions.byteCount + InteractionToken.byteCount
+  precondition(bytes.count >= byteCount)
+  if zeroing { Wire.zero(bytes, 0..<byteCount) }
+  options.encode(into: bytes)
+  token.encode(into: bytes, at: PickerOptions.byteCount)
+}
+
 extension LibTessera {
   /// Asks the user to grant `rights` on `target`. Completion kind `Grant`:
   /// result0 is the granted Node handle. Empty rights, reserved bits and the
@@ -226,20 +255,10 @@ extension LibTessera {
     presence: Handle, mode: PickerMode, options: PickerOptions, token: InteractionToken,
     port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard !options.rights.isEmpty, options.rights.rawValue & ~Rights.validMask.rawValue == 0,
-      options.flags.rawValue & ~PickerFlags.wireMask.rawValue == 0,
-      validPickerText(options.suggestedName), validPickerText(options.allowedKinds),
-      validPickerText(options.title)
-    else { throw TesseraError(.invalidArgument) }
-    if mode == .saveFile || mode == .saveInto, options.suggestedName.length != 0,
-      let suggested = pickerTextView(options.suggestedName)
-    {
-      try Path.validate(suggested, singleComponent: true)
-    }
+    try validatePickerRequest(mode: mode, options: options)
     try withRecord(PickerOptions.byteCount + InteractionToken.byteCount) {
       (bytes) throws(TesseraError) in
-      options.encode(into: bytes)
-      token.encode(into: bytes, at: PickerOptions.byteCount)
+      encodePickerRequest(options: options, token: token, into: bytes, zeroing: false)
       _ = try call(
         TarwinCall.pickerPresent, presence.raw, UInt64(mode.rawValue),
         address(bytes.baseAddress), address(bytes.baseAddress! + PickerOptions.byteCount),

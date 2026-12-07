@@ -156,6 +156,10 @@ private func put64(_ value: UInt64, into bytes: inout [UInt8], at offset: Int) {
     #expect(!decodes(damaged))
   }
 
+  var noThread = base
+  put64(0, into: &noThread, at: 24)
+  #expect(!decodes(noThread))
+
   var unknownCause = base
   put32(99, into: &unknownCause, at: 32)
   #expect(!decodes(unknownCause))

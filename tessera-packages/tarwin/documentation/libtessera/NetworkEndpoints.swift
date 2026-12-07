@@ -52,6 +52,10 @@ enum LibTesseraNetworkEndpointsGuide {
         `endpointGetOption` returns the byte count written. A short output buffer remains a kernel `bufferTooSmall` answer rather than a local pre-refusal, so callers can use the error detail to size their storage. Support is deliberately per selector and endpoint state: an unsupported option is an honest `unsupported` answer, not an emulation that only partially changes behavior.
         """#)
 
+        DocText(#"""
+        `endpointInfo` follows the same strict fixed-record rule as the other object topics. The endpoint family, protocol and lifecycle state are closed version-one enumerations; the top-level reserved word and each embedded address's reserved word must be zero, and undefined address flag bits are not payload. Zeroed local or peer addresses remain valid when the endpoint state has no such address. Anything else is kernel-contract corruption rather than a partially trustworthy endpoint snapshot.
+        """#)
+
         DocText("Timed datagrams").docHeading(1).tocID("timed-datagrams")
 
         DocText(#"""

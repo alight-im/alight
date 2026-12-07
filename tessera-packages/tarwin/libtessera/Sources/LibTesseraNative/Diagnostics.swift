@@ -3,15 +3,25 @@ import TarwinABI
 
 // LibTessera.md section 20.
 
+/// Severity of one structured log record, ordered from most verbose `trace`
+/// to the process-failure evidence of `fault`.
 public enum LogLevel: UInt32, Sendable, Comparable {
   case trace, debug, info, notice, warning, error, fault
   public static func < (a: LogLevel, b: LogLevel) -> Bool { a.rawValue < b.rawValue }
 }
 
+/// The phase of a cross-thread or cross-process flow event. A flow starts
+/// once, may step any number of times and ends once.
 public enum FlowPhase: UInt32, Sendable { case start, step, end }
 
+/// The fixed versioned topics of `System.info`. These are the only supported
+/// spellings; unknown topic numbers are kernel or future-version input, not
+/// values a caller can construct through this type.
 public enum InfoTopic: UInt32, Sendable { case version, machine, backend, device, limits, session }
 
+/// Version-one operating-system and LibTessera identity. `flags` is kept
+/// raw because capability bits are append-only; the boolean accessors expose
+/// the version-one meanings without hiding future bits.
 public struct VersionInfo: Equatable, Sendable {
   public var osCalVer, libTesseraAbi: UInt32
   public var buildId: UInt64
@@ -21,29 +31,70 @@ public struct VersionInfo: Equatable, Sendable {
   public static let byteCount = 32
 }
 
+/// Version-one machine facts. This is the only supported source of the
+/// running page size, processor counts, architecture feature bits and memory
+/// total; callers must not infer them from the host that compiled the image.
 public struct MachineInfo: Equatable, Sendable {
+  /// Architectures named by version one of `System.info(.machine)`. The raw
+  /// record remains architecture-neutral; this enumeration is the typed
+  /// interpretation consumers use before selecting a crash-register view.
+  public enum Architecture: UInt32, Sendable { case arm64, x64, riscv64 }
+
   public var arch, pageSize, cpuCount, performanceCpuCount: UInt32
   public var memoryTotal: UInt64
   public var cacheLineSize: UInt32
   public var features, model: UInt64
+
+  /// The typed architecture, or nil when a future kernel reports a value this
+  /// version of LibTessera does not know. Unknown values are preserved in
+  /// `arch`; they are never clamped or reinterpreted.
+  public var architecture: Architecture? { Architecture(rawValue: arch) }
+
   public static let byteCount = 64
 }
 
+/// Version-one backend identity and capabilities. On Tarwin `kind` is
+/// `.native`; the type still carries the contract's other values because the
+/// record is shared across LibTessera backends.
 public struct BackendInfo: Equatable, Sendable {
   public enum Kind: UInt32, Sendable { case linux, xnu, native }
   public var kind, major, minor, patch: UInt32
   public var capabilities: UInt64
   /// Handle rights are enforced by the kernel, as they always are on Tarwin.
   public var kernelRights: Bool { capabilities & 1 != 0 }
+  /// The typed backend kind, preserving unknown future values in `kind`.
+  public var kindValue: Kind? { Kind(rawValue: kind) }
   public static let byteCount = 32
 }
 
+/// Version-one device-class record of `System.info(.device)`. Its name is
+/// intentionally distinct from the `DeviceInfo` enumeration record of
+/// section 16.2, which describes one enumerable device.
 public struct DeviceInfoTopic: Equatable, Sendable {
+  /// Device classes named by version one of the device topic.
+  public enum DeviceClass: UInt32, Sendable { case mobile, desktop, console, media }
+  /// Dynamic-platform classes named by version one of the device topic.
+  public enum DynamicPlatform: UInt32, Sendable { case adaptiveMobile, adaptiveDesktop, console, media }
+  /// Form factors named by version one of the device topic.
+  public enum FormFactor: UInt32, Sendable {
+    case phone, tablet, passportFold, bookFold, triFold, laptop, desktop, handheld, tv
+  }
+
   public var deviceClass, dynamicPlatform, formFactor: UInt32
   public var certified, attested: Bool
+
+  /// Typed device class, nil for a value introduced after this library.
+  public var deviceClassValue: DeviceClass? { DeviceClass(rawValue: deviceClass) }
+  /// Typed dynamic platform, nil for a value introduced after this library.
+  public var dynamicPlatformValue: DynamicPlatform? { DynamicPlatform(rawValue: dynamicPlatform) }
+  /// Typed form factor, nil for a value introduced after this library.
+  public var formFactorValue: FormFactor? { FormFactor(rawValue: formFactor) }
+
   public static let byteCount = 32
 }
 
+/// Version-one machine limits. These are kernel-published upper bounds used
+/// for sizing caller storage; they are not tuning constants tests may assume.
 public struct LimitsInfo: Equatable, Sendable {
   public var maxHandles, maxChannelMessageBytes, maxChannelHandles, maxChannelQueueMessages:
     UInt32
@@ -54,6 +105,9 @@ public struct LimitsInfo: Equatable, Sendable {
   public static let byteCount = 96
 }
 
+/// Version-one identity of the calling application, process and job as the
+/// kernel published it at startup. `isMain` distinguishes the application's
+/// main process from a helper process of the same application.
 public struct SessionInfo: Equatable, Sendable {
   public var appId, processId, jobId: UInt64
   public var isMain: Bool

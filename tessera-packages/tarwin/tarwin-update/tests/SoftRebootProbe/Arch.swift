@@ -389,6 +389,17 @@ func busyWait(nanoseconds wait: UInt64) {
       // feature padding; with PAT present the sample is exactly reset state.
       && SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(
         pat: probe_evidence(67), patEvidence: probe_evidence(66))
+      // Fixed/global enables, sticky overflow state, OR-reduced implemented
+      // event selectors and dormant PEBS/IBS composition are active execution
+      // control or memory-writing machinery of the replaced kernel. The mask
+      // is CPUID-derived machine evidence; words for a vendor or mechanism
+      // the machine does not implement remain zero padding.
+      && SoftRebootTrampolineEntryControl.x64PerformanceMonitorNeutral(
+        fixedControl: probe_evidence(68), globalControl: probe_evidence(69),
+        overflowStatus: probe_evidence(70), overflowCounterMask: probe_evidence(71),
+        eventSelectOr: probe_evidence(72), pebsEnable: probe_evidence(73),
+        pebsDataConfiguration: probe_evidence(74), debugStoreArea: probe_evidence(75),
+        ibsOpControl: probe_evidence(76))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

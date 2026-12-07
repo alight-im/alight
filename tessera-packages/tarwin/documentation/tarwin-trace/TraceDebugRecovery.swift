@@ -18,10 +18,24 @@ enum TraceDebugRecovery {
     Recovery distinguishes panic evidence from ordinary boots. Before export or clear it proves the canonical shape, checksum, dense CPU evidence and newest untruncated log-tail panic cause. A corrupt record is preserved as corrupt evidence where the platform permits; it is not interpreted by skipping to a valid-looking suffix. Firmware error-store and warm-reset paths are platform capabilities composed after RAM evidence exists, not substitutes for that evidence.
     """#)
 
+    DocText("The firmware error store").docHeading(1).tocID("firmware-error-store")
+
+    DocText(#"""
+    Where the platform publishes one, a committed panic record is also mirrored into the firmware's persistent error store, so evidence survives the loss of RAM contents that a warm reset preserves only by convention. On ACPI machines that store is the Error Record Serialization Table: a list of serialization instructions the kernel interprets itself, exchanging one record through the error log address range the table names. `ErstStore` is that interpreter. It runs on the panic path of a stopped machine, so it allocates nothing, takes no lock and trusts no firmware loop: every action has a step bound, every busy wait has a microsecond bound derived from the timings the firmware advertises and clamped to the kernel's own ceiling, a record that cannot fit the address range is refused before any byte moves, and an instruction that names an unreachable register ends the operation as a fault rather than being partially interpreted.
+    """#)
+
+    DocText(#"""
+    The record in the store is a UEFI common platform error record whose one section is exactly the committed RAM panic record, stored under the one fixed identifier the kernel uses. Like the reserved RAM region, the store holds the newest uncollected panic rather than a history: mirroring replaces what the identifier already holds. At the next boot the logger's collection examines the store's records in firmware order, archives only records this kernel created that validate as complete panic records, and removes them afterwards; records of other creators are left where they are, and a record of this kernel that is not valid panic evidence is removed because nothing else would ever collect it. The archive key must be idempotent because the same panic may also be collected from the reserved RAM region and a reset may fall between archiving and clearing. A platform without a store, with a malformed table or with a range that is itself the nonvolatile store simply has no mirror: the RAM record remains the evidence of first resort, never the other way round.
+    """#)
+
     DocText("Kernel dumps").docHeading(1).tocID("kernel-dumps")
 
     DocText(#"""
     A kernel dump uses a commit-last container and a physical memory map. Writers are bounded and polled: NVMe, UFS, virtio-blk and directly attached USB mass-storage boot devices consume fixed work areas, validate geometry before writing, and fail closed if a device or medium cannot accept the complete evidence; network dump writers carry the same bounded fail-closed evidence over their transport rather than becoming a second format. `tarwin-dump-inspect` independently validates and summarizes dump images so inspection does not depend on the writer's private assumptions.
+    """#)
+
+    DocText(#"""
+    Which memory a dump writes is decided at boot, never at the panic. `KernelDumpMemoryPlan` is the canonical transformation from the machine's physical kernel-memory map into the extents the writer stores: both the memory list and the writer-reservation list must be sorted, disjoint, nonempty and nonwrapping, and every reservation must lie whole inside one memory span, because memory outside the map was never the kernel's to dump. The plan cuts the writer's own queue, transfer-buffer and checksum-table memory out of the map in one merge pass — dumping through a buffer that is itself being dumped would overwrite the evidence as it is read — and stores the result in caller-owned fixed table storage. Contradictory facts, a map emptied by its reservations, a result beyond the dump format's extent bound or table storage too small for the exact answer produce no plan at all rather than a partial one. Panic-time writing then only indexes the immutable table: it allocates nothing, rescans nothing and makes no reservation policy decision while the machine is stopped, so the dump path's cost is proportional to the byte copying it must do anyway, never to memory-map or reservation history.
     """#)
 
     DocText(#"""

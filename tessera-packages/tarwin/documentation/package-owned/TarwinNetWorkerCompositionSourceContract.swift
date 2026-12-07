@@ -936,12 +936,122 @@ enum TarwinNetWorkerCompositionSourceContract {
         fixed list directly, preserving assignment order without per-pass array
         filters.
 
+        NET-135 through NET-139 convert the worker's endpoint ownership edge.
+        Endpoint object bindings, reverse endpoint attribution, creation metadata including Background QoS,
+        dual-stack listener associations, IPv4 shadow port claims and primary local
+        tuple claims are exact-key fixed tables bounded by endpoint admission. A
+        dual-stack listener's primary and shadow pump objects no longer rely on
+        dictionaries to find one another; a dual-stack IPv4 shadow tuple is one
+        scalar wire-order address plus port record rather than a dictionary-owned
+        byte array. Primary binding state likewise packs its four- or sixteen-byte
+        address, width and port into scalar fixed memory and renders bytes only at
+        readback and packet-composition boundaries.
+        Destruction, revocation and connected-tuple migration remove those records
+        exactly once, so primary and shadow ports neither leak nor release another
+        endpoint's ownership. Behavioral coverage is in
+        `tests/TarwinNetTests/EndpointTable.swift` and the dual-stack worker tests
+        in `tests/TarwinNetTests/NetWorker.swift`.
+
+        NET-140 converts the port-owner indexes themselves.
+        `EndpointPortOwnership` holds exact scalar tuple keys, width+port aggregate
+        keys, doubly linked per-claim holder nodes and ReuseAddress membership in
+        one fixed owner image. Node memory is exactly twice endpoint admission
+        because a transport endpoint can own one primary and one dual-stack shadow
+        tuple; ReuseAddress memory is bounded by endpoint admission. Exact tuple
+        conflict lookup inspects only that tuple and the same-port wildcard chain,
+        while wildcard lookup inspects only the same width+port aggregate chain.
+        Removal follows the node's back links in both chains instead of scanning
+        unrelated addresses, and the open-addressed key indexes use backward-shift
+        deletion so repeated bind/destroy churn does not degrade lookup. Raw
+        endpoints stay outside transport ownership because they are copy taps whose
+        equal tuples deliberately coexist; destroying one uses stable endpoint
+        identity rather than revocable binding state, takes its binding record and
+        leaves a UDP or TCP claim untouched. Parity coverage uses the
+        dictionary-of-sets oracle this replaces, fixed-capacity coverage exercises
+        deletion probes at every claim node, and worker coverage keeps the 2,048
+        binding wildcard probe on explicit endpoint geometry.
+
+        NET-141 converts the pump's connection-local indexes.
+        `PumpConnectionTables` measures session/subflow bindings, pending joins,
+        connection token attribution, exact egress-retry membership and the
+        multipath adoption FIFO in one fixed owner image bounded by connection-table
+        capacity. Exact keyed facts use half-full open addressing with backward-shift
+        deletion; retry membership is exact-key scalar memory whose insertion and
+        removal do not shift unrelated members, and adoptions preserve FIFO order
+        across ring wrap. The hosted pump owns that image once and kernel
+        composition measures it directly. Dictionary-oracle churn, removal probes,
+        wrap behavior, attachment/move stability and a 1,000-versus-100,000-binding
+        lookup benchmark are in `tests/TarwinNetTests/PumpConnectionTables.swift`.
+
+        NET-142 converts listener demultiplexing chains. `PumpListenerChains` holds
+        one intrusive node per admitted listener and one head/tail record per active
+        port in fixed owner memory. Input therefore walks only listeners on the
+        segment's destination port, removal unlinks head, middle or tail nodes
+        without scanning unrelated ports, and churn reuses formatted memory without
+        probe degradation. Listener admission is explicit pump geometry: worker
+        composition sizes the image at twice endpoint admission because a dual-stack
+        endpoint may own a primary and shadow listener, while direct hosted use may
+        measure another workload. `tryAddListener` honestly returns nil when that
+        explicit geometry is full; the non-failing compatibility spelling traps only
+        on composition misuse. Churn parity, port isolation, capacity refusal,
+        attachment/move stability and the 20,000-listener demux benchmark cover this
+        conversion.
+
+        NET-143 converts small endpoint option state. `EndpointOptionStateTable`
+        holds one exact-key fixed record per endpoint for pre-handshake TCP options,
+        the numbered KeepAlive parameter template, Broadcast, DSCP, HopLimit,
+        ReceiveTimestamps, Linger, BindToInterface, stream/datagram/raw buffer
+        choices and ReceiveErrorQueue. Presence remains explicit where false, zero
+        or the protocol default is itself an application choice; the inline
+        `InterfaceName` replaces the dictionary's retained byte array. Pending TCP
+        options are canonical last-set-wins fields rather than an append-and-replay
+        log, so repeated mutation cannot grow memory, and clearing the last fact
+        canonically removes the record. Live stream emission mutation remains
+        atomic with the mechanism update, destruction removes every option fact in
+        one exact-key removal, and table capacity is the same endpoint-admission
+        geometry as object bindings. Round-trip, presence, capacity, oracle-churn,
+        move and worker destruction/reuse coverage is in
+        `tests/TarwinNetTests/EndpointTable.swift`.
+
+        NET-144 converts pump listener object ownership. `TcpListenerObjectTable`
+        places every noncopyable `TcpListener` directly in one aligned fixed object
+        slot of owner memory. Beside it, one owner-supplied word image holds a
+        free-slot stack, reverse slot-owner facts and an exact-key `WordMap` from
+        listener id to slot, so insertion, timer service, input mutation and removal
+        probe the exact id rather than a dictionary of class boxes. Listener backlog
+        memory keeps the listener mechanism's existing explicit ownership boundary:
+        kernel composition supplies fixed half-open and join-reset storage before
+        construction, while the hosted compatibility constructor may still own one
+        exact allocation. The pump sizes object memory by the same explicit
+        simultaneous-listener geometry as NET-142's chains and rolls registration
+        back atomically if either image refuses. Removal closes half-open state
+        inside the object slot before moving the listener out, and the hosted owner
+        deinitializes every live object before releasing table storage. Behavioral
+        coverage is in `tests/TarwinNetTests/TcpListenerTable.swift`, including
+        mutation across placement, duplicate/capacity atomicity, attachment after
+        slot reuse, dictionary-oracle churn, move stability and pump listener
+        registration/removal; the existing 20,000-listener demultiplexing benchmark
+        now exercises input over this fixed object table.
+
+        NET-145 converts the pump's Background-traffic membership. Connection and
+        listener ids already occupy disjoint scalar namespaces, so one fixed
+        `PumpTrafficMarks` image bounded by the sum of their object capacities
+        replaces the Swift `Set`. Creation, explicit QoS mutation, listener
+        inheritance, stream/listener destruction, packet pacing and attribution all
+        probe or update the exact id in owner-supplied words. The primitive tests
+        cover idempotence, capacity refusal, owner handoff, set-oracle churn and
+        move preservation in `tests/TarwinNetTests/PumpTrafficMarks.swift`; hosted
+        pump coverage continues through listener registration and QoS mutation.
+
         What remains outside the kernel profile is the rest of the pump/worker
-        owner graph: connection/session dictionaries, endpoint tables, mailboxes,
-        operation queues and hosted compatibility adapters. Pipe memory geometry,
-        pipe protocol mechanics, the worker's active Fast Open cookie cache,
-        loopback reinjection memory and interface-address inventory are no longer
-        part of that remainder.
+        owner graph: session object boxes and dictionaries, mailboxes, operation
+        queues and hosted compatibility adapters. Connection-local pump indexes,
+        listener chains, listener objects, Background membership, pipe memory
+        geometry, pipe protocol mechanics, the worker's active Fast Open cookie cache, loopback reinjection
+        memory, interface-address inventory, endpoint bindings, reverse attribution,
+        creation metadata, dual-stack shadow ownership, endpoint-side primary tuple
+        ownership, transport port ownership and small endpoint option state are no
+        longer part of that remainder.
         """#)
 
         DocText("Step 3: retire LegacyArrayForms").docHeading(2).tocID("step-3-retire-legacyarrayforms")

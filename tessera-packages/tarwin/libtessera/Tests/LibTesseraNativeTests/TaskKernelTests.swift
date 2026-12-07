@@ -282,7 +282,12 @@ final class TaskKernel: @unchecked Sendable {
     func objectInfo(
       _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
       bytesAvailable: UInt64
-    ) -> ObjectInfoOutcome { .unsupported }
+    ) -> ObjectInfoOutcome {
+      guard let process else { return .unsupported }
+      return kernel.tasks.pointee.objectInfo(
+        object, version: version, address: address, bytesAvailable: bytesAvailable,
+        caller: process, machine: self) ?? .unsupported
+    }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       kernel.services.destroyed(header.pointee.koid)
     }
@@ -342,9 +347,9 @@ final class TaskKernel: @unchecked Sendable {
 }
 
 /// The trap of one thread: the entry dispatcher in front of the job,
-/// process, thread, handle, object-wait, thread-spawn, crash-reporter,
-/// system-information and debug providers over the kernel's contexts for
-/// this call, then the switch path.
+/// process, thread, handle, object-wait, object-property, thread-spawn,
+/// crash-reporter, system-information and debug providers over the kernel's
+/// contexts for this call, then the switch path.
 struct TaskGate: NativeGate {
   typealias Tasks = KernelTaskContext<TaskKernel.Machine>
   typealias Objects = KernelCallContext<TaskKernel.Machine>
@@ -361,7 +366,7 @@ struct TaskGate: NativeGate {
       process: process)
     let tasks = Tasks(tasks: kernel.tasks, process: process, thread: thread, machine: machine)
     let objects = Objects(space: UnsafePointer(kernel.space), process: process, machine: machine)
-    var provider = CallProviderRouter(
+    let taskProviders = CallProviderRouter(
       first: ProcessCreationCalls(context: tasks),
       second: CallProviderRouter(
       first: JobControlCalls(context: tasks),
@@ -394,6 +399,8 @@ struct TaskGate: NativeGate {
                                 second: CallProviderRouter(
                                   first: DebugCalls(context: tasks),
                                   second: ExceptionControlCalls(context: tasks)))))))))))))))))
+    var provider = CallProviderRouter(
+      first: ObjectPropertyCalls(context: objects), second: taskProviders)
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -642,6 +649,111 @@ private var taskISAs: [CallISA] { [.aarch64, .x64, .rv64] }
   #expect(sameThread == current)
   #expect(tessera.identifier(thread.handle) == thread.id)
   #expect(code { _ = try tessera.threadId(own) } == .wrongType)
+}
+
+/// `Object.info` for the three task objects (EX-163) reaches LibTessera's
+/// typed records through the generic object-property decoder, on every
+/// calling convention. The figures are live kernel state, not a response
+/// encoded once at creation.
+@Test func objectInfoReportsLiveJobProcessAndThreadRecords() throws {
+  for isa in taskISAs {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    let launcher = try #require(kernel.launch())
+    var manager = kernel.tessera(launcher, isa: isa)
+    let root = kernel.rootHandle(in: launcher)
+    let jobHandle = try manager.jobCreate(parent: root, policy: policy(processes: 2))
+    let child = try #require(kernel.launch(in: jobHandle, of: launcher))
+    let processHandle = kernel.handle(to: child, in: launcher)
+    var inChild = kernel.tessera(child, isa: isa)
+    let thread = try inChild.runningThread()
+    kernel.timekeeping.ran(thread: thread.id, of: child.pointee.koid, for: 1_234)
+
+    let jobObject = try #require(kernel.object(named: jobHandle, in: launcher))
+    let rootObject = try #require(kernel.object(named: root, in: launcher))
+    let job = try manager.jobInfo(jobHandle)
+    #expect(job.jobId == jobObject.pointee.koid)
+    #expect(job.parentJobId == rootObject.pointee.koid)
+    #expect(job.processCount == 1)
+    #expect(job.childJobCount == 0)
+    #expect(job.state == JobInfo.State.active.rawValue)
+    let initialJobResident = job.residentBytes
+    #expect(initialJobResident >= child.pointee.member.fixedFootprint)
+
+    let process = try manager.processInfo(processHandle)
+    #expect(process.processId == child.pointee.koid)
+    #expect(process.jobId == jobObject.pointee.koid)
+    #expect(process.state == ProcessInfo.State.running.rawValue)
+    #expect(process.threadCount == 1)
+    #expect(process.cpuTime == 1_234)
+    #expect(process.exitCode == 0)
+    #expect(process.terminationReason == ProcessInfo.TerminationReason.exited.rawValue)
+
+    let threadRecord = try inChild.threadInfo(thread.handle)
+    #expect(threadRecord.threadId == thread.id)
+    #expect(threadRecord.processId == child.pointee.koid)
+    #expect(threadRecord.state == ThreadInfo.State.running.rawValue)
+    #expect(threadRecord.qos == Qos.default.rawValue)
+    #expect(threadRecord.cpuTime == 1_234)
+    #expect(threadRecord.exitCode == 0)
+
+    // Both sides of the record are live: scheduler accounting changes the
+    // process and thread records, and memory accounting changes the job's.
+    kernel.timekeeping.ran(thread: thread.id, of: child.pointee.koid, for: 2_000)
+    let footprintTarget = child.pointee.member.fixedFootprint + 4_096
+    #expect(kernel.tasks.pointee.setFootprint(of: child, to: footprintTarget))
+    #expect(try manager.processInfo(processHandle).cpuTime == 3_234)
+    #expect(try inChild.threadInfo(thread.handle).cpuTime == 3_234)
+    let resizedJob = try manager.jobInfo(jobHandle)
+    #expect(resizedJob.residentBytes - initialJobResident == 4_096)
+
+    // The generic call keeps its exact version, topic, rights and sizing
+    // refusals beneath the typed convenience methods.
+    var shortError: TesseraError?
+    var short = [UInt8](repeating: 0, count: ProcessInfo.byteCount - 1)
+    short.withUnsafeMutableBytes { out in
+      do {
+        _ = try manager.objectInfo(processHandle, topic: ProcessInfo.topic, version: 1, out: out)
+      } catch let error as TesseraError {
+        shortError = error
+      } catch {}
+    }
+    #expect(shortError?.code == .bufferTooSmall)
+    #expect(shortError?.detail == UInt64(ProcessInfo.byteCount))
+    #expect(short.allSatisfy { $0 == 0 })
+
+    var wrongTopicError: TesseraError?
+    var record = [UInt8](repeating: 0, count: ProcessInfo.byteCount)
+    record.withUnsafeMutableBytes { out in
+      do {
+        _ = try manager.objectInfo(
+          processHandle, topic: ObjectType.memory.rawValue, version: 1, out: out)
+      } catch let error as TesseraError {
+        wrongTopicError = error
+      } catch {}
+    }
+    #expect(wrongTopicError?.code == .unsupported)
+    var futureVersionError: TesseraError?
+    record.withUnsafeMutableBytes { out in
+      do {
+        _ = try manager.objectInfo(processHandle, topic: ProcessInfo.topic, version: 2, out: out)
+      } catch let error as TesseraError {
+        futureVersionError = error
+      } catch {}
+    }
+    #expect(futureVersionError?.code == .unsupported)
+
+    let waitOnly = try manager.handleDuplicate(processHandle, rights: .wait)
+    #expect(code { _ = try manager.processInfo(waitOnly) } == .accessDenied)
+
+    // A process record is intentionally inspectable across a process
+    // boundary; a thread record is not. Even if another owner of the kernel
+    // wrongly publishes a thread handle, the task-space producer refuses it
+    // rather than taking the owning process's lock out of order.
+    let threadObject = try #require(kernel.object(named: thread.handle, in: child))
+    let foreignThread = kernel.install(
+      threadObject, rights: TarwinRights.inspect, in: launcher)
+    #expect(code { _ = try manager.threadInfo(foreignThread) } == .unsupported)
+  }
 }
 
 @Test func aThreadRunsOnlyOnceStartedAndStopsWhenKilled() throws {

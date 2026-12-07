@@ -29,7 +29,7 @@ enum LibTesseraDebugExceptionsGuide {
         """#)
 
         DocText(#"""
-        Canonical validation is exact. The decoder requires the correct ordinal, event flag, interface version and nonzero exchange; the reserved scalar must be zero; a TIR runtime code is admitted only in the combination defined for its cause; lane kind and lane subject must agree; at least one register word must exist; both vector counts must end exactly at the message end; and the handle array passed beside the bytes must be empty. Any violation yields no report rather than a partial diagnosis.
+        Canonical validation is exact. The decoder requires the correct ordinal, event flag, interface version and nonzero exchange; the reserved scalar must be zero; a TIR runtime code is admitted only in the combination defined for its cause; the faulting thread and process identifiers must be nonzero; lane kind and lane subject must agree, and a thread or process lane must name exactly the faulting object whose evidence the offer carries; at least one register word must exist; both vector counts must end exactly at the message end; and the handle array passed beside the bytes must be empty. Any violation yields no report rather than a partial diagnosis.
         """#)
 
         DocText("Exactly-once answers").docHeading(1).tocID("exactly-once-answers")
@@ -53,7 +53,11 @@ enum LibTesseraDebugExceptionsGuide {
         """#)
 
         DocText(#"""
-        Crash-report validation is canonical in the same way exception-offer validation is: exact ordinal, event flag and interface version, zero transaction and padding, a nonzero whole number of little-endian u64 register words, vector counts that end exactly at the message end and an empty handle array. The register and backtrace vectors borrow the channel bytes. Copying is explicit consumer work, which keeps the common diagnostic path allocation-free and makes the cost independent of how large a legal report becomes.
+        Both decoders expose their register vector as opaque little-endian u64 words because the event itself is architecture-neutral. When the debugger knows the subject is aarch64, `registers.aarch64` gives the contract layout without copying: x0 through x30 in order, then sp, pc and pstate. The interpretation exists only for the exact thirty-four-word snapshot; a shorter or longer vector is another architecture's layout or malformed evidence and is never partially decoded. x31 is not another general-purpose-register alias in this view because the stack pointer is its own architectural word. When the subject is x64, `registers.x64` interprets exactly the twenty-seven-word cross-backend register order: r15 through rdi, the original call number, rip, cs, eflags, rsp, ss, the fs and gs bases, ds, es, fs and gs. When the subject is rv64, `registers.riscv64` interprets exactly the thirty-two-word cross-backend user-register order: pc, then ra through t6 in architecture order, with architecturally-zero x0 absent. The same exact-width rule applies in both cases, so one architecture's snapshot can never be misread as another's. `snapshot(for:)` composes this evidence with the typed architecture of `System.info(.machine)`: it selects exactly one borrowing view for the running machine and returns nil when the vector width is foreign or malformed.
+        """#)
+
+        DocText(#"""
+        Crash-report validation is canonical in the same way exception-offer validation is: exact ordinal, event flag and interface version, zero transaction and padding, a nonzero faulting-thread identifier, a nonzero whole number of little-endian u64 register words, vector counts that end exactly at the message end and an empty handle array. The register and backtrace vectors borrow the channel bytes. Copying is explicit consumer work, which keeps the common diagnostic path allocation-free and makes the cost independent of how large a legal report becomes.
         """#)
 
         DocText("Evidence expectations").docHeading(1).tocID("evidence-expectations")

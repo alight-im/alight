@@ -13,7 +13,7 @@ import Testing
 // sends, for each instruction set. What the tests supply is only the
 // object behind the provider, which records what the kernel understood.
 
-typealias TarwinCall = LibTesseraTarwin.TarwinCall
+typealias TarwinCall = TarwinSyscall.TarwinCall
 
 func bytes(_ text: String) -> [UInt8] { Array(text.utf8) }
 

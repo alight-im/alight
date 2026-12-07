@@ -1,14 +1,29 @@
 import LibTesseraNative
+import LibTesseraServiceTransport
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
 import TarwinIPC
+import TarwinIPCServices
 import TarwinTime
+import TarwinTrace
 
 // Measures the user-side cost of each kind of LibTessera operation: what an
 // application pays before and after the trap itself. The gate answers at
 // once, so the numbers are LibTessera's own work. Run:
 //   swift run -c release libtessera-bench
+
+func makeBenchmarkLifecycleEvent() -> [UInt8] {
+  var storage = [UInt8](repeating: 0, count: 128)
+  guard let length = try? storage.withUnsafeMutableBytes({ raw in
+    try SystemProtocol.encodeLifecycleEvent(
+      sequence: 1, state: .foreground, deadline: nil, needsAck: false, into: raw)
+  }) else { return [] }
+  return Array(storage[..<length])
+}
+
+let benchmarkLifecycleEvent = makeBenchmarkLifecycleEvent()
+precondition(!benchmarkLifecycleEvent.isEmpty)
 
 /// Answers every call with success and counts the words it was handed.
 struct CountingGate: NativeGate {
@@ -16,6 +31,15 @@ struct CountingGate: NativeGate {
   var sum: UInt64 = 0
   mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
     sum &+= number &+ registers[0]
+    if number == TarwinCall.channelRead,
+      let out = UnsafeMutableRawPointer(bitPattern: UInt(registers[1])),
+      registers[2] >= UInt64(benchmarkLifecycleEvent.count)
+    {
+      benchmarkLifecycleEvent.withUnsafeBytes { source in
+        UnsafeMutableRawBufferPointer(start: out, count: source.count).copyMemory(from: source)
+      }
+      return CallResult(first: UInt64(benchmarkLifecycleEvent.count), second: 0)
+    }
     if number == TarwinCall.deviceRootSnapshotNode || number == TarwinCall.deviceRootChangeEvent {
       let event = number == TarwinCall.deviceRootChangeEvent
       let count = event ? 66 : 64
@@ -33,6 +57,11 @@ struct CountingGate: NativeGate {
         }
       }
     }
+    if number == TarwinCall.performanceSessionCreate {
+      return CallResult(
+        first: 1,
+        second: registers[0] & PerformanceSessionCreateFlags.sampleRing != 0 ? 2 : 0)
+    }
     if number == TarwinCall.launchNext, let out = UnsafeMutableRawPointer(bitPattern: UInt(registers[1])) {
       out.initializeMemory(as: UInt8.self, repeating: 0, count: 144)
       out.storeBytes(of: UInt64(1), toByteOffset: 0, as: UInt64.self)
@@ -40,6 +69,40 @@ struct CountingGate: NativeGate {
       out.storeBytes(of: UInt64(StartupTag.executable.rawValue), toByteOffset: 128, as: UInt64.self)
       out.storeBytes(of: UInt64(3), toByteOffset: 136, as: UInt64.self)
       return CallResult(first: 144)
+    }
+    if number == TarwinCall.objectInfo,
+      let out = UnsafeMutableRawPointer(bitPattern: UInt(registers[3]))
+    {
+      let topic = UInt32(truncatingIfNeeded: registers[1])
+      let count: Int
+      switch topic {
+      case ObjectType.process.rawValue: count = ProcessInfo.byteCount
+      case ObjectType.thread.rawValue: count = ThreadInfo.byteCount
+      case ObjectType.job.rawValue: count = JobInfo.byteCount
+      case ObjectType.wakeLock.rawValue: count = WakeLockInfo.byteCount
+      case ObjectType.stream.rawValue: count = StreamInfo.byteCount
+      case ObjectType.memory.rawValue: count = MemoryInfo.byteCount
+      case ObjectType.endpoint.rawValue: count = EndpointInfo.byteCount
+      case ObjectType.node.rawValue: count = NodeInfo.byteCount
+      case ObjectType.file.rawValue: count = FileInfo.byteCount
+      default: count = 0
+      }
+      if count != 0, registers[4] >= UInt64(count) {
+        out.initializeMemory(as: UInt8.self, repeating: 0, count: count)
+        // A nonzero owning or parent identity in every record keeps the
+        // decode of the same fixed wire shape measurable without depending
+        // on any enumeration's value.
+        out.storeBytes(of: UInt64(1).littleEndian, toByteOffset: 8, as: UInt64.self)
+        if topic == ObjectType.memory.rawValue {
+          // A committed byte cannot exceed a zero-sized object in the strict
+          // version-1 record; give the benchmark object one page.
+          out.storeBytes(of: UInt64(4096).littleEndian, toByteOffset: 0, as: UInt64.self)
+        }
+        if count == FileInfo.byteCount {
+          out.storeBytes(of: OpenMode.read.rawValue.littleEndian, toByteOffset: 28, as: UInt32.self)
+        }
+        return CallResult(first: UInt64(count))
+      }
     }
     return CallResult(first: 1)
   }
@@ -108,6 +171,73 @@ measure("wide call, 7 words (Timer.setPeriodic)", iterations: iterations) { i in
 // A call that exchanges a fixed record keeps it in its own stack frame.
 measure("record call (Handle.info)", iterations: iterations) { i in
   _ = try? tessera.handleInfo(Handle(raw: UInt64(i) | 1))
+}
+
+// Memory.map's user-side cost is its impossible-shape validation plus the
+// same six-word marshal; the object type and backing decisions remain in
+// the kernel and therefore cost nothing here.
+measure("Memory.map marshal", iterations: iterations) { i in
+  _ = try? tessera.memoryMap(
+    Handle(raw: UInt64(i) | 1), offset: 0, length: 4096, protection: .read,
+    hint: 1 << 43)
+}
+
+// Namespace and file submission validation is one mask test on the way to
+// the same fixed-width marshal path.
+do {
+  let component = [UInt8](arrayLiteral: 0x78)
+  component.withUnsafeBytes { name in
+    measure("namespace Node.create marshal", iterations: iterations) { _ in
+      try? tessera.nodeCreate(
+        directory: Handle(raw: 0x20), name: name, kind: .file, rights: .same,
+        port: Handle(raw: 9), key: 1)
+    }
+  }
+  measure("file File.open marshal", iterations: iterations) { _ in
+    try? tessera.fileOpen(
+      Handle(raw: 0x20), mode: [.read, .noCache], port: Handle(raw: 9), key: 1)
+  }
+  measure("file File.allocate marshal", iterations: iterations) { _ in
+    try? tessera.fileAllocate(
+      Handle(raw: 0x21), offset: 0, length: 4096, options: .zeroRange,
+      port: Handle(raw: 9), key: 1)
+  }
+}
+
+// Typed task records are fixed object-info decodes: the 96-byte process
+// record is the largest of the three and the two 48-byte records isolate
+// the common path.
+do {
+  let object = Handle(raw: 0x2f)
+  var decoded: UInt64 = 0
+  measure("Object.info typed Process record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.processInfo(object).processId) ?? 0
+  }
+  measure("Object.info typed Thread record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.threadInfo(object).threadId) ?? 0
+  }
+  measure("Object.info typed Job record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.jobInfo(object).jobId) ?? 0
+  }
+  measure("Object.info typed WakeLock record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.wakeLockInfo(object).processId) ?? 0
+  }
+  measure("Object.info typed Stream record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.streamInfo(object).latency) ?? 0
+  }
+  measure("Object.info typed Memory record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.memoryInfo(object).committed) ?? 0
+  }
+  measure("Object.info typed Endpoint record", iterations: iterations) { _ in
+    decoded &+= UInt64((try? tessera.endpointInfo(object).state) ?? 0)
+  }
+  measure("Object.info typed Node record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.nodeObjectInfo(object).nodeId) ?? 0
+  }
+  measure("Object.info typed File record", iterations: iterations) { _ in
+    decoded &+= (try? tessera.fileObjectInfo(object).nodeId) ?? 0
+  }
+  precondition(decoded != 0)
 }
 
 // A DeviceRoot record is the largest fixed record this library decodes:
@@ -440,6 +570,21 @@ measure("System lifecycle event encode and decode", iterations: iterations) { i 
 }
 precondition(encodedSystemEvents != 0)
 
+// The runtime event composition pays one channel read plus strict validation
+// of the exact bytes and handles received; ownership does not allocate.
+var systemEventMessage = [UInt8](repeating: 0, count: 128)
+var systemEventHandles = [Handle](repeating: .invalid, count: 1)
+var systemReadEvents = 0
+measure("System event channel read composition", iterations: iterations) { _ in
+  let delivery = try? systemEventMessage.withUnsafeMutableBytes { raw in
+    try systemEventHandles.withUnsafeMutableBufferPointer { handles in
+      try tessera.systemReadEvent(Handle(raw: 9), bytes: raw, handles: handles)
+    }
+  }
+  if case .lifecycle? = delivery?.event { systemReadEvents &+= 1 }
+}
+precondition(systemReadEvents != 0)
+
 // A network event copies exactly its opaque summary: the producer's cost is
 // linear in the body and otherwise independent of subscriber count.
 for size in [64, 4096] {
@@ -541,6 +686,38 @@ for count in [16, 128, 1024] {
   }
 }
 
+// A replacement entitlement page is object-info discovery, one Memory read
+// and the same strict sorted-table parse. The kernel side is immediate here,
+// so the measurement isolates LibTessera's fixed composition cost.
+var replacementNames: [[UInt8]] = (0..<64).map { Array("tessera.replacement.\($0 + 100)".utf8) }
+replacementNames.sort { $0.lexicographicallyPrecedes($1) }
+var encodedReplacement = [UInt8](repeating: 0, count: 4096)
+let replacementBodyLength = encodedReplacement.withUnsafeMutableBytes { raw -> Int in
+  var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 0, version: 0))
+  encoder.beginVector(count: replacementNames.count)
+  for name in replacementNames {
+    name.withUnsafeBytes { encoder.put(bytes: $0) }
+    encoder.putPresence(false)
+  }
+  return ((try? encoder.finish()) ?? MessageHeader.byteCount) - MessageHeader.byteCount
+}
+precondition(replacementBodyLength != 0)
+var replacementMemoryBytes = [UInt8](repeating: 0, count: 4096)
+for index in 0..<replacementBodyLength {
+  replacementMemoryBytes[index] = encodedReplacement[MessageHeader.byteCount + index]
+}
+var replacementOffsets = [UInt32](repeating: 0, count: replacementNames.count)
+var replacementReads = 0
+measure("entitlement replacement Memory read", iterations: 20_000) { _ in
+  let set = try? replacementMemoryBytes.withUnsafeMutableBytes { raw in
+    try replacementOffsets.withUnsafeMutableBufferPointer { offsets in
+      try tessera.entitlementSet(memory: Handle(raw: 0xE171), bytes: raw, offsets: offsets)
+    }
+  }
+  if set?.count == replacementNames.count { replacementReads &+= 1 }
+}
+precondition(replacementReads != 0)
+
 let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
 word.initialize(to: Atomic(0))
 measure("owner lock + unlock, uncontended", iterations: iterations) { _ in
@@ -634,6 +811,67 @@ do {
   page.deallocate()
 }
 
+// Exception-offer decoding is zero-copy validation. It checks the scalars,
+// bounds the two counts and lends the vectors; it never scans or copies
+// register or backtrace words, so the largest legal channel message costs no
+// more than a small offer.
+for vectorWords in [32, 8_181] {
+  let registerWords = vectorWords / 2
+  let backtraceWords = vectorWords - registerWords
+  let byteCount = 88 + vectorWords * 8
+  var offerBytes = [UInt8](repeating: 0, count: byteCount)
+  offerBytes.withUnsafeMutableBytes { raw in
+    Wire.put(UInt64(0x4455_6677), raw, 0)
+    Wire.put(ExceptionReport.ordinal, raw, 8)
+    Wire.put(MessageFlags.event.rawValue, raw, 16)
+    Wire.put(ExceptionReport.interfaceVersion, raw, 20)
+    Wire.put(UInt32(2), raw, 24)
+    Wire.put(UInt32(4), raw, 28)
+    Wire.put(UInt64(0x1111), raw, 40)
+    Wire.put(UInt64(0x2222), raw, 48)
+    Wire.put(UInt64(0x3333_4444), raw, 56)
+    Wire.put(UInt64(registerWords), raw, 72)
+    let backtraceCountOffset = 80 + registerWords * 8
+    Wire.put(UInt64(backtraceWords), raw, backtraceCountOffset)
+  }
+  var decodedOffers = 0
+  measure("exception offer decode, \(vectorWords) vector words", iterations: iterations) { _ in
+    decodedOffers &+= offerBytes.withUnsafeBytes { raw in
+      ExceptionReport(wire: raw, handles: UnsafeBufferPointer(start: nil, count: 0)) == nil ? 0 : 1
+    }
+  }
+  precondition(decodedOffers == iterations)
+}
+
+// Interpreting an exact aarch64 register snapshot is constant-time borrowing:
+// it checks the vector width and decodes only the register the consumer asks
+// for. The vector bytes stay in the report.
+var aarch64OfferBytes = [UInt8](repeating: 0, count: 88 + 34 * 8)
+aarch64OfferBytes.withUnsafeMutableBytes { raw in
+  Wire.put(ExceptionReport.ordinal, raw, 8)
+  Wire.put(MessageFlags.event.rawValue, raw, 16)
+  Wire.put(ExceptionReport.interfaceVersion, raw, 20)
+  Wire.put(UInt64(1), raw, 24)
+  Wire.put(UInt64(0x77), raw, 32)
+  Wire.put(UInt64(0x1111), raw, 40)
+  Wire.put(UInt64(0x2222), raw, 48)
+  Wire.put(UInt64(0x3333_4444), raw, 56)
+  Wire.put(UInt64(34), raw, 72)
+  Wire.put(UInt64(1), raw, 80)
+  Wire.put(UInt64(0), raw, 80 + 34 * 8)
+}
+let aarch64Offer = aarch64OfferBytes.withUnsafeBytes { raw in
+  ExceptionReport(wire: raw, handles: UnsafeBufferPointer(start: nil, count: 0))
+}
+precondition(aarch64Offer?.registers.aarch64 != nil)
+var interpretedRegisters: UInt64 = 0
+measure("aarch64 exception register view", iterations: iterations) { iteration in
+  if let snapshot = aarch64Offer?.registers.aarch64 {
+    interpretedRegisters &+= snapshot.x(iteration % 31) ?? 0
+  }
+}
+precondition(interpretedRegisters != 0)
+
 // Crash-report decoding is zero-copy validation. It bounds counts and then
 // lends the vectors; it never scans or copies their words, so the largest
 // legal channel message costs no more than a small report.
@@ -692,6 +930,67 @@ measure("service reply and receive (4 KiB buffer, 8 handles)", iterations: itera
     requestHandles.withUnsafeMutableBufferPointer {
       _ = try? tessera.serviceReplyAndReceive(
         Handle(raw: 5), transaction: 77, message: message, responseBytes: 280, handles: $0)
+    }
+  }
+}
+
+// The production service transport adapters add only fixed typed-handle
+// conversion around those syscalls. The empty shape isolates the adapter;
+// the full 64-handle shape measures the largest conversion a channel message
+// can require. The gate answers at once, so no scheduler or wire work is in
+// these figures. It reports a full received handle vector so the receiving
+// direction pays its real copy-out shape rather than measuring only empty
+// messages.
+struct ServiceTransportBenchGate: NativeGate {
+  let isa = CallISA.aarch64
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    // Answer with one header-only next request carrying as many handles as
+    // the operation offered room for. That keeps every conversion successful
+    // and makes the largest shape copy the full vector in both directions.
+    if number == TarwinCall.serviceReceive {
+      return CallResult(first: 1, second: 24 << 32 | registers[4])
+    }
+    if number == TarwinCall.serviceReply {
+      let room = (registers[5] >> 32) & 0x7FFF_FFFF
+      return CallResult(first: 1, second: 24 << 32 | room)
+    }
+    return CallResult(first: 1)
+  }
+}
+var serviceTransport = LibTesseraServiceChannel(
+  tessera: LibTessera(gate: ServiceTransportBenchGate()), endpoint: Handle(raw: 5))
+var transportWords = [UInt64](repeating: 0, count: 64)
+for handleCount in [0, 64] {
+  measure("service transport receive (\(handleCount)-handle capacity)", iterations: iterations) { _ in
+    loopBuffer.withUnsafeMutableBytes { message in
+      transportWords.withUnsafeMutableBufferPointer { words in
+        let capacity = UnsafeMutableBufferPointer(
+          start: words.baseAddress, count: handleCount)
+        _ = serviceTransport.receive(into: message, handles: capacity)
+      }
+    }
+  }
+  measure("service transport reply+receive (\(handleCount) handles)", iterations: iterations) { _ in
+    loopBuffer.withUnsafeMutableBytes { message in
+      transportWords.withUnsafeMutableBufferPointer { words in
+        let capacity = UnsafeMutableBufferPointer(
+          start: words.baseAddress, count: handleCount)
+        _ = serviceTransport.replyAndReceive(
+          transaction: 77, message: message, responseBytes: 280,
+          responseHandles: handleCount, handles: capacity)
+      }
+    }
+  }
+}
+var eventTransport = LibTesseraEventChannel(
+  tessera: LibTessera(gate: CountingGate()), endpoint: Handle(raw: 5))
+for handleCount in [0, 64] {
+  measure("event transport write (\(handleCount) handles)", iterations: iterations) { _ in
+    loopBuffer.withUnsafeBytes { message in
+      transportWords.withUnsafeBufferPointer { words in
+        _ = eventTransport.writeEvent(
+          message, handles: UnsafeBufferPointer(start: words.baseAddress, count: handleCount))
+      }
     }
   }
 }
@@ -828,6 +1127,79 @@ for entries: UInt32 in [64, 65_536] {
             while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
           }
         }
+      }
+    }
+  }
+
+  // The typed wide operations pay their canonical encoding cost in user
+  // memory before the one-record write. Slots rotate only after the kernel
+  // reader has consumed their submissions, so the benchmark does not mutate
+  // bytes an unconsumed operation can still name; immutable input bytes may
+  // be shared by every operation because they remain valid throughout.
+  let slots = 64
+  let launchSlotBytes = LaunchOptions.byteCount + LibTesseraNative.StartupEntry.byteCount
+  let launchSlots = UnsafeMutableRawBufferPointer.allocate(byteCount: slots * launchSlotBytes, alignment: 8)
+  let launchNameBytes = Array("worker".utf8)
+  let launchName = UnsafeMutableRawBufferPointer.allocate(byteCount: launchNameBytes.count, alignment: 1)
+  let startupEntries = UnsafeMutableBufferPointer<LibTesseraNative.StartupEntry>.allocate(capacity: 1)
+  let tokenSlots = UnsafeMutableRawBufferPointer.allocate(byteCount: slots * InteractionToken.byteCount, alignment: 8)
+  let authorizationTails = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: slots * 3)
+  let capabilityBytes = Array("tessera.camera".utf8)
+  let capability = UnsafeMutableRawBufferPointer.allocate(byteCount: capabilityBytes.count, alignment: 1)
+  defer {
+    launchSlots.deallocate()
+    launchName.deallocate()
+    startupEntries.deallocate()
+    tokenSlots.deallocate()
+    authorizationTails.deallocate()
+    capability.deallocate()
+  }
+  launchNameBytes.withUnsafeBytes { launchName.copyMemory(from: $0) }
+  startupEntries.initializeElement(
+    at: 0, to: LibTesseraNative.StartupEntry(tag: .stdIn, rights: UInt32(Rights.read.rawValue), handle: Handle(raw: 61)))
+  capabilityBytes.withUnsafeBytes { capability.copyMemory(from: $0) }
+  var launchOptions = LaunchOptions()
+  launchOptions.flags = .suspended
+  let token = InteractionToken(id: GrantId(low: 11, high: 22), surfaceId: 33, issued: 44)
+  measure("ring submission, Process.launch (\(entries) entries)", iterations: iterations) { i in
+    let slot = i & (slots - 1)
+    while true {
+      do {
+        let start = slot * launchSlotBytes
+        let storage = UnsafeMutableRawBufferPointer(rebasing: launchSlots[start..<start + launchSlotBytes])
+        try ring.processLaunch(
+          executable: Handle(raw: 60), options: launchOptions,
+          name: UnsafeRawBufferPointer(launchName),
+          initialHandles: UnsafeBufferPointer(startupEntries), storage: storage, key: UInt64(i))
+        if slot == slots - 1 {
+          while kernelReader.drain(budget: 64, capture: { _ in true }).count != 0 {}
+        }
+        return
+      } catch {
+        while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
+      }
+    }
+  }
+  measure("ring submission, Authorization.request (\(entries) entries)", iterations: iterations) {
+    i in
+    let slot = i & (slots - 1)
+    while true {
+      do {
+        let tokenStart = slot * InteractionToken.byteCount
+        let tokenStorage = UnsafeMutableRawBufferPointer(
+          rebasing: tokenSlots[tokenStart..<tokenStart + InteractionToken.byteCount])
+        let tailStart = slot * 3
+        let tail = UnsafeMutableBufferPointer(rebasing: authorizationTails[tailStart..<tailStart + 3])
+        try ring.authorizationRequest(
+          presence: Handle(raw: 80), capability: UnsafeRawBufferPointer(capability),
+          parameters: UnsafeRawBufferPointer(start: nil, count: 0), token: token,
+          tokenStorage: tokenStorage, tail: tail, key: UInt64(i))
+        if slot == slots - 1 {
+          while kernelReader.drain(budget: 64, capture: { _ in true }).count != 0 {}
+        }
+        return
+      } catch {
+        while kernelReader.drain(budget: 64, capture: { _ in true }).count == 64 { taken += 64 }
       }
     }
   }
@@ -1159,6 +1531,20 @@ do {
     try? tessera.performanceSessionStart(
       session, CounterSelection(event: .instructions, period: UInt64(4096 + i & 1023)))
   }
+  measure("performance sampling session created", iterations: iterations) { _ in
+    if let created = try? tessera.performanceSessionCreateWithSampleRing(
+      scope: .process, target: Handle(raw: 8))
+    {
+      decoded &+= created.session.raw &+ created.sampleRing.raw
+    }
+  }
+  measure("system sampling session created", iterations: iterations) { _ in
+    if let created = try? tessera.performanceSessionCreateSystemWithSampleRing(
+      debug: Handle(raw: 7))
+    {
+      decoded &+= created.session.raw &+ created.sampleRing.raw
+    }
+  }
   for addresses in [2, 256] {
     var record = [UInt8](repeating: 0, count: 24 + addresses * 8)
     record[0] = 1
@@ -1314,6 +1700,202 @@ do {
   }
   page.deallocate()
   bitmap.deallocate()
+}
+
+
+// Attestation evidence parsing is one exact envelope validation, while
+// transcript reconstruction copies only the canonical transcript a quote
+// backend signs. Measure a small evidence tail and a large identity
+// certificate to keep the operation proportional to evidence consumed.
+func benchPut32(_ value: UInt32, into bytes: inout [UInt8], at offset: Int) {
+  for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt32(index * 8)) }
+}
+func benchPut64(_ value: UInt64, into bytes: inout [UInt8], at offset: Int) {
+  for index in 0..<8 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+}
+func benchMeasurement(_ seed: UInt64) -> AttestationMeasurement {
+  AttestationMeasurement(w0: seed, w1: seed &+ 1, w2: seed &+ 2, w3: seed &+ 3)
+}
+func benchMeasurements(_ seed: UInt64) -> AttestationMeasurements {
+  AttestationMeasurements(
+    bootSet: benchMeasurement(seed), bootConfiguration: benchMeasurement(seed &+ 10),
+    earlyProcesses: benchMeasurement(seed &+ 20), systemSnapshot: benchMeasurement(seed &+ 30),
+    softRebootBootSet: benchMeasurement(seed &+ 40))
+}
+do {
+  for certificateBytes in [64, 16_384] {
+    let nonceBytes = 32
+    let quoteBytes = 128
+    let total = AttestationStatement.fixedByteCount + nonceBytes + certificateBytes + quoteBytes
+    var envelope = [UInt8](repeating: 0, count: total)
+    envelope[0] = 0x54
+    envelope[1] = 0x41
+    envelope[2] = 0x53
+    envelope[3] = 0x31
+    envelope[4] = 1
+    envelope[5] = 1
+    benchPut32(UInt32(nonceBytes), into: &envelope, at: 8)
+    benchPut32(UInt32(certificateBytes), into: &envelope, at: 12)
+    benchPut32(UInt32(quoteBytes), into: &envelope, at: 16)
+    for measurement in 0..<5 {
+      for word in 0..<4 {
+        benchPut64(
+          UInt64(measurement * 4 + word + 1), into: &envelope,
+          at: 24 + measurement * 32 + word * 8)
+      }
+    }
+    for index in (AttestationStatement.fixedByteCount)..<total { envelope[index] = UInt8(truncatingIfNeeded: index) }
+    let transcriptBytes = 192 + nonceBytes + certificateBytes
+    let transcript = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: transcriptBytes, alignment: 8)
+    transcript.initializeMemory(as: UInt8.self, repeating: 0)
+    envelope.withUnsafeBytes { wire in
+      if let statement = AttestationStatement(wire: wire) {
+        measure(
+          "attestation transcript write (\(certificateBytes) cert bytes)",
+          iterations: iterations / 100
+        ) { _ in
+          if statement.writeTranscript(into: transcript) == transcriptBytes {
+            decoded &+= UInt64(transcript[0])
+          }
+        }
+        measure(
+          "attestation envelope parse (\(certificateBytes) cert bytes)",
+          iterations: iterations
+        ) { _ in
+          if AttestationStatement(wire: wire) != nil { decoded &+= 1 }
+        }
+
+        // The application-facing security-service request is fixed wire
+        // work: nonce validation and one Bytes field on encode, then strict
+        // schema validation plus the same envelope parse on the reply.
+        var serviceRequest = [UInt8](repeating: 0, count: 128)
+        serviceRequest.withUnsafeMutableBytes { requestStorage in
+          measure(
+            "attestation service request encode (\(certificateBytes) cert bytes)",
+            iterations: iterations
+          ) { _ in
+            if let length = try? AttestationProtocol.encodeRequestAttestation(
+              nonce: statement.nonce, into: requestStorage)
+            {
+              decoded &+= UInt64(length)
+            }
+          }
+        }
+
+        var serviceReply = [UInt8](repeating: 0, count: total + 64)
+        let replyLength = serviceReply.withUnsafeMutableBytes { replyStorage -> Int in
+          var encoder = MessageEncoder(
+            bytes: replyStorage,
+            header: MessageHeader(
+              transactionId: 1, ordinal: AttestationProtocol.requestAttestation,
+              flags: [.response], version: AttestationProtocol.version))
+          encoder.put(bytes: UnsafeRawBufferPointer(
+            start: wire.baseAddress, count: wire.count))
+          return (try? encoder.finish()) ?? 0
+        }
+        serviceReply.withUnsafeBytes { replyStorage in
+          let replyWire = UnsafeRawBufferPointer(rebasing: replyStorage[..<replyLength])
+          measure(
+            "attestation service reply decode (\(certificateBytes) cert bytes)",
+            iterations: iterations
+          ) { _ in
+            if let statement = try? AttestationProtocol.requestAttestationReply(
+              bytes: replyWire, handles: UnsafeBufferPointer(start: nil, count: 0),
+              transactionId: 1)
+            {
+              decoded &+= UInt64(statement.nonce.count)
+            }
+          }
+        }
+
+        // The validation boundary composes policy, catalog lookup,
+        // transcript reconstruction and the two cryptographic callbacks. A
+        // one-entry catalog isolates that boundary here; catalog scaling is
+        // measured separately below.
+        let oneMeasurement = UnsafeMutableBufferPointer<AttestationMeasurements>.allocate(
+          capacity: 1)
+        oneMeasurement[0] = statement.measurements
+        if let validationCatalog = AttestationMeasurementCatalog(
+          sortedUnique: UnsafeBufferPointer(oneMeasurement))
+        {
+          measure(
+            "attestation validation boundary (\(certificateBytes) cert bytes)",
+            iterations: iterations / 100
+          ) { _ in
+            if statement.validateBound(
+              expectedNonce: statement.nonce,
+              trustedMeasurements: validationCatalog,
+              certifiedReleaseRoot: false,
+              enrolledUserRoot: true,
+              measuredDeveloperMode: true,
+              measuredDebugImage: false,
+              transcriptStorage: transcript,
+              quoteValid: { _, _ in true },
+              identityChainValid: { _ in true })
+            {
+              decoded &+= 1
+            }
+          }
+        }
+        oneMeasurement.deallocate()
+      }
+    }
+    transcript.deallocate()
+  }
+
+  // Verification looks measurements up in train history. The borrowing
+  // catalog validates order once; these measurements exercise hit and miss
+  // lookup in a 1,024-entry table without scanning it.
+  let catalogCount = 1_024
+  let catalogStorage = UnsafeMutableBufferPointer<AttestationMeasurements>.allocate(
+    capacity: catalogCount)
+  for index in 0..<catalogCount {
+    catalogStorage[index] = benchMeasurements(UInt64(index) * 100)
+  }
+  if let catalog = AttestationMeasurementCatalog(
+    sortedUnique: UnsafeBufferPointer(catalogStorage))
+  {
+    measure("attestation measurement catalog hit (1024 entries)", iterations: iterations) { i in
+      if catalog.contains(catalogStorage[(i * 37) % catalogCount]) { decoded &+= 1 }
+    }
+    measure("attestation measurement catalog miss (1024 entries)", iterations: iterations) { i in
+      var absent = catalogStorage[(i * 37) % catalogCount]
+      absent.bootSet.w0 &+= 1
+      if !catalog.contains(absent) { decoded &+= 1 }
+    }
+  }
+  catalogStorage.deallocate()
+}
+
+// `Log.kernelText` is bounded by the answer's byte limit, not by boot
+// history. Fill an unattended production ring well beyond its capacity, then
+// measure small and large reads over its newest records.
+if let logBytes = KernelLog.storageBytes(capacity: 1_024) {
+  let logStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(logBytes), alignment: 4096)
+  if let kernelLog = KernelLog(
+    storage: logStorage, capacity: 1_024, filter: KernelLogFilter(defaultLevel: .trace)),
+    let kernelLogReader = KernelLogTextReader(mapping: kernelLog.ringRegion)
+  {
+    _ = kernelLog.setUnattended(true, cpu: 0)
+    for ordinal in 0..<20_000 {
+      let message = Array("boot \(ordinal)".utf8)
+      _ = kernelLog.log(
+        .boot, .info, cpu: 0, at: { UInt64(ordinal) &* 1_000 }, length: UInt64(message.count),
+        byte: { message[Int($0)] })
+    }
+    for limit in [256, 4096] {
+      let textOut = UnsafeMutableRawBufferPointer.allocate(byteCount: limit, alignment: 8)
+      measure(
+        "kernel log text read (\(limit) bytes after 20,000 records)",
+        iterations: limit == 256 ? 100_000 : 10_000
+      ) { _ in
+        decoded &+= UInt64((try? tessera.logKernelText(ring: kernelLogReader, limit: limit, out: textOut)) ?? 0)
+      }
+      textOut.deallocate()
+    }
+  }
+  logStorage.deallocate()
 }
 
 print("checksum \(tessera.gate.sum &+ decoded)")

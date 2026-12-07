@@ -98,6 +98,20 @@ public struct ProcessInfo: Equatable, Sendable {
     mappedBytes = Wire.u64(b, 72)
     terminationReason = Wire.u32(b, 80)
   }
+
+  /// Strictly decode a complete version-1 object record. Closed lifecycle
+  /// enumerants and every reserved byte must be in schema; impossible kernel
+  /// state is never partially exposed as process evidence.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard ProcessInfo.State(rawValue: state) != nil,
+      Wire.u8(b, 28) <= 1,
+      Wire.u8(b, 29) == 0, Wire.u8(b, 30) == 0, Wire.u8(b, 31) == 0,
+      ProcessInfo.TerminationReason(rawValue: terminationReason) != nil,
+      Wire.u32(b, 84) == 0, Wire.u64(b, 88) == 0
+    else { return nil }
+  }
 }
 
 public struct JobPolicy: Equatable, Sendable {
@@ -150,21 +164,99 @@ public struct JobInfo: Equatable, Sendable {
     residentBytes = Wire.u64(b, 32)
     cpuTime = Wire.u64(b, 40)
   }
+
+  /// Strictly decode a complete version-1 object record, including its
+  /// closed state enumeration and zero reserved word.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard JobInfo.State(rawValue: state) != nil, Wire.u32(b, 28) == 0 else { return nil }
+  }
+}
+
+/// Validates the launch facts the caller owns. Object type, rights,
+/// entitlement and job admission remain the kernel and Launcher's judgment.
+@inline(__always)
+func validateLaunchRequest(
+  name: UnsafeRawBufferPointer, initialHandles: UnsafeBufferPointer<StartupEntry>
+) throws(TesseraError) {
+  guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
+  guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
+  guard initialHandles.count <= LaunchOptions.maximumInitialHandles else {
+    throw TesseraError(.outOfRange)
+  }
+  for entry in initialHandles where !entry.tag.isParentSuppliable {
+    throw TesseraError(.invalidArgument)
+  }
+}
+
+/// Bytes of the canonical launch record for this many initial handles. One
+/// entry slot is present even for an empty vector so the record size and
+/// alignment are stable; its pointer is then zero and its bytes remain zero.
+@inline(__always)
+func launchRecordByteCount(initialHandleCount: Int) -> Int {
+  LaunchOptions.byteCount + max(initialHandleCount, 1) * StartupEntry.byteCount
+}
+
+/// Writes the exact little-endian launch record the kernel copies when it
+/// consumes `Process.launch`. Ring callers leave `zeroing` true because their
+/// caller-owned storage may previously have held another operation; the
+/// synchronous form passes false because its fixed frame is already zero.
+func encodeLaunchRecord(
+  options: LaunchOptions, name: UnsafeRawBufferPointer,
+  initialHandles: UnsafeBufferPointer<StartupEntry>, into bytes: UnsafeMutableRawBufferPointer,
+  zeroing: Bool = true
+) {
+  let byteCount = launchRecordByteCount(initialHandleCount: initialHandles.count)
+  precondition(bytes.count >= byteCount)
+  if zeroing { Wire.zero(bytes, 0..<byteCount) }
+  let entries = UnsafeMutableRawBufferPointer(rebasing: bytes[LaunchOptions.byteCount..<byteCount])
+  for i in 0..<initialHandles.count {
+    let entry = initialHandles[i]
+    Wire.put(entry.tag.rawValue, entries, i * 16)
+    Wire.put(entry.rights, entries, i * 16 + 4)
+    Wire.put(entry.handle.raw, entries, i * 16 + 8)
+  }
+  Wire.put(address(name.baseAddress), bytes, 0)
+  Wire.put(UInt64(name.count), bytes, 8)
+  Wire.put(options.arguments.raw, bytes, 16)
+  Wire.put(initialHandles.isEmpty ? 0 : address(entries.baseAddress), bytes, 24)
+  Wire.put(UInt32(initialHandles.count), bytes, 32)
+  Wire.put(options.flags.rawValue, bytes, 36)
+  Wire.put(options.job.raw, bytes, 40)
+  Wire.put(options.stackSize, bytes, 48)
 }
 
 extension LibTessera {
   /// The process's fixed version-1 `Object.info` record, typed as
   /// `ProcessInfo`.
+  ///
+  /// The record is one live kernel snapshot, not cached creation state: its
+  /// lifecycle fields, counts and CPU or memory figures can differ on every
+  /// call. `process` must carry Inspect; a short kernel answer is never
+  /// partially decoded.
   public mutating func processInfo(_ process: Handle) throws(TesseraError) -> ProcessInfo {
     try objectRecord(process, topic: ProcessInfo.topic, byteCount: ProcessInfo.byteCount) {
-      ProcessInfo(wire: $0)
+      (bytes) throws(TesseraError) in
+      guard let info = ProcessInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 
   /// The job's fixed version-1 `Object.info` record, typed as `JobInfo`.
+  ///
+  /// Population and memory figures are the job tree's live accounting at
+  /// the snapshot; no scan of the machine's jobs or processes is exposed or
+  /// implied. `job` must carry Inspect.
   public mutating func jobInfo(_ job: Handle) throws(TesseraError) -> JobInfo {
     try objectRecord(job, topic: JobInfo.topic, byteCount: JobInfo.byteCount) {
-      JobInfo(wire: $0)
+      (bytes) throws(TesseraError) in
+      guard let info = JobInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 
@@ -177,31 +269,11 @@ extension LibTessera {
     initialHandles: UnsafeBufferPointer<StartupEntry> = UnsafeBufferPointer(start: nil, count: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
-    guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
-    guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
-    guard initialHandles.count <= LaunchOptions.maximumInitialHandles else {
-      throw TesseraError(.outOfRange)
-    }
-    for entry in initialHandles where !entry.tag.isParentSuppliable {
-      throw TesseraError(.invalidArgument)
-    }
-    let entryBytes = max(initialHandles.count, 1) * StartupEntry.byteCount
-    try withLaunchRecord(LaunchOptions.byteCount + entryBytes) { (bytes) throws(TesseraError) in
-      let entries = UnsafeMutableRawBufferPointer(rebasing: bytes[LaunchOptions.byteCount...])
-      for i in 0..<initialHandles.count {
-        let entry = initialHandles[i]
-        Wire.put(entry.tag.rawValue, entries, i * 16)
-        Wire.put(entry.rights, entries, i * 16 + 4)
-        Wire.put(entry.handle.raw, entries, i * 16 + 8)
-      }
-      Wire.put(address(name.baseAddress), bytes, 0)
-      Wire.put(UInt64(name.count), bytes, 8)
-      Wire.put(options.arguments.raw, bytes, 16)
-      Wire.put(initialHandles.isEmpty ? 0 : address(entries.baseAddress), bytes, 24)
-      Wire.put(UInt32(initialHandles.count), bytes, 32)
-      Wire.put(options.flags.rawValue, bytes, 36)
-      Wire.put(options.job.raw, bytes, 40)
-      Wire.put(options.stackSize, bytes, 48)
+    try validateLaunchRequest(name: name, initialHandles: initialHandles)
+    try withLaunchRecord(launchRecordByteCount(initialHandleCount: initialHandles.count)) {
+      (bytes) throws(TesseraError) in
+      encodeLaunchRecord(
+        options: options, name: name, initialHandles: initialHandles, into: bytes, zeroing: false)
       _ = try call(
         TarwinCall.processLaunch, executable.raw, address(bytes.baseAddress), port.raw, key)
     }

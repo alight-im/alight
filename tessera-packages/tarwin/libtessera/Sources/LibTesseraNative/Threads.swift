@@ -64,6 +64,19 @@ public struct ThreadInfo: Equatable, Sendable {
     exitCode = Wire.i64(b, 24)
     cpuTime = Wire.u64(b, 32)
   }
+
+  /// Strictly decode a complete version-1 object record. The state and QoS
+  /// enumerations are closed for this version and the trailing reserved word
+  /// must remain zero; impossible producer state is never exposed as valid
+  /// scheduler evidence.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard ThreadInfo.State(rawValue: state) != nil,
+      Qos(rawValue: qos) != nil,
+      Wire.u64(b, 40) == 0
+    else { return nil }
+  }
 }
 
 extension LibTessera {
@@ -108,9 +121,17 @@ extension LibTessera {
   /// `ThreadInfo`. This is a convenience over the generic query only in
   /// schema selection; rights and object validity remain the kernel's
   /// judgment.
+  ///
+  /// The record is live scheduler and lifecycle state. Thread handles are
+  /// not transferable, so the query is meaningful to the owning process; the
+  /// kernel refuses a thread record whose owning lock is not the caller's.
   public mutating func threadInfo(_ thread: Handle) throws(TesseraError) -> ThreadInfo {
     try objectRecord(thread, topic: ThreadInfo.topic, byteCount: ThreadInfo.byteCount) {
-      ThreadInfo(wire: $0)
+      (bytes) throws(TesseraError) in
+      guard let info = ThreadInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 

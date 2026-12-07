@@ -47,6 +47,15 @@ public struct StreamInfo: Equatable, Sendable {
     bufferCount = Wire.u32(b, 56)
     bufferSize = Wire.u32(b, 60)
   }
+
+  /// Strictly decode a complete version-1 object record. The lifecycle
+  /// enumeration is closed for this version even though `StreamState` remains
+  /// raw-representable for additive completion payloads.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard state.rawValue <= StreamState.error.rawValue else { return nil }
+  }
 }
 
 extension StreamDescriptor {
@@ -142,11 +151,16 @@ public struct StreamEnds: Equatable, Sendable {
 }
 
 extension LibTessera {
-  /// `Object.info` of a stream, from either end.
+  /// `Object.info` of a stream, from either end. The complete fixed version-1
+  /// record is required; a shorter kernel answer is never decoded as if its
+  /// zero-filled prefix were live stream accounting.
   public mutating func streamInfo(_ stream: Handle) throws(TesseraError) -> StreamInfo {
-    try withRecord(StreamInfo.byteCount) { (bytes) throws(TesseraError) in
-      _ = try objectInfo(stream, topic: StreamInfo.topic, version: 1, out: bytes)
-      return StreamInfo(wire: UnsafeRawBufferPointer(bytes))
+    try objectRecord(stream, topic: StreamInfo.topic, byteCount: StreamInfo.byteCount) {
+      (bytes) throws(TesseraError) in
+      guard let info = StreamInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 

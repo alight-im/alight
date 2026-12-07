@@ -110,8 +110,12 @@ enum ReleasePackaging {
         over every preceding byte is the artifact's digest; release metadata names
         the artifact by it and reproduction is checked against it. Object paths are
         portable relative names with no dot components or host separators, so
-        extraction can never write outside its target directory; extraction refuses
-        a directory that already exists. Publication and mirror trees are enumerated
+        extraction can never write outside its target directory. The archive
+        namespace is byte-exact: on a case-insensitive or normalizing host
+        filesystem, extraction refuses object or parent paths the host would resolve
+        onto one another rather than merging two archive entries or putting a child
+        below the wrong logical parent. Extraction refuses a directory that already
+        exists. Publication and mirror trees are enumerated
         component by component rather than through a host path spelling: a nested
         directory always receives the archive's `/` separator on every host, while a
         literal backslash in a POSIX filename remains part of that one filename and
@@ -1361,6 +1365,17 @@ enum ReleasePackaging {
         count and the directory pass by path depth, so durability adds release-time
         work proportional to the objects being published rather than to mirror or
         release history.
+
+        Existing outputs are never replaced. The early existence check rejects the
+        common conflict, including a dangling symbolic link, and the publication rename
+        itself uses the host's atomic no-replace namespace operation on macOS, Linux
+        and Windows rather than trusting that check after concurrent output can race
+        it. An output conflict is part of the contract rather than a convenience
+        overwrite, because release automation must not lose the only copy of a
+        previously authenticated artifact or mistake a stale artifact for the one just
+        produced. Private staging directories are removed on failure; an
+        operator-visible output appears only after authentication and production
+        complete.
         """#)
 
         DocText("Library").docHeading(1).tocID("library")

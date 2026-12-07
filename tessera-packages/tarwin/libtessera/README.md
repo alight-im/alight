@@ -23,33 +23,46 @@ the A.3 argument block), enters once, and decodes the result.
 | `Kernel.swift` | `LibTessera<Gate>`, register and argument-block calls |
 | `Objects.swift` | Handles, `Object.*`, Event, EventPair |
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
-| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, the complete namespace and file operation banks, endpoint operations (LT-036), device and stream operations with caller-pinned wire storage, and every other asynchronous call by its number |
-| `Memory.swift` | Memory objects and mappings |
+| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, the complete namespace and file operation banks, endpoint operations (LT-036), device and stream operations with caller-pinned wire storage, process launch with its canonical startup record, grants/picker/authorization/settings with their token and wide-call tails, wake locks and scheduled wakes, and every other asynchronous call by its number |
+| `Memory.swift` | Memory objects, mappings and the strict fixed `MemoryInfo` object record |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance, exact 31-bit owner identities and wake chaining) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads; the trace-aware spawn also creates and initializes each thread's separate ring Memory object and returns its service association |
 | `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
-| `Processes.swift`, `Startup.swift`, `RuntimeStartup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, the allocation-free `runtimeStartup` composition and strict direct `StartupTable`, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
+| `Processes.swift`, `Startup.swift`, `RuntimeStartup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, the allocation-free `runtimeStartup` composition and strict direct `StartupTable`, `processArguments` and entitlement-set readback through startup or replacement Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
-| `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067); canonical producers for every defined event, including handle-carrying grant and entitlement events, fixed PowerInfo and RealtimeDetails records and raw network summaries |
-| `Namespace.swift`, `Files.swift` | Nodes, watches, files and caller-owned canonical wire storage for namespace ring records; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
+| `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067); canonical producers for every defined event, strict byte-and-handle event validation, the ownership-safe `systemReadEvent` composition, fixed PowerInfo and RealtimeDetails records and raw network summaries |
+| `Namespace.swift`, `Files.swift` | Nodes, watches, files, typed Node/File object-info records and caller-owned canonical wire storage for namespace ring records; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
 | `Grants.swift` | Grants, picker, authorization, settings; exact picker text/right shape validation, `GrantRecord` and its strict borrowing vector walk (LT-062) |
-| `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
+| `Network.swift` | Endpoints, the strict fixed `EndpointInfo` object record and a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams; `SensorKind`, typed canonical packed stream-format views, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061), and caller-owned canonical wire storage for stream ring records |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
-| `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
+| `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; strict fixed `StreamInfo` object records; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the train-private device calls for slots, register ranges, DMA buffers, interrupt completion, fences and the DeviceRoot registry; fixed DeviceRoot node and event records range-check every scalar before narrowing it while reserved filler remains ignored for version-1 compatibility |
-| `Power.swift` | Power record, the power page (`Power.read` from it never enters the kernel, LT-048), wake locks |
+| `Power.swift` | Power record, the power page (`Power.read` from it never enters the kernel, LT-048), wake locks and their fixed typed `Object.info` records |
 | `PowerService.swift` | The power service's nineteen train-private calls (sections 9.4 and 26): wake-lock inspection, thermal zones, polling-CPU policy, frequency ceilings, wake sources, process-energy accounts, machine shutdown and sleep, and PowerInfo baseline publication, through the `Power` resource |
 | `WorkIntervals.swift` | The five train-private work-interval calls (section 12.4): create, join, leave, begin and complete, by which the owner of a periodic production group tells the scheduler which threads work to one deadline |
 | `Random.swift` | `Random.fill` as `ThreadRandom.randomFill` (LT-060): per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
-| `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
+| `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; paired creation returns the sampling session and its ring Memory handle in the kernel's first/second result order (OB-140); start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
 | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
-| `Diagnostics.swift`, `Exceptions.swift`, `CrashReports.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, the train-private exception-lane control calls and strict borrowing `ExceptionReport` and `CrashReport` decoders (EX-223, EX-226), `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
+| `Diagnostics.swift`, `Exceptions.swift`, `CrashReports.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, the train-private exception-lane control calls and strict borrowing `ExceptionReport` and `CrashReport` decoders (EX-223, EX-226), including the exact-width aarch64, x64 and rv64 register snapshot layouts of LibTessera section 20.2, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
+| `KernelLogText.swift` | `Log.kernelText` as the logger service's bounded no-trap composition over the canonical kernel log ring: newest complete lines in dmesg form, exact byte suffixes, malformed-ring refusal and no consumer-tail movement |
+| `Attestation.swift` | Canonical `TAS1` attestation evidence and the application-facing `tessera.security` request protocol (section 25.6): `attestationRequest` sends a bounded fresh challenge over the service channel and returns a strict borrowing statement view of exactly the reply's envelope, with exact allocation-free transcript reconstruction, the borrowing binary-search measurement catalog and the allocation-free policy/transcript validation boundary |
+
+A second library product, `LibTesseraServiceTransport`, joins that core to
+the production transport-independent service machinery without putting the
+kernel's boot-service composition in every user program:
+`Sources/LibTesseraServiceTransport` implements
+`TarwinIPCServices.ServiceLoopChannel` over `Service.receive` and the fused
+waiting `Service.reply`, and `ServiceEventChannel` over one direct
+`Channel.write`. Both adapters convert between the service machinery's raw
+handle words and typed LibTessera handles in fixed 64-handle scratch, so a
+request, reply or event never allocates. Services that do not use the
+production loop or event writer can link `LibTesseraNative` alone.
 
 ## Tests
 
@@ -65,10 +78,19 @@ scheduler, so a contended `OwnerLock` really sleeps and is really woken.
 `ChannelKernelTests` sends wire-format messages and handles through the
 kernel's channel pair and its write, read and peek handlers
 (`TarwinChannelCalls`), and reads the kernel-built startup message from a
-bootstrap channel. `MemoryKernelTests` creates, reads, writes, slices,
+bootstrap channel. `ServiceTransportTests` runs the production
+`LibTesseraServiceTransport` adapters through the kernel's service-call
+context and scheduler-backed direct switch: two handle-carrying echo calls
+prove the fused reply-and-receive edge and its final fallback receive, and a
+published service event is read back from the kernel channel and decoded by
+the production event parser. `MemoryKernelTests` creates, reads, writes, slices,
 resizes, locks, maps, protects, queries, reserves and unmaps memory through
 the memory manager's object space, address space and call handlers
-(`TarwinMM`), then composes `processArguments` and the entitlement-set
+(`TarwinMM`). File handles go through the same public `memoryMap` entry:
+the test's stable pager backing proves shared and private file mappings,
+exact query identity and offset, rounded file occupancy, and the different
+write-authority rules of shared and copy-on-write views. The file then
+composes `processArguments` and the entitlement-set
 reader over the generic `Object.info` memory size and `Memory.read`.
 `RuntimeStartupTests` proves the whole startup composition over a scripted
 bootstrap channel: direct table lookup, duplicate-tag and zero-handle
@@ -96,9 +118,11 @@ kernel's own provider for them (`PerformanceSessionCalls` over
 `tarwin-trace/counters/session-kernel`; LT-040) with its handle calls, object
 space, task space and sealed resource directory (`SessionKernel.swift`): a
 process's and a thread's counts, a stop that collects two CPUs, the Debug
-resource for the whole machine, the right each call needs, a session refused
-in a process it was sent to, the counter freed by the last close, and a full
-session pool. Each CPU's counter unit advances when a test says so, and the
+resource for the whole machine, paired sampling creation whose ring backing is
+made by the test memory composition and initialized by the counter space, ring
+handles that outlive counting and repeated pair reclamation, the right each
+call needs, a session refused in a process it was sent to, the
+counter freed by the last close, and a full session pool. Each CPU's counter unit advances when a test says so, and the
 test is the context switch and the timer tick.
 `ProbeKernelTests` runs `Probe.attach` into the kernel's own provider for
 the call (`TarwinProbeKernel`, LT-042): its Probe objects, hook points,
@@ -209,6 +233,16 @@ that never enter the kernel.
 The test context writes exactly
 one kernel wire record into each caller-owned buffer and records the words the
 production decoder understood.
+`UserSideTests.wakeLockInfoDecodesItsCanonicalObjectRecordOnEveryISA` runs the
+typed WakeLock `Object.info` composition through the same five-word entry
+contract on all three ISAs: state, kind, owner, deadline and inline reasons up
+to the 64-byte boundary decode without allocation, bytes beyond the reason
+length remain unused capacity, and unknown enumerants, impossible lengths or a
+short producer answer are never partially decoded.
+`UserSideTests.streamInfoRequiresTheCompleteObjectRecordOnEveryISA` proves the
+same fixed-record rule at the Stream boundary: every accounting and geometry
+field decodes from one complete 64-byte answer on all three ISAs, while a short
+producer answer is `BadState` rather than a zero-padded partial snapshot.
 `ObjectKernelTests.workIntervalCallsReachTheKernelObjectOwner` runs the five
 work-interval calls (section 12.4, EX-188, LT-056) through the kernel's own
 `WorkIntervalCalls` provider and `KernelWorkIntervalSpace` on all three ISAs:
@@ -242,7 +276,12 @@ node and a bootstrap channel with `processCreate`, starts it once with
 with `Manage`, an executable node or a transferable channel, through the
 kernel's `ProcessCreationCalls`; the test stands in for the scheduler and
 for the memory manager's and loader's half of process creation. A job that
-is killed while already empty signals TERMINATED at once.
+is killed while already empty signals TERMINATED at once. The same task
+composition serves `Object.info`: typed Job, Process and Thread records are
+strictly decoded through the production object-property provider and task-space record
+writer on all three ISAs, live scheduler and footprint accounting changes
+later answers, and short buffers, wrong topics, future versions and missing
+Inspect rights keep their exact refusals.
 `TaskServicesKernelTests` runs `Thread.spawn` in its kernel-stack form,
 `Crash.setReporter` and `System.info` on the same kernel task context
 (`ThreadSpawnCalls`, `CrashReporterCalls` and `SystemInfoCalls`; LT-044). A
@@ -271,9 +310,10 @@ replacement and unbinding are observed in the lane set, authority and right
 refusals preserve it, and `debugAnswerException` consumes a live exchange
 raised by the kernel router, on all three ISAs. `ExceptionWireTests` compares
 the strict borrowing `ExceptionReport` decoder against the kernel's canonical
-exception-offer encoder across every cause and lane, and refuses damaged
-headers, malformed cause/TIR combinations, lane-subject disagreement, lying
-vector counts, truncation, trailing bytes and handle-carrying messages.
+exception-offer encoder across every cause and lane, including the exact
+largest channel message, and refuses damaged headers, malformed cause/TIR
+combinations, absent faulting-object identities, lane-subject disagreement,
+lying vector counts, truncation, trailing bytes and handle-carrying messages.
 `CrashReportWireTests` compares the strict borrowing `CrashReport` decoder
 against the kernel's canonical crash-report encoder and parser across every
 exception cause and memory termination, proves the exact largest channel
@@ -283,7 +323,11 @@ handle-carrying reports.
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
-(`TarwinIPCObservers.CorePortRingWork`) take them from the same memory.
+(`TarwinIPCObservers.CorePortRingWork`) take them from the same memory. Its
+wide-call coverage includes the exact namespace and stream tails plus process
+launch, grant request and authorization request operand order, canonical
+caller-pinned launch/picker/token storage, and local malformed-shape refusals
+that publish nothing.
 `ServiceKernelTests` runs the synchronous calls of section 16.4 between a
 client process and a server process on the kernel's own service context
 (`TarwinIPCKernel.KernelServiceContext` over its channel pool, service space
@@ -309,6 +353,12 @@ seed of another generation than the page shows is dropped, the kernel seeds
 no more threads than one sample covers, and a seed the kernel cannot write
 to the process seeds nothing. The test hands the kernel its boot seed and
 samples, reports the machine's generation and writes the page.
+`KernelLogTextTests` writes entries through the production `KernelLog` ring
+writer and reads them through `KernelLogTextReader`: exact dmesg-form lines,
+an exact newest-byte suffix that ends at a complete line, newest-only history
+after twenty thousand unattended writes, malformed shared evidence with no
+partial answer, output geometry refusals, and proof that neither the ring's
+head nor consumer tail moves and no kernel entry is made.
 `SharedPageTests` reads the host's own counter through `ArchitecturalCounter`
 under a time page the kernel's writer calibrated, reads every `System.info`
 topic from the page the kernel's `PublishedSystemInfo` writes with no kernel
@@ -448,7 +498,7 @@ Both need `swiftc`, `clang`, `ld.lld`, `llvm-objcopy`, `llvm-objdump` and
 prints the user-side cost per operation (marshalling, wire format, the
 `DeviceInfo` and `GrantRecord` vector walks and System service-list decoding at 16 and 1024 records, path
 check, launch-info creation and strict decoding at 0, 64 and 512 arguments and typed-URL creation,
-entitlement-page parsing and lookup,
+entitlement-page parsing, replacement-Memory composition and lookup,
 uncontended lock, shared-page reads, the
 machine's counter and a clock read through the time page, a `System.info`
 record from its shared page, a generation check and a random draw, serving a
@@ -456,14 +506,17 @@ call and a server loop round (reply and next receive in one call), TLS layout, a
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
 from one handle to 2048, endpoint u32 option set/get marshalling and a
-picker-present record marshal, a ring submission of a file read, a timer and
-an endpoint `sendTo`, the device end of a stream, with a ring of
-two slots and of thirty-two, the time service's three clock calls, a PowerInfo baseline publication, a performance session read and start, a
-sample record of 2 and of 256 addresses, a probe attachment with no maps
+picker-present record marshal, a ring submission of a file read, a timer,
+an endpoint `sendTo`, a process launch with its startup record and an
+authorization request with its wide-call tail, the device end of a stream, with a ring of
+two slots and of thirty-two, the time service's three clock calls, Memory.map validation and marshalling, typed Process, Thread, Job, WakeLock, Stream, Memory, Endpoint, Node and File `Object.info` record decoding, a PowerInfo baseline publication, a performance session read, start and
+paired sampling creation, a sample record of 2 and of 256 addresses, a probe
+attachment with no maps
 and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, a performance-sample ring record read from a byte ring of 4,096 and
-of 65,536 bytes, and a trace event of a disabled category and one written
-to a ring of 64 slots and of 65,536).
+of 65,536 bytes, a trace event of a disabled category and one written
+to a ring of 64 slots and of 65,536, and kernel-log text reads of 256 and
+4,096 bytes after 20,000 records of ring history).
 
 Choices made where the specification is silent are LT-001 to LT-069 in
 `../docs/decisions.md`.

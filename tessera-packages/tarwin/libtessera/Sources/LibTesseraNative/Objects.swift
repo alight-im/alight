@@ -41,18 +41,27 @@ extension LibTessera {
     _ = try call(TarwinCall.handleCloseMany, address(handles.baseAddress), UInt64(handles.count))
   }
 
+  /// Duplicates with reduced rights, or with the exact `Rights.same`
+  /// sentinel. Reserved bits outside the object model cannot be a rights
+  /// reduction and never enter the kernel; whether otherwise valid rights
+  /// exceed the source remains kernel evidence.
   public mutating func handleDuplicate(_ handle: Handle, rights: Rights) throws(TesseraError)
     -> Handle
   {
-    Handle(raw: try call(TarwinCall.handleDuplicate, handle.raw, rights.rawValue).first)
+    guard rights == .same || rights.isSubset(of: .validMask) else {
+      throw TesseraError(.invalidArgument)
+    }
+    return Handle(raw: try call(TarwinCall.handleDuplicate, handle.raw, rights.rawValue).first)
   }
 
   /// Atomically replaces `handle` with a reduced one; the old value is dead
-  /// on success. `Rights.same` is not accepted here.
+  /// on success. `Rights.same` and reserved bits are not accepted here.
   public mutating func handleReplace(_ handle: Handle, rights: Rights) throws(TesseraError)
     -> Handle
   {
-    guard rights != .same else { throw TesseraError(.invalidArgument) }
+    guard rights != .same, rights.isSubset(of: .validMask) else {
+      throw TesseraError(.invalidArgument)
+    }
     return Handle(raw: try call(TarwinCall.handleReplace, handle.raw, rights.rawValue).first)
   }
 
@@ -84,12 +93,12 @@ extension LibTessera {
   @inline(__always)
   mutating func objectRecord<Record>(
     _ handle: Handle, topic: UInt32, byteCount: Int,
-    decode: (UnsafeRawBufferPointer) -> Record
+    decode: (UnsafeRawBufferPointer) throws(TesseraError) -> Record
   ) throws(TesseraError) -> Record {
     try withRecord(byteCount) { (bytes) throws(TesseraError) in
       let written = try objectInfo(handle, topic: topic, version: 1, out: bytes)
       guard written == UInt64(byteCount) else { throw TesseraError(.badState, subsystem: .kernel) }
-      return decode(UnsafeRawBufferPointer(bytes))
+      return try decode(UnsafeRawBufferPointer(bytes))
     }
   }
 

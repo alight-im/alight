@@ -9,7 +9,7 @@ enum LibTesseraSubmissionRingsGuide {
         """#)
 
         DocText(#"""
-        This distinction is the performance contract of section 10.5. A producer can queue namespace operations, file I/O, timers, waits, channel traffic, stream control and service work without paying one trap per operation. The cost of a trap is paid only when a thread must sleep, when the kernel has asked to be entered, or when the caller deliberately flushes the ring. Correctness never depends on flushing eagerly: an unflushed record is still ordered in the ring and is not lost.
+        This distinction is the performance contract of section 10.5. A producer can queue namespace operations, file I/O, timers, waits, channel traffic, process launches, grant and picker interactions, stream control, power transitions and service work without paying one trap per operation. The cost of a trap is paid only when a thread must sleep, when the kernel has asked to be entered, or when the caller deliberately flushes the ring. Correctness never depends on flushing eagerly: an unflushed record is still ordered in the ring and is not lost.
         """#)
 
         DocText("Record shape").docHeading(1).tocID("record-shape")
@@ -29,13 +29,13 @@ enum LibTesseraSubmissionRingsGuide {
         """#)
 
         DocText(#"""
-        Ring methods that need a stream descriptor, stream packet or attribute record take caller-owned storage explicitly. LibTessera encodes the canonical little-endian bytes immediately before publishing the submission, and the caller keeps that storage valid and unchanged until the operation completes. The same rule applies to the tail memory used by `nodeCreate`, `nodeRename` or `streamControl`; LibTessera fills its first words before publishing the record, but deliberately does not allocate or hide that memory because allocation is outside the module's Embedded Swift contract.
+        Ring methods that need a stream descriptor, stream packet, launch record, picker request or interaction token take caller-owned storage explicitly. LibTessera encodes the canonical little-endian bytes immediately before publishing the submission, and the caller keeps that storage valid and unchanged until the operation completes. The same rule applies to the tail memory used by `nodeCreate`, `nodeRename`, `streamControl`, `grantRequest` or `authorizationRequest`; LibTessera fills its first words before publishing the record, but deliberately does not allocate or hide that memory because allocation is outside the module's Embedded Swift contract. Bytes that the canonical record merely names, such as a launch name or picker title, and handles that the operation will move when consumed obey the same lifetime rule.
         """#)
 
         DocText("Local validation and kernel authority").docHeading(1).tocID("authority")
 
         DocText(#"""
-        LibTessera refuses only shapes that can never be meaningful: empty scatter lists, a file cloned onto itself, mutually exclusive allocate flags, an impossible open mode, malformed channel sizes, a misaligned wire record or a call number that cannot fit the ring namespace. Rights, object type, object lifetime, entitlement admission, quota, device state and namespace policy remain kernel or service decisions. The ring record is therefore the transport of a request, not a proof that the request will succeed.
+        LibTessera refuses only shapes that can never be meaningful: empty scatter lists, a file cloned onto itself, undefined or mutually exclusive wire flag bits, an open mode with no data effect, reserved rights bits, malformed channel sizes, a misaligned wire record or a call number that cannot fit the ring namespace. The ring and system-call forms share the same validators, so transport selection never changes what spellings exist. Rights admitted by the bit mask, object type, object lifetime, entitlement admission, quota, device state and namespace policy remain kernel or service decisions. The ring record is therefore the transport of a request, not a proof that the request will succeed.
         """#)
 
         DocText(#"""
@@ -55,7 +55,7 @@ enum LibTesseraSubmissionRingsGuide {
         DocText("Evidence expectations").docHeading(1).tocID("evidence")
 
         DocText(#"""
-        Ring tests must decode submissions through the kernel's own `PortSubmissions` and `CorePortRingWork`, not only inspect bytes written by the producer. Behavioral coverage includes operand order, key preservation, completion delivery, local refusals that write nothing, full-ring backpressure and exact tail contents for wide calls. Scale coverage matters because ring indices wrap and because operation cost must stay independent of the number of unrelated calls registered in a backend. Host decoder evidence is still host evidence: it does not claim a kernel composition has linked a file, endpoint or stream backend into production ring turns.
+        Ring tests must decode submissions through the kernel's own `PortSubmissions` and `CorePortRingWork`, not only inspect bytes written by the producer. Behavioral coverage includes operand order, key preservation, completion delivery, local refusals that write nothing, full-ring backpressure, canonical launch and picker storage, and exact tail contents for wide namespace, stream, grant and authorization calls. Scale coverage matters because ring indices wrap and because operation cost must stay independent of the number of unrelated calls registered in a backend. Host decoder evidence is still host evidence: it does not claim a kernel composition has linked a file, endpoint, stream, launch or presence backend into production ring turns.
         """#)
     }
 }

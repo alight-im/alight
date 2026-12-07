@@ -123,8 +123,9 @@ enum TarwinTrfsExternalReferenceOperatorContract {
         `NinePInteropTests` spawns it as a subprocess and mounts `NinePVolume`
         through the exact byte stream of its pipes; nothing in the client, volume
         or server is stubbed. Both dialects are exercised end to end: positional
-        I/O, rename modes, hard-link qid identity, opaque symlink targets, exact
-        xattr replacement, the truthful unsupported surface of base 9P2000 and the
+        I/O, server-positioned Linux append-open writes, rename modes, hard-link qid
+        identity, opaque symlink targets, exact xattr replacement, the truthful
+        unsupported surface of base 9P2000 (including atomic append) and the
         Linux-dialect statfs/fsync operations. As with the format writer above,
         this is implementation diversity inside the repository for wire
         interoperability evidence, not interoperability with a third-party 9P
@@ -142,16 +143,20 @@ enum TarwinTrfsExternalReferenceOperatorContract {
         lookup/reference accounting, directory creation and enumeration, create/open/
         release, positional read/write with append-position handles, truncation,
         unlink/rmdir, hard links, symlinks, RENAME2 replace/no-replace/exchange,
-        statfs, fsync/fsyncdir, xattrs, fallocate shape validation, SYNCFS and
-        DESTROY.
+        statfs, fsync/fsyncdir, xattrs, the visible hole-punch and zero-range
+        behavior of KEEP_SIZE fallocate, negotiated MAP_ALIGNMENT with exact DAX
+        setup/remove ownership accounting, SYNCFS and DESTROY.
 
         `FuseInteropTests` spawns it as a subprocess and mounts `FuseVolume` through
         the exact byte stream of its pipes; nothing in the client, volume or server is
         stubbed. Namespace identity, exact binary names and xattr values, atomic append
         handle use, duplicate-lookup FORGET traffic, exchange lineage and positional
-        I/O cross the independently implemented wire server end to end. This is
-        implementation diversity inside the repository for wire interoperability
-        evidence. It is not interoperability with virtiofsd, Linux's FUSE server or a
+        I/O cross the independently implemented wire server end to end. Allocation
+        interop proves that punch-hole and zero-range change exactly the requested
+        visible bytes without moving EOF, while DAX interop negotiates the map
+        alignment and crosses CPU-ordered setup, exact removal, handle release and
+        window-extent reuse. This is implementation diversity inside the repository
+        for wire interoperability evidence. It is not interoperability with virtiofsd, Linux's FUSE server or a
         QEMU-booted Tarwin guest; that evidence remains missing.
         """#)
 

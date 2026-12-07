@@ -240,6 +240,29 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 performance-monitor neutrality is a fixed nine-control-word sample
+// independent of how many counters the machine implements: the entered kernel
+// OR-reduces event selectors while sampling them, so the proof cost is linear
+// in implemented counters on the machine and constant in later history.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline performance-monitor residue, \(samples) samples",
+    units: samples * 9, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64PerformanceMonitorNeutral(
+        fixedControl: 0, globalControl: 0, overflowStatus: 0,
+        overflowCounterMask: 0x1_0000_0007, eventSelectOr: 0, pebsEnable: 0,
+        pebsDataConfiguration: 0, debugStoreArea: 0, ibsOpControl: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // Trap-vector and interrupt-enable neutrality is a fixed five-control-word
 // sample across the three reference ISAs: one aarch64 vector base, x64's
 // IDTR base and limit, and rv64's trap vector and supervisor interrupt

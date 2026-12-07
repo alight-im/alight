@@ -89,6 +89,11 @@ final class SessionKernel: @unchecked Sendable {
   private let debugHeader: UnsafeMutablePointer<ObjectHeader>
   private let probeHeader: UnsafeMutablePointer<ObjectHeader>
   private var storage: [UnsafeMutableRawPointer] = []
+  /// Kernel backing and object headers made by the test's sample-ring
+  /// memory composition, exposed so behavior tests can inspect the exact
+  /// transport the production counter space initialized.
+  private(set) var sampleRingRegions: [UnsafeMutableRawBufferPointer] = []
+  private(set) var sampleRingHeaders: [UnsafePointer<ObjectHeader>] = []
   private let lock = NSLock()
   private var ends: [WaitEnd?] = Array(repeating: nil, count: 4)
   /// Kernel entries, whatever their outcome.
@@ -211,11 +216,34 @@ final class SessionKernel: @unchecked Sendable {
   private func object(_ kind: UInt32, rights: UInt64 = TarwinRights.defaultCreated)
     -> UnsafePointer<ObjectHeader>
   {
+    object(kind, rights: rights, ownerJob: 1)
+  }
+
+  private func object(_ kind: UInt32, rights: UInt64, ownerJob: UInt64)
+    -> UnsafePointer<ObjectHeader>
+  {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     header.initialize(
-      to: ObjectHeader(source: koids.pointee, ownerJob: 1, kind: kind, maximumRights: rights)!)
+      to: ObjectHeader(source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)!)
     storage.append(UnsafeMutableRawPointer(header))
     return UnsafePointer(header)
+  }
+
+  /// One Memory object and its aligned backing, standing in for the memory
+  /// composition the production kernel plugs into `KernelCounterContext`.
+  /// The counter space owns canonical ring initialization; this composition
+  /// proves object shape, backing lifetime and owner job attribution only.
+  func makeSampleRing(ownerJob: UInt64, capacity: UInt64) -> CounterSampleRingAllocation? {
+    guard let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity) else { return nil }
+    let region = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(bytes), alignment: 4096)
+    region.initializeMemory(as: UInt8.self, repeating: 0)
+    storage.append(region.baseAddress!)
+    let header = object(
+      TarwinKind.memory, rights: TarwinRights.defaultCreated | TarwinRights.map,
+      ownerJob: ownerJob)
+    sampleRingRegions.append(region)
+    sampleRingHeaders.append(header)
+    return CounterSampleRingAllocation(header: header, region: region, capacity: capacity)
   }
 
   /// A handle of the caller to `process` (itself when nil): the one a
@@ -352,6 +380,15 @@ final class SessionKernel: @unchecked Sendable {
   }
 }
 
+/// The test memory composition's no-capture creation entry point.
+func sessionKernelSampleRing(
+  _ context: UnsafeRawPointer?, _ ownerJob: UInt64, _ capacity: UInt64
+) -> CounterSampleRingAllocation? {
+  guard let context else { return nil }
+  let kernel = Unmanaged<SessionKernel>.fromOpaque(context).takeUnretainedValue()
+  return kernel.makeSampleRing(ownerJob: ownerJob, capacity: capacity)
+}
+
 /// The trap of one thread of `process` running on `cpu`: the entry
 /// dispatcher in front of the kernel's performance-session and handle
 /// providers. After a close the kernel settles the counter space, as its
@@ -367,9 +404,13 @@ struct SessionGate: NativeGate {
     let machine = kernel.machine(cpu: cpu)
     let calls = KernelCallContext(
       space: UnsafePointer(kernel.space), process: process, machine: machine)
+    let sampleRingProvider = CounterSampleRingProvider(
+      context: Unmanaged.passUnretained(kernel).toOpaque(), create: sessionKernelSampleRing)
     var provider = CallProviderRouter(
       first: PerformanceSessionCalls(
-        context: KernelCounterContext(calls: calls, space: UnsafePointer(kernel.counters))),
+        context: KernelCounterContext(
+          calls: calls, space: UnsafePointer(kernel.counters),
+          sampleRingProvider: sampleRingProvider)),
       second: HandleCalls(context: calls))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in

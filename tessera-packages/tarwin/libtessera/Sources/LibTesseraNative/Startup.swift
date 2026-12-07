@@ -191,11 +191,8 @@ extension LibTessera {
   /// The object size a Memory handle names, through the kernel's generic
   /// `Object.info` record rather than a second size call.
   private mutating func memoryByteCount(_ memory: Handle) throws(TesseraError) -> UInt64 {
-    try withRecord(MemoryInfo.byteCount) { (bytes) throws(TesseraError) in
-      guard try objectInfo(memory, topic: MemoryInfo.topic, version: 1, out: bytes)
-        >= UInt64(MemoryInfo.byteCount)
-      else { throw TesseraError(.unsupported) }
-      return Wire.u64(UnsafeRawBufferPointer(bytes), 0)
+    try objectRecord(memory, topic: MemoryInfo.topic, byteCount: MemoryInfo.byteCount) {
+      Wire.u64($0, 0)
     }
   }
 
@@ -238,6 +235,26 @@ extension LibTessera {
     offsets: UnsafeMutableBufferPointer<UInt32>
   ) throws(TesseraError) -> EntitlementSet {
     guard let memory = startup.handle(.entitlements) else { throw TesseraError(.notFound) }
+    return try entitlementSet(memory: memory, bytes: bytes, offsets: offsets)
+  }
+
+  /// Copies one entitlement Memory into caller storage and decodes the sorted
+  /// set of section 11.6. This is the replacement-page half of runtime
+  /// revocation as well as the startup reader's primitive: when a System
+  /// `entitlementChanged` event delivers a new Memory, the process reads it
+  /// through this method into separate storage and atomically adopts the new
+  /// `EntitlementSet` in its own runtime state. The old borrowing set is never
+  /// mutated in place, so readers already holding it continue to see one
+  /// complete snapshot.
+  ///
+  /// The returned set borrows `bytes` and `offsets`; both must remain stable
+  /// for as long as the set is used. `bufferTooSmall` carries the Memory's
+  /// byte count when `bytes` is short, or the entry count when `offsets` is
+  /// short, and no partially decoded set is produced.
+  public mutating func entitlementSet(
+    memory: Handle, bytes: UnsafeMutableRawBufferPointer,
+    offsets: UnsafeMutableBufferPointer<UInt32>
+  ) throws(TesseraError) -> EntitlementSet {
     let size = try memoryByteCount(memory)
     guard size <= UInt64(Int.max) else { throw TesseraError(.invalidArgument) }
     guard bytes.count >= Int(size) else {

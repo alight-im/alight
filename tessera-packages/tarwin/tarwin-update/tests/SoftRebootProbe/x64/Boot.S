@@ -477,6 +477,246 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 536(%rip)
 .Lprobe_pat_sampled:
+    /* Performance-monitor and statistical-profiling residue at the same
+     * first instruction. The words are fixed-width vendor evidence: an absent
+     * vendor or mechanism leaves zero padding, while the mask is the entered
+     * kernel's CPUID-derived implemented-counter/PEBS subset rather than a
+     * sample trusted from the old kernel. Event selectors are OR-reduced in
+     * machine-count order so one residue bit anywhere in the implemented
+     * bank is visible without a machine-width evidence array. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    mov %eax, %r15d
+    cmp $0x756e6547, %r12d          /* Intel */
+    jne .Lprobe_perf_try_amd
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_perf_done
+    cmp $0x6c65746e, %r14d
+    je .Lprobe_perf_intel
+    jmp .Lprobe_perf_done
+.Lprobe_perf_try_amd:
+    cmp $0x68747541, %r12d          /* AMD */
+    jne .Lprobe_perf_done
+    cmp $0x69746e65, %r13d
+    jne .Lprobe_perf_done
+    cmp $0x444d4163, %r14d
+    je .Lprobe_perf_amd
+    jmp .Lprobe_perf_done
+
+.Lprobe_perf_intel:
+    cmp $0xa, %r15d
+    jb .Lprobe_perf_done
+    mov $0xa, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r8d                  /* leaf A EAX */
+    mov %edx, %r9d                  /* leaf A EDX */
+    mov %ecx, %r10d                 /* fixed-counter bitmap */
+    and $0xff, %eax
+    cmp $2, %eax
+    jb .Lprobe_perf_done
+    mov $0x38f, %ecx                /* IA32_PERF_GLOBAL_CTRL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 552(%rip)
+    mov $0x38e, %ecx                /* IA32_PERF_GLOBAL_STATUS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 560(%rip)
+    mov %r9d, %eax
+    and $0x1f, %eax
+    or %r10d, %eax
+    jz .Lprobe_perf_intel_fixed_done
+    mov $0x38d, %ecx                /* IA32_FIXED_CTR_CTRL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 544(%rip)
+.Lprobe_perf_intel_fixed_done:
+    mov %r8d, %r11d
+    shr $8, %r11d
+    and $0xff, %r11d                /* general count */
+    cmp $32, %r11d
+    jbe .Lprobe_perf_intel_count_done
+    mov $32, %r11d
+.Lprobe_perf_intel_count_done:
+    xor %r12d, %r12d                /* index */
+    xor %r13d, %r13d                /* OR of event selectors */
+.Lprobe_perf_intel_event_loop:
+    cmp %r11d, %r12d
+    jae .Lprobe_perf_intel_events_done
+    mov $0x186, %ecx
+    add %r12d, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r13
+    inc %r12d
+    jmp .Lprobe_perf_intel_event_loop
+.Lprobe_perf_intel_events_done:
+    mov %r13, probe_evidence_words + 576(%rip)
+    /* The overflow mask is the implemented general and fixed bits, plus the
+     * PEBS buffer bit only where the architectural debug-store composition
+     * exists. */
+    xor %r14d, %r14d
+    mov %r11d, %ecx
+    test %ecx, %ecx
+    jz .Lprobe_perf_intel_fixed_mask
+    cmp $32, %ecx
+    jae .Lprobe_perf_intel_all_general
+    mov $1, %rax
+    shl %cl, %rax
+    dec %rax
+    jmp .Lprobe_perf_intel_general_done
+.Lprobe_perf_intel_all_general:
+    mov $0xffffffff, %eax
+.Lprobe_perf_intel_general_done:
+    mov %rax, %r14
+.Lprobe_perf_intel_fixed_mask:
+    mov %r9d, %ecx
+    and $0x1f, %ecx
+    jz .Lprobe_perf_intel_pebs
+    mov $1, %rax
+    shl %cl, %rax
+    dec %rax
+    shl $32, %rax
+    or %rax, %r14
+.Lprobe_perf_intel_pebs:
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x200000, %edx            /* DS */
+    jz .Lprobe_perf_intel_mask_done
+    test $4, %ecx                   /* DTES64 */
+    jz .Lprobe_perf_intel_mask_done
+    test $0x8000, %ecx              /* PDCM */
+    jz .Lprobe_perf_intel_mask_done
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    test $0x1000, %eax              /* PEBS unavailable */
+    jnz .Lprobe_perf_intel_mask_done
+    bts $62, %r14
+    mov $0x3f1, %ecx                /* IA32_PEBS_ENABLE */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 584(%rip)
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 600(%rip)
+    mov $0x345, %ecx                /* IA32_PERF_CAPABILITIES */
+    rdmsr
+    shr $8, %eax
+    and $0xf, %eax
+    cmp $4, %eax
+    jb .Lprobe_perf_intel_mask_done
+    mov $0x3f2, %ecx                /* IA32_PEBS_DATA_CFG */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 592(%rip)
+.Lprobe_perf_intel_mask_done:
+    mov %r14, probe_evidence_words + 568(%rip)
+    jmp .Lprobe_perf_done
+
+.Lprobe_perf_amd:
+    mov $0x80000000, %eax
+    cpuid
+    mov %eax, %r15d
+    cmp $0x80000001, %eax
+    jb .Lprobe_perf_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ecx, %r8d
+.Lprobe_perf_amd_counters:
+    mov $4, %r9d
+    mov $0xc0010000, %r10d
+    mov $1, %r11d
+    test $0x800000, %r8d            /* PerfCtrExtCore */
+    jz .Lprobe_perf_amd_global
+    mov $6, %r9d
+    mov $0xc0010200, %r10d
+    mov $2, %r11d
+.Lprobe_perf_amd_global:
+    xor %r13d, %r13d                /* PerfMonV2 exists */
+    cmp $0x80000022, %r15d
+    jb .Lprobe_perf_amd_loop_start
+    mov $0x80000022, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $1, %eax
+    jz .Lprobe_perf_amd_loop_start
+    mov $1, %r13d
+    mov %ebx, %eax
+    and $0xf, %eax
+    jz .Lprobe_perf_amd_global_sample
+    mov %eax, %r9d
+.Lprobe_perf_amd_global_sample:
+    mov $0xc0000301, %ecx           /* global control */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 552(%rip)
+    mov $0xc0000300, %ecx           /* global status */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 560(%rip)
+    mov %r9d, %ecx
+    cmp $64, %ecx
+    jae .Lprobe_perf_amd_all_mask
+    mov $1, %rax
+    shl %cl, %rax
+    dec %rax
+    jmp .Lprobe_perf_amd_mask_done
+.Lprobe_perf_amd_all_mask:
+    mov $-1, %rax
+.Lprobe_perf_amd_mask_done:
+    mov %rax, probe_evidence_words + 568(%rip)
+.Lprobe_perf_amd_loop_start:
+    xor %r12d, %r12d
+    xor %r14d, %r14d                /* OR of event selectors */
+.Lprobe_perf_amd_event_loop:
+    cmp %r9d, %r12d
+    jae .Lprobe_perf_amd_events_done
+    mov %r12d, %eax
+    imul %r11d, %eax
+    add %r10d, %eax
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r14
+    inc %r12d
+    jmp .Lprobe_perf_amd_event_loop
+.Lprobe_perf_amd_events_done:
+    mov %r14, probe_evidence_words + 576(%rip)
+.Lprobe_perf_amd_ibs:
+    test $0x400, %r8d               /* IBS */
+    jz .Lprobe_perf_done
+    cmp $0x8000001b, %r15d
+    jb .Lprobe_perf_done
+    mov $0x8000001b, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xd, %eax                  /* FFV, OpSam and RdWrOpCnt */
+    cmp $0xd, %eax
+    jne .Lprobe_perf_done
+    mov $0xc0011033, %ecx           /* IBS_OP_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 608(%rip)
+.Lprobe_perf_done:
     mov %cr0, %rax
     mov %rax, probe_evidence_words + 8(%rip)
     mov %cr3, %rax
@@ -1246,6 +1486,181 @@ function probe_enter_trampoline
     bts $30, %rax                   /* CD */
     bts $29, %rax                   /* NW */
     mov %rax, %cr0
+    /* Positive performance-monitor and statistical-profiling residue where
+     * the machine enumerates it.  The first implemented general counter is
+     * given an in-kernel instruction-retired event with interrupt delivery
+     * enabled, its fixed or global enables are opened, and Intel's dormant
+     * PEBS composition or AMD's IBS operation control is armed.  The few
+     * instructions before the copied trampoline cannot plausibly retire
+     * enough operations to overflow a reset-width counter, so this does not
+     * depend on handling a profiling interrupt; it makes the entered zero
+     * samples direct proof that active counting and dormant memory-writing
+     * composition did not cross the ownership boundary. r8 through r11 still
+     * hold the helper inputs, so this block uses only rdi, rsi and r12-r15
+     * for machine evidence. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    mov %eax, %r15d
+    cmp $0x756e6547, %r12d          /* Intel */
+    jne .Lprobe_perf_poison_try_amd
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_perf_poison_done
+    cmp $0x6c65746e, %r14d
+    je .Lprobe_perf_poison_intel
+    jmp .Lprobe_perf_poison_done
+.Lprobe_perf_poison_try_amd:
+    cmp $0x68747541, %r12d          /* AMD */
+    jne .Lprobe_perf_poison_done
+    cmp $0x69746e65, %r13d
+    jne .Lprobe_perf_poison_done
+    cmp $0x444d4163, %r14d
+    je .Lprobe_perf_poison_amd
+    jmp .Lprobe_perf_poison_done
+
+.Lprobe_perf_poison_intel:
+    cmp $0xa, %r15d
+    jb .Lprobe_perf_poison_done
+    mov $0xa, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %edx, %r12d                 /* fixed count */
+    mov %ecx, %r13d                 /* fixed bitmap */
+    mov %eax, %r14d
+    shr $8, %r14d
+    and $0xff, %r14d                /* general count */
+    and $0xff, %eax
+    cmp $2, %eax
+    jb .Lprobe_perf_poison_done
+    mov %edx, %eax
+    and $0x1f, %eax
+    or %r13d, %eax
+    jz .Lprobe_perf_poison_intel_pebs
+    mov $1, %eax                    /* fixed counter zero, supervisor enabled */
+    xor %edx, %edx
+    mov $0x38d, %ecx                /* IA32_FIXED_CTR_CTRL */
+    wrmsr
+.Lprobe_perf_poison_intel_pebs:
+    /* PEBS positive residue requires the architectural debug-store bank and IA32_MISC_ENABLE's PEBS-unavailable bit clear.
+     * Configure the dormant area before any counter is enabled: a positive
+     * proof must not make even one counting instruction use memory owned by
+     * accident.  The area points at the probe's own valid low memory; an
+     * impossible immediate overflow after the enables open would be a probe
+     * defect rather than tolerable handoff state. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x200000, %edx            /* DS */
+    jz .Lprobe_perf_poison_intel_event
+    test $4, %ecx                   /* DTES64 */
+    jz .Lprobe_perf_poison_intel_event
+    test $0x8000, %ecx              /* PDCM */
+    jz .Lprobe_perf_poison_intel_event
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    test $0x1000, %eax              /* PEBS unavailable */
+    jnz .Lprobe_perf_poison_intel_event
+    test %r14d, %r14d               /* PEBS is a general counter's assist */
+    jz .Lprobe_perf_poison_intel_event
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc1, %ecx                 /* IA32_PMC0: no accidental overflow */
+    wrmsr
+    mov $1, %eax                    /* PEBS through counter zero */
+    xor %edx, %edx
+    mov $0x3f1, %ecx                /* IA32_PEBS_ENABLE */
+    wrmsr
+    lea probe_pebs_area(%rip), %rax
+    lea 0x200(%rax), %rcx           /* first record */
+    mov %rcx, 0x20(%rax)            /* PEBS base */
+    mov %rcx, 0x28(%rax)            /* PEBS index */
+    lea 0x1000(%rax), %rcx
+    mov %rcx, 0x30(%rax)            /* PEBS maximum */
+    mov %rcx, 0x38(%rax)            /* PEBS threshold */
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    wrmsr
+    mov $0x345, %ecx                /* IA32_PERF_CAPABILITIES */
+    rdmsr
+    shr $8, %eax
+    and $0xf, %eax                  /* PEBS_FMT */
+    cmp $4, %eax
+    jb .Lprobe_perf_poison_intel_event
+    mov $1, %eax                    /* memory-information group */
+    xor %edx, %edx
+    mov $0x3f2, %ecx                /* IA32_PEBS_DATA_CFG */
+    wrmsr
+.Lprobe_perf_poison_intel_event:
+    test %r14d, %r14d
+    jz .Lprobe_perf_poison_intel_fixed_enable
+    mov $0x5300c0, %eax             /* instructions retired, ring 0, INT */
+    xor %edx, %edx
+    mov $0x186, %ecx                /* IA32_PERFEVTSEL0 */
+    wrmsr
+.Lprobe_perf_poison_intel_fixed_enable:
+    xor %edx, %edx
+    mov %r12d, %eax
+    and $0x1f, %eax
+    or %r13d, %eax
+    jz .Lprobe_perf_poison_intel_global
+    mov $1, %edx                    /* fixed counter zero in bits 32...63 */
+.Lprobe_perf_poison_intel_global:
+    xor %eax, %eax
+    test %r14d, %r14d
+    setne %al                       /* general counter zero where it exists */
+    mov $0x38f, %ecx                /* IA32_PERF_GLOBAL_CTRL */
+    wrmsr
+    jmp .Lprobe_perf_poison_done
+.Lprobe_perf_poison_amd:
+    mov $0x80000000, %eax
+    cpuid
+    mov %eax, %r15d
+    cmp $0x80000001, %eax
+    jb .Lprobe_perf_poison_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ecx, %r12d
+.Lprobe_perf_poison_amd_counter:
+    mov $0xc0010000, %ecx           /* legacy event-select zero */
+    test $0x800000, %r12d
+    jz .Lprobe_perf_poison_amd_event
+    mov $0xc0010200, %ecx           /* extended event-select zero */
+.Lprobe_perf_poison_amd_event:
+    mov $0x5300c0, %eax
+    xor %edx, %edx
+    wrmsr
+    cmp $0x80000022, %r15d
+    jb .Lprobe_perf_poison_amd_ibs
+    mov $0x80000022, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $1, %eax                   /* PerfMonV2 */
+    jz .Lprobe_perf_poison_amd_ibs
+    mov $1, %eax
+    xor %edx, %edx
+    mov $0xc0000301, %ecx           /* AMD global control */
+    wrmsr
+.Lprobe_perf_poison_amd_ibs:
+    test $0x400, %r12d              /* IBS */
+    jz .Lprobe_perf_poison_done
+    cmp $0x8000001b, %r15d
+    jb .Lprobe_perf_poison_done
+    mov $0x8000001b, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xd, %eax                  /* FFV, OpSam and RdWrOpCnt */
+    cmp $0xd, %eax
+    jne .Lprobe_perf_poison_done
+    mov $0x20100, %eax              /* IbsOpEn and a valid 0x1000-cycle interval */
+    xor %edx, %edx
+    mov $0xc0011033, %ecx           /* IBS_OP_CTL */
+    wrmsr
+.Lprobe_perf_poison_done:
     /* CPUID and WRMSR consume rcx and rdx; restore the two architectural
      * inputs those registers carry before the remaining residue setup. */
     mov %r10, %rdx
@@ -1340,7 +1755,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 544
+probe_evidence_words: .zero 616
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */
@@ -1362,6 +1777,11 @@ probe_far64:
     .long probe_la57_64
     .word 0x08
     .word 0
+/* A valid page-aligned debug-store area for the PEBS positive-poison
+ * composition.  Counter zero is rewound before any enable, so this memory
+ * proves ownership without depending on a record actually being written. */
+.balign 4096
+probe_pebs_area: .zero 4096
 /* The boot identity map: the low 4 GiB with 2 MiB pages. probe_l5 reuses
  * probe_l4 as its first child when the old kernel enters five-level mode. */
 .balign 4096

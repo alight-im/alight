@@ -56,8 +56,9 @@ public struct CrashReport {
   ///
   /// Validation is exact rather than forgiving. The transaction must be zero,
   /// the ordinal, event flag and interface version must match, alignment
-  /// padding must be zero, the reason must be the one spelling of a known
-  /// cause, registers must be a nonzero whole number of u64 words, both
+  /// padding must be zero, the thread identifier must be nonzero, the reason
+  /// must be the one spelling of a known cause, registers must be a nonzero
+  /// whole number of u64 words, both
   /// vectors must end exactly at the message end and the message must carry
   /// no handles. No bytes outside `bytes` are read, no allocation is made and
   /// no partial report is produced.
@@ -70,6 +71,9 @@ public struct CrashReport {
       Wire.u32(bytes, 20) == Self.interfaceVersion,
       Wire.u32(bytes, 36) == 0
     else { return nil }
+
+    let wireThreadKoid = Wire.u64(bytes, 24)
+    guard wireThreadKoid != 0 else { return nil }
 
     reason = Wire.u32(bytes, 32)
     let lowCause = reason & 0xffff
@@ -99,7 +103,7 @@ public struct CrashReport {
     guard end == bytes.count else { return nil }
 
     let base = bytes.baseAddress!
-    threadKoid = Wire.u64(bytes, 24)
+    threadKoid = wireThreadKoid
     faultingAddress = Wire.u64(bytes, 40)
     registers = ExceptionReport.WordVector(
       bytes: UnsafeRawBufferPointer(start: base + 56, count: registerBytes),

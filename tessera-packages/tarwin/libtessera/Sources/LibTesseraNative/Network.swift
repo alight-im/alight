@@ -234,6 +234,27 @@ public struct EndpointInfo: Sendable {
     bytesSent = Wire.u64(b, 80)
     bytesReceived = Wire.u64(b, 88)
   }
+
+  /// Strictly decode a complete version-1 object record. The endpoint's own
+  /// enumerations are closed, its reserved word is zero, and each embedded
+  /// address keeps only the defined scope flag and a zero reserved word.
+  /// Zeroed addresses remain valid for states in which no address is bound.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard AddressFamily(rawValue: family) != nil,
+      NetProtocol(rawValue: `protocol`) != nil,
+      EndpointInfo.State(rawValue: state) != nil,
+      Wire.u32(b, 12) == 0
+    else { return nil }
+    for addressOffset in [16, 48] {
+      let flags = Wire.u16(b, addressOffset + 6)
+      guard AddressFamily(rawValue: Wire.u32(b, addressOffset)) != nil,
+        (flags & ~NetAddress.scopeValid) == 0,
+        Wire.u32(b, addressOffset + 28) == 0
+      else { return nil }
+    }
+  }
 }
 
 /// One message of `sendMany`/`receiveMany`, 56 bytes in wire layout. The
@@ -284,7 +305,11 @@ extension LibTessera {
   /// `EndpointInfo`.
   public mutating func endpointInfo(_ endpoint: Handle) throws(TesseraError) -> EndpointInfo {
     try objectRecord(endpoint, topic: EndpointInfo.topic, byteCount: EndpointInfo.byteCount) {
-      EndpointInfo(wire: $0)
+      (bytes) throws(TesseraError) in
+      guard let info = EndpointInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 

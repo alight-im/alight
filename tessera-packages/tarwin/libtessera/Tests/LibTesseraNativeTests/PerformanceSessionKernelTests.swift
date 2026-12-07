@@ -2,6 +2,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import TarwinABI
 import Testing
+import TarwinTrace
 
 // Performance sessions (Tarwin.md section 28.3) through the kernel's own
 // provider for the four calls, its session objects and its counter
@@ -16,6 +17,19 @@ private func onEveryISA(
     let kernel = SessionKernel()
     var tessera = LibTessera(gate: SessionGate(isa: isa, kernel: kernel, process: kernel.caller))
     try body(&tessera, kernel, isa)
+  }
+}
+
+private struct HalfSamplingGate: NativeGate {
+  let isa = CallISA.aarch64
+  var second: UInt64 = 0
+  var closes = 0
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    if number == TarwinCall.handleClose { closes += 1 }
+    if number == TarwinCall.performanceSessionCreate {
+      return CallResult(first: 1, second: second)
+    }
+    return CallResult()
   }
 }
 
@@ -302,6 +316,118 @@ private func code(_ body: () throws -> Void) -> ErrorCode? {
         code { _ = try tessera.performanceSessionCreate(scope: .process, target: own) }
           == .tooManyHandles)
     }
+  }
+
+  @Test func samplingCreationReturnsTheSessionAndCanonicalRingHandles() throws {
+    try onEveryISA { tessera, kernel, _ in
+      let process = kernel.processHandle()
+      let created = try tessera.performanceSessionCreateWithSampleRing(
+        scope: .process, target: Handle(raw: process.handle))
+      #expect(created.session.isValid && created.sampleRing.isValid)
+      #expect(created.session != created.sampleRing)
+      #expect(kernel.sampleRingRegions.count == 1)
+
+      // Result order is not cosmetic: the first word is the authority-bearing
+      // session, the second the separately transferable transport Memory.
+      let sessionInfo = try tessera.handleInfo(created.session)
+      #expect(sessionInfo.type == .performanceSession)
+      let ringInfo = try tessera.handleInfo(created.sampleRing)
+      #expect(ringInfo.type == .memory)
+      #expect(ringInfo.rights == [.duplicate, .transfer, .read, .map, .inspect])
+      #expect(ringInfo.rights.rawValue & (Rights.write.rawValue | Rights.manage.rawValue) == 0)
+
+      // The backing is initialized as canonical TPSR transport before the
+      // first counter starts. Read the header through the kernel package's
+      // independent layout rather than restating LibTessera's reader.
+      let region = kernel.sampleRingRegions[0]
+      let view = try #require(TarwinTrace.PerformanceSampleRingView(mapping: region))
+      #expect(TarwinTrace.PerformanceSampleRingLayout.validCapacity(view.capacity))
+      #expect(view.head() == 0 && view.tail() == 0)
+
+      // A plain creation beside it remains the original one-handle shape.
+      let plain = try tessera.performanceSessionCreate(
+        scope: .process, target: Handle(raw: process.handle))
+      #expect(plain.isValid)
+      #expect(kernel.sampleRingRegions.count == 1)
+    }
+  }
+
+  @Test func threadAndSystemSamplingCreationsUseTheirExactScopes() throws {
+    try onEveryISA { tessera, kernel, _ in
+      let thread = kernel.thread()
+      let threadSession = try tessera.performanceSessionCreateWithSampleRing(
+        scope: .thread, target: Handle(raw: thread.handle))
+      #expect(threadSession.session.isValid && threadSession.sampleRing.isValid)
+
+      let debug = kernel.debugResource()
+      let system = try tessera.performanceSessionCreateSystemWithSampleRing(
+        debug: Handle(raw: debug))
+      #expect(system.session.isValid && system.sampleRing.isValid)
+      #expect(kernel.sampleRingRegions.count == 2)
+
+      // The owner entry point still refuses a system scope locally, before
+      // the kernel, and sampling does not weaken target authority.
+      let before = kernel.entries
+      let watched = kernel.processHandle(kernel.launch(), manage: false)
+      #expect(
+        code {
+          _ = try tessera.performanceSessionCreateWithSampleRing(
+            scope: .system, target: Handle(raw: watched.handle))
+        } == .invalidArgument)
+      #expect(
+        code {
+          _ = try tessera.performanceSessionCreateWithSampleRing(
+            scope: .process, target: Handle(raw: watched.handle))
+        } == .accessDenied)
+      #expect(kernel.entries == before + 1)
+      #expect(kernel.sampleRingRegions.count == 2)
+    }
+  }
+
+  @Test func sampleRingHandlesOutliveCountingAndRepeatedPairsReclaim() throws {
+    try onEveryISA { tessera, kernel, _ in
+      let process = kernel.processHandle()
+      for round in 0..<24 {
+        let created = try tessera.performanceSessionCreateWithSampleRing(
+          scope: .process, target: Handle(raw: process.handle))
+        try tessera.performanceSessionStart(
+          created.session, CounterSelection(event: .instructions, period: 128))
+        kernel.switched(thread: 900 + UInt64(round), process: process.koid)
+        kernel.run(300)
+        try tessera.performanceSessionStop(created.session)
+        try tessera.handleClose(created.session)
+        // Destruction of the session's kernel reference is asynchronous
+        // object lifetime, not revocation of the independently owned ring.
+        for _ in 0..<4 { kernel.tick() }
+        let ringInfo = try tessera.handleInfo(created.sampleRing)
+        #expect(ringInfo.type == .memory)
+        try tessera.handleClose(created.sampleRing)
+        for _ in 0..<4 { kernel.tick() }
+      }
+      #expect(kernel.sessionCount == 0)
+      let again = try tessera.performanceSessionCreateWithSampleRing(
+        scope: .process, target: Handle(raw: process.handle))
+      #expect(again.session.isValid && again.sampleRing.isValid)
+    }
+  }
+
+  @Test func aMalformedHalfPairCannotEscapeSamplingCreation() throws {
+    var tessera = LibTessera(gate: HalfSamplingGate())
+    #expect(
+      code {
+        _ = try tessera.performanceSessionCreateWithSampleRing(
+          scope: .process, target: Handle(raw: 3))
+      } == .badState)
+    #expect(tessera.gate.closes == 1)
+  }
+
+  @Test func plainCreationRejectsAKernelAnswerWithAnUnexpectedRing() throws {
+    var tessera = LibTessera(gate: HalfSamplingGate(second: 2))
+    #expect(
+      code {
+        _ = try tessera.performanceSessionCreate(scope: .process, target: Handle(raw: 3))
+      } == .badState)
+    #expect(tessera.gate.closes == 2)
   }
 
   @Test func aSampleRecordReadsAsTheKernelWroteIt() throws {

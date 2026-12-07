@@ -71,7 +71,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 422 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 474 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -430,6 +430,10 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Tarwin performance evidence (`tarwin/conformance/performance`) — `conformance/PerformanceEvidence.swift`.", destination: "doc:tarwin/conformance/performance")
 
+        DocLink(title: "Tarwin QEMU execution evidence (`tarwin/conformance/qemu-execution`) — `conformance/QemuExecutionEvidence.swift`.", destination: "doc:tarwin/conformance/qemu-execution")
+
+        DocLink(title: "Tarwin reference-ISA evidence (`tarwin/conformance/reference-isa`) — `conformance/ReferenceISAEvidence.swift`.", destination: "doc:tarwin/conformance/reference-isa")
+
         DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
 
         DocLink(title: "Processor startup and machine security (`tarwin/boot/processor-startup`) — `tarwin-boot/ProcessorStartup.swift`.", destination: "doc:tarwin/boot/processor-startup")
@@ -439,6 +443,22 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Measured boot and firmware services (`tarwin/boot/measured-boot`) — `tarwin-boot/MeasuredBoot.swift`.", destination: "doc:tarwin/boot/measured-boot")
 
         DocLink(title: "Early debug console authority (`tarwin/boot/early-debug-console`) — `tarwin-boot/EarlyDebugConsole.swift`.", destination: "doc:tarwin/boot/early-debug-console")
+
+        DocLink(title: "Boot entropy and the secure element (`tarwin/boot/entropy-and-secure-element`) — `tarwin-boot/BootEntropyAndSecureElement.swift`.", destination: "doc:tarwin/boot/entropy-and-secure-element")
+
+        DocLink(title: "Kernel boot-set inventory (`tarwin/boot/boot-set-inventory`) — `tarwin-boot/BootSetInventory.swift`.", destination: "doc:tarwin/boot/boot-set-inventory")
+
+        DocLink(title: "Device-tree overlay application (`tarwin/boot/device-tree-overlays`) — `tarwin-boot/DeviceTreeOverlays.swift`.", destination: "doc:tarwin/boot/device-tree-overlays")
+
+        DocLink(title: "Firmware services admission (`tarwin/boot/firmware-services`) — `tarwin-boot/FirmwareServices.swift`.", destination: "doc:tarwin/boot/firmware-services")
+
+        DocLink(title: "Kernel entry admission (`tarwin/boot/kernel-entry`) — `tarwin-boot/KernelEntryAdmission.swift`.", destination: "doc:tarwin/boot/kernel-entry")
+
+        DocLink(title: "Memory inventory and heap establishment (`tarwin/boot/memory-and-heap`) — `tarwin-boot/MemoryAndHeap.swift`.", destination: "doc:tarwin/boot/memory-and-heap")
+
+        DocLink(title: "Runtime measurement continuation (`tarwin/boot/runtime-measurement`) — `tarwin-boot/RuntimeMeasurement.swift`.", destination: "doc:tarwin/boot/runtime-measurement")
+
+        DocLink(title: "Boot slot selection and rollback floor (`tarwin/boot/slot-selection`) — `tarwin-boot/SlotSelection.swift`.", destination: "doc:tarwin/boot/slot-selection")
 
         DocLink(title: "End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.", destination: "doc:tarwin/boot/end-to-end-validation")
 
@@ -496,6 +516,12 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "tarboot kernel placement (`tarwin/tarboot/kernel-placement`) — `tarboot/KernelPlacement.swift`.", destination: "doc:tarwin/tarboot/kernel-placement")
 
+        DocLink(title: "tarboot diagnostics and the panic-record handoff (`tarwin/tarboot/diagnostics-and-panic-record`) — `tarboot/BootDiagnosticsAndPanicRecord.swift`.", destination: "doc:tarwin/tarboot/diagnostics-and-panic-record")
+
+        DocLink(title: "tarboot boot-set archive and protected slots (`tarwin/tarboot/boot-set-archive-and-slots`) — `tarboot/BootSetArchiveAndSlots.swift`.", destination: "doc:tarwin/tarboot/boot-set-archive-and-slots")
+
+        DocLink(title: "tarboot firmware IOMMU evidence (`tarwin/tarboot/firmware-iommu-evidence`) — `tarboot/FirmwareIOMMUEvidence.swift`.", destination: "doc:tarwin/tarboot/firmware-iommu-evidence")
+
         DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
 
         DocLink(title: "Driver evidence and ownership (`tarwin/drivers/evidence-ownership`) — `drivers/DriverEvidenceModel.swift`.", destination: "doc:tarwin/drivers/evidence-ownership")
@@ -517,6 +543,16 @@ enum TarwinDocumentationIndex {
         DocLink(title: "GPIO pin muxing (`tarwin/drivers/pin-control-gpio`) — `drivers/PinControlGPIO.swift`.", destination: "doc:tarwin/drivers/pin-control-gpio")
 
         DocLink(title: "Wi-Fi station driver (`tarwin/drivers/wifi-station`) — `drivers/WiFiStationDriver.swift`.", destination: "doc:tarwin/drivers/wifi-station")
+
+        DocLink(title: "Network frame flow classification (`tarwin/drivers/network-frame-classification`) — `drivers/NetworkFrameClassification.swift`.", destination: "doc:tarwin/drivers/network-frame-classification")
+
+        DocLink(title: "Network interface family (`tarwin/drivers/network-interface-family`) — `drivers/NetworkInterfaceFamily.swift`.", destination: "doc:tarwin/drivers/network-interface-family")
+
+        DocLink(title: "UFS power management (`tarwin/drivers/ufs-power`) — `drivers/UFSPowerManagement.swift`.", destination: "doc:tarwin/drivers/ufs-power")
+
+        DocLink(title: "USB4 DROM identity (`tarwin/drivers/usb4-drom-identity`) — `drivers/Usb4DromIdentity.swift`.", destination: "doc:tarwin/drivers/usb4-drom-identity")
+
+        DocLink(title: "virtio-net receive filtering (`tarwin/drivers/virtio-net-receive-filtering`) — `drivers/VirtioNetReceiveFilter.swift`.", destination: "doc:tarwin/drivers/virtio-net-receive-filtering")
 
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
@@ -610,6 +646,8 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "rv64 supervisor-domain memory protection (`tarwin/arch/rv64/supervisor-domains`) — `tarwin-arch-rv64/SupervisorDomains.swift`.", destination: "doc:tarwin/arch/rv64/supervisor-domains")
 
+        DocLink(title: "rv64 later profile extensions (`tarwin/arch/rv64/later-profile-extensions`) — `tarwin-arch-rv64/LaterProfileExtensions.swift`.", destination: "doc:tarwin/arch/rv64/later-profile-extensions")
+
         DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
 
         DocLink(title: "Tarwin x64 architecture port (`tarwin/arch-x64`) — `tarwin-arch-x64/X64ArchitectureOverview.swift`.", destination: "doc:tarwin/arch-x64")
@@ -649,6 +687,8 @@ enum TarwinDocumentationIndex {
         DocLink(title: "x64 processor address-width evidence (`tarwin/arch-x64/processor-widths`) — `tarwin-arch-x64/X64ProcessorWidthEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-widths")
 
         DocLink(title: "x64 trap frames and user resume (`tarwin/arch-x64/trap-frames`) — `tarwin-arch-x64/X64TrapFrameGuide.swift`.", destination: "doc:tarwin/arch-x64/trap-frames")
+
+        DocLink(title: "x64 processor topology evidence (`tarwin/arch-x64/processor-topology`) — `tarwin-arch-x64/X64ProcessorTopologyGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-topology")
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
@@ -693,6 +733,14 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.", destination: "doc:tarwin/hv/arm-run-path")
 
         DocLink(title: "Tarwin rv64 virtual CPU run path (`tarwin/hv/rv-run-path`) — `tarwin-hv/RVRunPath.swift`.", destination: "doc:tarwin/hv/rv-run-path")
+
+        DocLink(title: "Tarwin confidential guest lifecycle and attestation (`tarwin/hv/confidential`) — `tarwin-hv/ConfidentialGuests.swift`.", destination: "doc:tarwin/hv/confidential")
+
+        DocLink(title: "Tarwin virtual-CPU context and migration state (`tarwin/hv/context`) — `tarwin-hv/ContextStates.swift`.", destination: "doc:tarwin/hv/context")
+
+        DocLink(title: "Tarwin guest physical address spaces (`tarwin/hv/guest-address-spaces`) — `tarwin-hv/GuestAddressSpaces.swift`.", destination: "doc:tarwin/hv/guest-address-spaces")
+
+        DocLink(title: "Tarwin x64 virtual CPU run paths (`tarwin/hv/x64-run-path`) — `tarwin-hv/X64RunPath.swift`.", destination: "doc:tarwin/hv/x64-run-path")
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
 
@@ -812,6 +860,8 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "tarwin-panic (`tarwin/panic/operator-contract`) — `package-owned/PanicRecoveryOperatorContract.swift`.", destination: "doc:tarwin/panic/operator-contract")
 
+        DocLink(title: "Tarwin watchdog and lockup supervision (`tarwin/panic/watchdog-supervision`) — `tarwin-panic/WatchdogSupervision.swift`.", destination: "doc:tarwin/panic/watchdog-supervision")
+
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
 
         DocLink(title: "Tarwin power architecture (`tarwin/power/architecture`) — `tarwin-power/PowerArchitecture.swift`.", destination: "doc:tarwin/power/architecture")
@@ -821,6 +871,8 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Suspend and wake (`tarwin/power/suspend-wake`) — `tarwin-power/SuspendWake.swift`.", destination: "doc:tarwin/power/suspend-wake")
 
         DocLink(title: "Thermal zones and frequency (`tarwin/power/thermal-frequency`) — `tarwin-power/ThermalFrequency.swift`.", destination: "doc:tarwin/power/thermal-frequency")
+
+        DocLink(title: "Firmware system power (`tarwin/power/firmware-system-power`) — `tarwin-power/FirmwareSystemPower.swift`.", destination: "doc:tarwin/power/firmware-system-power")
 
         DocText("Probes").docHeading(2).tocID("catalogue-tarwin-probe")
 
@@ -860,6 +912,20 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Tarwin queued spinlocks (`tarwin/sync/queued-spinlocks`) — `tarwin-sync/QueuedSpinLocks.swift`.", destination: "doc:tarwin/sync/queued-spinlocks")
 
+        DocLink(title: "Tarwin epoch publication (`tarwin/sync/epoch-publication`) — `tarwin-sync/EpochPublications.swift`.", destination: "doc:tarwin/sync/epoch-publication")
+
+        DocLink(title: "Tarwin epoch reclamation (`tarwin/sync/epoch-reclamation`) — `tarwin-sync/EpochReclamation.swift`.", destination: "doc:tarwin/sync/epoch-reclamation")
+
+        DocLink(title: "Tarwin lock-order validation (`tarwin/sync/lock-order-validation`) — `tarwin-sync/LockOrderValidation.swift`.", destination: "doc:tarwin/sync/lock-order-validation")
+
+        DocLink(title: "Tarwin sequence locks (`tarwin/sync/sequence-locks`) — `tarwin-sync/SequenceLocks.swift`.", destination: "doc:tarwin/sync/sequence-locks")
+
+        DocLink(title: "Tarwin sleeping kernel locks (`tarwin/sync/sleeping-locks`) — `tarwin-sync/SleepingKernelLocks.swift`.", destination: "doc:tarwin/sync/sleeping-locks")
+
+        DocLink(title: "Tarwin translation shootdowns (`tarwin/sync/translation-shootdowns`) — `tarwin-sync/TranslationShootdowns.swift`.", destination: "doc:tarwin/sync/translation-shootdowns")
+
+        DocLink(title: "Tarwin wait on address (`tarwin/sync/wait-on-address`) — `tarwin-sync/WaitOnAddress.swift`.", destination: "doc:tarwin/sync/wait-on-address")
+
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
 
         DocLink(title: "Tarwin channel system calls (`tarwin/syscall/channels`) — `tarwin-syscall/ChannelCallsGuide.swift`.", destination: "doc:tarwin/syscall/channels")
@@ -871,6 +937,16 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Tarwin exception control (`tarwin/syscall/exception-control`) — `tarwin-syscall/ExceptionControlGuide.swift`.", destination: "doc:tarwin/syscall/exception-control")
 
         DocLink(title: "Tarwin streams and work intervals (`tarwin/syscall/streams-work-intervals`) — `tarwin-syscall/StreamWorkIntervalGuide.swift`.", destination: "doc:tarwin/syscall/streams-work-intervals")
+
+        DocLink(title: "Tarwin blocking-call edges (`tarwin/syscall/blocking-restart`) — `tarwin-syscall/BlockingRestartGuide.swift`.", destination: "doc:tarwin/syscall/blocking-restart")
+
+        DocLink(title: "Tarwin system crash report store (`tarwin/syscall/crash-report-store`) — `tarwin-syscall/CrashReportStoreGuide.swift`.", destination: "doc:tarwin/syscall/crash-report-store")
+
+        DocLink(title: "Tarwin fault joins (`tarwin/syscall/fault-join`) — `tarwin-syscall/FaultJoinGuide.swift`.", destination: "doc:tarwin/syscall/fault-join")
+
+        DocLink(title: "Tarwin user copy and first entry (`tarwin/syscall/user-copy-first-entry`) — `tarwin-syscall/UserCopyFirstEntryGuide.swift`.", destination: "doc:tarwin/syscall/user-copy-first-entry")
+
+        DocLink(title: "Tarwin wait donation (`tarwin/syscall/wait-donation`) — `tarwin-syscall/WaitDonationGuide.swift`.", destination: "doc:tarwin/syscall/wait-donation")
 
         DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
 
@@ -892,6 +968,28 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Job termination lifecycle (`tarwin/task/job-termination-lifecycle`) — `tarwin-task/JobTerminationLifecycle.swift`.", destination: "doc:tarwin/task/job-termination-lifecycle")
 
+        DocLink(title: "Exception message wire contract (`tarwin/task/exception-message-wire`) — `tarwin-task/ExceptionMessageWire.swift`.", destination: "doc:tarwin/task/exception-message-wire")
+
+        DocLink(title: "Exception register projection (`tarwin/task/exception-register-projection`) — `tarwin-task/ExceptionRegisterProjection.swift`.", destination: "doc:tarwin/task/exception-register-projection")
+
+        DocLink(title: "Job table structure (`tarwin/task/job-table-structure`) — `tarwin-task/JobTableStructure.swift`.", destination: "doc:tarwin/task/job-table-structure")
+
+        DocLink(title: "Process creation options (`tarwin/task/process-create-options`) — `tarwin-task/ProcessCreateOptions.swift`.", destination: "doc:tarwin/task/process-create-options")
+
+        DocLink(title: "Process launch contract (`tarwin/task/process-launch-contract`) — `tarwin-task/ProcessLaunchContract.swift`.", destination: "doc:tarwin/task/process-launch-contract")
+
+        DocLink(title: "Process launch options (`tarwin/task/process-launch-options`) — `tarwin-task/ProcessLaunchOptions.swift`.", destination: "doc:tarwin/task/process-launch-options")
+
+        DocLink(title: "Process stop-watch lifecycle (`tarwin/task/process-stop-watch-lifecycle`) — `tarwin-task/ProcessStopWatchLifecycle.swift`.", destination: "doc:tarwin/task/process-stop-watch-lifecycle")
+
+        DocLink(title: "Process termination contract (`tarwin/task/process-termination-contract`) — `tarwin-task/ProcessTerminationContract.swift`.", destination: "doc:tarwin/task/process-termination-contract")
+
+        DocLink(title: "Startup message contract (`tarwin/task/startup-message-contract`) — `tarwin-task/StartupMessageContract.swift`.", destination: "doc:tarwin/task/startup-message-contract")
+
+        DocLink(title: "Task lifecycle composition (`tarwin/task/task-lifecycle-composition`) — `tarwin-task/TaskLifecycleComposition.swift`.", destination: "doc:tarwin/task/task-lifecycle-composition")
+
+        DocLink(title: "Thread resource teardown (`tarwin/task/thread-resource-teardown`) — `tarwin-task/ThreadResourceReclaim.swift`.", destination: "doc:tarwin/task/thread-resource-teardown")
+
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
 
         DocLink(title: "Tarwin time architecture (`tarwin/time/architecture`) — `tarwin-time/TimeArchitecture.swift`.", destination: "doc:tarwin/time/architecture")
@@ -911,6 +1009,8 @@ enum TarwinDocumentationIndex {
         DocLink(title: "Panic recovery, dumps and remote debugging (`tarwin/trace/debug-recovery`) — `tarwin-trace/TraceDebugRecovery.swift`.", destination: "doc:tarwin/trace/debug-recovery")
 
         DocLink(title: "Tarwin trace wire formats (`tarwin/trace/wire-formats`) — `tarwin-trace/TraceWireFormats.swift`.", destination: "doc:tarwin/trace/wire-formats")
+
+        DocLink(title: "Tarwin system logger (`tarwin/trace/logger`) — `tarwin-trace/TraceLogger.swift`.", destination: "doc:tarwin/trace/logger")
 
         DocText("Updates and soft reboot").docHeading(2).tocID("catalogue-tarwin-update")
 
@@ -951,6 +1051,8 @@ enum TarwinDocumentationIndex {
         DocLink(title: "TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.", destination: "doc:tarwin/tvmm/host-services")
 
         DocLink(title: "TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.", destination: "doc:tarwin/tvmm/live-migration")
+
+        DocLink(title: "TVMM network address translation (`tarwin/tvmm/nat`) — `tvmm/TVMMNat.swift`.", destination: "doc:tarwin/tvmm/nat")
 
         DocText("Package-owned architecture, wire and decision-source conversions").docHeading(2).tocID("catalogue-package-owned-source-contracts")
 
@@ -1115,7 +1217,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 20,357 ordered nonheading content lines, 119 exact first-heading page titles and 356 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,573 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 21,123 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,628 page units with zero diagnostics.
         """#)
 
         DocText(#"""

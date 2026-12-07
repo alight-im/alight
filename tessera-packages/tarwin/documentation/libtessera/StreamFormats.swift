@@ -42,6 +42,10 @@ enum LibTesseraStreamFormatsGuide {
         A device may adjust size or count within its advertised constraints. It may not silently change the meaning of the packed format record: the class layouts are architecture contract. If a future train needs a new format fact, the correct evolution is a defined addition to that contract or a new control operation, not accidental reuse of another class's bytes by one driver.
         """#)
 
+        DocText(#"""
+        `streamInfo` is deliberately narrower than `StreamState`'s raw-representable transport value. Completion payloads may evolve additively, but the version-one object record has only configured, running, stopped and error. The typed object-info reader therefore rejects any other state as `BadState` instead of manufacturing an unknown lifecycle state that callers might compare accidentally.
+        """#)
+
         DocText("Evidence expectations").docHeading(1).tocID("evidence")
 
         DocText(#"""

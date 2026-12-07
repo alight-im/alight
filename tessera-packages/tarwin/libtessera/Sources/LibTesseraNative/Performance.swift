@@ -15,6 +15,31 @@ public enum CounterScope: UInt64, Sendable {
   case system = 3
 }
 
+/// Creation flags carried above the scope in a `PerformanceSession.create`
+/// scope word (OB-140). The low byte remains the scope, so callers that do
+/// not sample keep the original one-word shape.
+public enum PerformanceSessionCreateFlags {
+  /// Create the session together with its canonical kernel-backed TPSR
+  /// sample-ring Memory object.
+  public static let sampleRing: UInt64 = 1 << 8
+  /// Every scope-word bit the version-1 call defines.
+  public static let validMask: UInt64 = 0x3 | sampleRing
+}
+
+/// The two caller-owned handles a sampling creation returns. `session` is
+/// the PerformanceSession object; `sampleRing` is the separate Memory object
+/// backing its canonical TPSR byte ring. The ring handle is not the session:
+/// closing it does not stop counting, and closing the session does not
+/// destroy samples the ring handle keeps alive.
+public struct PerformanceSamplingSession: Equatable, Sendable {
+  public let session: Handle
+  public let sampleRing: Handle
+  public init(session: Handle, sampleRing: Handle) {
+    self.session = session
+    self.sampleRing = sampleRing
+  }
+}
+
 /// The events every instruction set's unit can count, and `raw`: the
 /// unit's own event number.
 public enum CounterEvent: UInt8, Sendable {
@@ -64,23 +89,86 @@ extension LibTessera {
   /// A session on one thread of the caller, or on one process the caller
   /// owns. The handle is useful to its creator only: a session sent to
   /// another process is refused there with `AccessDenied`, though that
-  /// handle too keeps the session alive.
+  /// handle too keeps the session alive. A correct kernel's second result is
+  /// zero because no sample ring was requested; a nonzero second word is
+  /// impossible producer state, not an extra handle the caller may keep.
   public mutating func performanceSessionCreate(
     scope: CounterScope, target: Handle
   ) throws(TesseraError) -> Handle {
     guard scope != .system else { throw TesseraError(.invalidArgument) }
-    return Handle(
-      raw: try call(TarwinCall.performanceSessionCreate, scope.rawValue, target.raw).first)
+    let result = try call(TarwinCall.performanceSessionCreate, scope.rawValue, target.raw)
+    let session = Handle(raw: result.first)
+    // A non-sampling creation has no second result (OB-140). Do not let a
+    // malformed kernel smuggle an unaccounted handle past this one-handle
+    // entry point.
+    guard result.second == 0 else {
+      if session.isValid { try? handleClose(session) }
+      let extra = Handle(raw: result.second)
+      if extra.isValid { try? handleClose(extra) }
+      throw TesseraError(.badState, subsystem: .kernel)
+    }
+    guard session.isValid else { throw TesseraError(.badState, subsystem: .kernel) }
+    return session
   }
 
-  /// A session on the whole machine. `debug` is the `Debug` resource.
+  /// A session on the whole machine. `debug` is the `Debug` resource. As
+  /// with owned creation, an unexpected second result is impossible producer
+  /// state and both returned handles are closed before `BadState` escapes.
   public mutating func performanceSessionCreateSystem(
     debug: Handle
   ) throws(TesseraError) -> Handle {
-    Handle(
-      raw: try call(
-        TarwinCall.performanceSessionCreate, CounterScope.system.rawValue, debug.raw
-      ).first)
+    let result = try call(
+      TarwinCall.performanceSessionCreate, CounterScope.system.rawValue, debug.raw)
+    let session = Handle(raw: result.first)
+    guard result.second == 0 else {
+      if session.isValid { try? handleClose(session) }
+      let extra = Handle(raw: result.second)
+      if extra.isValid { try? handleClose(extra) }
+      throw TesseraError(.badState, subsystem: .kernel)
+    }
+    guard session.isValid else { throw TesseraError(.badState, subsystem: .kernel) }
+    return session
+  }
+
+  /// A session and its kernel-backed sample ring on one thread of the
+  /// caller, or on one process the caller owns. The call's first result is
+  /// the session and its second the ring Memory handle (OB-140). Both
+  /// handles are caller-owned. A correct kernel never answers one without
+  /// the other; if a malformed composition does, the usable half is closed
+  /// before `BadState` is thrown so partial evidence cannot escape.
+  public mutating func performanceSessionCreateWithSampleRing(
+    scope: CounterScope, target: Handle
+  ) throws(TesseraError) -> PerformanceSamplingSession {
+    guard scope != .system else { throw TesseraError(.invalidArgument) }
+    let result = try call(
+      TarwinCall.performanceSessionCreate,
+      scope.rawValue | PerformanceSessionCreateFlags.sampleRing, target.raw)
+    let session = Handle(raw: result.first), ring = Handle(raw: result.second)
+    guard session.isValid, ring.isValid else {
+      if session.isValid { try? handleClose(session) }
+      if ring.isValid { try? handleClose(ring) }
+      throw TesseraError(.badState, subsystem: .kernel)
+    }
+    return PerformanceSamplingSession(session: session, sampleRing: ring)
+  }
+
+  /// A system-wide session and its kernel-backed sample ring. `debug` is
+  /// the `Debug` resource. Counting kernel-mode time still requires the
+  /// system scope's existing authority rule; the sampling flag changes only
+  /// transport creation, not counter authority.
+  public mutating func performanceSessionCreateSystemWithSampleRing(
+    debug: Handle
+  ) throws(TesseraError) -> PerformanceSamplingSession {
+    let result = try call(
+      TarwinCall.performanceSessionCreate,
+      CounterScope.system.rawValue | PerformanceSessionCreateFlags.sampleRing, debug.raw)
+    let session = Handle(raw: result.first), ring = Handle(raw: result.second)
+    guard session.isValid, ring.isValid else {
+      if session.isValid { try? handleClose(session) }
+      if ring.isValid { try? handleClose(ring) }
+      throw TesseraError(.badState, subsystem: .kernel)
+    }
+    return PerformanceSamplingSession(session: session, sampleRing: ring)
   }
 
   /// Starts counting `selection`. A session that was stopped may be started

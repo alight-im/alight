@@ -12,16 +12,35 @@ public struct OpenMode: OptionSet, Sendable {
   public static let truncate = OpenMode(rawValue: 1 << 3)
   public static let noCache = OpenMode(rawValue: 1 << 4)
   public static let sync = OpenMode(rawValue: 1 << 5)
+  /// Every open-mode bit defined for wire version 1.
+  static let wireMask = read.union(.write).union(.append).union(.truncate).union(.noCache).union(.sync)
+}
+
+@inline(__always) func validateOpenMode(_ mode: OpenMode) throws(TesseraError) {
+  let access = OpenMode.read.union(.write).union(.append).union(.truncate)
+  guard mode.isSubset(of: .wireMask), !mode.intersection(access).isEmpty else {
+    throw TesseraError(.invalidArgument)
+  }
 }
 
 public enum SyncOptions: UInt32, Sendable { case data, all }
 public enum LockMode: UInt32, Sendable { case shared, exclusive }
+
+@inline(__always) func validateAllocateOptions(
+  _ options: AllocateOptions, length: UInt64
+) throws(TesseraError) {
+  guard options.isSubset(of: .wireMask),
+    options != AllocateOptions.punchHole.union(.zeroRange), length != 0
+  else { throw TesseraError(.invalidArgument) }
+}
 
 public struct AllocateOptions: OptionSet, Sendable {
   public var rawValue: UInt32
   public init(rawValue: UInt32) { self.rawValue = rawValue }
   public static let punchHole = AllocateOptions(rawValue: 1 << 0)
   public static let zeroRange = AllocateOptions(rawValue: 1 << 1)
+  /// Every allocation-option bit defined for wire version 1.
+  static let wireMask = punchHole.union(.zeroRange)
 }
 
 public struct FileInfo: Equatable, Sendable {
@@ -30,6 +49,8 @@ public struct FileInfo: Equatable, Sendable {
   public var mode: OpenMode
   public var nodeId, volumeId: UInt64
   public static let byteCount = 48
+  /// The `Object.info` topic of a File object.
+  public static let topic = ObjectType.file.rawValue
   public init(wire b: UnsafeRawBufferPointer) {
     size = Wire.u64(b, 0)
     allocated = Wire.u64(b, 8)
@@ -39,19 +60,33 @@ public struct FileInfo: Equatable, Sendable {
     nodeId = Wire.u64(b, 32)
     volumeId = Wire.u64(b, 40)
   }
+
+  /// Strictly decode a complete version-1 object record. Every byte of the
+  /// fixed record is defined, so strictness here is the complete size and
+  /// the closed mode bit space: impossible open-mode bits are kernel or peer
+  /// corruption, never a file state the caller can use.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    let access = OpenMode.read.rawValue | OpenMode.write.rawValue | OpenMode.append.rawValue
+      | OpenMode.truncate.rawValue
+    guard mode.rawValue & ~OpenMode.wireMask.rawValue == 0, mode.rawValue & access != 0 else {
+      return nil
+    }
+  }
 }
 
 /// The offset that makes `File.write` an atomic append.
 public let fileAppendOffset = UInt64.max
 
 extension LibTessera {
-  /// Opens a file for data access; result0 is the File handle.
+  /// Opens a file for data access; result0 is the File handle. Undefined
+  /// wire-version-1 mode bits, and a mode that neither accesses nor
+  /// truncates the data, are refused locally before any kernel entry.
   public mutating func fileOpen(_ node: Handle, mode: OpenMode, port: Handle, key: UInt64)
     throws(TesseraError)
   {
-    guard !mode.intersection(OpenMode.read.union(.write).union(.append)).isEmpty else {
-      throw TesseraError(.invalidArgument)
-    }
+    try validateOpenMode(mode)
     _ = try call(TarwinCall.fileOpen, node.raw, UInt64(mode.rawValue), port.raw, key)
   }
 
@@ -116,15 +151,14 @@ extension LibTessera {
     _ = try call(TarwinCall.fileResize, file.raw, size, port.raw, key)
   }
 
-  /// Reserves, punches or zeroes a range. Punching and zeroing exclude
-  /// each other.
+  /// Reserves, punches or zeroes a range. Undefined option bits, an empty
+  /// range, and the mutually exclusive punch/zero combination are refused
+  /// locally before any kernel entry.
   public mutating func fileAllocate(
     _ file: Handle, offset: UInt64, length: UInt64, options: AllocateOptions = AllocateOptions(rawValue: 0), port: Handle,
     key: UInt64
   ) throws(TesseraError) {
-    guard options != AllocateOptions.punchHole.union(.zeroRange), length != 0 else {
-      throw TesseraError(.invalidArgument)
-    }
+    try validateAllocateOptions(options, length: length)
     _ = try call(
       TarwinCall.fileAllocate, file.raw, offset, length, UInt64(options.rawValue), port.raw, key)
   }
@@ -151,10 +185,29 @@ extension LibTessera {
     _ = try call(TarwinCall.fileUnlock, file.raw, offset, length)
   }
 
+  /// The file's fixed version-1 `Object.info` record, typed and strictly
+  /// decoded as `FileInfo`. This is the generic object-property topic;
+  /// `fileInfo(_:)` remains the file data plane's direct synchronous call.
+  public mutating func fileObjectInfo(_ file: Handle) throws(TesseraError) -> FileInfo {
+    try objectRecord(file, topic: FileInfo.topic, byteCount: FileInfo.byteCount) {
+      (bytes) throws(TesseraError) in
+      guard let info = FileInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
+    }
+  }
+
+  /// The direct synchronous File.info call. Success means the kernel wrote
+  /// the complete fixed record; the same strict version-1 mode checks as the
+  /// object-info decoder keep impossible kernel state from becoming a value.
   public mutating func fileInfo(_ file: Handle) throws(TesseraError) -> FileInfo {
     try withRecord(FileInfo.byteCount) { (bytes) throws(TesseraError) in
       _ = try call(TarwinCall.fileInfo, file.raw, address(bytes.baseAddress))
-      return FileInfo(wire: UnsafeRawBufferPointer(bytes))
+      guard let info = FileInfo(strictWire: UnsafeRawBufferPointer(bytes)) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 }

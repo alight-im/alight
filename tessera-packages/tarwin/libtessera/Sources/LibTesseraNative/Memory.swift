@@ -145,6 +145,20 @@ public struct MemoryInfo: Equatable, Sendable {
     objectId = Wire.u64(b, 24)
     parentId = Wire.u64(b, 32)
   }
+
+  /// Strictly decode a complete version-1 object record. Undefined option
+  /// bits or cache policies, a committed count beyond the object's size and
+  /// nonzero reserved bytes are impossible version-1 state rather than
+  /// values a caller may interpret.
+  public init?(strictWire b: UnsafeRawBufferPointer) {
+    guard b.count == Self.byteCount else { return nil }
+    self.init(wire: b)
+    guard committed <= size,
+      options.rawValue & ~memoryOptionsMask == 0,
+      CachePolicy(rawValue: cachePolicy) != nil,
+      Wire.u64(b, 40) == 0
+    else { return nil }
+  }
 }
 
 /// The fixed version-1 record `memoryQuery` writes for the mapping or
@@ -172,7 +186,11 @@ extension LibTessera {
   /// `MemoryInfo`.
   public mutating func memoryInfo(_ memory: Handle) throws(TesseraError) -> MemoryInfo {
     try objectRecord(memory, topic: MemoryInfo.topic, byteCount: MemoryInfo.byteCount) {
-      MemoryInfo(wire: $0)
+      (bytes) throws(TesseraError) in
+      guard let info = MemoryInfo(strictWire: bytes) else {
+        throw TesseraError(.badState, subsystem: .kernel)
+      }
+      return info
     }
   }
 
@@ -228,9 +246,20 @@ extension LibTessera {
       TarwinCall.memoryWrite, memory.raw, offset, address(bytes.baseAddress), UInt64(bytes.count))
   }
 
-  /// Maps `length` bytes of a Memory or File at `offset`. W|X is the
-  /// kernel's entitlement decision: only it can attach the audit reference a
-  /// refusal carries; whether any image holds `tessera.jit` is kernel policy.
+  /// Maps `length` bytes of a Memory or File at `offset`.
+  ///
+  /// A file is mapped through the stable pager snapshot the kernel acquires
+  /// while the File handle is pinned; closing the handle later does not
+  /// truncate or invalidate the established mapping. The file's byte size is
+  /// rounded only to the backing object's whole-page occupancy, so no page
+  /// exists beyond that rounded end. Shared writable mappings require the
+  /// source's Write right. A `.private` writable view does not, because its
+  /// writes belong to the kernel-owned copy-on-write clone and never reach
+  /// the file or memory object.
+  ///
+  /// W|X is the kernel's entitlement decision: only it can attach the audit
+  /// reference a refusal carries; whether any image holds `tessera.jit` is
+  /// kernel policy.
   public mutating func memoryMap(
     _ source: Handle, offset: UInt64, length: UInt64, protection: Protection,
     options: MapOptions = MapOptions(rawValue: 0), hint: UInt64 = 0

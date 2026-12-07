@@ -19,7 +19,10 @@
  * translations, user performance-counter access, Key Locker and
  * user-interrupt instruction state, system-call, vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, and the descriptor
- * tables belong to the old kernel and are turned off.
+ * tables belong to the old kernel and are turned off. Architectural
+ * performance-monitor counting, sticky overflow state, and dormant PEBS/IBS
+ * statistical-profiling composition are neutralized as well: they are active
+ * interrupt or memory-writing machinery, not user-visible register contents.
  * Dormant supervisor protection-key policy and page-attribute-table memory-type
  * composition are reset as well, as are CR0's cache-disable and
  * not-write-through controls after a conditional writeback-invalidate.
@@ -196,6 +199,232 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
     wrmsr
 .Luser_entry_reset_done:
+    /* Architectural performance monitoring is active execution control of
+     * the kernel being replaced, not user-visible register contents.  A
+     * counter left enabled can interrupt the entered kernel's first unmasked
+     * window; PEBS is additionally a memory-writing assist whose debug-store
+     * area belongs to the memory ownership boundary being crossed.  Stop all
+     * counting before erasing dormant statistical-profiling composition, and
+     * clear only the sticky overflow bits of the counters Tarwin owns: freeze
+     * and auxiliary status bits are separate mechanisms.  Intel's general
+     * counter bank is bounded by the 32 enable bits of the architectural
+     * global-control word; AMD's counter count and extended addresses follow
+     * the same CPUID evidence as the counter composition.  Absent vendor
+     * mechanisms are zero padding in entered-side evidence. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $0x756e6547, %r12d          /* "Genu" */
+    jne .Lperf_try_amd
+    cmp $0x49656e69, %r13d          /* "ineI" */
+    jne .Lperf_done
+    cmp $0x6c65746e, %r14d          /* "ntel" */
+    je .Lperf_intel
+    jmp .Lperf_done
+.Lperf_try_amd:
+    cmp $0x68747541, %r12d          /* "Auth" */
+    jne .Lperf_done
+    cmp $0x69746e65, %r13d          /* "enti" */
+    jne .Lperf_done
+    cmp $0x444d4163, %r14d          /* "cAMD" */
+    je .Lperf_amd
+    jmp .Lperf_done
+
+.Lperf_intel:
+    cmp $0xa, %r15d
+    jb .Lperf_done
+    mov $0xa, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r8d                  /* leaf A EAX */
+    mov %edx, %r9d                  /* leaf A EDX */
+    mov %ecx, %r10d                 /* version-5 fixed-counter bitmap */
+    and $0xff, %eax
+    cmp $2, %eax                    /* architectural PerfMon version */
+    jb .Lperf_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x38f, %ecx                /* IA32_PERF_GLOBAL_CTRL */
+    wrmsr
+    mov %r9d, %eax
+    and $0x1f, %eax                 /* fixed-counter count */
+    or %r10d, %eax
+    jz .Lperf_intel_fixed_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x38d, %ecx                /* IA32_FIXED_CTR_CTRL */
+    wrmsr
+.Lperf_intel_fixed_done:
+    mov %r8d, %r11d
+    shr $8, %r11d
+    and $0xff, %r11d                /* general counters */
+    cmp $32, %r11d
+    jbe .Lperf_intel_count_done
+    mov $32, %r11d                  /* the global-control bank's width */
+.Lperf_intel_count_done:
+    xor %r12d, %r12d
+.Lperf_intel_event_loop:
+    cmp %r11d, %r12d
+    jae .Lperf_intel_events_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x186, %ecx                /* IA32_PERFEVTSEL0 + index */
+    add %r12d, %ecx
+    wrmsr
+    inc %r12d
+    jmp .Lperf_intel_event_loop
+.Lperf_intel_events_done:
+    /* PEBS belongs to an available debug-store architecture.  Close its per-counter
+     * assist enables and erase the dormant area before acknowledging its
+     * sticky buffer overflow below.  IA32_PEBS_DATA_CFG exists with the
+     * adaptive-record baseline (format 4); absent surfaces contribute zero
+     * padding rather than receiving an unconditional write. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    xor %r13d, %r13d                /* nonzero when PEBS is architectural */
+    test $0x200000, %edx            /* DS */
+    jz .Lperf_intel_overflow_mask
+    test $4, %ecx                   /* DTES64 */
+    jz .Lperf_intel_overflow_mask
+    test $0x8000, %ecx              /* PDCM */
+    jz .Lperf_intel_overflow_mask
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    test $0x1000, %eax              /* PEBS unavailable */
+    jnz .Lperf_intel_overflow_mask
+    mov $1, %r13d
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x3f1, %ecx                /* IA32_PEBS_ENABLE */
+    wrmsr
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    wrmsr
+    mov $0x345, %ecx                /* IA32_PERF_CAPABILITIES */
+    rdmsr
+    shr $8, %eax
+    and $0xf, %eax                  /* PEBS_FMT */
+    cmp $4, %eax
+    jb .Lperf_intel_overflow_mask
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x3f2, %ecx                /* IA32_PEBS_DATA_CFG */
+    wrmsr
+.Lperf_intel_overflow_mask:
+    xor %r14d, %r14d
+    mov %r11d, %ecx                 /* general count, already capped at 32 */
+    test %ecx, %ecx
+    jz .Lperf_intel_fixed_mask
+    cmp $32, %ecx
+    jae .Lperf_intel_all_general
+    mov $1, %rax
+    shl %cl, %rax
+    dec %rax
+    jmp .Lperf_intel_general_done
+.Lperf_intel_all_general:
+    mov $0xffffffff, %eax
+.Lperf_intel_general_done:
+    mov %rax, %r14
+.Lperf_intel_fixed_mask:
+    mov %r9d, %ecx
+    and $0x1f, %ecx
+    jz .Lperf_intel_pebs_mask
+    mov $1, %rax
+    shl %cl, %rax
+    dec %rax
+    shl $32, %rax                   /* fixed-counter overflow bits */
+    or %rax, %r14
+.Lperf_intel_pebs_mask:
+    test %r13d, %r13d
+    jz .Lperf_intel_overflow_clear
+    bts $62, %r14                   /* PEBS buffer overflow */
+.Lperf_intel_overflow_clear:
+    mov %r14, %rax
+    mov %r14, %rdx
+    shr $32, %rdx
+    mov $0x390, %ecx                /* IA32_PERF_GLOBAL_OVF_CTRL */
+    wrmsr
+    jmp .Lperf_done
+
+.Lperf_amd:
+    mov $0x80000000, %eax
+    cpuid
+    mov %eax, %r14d                 /* maximum extended leaf */
+    cmp $0x80000001, %eax
+    jb .Lperf_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ecx, %r8d                  /* extended feature bits */
+.Lperf_amd_counters:
+    mov $4, %r9d                    /* legacy architectural count */
+    mov $0xc0010000, %r10d          /* PerfEvtSel0 */
+    mov $1, %r11d                   /* legacy control stride */
+    test $0x800000, %r8d            /* PerfCtrExtCore */
+    jz .Lperf_amd_global
+    mov $6, %r9d
+    mov $0xc0010200, %r10d          /* extended PerfEvtSel0 */
+    mov $2, %r11d                   /* control/counter pairs */
+.Lperf_amd_global:
+    xor %r13d, %r13d                /* nonzero when PerfMonV2 globals exist */
+    cmp $0x80000022, %r14d
+    jb .Lperf_amd_loop_start
+    mov $0x80000022, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $1, %eax                   /* PerfMonV2 */
+    jz .Lperf_amd_loop_start
+    mov $1, %r13d
+    mov %ebx, %eax
+    and $0xf, %eax                  /* NumCorePmcs when nonzero */
+    jz .Lperf_amd_global_write
+    mov %eax, %r9d
+.Lperf_amd_global_write:
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0000301, %ecx           /* AMD PerfMonV2 global control */
+    wrmsr
+.Lperf_amd_loop_start:
+    xor %r12d, %r12d
+.Lperf_amd_event_loop:
+    cmp %r9d, %r12d
+    jae .Lperf_amd_status
+    mov %r12d, %eax
+    imul %r11d, %eax
+    add %r10d, %eax
+    mov %eax, %ecx
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+    inc %r12d
+    jmp .Lperf_amd_event_loop
+.Lperf_amd_status:
+    test %r13d, %r13d
+    jz .Lperf_amd_ibs
+    mov $0xc0000300, %ecx           /* AMD PerfMonV2 global status */
+    rdmsr
+    mov $0xc0000302, %ecx           /* write back exactly what is pending */
+    wrmsr
+.Lperf_amd_ibs:
+    test $0x400, %r8d               /* CPUID.80000001H:ECX bit 10: IBS */
+    jz .Lperf_done
+    cmp $0x8000001b, %r14d
+    jb .Lperf_done
+    mov $0x8000001b, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xd, %eax                  /* FFV, OpSam and RdWrOpCnt */
+    cmp $0xd, %eax
+    jne .Lperf_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0011033, %ecx           /* IBS_OP_CTL */
+    wrmsr
+.Lperf_done:
     /* IA32_PAT is the replaced kernel's memory-type composition.  Its eight
      * entries decide what the memory-type indices in the entered kernel's
      * first page tables mean, so the trampoline cannot treat a nonzero table

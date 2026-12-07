@@ -70,8 +70,40 @@ enum TarwinDriversUfsOperatorContract {
         grants for platform recovery, not immediate reuse.
         A malformed reply, device failure or timeout does not release active grants.
         Stop is refused until every pending block completion has been polled.
-        MCQ, inline crypto, native driver launch, interrupt delivery, PHY power
-        management and recovery after a fatal fault are not implemented here.
+
+        Power management is explicit and serialized. START STOP UNIT on the device
+        well-known logical unit selects active, sleep, power-down or deep-sleep with
+        IMMED clear, so success is terminal device evidence rather than a queued
+        transition. bPowerMode can be read back only while the legacy slots are idle.
+        UniPro Hibern8 entry and exit wait for both UIC command completion and the
+        final UHES/UHXS effect; ordinary UTP submission is refused while the driver
+        has positive Hibern8 evidence, and simultaneous automatic entry/exit evidence
+        closes the transport as ambiguous. Controller auto-Hibern8 is programmed only
+        when CAP declares support, with exact readback of the encoded ten-bit count
+        and decimal scale. A complete PA power-mode change writes gear, lane,
+        termination, high-speed-series and the UniPro power-mode timeout attributes
+        before the asynchronous PA_PWRMODE command, then requires the final power-mode
+        effect and PWR_LOCAL status. The maximum-mode probe follows endpoint receive
+        ownership: the host transmit limit comes from the peer's receive capability.
+        A UIC architectural refusal leaves the previous link mode usable; a timeout,
+        terminal power status or malformed result closes the transport because the
+        link mode is no longer positively owned.
+
+        Fatal-fault recovery is explicit. The controller records every accepted block
+        request in original doorbell order while its DMA grants remain live. Recovery
+        first clears live transfer slots through UTRLCLR (zero selects a slot; the
+        doorbell bit must fall before software ownership changes), stops and resets
+        the host controller, proves fatal evidence cleared, raises a fresh link and
+        replays the still-uncompleted requests in that original order. Reads, writes,
+        UNMAP, WRITE SAME and flush are repeated only within the block contract's
+        idempotence rules. A partial replay closes ordinary submission and polling;
+        a retry clears that partial generation again rather than forgetting older
+        writes. Positive-clear timeout likewise retains the pins and refuses reuse.
+        Driver-process restart orchestration by DeviceKit is still platform
+        integration rather than a self-contained recovery in this package.
+
+        MCQ, inline crypto, native driver launch and interrupt delivery are not
+        implemented here.
 
         Run `swift test` here. The QEMU check runs on macOS:
 

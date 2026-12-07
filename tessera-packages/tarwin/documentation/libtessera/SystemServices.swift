@@ -41,7 +41,11 @@ enum LibTesseraSystemServicesGuide {
         DocText("Events").docHeading(1).tocID("events")
 
         DocText(#"""
-        Events are messages with the EVENT flag and transaction zero. `SystemEvent` decodes known ordinals into typed cases and preserves unknown ordinals as `.unknown` so a newer system can add events without breaking an older client. Known events use exact schemas. Opaque pass-through events, such as network summaries, keep their raw body because LibTessera does not own that service-specific layout.
+        Events are messages with the EVENT flag and transaction zero. `SystemEvent` decodes known ordinals into typed cases and preserves unknown ordinals as `.unknown` so a newer system can add events without breaking an older client. Known events use exact schemas in handles as well as bytes: `grantDelivered` and `entitlementChanged` carry exactly one handle, while every other known event carries none. Surplus capabilities are malformed transport input, never inert metadata a client may ignore. Opaque pass-through events, such as network summaries, keep their raw body because LibTessera does not own that service-specific layout.
+        """#)
+
+        DocText(#"""
+        `systemReadEvent` is the ownership-safe receive composition. It performs one `channelRead` into caller storage, slices both buffers to the exact counts received and then runs the strict event decoder. If validation refuses the message after its handles have already entered the process, the composition closes every one of those handles before rethrowing; malformed input cannot become a capability leak. A valid unknown event is still reported because protocols grow by ordinal. Its delivery includes the received handle count so the caller can close or deliberately interpret the entries in its original handle storage, but an older client must not guess their object types or rights.
         """#)
 
         DocText(#"""

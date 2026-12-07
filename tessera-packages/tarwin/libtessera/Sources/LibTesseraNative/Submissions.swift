@@ -348,6 +348,7 @@ public struct SubmissionRing: ~Copyable {
     base: Handle, path: UnsafeRawBufferPointer, rights: Rights, key: UInt64
   ) throws(TesseraError) -> Bool {
     try Path.validate(path)
+    try validateNamespaceRights(rights, allowsSame: true)
     return try submit(
       call: TarwinCall.nodeLookup, key: key, base.raw, address(path.baseAddress),
       UInt64(path.count), rights.rawValue)
@@ -374,6 +375,8 @@ public struct SubmissionRing: ~Copyable {
     tail: UnsafeMutableBufferPointer<UInt64>, key: UInt64
   ) throws(TesseraError) -> Bool {
     try Path.validate(name, singleComponent: true)
+    try validateCreateOptions(options)
+    try validateNamespaceRights(rights, allowsSame: false)
     guard tail.count >= 2, let base = tail.baseAddress, UInt(bitPattern: base) & 7 == 0 else {
       throw TesseraError(.invalidArgument)
     }
@@ -392,6 +395,7 @@ public struct SubmissionRing: ~Copyable {
     options: DeleteOptions = DeleteOptions(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
     try Path.validate(name, singleComponent: true)
+    try validateDeleteOptions(options)
     return try submit(
       call: TarwinCall.nodeDelete, key: key, directory.raw, address(name.baseAddress),
       UInt64(name.count), UInt64(options.rawValue))
@@ -408,9 +412,7 @@ public struct SubmissionRing: ~Copyable {
   ) throws(TesseraError) -> Bool {
     try Path.validate(fromName, singleComponent: true)
     try Path.validate(toName, singleComponent: true)
-    guard options != RenameOptions.replace.union(.exchange) else {
-      throw TesseraError(.invalidArgument)
-    }
+    try validateRenameOptions(options)
     guard tail.count >= 3, let base = tail.baseAddress, UInt(bitPattern: base) & 7 == 0 else {
       throw TesseraError(.invalidArgument)
     }
@@ -443,6 +445,7 @@ public struct SubmissionRing: ~Copyable {
     _ node: Handle, attributes: NodeAttributes, storage: UnsafeMutableRawBufferPointer,
     key: UInt64
   ) throws(TesseraError) -> Bool {
+    try validateNodeAttributes(attributes)
     guard storage.count >= NodeAttributes.byteCount, let base = storage.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { throw TesseraError(.invalidArgument) }
@@ -450,6 +453,7 @@ public struct SubmissionRing: ~Copyable {
     Wire.put(attributes.attributes, storage, 4)
     Wire.put(attributes.modified, storage, 8)
     Wire.put(attributes.accessed, storage, 16)
+    Wire.zero(storage, 24..<NodeAttributes.byteCount)
     return try submit(call: TarwinCall.nodeSetAttributes, key: key, node.raw, address(base))
   }
 
@@ -472,6 +476,7 @@ public struct SubmissionRing: ~Copyable {
   ) throws(TesseraError) -> Bool {
     guard !id.isEmpty else { throw TesseraError(.invalidArgument) }
     guard id.count <= Path.maximumBytes else { throw TesseraError(.nameTooLong) }
+    try validateNamespaceRights(rights, allowsSame: false)
     return try submit(
       call: TarwinCall.sharedContainerOpen, key: key, address(id.baseAddress), UInt64(id.count),
       rights.rawValue)
@@ -486,9 +491,7 @@ public struct SubmissionRing: ~Copyable {
   public mutating func fileOpen(_ node: Handle, mode: OpenMode, key: UInt64)
     throws(TesseraError) -> Bool
   {
-    guard !mode.intersection(OpenMode.read.union(.write).union(.append)).isEmpty else {
-      throw TesseraError(.invalidArgument)
-    }
+    try validateOpenMode(mode)
     return try submit(call: TarwinCall.fileOpen, key: key, node.raw, UInt64(mode.rawValue))
   }
 
@@ -527,9 +530,7 @@ public struct SubmissionRing: ~Copyable {
     _ file: Handle, offset: UInt64, length: UInt64,
     options: AllocateOptions = AllocateOptions(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard options != AllocateOptions.punchHole.union(.zeroRange), length != 0 else {
-      throw TesseraError(.invalidArgument)
-    }
+    try validateAllocateOptions(options, length: length)
     return try submit(
       call: TarwinCall.fileAllocate, key: key, file.raw, offset, length,
       UInt64(options.rawValue))
@@ -660,6 +661,194 @@ public struct SubmissionRing: ~Copyable {
     return try submit(
       call: TarwinCall.streamControl, key: key, stream.raw, UInt64(request),
       address(input.baseAddress), UInt64(input.count), tail: UnsafePointer(base))
+  }
+
+  // MARK: Process launch
+
+  /// `Process.launch` through the ring. `storage` receives the canonical
+  /// launch record immediately before publication and remains valid and
+  /// unchanged until the completion; `name` remains valid for the same
+  /// lifetime because the record names it rather than copying it. Initial
+  /// handles are copied into `storage`, but they must still remain open in
+  /// the caller until the completion: unlike the synchronous entry,
+  /// publication is not yet the consumption point at which the kernel can
+  /// move them, and the completion is the caller's first proof that
+  /// consumption happened. The completion is the system call's Launch
+  /// completion.
+  @discardableResult
+  public mutating func processLaunch(
+    executable: Handle, options: LaunchOptions = LaunchOptions(),
+    name: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0),
+    initialHandles: UnsafeBufferPointer<StartupEntry> = UnsafeBufferPointer(start: nil, count: 0),
+    storage: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try validateLaunchRequest(name: name, initialHandles: initialHandles)
+    let byteCount = launchRecordByteCount(initialHandleCount: initialHandles.count)
+    guard storage.count >= byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    encodeLaunchRecord(options: options, name: name, initialHandles: initialHandles, into: storage)
+    return try submit(call: TarwinCall.processLaunch, key: key, executable.raw, address(base))
+  }
+
+  // MARK: Grants, pickers and settings
+
+  /// `Grant.request` through the ring. The token is encoded into
+  /// `tokenStorage` and the two operands beyond the fixed record into
+  /// `tail`; both remain valid and unchanged until the completion. The
+  /// target handle and any brokered process handle remain open until the
+  /// completion for the same reason as launch handles.
+  @discardableResult
+  public mutating func grantRequest(
+    presence: Handle, target: Handle, rights: Rights, lifetime: GrantLifetime,
+    forProcess: Handle = .invalid, token: InteractionToken,
+    tokenStorage: UnsafeMutableRawBufferPointer, tail: UnsafeMutableBufferPointer<UInt64>,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !rights.isEmpty, rights.rawValue & ~Rights.validMask.rawValue == 0 else {
+      throw TesseraError(.invalidArgument)
+    }
+    guard tokenStorage.count >= InteractionToken.byteCount,
+      let tokenBase = tokenStorage.baseAddress, UInt(bitPattern: tokenBase) & 7 == 0,
+      tail.count >= 2, let tailBase = tail.baseAddress, UInt(bitPattern: tailBase) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    token.encode(into: tokenStorage, at: 0)
+    tailBase[0] = forProcess.raw.littleEndian
+    tailBase[1] = address(tokenBase).littleEndian
+    return try submit(
+      call: TarwinCall.grantRequest, key: key, presence.raw, target.raw, rights.rawValue,
+      UInt64(lifetime.rawValue), tail: UnsafePointer(tailBase))
+  }
+
+  /// `Picker.present` through the ring. `storage` holds the canonical
+  /// 96-byte options record followed by the 32-byte interaction token and
+  /// remains valid and unchanged until the completion. The buffers named
+  /// inside `PickerOptions` have the same lifetime rule: the record carries
+  /// their addresses, not copies of their text.
+  @discardableResult
+  public mutating func pickerPresent(
+    presence: Handle, mode: PickerMode, options: PickerOptions, token: InteractionToken,
+    storage: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try validatePickerRequest(mode: mode, options: options)
+    let byteCount = PickerOptions.byteCount + InteractionToken.byteCount
+    guard storage.count >= byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    encodePickerRequest(options: options, token: token, into: storage)
+    return try submit(
+      call: TarwinCall.pickerPresent, key: key, presence.raw, UInt64(mode.rawValue), address(base),
+      address(base + PickerOptions.byteCount))
+  }
+
+  /// `Grant.restore` through the ring; the completion carries the restored
+  /// Node or the exact grant-state refusal.
+  @discardableResult
+  public mutating func grantRestore(presence: Handle, grantId: GrantId, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    try submit(call: TarwinCall.grantRestore, key: key, presence.raw, grantId.low, grantId.high)
+  }
+
+  /// `Grant.release` through the ring.
+  @discardableResult
+  public mutating func grantRelease(grantId: GrantId, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    try submit(call: TarwinCall.grantRelease, key: key, grantId.low, grantId.high)
+  }
+
+  /// `Grant.list` through the ring. `out` remains valid until the
+  /// completion and is decoded as `GrantRecordList` only after it arrives.
+  @discardableResult
+  public mutating func grantList(
+    presence: Handle, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.grantList, key: key, presence.raw, address(out.baseAddress),
+      UInt64(out.count))
+  }
+
+  /// `Grant.info` through the ring. `out` remains valid until the
+  /// completion and is decoded as one strict `GrantRecord` after it arrives.
+  @discardableResult
+  public mutating func grantInfo(
+    grantId: GrantId, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.grantInfo, key: key, grantId.low, grantId.high,
+      address(out.baseAddress), UInt64(out.count))
+  }
+
+  /// `Authorization.request` through the ring. Capability and parameter
+  /// bytes remain valid until the completion. The token is encoded into
+  /// `tokenStorage`; `tail` receives parameter length, brokered process and
+  /// token address in system-call order.
+  @discardableResult
+  public mutating func authorizationRequest(
+    presence: Handle, capability: UnsafeRawBufferPointer, parameters: UnsafeRawBufferPointer,
+    forProcess: Handle = .invalid, token: InteractionToken,
+    tokenStorage: UnsafeMutableRawBufferPointer, tail: UnsafeMutableBufferPointer<UInt64>,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !capability.isEmpty, capability.count <= Int(maximumPresenceTextBytes),
+      parameters.count <= 65_536
+    else { throw TesseraError(.invalidArgument) }
+    guard tokenStorage.count >= InteractionToken.byteCount,
+      let tokenBase = tokenStorage.baseAddress, UInt(bitPattern: tokenBase) & 7 == 0,
+      tail.count >= 3, let tailBase = tail.baseAddress, UInt(bitPattern: tailBase) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    token.encode(into: tokenStorage, at: 0)
+    tailBase[0] = UInt64(parameters.count).littleEndian
+    tailBase[1] = forProcess.raw.littleEndian
+    tailBase[2] = address(tokenBase).littleEndian
+    return try submit(
+      call: TarwinCall.authorizationRequest, key: key, presence.raw,
+      address(capability.baseAddress), UInt64(capability.count), address(parameters.baseAddress),
+      tail: UnsafePointer(tailBase))
+  }
+
+  /// `Settings.redirect` through the ring. The setting bytes and
+  /// `tokenStorage` remain valid until the completion.
+  @discardableResult
+  public mutating func settingsRedirect(
+    presence: Handle, setting: UnsafeRawBufferPointer, token: InteractionToken,
+    tokenStorage: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !setting.isEmpty, setting.count <= Int(maximumPresenceTextBytes) else {
+      throw TesseraError(.invalidArgument)
+    }
+    guard tokenStorage.count >= InteractionToken.byteCount,
+      let tokenBase = tokenStorage.baseAddress, UInt(bitPattern: tokenBase) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    token.encode(into: tokenStorage, at: 0)
+    return try submit(
+      call: TarwinCall.settingsRedirect, key: key, presence.raw,
+      address(setting.baseAddress), UInt64(setting.count), address(tokenBase))
+  }
+
+  // MARK: Power operations
+
+  /// `WakeLock.acquire` through the ring. The audit-reason bytes remain
+  /// valid until the completion, whose result0 is the WakeLock handle.
+  @discardableResult
+  public mutating func wakeLockAcquire(
+    kind: WakeLockKind, reason: UnsafeRawBufferPointer, timeout: UInt64, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard reason.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(reason) else { throw TesseraError(.invalidArgument) }
+    return try submit(
+      call: TarwinCall.wakeLockAcquire, key: key, UInt64(kind.rawValue),
+      address(reason.baseAddress), UInt64(reason.count), timeout)
+  }
+
+  /// `Power.scheduleWake` through the ring. The deadline is Boottime and
+  /// tolerance remains slack after it, exactly as in the system call.
+  @discardableResult
+  public mutating func powerScheduleWake(deadline: UInt64, tolerance: UInt64, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    try submit(call: TarwinCall.powerScheduleWake, key: key, deadline, tolerance)
   }
 }
 

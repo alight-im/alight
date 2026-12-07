@@ -498,6 +498,13 @@ import Testing
   // not acquire unversioned trailing fields: growth happens by new ordinals.
   refused { _ = try decode(Array(lifecycle.dropLast(16))) }
   refused { _ = try decode(lifecycle + [0, 0, 0, 0, 0, 0, 0, 0]) }
+
+  // Handle-carrying transport is part of the schema, not inert metadata.
+  // A lifecycle event carries no handle and a replacement entitlement page
+  // exactly one; surplus capabilities are malformed input, never silently
+  // ignored decorations.
+  refused { _ = try decode(lifecycle, handles: [Handle(raw: 0x99)]) }
+  refused { _ = try decode(page, handles: [Handle(raw: 0x88), Handle(raw: 0x99)]) }
 }
 
 @Test func systemEventsEncodeCanonicallyAndRoundTrip() throws {
@@ -619,12 +626,16 @@ import Testing
   refused { _ = try decode(powerLength) }
 
   let thermalLength = try lengthOf { raw, _ in
-    try SystemProtocol.encodeThermalChangedEvent(level: 3, into: raw)
+    try SystemProtocol.encodeThermalChangedEvent(level: .critical, into: raw)
   }
-  guard case .thermalChanged(3) = try decode(thermalLength) else {
+  guard case .thermalChanged(.critical) = try decode(thermalLength) else {
     Issue.record("encoded thermalChanged did not round trip")
     return
   }
+  // The thermal level is typed on both sides. A raw value outside nominal
+  // through critical on the wire is malformed evidence, not a fourth state.
+  messageStorage[MessageHeader.byteCount] = 4
+  refused { _ = try decode(thermalLength) }
 
   let summary: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
   let networkLength = try summary.withUnsafeBytes { summaryBytes in
@@ -701,6 +712,110 @@ import Testing
   refused { _ = try decode(timeLength) }
 }
 
+@Test func systemReadEventDeliversKnownEventsAndClosesMalformedHandlePayloads() throws {
+  try onEveryISA(raw: [TarwinCall.channelRead: 5, TarwinCall.handleClose: 1]) { tessera, seen in
+    var lifecycleBytes = [UInt8](repeating: 0, count: 128)
+    let lifecycleLength = try lifecycleBytes.withUnsafeMutableBytes { raw in
+      try SystemProtocol.encodeLifecycleEvent(
+        sequence: 52, state: .suspending, deadline: 9_000, needsAck: true, into: raw)
+    }
+    var entitlementBytes = [UInt8](repeating: 0, count: 128)
+    var encoderHandles = [Handle](repeating: .invalid, count: 1)
+    let entitlementLength = try entitlementBytes.withUnsafeMutableBytes { raw in
+      try encoderHandles.withUnsafeMutableBufferPointer { handles in
+        try SystemProtocol.encodeEntitlementChangedEvent(
+          page: Handle(raw: 0x88), into: raw, handles: handles)
+      }
+    }
+    var unknownBytes = [UInt8](repeating: 0, count: 128)
+    let unknownLength = try unknownBytes.withUnsafeMutableBytes { raw in
+      var encoder = MessageEncoder(
+        bytes: raw,
+        header: MessageHeader(
+          ordinal: 0xF07E_0001, flags: [.event], version: SystemProtocol.version))
+      encoder.put(UInt64(1))
+      return try encoder.finish()
+    }
+    let transportHandles: [UInt64] = [0x88, 0x99]
+    // 0: lifecycle without handles; 1: an unknown future event with opaque
+    // handles; 2: a one-handle known event malformed by two handles.
+    var stage = 0
+    var closed: [UInt64] = []
+    seen.rawAnswer = { number, words in
+      switch number {
+      case TarwinCall.channelRead:
+        if stage == 2 {
+          _ = entitlementBytes.withUnsafeBytes { raw in
+            poke(words[1], from: UnsafeRawBufferPointer(rebasing: raw[..<entitlementLength]))
+          }
+          _ = transportHandles.withUnsafeBytes { poke(words[3], from: $0) }
+          return CallResult(first: UInt64(entitlementLength), second: UInt64(transportHandles.count))
+        }
+        if stage == 1 {
+          _ = unknownBytes.withUnsafeBytes { raw in
+            poke(words[1], from: UnsafeRawBufferPointer(rebasing: raw[..<unknownLength]))
+          }
+          _ = transportHandles.withUnsafeBytes { poke(words[3], from: $0) }
+          return CallResult(first: UInt64(unknownLength), second: UInt64(transportHandles.count))
+        }
+        _ = lifecycleBytes.withUnsafeBytes { raw in
+          poke(words[1], from: UnsafeRawBufferPointer(rebasing: raw[..<lifecycleLength]))
+        }
+        return CallResult(first: UInt64(lifecycleLength), second: 0)
+      case TarwinCall.handleClose:
+        closed.append(words[0])
+        return CallResult()
+      default:
+        return CallResult()
+      }
+    }
+
+    var message = [UInt8](repeating: 0, count: 256)
+    var arrived = [Handle](repeating: .invalid, count: 4)
+    let delivery = try message.withUnsafeMutableBytes { raw in
+      try arrived.withUnsafeMutableBufferPointer { handles in
+        try tessera.systemReadEvent(Handle(raw: 22), bytes: raw, handles: handles)
+      }
+    }
+    #expect(delivery.handles == 0)
+    guard case .lifecycle(52, .suspending, .some(9_000), true) = delivery.event else {
+      Issue.record("systemReadEvent decoded the wrong lifecycle event")
+      return
+    }
+
+    // A future ordinal remains valid opaque input. Its handles are not
+    // interpreted or closed: the delivery count is the ownership boundary in
+    // the caller's original handle storage.
+    stage = 1
+    let future = try message.withUnsafeMutableBytes { raw in
+      try arrived.withUnsafeMutableBufferPointer { handles in
+        try tessera.systemReadEvent(Handle(raw: 22), bytes: raw, handles: handles)
+      }
+    }
+    #expect(future.handles == transportHandles.count)
+    guard case .unknown(0xF07E_0001) = future.event else {
+      Issue.record("systemReadEvent did not preserve an unknown event")
+      return
+    }
+    #expect(closed.isEmpty)
+
+    // Two delivered handles make a one-handle event malformed. They have
+    // nevertheless entered the process, so the composition must close every
+    // one before surfacing the refusal; the scratch slots are cleared to keep
+    // a later owner from closing them again.
+    stage = 2
+    refused {
+      try message.withUnsafeMutableBytes { raw in
+        try arrived.withUnsafeMutableBufferPointer { handles in
+          _ = try tessera.systemReadEvent(Handle(raw: 22), bytes: raw, handles: handles)
+        }
+      }
+    }
+    #expect(closed == transportHandles)
+    #expect(arrived.allSatisfy { !$0.isValid })
+  }
+}
+
 @Test func systemEventEncodingRefusesNoncanonicalInputBeforeWriting() throws {
   var messageStorage = [UInt8](repeating: 0xAA, count: 128)
   var handleStorage = [Handle](repeating: .invalid, count: 1)
@@ -709,7 +824,6 @@ import Testing
       #expect(
         (try? SystemProtocol.encodeEntitlementChangedEvent(
           page: .invalid, into: raw, handles: handles)) == nil)
-      #expect((try? SystemProtocol.encodeThermalChangedEvent(level: 4, into: raw)) == nil)
       let malformed: [UInt8] = [0xED, 0xA0, 0x80]
       malformed.withUnsafeBytes { text in
         #expect((try? SystemProtocol.encodeLocaleChangedEvent(locale: text, into: raw)) == nil)
@@ -982,10 +1096,149 @@ import Testing
   }
 }
 
+@Test func wakeLockInfoDecodesItsCanonicalObjectRecordOnEveryISA() throws {
+  try onEveryISA(raw: [TarwinCall.objectInfo: 5]) { tessera, seen in
+    let lock = Handle(raw: 0x5150)
+    let reason = bytes("backup")
+    var state = WakeLockInfo.State.revoked.rawValue
+    var kind = WakeLockKind.network.rawValue
+    var wire = [UInt8](repeating: 0, count: WakeLockInfo.byteCount)
+    func rewriteReason(_ bytes: [UInt8]) {
+      wire.withUnsafeMutableBytes { out in
+        for index in 32..<WakeLockInfo.byteCount { out[index] = 0 }
+        Wire.put(UInt64(bytes.count), out, 24)
+        for index in bytes.indices { out[32 + index] = bytes[index] }
+      }
+    }
+    wire.withUnsafeMutableBytes { out in
+      Wire.put(state, out, 0)
+      Wire.put(kind, out, 4)
+      Wire.put(UInt64(0xA11), out, 8)
+      Wire.put(UInt64(1_234), out, 16)
+    }
+    rewriteReason(reason)
+    seen.rawAnswer = { _, words in
+      wire.withUnsafeMutableBytes { out in
+        Wire.put(state, out, 0)
+        Wire.put(kind, out, 4)
+      }
+      return wire.withUnsafeBytes { raw in
+        _ = poke(words[3], from: raw)
+        return CallResult(first: UInt64(raw.count))
+      }
+    }
+
+    let info = try tessera.wakeLockInfo(lock)
+    #expect(info.state == .revoked)
+    #expect(info.kind == .network)
+    #expect(info.processId == 0xA11)
+    #expect(info.deadline == 1_234)
+    #expect(info.reasonCount == reason.count)
+    #expect(info.withReasonBytes { string($0) } == "backup")
+    #expect(seen.raw.count == 1)
+    #expect(seen.raw[0].number == TarwinCall.objectInfo)
+    let objectInfoWords = seen.raw[0].words
+    #expect(objectInfoWords.count == 5)
+    if objectInfoWords.count == 5 {
+      #expect(objectInfoWords[0] == lock.raw)
+      #expect(objectInfoWords[1] == UInt64(ObjectType.wakeLock.rawValue))
+      #expect(objectInfoWords[2] == 1)
+      #expect(objectInfoWords[4] == UInt64(WakeLockInfo.byteCount))
+    }
+
+    // A full-length reason is exactly representable inline.
+    let full = [UInt8](repeating: 0x61, count: WakeLockInfo.maximumReasonBytes)
+    rewriteReason(full)
+    let longest = try tessera.wakeLockInfo(lock)
+    #expect(longest.reasonCount == WakeLockInfo.maximumReasonBytes)
+    #expect(longest.withReasonBytes { raw in raw.allSatisfy { $0 == 0x61 } })
+
+    func badState(_ operation: () throws -> Void) {
+      do {
+        try operation()
+        Issue.record("a malformed WakeLock record produced a value")
+      } catch let error as TesseraError {
+        #expect(error.code == .badState)
+      } catch {
+        Issue.record("unexpected error \(error)")
+      }
+    }
+
+    // Enumeration values outside version 1, an impossible length and a short
+    // producer answer are never partially decoded.
+    state = 3
+    badState { _ = try tessera.wakeLockInfo(lock) }
+    state = WakeLockInfo.State.revoked.rawValue
+    kind = 4
+    badState { _ = try tessera.wakeLockInfo(lock) }
+    kind = WakeLockKind.network.rawValue
+    wire.withUnsafeMutableBytes { Wire.put(UInt64(65), $0, 24) }
+    badState { _ = try tessera.wakeLockInfo(lock) }
+
+    // Capacity after the significant reason has no meaning in version 1. It
+    // is not part of the value and is not reinterpreted as canonical padding.
+    rewriteReason(reason)
+    wire.withUnsafeMutableBytes { $0[32 + reason.count] = 1 }
+    let ignoringUnusedCapacity = try tessera.wakeLockInfo(lock)
+    #expect(ignoringUnusedCapacity.withReasonBytes { string($0) } == "backup")
+
+    rewriteReason(reason)
+    seen.rawAnswer = { _, _ in CallResult(first: UInt64(WakeLockInfo.byteCount - 1)) }
+    badState { _ = try tessera.wakeLockInfo(lock) }
+  }
+}
+
+@Test func streamInfoRequiresTheCompleteObjectRecordOnEveryISA() throws {
+  try onEveryISA(raw: [TarwinCall.objectInfo: 5]) { tessera, seen in
+    let stream = Handle(raw: 0x5E)
+    var bytesToWrite = StreamInfo.byteCount
+    var wire = [UInt8](repeating: 0, count: StreamInfo.byteCount)
+    wire.withUnsafeMutableBytes { out in
+      Wire.put(StreamState.running.rawValue, out, 0)
+      Wire.put(UInt64(801), out, 8)
+      Wire.put(UInt64(2), out, 16)
+      Wire.put(UInt64(97), out, 24)
+      Wire.put(UInt64(1), out, 32)
+      Wire.put(UInt32(7), out, 40)
+      Wire.put(UInt64(0xD), out, 48)
+      Wire.put(UInt32(8), out, 56)
+      Wire.put(UInt32(4_096), out, 60)
+    }
+    seen.rawAnswer = { _, words in
+      wire.withUnsafeBytes { raw in
+        _ = poke(words[3], from: raw)
+        return CallResult(first: UInt64(bytesToWrite))
+      }
+    }
+
+    let info = try tessera.streamInfo(stream)
+    #expect(info.state == .running)
+    #expect(info.latency == 801)
+    #expect(info.dropped == 2)
+    #expect(info.delivered == 97)
+    #expect(info.underruns == 1)
+    #expect(info.deviceClass == 7)
+    #expect(info.deviceId == 0xD)
+    #expect(info.bufferCount == 8)
+    #expect(info.bufferSize == 4_096)
+
+    bytesToWrite = StreamInfo.byteCount - 1
+    do {
+      _ = try tessera.streamInfo(stream)
+      Issue.record("a short stream record produced a value")
+    } catch let error as TesseraError {
+      #expect(error.code == .badState)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+  }
+}
+
 /// Word counts of the calls served by kernel packages outside the syscall
 /// package, as their providers declare them.
 let elsewhere: [UInt64: UInt32] = [
-  TarwinCall.handleClose: 1, TarwinCall.handleDuplicate: 2, TarwinCall.syncWait32: 3,
+  TarwinCall.handleClose: 1, TarwinCall.handleDuplicate: 2, TarwinCall.handleReplace: 2,
+  TarwinCall.syncWait32: 3,
   TarwinCall.syncWake: 2, TarwinCall.timerSet: 6, TarwinCall.timerSetPeriodic: 7,
   TarwinCall.jobCreate: 2, TarwinCall.grantRequest: 8, TarwinCall.portWait: 4,
   TarwinCall.objectSetName: 3, TarwinCall.memoryMap: 6, TarwinCall.memoryProtect: 3,
@@ -996,6 +1249,17 @@ let elsewhere: [UInt64: UInt32] = [
     seen.rawResult = CallResult(first: 0x4242)
     let copy = try tessera.handleDuplicate(Handle(raw: 0x11), rights: [.read, .wait])
     #expect(copy.raw == 0x4242)
+    // The exact all-ones spelling is the inheritance sentinel; any other
+    // use of reserved rights space is not a rights reduction and stays out
+    // of the kernel. Replacement never accepts the sentinel.
+    refused {
+      _ = try tessera.handleDuplicate(Handle(raw: 0x11), rights: Rights(rawValue: 1 << 32))
+    }
+    refused {
+      _ = try tessera.handleReplace(Handle(raw: 0x11), rights: Rights(rawValue: 1 << 32))
+    }
+    refused { _ = try tessera.handleReplace(Handle(raw: 0x11), rights: .same) }
+    #expect(seen.raw.count == 1)
     try tessera.timerSetPeriodic(
       Handle(raw: 0x12), first: 100, period: 50, slack: 5, options: [.wake],
       port: Handle(raw: 0x9), key: 200)
@@ -1166,4 +1430,340 @@ let elsewhere: [UInt64: UInt32] = [
     #expect(seen.raw[1].words[1] == 1)
     #expect(OwnerLock.tryLock(word, thread: 8))
   }
+}
+
+
+
+@Test func undefinedFileAndNamespaceWireFlagsAreRefusedBeforeKernelEntry() throws {
+  let counts: [UInt64: UInt32] = [
+    TarwinCall.fileOpen: 4, TarwinCall.fileAllocate: 6,
+    TarwinCall.nodeCreate: 8, TarwinCall.nodeDelete: 6, TarwinCall.nodeRename: 9,
+    TarwinCall.nodeSetAttributes: 4, TarwinCall.nodeWatch: 2,
+  ]
+  try onEveryISA(raw: counts) { tessera, seen in
+    let text = bytes("x")
+    try text.withUnsafeBytes { name in
+      let entries = tessera.gate.entries
+      let node = Handle(raw: 0x20), port = Handle(raw: 0x9)
+      refused {
+        try tessera.fileOpen(node, mode: OpenMode(rawValue: 1 << 6).union(.read), port: port, key: 1)
+      }
+      refused {
+        try tessera.fileAllocate(
+          Handle(raw: 0x21), offset: 0, length: 1,
+          options: AllocateOptions(rawValue: 1 << 2), port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeCreate(
+          directory: node, name: name, kind: .file,
+          options: CreateOptions(rawValue: 1 << 2), rights: .same, port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeCreate(
+          directory: node, name: name, kind: .file,
+          options: [.exclusive, .openExisting], rights: .same, port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeDelete(
+          directory: node, name: name, options: DeleteOptions(rawValue: 1 << 2), port: port,
+          key: 1)
+      }
+      refused {
+        try tessera.nodeRename(
+          fromDirectory: node, fromName: name, toDirectory: node, toName: name,
+          options: RenameOptions(rawValue: 1 << 2), port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeSetAttributes(
+          node, attributes: NodeAttributes(mask: 1 << 4), port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeSetAttributes(
+          node, attributes: NodeAttributes(mask: 1, attributes: 1 << 4), port: port, key: 1)
+      }
+      refused {
+        _ = try tessera.nodeWatch(node, mask: WatchMask(rawValue: (1 << 1) | (1 << 9)))
+      }
+      refused {
+        try tessera.nodeLookup(
+          base: node, path: name, rights: Rights(rawValue: 1 << 32), port: port, key: 1)
+      }
+      refused {
+        try tessera.nodeCreate(
+          directory: node, name: name, kind: .file, rights: .same, port: port, key: 1)
+      }
+      refused {
+        try tessera.sharedContainerOpen(id: name, rights: .same, port: port, key: 1)
+      }
+      refused {
+        try tessera.sharedContainerOpen(
+          id: name, rights: Rights(rawValue: 1 << 32), port: port, key: 1)
+      }
+      #expect(tessera.gate.entries == entries)
+      // Truncate-only is a real open mode: it mutates the file even though
+      // it is neither a read nor a write access bit.
+      try tessera.fileOpen(node, mode: .truncate, port: port, key: 2)
+      #expect(tessera.gate.entries == entries + 1)
+      #expect(seen.raw.count == 1)
+      #expect(seen.raw[0].number == TarwinCall.fileOpen)
+      #expect(seen.raw[0].words[1] == UInt64(OpenMode.truncate.rawValue))
+    }
+  }
+}
+
+@Test func nodeObjectInfoDecodesAndRefusesMalformedRecordsOnEveryISA() throws {
+  try onEveryISA(raw: [TarwinCall.objectInfo: 5]) { tessera, seen in
+    let node = Handle(raw: 0xD00D)
+    var bytesToWrite = UInt64(NodeInfo.byteCount)
+    var wire = [UInt8](repeating: 0, count: NodeInfo.byteCount)
+    func encode() {
+      wire.withUnsafeMutableBytes { out in
+        Wire.put(NodeKind.directory.rawValue, out, 0)
+        Wire.put(UInt32(0x15), out, 4)
+        Wire.put(UInt64(65_536), out, 8)
+        Wire.put(UInt64(902), out, 16)
+        Wire.put(UInt64(44), out, 24)
+        Wire.put(UInt64(100), out, 32)
+        Wire.put(UInt64(200), out, 40)
+        Wire.put(UInt64(300), out, 48)
+        Wire.put(UInt64(400), out, 56)
+        Wire.put(Rights.read.rawValue | Rights.traverse.rawValue, out, 64)
+        Wire.put(UInt64(0x111), out, 72)
+        Wire.put(UInt64(0x222), out, 80)
+        Wire.put(UInt64(9_999), out, 88)
+        Wire.put(GrantLifetime.persistent.rawValue, out, 96)
+        Wire.put(UInt32(0x9), out, 100)
+        Wire.put(UInt32(4_096), out, 104)
+        Wire.put(UInt32(0), out, 108)
+        Wire.put(UInt64(131_072), out, 112)
+        Wire.put(UInt64(0), out, 120)
+      }
+    }
+    wire.withUnsafeMutableBytes { out in
+      Wire.put(NodeKind.directory.rawValue, out, 0)
+      Wire.put(UInt32(0x15), out, 4)
+      Wire.put(UInt64(65_536), out, 8)
+      Wire.put(UInt64(902), out, 16)
+      Wire.put(UInt64(44), out, 24)
+      Wire.put(UInt64(100), out, 32)
+      Wire.put(UInt64(200), out, 40)
+      Wire.put(UInt64(300), out, 48)
+      Wire.put(UInt64(400), out, 56)
+      Wire.put(Rights.read.rawValue | Rights.traverse.rawValue, out, 64)
+      Wire.put(UInt64(0x111), out, 72)
+      Wire.put(UInt64(0x222), out, 80)
+      Wire.put(UInt64(9_999), out, 88)
+      Wire.put(GrantLifetime.persistent.rawValue, out, 96)
+      Wire.put(UInt32(0x9), out, 100)
+      Wire.put(UInt32(4_096), out, 104)
+      Wire.put(UInt64(131_072), out, 112)
+    }
+    encode()
+    seen.rawAnswer = { _, words in
+      wire.withUnsafeBytes { raw in
+        _ = poke(words[3], from: raw)
+      }
+      return CallResult(first: bytesToWrite)
+    }
+
+    let info = try tessera.nodeObjectInfo(node)
+    #expect(info.kind == NodeKind.directory.rawValue)
+    #expect(info.flags == 0x15)
+    #expect(info.size == 65_536 && info.allocated == 131_072)
+    #expect(info.nodeId == 902 && info.volumeId == 44)
+    #expect(info.created == 100 && info.modified == 200 && info.accessed == 300 && info.changed == 400)
+    #expect(info.rights == [.read, .traverse])
+    #expect(info.grantId == GrantId(low: 0x111, high: 0x222) && info.grantExpiry == 9_999)
+    #expect(info.lifetime == GrantLifetime.persistent.rawValue)
+    #expect(info.attributes == 0x9 && info.blockSize == 4_096)
+    #expect(seen.raw.count == 1)
+    let words = seen.raw[0].words
+    #expect(words[0] == node.raw)
+    #expect(words[1] == UInt64(ObjectType.node.rawValue))
+    #expect(words[2] == 1)
+    #expect(words[4] == UInt64(NodeInfo.byteCount))
+
+    func malformed(_ mutate: (UnsafeMutableRawBufferPointer) -> Void) {
+      encode()
+      wire.withUnsafeMutableBytes(mutate)
+      do {
+        _ = try tessera.nodeObjectInfo(node)
+        Issue.record("a malformed Node record produced a value")
+      } catch let error as TesseraError {
+        #expect(error.code == .badState)
+      } catch {
+        Issue.record("unexpected error \(error)")
+      }
+    }
+    malformed { Wire.put(UInt32(5), $0, 0) }
+    malformed { Wire.put(UInt32(1 << 5), $0, 4) }
+    malformed { Wire.put(UInt64(1 << 32), $0, 64) }
+    malformed { Wire.put(UInt32(3), $0, 96) }
+    malformed { Wire.put(UInt32(1 << 4), $0, 100) }
+    malformed { Wire.put(UInt32(1), $0, 108) }
+    malformed { Wire.put(UInt64(1), $0, 120) }
+
+    encode()
+    bytesToWrite = UInt64(NodeInfo.byteCount - 1)
+    do {
+      _ = try tessera.nodeObjectInfo(node)
+      Issue.record("a short Node record produced a value")
+    } catch let error as TesseraError {
+      #expect(error.code == .badState)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+  }
+}
+
+@Test func fileObjectInfoDecodesAndRefusesMalformedRecordsOnEveryISA() throws {
+  try onEveryISA(raw: [TarwinCall.objectInfo: 5]) { tessera, seen in
+    let file = Handle(raw: 0xF11E)
+    var bytesToWrite = UInt64(FileInfo.byteCount)
+    var wire = [UInt8](repeating: 0, count: FileInfo.byteCount)
+    func encode() {
+      wire.withUnsafeMutableBytes { out in
+        Wire.put(UInt64(12_345), out, 0)
+        Wire.put(UInt64(16_384), out, 8)
+        Wire.put(UInt64(777), out, 16)
+        Wire.put(UInt32(4_096), out, 24)
+        Wire.put(OpenMode.read.rawValue | OpenMode.noCache.rawValue, out, 28)
+        Wire.put(UInt64(902), out, 32)
+        Wire.put(UInt64(44), out, 40)
+      }
+    }
+    encode()
+    seen.rawAnswer = { _, words in
+      wire.withUnsafeBytes { raw in
+        _ = poke(words[3], from: raw)
+      }
+      return CallResult(first: bytesToWrite)
+    }
+
+    let info = try tessera.fileObjectInfo(file)
+    #expect(info.size == 12_345 && info.allocated == 16_384 && info.modified == 777)
+    #expect(info.blockSize == 4_096)
+    #expect(info.mode == [.read, .noCache])
+    #expect(info.nodeId == 902 && info.volumeId == 44)
+    #expect(seen.raw.count == 1)
+    let words = seen.raw[0].words
+    #expect(words[0] == file.raw)
+    #expect(words[1] == UInt64(ObjectType.file.rawValue))
+    #expect(words[2] == 1)
+    #expect(words[4] == UInt64(FileInfo.byteCount))
+
+    for badMode in [UInt32(0), UInt32(1 << 6)] {
+      wire.withUnsafeMutableBytes { Wire.put(badMode, $0, 28) }
+      do {
+        _ = try tessera.fileObjectInfo(file)
+        Issue.record("a malformed File record produced a value")
+      } catch let error as TesseraError {
+        #expect(error.code == .badState)
+      } catch {
+        Issue.record("unexpected error \(error)")
+      }
+    }
+
+    encode()
+    bytesToWrite = UInt64(FileInfo.byteCount - 1)
+    do {
+      _ = try tessera.fileObjectInfo(file)
+      Issue.record("a short File record produced a value")
+    } catch let error as TesseraError {
+      #expect(error.code == .badState)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+  }
+}
+
+@Test func versionOneObjectInfoRecordsRefuseMalformedSchema() {
+  var failures: [String] = []
+  func expectStrict<T>(_ name: String, _ bytes: Int, _ encode: (UnsafeMutableRawBufferPointer) -> Void,
+    _ strict: (UnsafeRawBufferPointer) -> T?, mutations: [(String, Int, UInt64, Int)]
+  ) {
+    var storage = [UInt8](repeating: 0, count: bytes)
+    storage.withUnsafeMutableBytes(encode)
+    storage.withUnsafeBytes { raw in
+      if strict(raw) == nil { failures.append("\(name): valid record refused") }
+    }
+    for (label, offset, value, width) in mutations {
+      storage = [UInt8](repeating: 0, count: bytes)
+      storage.withUnsafeMutableBytes { raw in
+        encode(raw)
+        if width == 1 { raw[offset] = UInt8(truncatingIfNeeded: value) }
+        if width == 2 { Wire.put(UInt16(truncatingIfNeeded: value), raw, offset) }
+        if width == 4 { Wire.put(UInt32(truncatingIfNeeded: value), raw, offset) }
+        if width == 8 { Wire.put(value, raw, offset) }
+      }
+      storage.withUnsafeBytes { raw in
+        if strict(raw) != nil { failures.append("\(name): \(label) accepted") }
+      }
+    }
+  }
+
+  expectStrict("MemoryInfo", MemoryInfo.byteCount, { raw in
+    Wire.put(UInt64(4096), raw, 0)
+    Wire.put(UInt64(4096), raw, 8)
+    Wire.put(MemoryOptions.resizable.rawValue, raw, 16)
+    Wire.put(CachePolicy.writeCombining.rawValue, raw, 20)
+    Wire.put(UInt64(7), raw, 24)
+  }, { MemoryInfo(strictWire: $0) }, mutations: [
+    ("overcommitted", 8, 8192, 8), ("undefined option", 16, 1 << 5, 4),
+    ("unknown cache policy", 20, 4, 4), ("reserved word", 40, 1, 8),
+  ])
+
+  expectStrict("ThreadInfo", ThreadInfo.byteCount, { raw in
+    Wire.put(UInt64(1), raw, 0)
+    Wire.put(UInt64(2), raw, 8)
+    Wire.put(ThreadInfo.State.running.rawValue, raw, 16)
+    Wire.put(Qos.default.rawValue, raw, 20)
+  }, { ThreadInfo(strictWire: $0) }, mutations: [
+    ("unknown state", 16, 4, 4), ("unknown qos", 20, 6, 4), ("reserved word", 40, 1, 8),
+  ])
+
+  expectStrict("ProcessInfo", ProcessInfo.byteCount, { raw in
+    Wire.put(UInt64(1), raw, 0)
+    Wire.put(UInt64(2), raw, 8)
+    Wire.put(ProcessInfo.State.running.rawValue, raw, 24)
+    raw[28] = 1
+  }, { ProcessInfo(strictWire: $0) }, mutations: [
+    ("unknown state", 24, 4, 4), ("nonboolean main marker", 28, 2, 1), ("reserved byte", 29, 1, 1),
+    ("unknown termination", 80, 5, 4), ("reserved word", 84, 1, 4), ("reserved tail", 88, 1, 8),
+  ])
+
+  expectStrict("JobInfo", JobInfo.byteCount, { raw in
+    Wire.put(UInt64(1), raw, 0)
+    Wire.put(JobInfo.State.active.rawValue, raw, 24)
+  }, { JobInfo(strictWire: $0) }, mutations: [
+    ("unknown state", 24, 3, 4), ("reserved word", 28, 1, 4),
+  ])
+
+  expectStrict("EndpointInfo", EndpointInfo.byteCount, { raw in
+    Wire.put(AddressFamily.ipv4.rawValue, raw, 0)
+    Wire.put(NetProtocol.tcp.rawValue, raw, 4)
+    Wire.put(EndpointInfo.State.unbound.rawValue, raw, 8)
+  }, { EndpointInfo(strictWire: $0) }, mutations: [
+    ("unknown family", 0, 2, 4), ("unknown protocol", 4, 4, 4), ("unknown state", 8, 6, 4),
+    ("reserved word", 12, 1, 4), ("local unknown family", 16, 2, 4),
+    ("peer unknown family", 48, 2, 4), ("local reserved", 44, 1, 4), ("peer reserved", 76, 1, 4),
+  ])
+
+  expectStrict("StreamInfo", StreamInfo.byteCount, { raw in
+    Wire.put(StreamState.running.rawValue, raw, 0)
+  }, { StreamInfo(strictWire: $0) }, mutations: [
+    ("unknown state", 0, 4, 4)
+  ])
+
+  var endpoint = [UInt8](repeating: 0, count: EndpointInfo.byteCount)
+  endpoint.withUnsafeMutableBytes { raw in
+    Wire.put(AddressFamily.ipv6.rawValue, raw, 0)
+    Wire.put(NetProtocol.udp.rawValue, raw, 4)
+    Wire.put(EndpointInfo.State.connected.rawValue, raw, 8)
+    Wire.put(UInt16(2), raw, 16 + 6)
+  }
+  endpoint.withUnsafeBytes { raw in
+    if EndpointInfo(strictWire: raw) != nil { failures.append("EndpointInfo: unknown address flag accepted") }
+  }
+  #expect(failures.isEmpty)
 }

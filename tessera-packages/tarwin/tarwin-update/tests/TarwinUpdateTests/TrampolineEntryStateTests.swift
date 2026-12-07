@@ -534,6 +534,34 @@ import Testing
     }
   }
 
+  /// Active x64 counting, sticky overflow state and dormant PEBS/IBS
+  /// composition are independently observable. Status outside the caller's
+  /// implemented-counter mask is auxiliary mechanism state rather than the
+  /// ownership boundary this proof covers.
+  @Test func x64PerformanceMonitorNeutralStateIsExact() {
+    func neutral(
+      fixed: UInt64 = 0, global: UInt64 = 0, status: UInt64 = 0,
+      mask: UInt64 = 0x1_0000_0007, events: UInt64 = 0,
+      pebs: UInt64 = 0, pebsData: UInt64 = 0, area: UInt64 = 0, ibs: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64PerformanceMonitorNeutral(
+        fixedControl: fixed, globalControl: global, overflowStatus: status,
+        overflowCounterMask: mask, eventSelectOr: events, pebsEnable: pebs,
+        pebsDataConfiguration: pebsData, debugStoreArea: area, ibsOpControl: ibs)
+    }
+    #expect(neutral())
+    #expect(neutral(status: 1 << 58, mask: 7))
+    #expect(!neutral(fixed: 1))
+    #expect(!neutral(global: 1 << 32))
+    #expect(!neutral(status: 1, mask: 7))
+    #expect(!neutral(status: 1 << 62, mask: 1 << 62))
+    #expect(!neutral(events: 1 << 22))
+    #expect(!neutral(pebs: 1))
+    #expect(!neutral(pebsData: 1))
+    #expect(!neutral(area: 0x1000))
+    #expect(!neutral(ibs: 1 << 17))
+  }
+
   /// Every x64 CET and FRED control, event-stack or shadow-stack pointer word is
   /// independently observable: one surviving nonzero word makes entry unclean.
   @Test func x64ControlFlowMSRNeutralStateIsExact() {

@@ -591,6 +591,50 @@ public enum SoftRebootTrampolineEntryControl {
     return pat == 0x0007_0406_0007_0406
   }
 
+  /// x64: whether inherited performance-monitor and statistical-profiling
+  /// control is neutral.
+  ///
+  /// The samples are the architectural control surfaces Tarwin's x64 counter
+  /// composition can leave active on the logical processor, with zero padding
+  /// for the vendor or mechanism the machine does not implement. `fixedControl`
+  /// is Intel's IA32_FIXED_CTR_CTRL, `globalControl` Intel's
+  /// IA32_PERF_GLOBAL_CTRL or AMD's PerfMonV2 global control, and
+  /// `eventSelectOr` the bitwise OR of every implemented general-counter event
+  /// selector. All three must be zero: a surviving enable, interrupt,
+  /// privilege or filter word is the replaced kernel's counting composition,
+  /// and can deliver a performance interrupt into the entered kernel's first
+  /// unmasked window. Counter values are outside the contract because they
+  /// cannot count or interrupt once the controls are zero.
+  ///
+  /// `overflowStatus` is the machine's sticky overflow-status word and
+  /// `overflowCounterMask` the bits the caller proved belong to implemented
+  /// counters plus Intel's PEBS buffer-overflow bit where PEBS exists. The
+  /// masked residue must be zero. Other status bits are outside the contract
+  /// because they describe freeze or auxiliary mechanisms rather than the
+  /// counter composition Tarwin owns. `pebsEnable`,
+  /// `pebsDataConfiguration` and `debugStoreArea` are Intel's statistical
+  /// memory-writing composition; `ibsOpControl` is AMD's operation-sampling
+  /// control. They must be exactly zero. PEBS is especially not made neutral
+  /// by stopping its counter: IA32_DS_AREA is the memory identity the assist
+  /// would use again if a later partial composition enabled it, and its
+  /// buffer overflow bit is sticky interrupt state. IBS sample data registers
+  /// are read-only reports of an already tagged operation rather than
+  /// composition, so they are outside the proof once the control word is
+  /// closed. The trampoline stops counting before erasing these dormant
+  /// statistical-profiling words, so no new record can be accepted while the
+  /// ownership boundary is rewritten.
+  public static func x64PerformanceMonitorNeutral(
+    fixedControl: UInt64, globalControl: UInt64,
+    overflowStatus: UInt64, overflowCounterMask: UInt64,
+    eventSelectOr: UInt64, pebsEnable: UInt64,
+    pebsDataConfiguration: UInt64, debugStoreArea: UInt64,
+    ibsOpControl: UInt64
+  ) -> Bool {
+    fixedControl == 0 && globalControl == 0 && overflowStatus & overflowCounterMask == 0
+      && eventSelectOr == 0 && pebsEnable == 0 && pebsDataConfiguration == 0
+      && debugStoreArea == 0 && ibsOpControl == 0
+  }
+
   /// x64: whether inherited CET and FRED control-register file state is
   /// neutral.
   ///

@@ -26,6 +26,14 @@ final class MemoryKernel: MemoryCallContext {
   private var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   private var names: [UInt64: UInt64] = [:]
   private var storage: [UnsafeMutableRawPointer] = []
+  /// Stable pager snapshots the harness has lent to the memory composition,
+  /// keyed by the koid of the File kernel object that named them. A real
+  /// composition keeps mount and epoch ownership here; the test keeps exact
+  /// acquisition and release counts instead.
+  private var fileBackings: [UInt64: MemoryFileBacking] = [:]
+  private var nextFileBackingObject: UInt64 = 1
+  private(set) var acquiredFileBackings = 0
+  private(set) var releasedFileBackings = 0
   /// Entries the gate has made, so a locally refused helper proves it did not trap.
   var entries = 0
 
@@ -117,6 +125,28 @@ final class MemoryKernel: MemoryCallContext {
     return Handle(raw: name)
   }
 
+  /// A File kernel object with a stable pager snapshot behind it. This is
+  /// not a file-system model: it is exactly the boundary the memory manager
+  /// consumes, so the public `memoryMap` path proves how LibTessera's File
+  /// handle is distinguished from a Memory handle by the production decoder.
+  func makeFile(
+    size: UInt64, rights: UInt64 = TarwinRights.defaultCreated | TarwinRights.map
+  ) -> Handle? {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(
+        source: koids, ownerJob: 0, kind: TarwinKind.file,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
+    headers.append(header)
+    guard case .installed(let name) = table.pointee.install(.init(header), rights: rights),
+      let backing = MemoryFileBacking(object: nextFileBackingObject, size: size)
+    else { return nil }
+    nextFileBackingObject += 1
+    names[name] = header.pointee.koid
+    fileBackings[header.pointee.koid] = backing
+    return Handle(raw: name)
+  }
+
   /// A device-backed Memory object and its object-space identity. Drivers do
   /// not create MMIO through `memoryCreate`; the device service hands them an
   /// object the kernel has already bound to physical memory. The harness
@@ -186,8 +216,14 @@ final class MemoryKernel: MemoryCallContext {
     names[handle] = nil
     return table.pointee.close(handle) { _ in }
   }
-  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
-  func releaseFileBacking(_ backing: MemoryFileBacking) {}
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? {
+    guard let backing = fileBackings[header.pointee.koid] else { return nil }
+    acquiredFileBackings += 1
+    return backing
+  }
+  func releaseFileBacking(_ backing: MemoryFileBacking) {
+    releasedFileBackings += 1
+  }
   func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
     memory.cloneObject(object)
   }
@@ -475,6 +511,67 @@ private final class StartupFixture {
   }
 }
 
+@Test func fileHandlesMapAsFileBackedMemoryThroughTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let file = try #require(kernel.makeFile(size: 3 * pageSize - 1))
+
+    // A File handle is not mistaken for a Memory handle: the production
+    // memory decoder acquires the pager backing of the file and makes the
+    // file object itself. Querying the result names the caller-visible file
+    // koid and the exact offset within that file.
+    let shared = try tessera.memoryMap(
+      file, offset: pageSize, length: pageSize, protection: .read, hint: mappingFloor)
+    let found = try tessera.memoryQuery(address: shared + 17)
+    #expect(found.base == shared && found.length == pageSize)
+    #expect(found.objectId == kernel.koid(file) && found.objectOffset == pageSize)
+    #expect(found.protection == .read && !found.options.contains(.private))
+
+    // The byte size is rounded to whole object pages only for occupancy;
+    // there is still no page after the rounded end.
+    _ = try tessera.memoryMap(
+      file, offset: 2 * pageSize, length: pageSize, protection: .read, hint: mappingFloor)
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          file, offset: 3 * pageSize, length: pageSize, protection: .read, hint: mappingFloor)
+      }?.code == .outOfRange)
+
+    // Shared writable mappings require the file's Write right. A private
+    // mapping does not: its writes belong to the copy-on-write clone, never
+    // to the file, so Read plus Map is sufficient authority for the same
+    // protection request.
+    let readOnlyFile = try #require(
+      kernel.makeFile(size: pageSize, rights: TarwinRights.read | TarwinRights.map))
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          readOnlyFile, offset: 0, length: pageSize, protection: [.read, .write],
+          hint: mappingFloor)
+      }?.code == .accessDenied)
+    let privateBase = try tessera.memoryMap(
+      readOnlyFile, offset: 0, length: pageSize, protection: [.read, .write],
+      options: .private, hint: mappingFloor)
+    let privateQuery = try tessera.memoryQuery(address: privateBase)
+    #expect(privateQuery.objectId == kernel.koid(readOnlyFile))
+    #expect(privateQuery.options.contains(.private))
+    #expect(privateQuery.protection == [.read, .write])
+
+    // A file without Map never enters the backing-acquisition path, whether
+    // the requested mapping would otherwise have been readable or not.
+    let unmappedFile = try #require(
+      kernel.makeFile(size: pageSize, rights: TarwinRights.read))
+    let acquisitions = kernel.acquiredFileBackings
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          unmappedFile, offset: 0, length: pageSize, protection: .read, hint: mappingFloor)
+      }?.code == .accessDenied)
+    #expect(kernel.acquiredFileBackings == acquisitions)
+  }
+}
+
 @Test func mappingsAreMadeChangedFoundAndRemovedByTheKernel() throws {
   for isa in everyISA {
     let kernel = MemoryKernel()
@@ -682,6 +779,32 @@ private final class StartupFixture {
           bytes("tessera.network.client").withUnsafeBytes { set.value($0) }.map(string) == "outbound")
       }
     }
+    // Runtime revocation delivers a replacement Memory rather than mutating
+    // the startup object. The same primitive reads that object into separate
+    // caller storage, leaving the first decoded snapshot untouched.
+    let replacement = try tessera.memoryCreate(size: pageSize)
+    var replacementMessage = [UInt8](repeating: 0, count: 512)
+    let replacementLength = try replacementMessage.withUnsafeMutableBytes { raw -> Int in
+      var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 0, version: 0))
+      encoder.beginVector(count: 1)
+      bytes("tessera.power.wakelock").withUnsafeBytes { encoder.put(bytes: $0) }
+      encoder.putPresence(false)
+      return try encoder.finish() - MessageHeader.byteCount
+    }
+    let replacementBody = Array(
+      replacementMessage[MessageHeader.byteCount..<MessageHeader.byteCount + replacementLength])
+    try replacementBody.withUnsafeBytes { try tessera.memoryWrite(replacement, offset: 0, in: $0) }
+    var replacementScratch = [UInt8](repeating: 0, count: Int(pageSize))
+    var replacementOffsets = [UInt32](repeating: 0, count: 2)
+    try replacementScratch.withUnsafeMutableBytes { raw in
+      try replacementOffsets.withUnsafeMutableBufferPointer { offsets in
+        let set = try tessera.entitlementSet(memory: replacement, bytes: raw, offsets: offsets)
+        #expect(set.count == 1)
+        #expect(bytes("tessera.power.wakelock").withUnsafeBytes { set.contains($0) })
+        #expect(!bytes("tessera.network.client").withUnsafeBytes { set.contains($0) })
+      }
+    }
+
     var short = [UInt8](repeating: 0, count: 16)
     try short.withUnsafeMutableBytes { raw in
       try offsets.withUnsafeMutableBufferPointer { offsets in

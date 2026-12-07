@@ -107,6 +107,189 @@ public struct ExceptionReport {
       guard index >= 0, index < count else { return nil }
       return Wire.u64(bytes, index * 8)
     }
+
+    /// The vector interpreted as aarch64's crash-register layout
+    /// (LibTessera.md section 20.2): x0 through x30, then sp, pc and pstate.
+    /// Nil for every other width; the architecture is evidence the caller
+    /// already has from the machine it debugs, never a byte of the report.
+    public var aarch64: Aarch64RegisterSnapshot? { Aarch64RegisterSnapshot(self) }
+
+    /// The vector interpreted as x64's crash-register layout: the general
+    /// register struct in kernel order, r15 first. Nil for every other width.
+    /// The architecture is evidence the caller already has from the machine
+    /// it debugs, never a byte of the report.
+    public var x64: X64RegisterSnapshot? { X64RegisterSnapshot(self) }
+
+    /// The vector interpreted as rv64's crash-register layout: the program
+    /// counter followed by x1 through x31 in architecture order. Nil for
+    /// every other width; architecture is evidence the caller already has,
+    /// never a byte of the report.
+    public var riscv64: Riscv64RegisterSnapshot? { Riscv64RegisterSnapshot(self) }
+
+    /// Interpret this vector using the architecture published by
+    /// `System.info(.machine)`. Returns nil when the vector is not exactly
+    /// that architecture's canonical width. Width mismatch is malformed or
+    /// foreign evidence, never a partial snapshot.
+    public func snapshot(for architecture: MachineInfo.Architecture) -> CrashRegisterSnapshot? {
+      switch architecture {
+      case .arm64:
+        guard let snapshot = aarch64 else { return nil }
+        return .aarch64(snapshot)
+      case .x64:
+        guard let snapshot = x64 else { return nil }
+        return .x64(snapshot)
+      case .riscv64:
+        guard let snapshot = riscv64 else { return nil }
+        return .riscv64(snapshot)
+      }
+    }
+  }
+
+  /// An architecture-typed borrowing crash-register snapshot. The payload
+  /// remains in the report bytes whichever architecture the machine uses.
+  public enum CrashRegisterSnapshot {
+    case aarch64(Aarch64RegisterSnapshot)
+    case x64(X64RegisterSnapshot)
+    case riscv64(Riscv64RegisterSnapshot)
+
+    /// The architecture's interrupted program counter, whichever snapshot
+    /// layout carried it.
+    public var programCounter: UInt64 {
+      switch self {
+      case .aarch64(let snapshot): return snapshot.programCounter
+      case .x64(let snapshot): return snapshot.instructionPointer
+      case .riscv64(let snapshot): return snapshot.programCounter
+      }
+    }
+
+    /// The architecture's interrupted stack pointer, whichever snapshot
+    /// layout carried it.
+    public var stackPointer: UInt64 {
+      switch self {
+      case .aarch64(let snapshot): return snapshot.stackPointer
+      case .x64(let snapshot): return snapshot.stackPointer
+      case .riscv64(let snapshot): return snapshot.stackPointer
+      }
+    }
+  }
+
+  /// Aarch64's architectural register snapshot in an exception offer or a
+  /// crash report. The snapshot is exactly thirty-four u64 words: x0 through
+  /// x30 in numeric order, then the stack pointer, program counter and
+  /// processor state. It borrows the report's vector and copies nothing.
+  public struct Aarch64RegisterSnapshot {
+    /// Words of the canonical aarch64 snapshot.
+    public static let wordCount = 34
+
+    private let words: WordVector
+
+    /// Nil unless `words` is exactly the canonical aarch64 snapshot. A wider
+    /// or narrower vector is another architecture's layout or malformed
+    /// evidence, never a partially decoded aarch64 snapshot.
+    public init?(_ words: WordVector) {
+      guard words.count == Self.wordCount else { return nil }
+      self.words = words
+    }
+
+    /// General-purpose register x`index`, or nil when `index` is not 0...30.
+    /// x31 is deliberately absent: in this layout the stack pointer is its
+    /// own architectural word rather than another alias of x31.
+    public func x(_ index: Int) -> UInt64? {
+      guard index >= 0, index <= 30 else { return nil }
+      return words.word(at: index)
+    }
+
+    /// The architectural stack pointer word after x30.
+    public var stackPointer: UInt64 { words.word(at: 31) ?? 0 }
+    /// The architectural program-counter word.
+    public var programCounter: UInt64 { words.word(at: 32) ?? 0 }
+    /// The architectural processor-state word.
+    public var processorState: UInt64 { words.word(at: 33) ?? 0 }
+  }
+
+  /// One word of x64's crash-register snapshot. The raw value is the word's
+  /// position in the canonical vector, not a stable hardware encoding. This
+  /// is the cross-backend `user_regs_struct` order used by LibTessera's x64
+  /// implementations: callee- and caller-save general registers first, then
+  /// the original call number, instruction pointer, segments, flags, stack
+  /// pointer and segment bases.
+  public enum X64Register: Int, Sendable {
+    case r15 = 0
+    case r14, r13, r12, rbp, rbx, r11, r10, r9, r8, rax, rcx, rdx, rsi, rdi
+    case originalRax, rip, cs, eflags, rsp, ss, fsBase, gsBase, ds, es, fs, gs
+  }
+
+  /// X64's architectural register snapshot in an exception offer or crash
+  /// report. It is exactly twenty-seven u64 words in `X64Register` order and
+  /// borrows the report's vector; decoding copies nothing and interprets no
+  /// other width as a partial or padded x64 snapshot.
+  public struct X64RegisterSnapshot {
+    /// Words of the canonical x64 snapshot.
+    public static let wordCount = 27
+
+    private let words: WordVector
+
+    /// Nil unless `words` is exactly the canonical x64 snapshot.
+    public init?(_ words: WordVector) {
+      guard words.count == Self.wordCount else { return nil }
+      self.words = words
+    }
+
+    /// The word of `register`. Because the width was proved at initialization
+    /// every case is present; malformed evidence never reaches this type.
+    public func value(_ register: X64Register) -> UInt64 {
+      words.word(at: register.rawValue) ?? 0
+    }
+
+    /// The architectural instruction-pointer word.
+    public var instructionPointer: UInt64 { value(.rip) }
+    /// The architectural stack-pointer word.
+    public var stackPointer: UInt64 { value(.rsp) }
+    /// The architectural flags word.
+    public var flags: UInt64 { value(.eflags) }
+  }
+
+  /// One word of rv64's crash-register snapshot. The raw value is the word's
+  /// position in the canonical vector, not a RISC-V instruction encoding.
+  /// x0 is architecturally zero and therefore absent; the program counter is
+  /// first, then x1 through x31 in architecture order using their ABI names.
+  /// This is the same user-register shape used for core dumps and ptrace on
+  /// rv64, keeping the layout cross-backend rather than exposing Tarwin's
+  /// private supervisor trap-frame metadata.
+  public enum Riscv64Register: Int, Sendable {
+    case pc = 0
+    case ra, sp, gp, tp, t0, t1, t2, s0, s1, a0, a1, a2, a3, a4, a5, a6, a7
+    case s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, t3, t4, t5, t6
+  }
+
+  /// Rv64's architectural register snapshot in an exception offer or crash
+  /// report. It is exactly thirty-two u64 words in `Riscv64Register` order
+  /// and borrows the report's vector; decoding copies nothing and interprets
+  /// no other width as a partial or padded rv64 snapshot.
+  public struct Riscv64RegisterSnapshot {
+    /// Words of the canonical rv64 snapshot.
+    public static let wordCount = 32
+
+    private let words: WordVector
+
+    /// Nil unless `words` is exactly the canonical rv64 snapshot.
+    public init?(_ words: WordVector) {
+      guard words.count == Self.wordCount else { return nil }
+      self.words = words
+    }
+
+    /// The word of `register`. Because the width was proved at initialization
+    /// every case is present; malformed evidence never reaches this type.
+    public func value(_ register: Riscv64Register) -> UInt64 {
+      words.word(at: register.rawValue) ?? 0
+    }
+
+    /// The architectural program-counter word.
+    public var programCounter: UInt64 { value(.pc) }
+    /// The architectural return-address word.
+    public var returnAddress: UInt64 { value(.ra) }
+    /// The architectural stack-pointer word.
+    public var stackPointer: UInt64 { value(.sp) }
   }
 
   public let cause: Cause
@@ -133,8 +316,9 @@ public struct ExceptionReport {
   /// Validation is exact rather than forgiving. The exchange must be nonzero,
   /// the ordinal, event flag and interface version must match, the reserved
   /// scalar must be zero, the cause and TIR-code combination must be the one
-  /// spelling of a known cause, the lane subject must agree with its lane
-  /// kind, at least one register word must be present, vector counts must end
+  /// spelling of a known cause, the thread and process identifiers must be
+  /// nonzero, a thread or process lane must name exactly that faulting
+  /// object, at least one register word must be present, vector counts must end
   /// exactly at the message end, and `handles` must be empty. No bytes outside
   /// `bytes` are read and no partial report is produced.
   public init?(wire bytes: UnsafeRawBufferPointer, handles: UnsafeBufferPointer<Handle>) {
@@ -151,11 +335,19 @@ public struct ExceptionReport {
       let cause = Cause.wireDecoded(code: Wire.u32(bytes, 24), tirCode: Wire.u32(bytes, 32))
     else { return nil }
 
+    let wireThreadKoid = Wire.u64(bytes, 40)
+    let wireProcessKoid = Wire.u64(bytes, 48)
+    guard wireThreadKoid != 0, wireProcessKoid != 0 else { return nil }
+
     let laneSubject = Wire.u64(bytes, 64)
     let lane: Lane
     switch (Wire.u32(bytes, 28), laneSubject != 0) {
-    case (1, true): lane = .thread(threadKoid: laneSubject)
-    case (2, true): lane = .process(processKoid: laneSubject)
+    case (1, true):
+      guard laneSubject == wireThreadKoid else { return nil }
+      lane = .thread(threadKoid: laneSubject)
+    case (2, true):
+      guard laneSubject == wireProcessKoid else { return nil }
+      lane = .process(processKoid: laneSubject)
     case (3, true): lane = .job(jobKoid: laneSubject)
     case (4, false): lane = .systemCrashHandler
     default: return nil
@@ -179,8 +371,8 @@ public struct ExceptionReport {
     exchange = Wire.u64(bytes, 0)
     self.cause = cause
     self.lane = lane
-    threadKoid = Wire.u64(bytes, 40)
-    processKoid = Wire.u64(bytes, 48)
+    threadKoid = wireThreadKoid
+    processKoid = wireProcessKoid
     faultingAddress = Wire.u64(bytes, 56)
     registers = WordVector(
       bytes: UnsafeRawBufferPointer(start: base + 80, count: registerCount * 8),

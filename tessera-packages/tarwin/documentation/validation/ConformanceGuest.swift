@@ -67,7 +67,7 @@ enum ConformanceGuest {
         | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
         | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait, processor parking and the wake-capable alarm device the power cases use. |
         | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-        | `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases, `Probes.swift` the Probes cases, `Loader.swift` the Loader and code signing cases, `Security.swift` the Security cases and `Trace.swift` the Trace cases. `Gpu.swift` holds the §22 GPU cases and KMetal on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
+        | `Sources/GuestCases` | The cases. `LimitEngine.swift` drives solitary and simultaneous measurement; `../Sources/LimitSearch` holds the exact solitary boundary search shared with host behavioral tests; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases, `Probes.swift` the Probes cases, `Loader.swift` the Loader and code signing cases, `Security.swift` the Security cases and `Trace.swift` the Trace cases. `Gpu.swift` holds the §22 GPU cases and KMetal on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
         | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
         | `Sources/GuestMain` | Entry from the boot stub. |
         """#)
@@ -81,10 +81,16 @@ enum ConformanceGuest {
         `fail` with the trap registers as its capture.
 
         The limit cases hold no expected numbers. For each limit the engine drives the
-        kernel mechanism that enforces it until the kernel refuses, records the last
-        accepted and first refused counts, checks that the refusal changed nothing,
+        kernel mechanism that enforces it until the kernel refuses, closes the remaining
+        admission interval exactly rather than accepting a geometric-growth approximation,
+        records the last accepted and first refused counts, checks that the refusal changed nothing,
         releases everything, and then repeats the exercise from every processor of the
-        machine at once. The controller's sealed definitions decide whether the
+        machine at once. In the simultaneous half every actor first fills the shared
+        mechanism until its own one-granule admission is refused; only after all actors
+        have stopped admitting does each probe one beyond the shared total, and only
+        after every probe has finished do the actors release what they own. Those
+        happens-before edges keep an unfinished admission from masquerading as
+        overcommit. The controller's sealed definitions decide whether the
         measured boundary is the specified one.
 
         The GPU cases run `TarwinGPU`, the `tessera.tvgpu` guest transport and the

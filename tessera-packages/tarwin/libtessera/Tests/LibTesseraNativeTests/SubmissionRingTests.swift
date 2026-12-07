@@ -408,6 +408,15 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
     refused {
       try ring.fileAllocate(file, offset: 0, length: 1, options: .punchHole.union(.zeroRange), key: 1)
     } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.fileAllocate(
+        file, offset: 0, length: 1, options: AllocateOptions(rawValue: 1 << 2), key: 1)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.fileOpen(Handle(raw: 29), mode: OpenMode(rawValue: 1 << 6).union(.read), key: 1)
+    } == .invalidArgument)
   #expect(refused { try ring.submit(call: 0, key: 1) } == .invalidArgument)
   #expect(refused { try ring.submit(call: 1 << 24, key: 1) } == .invalidArgument)
   do {
@@ -587,7 +596,7 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
     tail: renameTail, key: 5)
   try ring.nodeInfo(Handle(raw: 13), out: output, key: 6)
   try ring.nodeSetAttributes(
-    Handle(raw: 13), attributes: NodeAttributes(mask: 7, attributes: 9, modified: 101, accessed: 203),
+    Handle(raw: 13), attributes: NodeAttributes(mask: 0xf, attributes: 1, modified: 101, accessed: 203),
     storage: attributes, key: 7)
   try ring.nodeDisplayPath(Handle(raw: 13), out: output, key: 8)
   try ring.sharedContainerOpen(id: UnsafeRawBufferPointer(id), rights: rights, key: 9)
@@ -642,13 +651,14 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
   // submission, not as an encoding copied into a dead stack frame.
   let attributeBytes = Array(attributes)
   #expect(attributeBytes.count == NodeAttributes.byteCount)
-  #expect(Array(attributeBytes[0..<4]) == byteArray(UInt32(7).littleEndian))
-  #expect(Array(attributeBytes[4..<8]) == byteArray(UInt32(9).littleEndian))
+  #expect(Array(attributeBytes[0..<4]) == byteArray(UInt32(0xf).littleEndian))
+  #expect(Array(attributeBytes[4..<8]) == byteArray(UInt32(1).littleEndian))
   #expect(Array(attributeBytes[8..<16]) == byteArray(UInt64(101).littleEndian))
   #expect(Array(attributeBytes[16..<24]) == byteArray(UInt64(203).littleEndian))
   #expect(attributeBytes[24...].allSatisfy { $0 == 0 })
 
-  // Invalid paths and mutually exclusive rename flags write no ring record.
+  // Invalid paths, reserved rights or flag bits and mutually exclusive
+  // spellings write no ring record.
   let bad = ownedBytes("../x")
   defer { bad.deallocate() }
   #expect(
@@ -662,6 +672,35 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
         fromDirectory: Handle(raw: 11), fromName: UnsafeRawBufferPointer(name),
         toDirectory: Handle(raw: 12), toName: UnsafeRawBufferPointer(renamed),
         options: .replace.union(.exchange), tail: renameTail, key: 10)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.nodeLookup(
+        base: Handle(raw: 10), path: UnsafeRawBufferPointer(path),
+        rights: Rights(rawValue: 1 << 32), key: 10)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.nodeCreate(
+        directory: Handle(raw: 11), name: UnsafeRawBufferPointer(name), kind: .file,
+        options: CreateOptions(rawValue: 1 << 2), rights: rights, tail: createTail, key: 10)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.nodeDelete(
+        directory: Handle(raw: 11), name: UnsafeRawBufferPointer(name),
+        options: DeleteOptions(rawValue: 1 << 2), key: 10)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.nodeSetAttributes(
+        Handle(raw: 13), attributes: NodeAttributes(mask: 1, attributes: 1 << 4),
+        storage: attributes, key: 10)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.sharedContainerOpen(
+        id: UnsafeRawBufferPointer(id), rights: Rights(rawValue: 1 << 32), key: 10)
     } == .invalidArgument)
   do {
     let batch = port.enter()
@@ -734,6 +773,247 @@ private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
   let calls = port.seen.calls
   #expect(calls.map(\.key) == [1, 2])
   #expect(calls.allSatisfy { SendFlags(rawValue: UInt32($0.operand3)) == [.transmitTime] })
+}
+
+@Test func launchAndPowerCallsReachTheirBackendWithCanonicalStorage() throws {
+  var port = RingPort()
+  var ring = try attach(port.words)
+  let name = ownedBytes("worker")
+  let reason = ownedBytes("rendering")
+  let entries = UnsafeMutableBufferPointer<LibTesseraNative.StartupEntry>.allocate(capacity: 2)
+  let launchStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 128, alignment: 8)
+  let emptyLaunchStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 80, alignment: 8)
+  defer {
+    name.deallocate()
+    reason.deallocate()
+    entries.deallocate()
+    launchStorage.deallocate()
+    emptyLaunchStorage.deallocate()
+  }
+  entries.initializeElement(at: 0, to: LibTesseraNative.StartupEntry(tag: .stdIn, rights: UInt32(Rights.read.rawValue), handle: Handle(raw: 61)))
+  entries.initializeElement(at: 1, to: LibTesseraNative.StartupEntry(tag: StartupTag(rawValue: StartupTag.firstApplicationTag), rights: UInt32(Rights.read.rawValue), handle: Handle(raw: 62)))
+  var options = LaunchOptions()
+  options.arguments = Handle(raw: 70)
+  options.flags = .suspended
+  options.job = Handle(raw: 71)
+  options.stackSize = 65_536
+
+  try ring.processLaunch(
+    executable: Handle(raw: 60), options: options, name: UnsafeRawBufferPointer(name),
+    initialHandles: UnsafeBufferPointer(entries), storage: launchStorage, key: 1)
+  try ring.processLaunch(
+    executable: Handle(raw: 63), storage: emptyLaunchStorage, key: 2)
+  try ring.wakeLockAcquire(kind: .cpu, reason: UnsafeRawBufferPointer(reason), timeout: 9_000, key: 3)
+  try ring.powerScheduleWake(deadline: 10_000, tolerance: 250, key: 4)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 4)
+  }
+
+  let calls = port.seen.calls
+  #expect(
+    calls.map(\.call)
+      == [TarwinCall.processLaunch, TarwinCall.processLaunch, TarwinCall.wakeLockAcquire,
+        TarwinCall.powerScheduleWake])
+  #expect(calls.map(\.key) == [1, 2, 3, 4])
+  func operands(_ c: PortCallSubmission) -> [UInt64] {
+    [c.operand0, c.operand1, c.operand2, c.operand3, c.operand4]
+  }
+  let storageAddress = UInt64(UInt(bitPattern: launchStorage.baseAddress!))
+  let reasonAddress = UInt64(UInt(bitPattern: reason.baseAddress!))
+  let emptyStorageAddress = UInt64(UInt(bitPattern: emptyLaunchStorage.baseAddress!))
+  #expect(operands(calls[0]) == [60, storageAddress, 0, 0, 0])
+  #expect(operands(calls[1]) == [63, emptyStorageAddress, 0, 0, 0])
+  #expect(operands(calls[2]) == [UInt64(WakeLockKind.cpu.rawValue), reasonAddress, UInt64(reason.count), 9_000, 0])
+  #expect(operands(calls[3]) == [10_000, 250, 0, 0, 0])
+
+  let wire = UnsafeRawBufferPointer(launchStorage)
+  #expect(Wire.u64(wire, 0) == UInt64(UInt(bitPattern: name.baseAddress!)))
+  #expect(Wire.u64(wire, 8) == UInt64(name.count))
+  #expect(Wire.u64(wire, 16) == 70)
+  #expect(Wire.u64(wire, 24) == storageAddress + UInt64(LaunchOptions.byteCount))
+  #expect(Wire.u32(wire, 32) == 2)
+  #expect(Wire.u32(wire, 36) == LaunchFlags.suspended.rawValue)
+  #expect(Wire.u64(wire, 40) == 71)
+  #expect(Wire.u64(wire, 48) == 65_536)
+  #expect(Wire.u64(wire, 56) == 0)
+  #expect(Wire.u32(wire, 64) == StartupTag.stdIn.rawValue)
+  #expect(Wire.u32(wire, 68) == UInt32(Rights.read.rawValue))
+  #expect(Wire.u64(wire, 72) == 61)
+  #expect(Wire.u32(wire, 80) == StartupTag.firstApplicationTag)
+  #expect(Wire.u32(wire, 84) == UInt32(Rights.read.rawValue))
+  #expect(Wire.u64(wire, 88) == 62)
+  let emptyWire = UnsafeRawBufferPointer(emptyLaunchStorage)
+  #expect(Wire.u64(emptyWire, 0) == 0)
+  #expect(Wire.u64(emptyWire, 8) == 0)
+  #expect(Wire.u64(emptyWire, 24) == 0)
+  #expect(Wire.u32(emptyWire, 32) == 0)
+  #expect(Wire.u64(emptyWire, 64) == 0)
+  #expect(Wire.u64(emptyWire, 72) == 0)
+
+  #expect(
+    refused {
+      try ring.processLaunch(
+        executable: Handle(raw: 60), options: options, name: UnsafeRawBufferPointer(name),
+        initialHandles: UnsafeBufferPointer(entries),
+        storage: UnsafeMutableRawBufferPointer(rebasing: launchStorage[1..<97]), key: 4)
+    } == .invalidArgument)
+  entries[0] = LibTesseraNative.StartupEntry(tag: .system, rights: 0, handle: Handle(raw: 61))
+  #expect(
+    refused {
+      try ring.processLaunch(
+        executable: Handle(raw: 60), options: options, name: UnsafeRawBufferPointer(name),
+        initialHandles: UnsafeBufferPointer(entries), storage: launchStorage, key: 4)
+    } == .invalidArgument)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 0)
+  }
+}
+
+@Test func grantAndSettingsCallsReachTheirBackendWithExactWideOperandTails() throws {
+  var port = RingPort()
+  var ring = try attach(port.words)
+  let capability = ownedBytes("tessera.camera")
+  let parameters = ownedBytes("parameters")
+  let setting = ownedBytes("privacy.camera")
+  let title = ownedBytes("Choose images")
+  let listOutput = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+  let infoOutput = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+  let grantTokenStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: InteractionToken.byteCount, alignment: 8)
+  let authorizationTokenStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: InteractionToken.byteCount, alignment: 8)
+  let settingsTokenStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: InteractionToken.byteCount, alignment: 8)
+  let pickerStorage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: PickerOptions.byteCount + InteractionToken.byteCount, alignment: 8)
+  let grantTail = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+  let authorizationTail = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 3)
+  defer {
+    capability.deallocate()
+    parameters.deallocate()
+    setting.deallocate()
+    title.deallocate()
+    listOutput.deallocate()
+    infoOutput.deallocate()
+    grantTokenStorage.deallocate()
+    authorizationTokenStorage.deallocate()
+    settingsTokenStorage.deallocate()
+    pickerStorage.deallocate()
+    grantTail.deallocate()
+    authorizationTail.deallocate()
+  }
+  let token = InteractionToken(
+    id: GrantId(low: 11, high: 22), surfaceId: 33, issued: 44)
+  var picker = PickerOptions(rights: .read, lifetime: .session)
+  picker.flags = .allowSubtree
+  picker.forProcess = Handle(raw: 81)
+  picker.startLocation = Handle(raw: 82)
+  picker.title = Buffer(UnsafeRawBufferPointer(title))
+  let grant = GrantId(low: 101, high: 202)
+
+  try ring.grantRequest(
+    presence: Handle(raw: 80), target: Handle(raw: 83), rights: .read, lifetime: .once,
+    forProcess: Handle(raw: 81), token: token, tokenStorage: grantTokenStorage, tail: grantTail, key: 1)
+  try ring.pickerPresent(
+    presence: Handle(raw: 80), mode: .openDirectories, options: picker, token: token,
+    storage: pickerStorage, key: 2)
+  try ring.grantRestore(presence: Handle(raw: 80), grantId: grant, key: 3)
+  try ring.grantRelease(grantId: grant, key: 4)
+  try ring.grantList(presence: Handle(raw: 80), out: listOutput, key: 5)
+  try ring.grantInfo(grantId: grant, out: infoOutput, key: 6)
+  try ring.authorizationRequest(
+    presence: Handle(raw: 80), capability: UnsafeRawBufferPointer(capability),
+    parameters: UnsafeRawBufferPointer(parameters), forProcess: Handle(raw: 81), token: token,
+    tokenStorage: authorizationTokenStorage, tail: authorizationTail, key: 7)
+  try ring.settingsRedirect(
+    presence: Handle(raw: 80), setting: UnsafeRawBufferPointer(setting), token: token,
+    tokenStorage: settingsTokenStorage, key: 8)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 8)
+  }
+
+  let calls = port.seen.calls
+  #expect(
+    calls.map(\.call) == [
+      TarwinCall.grantRequest, TarwinCall.pickerPresent, TarwinCall.grantRestore,
+      TarwinCall.grantRelease, TarwinCall.grantList, TarwinCall.grantInfo,
+      TarwinCall.authorizationRequest, TarwinCall.settingsRedirect,
+    ])
+  #expect(calls.map(\.key) == Array(1...8))
+  func operands(_ c: PortCallSubmission) -> [UInt64] {
+    [c.operand0, c.operand1, c.operand2, c.operand3, c.operand4]
+  }
+  let grantTokenAddress = UInt64(UInt(bitPattern: grantTokenStorage.baseAddress!))
+  let authorizationTokenAddress = UInt64(UInt(bitPattern: authorizationTokenStorage.baseAddress!))
+  let settingsTokenAddress = UInt64(UInt(bitPattern: settingsTokenStorage.baseAddress!))
+  let pickerAddress = UInt64(UInt(bitPattern: pickerStorage.baseAddress!))
+  let listOutputAddress = UInt64(UInt(bitPattern: listOutput.baseAddress!))
+  let infoOutputAddress = UInt64(UInt(bitPattern: infoOutput.baseAddress!))
+  let capabilityAddress = UInt64(UInt(bitPattern: capability.baseAddress!))
+  let parametersAddress = UInt64(UInt(bitPattern: parameters.baseAddress!))
+  let settingAddress = UInt64(UInt(bitPattern: setting.baseAddress!))
+  #expect(
+    operands(calls[0])
+      == [80, 83, Rights.read.rawValue, UInt64(GrantLifetime.once.rawValue),
+        UInt64(UInt(bitPattern: grantTail.baseAddress!))])
+  #expect(
+    operands(calls[1])
+      == [80, UInt64(PickerMode.openDirectories.rawValue), pickerAddress,
+        pickerAddress + UInt64(PickerOptions.byteCount), 0])
+  #expect(operands(calls[2]) == [80, 101, 202, 0, 0])
+  #expect(operands(calls[3]) == [101, 202, 0, 0, 0])
+  #expect(operands(calls[4]) == [80, listOutputAddress, 256, 0, 0])
+  #expect(operands(calls[5]) == [101, 202, infoOutputAddress, 256, 0])
+  #expect(
+    operands(calls[6])
+      == [80, capabilityAddress, UInt64(capability.count), parametersAddress,
+        UInt64(UInt(bitPattern: authorizationTail.baseAddress!))])
+  #expect(operands(calls[7]) == [80, settingAddress, UInt64(setting.count), settingsTokenAddress, 0])
+
+  #expect(grantTail[0] == 81)
+  #expect(grantTail[1] == grantTokenAddress)
+  #expect(authorizationTail[0] == UInt64(parameters.count))
+  #expect(authorizationTail[1] == 81)
+  #expect(authorizationTail[2] == authorizationTokenAddress)
+  let tokenWire = UnsafeRawBufferPointer(settingsTokenStorage)
+  #expect(Wire.u64(tokenWire, 0) == 11)
+  #expect(Wire.u64(tokenWire, 8) == 22)
+  #expect(Wire.u64(tokenWire, 16) == 33)
+  #expect(Wire.u64(tokenWire, 24) == 44)
+  let pickerWire = UnsafeRawBufferPointer(pickerStorage)
+  #expect(Wire.u64(pickerWire, 0) == Rights.read.rawValue)
+  #expect(Wire.u32(pickerWire, 8) == GrantLifetime.session.rawValue)
+  #expect(Wire.u32(pickerWire, 12) == PickerFlags.allowSubtree.rawValue)
+  #expect(Wire.u64(pickerWire, 16) == 81)
+  #expect(Wire.u64(pickerWire, 24) == 82)
+  #expect(Wire.u64(pickerWire, 64) == UInt64(UInt(bitPattern: title.baseAddress!)))
+  #expect(Wire.u64(pickerWire, 72) == UInt64(title.count))
+  #expect(Wire.u64(pickerWire, 80) == 0)
+  #expect(Wire.u64(pickerWire, 88) == 0)
+
+  #expect(
+    refused {
+      try ring.pickerPresent(
+        presence: Handle(raw: 80), mode: .openDirectories, options: picker, token: token,
+        storage: UnsafeMutableRawBufferPointer(rebasing: pickerStorage[..<64]), key: 9)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.grantRequest(
+        presence: Handle(raw: 80), target: Handle(raw: 83), rights: [], lifetime: .once,
+        token: token, tokenStorage: grantTokenStorage, tail: grantTail, key: 9)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.authorizationRequest(
+        presence: Handle(raw: 80), capability: UnsafeRawBufferPointer(start: nil, count: 0),
+        parameters: UnsafeRawBufferPointer(parameters), token: token,
+        tokenStorage: authorizationTokenStorage, tail: authorizationTail, key: 10)
+    } == .invalidArgument)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 0)
+  }
 }
 
 @Test func aFullRingAsksForAnEntryAndTakesMoreAfterIt() throws {

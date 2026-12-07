@@ -18,6 +18,16 @@ enum LibTesseraPerformanceSessionsGuide {
         `CounterSelection` is a semantic selection, not a hardware control word. The named events are the portable set; `raw` reaches model-specific events without letting user code program enable, privilege or interrupt control bits. LibTessera rejects only selections that can never mean anything, such as counting neither user nor kernel mode or attaching a raw number to a named event. Hardware limits, period bounds and machine availability stay with the kernel because only it can enforce them consistently.
         """#)
 
+        DocText("Paired sampling creation").docHeading(1).tocID("paired-sampling-creation")
+
+        DocText(#"""
+        A sampling session begins as a pair, not as a session followed by a separately guessed ring. `performanceSessionCreateWithSampleRing` and `performanceSessionCreateSystemWithSampleRing` set the creation flag above the scope word; the kernel's first result is the session handle and its second result is the independent Memory handle backing that session's canonical ring. Keeping the pairing inside creation is semantic, not convenience: no user bytes or later lookup have to prove which session owns which transport, and a failed creation cannot leave a ring that looks associated with the wrong target.
+        """#)
+
+        DocText(#"""
+        The two handles have different lifetimes and authority. The session handle starts, stops and reads counting; the ring Memory handle can be duplicated or transferred to the trace service and keeps already produced bytes alive even after counting stops. Its owner-visible rights are exactly duplicate, transfer, read, map and inspect: the transport can move to its consumer, but user authority cannot rewrite or manage away kernel-backed ring memory. Closing one handle is not a substitute for closing the other. LibTessera treats a malformed one-sided kernel answer as impossible producer state and closes any half it received before reporting failure, because partial paired authority must never escape creation.
+        """#)
+
         DocText("Sample records").docHeading(1).tocID("sample-records")
 
         DocText(#"""
@@ -47,7 +57,7 @@ enum LibTesseraPerformanceSessionsGuide {
         DocText("Testing expectations").docHeading(1).tocID("testing-expectations")
 
         DocText(#"""
-        Behavioral tests should keep three proofs separate. Parity tests must use the kernel-side ring producer and compare exact bytes and header geometry. Behavioral tests must cross the circular boundary, fill the ring, observe loss, retry backpressure without moving tail and reject damaged shared bytes without skipping. Scale tests must sustain many wrapped histories at both small and maximum capacities, because correct ring behavior is defined over monotonic byte positions rather than the initial few records.
+        Behavioral tests should keep four proofs separate. Creation tests must run through the kernel's production decoder and counter space, observe both result handles on every instruction-set calling convention, inspect the ring Memory handle's type and rights, and prove that plain creation remains the original one-handle shape. Parity tests must use the kernel-side ring producer and compare exact bytes and header geometry. Ring behavior tests must cross the circular boundary, fill the ring, observe loss, retry backpressure without moving tail and reject damaged shared bytes without skipping. Scale tests must sustain many wrapped histories at both small and maximum capacities, because correct ring behavior is defined over monotonic byte positions rather than the initial few records.
         """#)
     }
 }

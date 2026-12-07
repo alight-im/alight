@@ -421,6 +421,7 @@ import Testing
 
     seen.fileInfo.withUnsafeMutableBytes {
       $0.storeBytes(of: UInt64(777).littleEndian, toByteOffset: 0, as: UInt64.self)
+      $0.storeBytes(of: OpenMode.read.rawValue.littleEndian, toByteOffset: 28, as: UInt32.self)
     }
     let fileInfo = try tessera.fileInfo(Handle(raw: 0x20))
     #expect(fileInfo.size == 777)
