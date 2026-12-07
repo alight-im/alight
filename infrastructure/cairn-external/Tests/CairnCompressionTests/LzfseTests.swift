@@ -118,3 +118,30 @@ private func sample(count: Int, seed: UInt64 = 0x9E37_79B9_7F4A_7C15) -> Data {
     #expect(!PackEncoding.asksForLzfse("lzfse2"))
   }
 }
+
+/// Bytes that do not compress, so the encoder stores them raw.
+private func noise(count: Int, seed: UInt64) -> Data {
+  var state = seed
+  return Data((0..<count).map { _ in
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    return UInt8(truncatingIfNeeded: state >> 33)
+  })
+}
+
+/// A pack streamed as the Linux server writes it — each piece packed by the
+/// portable codec, its end block dropped, one end block after the last —
+/// unpacks whole with both decoders, whatever kind of block each piece is.
+@Test func testPortablePiecesJoinedAsTheServerStreamsThemUnpackWithEveryDecoder() throws {
+  let pieces = [
+    Data("cairn".utf8), sample(count: 3000), noise(count: 100_000, seed: 1),
+    sample(count: 5 << 20), noise(count: 7, seed: 2), sample(count: 70_000, seed: 3),
+  ]
+  var packed = Data()
+  for piece in pieces {
+    packed.append(try PortableLzfse.compress(piece).dropLast(Lzfse.endOfStreamBlock.count))
+  }
+  packed.append(contentsOf: Lzfse.endOfStreamBlock)
+  let original = pieces.reduce(Data(), +)
+  #expect(try PortableLzfse.decompress(packed, upTo: Int.max) == original)
+  #expect(try Lzfse.decompress(packed, upTo: Int.max) == original)
+}

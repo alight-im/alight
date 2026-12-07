@@ -36,6 +36,13 @@ public func blobId(of bytes: [UInt8]) -> String {
 /// The server answered that it has no blob pack route.
 private struct BlobPackUnavailable: Error {}
 
+/// A blob asked for in a pack, with the size it counts for in the pack's
+/// byte bound.
+private struct PackedBlob: Sendable {
+  let id: String
+  let size: Int
+}
+
 /// Whether `id` looks like a blob id: 64 hex digits.
 public func isBlobId(_ id: String) -> Bool {
   id.utf8.count == 64 && id.utf8.allSatisfy(\.isASCIIHexDigit)
@@ -234,36 +241,21 @@ public actor BlobCache {
 
     // A blob of unknown size counts as a full pack's share of the bytes.
     let unknownSize = Self.packByteLimit / packSize
-    var packs: [(ids: [String], bytes: Int)] = []
+    var packs: [[PackedBlob]] = []
+    var packBytes = 0
     for id in missing {
-      let size = sizes[id].map { Int(clamping: $0) } ?? unknownSize
-      if let last = packs.last, last.ids.count < packSize, last.bytes + size <= Self.packByteLimit {
-        packs[packs.count - 1].ids.append(id)
-        packs[packs.count - 1].bytes += size
+      let blob = PackedBlob(id: id, size: sizes[id].map { Int(clamping: $0) } ?? unknownSize)
+      if let last = packs.last, last.count < packSize, packBytes + blob.size <= Self.packByteLimit {
+        packs[packs.count - 1].append(blob)
+        packBytes += blob.size
       } else {
-        packs.append(([id], size))
+        packs.append([blob])
+        packBytes = blob.size
       }
     }
     do {
       try await forEachConcurrent(4, packs) { pack in
-        let contents = try await self.withPackRequest(bytes: pack.bytes) {
-          try Task.checkCancellation()
-          return try await api.blobsPack(pack.ids)
-        }
-        guard let contents else {
-          throw BlobPackUnavailable()
-        }
-        guard contents.count == pack.ids.count else {
-          throw ClientError(
-            "the pack came back with \(contents.count) blobs, asked for \(pack.ids.count)")
-        }
-        for (id, bytes) in zip(pack.ids, contents) {
-          // A packed answer bypasses `get`, so it carries the same check.
-          guard blobId(of: bytes) == id else {
-            throw ClientError("blob \(id) arrived damaged")
-          }
-          try await self.keep(bytes, id: id)
-        }
+        try await self.fetchPack(api: api, pack)
       }
     } catch is BlobPackUnavailable {
       try await forEachConcurrent(8, missing) { id in
@@ -271,6 +263,40 @@ public actor BlobCache {
       }
     }
     return missing.count
+  }
+
+  /// Puts one pack's blobs into the store. A pack the server stopped short
+  /// is asked for again as two halves, and so on down to single blobs, so a
+  /// server too busy for a large pack still serves the fetch a smaller
+  /// piece at a time.
+  private func fetchPack(api: any WorkspaceApi, _ pack: [PackedBlob]) async throws {
+    let ids = pack.map(\.id)
+    let contents: [Data]?
+    do {
+      contents = try await withPackRequest(bytes: pack.reduce(0) { $0 + $1.size }) {
+        try Task.checkCancellation()
+        return try await api.blobsPack(ids)
+      }
+    } catch let cut as BlobPackCutShort {
+      guard pack.count > 1 else { throw cut }
+      let half = pack.count / 2
+      try await fetchPack(api: api, Array(pack[..<half]))
+      try await fetchPack(api: api, Array(pack[half...]))
+      return
+    }
+    guard let contents else {
+      throw BlobPackUnavailable()
+    }
+    guard contents.count == ids.count else {
+      throw ClientError("the pack came back with \(contents.count) blobs, asked for \(ids.count)")
+    }
+    for (id, bytes) in zip(ids, contents) {
+      // A packed answer bypasses `get`, so it carries the same check.
+      guard blobId(of: bytes) == id else {
+        throw ClientError("blob \(id) arrived damaged")
+      }
+      try keep(bytes, id: id)
+    }
   }
 
   /// Writes verified bytes under their id: beside, then renamed into place.

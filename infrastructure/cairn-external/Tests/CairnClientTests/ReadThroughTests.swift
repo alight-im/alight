@@ -20,6 +20,12 @@ private actor MemoryBlobApi: WorkspaceApi {
   var inFlightBytes = 0
   var peakInFlightBytes = 0
   var packDelay: Duration = .zero
+  /// Packs of more blobs than this stop short, as a busy server's do.
+  var cutsPacksAbove = Int.max
+
+  func cutPacks(above count: Int) {
+    cutsPacksAbove = count
+  }
 
   func claim(_ sizes: [String: Int], delay: Duration) {
     claimedSizes = sizes
@@ -48,6 +54,7 @@ private actor MemoryBlobApi: WorkspaceApi {
   func blobsPack(_ ids: [String]) async throws -> [Data]? {
     packRequests += 1
     guard servesPacks else { return nil }
+    guard ids.count <= cutsPacksAbove else { throw BlobPackCutShort(receivedBytes: 0) }
     let bytes = ids.reduce(0) { $0 + (claimedSizes[$1] ?? 0) }
     packBytes.append(bytes)
     inFlightBytes += bytes
@@ -144,6 +151,33 @@ struct ReadThroughTests {
     for id in ids {
       #expect(FileManager.default.fileExists(atPath: BlobCache.path(of: id, in: scratch).path(percentEncoded: false)))
     }
+  }
+
+  /// A pack the server stops short is asked for again in halves until the
+  /// halves come through, so every blob still arrives through packs.
+  @Test func testPrefetchHalvesPacksTheServerCutsShort() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 600 {
+      ids.append(await api.put(Data("file \(index)".utf8)))
+    }
+    await api.cutPacks(above: 40)
+    let cache = BlobCache(directory: scratch)
+    #expect(try await cache.prefetch(api: api, ids: ids) == 600)
+    #expect(await api.singleRequests == 0)
+    for id in ids {
+      #expect(try await cache.get(api: api, id: id) == api.contents[id])
+    }
+    #expect(await api.singleRequests == 0)
   }
 
   @Test func testPrefetchAsksForMissingBlobsInPacks() async throws {

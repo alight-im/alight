@@ -240,13 +240,8 @@ public actor ClientApi {
   /// answered 502, 503 or 504 — on the ``TransientRetry`` schedule. A long fetch is hundreds
   /// of such reads; one busy moment on the server must not fail all of
   /// them. A write is never repeated: its first try may have landed.
-  ///
-  /// A streamed answer can only report a failure after its status by
-  /// stopping short, so `isComplete` says whether a successful body arrived
-  /// whole; one that did not is a transient failure like a 503.
   private func send(
     idempotent: Bool = false,
-    isComplete: @Sendable (Data) -> Bool = { _ in true },
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
     guard idempotent else { return try await sendOnce(makeRequest) }
@@ -263,9 +258,7 @@ public actor ClientApi {
       let transient: Bool
       switch outcome {
       case .success(let reply):
-        let status = reply.1.statusCode
-        transient = [502, 503, 504].contains(status)
-          || ((200..<300).contains(status) && !isComplete(reply.0))
+        transient = [502, 503, 504].contains(reply.1.statusCode)
       case .failure(let error as URLError):
         transient = error.code.retriesAfterAPause
       case .failure:
@@ -455,8 +448,9 @@ public actor ClientApi {
   /// Many blobs in one request, `len`-framed and LZFSE-compressed like
   /// the upload chunks, in the order the ids were asked for. `nil` when
   /// the server is too old to know the route — Rust `Api::blobs_pack`.
+  /// Throws ``BlobPackCutShort`` when the answer stopped before its end.
   public func blobsPack(_ blobIds: [String]) async throws -> [Data]? {
-    let reply = try await send(idempotent: true, isComplete: { Self.endsItsStream($0) }) { root in
+    let reply = try await send(idempotent: true) { root in
       try self.postJSON(
         root, "/vcs/blobs/pack",
         body: json(["ids": .array(blobIds.map(JSONValue.string))]))
@@ -464,7 +458,11 @@ public actor ClientApi {
     if reply.1.statusCode == 404 {
       return nil
     }
-    let raw = try Self.unpack(try Self.check(reply).0, what: "blob pack")
+    let body = try Self.check(reply).0
+    guard PackEncoding.of(body) != .lzfse || Self.endsItsStream(body) else {
+      throw BlobPackCutShort(receivedBytes: body.count)
+    }
+    let raw = try Self.unpack(body, what: "blob pack")
     var blobs: [Data] = []
     var offset = 0
     while offset < raw.count {

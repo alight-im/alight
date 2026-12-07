@@ -183,7 +183,7 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(await transport.requests.count == 3)
 }
 
-@Test func testBlobsPackRetriesAStreamCutShort() async throws {
+@Test func testBlobsPackReportsAStreamCutShort() async throws {
   var raw = Data()
   var head = UInt64(4).littleEndian
   raw.append(Data(bytes: &head, count: 8))
@@ -194,9 +194,10 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
     .respond(status: 200, body: whole),
   ])
   let api = try testApi(transport, transientRetry: quickRetry)
-  let blobs = try #require(try await api.blobsPack(["aa"]))
-  #expect(blobs == [Data("blob".utf8)])
-  #expect(await transport.requests.count == 2)
+  await #expect(throws: BlobPackCutShort.self) {
+    _ = try await api.blobsPack(["aa"])
+  }
+  #expect(await transport.requests.count == 1)
 }
 
 @Test func testWriteIsNotRepeatedAfterATimeout() async throws {
