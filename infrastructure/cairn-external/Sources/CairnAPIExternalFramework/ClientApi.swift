@@ -240,8 +240,13 @@ public actor ClientApi {
   /// answered 502, 503 or 504 — on the ``TransientRetry`` schedule. A long fetch is hundreds
   /// of such reads; one busy moment on the server must not fail all of
   /// them. A write is never repeated: its first try may have landed.
+  ///
+  /// A streamed answer can only report a failure after its status by
+  /// stopping short, so `isComplete` says whether a successful body arrived
+  /// whole; one that did not is a transient failure like a 503.
   private func send(
     idempotent: Bool = false,
+    isComplete: @Sendable (Data) -> Bool = { _ in true },
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
     guard idempotent else { return try await sendOnce(makeRequest) }
@@ -258,7 +263,9 @@ public actor ClientApi {
       let transient: Bool
       switch outcome {
       case .success(let reply):
-        transient = [502, 503, 504].contains(reply.1.statusCode)
+        let status = reply.1.statusCode
+        transient = [502, 503, 504].contains(status)
+          || ((200..<300).contains(status) && !isComplete(reply.0))
       case .failure(let error as URLError):
         transient = error.code.retriesAfterAPause
       case .failure:
@@ -439,11 +446,17 @@ public actor ClientApi {
     }
   }
 
+  /// Whether a pack arrived whole: the server streams it in pieces and, when
+  /// a later piece fails, stops before the end-of-stream block.
+  static func endsItsStream(_ body: Data) -> Bool {
+    body.suffix(Lzfse.endOfStreamBlock.count).elementsEqual(Lzfse.endOfStreamBlock)
+  }
+
   /// Many blobs in one request, `len`-framed and LZFSE-compressed like
   /// the upload chunks, in the order the ids were asked for. `nil` when
   /// the server is too old to know the route — Rust `Api::blobs_pack`.
   public func blobsPack(_ blobIds: [String]) async throws -> [Data]? {
-    let reply = try await send(idempotent: true) { root in
+    let reply = try await send(idempotent: true, isComplete: { Self.endsItsStream($0) }) { root in
       try self.postJSON(
         root, "/vcs/blobs/pack",
         body: json(["ids": .array(blobIds.map(JSONValue.string))]))
