@@ -521,6 +521,70 @@ public struct ProcessExecution: ~Copyable {
   private func thread(_ id: UInt64) -> PinnedCell<ThreadExecution>? {
     threadWithSlot(id)?.1
   }
+
+  /// Serialize one admitted thread's Object.info record through the shared
+  /// generic-call admission plane. The process koid treap resolves the object
+  /// identity in the pinned handle; a header that is not an admitted thread of
+  /// this process is unavailable rather than being serialized from foreign or
+  /// stale state. The composition calls this while the process thread-registry
+  /// lock is held, exactly as for the mutating thread operations above.
+  // Invariant: `output` is passed only to the info writer, which checks its
+  // capacity before storing; `retire` is the table epoch's retirement lane.
+  @_semantics("tarwin.context.any")
+  public func threadInfo(
+    in view: HandleReadView, name: UInt64, topic: UInt32, version: UInt32,
+    into output: UnsafeMutableRawBufferPointer, cpuTime: UInt64,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ObjectGenericCalls.Info {
+    unsafe ObjectGenericCalls.info(
+      in: view, name: name, topic: topic, version: version, output: output,
+      retire: retire
+    ) { header, version, output in
+      let koid = unsafe header.pointee.koid
+      guard unsafe header.pointee.kind == TarwinKind.thread,
+        let execution = thread(koid),
+        unsafe execution.pointee.header == header
+      else { return .unavailable }
+      return unsafe ObjectGenericCalls.infoWrite(
+        version: version, supportedVersion: 1, output: output,
+        requiredBytes: ObjectInfoWire.threadV1Bytes
+      ) {
+        unsafe execution.pointee.writeInfo(version: version, into: output, cpuTime: cpuTime)
+      }
+    }
+  }
+
+  /// Serialize this process's Object.info record through the shared generic
+  /// admission plane. The callback compares exact object identity because the
+  /// topic check proves only that some process was named; this instance must
+  /// be that process before its live state may be read. The composition holds
+  /// the process state lock while invoking the writer.
+  // Invariant: `output` is passed only to the info writer, which checks its
+  // capacity before storing; `retire` is the table epoch's retirement lane.
+  @_semantics("tarwin.context.any")
+  public func processInfo(
+    in view: HandleReadView, name: UInt64, topic: UInt32, version: UInt32,
+    into output: UnsafeMutableRawBufferPointer, appId: UInt64, isMain: Bool,
+    startTime: UInt64, cpuTime: UInt64, residentBytes: UInt64, mappedBytes: UInt64,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ObjectGenericCalls.Info {
+    unsafe ObjectGenericCalls.info(
+      in: view, name: name, topic: topic, version: version, output: output,
+      retire: retire
+    ) { header, version, output in
+      guard unsafe header == self.header else { return .unavailable }
+      return unsafe ObjectGenericCalls.infoWrite(
+        version: version, supportedVersion: 1, output: output,
+        requiredBytes: ObjectInfoWire.processV1Bytes
+      ) {
+        unsafe writeInfo(
+          version: version, into: output, appId: appId, isMain: isMain,
+          startTime: startTime, cpuTime: cpuTime, residentBytes: residentBytes,
+          mappedBytes: mappedBytes)
+      }
+    }
+  }
+
   /// Call under the process handle writer lock. At exit this gate closes to
   /// all writers; epoch-pinned readers may finish independently.
   @_semantics("tarwin.context.any")

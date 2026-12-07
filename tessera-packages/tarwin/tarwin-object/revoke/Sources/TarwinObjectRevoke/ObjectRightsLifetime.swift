@@ -444,6 +444,136 @@ public enum ObjectRightsLifetime {
     }
   }
 
+  /// Admit one complete userspace synchronous `Object.wait` through its exact
+  /// handle. The generic object-call plane first proves the exact published
+  /// handle, Wait right, nonzero mask and kind-specific signal vocabulary
+  /// beneath the table read epoch. This edge then enters the caller's lock for
+  /// the same pinned object, copies the revocation object koid from that
+  /// object rather than trusting a parallel input, reserves the exact route
+  /// and revalidates the same handle generation before publishing blocking
+  /// operation metadata. A wait already satisfied at that linearization point
+  /// completes immediately and occupies neither operation capacity nor a
+  /// route.
+  ///
+  /// `operation` is the composition's never-reused in-flight operation
+  /// identity while the thread is blocked; `key`, `argument` and `portToken`
+  /// are the operation-completion payload owned by that composition. The
+  /// lock callbacks have the same exact-object contract as `waitAsync`: they
+  /// receive the pinned header, and the lock they enter and leave around this
+  /// one admission edge must serialize signal publication, operation mutation
+  /// and revocation for that object.
+  // Invariant: `view` belongs to the admitting process's pinned table and the
+  // caller holds its read epoch for the whole call. `retire` is the epoch
+  // retirement lane. Sleeping, deadline enforcement and later thread wakeup
+  // remain in the synchronization/thread compositions; this edge publishes
+  // only the rights-aware in-flight operation evidence.
+  @_semantics("tarwin.context.any")
+  public static func waitBlocking(
+    in view: HandleReadView,
+    handleOwner: UInt64,
+    handle: UInt64,
+    signals: UInt32,
+    operation: UInt64,
+    key: UInt64,
+    argument: UInt64,
+    portToken: UInt64,
+    router: borrowing ObjectRevocationRouter,
+    operations: borrowing ObjectRightsRevocationSet,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    lockObject: (UnsafePointer<ObjectHeader>) -> Void,
+    unlockObject: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ObjectGenericCalls.Wait<ObjectRightsBlockingWaitAdmission> {
+    unsafe ObjectGenericCalls.waitBlocking(
+      in: view, name: handle, signals: signals, retire: retire
+    ) { header in
+      unsafe lockObject(header)
+      let outcome = beginBlockingWait(
+        router: router,
+        objectKoid: unsafe header.pointee.koid,
+        header: unsafe header.pointee,
+        operations: operations,
+        operation: operation,
+        handleOwner: handleOwner,
+        handle: handle,
+        key: key,
+        argument: argument,
+        portToken: portToken,
+        signals: signals,
+        admissionValid: {
+          unsafe ObjectHandleAdmission.exactNameStillPublished(
+            in: view, name: handle, retire: retire)
+        })
+      unsafe unlockObject(header)
+      return outcome
+    }
+  }
+
+  /// Admit one complete userspace `Object.waitAsync` through its exact handle.
+  /// This is the composition edge that joins the two halves that are easy to
+  /// accidentally pair by hand: the generic call plane proves the published
+  /// handle, Wait right and kind-specific signal vocabulary beneath the table
+  /// read epoch, while the rights-aware object edge reserves the exact route,
+  /// revalidates the same generation at the object-lock linearization point
+  /// and only then occupies observer capacity. The object koid is derived
+  /// from the pinned header inside the admission edge, so a caller cannot
+  /// accidentally charge the wait to a different object.
+  ///
+  /// `lockObject` and `unlockObject` are the composition's exact-object
+  /// locking edge. They receive the same pinned header the admission resolved;
+  /// the lock they enter and leave around the arming edge must serialize
+  /// signal publication, observer mutation and revocation for that object.
+  /// Because this helper itself invokes arming exactly once between the two
+  /// callbacks, a composition cannot accidentally arm twice or omit the arm
+  /// inside a permissive with-lock closure. The port pointer remains opaque
+  /// here; resolving and pinning the
+  /// destination port is the IPC composition's separate capability edge.
+  /// `handleOwner` is the admitting process object's never-reused koid, never
+  /// a process identifier or numeric table index.
+  // Invariant: `view` belongs to the admitting process's pinned table and the
+  // caller holds its read epoch for the whole call. `retire` is the epoch
+  // retirement lane. Port addresses are opaque tokens: stored and handed back,
+  // never followed.
+  @_semantics("tarwin.context.any")
+  public static func waitAsync(
+    in view: HandleReadView,
+    handleOwner: UInt64,
+    handle: UInt64,
+    signals: UInt32,
+    mode: SignalWaitMode,
+    port: UnsafeRawPointer?,
+    key: UInt64,
+    router: borrowing ObjectRevocationRouter,
+    observers: borrowing SignalObserverSet,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    lockObject: (UnsafePointer<ObjectHeader>) -> Void,
+    unlockObject: (UnsafePointer<ObjectHeader>) -> Void,
+    post: (SignalPosting) -> Void
+  ) -> ObjectGenericCalls.Wait<ObjectRightsObserverArm> {
+    unsafe ObjectGenericCalls.waitAsync(
+      in: view, name: handle, signals: signals, retire: retire
+    ) { header in
+      unsafe lockObject(header)
+      let outcome = unsafe beginOwnedObserver(
+        router: router,
+        objectKoid: unsafe header.pointee.koid,
+        header: unsafe header.pointee,
+        observers: observers,
+        signals: signals,
+        mode: mode,
+        port: port,
+        key: key,
+        handleOwner: handleOwner,
+        handle: handle,
+        admissionValid: {
+          unsafe ObjectHandleAdmission.exactNameStillPublished(
+            in: view, name: handle, retire: retire)
+        },
+        post: post)
+      unsafe unlockObject(header)
+      return outcome
+    }
+  }
+
   /// Explicitly cancel one armed asynchronous wait and settle its route in
   /// the same terminal edge. A stale ticket posts nothing and touches no
   /// route. When a repeating completion is already in flight the returned

@@ -198,6 +198,98 @@ final class RevocationPerformanceTests: XCTestCase {
       XCTAssertEqual(drained % UInt64(capacity), 0)
     }
   }
+  /// Complete asynchronous-wait admission remains constant-time underneath a
+  /// full handle table and an almost-full exact-route population. The one
+  /// free observer slot and route slot are recycled each iteration, so a
+  /// population scan in resolution, routing, arming or cancellation is
+  /// directly visible rather than hidden by an empty structure.
+  func testCompleteWaitAsyncAdmissionBenchmarkAtScale() {
+    let capacity = 4096
+    let ids = KoidSource()
+    guard let object = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.stream, maximumRights: 0xffff)
+    else { return XCTFail("benchmark object creation failed") }
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(to: object)
+
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = HandleTable(storage: cells, salt: 0x51)!
+    var admittedHandle: UInt64 = 0
+    for _ in 0..<capacity {
+      guard case .installed(let handle) = table.install(
+        header, rights: TarwinRights.defaultCreated)
+      else { return XCTFail("benchmark handle population filled early") }
+      admittedHandle = handle
+    }
+
+    let observerStorage = UnsafeMutableBufferPointer<SignalObserver>.allocate(capacity: 1)
+    observerStorage.initialize(repeating: SignalObserver())
+    let observerState = UnsafeMutablePointer<SignalObserverState>.allocate(capacity: 1)
+    observerState.initialize(to: SignalObserverState())
+    let observerBuckets = UnsafeMutableBufferPointer<SignalObserverHandleBucket>.allocate(capacity: 8)
+    observerBuckets.initialize(repeating: SignalObserverHandleBucket())
+    guard let observers = SignalObserverSet(
+      observers: observerStorage, state: observerState, handleBuckets: observerBuckets)
+    else { return XCTFail("observer benchmark creation failed") }
+
+    let routes = UnsafeMutableBufferPointer<ObjectRevocationRoute>.allocate(capacity: capacity)
+    let routeBuckets = UnsafeMutableBufferPointer<ObjectRevocationRouteBucket>.allocate(capacity: 256)
+    let routeState = UnsafeMutablePointer<ObjectRevocationRouterState>.allocate(capacity: 1)
+    routeState.initialize(to: ObjectRevocationRouterState())
+    guard let router = ObjectRevocationRouter(routes: routes, buckets: routeBuckets, state: routeState)
+    else { return XCTFail("route benchmark creation failed") }
+    for i in 0..<(capacity - 1) {
+      guard case .admitted = router.begin(
+        owner: 70, handle: UInt64(i) + 1, objectKoid: 900)
+      else { return XCTFail("route benchmark population filled early") }
+    }
+
+    let portValue = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    portValue.initialize(to: 0x51)
+    var armed: UInt64 = 0
+    measureKernelOperations {
+      for iteration in 0..<512 {
+        let outcome = ObjectRightsLifetime.waitAsync(
+          in: table.reader, handleOwner: 77, handle: admittedHandle,
+          signals: TarwinSignal.readable, mode: .once,
+          port: UnsafeRawPointer(portValue), key: UInt64(iteration),
+          router: router, observers: observers,
+          retire: { _ in },
+          lockObject: { _ in }, unlockObject: { _ in }, post: { _ in })
+        guard case .admitted(.armed(let ticket, delivered: false)) = outcome
+        else { return XCTFail("complete wait benchmark admission failed") }
+        guard case .settled = ObjectRightsLifetime.cancelObserver(
+          observers: observers, ticket: ticket, objectKoid: header.pointee.koid,
+          router: router, postObserverEnd: { _ in })
+        else { return XCTFail("complete wait benchmark cancellation failed") }
+        armed &+= 1
+      }
+    }
+    XCTAssertEqual(armed % 512, 0)
+    XCTAssertEqual(router.activeRouteCount, capacity - 1)
+
+    table.drain(retire: { _ in })
+    _ = header.pointee.release()
+    header.deinitialize(count: 1)
+    header.deallocate()
+    cells.deinitialize()
+    cells.deallocate()
+    observerStorage.deinitialize()
+    observerStorage.deallocate()
+    observerState.deinitialize(count: 1)
+    observerState.deallocate()
+    observerBuckets.deinitialize()
+    observerBuckets.deallocate()
+    routeState.deinitialize(count: 1)
+    routeState.deallocate()
+    routes.deinitialize()
+    routes.deallocate()
+    routeBuckets.deinitialize()
+    routeBuckets.deallocate()
+    portValue.deinitialize(count: 1)
+    portValue.deallocate()
+  }
+
   /// Edge routing uses the exact handle's collision chain. Thousands of live
   /// routes for unrelated handles stay installed while one route is admitted
   /// and closed per iteration; the edge never scans objects or route storage.

@@ -361,6 +361,229 @@ final class ObjectRightsLifetimeTests: XCTestCase {
     XCTAssertEqual(fixture.router.activeRouteCount, 0)
   }
 
+  func testCompleteBlockingWaitAdmissionComposesGenericRightsRouteAndExactObjectLock() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x76)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated)
+    else { return XCTFail("handle installation failed") }
+
+    var lockEvents: [String] = []
+    var lockSawPinnedObject = false
+    let outcome = ObjectRightsLifetime.waitBlocking(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable,
+      operation: 700, key: 44, argument: 0, portToken: fixture.portToken,
+      router: fixture.router, operations: fixture.operations,
+      retire: { _ in },
+      lockObject: { header in
+        lockEvents.append("lock")
+        lockSawPinnedObject = header == UnsafePointer(fixture.header)
+      },
+      unlockObject: { _ in lockEvents.append("unlock") })
+
+    guard case .admitted(.armed(let ticket)) = outcome
+    else { return XCTFail("complete blocking wait did not arm") }
+    XCTAssertEqual(lockEvents, ["lock", "unlock"])
+    XCTAssertTrue(lockSawPinnedObject)
+    XCTAssertEqual(fixture.router.activeOperationCount, 1)
+    XCTAssertEqual(fixture.operations.armedCount(), 1)
+    var sink = LifetimeCompletionSink()
+    XCTAssertEqual(
+      ObjectRightsLifetime.cancelOperation(
+        operations: fixture.operations, ticket: ticket, objectKoid: fixture.objectKoid,
+        router: fixture.router, sink: &sink),
+      .settled)
+    XCTAssertEqual(sink.completions.map(\.end), [.explicitCancellation])
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+  }
+
+  func testCompleteBlockingWaitImmediateSatisfactionOccupiesNoRouteOrSlot() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x77)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated)
+    else { return XCTFail("handle installation failed") }
+    _ = fixture.header.pointee.updateSignals(clear: 0, set: TarwinSignal.readable)
+
+    let outcome = ObjectRightsLifetime.waitBlocking(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable,
+      operation: 701, key: 45, argument: 0, portToken: fixture.portToken,
+      router: fixture.router, operations: fixture.operations,
+      retire: { _ in }, lockObject: { _ in }, unlockObject: { _ in })
+    guard case .admitted(.satisfied(let bits)) = outcome
+    else { return XCTFail("already satisfied blocking wait did not complete") }
+    XCTAssertEqual(bits, TarwinSignal.readable)
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+    XCTAssertEqual(fixture.operations.armedCount(), 0)
+  }
+
+  func testCompleteBlockingWaitAdmissionRevalidatesExactNameAtObjectLockEdge() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x78)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated)
+    else { return XCTFail("handle installation failed") }
+
+    var lockEvents: [String] = []
+    let outcome = ObjectRightsLifetime.waitBlocking(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable,
+      operation: 702, key: 46, argument: 0, portToken: fixture.portToken,
+      router: fixture.router, operations: fixture.operations,
+      retire: { _ in },
+      lockObject: { _ in
+        lockEvents.append("lock")
+        XCTAssertTrue(table.close(handle, retire: { _ in }))
+      },
+      unlockObject: { _ in lockEvents.append("unlock") })
+
+    guard case .admitted(let admission) = outcome else {
+      return XCTFail("outer admission did not reach the object-lock edge")
+    }
+    XCTAssertEqual(admission, .revokedBeforeAdmission)
+    XCTAssertEqual(lockEvents, ["lock", "unlock"])
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+    XCTAssertEqual(fixture.operations.armedCount(), 0)
+  }
+
+  func testCompleteWaitAsyncAdmissionComposesGenericRightsRouteAndExactObjectLock() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x73)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated)
+    else { return XCTFail("handle installation failed") }
+
+    var lockEvents: [String] = []
+    var lockSawPinnedObject = false
+    var postings: [SignalPosting] = []
+    let outcome = ObjectRightsLifetime.waitAsync(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable, mode: .once,
+      port: fixture.rawPort, key: 44,
+      router: fixture.router, observers: fixture.observers,
+      retire: { _ in },
+      lockObject: { header in
+        lockEvents.append("lock")
+        lockSawPinnedObject = header == UnsafePointer(fixture.header)
+      },
+      unlockObject: { _ in lockEvents.append("unlock") },
+      post: { postings.append($0) })
+
+    guard case .admitted(let arm) = outcome,
+      case .armed(let ticket, delivered: false) = arm
+    else { return XCTFail("complete wait admission did not arm") }
+    XCTAssertEqual(lockEvents, ["lock", "unlock"])
+    XCTAssertTrue(lockSawPinnedObject)
+    XCTAssertTrue(postings.isEmpty)
+    XCTAssertEqual(fixture.router.activeOperationCount, 1)
+    XCTAssertEqual(fixture.observers.armedCount(), 1)
+    XCTAssertEqual(
+      ObjectRightsLifetime.cancelObserver(
+        observers: fixture.observers, ticket: ticket, objectKoid: fixture.objectKoid,
+        router: fixture.router, postObserverEnd: { _ in }),
+      .settled)
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+  }
+
+  func testCompleteWaitAsyncAdmissionRevalidatesExactNameAtObjectLockEdge() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x74)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated)
+    else { return XCTFail("handle installation failed") }
+
+    var lockEvents: [String] = []
+    let outcome = ObjectRightsLifetime.waitAsync(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable, mode: .once,
+      port: fixture.rawPort, key: 45,
+      router: fixture.router, observers: fixture.observers,
+      retire: { _ in },
+      lockObject: { _ in
+        lockEvents.append("lock")
+        XCTAssertTrue(table.close(handle, retire: { _ in }))
+      },
+      unlockObject: { _ in lockEvents.append("unlock") },
+      post: { _ in XCTFail("a revoked wait posted a completion") })
+
+    guard case .admitted(let arm) = outcome else {
+      return XCTFail("outer admission did not reach the object-lock edge")
+    }
+    XCTAssertEqual(arm, .revokedBeforeAdmission)
+    XCTAssertEqual(lockEvents, ["lock", "unlock"])
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+    XCTAssertEqual(fixture.observers.armedCount(), 0)
+  }
+
+  func testCompleteWaitAsyncAdmissionRefusesMissingWaitBeforeObjectLock() {
+    guard let fixture = RightsLifetimeFixture(observers: 1, operations: 1, routes: 1)
+    else { return XCTFail("fixture creation failed") }
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: storage, salt: 0x75)!
+    defer {
+      table.drain(retire: { _ in })
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard case .installed(let handle) = table.install(
+      fixture.header, rights: TarwinRights.defaultCreated & ~TarwinRights.wait)
+    else { return XCTFail("handle installation failed") }
+
+    var lockEntered = false
+    let outcome = ObjectRightsLifetime.waitAsync(
+      in: table.reader, handleOwner: 77, handle: handle,
+      signals: TarwinSignal.readable, mode: .once,
+      port: fixture.rawPort, key: 46,
+      router: fixture.router, observers: fixture.observers,
+      retire: { _ in },
+      lockObject: { _ in lockEntered = true },
+      unlockObject: { _ in },
+      post: { _ in XCTFail("an unauthorized wait posted a completion") })
+    guard case .accessDenied = outcome else {
+      return XCTFail("missing Wait was not refused by the generic plane")
+    }
+    XCTAssertFalse(lockEntered)
+    XCTAssertEqual(fixture.router.activeOperationCount, 0)
+    XCTAssertEqual(fixture.observers.armedCount(), 0)
+  }
+
   func testOwnedWaitImmediateCompletionAndRepeatingDeliveryHaveExactRouteLifetime() {
     guard let fixture = RightsLifetimeFixture(observers: 2, operations: 1, routes: 3)
     else { return XCTFail("fixture creation failed") }

@@ -96,7 +96,7 @@ public struct RevokingHandleTable: ~Copyable {
   /// but the source remains installed under its old name.
   @_semantics("tarwin.context.any")
   public mutating func duplicate(_ name: UInt64, rights: UInt64) -> HandleMutation {
-    table.derive(name, rights: rights, duplicate: true)
+    ObjectGenericCalls.duplicate(in: &table, name: name, rights: rights)
   }
 
   /// Atomically replace `name` with a reduced-rights handle. The old name is
@@ -114,7 +114,7 @@ public struct RevokingHandleTable: ~Copyable {
     let oldRights = unsafe ObjectHandleAdmission.exactPublishedRights(
       in: table.reader, name: name,
       retire: { unsafe lifecycle.retireObject($0) })
-    let result = table.derive(name, rights: rights, duplicate: false)
+    let result = ObjectGenericCalls.replace(in: &table, name: name, rights: rights)
     if case .installed(let replacement) = result {
       var revokedRights = ObjectRightsAlgebra.potentiallyRevokedByReplacement(newRights: rights)
       if let oldRights {
@@ -133,14 +133,11 @@ public struct RevokingHandleTable: ~Copyable {
   public mutating func closeDetailed<L: ObjectRevocationLifecycle>(
     _ name: UInt64, lifecycle: inout L
   ) -> HandleCloseOutcome {
-    let outcome = unsafe table.closeDetailed(
-      name,
+    unsafe ObjectGenericCalls.close(
+      in: &table, name: name,
       invalidate: { lifecycle.handleClosed(process: process, name: $0, processExit: false) },
-      retire: { unsafe lifecycle.retireObject($0) })
-    if outcome.closed, outcome.lastHandle {
-      lifecycle.lastHandleClosed(koid: outcome.koid, kind: outcome.kind)
-    }
-    return outcome
+      retire: { unsafe lifecycle.retireObject($0) },
+      lastHandle: { lifecycle.lastHandleClosed(koid: $0, kind: $1) })
   }
 
   @_semantics("tarwin.context.any")
@@ -160,11 +157,12 @@ public struct RevokingHandleTable: ~Copyable {
   public mutating func closeMany<L: ObjectRevocationLifecycle>(
     _ names: UnsafeBufferPointer<UInt64>, lifecycle: inout L
   ) -> Bool {
-    var allClosed = true
-    for unsafe name in unsafe names {
-      if !close(name, lifecycle: &lifecycle) { allClosed = false }
-    }
-    return allClosed
+    let result = unsafe ObjectGenericCalls.closeMany(
+      in: &table, names: names,
+      invalidate: { lifecycle.handleClosed(process: process, name: $0, processExit: false) },
+      retire: { unsafe lifecycle.retireObject($0) },
+      lastHandle: { lifecycle.lastHandleClosed(koid: $0, kind: $1) })
+    return result == .closedAll
   }
 
   /// Channel transfer consumes local names. That withdrawal prevents every

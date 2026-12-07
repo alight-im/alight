@@ -156,25 +156,11 @@ public struct EventEndpoints: ~Copyable {
     name: UInt64, set: UInt32, clear: UInt32, in table: borrowing HandleTable,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> EventStatus {
-    switch table.reader.pinWithinEpoch(name, kind: 0, need: 0) {
-    case .accessDenied: return .denied
-    case .invalidHandle: return .invalidHandle
-    case .wrongType: return .wrongType
-    case .found(let grant):
-      let h = unsafe grant.header
-      let rights = grant.rights
-      // The registry's creator reference makes destruction through this pin
-      // impossible. Keep the drop total without turning that invariant into a
-      // kernel trap on a corruption path.
-      unsafe grant.drop { _ in }
-      guard unsafe h.pointee.kind == TarwinKind.event || h.pointee.kind == TarwinKind.eventPair else {
-        return .wrongType
-      }
+    let admission = unsafe ObjectGenericCalls.signal(
+      in: table.reader, name: name, set: set, clear: clear,
+      retire: { _ in }
+    ) { h -> EventStatus in
       guard published, unsafe h == first || h == second else { return .invalidHandle }
-      guard rights & TarwinRights.signal != 0 else { return .denied }
-      guard TarwinObjectSignals.signalUpdateValid(
-        kind: unsafe h.pointee.kind, set: set, clear: clear)
-      else { return .invalidMask }
       guard unsafe h == first ? !firstClosed : !secondClosed else { return .invalidHandle }
       let target = unsafe h == first ? second ?? first : first
       guard unsafe !(target == first ? firstClosed : secondClosed), unsafe !target.pointee.released else {
@@ -183,6 +169,13 @@ public struct EventEndpoints: ~Copyable {
       let old = unsafe target.pointee.signals
       if unsafe target.pointee.updateSignals(clear: clear, set: set) != old { unsafe notify(target) }
       return .ok
+    }
+    switch admission {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .denied
+    case .invalidArgument: return .invalidMask
+    case .admitted(let status): return status
     }
   }
 

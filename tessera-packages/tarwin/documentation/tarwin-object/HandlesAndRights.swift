@@ -56,6 +56,16 @@ enum HandlesAndRights {
         The resolution fast path is read-only and epoch-protected: a lookup pins the object inside the caller's read epoch and the pin is dropped after the operation is admitted or refused. Type checking precedes rights checking so that a handle naming the wrong kind of object is always a type error even when the caller also lacks rights, keeping error evidence deterministic and preventing rights probing across types.
         """#)
 
+        DocText("Generic object calls").docHeading(1).tocID("generic-calls")
+
+        DocText(#"""
+        Handle.info, Handle.closeMany, Handle.duplicate, Handle.replace, Object.setName, Object.info, Object.signal, Object.wait and Object.waitAsync share one admission plane in the object package. Handle inspection resolves the exact local publication without requiring rights, copies it as one consistent snapshot and writes exactly the 32-byte wire record or nothing. Batch close works over an immutable kernel-private input copy in list order: every valid entry gets the same invalidation-before-reference-drop close edge, invalid entries never stop later entries, and the batch reports InvalidHandle if any entry was invalid. Duplicate and replace share the table's atomic derivation edge; RIGHTS_SAME is meaningful only for duplicate, while replacement remains one downgraded capability rather than close plus create. The object plane resolves the exact published handle once under the read epoch, checks type before rights where the call has a type domain, validates the centralized mask or topic vocabulary, and only then invokes the object-specific edge while the object pin is still live. A name publication therefore cannot bypass SetProperty or UTF-8 validation, an info topic cannot be written through a capability without Inspect or under the wrong object type's topic, a manual signal cannot reach a non-Event object or a foreign mask, and a wait cannot be armed without Wait or with signals its object kind does not define. The object-specific half still owns what is genuinely specific: linked EventPair target selection, topic state serialization, blocking sleep ownership and observer registration. In the revocation composition that observer registration is not re-admitted by hand: ObjectRightsLifetime.waitAsync consumes this generic resolution, enters the exact object's lock, derives the revocation object identity from the pinned header and revalidates the same handle generation before occupying observer capacity.
+        """#)
+
+        DocText(#"""
+        Keeping admission shared is a correctness boundary rather than a convenience wrapper. Object implementations receive an already authenticated pinned object and produce only their domain result; they never reimplement handle resolution with slightly different error ordering or forget one of the generic rights. The pin is dropped after that domain edge returns, so object-specific code may use the object under its object lock but never retains the address as authority. Admission cost remains one generation-checked table lookup and fixed vocabulary arithmetic, independent of object, process and table population.
+        """#)
+
         DocText("Boot-resource distribution").docHeading(1).tocID("boot-resources")
 
         DocText(#"""

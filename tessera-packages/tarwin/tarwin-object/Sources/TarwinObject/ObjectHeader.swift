@@ -138,7 +138,8 @@ public enum TarwinObjectDiagnosticName {
   // Invariant: `bytes` is read only below its count.
   @_semantics("tarwin.context.any")
   public static func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    bytes.count <= maximumByteCount && validUTF8(bytes)
+    guard bytes.count <= maximumByteCount else { return false }
+    return unsafe validUTF8(bytes)
   }
 }
 
@@ -265,8 +266,8 @@ public struct ObjectHeader: ~Copyable, Sendable {
   /// for callers that have themselves made malformed input impossible.
   @_semantics("tarwin.context.any")
   public borrowing func setDiagnosticName(_ bytes: UnsafeRawBufferPointer) {
-    precondition(TarwinObjectDiagnosticName.valid(bytes))
-    publishDiagnosticName(bytes)
+    precondition(unsafe TarwinObjectDiagnosticName.valid(bytes))
+    unsafe publishDiagnosticName(bytes)
   }
 
   /// Store a diagnostic name only when it is at most 64 bytes and exact UTF-8.
@@ -277,8 +278,8 @@ public struct ObjectHeader: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   @discardableResult
   public borrowing func setDiagnosticNameIfValid(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard TarwinObjectDiagnosticName.valid(bytes) else { return false }
-    publishDiagnosticName(bytes)
+    guard unsafe TarwinObjectDiagnosticName.valid(bytes) else { return false }
+    unsafe publishDiagnosticName(bytes)
     return true
   }
 

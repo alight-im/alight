@@ -196,10 +196,12 @@ final class RevokingHandleTableTests: XCTestCase {
     }
     XCTAssertFalse(allClosed)
     XCTAssertEqual(table.count, 0)
-    XCTAssertTrue(lifecycle.events.contains(.closed(process: 97, name: first, processExit: false)))
-    XCTAssertTrue(lifecycle.events.contains(.closed(process: 97, name: second, processExit: false)))
-    XCTAssertEqual(
-      lifecycle.events.filter { if case .retired = $0 { return true }; return false }.count, 1)
+    XCTAssertEqual(lifecycle.events, [
+      .closed(process: 97, name: first, processExit: false),
+      .closed(process: 97, name: second, processExit: false),
+      .retired,
+      .lastHandle(koid: object.pointee.koid, kind: TarwinKind.port),
+    ])
   }
 
   func testLaunchMoveIsAtomicBehindAdmissionAndUsesTransferWithdrawal() {
