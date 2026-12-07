@@ -1265,6 +1265,172 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     }
   }
 
+  func testValidationMissingShardFailsClosedWithoutCompilerEquipment() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let repository = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: repository) }
+
+    let report = driver.validate(
+      repositoryOverride: repository,
+      scratchOverride: (repository as NSString).appendingPathComponent("scratch")
+    )
+
+    XCTAssertTrue(
+      !report.succeeded
+        && report.failures.contains { $0.step == "conversion-check" }
+        && report.failures.contains { $0.step == "source-fidelity" }
+        && report.failures.contains { $0.step == "page-inventory" }
+        && !report.attemptedSteps.contains("swift-parse")
+        && !report.attemptedSteps.contains("dokit-build")
+    )
+  }
+
+  func testValidationTypecheckCopyRemovesOnlyStructuralAttribute() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let source = [
+      "import DocKit",
+      "",
+      "/// Page documentation.",
+      "@DocPage(title: \"Fixture\", path: \"fixture\")",
+      "enum FixturePage {",
+      "    static let content: [DocNode] = DocContentBuilder.build {",
+      "        DocText(\"payload\")",
+      "    }",
+      "}",
+      "",
+    ].joined(separator: "\n")
+
+    let stripped = try driver.strippingStructuralPageAttribute(source, fileName: "Fixture.swift")
+
+    XCTAssertEqual(
+      stripped,
+      [
+        "import DocKit",
+        "",
+        "/// Page documentation.",
+        "enum FixturePage {",
+        "    static let content: [DocNode] = DocContentBuilder.build {",
+        "        DocText(\"payload\")",
+        "    }",
+        "}",
+        "",
+      ].joined(separator: "\n")
+    )
+  }
+
+  func testValidationTypecheckCopyRejectsPageWithoutStructuralAttribute() {
+    let driver = SystemsSpecAuditValidationDriver()
+
+    XCTAssertThrowsError(
+      try driver.strippingStructuralPageAttribute("import DocKit\nenum FixturePage {}\n", fileName: "Fixture.swift")
+    ) { error in
+      XCTAssertTrue(error.localizedDescription.contains("expected exactly one structural @DocPage line"))
+    }
+  }
+
+  func testValidationPageInventorySelectsOnlyRootSwiftPagesInOrder() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    let nested = (directory as NSString).appendingPathComponent("verification")
+    try FileManager.default.createDirectory(atPath: nested, withIntermediateDirectories: true)
+    for path in [
+      (directory as NSString).appendingPathComponent("ZPage.swift"),
+      (directory as NSString).appendingPathComponent("APage.swift"),
+      (directory as NSString).appendingPathComponent("Notes.txt"),
+      (nested as NSString).appendingPathComponent("Tool.swift"),
+    ] {
+      XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: Data("input".utf8)))
+    }
+
+    let pages = try driver.rootPageFiles(shardDirectory: directory)
+
+    XCTAssertEqual(pages.map { ($0 as NSString).lastPathComponent }, ["APage.swift", "ZPage.swift"])
+  }
+
+  func testValidationTypecheckCopiesPreserveEveryPageBody() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    let sourceDirectory = (directory as NSString).appendingPathComponent("pages")
+    let destinationDirectory = (directory as NSString).appendingPathComponent("copies")
+    try FileManager.default.createDirectory(atPath: sourceDirectory, withIntermediateDirectories: true)
+    let source = "import DocKit\n@DocPage(title: \"Fixture\", path: \"fixture\")\nenum FixturePage {\n    static let content: [DocNode] = DocContentBuilder.build {}\n}\n"
+    let sourcePath = (sourceDirectory as NSString).appendingPathComponent("Fixture.swift")
+    try source.write(toFile: sourcePath, atomically: true, encoding: .utf8)
+
+    let copies = try driver.writeTypecheckCopies(pageFiles: [sourcePath], destinationDirectory: destinationDirectory)
+
+    XCTAssertEqual(
+      try String(contentsOfFile: XCTUnwrap(copies.first), encoding: .utf8),
+      "import DocKit\nenum FixturePage {\n    static let content: [DocNode] = DocContentBuilder.build {}\n}\n"
+    )
+  }
+
+  func testValidationBuildProductDiscoveryDoesNotEncodeAToolchainTriple() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    let debug = (directory as NSString).appendingPathComponent("fixture-toolchain-triple/debug")
+    let modules = (debug as NSString).appendingPathComponent("Modules")
+    try FileManager.default.createDirectory(atPath: modules, withIntermediateDirectories: true)
+    let dockitPath = (debug as NSString).appendingPathComponent("dockit")
+    XCTAssertTrue(FileManager.default.createFile(atPath: dockitPath, contents: Data()))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dockitPath)
+    XCTAssertTrue(FileManager.default.createFile(atPath: (modules as NSString).appendingPathComponent("DocKit.swiftmodule"), contents: Data()))
+
+    let products = driver.discoverBuildProducts(scratchDirectory: directory)
+
+    XCTAssertTrue(
+      products?.dockitPath == (debug as NSString).appendingPathComponent("dockit")
+        && products?.modulesPath == modules
+    )
+  }
+
+  func testValidationBuildProductDiscoveryPrefersCurrentDebugLink() throws {
+    let driver = SystemsSpecAuditValidationDriver()
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    let tripleDebug = (directory as NSString).appendingPathComponent("fixture-toolchain-triple/debug")
+    let modules = (tripleDebug as NSString).appendingPathComponent("Modules")
+    try FileManager.default.createDirectory(atPath: modules, withIntermediateDirectories: true)
+    let dockitPath = (tripleDebug as NSString).appendingPathComponent("dockit")
+    XCTAssertTrue(FileManager.default.createFile(atPath: dockitPath, contents: Data()))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dockitPath)
+    XCTAssertTrue(FileManager.default.createFile(atPath: (modules as NSString).appendingPathComponent("DocKit.swiftmodule"), contents: Data()))
+    try FileManager.default.createSymbolicLink(
+      atPath: (directory as NSString).appendingPathComponent("debug"),
+      withDestinationPath: "fixture-toolchain-triple/debug"
+    )
+
+    let products = driver.discoverBuildProducts(scratchDirectory: directory)
+
+    XCTAssertEqual(
+      products?.dockitPath,
+      (directory as NSString).appendingPathComponent("debug/dockit")
+    )
+  }
+
+  func testValidationDockitInvocationRepeatsEveryPageInput() {
+    let driver = SystemsSpecAuditValidationDriver()
+
+    let arguments = driver.dockitArguments(
+      pageFiles: ["first.swift", "second.swift"],
+      outputDirectory: "output"
+    )
+
+    XCTAssertEqual(
+      arguments,
+      [
+        "build",
+        "--pages", "first.swift",
+        "--pages", "second.swift",
+        "--output", "output",
+        "--strict",
+      ]
+    )
+  }
+
   private func repositoryRoot() -> String? {
     var url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     let marker = "tessera-packages/tarwin/docs/spec-audit.md"
