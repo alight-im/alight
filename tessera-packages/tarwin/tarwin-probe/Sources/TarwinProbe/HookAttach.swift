@@ -1,10 +1,15 @@
 import TarwinObject
 
-/// §27.4 attachment to a registered hook point. The point supplies the hook
-/// identifier and family the signed manifest must match, so the caller cannot
-/// name one hook and publish into another. The image becomes visible to hits
-/// only after every attach check has passed and the attachment is bound to
-/// its Probe object.
+/// §27.4 attachment to a registered hook point, up to the point claim. The
+/// point supplies the hook identifier and family the signed manifest must
+/// match, so the caller cannot name one hook and claim another. A true result
+/// means the image, maps and Probe object survived every attach check and the
+/// point is owned by this attachment, but the image is deliberately not yet
+/// visible to hits. The system-call composition must complete the rest of its
+/// transaction (notably installing the Probe handle) and then call
+/// `armSignedProbeImage`; if that later transaction step fails it must detach
+/// before reporting failure. This split is what prevents a probe from
+/// executing for an attachment whose syscall did not succeed.
 public func attachSignedProbeImage(
   _ call: UInt64, _ attachment: inout ProbeAttachment,
   at point: borrowing ProbeHookPoint,
@@ -30,14 +35,23 @@ public func attachSignedProbeImage(
     verifyAndPin: verifyAndPin,
     publish: { token, image in token == identifier && point.claim(image: image) },
     unpin: unpin)
-  guard attached else { return false }
-  if point.arm(image: attachment.image, worstCaseCost: attachment.verifiedCost) { return true }
-  // The verified cost is not one a hook point can enforce. The image was
-  // claimed but never visible to a hit, so releasing it drains at once.
-  _ = attachment.detach(
-    { token, image in token == identifier && point.unpublishAndDrain(image: image) },
-    unpin, unpinMap)
-  return false
+  return attached
+}
+
+/// Complete one claimed attachment's transaction by arming its hook point.
+/// This is the first point at which hits can enter the image. The owning
+/// system-call composition invokes it exactly once, only after the rest of
+/// the attaching system call has succeeded and while no detach can be in
+/// flight. False leaves the never-visible claim in the attachment; the
+/// caller must fail the transaction and detach or destroy that claim rather
+/// than reporting success.
+@discardableResult
+public func armSignedProbeImage(
+  _ attachment: borrowing ProbeAttachment, at point: borrowing ProbeHookPoint
+) -> Bool {
+  let identifier = point.identifier
+  guard attachment.image != 0, attachment.hookToken == identifier else { return false }
+  return point.arm(image: attachment.image, worstCaseCost: attachment.verifiedCost)
 }
 
 /// Detach from the point the attachment was published into. False with the

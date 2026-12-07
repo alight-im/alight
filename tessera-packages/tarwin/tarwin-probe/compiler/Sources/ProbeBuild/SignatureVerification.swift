@@ -46,7 +46,7 @@ private func probeSignedBuildEvidenceIsExact(_ signed: ProbeSignedBuild) -> Bool
       artifactByte: { signed.artifact[Int($0)] },
       hook: manifest.hook, hookIdentifier: manifest.hookIdentifier,
       maps: maps, architecture: manifest.architecture, train: manifest.train,
-      hardening: manifest.hardening,
+      hardening: manifest.hardening, stackBytes: signed.stackBytes,
       codeBytes: UInt64(signed.text.count), codeByte: { signed.text[Int($0)] },
       entryOffset: signed.entryOffset)
   else { return false }

@@ -95,6 +95,11 @@ func hostAllocatePages(bytes: Int) -> UnsafeMutableRawPointer? {
 
 func hostReleasePages(_ memory: UnsafeMutableRawPointer, bytes: Int) { munmap(memory, bytes) }
 
+/// Makes a whole-page host range inaccessible. False when the host refused.
+func hostProtectNone(_ memory: UnsafeMutableRawPointer, bytes: Int) -> Bool {
+  mprotect(memory, bytes, PROT_NONE) == 0
+}
+
 /// Address space of `bytes` with no access and no memory behind it.
 func hostReservePages(bytes: Int) -> UnsafeMutableRawPointer? {
   #if canImport(Darwin)

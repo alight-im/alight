@@ -50,8 +50,9 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
   /// The mirror's canonical catalog does not publish this release prefix or
   /// does not bind the exact served metadata document.
   case catalogMismatch(String)
-  /// The canonical archive reproduced from the authenticated objects is not
-  /// the package the served metadata binds by size and SHA-256.
+  /// A canonical archive reproduction is not the package contract being
+  /// validated: either not the package the served metadata binds by size and
+  /// SHA-256, or not the retained archive presented for return-path validation.
   case packageMismatch(String)
   /// The mirror streams more bytes than the discovery-bound object contract
   /// can ever contain. Reconstruction refuses them instead of letting a
@@ -70,7 +71,7 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
     case .catalogMismatch(let detail):
       return "served catalog does not bind the fetched train metadata: \(detail)"
     case .packageMismatch(let detail):
-      return "reproduced archive is not the metadata's package: \(detail)"
+      return "package reproduction does not match the required package: \(detail)"
     case .objectOverlong(let object):
       return "mirror object \(object) exceeds its discovery-bound size"
     case .transport(let object, let failure):
@@ -127,6 +128,7 @@ private func validMirrorFetchPath(_ path: String) -> Bool {
 private struct MirrorFetchObject {
   var artifact: TrainArtifact
   var edition: TrainEdition
+  var slot: BootSlot
   var name: String
 }
 
@@ -134,9 +136,9 @@ private func mirrorFetchObjects(slot: BootSlot, deltaBases: [Digest256]) -> [Mir
   let letter = slot == .a ? "A" : "B"
   var objects: [MirrorFetchObject] = [
     MirrorFetchObject(
-      artifact: .bootSet, edition: .wholeImage, name: "BOOT-\(letter).TIR"),
+      artifact: .bootSet, edition: .wholeImage, slot: slot, name: "BOOT-\(letter).TIR"),
     MirrorFetchObject(
-      artifact: .bootSetSignature, edition: .wholeImage, name: "BOOT-\(letter).SIG"),
+      artifact: .bootSetSignature, edition: .wholeImage, slot: slot, name: "BOOT-\(letter).SIG"),
   ]
   func append(edition: TrainEdition, prefix: String) {
     let members: [(TrainArtifact, String)] = [
@@ -146,7 +148,8 @@ private func mirrorFetchObjects(slot: BootSlot, deltaBases: [Digest256]) -> [Mir
     ]
     for (artifact, file) in members {
       let name = prefix.isEmpty ? file : "\(prefix)/\(file)"
-      objects.append(MirrorFetchObject(artifact: artifact, edition: edition, name: name))
+      objects.append(
+        MirrorFetchObject(artifact: artifact, edition: edition, slot: slot, name: name))
     }
   }
   append(edition: .wholeImage, prefix: "")
@@ -403,38 +406,51 @@ func fetchTrainMirrorPackage(
     throw TrainMirrorFetchError.invalidArguments("staging is not writable")
   }
 
-  var objectCount = 0
-  var byteCount: UInt64 = 0
-  guard let memory = MirrorSourceMemory(host: host, prefix: objectPrefix) else {
-    throw TrainMirrorFetchError.invalidArguments("empty host")
-  }
-  let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 20, alignment: 16)
-  defer { buffer.deallocate() }
-  // The source borrows the memory's host, prefix and scratch as raw pointers
-  // for as long as it is used; the memory object must outlive the last
-  // fetch, not merely its last mention.
-  try withExtendedLifetime(memory) {
-    for slot in [BootSlot.a, BootSlot.b] {
-      guard
-        var source = HttpTrainSource(
-          connection: TrainMirrorConnection(host: host, port: port),
-          host: UnsafeRawBufferPointer(memory.host),
-          prefix: UnsafeRawBufferPointer(
-            start: memory.prefix.baseAddress, count: memory.prefixCount),
-          slot: slot, scratch: memory.scratch)
-      else {
-        throw TrainMirrorFetchError.invalidArguments(
-          "host or prefix cannot appear in a request")
-      }
-      for object in mirrorFetchObjects(slot: slot, deltaBases: deltaBases) {
-        byteCount += try fetchMirrorObject(
-          object, source: &source, staging: staging, buffer: buffer,
-          maximumBytes: try mirrorFetchMaximumBytes(object, metadata: metadata))
-        objectCount += 1
-      }
-      source.underlying.close()
+  // Edition directories are part of the empty staging tree before workers
+  // start, so concurrent object writers only ever create disjoint files.
+  for base in deltaBases {
+    do {
+      try FileManager.default.createDirectory(
+        at: staging.appendingPathComponent(editionDirectoryName(base)),
+        withIntermediateDirectories: true)
+    } catch {
+      throw TrainMirrorFetchError.invalidArguments("staging is not writable")
     }
   }
+
+  var fetchObjects: [MirrorFetchObject] = []
+  for slot in [BootSlot.a, BootSlot.b] {
+    fetchObjects.append(contentsOf: mirrorFetchObjects(slot: slot, deltaBases: deltaBases))
+  }
+  // Objects are independent byte streams and destination files. Bounded
+  // workers claim that canonical sequence dynamically, overlapping transfers
+  // while preserving object order for reports and first failures. A stored
+  // failure closes the queue to later unstarted objects, while in-flight
+  // transfers finish; each worker keeps the device's range-transport
+  // connection open across the same-slot objects it claims.
+  let objectSizes = try parallelSourceMapWithContext(
+    count: fetchObjects.count,
+    makeContext: {
+      guard let worker = TrainMirrorObjectWorker(host: host, port: port)
+      else {
+        throw TrainMirrorFetchError.invalidArguments("empty host")
+      }
+      return worker
+    }
+  ) { worker, index in
+    let object = fetchObjects[index]
+    return try worker.withSource(
+      for: object.slot, prefix: objectPrefix,
+      invalidArguments: TrainMirrorFetchError.invalidArguments(
+        "host or prefix cannot appear in a request")
+    ) { source in
+      try fetchMirrorObject(
+        object, source: &source, staging: staging, buffer: worker.buffer,
+        maximumBytes: try mirrorFetchMaximumBytes(object, metadata: metadata))
+    }
+  }
+  let objectCount = objectSizes.count
+  let byteCount = objectSizes.reduce(UInt64(0), +)
 
   // Installation trust: the assembled publication authenticates exactly as a
   // served publication directory authenticates, against the caller's
@@ -556,8 +572,15 @@ func fetchTrainMirrorPackage(
 /// output byte is written, the canonical archive is reproduced from those
 /// authenticated bytes, and the reproduction must be exactly the package
 /// the served metadata binds by size and SHA-256 - a mirror whose objects
-/// and metadata do not describe one train never produces output. The output
-/// must not already exist and is published atomically by the pack contract.
+/// and metadata do not describe one train never produces output. Independent
+/// object transfers run in parallel bounded to the host's processor count,
+/// with the canonical object sequence claimed dynamically, per-worker
+/// connection reuse across the same-slot objects a worker claims and no
+/// shared destination state; canonical transfer order, byte totals and first
+/// failure identity are unchanged. A stored failure closes the shared claim
+/// gate to later unstarted objects while transfers already in flight finish.
+/// The output must not already exist and is published atomically by the pack
+/// contract.
 @discardableResult
 public func fetchTrainMirrorPackage(
   host: String, port: UInt16, root: String = "/", releasePrefix: String,
@@ -570,4 +593,91 @@ public func fetchTrainMirrorPackage(
   ) { staging in
     try validateTrainExtraction(extraction: staging, options: options)
   }
+}
+
+/// Validate an existing train package archive against the canonical archive
+/// one served mirror currently reconstructs, under explicit installation
+/// trust.
+///
+/// This is the return-path half of `fetchTrainMirrorPackage`. The validator
+/// performs the same catalog, metadata, bounded object transfer and
+/// installation-trust reconstruction into private temporary storage, then
+/// compares the reproduced TPK1 archive with `package` byte for byte in
+/// bounded chunks. It never writes beside or replaces the presented package.
+/// The mirror still supplies no trust: the fetched objects authenticate as a
+/// publication exactly as `validateTrainPublication` requires, the reproduced
+/// archive must be the size and SHA-256 the catalog-bound served metadata
+/// publishes, and the local archive must be exactly those bytes. A valid but
+/// different local train, a substituted mirror object, changed discovery
+/// metadata or a missing, linked, truncated or mutated local archive fails
+/// closed as `packageMismatch` or as the more precise discovery, transport or
+/// authentication failure encountered first.
+///
+/// The returned report is the reconstruction report and carries the package
+/// size and digest the comparison proved. Validation intentionally performs
+/// the mirror transfer again rather than trusting a filename or a previous
+/// fetch: `mirrorfetchcheck` is the operation release automation uses when it
+/// must know that a retained artifact and the mirror's current publication
+/// still reconstruct one canonical package.
+@discardableResult
+public func validateTrainMirrorPackageFetch(
+  host: String, port: UInt16, root: String = "/", releasePrefix: String,
+  package: String, options: TrainPublicationValidationOptions
+) throws -> TrainMirrorFetchReport {
+  try validatedOptions(options)
+  return try validateTrainMirrorPackageFetch(
+    host: host, port: port, root: root, releasePrefix: releasePrefix,
+    package: package
+  ) { staging in
+    try validateTrainExtraction(extraction: staging, options: options)
+  }
+}
+
+/// Validate an existing package against a mirror reconstruction with an
+/// already composed train authority. Internal: tests drive fixture
+/// authorities through it.
+@discardableResult
+func validateTrainMirrorPackageFetch(
+  host: String, port: UInt16, root: String = "/", releasePrefix: String,
+  package: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+) throws -> TrainMirrorFetchReport {
+  try validateTrainMirrorPackageFetch(
+    host: host, port: port, root: root, releasePrefix: releasePrefix,
+    package: package
+  ) { staging in
+    try validateTrainPublication(
+      directory: staging, authority: authority, securityFloor: securityFloor)
+  }
+}
+
+/// Shared implementation of mirror-fetch validation. The reproduction is
+/// written only to private temporary storage because the package being
+/// validated may be the operator's only retained artifact; even a mirror or
+/// local comparison failure must never mutate it.
+private func validateTrainMirrorPackageFetch(
+  host: String, port: UInt16, root: String, releasePrefix: String,
+  package: String, validate: (URL) throws -> TrainPublicationReport
+) throws -> TrainMirrorFetchReport {
+  let packageURL = URL(fileURLWithPath: package)
+  guard let values = try? packageURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+    values.isRegularFile == true, values.isSymbolicLink != true
+  else {
+    throw TrainMirrorFetchError.packageMismatch("presented archive is not a regular file")
+  }
+  let reproduction = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString).path
+  defer { try? FileManager.default.removeItem(atPath: reproduction) }
+  let report = try fetchTrainMirrorPackage(
+    host: host, port: port, root: root, releasePrefix: releasePrefix,
+    output: reproduction, validate: validate)
+  guard
+    let compared = exactPackagingFileBytesAndDigest(
+      packageURL, URL(fileURLWithPath: reproduction)),
+    compared.bytes == report.packageBytes,
+    compared.digest == report.packageDigest
+  else {
+    throw TrainMirrorFetchError.packageMismatch(
+      "presented archive does not reproduce the served package")
+  }
+  return report
 }

@@ -136,6 +136,11 @@ public final class HostedFramebuffer: HostedDeviceRegisters, @unchecked Sendable
   public let mode: HostedFramebufferMode
   /// Where the aperture is in physical memory.
   public let physicalBase: UInt64
+  /// Base of the host allocation, including the trailing guard page.
+  private let allocation: UnsafeMutableRawPointer
+  /// Base of the exact aperture. It ends at the allocation's page boundary,
+  /// with one inaccessible page immediately after it, so a direct kernel
+  /// mapping cannot write beyond the aperture without faulting.
   private let memory: UnsafeMutableRawPointer
   private let mappedBytes: Int
   private let byteCount: Int
@@ -152,15 +157,20 @@ public final class HostedFramebuffer: HostedDeviceRegisters, @unchecked Sendable
     let page = hostPageBytes()
     let bytes = Int(mode.byteCount)
     let rounded = (bytes + page - 1) / page * page
-    guard let memory = hostAllocatePages(bytes: rounded) else { return nil }
+    guard let allocation = hostAllocatePages(bytes: rounded + page) else { return nil }
+    guard hostProtectNone(allocation + rounded, bytes: page) else {
+      hostReleasePages(allocation, bytes: rounded + page)
+      return nil
+    }
     self.mode = mode
     self.physicalBase = physicalBase
-    self.memory = memory
-    mappedBytes = rounded
+    self.allocation = allocation
+    memory = allocation + (rounded - bytes)
+    mappedBytes = rounded + page
     byteCount = bytes
   }
 
-  deinit { hostReleasePages(memory, bytes: mappedBytes) }
+  deinit { hostReleasePages(allocation, bytes: mappedBytes) }
 
   /// Bytes of the aperture, which is what a mapping of it covers.
   public var apertureBytes: UInt64 { UInt64(byteCount) }
@@ -198,6 +208,13 @@ public final class HostedFramebuffer: HostedDeviceRegisters, @unchecked Sendable
   public func offset(x: UInt32, y: UInt32) -> UInt64? {
     guard x < mode.width, y < mode.height else { return nil }
     return (UInt64(y) * UInt64(mode.stride) + UInt64(x)) * 4
+  }
+
+  /// The aperture as host memory. This is only for the machine's kernel
+  /// framebuffer mapping object, which keeps both this framebuffer and the
+  /// accounting mapping alive for exactly as long as the pointer can be used.
+  func directMemory() -> UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(start: memory, count: byteCount)
   }
 
   // MARK: The platform
@@ -273,6 +290,60 @@ public final class HostedFramebuffer: HostedDeviceRegisters, @unchecked Sendable
   }
 }
 
+/// The kernel's direct pixel mapping of the firmware framebuffer.
+///
+/// `HostedDeviceMapping` is the machine's explicit MMIO access surface and
+/// models write-combining batching. A kernel, however, executes ordinary
+/// memory stores through its mapping rather than issuing one machine-call
+/// per pixel. This object is the hosted form of that direct mapping: it
+/// retains the framebuffer, consumes one ordinary device-mapping slot for
+/// capacity and teardown accounting, and exposes the exact aperture bytes to
+/// a kernel-mode graphics writer. Immediate visibility is a valid
+/// write-combining execution because hardware may drain its combining
+/// buffers at any time. The aperture ends at an inaccessible host page, so
+/// a store beyond the description faults instead of becoming silent memory
+/// corruption.
+public final class HostedFramebufferPixelMapping: @unchecked Sendable {
+  /// The machine whose device-mapping slot this object holds.
+  private let machine: HostedMachine
+  /// The machine's mapping-accounting handle. Its MMIO surface is private
+  /// to the machine; direct stores are the kernel-facing half.
+  private let mapping: HostedDeviceMapping
+  /// The framebuffer whose memory backs the mapping.
+  private let framebuffer: HostedFramebuffer
+  /// The physical base named by the boot information block.
+  public let physicalBase: UInt64
+  /// The firmware mode of the aperture.
+  public let mode: HostedFramebufferMode
+  /// Exactly the aperture's bytes, row padding included.
+  public let bytes: UnsafeMutableRawBufferPointer
+
+  fileprivate init?(machine: HostedMachine) {
+    guard let framebuffer = machine.resetDomain.framebuffer, framebuffer.isDisplayed,
+      let mapping = machine.mapFramebuffer()
+    else { return nil }
+    self.machine = machine
+    self.mapping = mapping
+    self.framebuffer = framebuffer
+    physicalBase = framebuffer.physicalBase
+    mode = framebuffer.mode
+    bytes = framebuffer.directMemory()
+  }
+
+  deinit {
+    _ = machine.unmapDeviceMemory(mapping)
+  }
+
+  /// The memory-ordering barrier a kernel would execute before handing the
+  /// display over or relying on another observer seeing the pixels. Direct
+  /// stores are already aperture memory in the hosted execution; invoking
+  /// the machine barrier keeps this the same ordered operation at the port
+  /// boundary and drains any MMIO write-combining state the caller also used.
+  public func orderingBarrier() {
+    machine.mmioOrder()
+  }
+}
+
 extension HostedResetDomain {
   /// Gives the platform a display the firmware has set a mode on. Nil
   /// when it already has one or the aperture is not one a platform can
@@ -311,5 +382,12 @@ extension HostedMachine {
     guard let framebuffer = resetDomain.framebuffer, framebuffer.isDisplayed else { return nil }
     return mapDeviceMemory(
       framebuffer, byteCount: framebuffer.apertureBytes, attribute: .writeCombining)
+  }
+
+  /// Maps the firmware framebuffer for direct kernel pixel stores. Nil under
+  /// the same display and mapping-capacity conditions as `mapFramebuffer`.
+  /// Destroying the result unmaps the aperture's device-memory slot.
+  public func mapFramebufferAperture() -> HostedFramebufferPixelMapping? {
+    HostedFramebufferPixelMapping(machine: self)
   }
 }

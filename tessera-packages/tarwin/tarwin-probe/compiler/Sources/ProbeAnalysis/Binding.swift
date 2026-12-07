@@ -4,9 +4,10 @@ import TarwinSecurity
 /// Cryptographic commitment carried in a bound verification artifact. The
 /// digest is SHA-256 over one canonical compile-input preimage: the unbound
 /// TPVF evidence bytes, the exact hook/target/train/hardening/map facts, the
-/// native code byte length and entry offset, and every native code byte. It
-/// binds the compiler's structured control-flow evidence to the exact machine
-/// bytes the compile service is about to wrap and sign. The digest is evidence
+/// verified worst-case stack depth, the native code byte length and entry
+/// offset, and every native code byte. It binds the compiler's structured
+/// control-flow evidence to the exact machine bytes the compile service is
+/// about to wrap and sign. The digest is evidence
 /// consistency inside the compile service, not a substitute for re-verifying
 /// the terms or for authenticating the final probe image.
 public struct ProbeCompileBinding: Equatable, Sendable {
@@ -78,14 +79,14 @@ public func probeCompileBindingDigest(
   artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
   hook: ProbeHook, hookIdentifier: UInt64,
   maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
-  hardening: UInt64,
+  hardening: UInt64, stackBytes: UInt64,
   codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64
 ) -> ProbeCompileBinding? {
   guard artifactLength <= UInt64(Int.max), codeBytes <= UInt64(Int.max), maps.count <= 64
   else { return nil }
 
   var state = SHA256()
-  bindingUpdate(&state, Array("Tarwin probe compile binding v1\0".utf8))
+  bindingUpdate(&state, Array("Tarwin probe compile binding v2\0".utf8))
 
   bindingUpdateInteger(&state, artifactLength, bytes: 8)
   var copied: UInt64 = 0
@@ -113,6 +114,7 @@ public func probeCompileBindingDigest(
   bindingUpdateByte(&state, train.week)
   bindingUpdateZeroes(&state, 5)
   bindingUpdateInteger(&state, hardening, bytes: 8)
+  bindingUpdateInteger(&state, stackBytes, bytes: 8)
   bindingUpdateInteger(&state, UInt64(maps.count), bytes: 8)
   for shape in maps {
     bindingUpdateByte(&state, shape.kind.rawValue)

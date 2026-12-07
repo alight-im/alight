@@ -262,20 +262,22 @@ func fetchSelectedTrainMirrorPackage(
 /// installation trust. Discovery is consumed exactly as a device consumes it:
 /// `catalog.trc` selects the release, the catalog-bound TRM1 names the
 /// editions, and the object's own signed manifests authenticate the train.
-/// The catalog and metadata are fetched once; only the large object payloads
-/// are fetched after selection. The output must not already exist and no
-/// output appears unless the reconstructed archive is exactly the package the
-/// selected metadata binds.
+/// The selection security floor is the installation policy's floor, so
+/// discovery and installation cannot silently apply different anti-rollback
+/// policy. The catalog and metadata are fetched once; only the large object
+/// payloads are fetched after selection. The output must not already exist
+/// and no output appears unless the reconstructed archive is exactly the
+/// package the selected metadata binds.
 @discardableResult
 public func fetchSelectedTrainMirrorPackage(
   host: String, port: UInt16, root: String = "/",
-  kernelArchitecture: KernelImageArchitecture, securityFloor: UInt64 = 0,
+  kernelArchitecture: KernelImageArchitecture,
   output: String, options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorSelectedFetchReport {
   try validatedOptions(options)
   let selection = try resolveTrainMirrorRelease(
     host: host, port: port, root: root,
-    kernelArchitecture: kernelArchitecture, securityFloor: securityFloor)
+    kernelArchitecture: kernelArchitecture, securityFloor: options.securityFloor)
   let package = try fetchTrainMirrorPackage(
     host: host, port: port, root: root,
     releasePrefix: selection.entry.releasePrefix, output: output,
@@ -284,4 +286,48 @@ public func fetchSelectedTrainMirrorPackage(
     try validateTrainExtraction(extraction: staging, options: options)
   }
   return TrainMirrorSelectedFetchReport(selection: selection, package: package)
+}
+
+/// Validate a retained package against the canonical reconstruction of the
+/// release catalog selection currently produces. Internal: tests drive
+/// fixture authorities through this form. The selected release is resolved
+/// first; the returned report keeps that discovery proof beside the package
+/// reconstruction proof so validation evidence can bind both rather than only
+/// the explicitly resolved prefix.
+@discardableResult
+func validateSelectedTrainMirrorPackageFetch(
+  host: String, port: UInt16, root: String = "/",
+  kernelArchitecture: KernelImageArchitecture, securityFloor: UInt64 = 0,
+  package: String, authority: TrainPackageAuthority
+) throws -> TrainMirrorSelectedFetchReport {
+  let selection = try resolveTrainMirrorRelease(
+    host: host, port: port, root: root,
+    kernelArchitecture: kernelArchitecture, securityFloor: securityFloor)
+  let packageReport = try validateTrainMirrorPackageFetch(
+    host: host, port: port, root: root,
+    releasePrefix: selection.entry.releasePrefix, package: package,
+    authority: authority, securityFloor: securityFloor)
+  return TrainMirrorSelectedFetchReport(selection: selection, package: packageReport)
+}
+
+/// Validate a retained package against the canonical reconstruction of the
+/// release catalog selection currently produces under explicit installation
+/// trust. The selection security floor is the installation policy's floor;
+/// keeping one source prevents discovery and installation from silently using
+/// different anti-rollback policy. The retained archive is never mutated.
+@discardableResult
+public func validateSelectedTrainMirrorPackageFetch(
+  host: String, port: UInt16, root: String = "/",
+  kernelArchitecture: KernelImageArchitecture, package: String,
+  options: TrainPublicationValidationOptions
+) throws -> TrainMirrorSelectedFetchReport {
+  try validatedOptions(options)
+  let selection = try resolveTrainMirrorRelease(
+    host: host, port: port, root: root,
+    kernelArchitecture: kernelArchitecture, securityFloor: options.securityFloor)
+  let packageReport = try validateTrainMirrorPackageFetch(
+    host: host, port: port, root: root,
+    releasePrefix: selection.entry.releasePrefix, package: package,
+    options: options)
+  return TrainMirrorSelectedFetchReport(selection: selection, package: packageReport)
 }

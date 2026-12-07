@@ -52,11 +52,16 @@ import Testing
   #expect(dispatcher == outside)
   defer { outside.deinitialize(count: 1) }
 
-  #expect(dispatcher.pointee.cpus == 2)
-  #expect(dispatcher.pointee.currentFrame(cpu: 0) == nil)
-  #expect(dispatcher.pointee.currentFrame(cpu: 1) == nil)
-  #expect(dispatcher.pointee.currentFrame(cpu: 2) == nil)
-  #expect(dispatcher.pointee.trapResume(programCounter: 0x1000, cpu: 0) == nil)
+  let installedCPUs = dispatcher.pointee.cpus
+  let frame0 = dispatcher.pointee.currentFrame(cpu: 0)
+  let frame1 = dispatcher.pointee.currentFrame(cpu: 1)
+  let frame2 = dispatcher.pointee.currentFrame(cpu: 2)
+  let initialResume = dispatcher.pointee.trapResume(programCounter: 0x1000, cpu: 0)
+  #expect(installedCPUs == 2)
+  #expect(frame0 == nil)
+  #expect(frame1 == nil)
+  #expect(frame2 == nil)
+  #expect(initialResume == nil)
 
   // A wrong-family context is refused before control reaches the machine
   // entry. This exercises the installed dispatcher's entry boundary without
@@ -74,6 +79,8 @@ import Testing
   let image = ProbeDispatcher.image(UnsafePointer(loadedStorage))
   let context = ProbeContext.audit(
     .handleCreation, process: 1, object: 2, right: 4, result: 0)
-  #expect(dispatcher.pointee.enter(image: image, cpu: 0, context: context) == ProbeNativeVerdict.failed)
-  #expect(dispatcher.pointee.currentFrame(cpu: 0) == nil)
+  let wrongFamilyVerdict = dispatcher.pointee.enter(image: image, cpu: 0, context: context)
+  let frameAfterWrongFamily = dispatcher.pointee.currentFrame(cpu: 0)
+  #expect(wrongFamilyVerdict == ProbeNativeVerdict.failed)
+  #expect(frameAfterWrongFamily == nil)
 }

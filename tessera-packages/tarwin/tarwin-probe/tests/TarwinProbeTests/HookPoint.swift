@@ -238,6 +238,22 @@ private let packetContext = ProbeContext.packet(
   #expect(!deliver(point, returned: word(.none)))
 }
 
+@Test func hitResultFilterConversionsAreCanonicalAndFailClosed() {
+  #expect(probePacketDecision(forHit: .inactive) == .pass)
+  #expect(probePacketDecision(forHit: .completed(.pass)) == .pass)
+  #expect(probePacketDecision(forHit: .completed(.drop)) == .drop)
+  #expect(probePacketDecision(forHit: .completed(.redirect(9))) == .redirect(9))
+  #expect(probePacketDecision(forHit: .completed(.mark(4))) == .mark(4))
+  for failed: ProbeHitResult in [
+    .wrongHook, .invalidVerdict, .budgetExceeded, .completed(.none),
+  ] {
+    #expect(probePacketDecision(forHit: failed) == .drop)
+    #expect(!probeEndpointDelivery(forHit: failed))
+  }
+  #expect(probeEndpointDelivery(forHit: .inactive))
+  #expect(probeEndpointDelivery(forHit: .completed(.pass)))
+}
+
 @Test func hookPointHoldsOneImageUntilItsInFlightHitsHaveDrained() {
   let point = Site(2, .audit)
   #expect(!point.claim(image: 0))
@@ -445,13 +461,27 @@ private func withDirectory<R>(capacity: UInt64, _ body: (inout ProbeHookDirector
 
     var attachment = ProbeAttachment()
     let attached = attach(&attachment, named, first)
-    #expect(attached && runs(named) && !runs(otherTracepoint))
-
+    // The attach transaction is intentionally two-stage: claiming the point
+    // proves exclusive ownership but cannot make the image visible before
+    // the system call's final handle installation succeeds.
+    #expect(attached && !runs(named) && !runs(otherTracepoint))
+    // Rolling the claim back before commit cannot wait for hits: none can
+    // have entered while the point remained unarmed.
+    let abandoned = detachProbe(
+      &attachment, from: directory.point(named)!.pointee,
+      unpin: { unpinned.append($0) }, unpinMap: { _ in })
+    #expect(abandoned && attachment.image == 0 && unpinned == [55] && !runs(named))
+    attachment = ProbeAttachment()
+    let reclaimed = attach(&attachment, named, first)
+    #expect(reclaimed && !runs(named))
+    let armed = armSignedProbeImage(
+      attachment, at: directory.point(named)!.pointee)
+    #expect(armed && runs(named) && !runs(otherTracepoint))
     // The point is taken: a second attachment is refused and its pin undone.
     var rival = ProbeAttachment()
     let rivalAttached = attach(&rival, named, second)
     let rivalImage = rival.image
-    #expect(!rivalAttached && rivalImage == 0 && unpinned == [55])
+    #expect(!rivalAttached && rivalImage == 0 && unpinned == [55, 55])
 
     // Detaching from another point changes nothing.
     let point = directory.point(named)!
@@ -462,9 +492,11 @@ private func withDirectory<R>(capacity: UInt64, _ body: (inout ProbeHookDirector
     let detached = detachProbe(
       &attachment, from: point.pointee, unpin: { unpinned.append($0) }, unpinMap: { _ in })
     let detachedImage = attachment.image
-    #expect(detached && detachedImage == 0 && unpinned == [55, 55] && !runs(named))
+    #expect(detached && detachedImage == 0 && unpinned == [55, 55, 55] && !runs(named))
     let reattached = attach(&rival, named, second)
-    #expect(reattached && runs(named))
+    #expect(reattached && !runs(named))
+    let rearmed = armSignedProbeImage(rival, at: point.pointee)
+    #expect(rearmed && runs(named))
     let closed = detachProbeForLastHandleClose(
       &rival, from: point.pointee,
       HandleCloseOutcome(

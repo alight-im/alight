@@ -4,8 +4,9 @@ import Synchronization
 // A hook point is one place in the kernel where a probe can run (one
 // tracepoint, one exported function's entry, the scheduler's event site, one
 // interface's ingress filter, ...). Kernel packages keep a pointer to their
-// point and call it on the hot path; the attach path publishes a verified
-// image into it and detach unpublishes and drains it.
+// point and call it on the hot path; the attach transaction first claims a
+// point for its verified image, arms that claim into hit-facing publication
+// only after the transaction succeeds, and detach unpublishes and drains it.
 
 /// The native probe entry returns one machine word: the verdict kind in bits
 /// 0-7 and its operand (endpoint identifier or mark) in bits 8-63. `none`,
@@ -59,6 +60,35 @@ public enum ProbePacketDecision: Equatable, Sendable {
   case mark(UInt64)
 }
 
+/// The packet-filter effect of one hook-hit result. Every metered and
+/// unmetered integration path must share this exact conversion: no armed
+/// probe is a pass, an acceptable verdict is its named effect, and every
+/// wrong-family, malformed, over-cost or composition-refused hit is a drop.
+/// Keeping the conversion here prevents network and kernel-integration
+/// adapters from developing subtly different fail-open behavior.
+@inlinable @inline(__always)
+public func probePacketDecision(forHit hit: ProbeHitResult) -> ProbePacketDecision {
+  switch hit {
+  case .inactive: return .pass
+  case .completed(.pass): return .pass
+  case .completed(.redirect(let endpoint)): return .redirect(endpoint)
+  case .completed(.mark(let mark)): return .mark(mark)
+  default: return .drop
+  }
+}
+
+/// Whether an endpoint-filter hit delivers its packet. The armed/unarmed
+/// rule is the exact companion of `probePacketDecision(forHit:)`: no armed
+/// probe or an accepted pass delivers, while every other verdict and every
+/// failed hit refuses delivery.
+@inlinable @inline(__always)
+public func probeEndpointDelivery(forHit hit: ProbeHitResult) -> Bool {
+  switch hit {
+  case .inactive, .completed(.pass): return true
+  default: return false
+  }
+}
+
 public struct ProbeHookPoint: ~Copyable, Sendable {
   public static let shardCount: UInt64 = 8
 
@@ -66,7 +96,9 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
   public let identifier: UInt64
   public let hook: ProbeHook
 
-  /// Image owning the point from publication until drainage completes.
+  /// Image owning the point from the attach transaction's claim until
+  /// drainage completes. Ownership alone does not make the image visible;
+  /// `published` is the hit-facing publication.
   let owner = Atomic<UInt64>(0)
   /// The image hits may enter; zero when no probe is armed.
   @usableFromInline let published = Atomic<UInt64>(0)
@@ -87,7 +119,8 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
   @inlinable @inline(__always)
   public var armed: Bool { published.load(ordering: .relaxed) != 0 }
 
-  /// True from publication until the last in-flight hit has drained.
+  /// True from the transaction's exclusive claim until drainage completes,
+  /// including the interval before arming when no hit can enter.
   public var owned: Bool { owner.load(ordering: .sequentiallyConsistent) != 0 }
 
   /// Failing hits since boot; the attaching service reads it to notice a
@@ -207,16 +240,10 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
     enter: (UInt64, borrowing ProbeContext) -> UInt64,
     redirectEndpointValid: (UInt64) -> Bool
   ) -> ProbePacketDecision {
-    switch hit(
-      cpu: cpu, context: context, meter: meter, enter: enter,
-      redirectEndpointValid: redirectEndpointValid)
-    {
-    case .inactive: return .pass
-    case .completed(.pass): return .pass
-    case .completed(.redirect(let endpoint)): return .redirect(endpoint)
-    case .completed(.mark(let mark)): return .mark(mark)
-    default: return .drop
-    }
+    return probePacketDecision(
+      forHit: hit(
+        cpu: cpu, context: context, meter: meter, enter: enter,
+        redirectEndpointValid: redirectEndpointValid))
   }
 
   /// A hit at an endpoint-filter site: true delivers the packet. No armed
@@ -228,10 +255,8 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
     meter: () -> UInt64,
     enter: (UInt64, borrowing ProbeContext) -> UInt64
   ) -> Bool {
-    switch hit(cpu: cpu, context: context, meter: meter, enter: enter) {
-    case .inactive, .completed(.pass): return true
-    default: return false
-    }
+    return probeEndpointDelivery(
+      forHit: hit(cpu: cpu, context: context, meter: meter, enter: enter))
   }
 }
 

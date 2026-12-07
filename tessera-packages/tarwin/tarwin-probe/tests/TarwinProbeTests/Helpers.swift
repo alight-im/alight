@@ -128,10 +128,19 @@ final class TestExtents {
     seen.insert(UInt64(slot))
   }
   #expect(seen.count == ProbeHelper.allCases.count)
-  // Nothing else in the page is an address a probe could jump through.
-  var nonzero = 0
-  for byte in page where byte != 0 { nonzero += 1 }
-  #expect(nonzero <= ProbeHelper.allCases.count * 2)
+  #expect(page.loadUnaligned(
+    fromByteOffset: Int(ProbeHelperVector.guardSlot * ProbeHelperVector.slotBytes), as: UInt64.self
+  ).littleEndian == 0x1122_3344_5566_7700)
+  #expect(page.loadUnaligned(
+    fromByteOffset: Int(ProbeHelperVector.failureSlot * ProbeHelperVector.slotBytes), as: UInt64.self
+  ).littleEndian == 0x9000)
+  // Nothing after the helper, guard and failure slots is a value a probe
+  // could load or jump through.
+  var slot = ProbeHelperVector.failureSlot + 1
+  while slot * ProbeHelperVector.slotBytes < ProbeHelperVector.pageBytes {
+    #expect(page.loadUnaligned(fromByteOffset: Int(slot * ProbeHelperVector.slotBytes), as: UInt64.self) == 0)
+    slot += 1
+  }
 
   // A missing entry, or storage that is not the page, fills nothing.
   #expect(!ProbeHelperVector.fill(page, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000) { $0 == .ringEmit ? 0 : 0x1000 })

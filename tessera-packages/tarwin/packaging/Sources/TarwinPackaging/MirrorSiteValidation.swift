@@ -126,14 +126,14 @@ private func removeAuthenticatedMirrorSiteSources(_ sources: [AuthenticatedMirro
 /// themselves; every error path removes it immediately.
 private func authenticateMirrorSiteSource(
   _ source: TrainMirrorReleaseSource,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> AuthenticatedMirrorSiteSource {
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   do {
     let contents = try extractTrainPackage(
       path: source.packagePath, directory: extraction.path, durable: false)
-    let train = try validate(extraction)
+    let train = try validate(extraction, source)
     try checkArchiveHeader(contents: contents, report: train)
     let metadata = try deriveTrainReleaseMetadata(contents: contents) { entry in
       var url = extraction
@@ -223,16 +223,21 @@ private func validateAuthenticatedMirrorSite(
     metadataBytes += UInt64(servedMetadata.count)
   }
 
+  // The canonical object sequence is release-prefix order and, inside each
+  // release, the single-train object order. Flattening it into one bounded
+  // transfer keeps every processor busy across release tails without changing
+  // the byte comparisons or the first failure a sequential site pass reports.
+  let objectInputs = authenticated.map { source in
+    let inside = String(source.releasePrefix.dropFirst())
+    return ExtractedMirrorValidationInput(
+      extraction: source.extraction, report: source.train,
+      prefix: root + inside + "objects/", treeDigest: source.contents.extractedTreeDigest)
+  }
+  let objectReports = try validateExtractedMirrors(objectInputs, host: host, port: port)
   var reports: [TrainMirrorSiteReleaseReport] = []
   var objects = 0
   var objectBytes: UInt64 = 0
-  for source in authenticated {
-    let inside = String(source.releasePrefix.dropFirst())
-    let objectPrefix = root + inside + "objects/"
-    let objectReport = try validateExtractedMirror(
-      extraction: source.extraction, report: source.train,
-      host: host, port: port, prefix: objectPrefix,
-      treeDigest: source.contents.extractedTreeDigest)
+  for (source, objectReport) in zip(authenticated, objectReports) {
     objects += objectReport.objects
     objectBytes += objectReport.bytes
     reports.append(
@@ -267,7 +272,7 @@ private func validateAuthenticatedMirrorSite(
 /// every path.
 private func validateTrainMirrorSiteWithValidation(
   sources: [TrainMirrorReleaseSource], host: String, port: UInt16, root: String,
-  validate: @escaping (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> TrainMirrorSiteReport {
   try validateMirrorSiteArguments(root: root, sources: sources)
   let ordered = sources.sorted(by: mirrorSitePrefixOrdered)
@@ -303,7 +308,7 @@ func validateTrainMirrorSite(
 ) throws -> TrainMirrorSiteReport {
   try validateTrainMirrorSiteWithValidation(
     sources: sources, host: host, port: port, root: root
-  ) { extraction in
+  ) { extraction, _ in
     try validateTrainPublication(
       directory: extraction, authority: authority, securityFloor: securityFloor)
   }
@@ -318,7 +323,12 @@ func validateTrainMirrorSite(
 /// canonical catalog derived from those authenticated packages, so foreign,
 /// missing, reordered or substitution entries fail closed; the object bytes
 /// are then fetched and compared through the same device transport as
-/// `validateTrainMirror`.
+/// `validateTrainMirror`. Objects of every release form one flattened
+/// canonical sequence claimed dynamically by one bounded worker pool, so one
+/// large object or release tail cannot strand the other workers. Byte
+/// comparisons, report ordering and first failure identity remain those of
+/// the sequential pass; after a stored failure no later unstarted object is
+/// claimed because it cannot supersede that failure.
 ///
 /// `root` and every release prefix are URL paths starting and ending with `/`.
 /// Input source order does not affect validation or the report ordering.
@@ -330,7 +340,9 @@ public func validateTrainMirrorSite(
   try validatedOptions(options)
   return try validateTrainMirrorSiteWithValidation(
     sources: sources, host: host, port: port, root: root
-  ) { extraction in
-    try validateTrainExtraction(extraction: extraction, options: options)
+  ) { extraction, source in
+    var sourceOptions = options
+    if let revocations = source.revocations { sourceOptions.revocations = revocations }
+    return try validateTrainExtraction(extraction: extraction, options: sourceOptions)
   }
 }

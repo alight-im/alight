@@ -118,6 +118,20 @@ public struct ProbeTrapResume: Equatable, Sendable {
   public let programCounter: UInt64
   public let argument: UInt64
 
+  /// One structurally valid recovery pair transported between the probe
+  /// dispatcher and an architecture trap-frame adapter. This initializer is
+  /// deliberately only structural evidence: nonzero program counter and
+  /// nonzero eight-byte-aligned saved-state argument. The dispatcher remains
+  /// the authority that the program counter is the probe trampoline's
+  /// landing pad and the argument the current hit's saved entry state;
+  /// architecture frame mutation remains the authority for canonical kernel
+  /// text and privilege rules.
+  public init?(programCounter: UInt64, argument: UInt64) {
+    guard programCounter != 0, argument != 0, argument & 7 == 0 else { return nil }
+    self.programCounter = programCounter
+    self.argument = argument
+  }
+
   /// Resume at the trampoline's landing routine with a hit's saved state.
   init(state: UnsafeMutableRawPointer) {
     let landing: @convention(c) (UnsafeMutableRawPointer) -> Void = tarwinProbeTrapped

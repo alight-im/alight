@@ -93,7 +93,7 @@ private func bestVerificationTime(_ terms: [ProbeTerm], rounds: Int) -> UInt64 {
         artifactLength: artifactLength, artifactByte: { artifact[Int($0)] },
         hook: .tracepoint, hookIdentifier: 77,
         maps: [], architecture: .x64, train: ProbeTrainVersion(year: 26, month: 11, week: 1),
-        hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
+        hardening: ProbeHardeningPolicy.minimumWord(for: .x64), stackBytes: 128,
         codeBytes: UInt64(code.count), codeByte: { code[Int($0)] }, entryOffset: 3)
       let elapsed = verificationBenchmarkNanoseconds() - start
       #expect(binding != nil)

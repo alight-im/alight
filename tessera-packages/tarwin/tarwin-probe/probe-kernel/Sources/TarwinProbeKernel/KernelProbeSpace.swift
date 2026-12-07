@@ -80,8 +80,9 @@ public struct ProbeKernelPolicy: Sendable {
 
 /// The space's record for one Probe object.
 public struct ProbeRecord: ~Copyable {
-  // Owned by the attach call until the handle exists, by `settle` after
-  // the object is destroyed, by nobody in between.
+  // Stored in the fixed record from `publish` onward, initially claimed but
+  // unarmed and armed only by the attach transaction's handle-installation
+  // commit. Settlement consumes it after object destruction.
   fileprivate var attachment = ProbeAttachment()
   fileprivate var point: UInt64 = 0
   fileprivate var textBytes = 0
@@ -191,13 +192,13 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   ) {
     guard let records = unsafe ProbeSlab(records), let headers = unsafe ProbeSlab(headers),
       let loaded = unsafe ProbeSlab(loaded), let bindings = unsafe ProbeSlab(bindings),
-      let locks = unsafe ProbeSlab(locks), let cellBase = unsafe cells.baseAddress,
-      let imageBase = unsafe images.baseAddress
+      let locks = unsafe ProbeSlab(locks), let cellBase = cells.baseAddress,
+      let imageBase = images.baseAddress
     else { return nil }
     let count = records.count
     guard headers.count == count, loaded.count == count, bindings.count == count * 64,
-      locks.count == count * 64, unsafe cells.count >= count * 64 * Self.cellBytes,
-      unsafe UInt(bitPattern: cellBase) % 8 == 0,
+      locks.count == count * 64, cells.count >= count * 64 * Self.cellBytes,
+      UInt(bitPattern: cellBase) % 8 == 0,
       unsafe Self.validImageStorage(images, probeSlots: count),
       policy.cpus != 0,
       MemoryLayout<ProbeElementMap>.size <= Self.cellBytes,
@@ -211,7 +212,7 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
     unsafe self.resources = resources
     unsafe self.hooks = hooks
     self.policy = policy
-    unsafe imageSlotBytes = images.count / count
+    imageSlotBytes = images.count / count
     self.records = records
     self.headers = headers
     self.loaded = loaded
@@ -294,7 +295,7 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
     let at = slot * 64 + index
     let cell = unsafe cells + at * Self.cellBytes
     let lock = unsafe UnsafePointer(locks.address(at))
-    guard let base = unsafe memory.bytes.baseAddress, unsafe UInt(bitPattern: base) % 8 == 0,
+    guard let base = unsafe memory.bytes.baseAddress, UInt(bitPattern: base) % 8 == 0,
       let plan = ProbeMapBackingPlan(shape: shape, cpus: policy.cpus, byteQuota: policy.byteQuota),
       plan.bytes <= UInt64(Int.max - Self.ringSlotsOffset)
     else { return false }
@@ -377,13 +378,13 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   func load<M: ProbeCallMachine>(
     _ slot: Int, layout: ProbeImageLayout, hook: ProbeHook, maps: Int, machine: M
   ) -> UInt64 {
-    let room = image(slot)
-    guard let base = unsafe room.baseAddress,
+    let room = unsafe image(slot)
+    guard let base = room.baseAddress,
       layout.executableBytes <= UInt64(imageSlotBytes - Self.textOffset)
     else { return 0 }
     let text = unsafe UnsafeMutableRawBufferPointer(
       start: base + Self.textOffset, count: Int(layout.executableBytes))
-    let start = unsafe UInt64(UInt(bitPattern: base))
+    let start = UInt64(UInt(bitPattern: base))
     guard
       let record = unsafe ProbeLoadedImage(
         entry: start + layout.entry, textBase: start + UInt64(Self.textOffset),
@@ -391,7 +392,7 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
         maps: UnsafeBufferPointer(start: bindings.address(slot * 64), count: maps)),
       unsafe machine.sealProbeText(text)
     else { return 0 }
-    unsafe loaded.initialize(slot, to: record)
+    loaded.initialize(slot, to: record)
     records[slot].textBytes = Int(layout.executableBytes)
     return unsafe ProbeDispatcher.image(UnsafePointer(loaded.address(slot)))
   }
@@ -406,11 +407,30 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
     records[slot].textBytes = 0
   }
 
-  /// The attach succeeded: the object owns the attachment from now.
+  /// The attach checks and hook-point claim succeeded: the object owns the
+  /// attachment from now. The hook is deliberately still unarmed; hits may
+  /// enter only when `commitAttachment` runs after the rest of the attach
+  /// transaction has succeeded.
   func publish(_ slot: Int, _ attachment: consuming ProbeAttachment, point: UInt64) {
     records[slot].attachment = attachment
     records[slot].point = point
     live.wrappingAdd(1, ordering: .relaxed)
+  }
+
+  /// Arm the attachment owned by `header`. The system call invokes this only
+  /// after the object's handle exists, the final non-recoverable transaction
+  /// step. A refusal leaves the claim unpublished; rolling back the handle
+  /// destroys the object, and ordinary destruction settlement removes that
+  /// claim without waiting for a hit because none can have entered.
+  // Invariant: `header` belongs to this space and its attachment was stored
+  // by `publish`. Arming touches only hook-point atomics, so it is legal in
+  // the attaching system's final handle-table mutation.
+  @discardableResult
+  func commitAttachment(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
+      let point = unsafe hooks.pointee.point(records[slot].point)
+    else { return false }
+    return unsafe armSignedProbeImage(records[slot].attachment, at: point.pointee)
   }
 
   // MARK: Destruction.

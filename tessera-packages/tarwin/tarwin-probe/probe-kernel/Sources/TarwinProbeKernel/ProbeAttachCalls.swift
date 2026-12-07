@@ -44,6 +44,13 @@ public protocol ProbeAttachContext {
 /// the signed image followed by its detached signature, and the address
 /// and count of the map handle names. The first result word is the new
 /// handle.
+///
+/// The implementation transaction is claim-first, visibility-last: authority,
+/// authentication, verification, pinning and the exclusive hook claim happen
+/// before object-handle installation, but hits may enter the image only when
+/// that final installation has succeeded and the attachment is committed. A
+/// failure result therefore never denotes a probe that was visible outside a
+/// successful attachment transaction.
 public struct ProbeAttachCalls<C: ProbeAttachContext>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }

@@ -129,6 +129,7 @@ final class ProbeKernelIntegrationTests: XCTestCase {
     XCTAssertEqual(made.status, 0)
     XCTAssertEqual(host.probes.pointee.probeCount, 1)
     XCTAssertEqual(host.sealed.count, 1)
+    XCTAssertTrue(host.hooks.pointee.point(point)!.pointee.armed)
 
     XCTAssertEqual(client.close(made.first).status, 0)
     // The close destroyed the object through ProbeKernelMachine, and the
@@ -138,6 +139,25 @@ final class ProbeKernelIntegrationTests: XCTestCase {
     XCTAssertEqual(host.probes.pointee.probeCount, 0)
     XCTAssertTrue(host.sealed.isEmpty)
     XCTAssertEqual(host.destroyedElsewhere, 0)
+  }
+
+  func testHandleInstallationFailureReleasesTheNeverVisibleClaim() {
+    let host = Host()
+    let point = host.hooks.pointee.register(.tracepoint)!
+    // One table slot is consumed by the Probe resource name that
+    // `attachProbe` installs as part of the call. The new Probe object then
+    // has no handle slot, exercising the transaction's failure step after
+    // verification and the exclusive hook claim have already succeeded.
+    var client = IntegratedProbeClient(host, handles: 1)
+
+    let refused = client.attachProbe(
+      point: point, image: signedImage(host, hook: .tracepoint, point: point))
+    XCTAssertEqual(refused.status, status(33))
+    XCTAssertFalse(host.hooks.pointee.point(point)!.pointee.armed)
+    XCTAssertFalse(host.hooks.pointee.point(point)!.pointee.owned)
+    XCTAssertEqual(host.probes.pointee.probeCount, 0)
+    XCTAssertEqual(host.probes.pointee.pendingCount, 0)
+    XCTAssertTrue(host.sealed.isEmpty)
   }
 
   func testCompleteCallProviderRoutesAttachAndCloseThroughOneMachineGeneration() {
@@ -154,6 +174,7 @@ final class ProbeKernelIntegrationTests: XCTestCase {
     XCTAssertEqual(made.status, 0)
     XCTAssertEqual(host.probes.pointee.probeCount, 1)
     XCTAssertEqual(host.sealed.count, 1)
+    XCTAssertTrue(host.hooks.pointee.point(point)!.pointee.armed)
 
     XCTAssertEqual(client.close(made.first).status, 0)
     // The one provider decoded attach, routed close to the wrapped handle

@@ -309,6 +309,8 @@ public struct TrainMirrorConnection: TrainConnection {
 private struct MirrorObject {
   var artifact: TrainArtifact
   var edition: TrainEdition
+  var slot: BootSlot
+  var prefix: String
   var file: String
   var name: String
 }
@@ -329,36 +331,36 @@ private func editionDirectory(_ base: Digest256) -> String {
 /// the whole-image edition's manifest, signature and image, then each delta
 /// edition's in the publication's own order.
 private func mirrorObjects(
-  in extraction: URL, report: TrainPublicationReport, slot: BootSlot
+  in extraction: URL, report: TrainPublicationReport, slot: BootSlot, objectPrefix: String
 ) -> [MirrorObject] {
   let letter = slot == .a ? "A" : "B"
   var objects: [MirrorObject] = [
     MirrorObject(
-      artifact: .bootSet, edition: .wholeImage,
+      artifact: .bootSet, edition: .wholeImage, slot: slot, prefix: objectPrefix,
       file: extraction.appendingPathComponent("BOOT-\(letter).TIR").path,
       name: "BOOT-\(letter).TIR"),
     MirrorObject(
-      artifact: .bootSetSignature, edition: .wholeImage,
+      artifact: .bootSetSignature, edition: .wholeImage, slot: slot, prefix: objectPrefix,
       file: extraction.appendingPathComponent("BOOT-\(letter).SIG").path,
       name: "BOOT-\(letter).SIG"),
   ]
-  func append(edition: TrainEdition, prefix: String) {
+  func append(edition: TrainEdition, editionPrefix: String) {
     let members: [(TrainArtifact, String)] = [
       (.manifest, "TRAIN-\(letter).MAN"),
       (.signature, "TRAIN-\(letter).SIG"),
       (.delta, "IMAGE-\(letter).TDL"),
     ]
     for (artifact, file) in members {
-      let path = prefix.isEmpty ? file : "\(prefix)/\(file)"
+      let path = editionPrefix.isEmpty ? file : "\(editionPrefix)/\(file)"
       objects.append(
         MirrorObject(
-          artifact: artifact, edition: edition,
+          artifact: artifact, edition: edition, slot: slot, prefix: objectPrefix,
           file: extraction.appendingPathComponent(path).path, name: path))
     }
   }
-  append(edition: .wholeImage, prefix: "")
+  append(edition: .wholeImage, editionPrefix: "")
   for base in report.deltaBases {
-    append(edition: .delta(from: base), prefix: editionDirectory(base))
+    append(edition: .delta(from: base), editionPrefix: editionDirectory(base))
   }
   return objects
 }
@@ -470,45 +472,158 @@ final class MirrorSourceMemory {
   }
 }
 
+/// One bounded worker transferring independent publication objects from a
+/// mirror. The worker owns its response scratch and copy buffer and keeps one
+/// device-transport connection open across the same-slot, same-prefix objects
+/// it claims from the dynamic canonical queue; disjoint workers therefore
+/// overlap network and storage latency without sharing mutable transport
+/// state. Contexts are confined to one worker by
+/// `parallelSourceMapWithContext`.
+final class TrainMirrorObjectWorker {
+  let host: String
+  let port: UInt16
+  let buffer: UnsafeMutableRawBufferPointer
+  private var memory: MirrorSourceMemory?
+  private var source: HttpTrainSource<TrainMirrorConnection>?
+  private var sourceSlot: BootSlot?
+  private var sourcePrefix: String?
+
+  init?(host: String, port: UInt16) {
+    guard !host.utf8.isEmpty else { return nil }
+    self.host = host
+    self.port = port
+    self.buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 20, alignment: 16)
+  }
+
+  deinit {
+    if var activeSource = source { activeSource.underlying.close() }
+    buffer.deallocate()
+  }
+
+  /// Run `body` with the worker's source for `slot` below `prefix`, reopening
+  /// the transport only when the worker's claimed canonical object sequence
+  /// crosses a slot or release prefix. The source value is taken out of the
+  /// worker for the call so a throwing body cannot leave two owners of the same
+  /// connection state.
+  func withSource<T>(
+    for slot: BootSlot, prefix: String, invalidArguments: @autoclosure () -> Error,
+    _ body: (inout HttpTrainSource<TrainMirrorConnection>) throws -> T
+  ) throws -> T {
+    if sourceSlot != slot || sourcePrefix != prefix {
+      if var old = source { old.underlying.close() }
+      source = nil
+      memory = nil
+      sourceSlot = nil
+      sourcePrefix = nil
+      guard let createdMemory = MirrorSourceMemory(host: host, prefix: prefix),
+        let created = HttpTrainSource(
+          connection: TrainMirrorConnection(host: host, port: port),
+          host: UnsafeRawBufferPointer(createdMemory.host),
+          prefix: UnsafeRawBufferPointer(
+            start: createdMemory.prefix.baseAddress, count: createdMemory.prefixCount),
+          slot: slot, scratch: createdMemory.scratch)
+      else { throw invalidArguments() }
+      memory = createdMemory
+      source = created
+      sourceSlot = slot
+      sourcePrefix = prefix
+    }
+    guard var active = source else { throw invalidArguments() }
+    source = nil
+    do {
+      let value = try body(&active)
+      source = active
+      return value
+    } catch {
+      source = active
+      throw error
+    }
+  }
+}
+
+/// One authenticated extraction taking part in served-object validation.
+/// `prefix` is the release's object prefix on the mirror and `treeDigest` the
+/// digest extraction already established for its exact object tree.
+struct ExtractedMirrorValidationInput {
+  var extraction: URL
+  var report: TrainPublicationReport
+  var prefix: String
+  var treeDigest: Digest256
+}
+
+/// Validate the object payloads of authenticated extractions in their canonical
+/// input order. The flattened object sequence is the exact sequence a serial
+/// per-extraction pass uses, while one bounded worker pool claims it
+/// dynamically and overlaps independent objects across extraction boundaries
+/// as well as inside one extraction. This keeps complete-site validation
+/// bounded to the host's processor count instead of serializing each
+/// release's tail behind the next release. A stored failure closes the queue
+/// to later unstarted objects while those already in flight finish.
+func validateExtractedMirrors(
+  _ inputs: [ExtractedMirrorValidationInput], host: String, port: UInt16
+) throws -> [TrainMirrorReport] {
+  guard !inputs.isEmpty else { return [] }
+  var objects: [MirrorObject] = []
+  var counts: [Int] = []
+  for input in inputs {
+    var count = 0
+    for slot in [BootSlot.a, BootSlot.b] {
+      let slotObjects = mirrorObjects(
+        in: input.extraction, report: input.report, slot: slot, objectPrefix: input.prefix)
+      count += slotObjects.count
+      objects.append(contentsOf: slotObjects)
+    }
+    counts.append(count)
+  }
+  let sizes = try parallelSourceMapWithContext(
+    count: objects.count,
+    makeContext: {
+      guard let worker = TrainMirrorObjectWorker(host: host, port: port)
+      else {
+        throw TrainMirrorValidationError.invalidArguments("empty host")
+      }
+      return worker
+    }
+  ) { worker, index in
+    let object = objects[index]
+    return try worker.withSource(
+      for: object.slot, prefix: object.prefix,
+      invalidArguments: TrainMirrorValidationError.invalidArguments(
+        "host or prefix cannot appear in a request")
+    ) { source in
+      try compareObject(
+        object, artifact: object.artifact, source: &source, buffer: worker.buffer)
+    }
+  }
+  var reports: [TrainMirrorReport] = []
+  reports.reserveCapacity(inputs.count)
+  var first = 0
+  for (input, count) in zip(inputs, counts) {
+    let objectSizes = sizes[first..<(first + count)]
+    reports.append(
+      TrainMirrorReport(
+        train: input.report, objects: count, bytes: objectSizes.reduce(UInt64(0), +),
+        treeDigest: input.treeDigest))
+    first += count
+  }
+  return reports
+}
+
 /// Validate a mirror against the authenticated extraction of one validated
 /// package: every object of both slots and every edition, each fetched
-/// through the device's transport and compared byte for byte.
+/// through the device's transport and compared byte for byte. Independent
+/// objects transfer in parallel bounded to the host's processor count; their
+/// canonical comparison order, byte totals and first failure are unchanged.
+/// The shared dynamic queue stops claiming later objects after a failure.
 func validateExtractedMirror(
   extraction: URL, report: TrainPublicationReport,
   host: String, port: UInt16, prefix: String, treeDigest: Digest256 = .zero
 ) throws -> TrainMirrorReport {
-  guard let memory = MirrorSourceMemory(host: host, prefix: prefix) else {
-    throw TrainMirrorValidationError.invalidArguments("empty host")
-  }
-  var objects = 0
-  var bytes: UInt64 = 0
-  let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 20, alignment: 16)
-  defer { buffer.deallocate() }
-  // The source borrows the memory's host, prefix and scratch as raw
-  // pointers for as long as it is used; the memory object must outlive the
-  // last fetch, not merely its last mention.
-  try withExtendedLifetime(memory) {
-    for slot in [BootSlot.a, BootSlot.b] {
-      guard
-        var source = HttpTrainSource(
-          connection: TrainMirrorConnection(host: host, port: port),
-          host: UnsafeRawBufferPointer(memory.host),
-          prefix: UnsafeRawBufferPointer(
-            start: memory.prefix.baseAddress, count: memory.prefixCount),
-          slot: slot, scratch: memory.scratch)
-      else {
-        throw TrainMirrorValidationError.invalidArguments(
-          "host or prefix cannot appear in a request")
-      }
-      for object in mirrorObjects(in: extraction, report: report, slot: slot) {
-        bytes += try compareObject(
-          object, artifact: object.artifact, source: &source, buffer: buffer)
-        objects += 1
-      }
-      source.underlying.close()
-    }
-  }
-  return TrainMirrorReport(train: report, objects: objects, bytes: bytes, treeDigest: treeDigest)
+  try validateExtractedMirrors(
+    [
+      ExtractedMirrorValidationInput(
+        extraction: extraction, report: report, prefix: prefix, treeDigest: treeDigest)
+    ], host: host, port: port)[0]
 }
 
 /// Validate a mirror against one validated train package with an already
@@ -536,7 +651,14 @@ func validateTrainMirror(
 /// authenticates end to end under installation trust first; a mirror check
 /// can never validate bytes the artifact did not authenticate. The fetch
 /// covers every object of the whole-image edition and every delta edition,
-/// each byte compared against the authenticated extraction.
+/// each byte compared against the authenticated extraction. Independent object
+/// transfers run in parallel bounded to the host's processor count, with the
+/// canonical object sequence claimed dynamically and per-worker connection
+/// reuse across claimed same-slot, same-prefix objects; canonical comparison
+/// order, byte totals and first failure identity are unchanged. A stored
+/// object failure closes the shared claim gate to later unstarted objects
+/// because they cannot supersede that failure; transfers already in flight
+/// finish before the error is reported.
 ///
 /// `prefix` is the mirror path the train's objects are under, starting and
 /// ending with `/`, exactly as a device is configured with it.

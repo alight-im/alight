@@ -48,11 +48,11 @@ enum PackagingGuide {
           --boot-driver <archive member path> [--boot-driver <path>...] \
           [--platform-root <root certificate DER>] [--trust certified|standard] \
           [--revocations <revocation member>] [--now <unix seconds>] \
-          [--security-floor <version>]
+          [--security-floor <version>] [--evidence <validation.tvv>]
         """#, language: "sh")
 
         DocText(#"""
-        At least one enrolled root and one boot-driver member are required. The boot drivers are installation policy in load order, exactly as `tarboot` requires. When `--revocations` is absent the check uses an empty revocation list of the train being validated; supplying the train's signed revocation member is the production configuration. `standard` admits user-platform train signers in addition to Tessera release signers; `certified` admits only release signers. The command exits nonzero and names the first contract violation. On success it prints the train, target system root, security version, signed update-path facts, train-window count and validated edition count.
+        At least one enrolled root and one boot-driver member are required. The boot drivers are installation policy in load order, exactly as `tarboot` requires. When `--revocations` is absent the check uses an empty revocation list of the train being validated; supplying the train's signed revocation member is the production configuration. An explicit TRV1 member is train-bound evidence and is rejected unless its embedded train is exactly the train being validated. `standard` admits user-platform train signers in addition to Tessera release signers; `certified` admits only release signers. The command exits nonzero and names the first contract violation. On success it prints the train, target system root, security version, signed update-path facts, train-window count and validated edition count. With `--evidence` it atomically writes `train-publication` TVV evidence. That record's subject is the canonical object-tree binding validation itself established across every boot object, signature, manifest and slot image; it never reopens mutable publication objects after validation.
         """#)
 
         DocText("Train package archives").docHeading(1).tocID("train-package-archives")

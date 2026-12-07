@@ -21,7 +21,9 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
   }
 
   /// The attach, with the `Probe` resource pinned as `resource`: every
-  /// step up to the object that owns the published attachment.
+  /// step up to the object that owns the claimed but not yet hit-visible
+  /// attachment. `attachProbe` performs the final arming commit only after
+  /// installing the object's handle.
   // Invariant: `space` and `calls.process` are pinned storage the
   // initializers were promised; the slot is this call's alone from `take`
   // to `publish` or `give`; headers are read while pinned.
@@ -202,11 +204,25 @@ extension KernelProbeContext: ProbeAttachContext {
     case .value(.refused(let outcome)): return outcome
     case .value(.made(let made)): unsafe header = made
     }
+    // Installation of the object's handle is the transaction commit. The
+    // hook point was claimed while the image, maps and object were built but
+    // is not armed until that handle exists, so no hit can enter an
+    // attachment whose system call fails. Should arming itself fail, close
+    // the just-installed capability in the same table mutation before the
+    // creator reference is dropped; destruction settlement then removes the
+    // never-visible claim and returns `.limit` below.
     let name: UInt64? = calls.withWriter { table, lifecycle in
       var installed: UInt64? = nil
-      if case .installed(let name) = unsafe table.install(header, rights: ProbeObjectRights.maximum)
+      if case .installed(let candidate) = unsafe table.install(
+        header, rights: ProbeObjectRights.maximum)
       {
-        installed = name
+        if unsafe space.pointee.commitAttachment(header) {
+          installed = candidate
+        } else {
+          _ = unsafe table.closeDetailed(candidate) { retired in
+            unsafe lifecycle.retire(retired)
+          }
+        }
       }
       if unsafe header.pointee.release() == .destroy { unsafe lifecycle.retire(header) }
       return installed

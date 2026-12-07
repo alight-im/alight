@@ -208,6 +208,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa
     artifactLength: unboundLength, artifactByte: { unbound[Int($0)] },
     hook: .tracepoint, hookIdentifier: 77,
     maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
+    stackBytes: 128,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3)
   else {
@@ -232,6 +233,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa
     artifactLength: artifactLength, artifactByte: { artifact[Int($0)] },
     hook: .tracepoint, hookIdentifier: 77,
     maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
+    stackBytes: 128,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in
@@ -266,6 +268,7 @@ private let compileSignCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa
     artifactLength: artifactLength, artifactByte: { artifact[Int($0)] },
     hook: .tracepoint, hookIdentifier: 77,
     maps: [], architecture: .x64, train: compileSignTrain, hardening: x64ProbeHardening,
+    stackBytes: 128,
     codeBytes: UInt64(compileSignCode.count), codeByte: { compileSignCode[Int($0)] },
     entryOffset: 3, elfFlags: 0,
     ed25519Sign: { _ in

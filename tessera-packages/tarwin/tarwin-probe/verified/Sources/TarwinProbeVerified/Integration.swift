@@ -24,7 +24,7 @@ import TarwinSyscall
 @safe
 public struct VerifiedProbeKernelIntegration<
   Trust: ProbeVerificationTrust,
-  Backing: ProbeVerifiedBacking
+  Backing: ProbeVerifiedBacking & ~Copyable
 > {
   /// The pinned kernel-wide probe space whose machine adapter this wiring
   /// feeds. It outlives every use of the returned machines and providers.
@@ -109,6 +109,95 @@ public struct VerifiedProbeKernelIntegration<
     unsafe dispatcher.pointee.hit(
       point: point, cpu: cpu, context: context, meter: meter, packet: packet,
       redirectEndpointValid: redirectEndpointValid)
+  }
+
+  /// Run one hook hit with the architecture's exact counter source rather
+  /// than an uncontrolled meter closure. The source must cover the probe
+  /// policy's CPU population, every CPU must have boot-persistent arming
+  /// evidence, the hit CPU must expose a counter read, and when this
+  /// integration carries canonical boot meter evidence the source must name
+  /// that exact object. Failure is closed before the image is entered: a
+  /// zero-reading or mismatched meter can never make the signed instruction
+  /// bound vacuous. The cost is independent of probe, hook and attachment
+  /// populations; the admission query itself is the meter bitset's constant
+  /// count comparison.
+  @inlinable @inline(__always)
+  public func meteredHit(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meterSource: ProbeInstructionMeterSource,
+    packet: ProbePacket = .none,
+    redirectEndpointValid: (UInt64) -> Bool = { _ in false }
+  ) -> ProbeHitResult {
+    guard unsafe point.pointee.armed else { return .inactive }
+    var exactEvidence = true
+    if let meters = unsafe instructionMeters {
+      exactEvidence = unsafe meterSource.hasEvidence(meters)
+    }
+    let policyCPUs = unsafe probes.pointee.policy.cpus
+    guard meterSource.cpus == policyCPUs,
+      exactEvidence, meterSource.admissionArmed,
+      let firstSample = meterSource.read(cpu: cpu)
+    else { return .budgetExceeded }
+    var firstUse = firstSample as UInt64?
+    return unsafe hit(
+      point: point, cpu: cpu, context: context,
+      meter: {
+        if let sample = firstUse {
+          firstUse = nil
+          return sample
+        }
+        return meterSource.read(cpu: cpu) ?? UInt64.max
+      }, packet: packet,
+      redirectEndpointValid: redirectEndpointValid)
+  }
+
+  /// Run one observing hook hit through the exact metered composition. The
+  /// result is deliberately discarded at observation sites, but meter
+  /// validation, hook publication, instruction-bound enforcement and failed
+  /// hit accounting all still run; observing must never become an unmetered
+  /// fast path merely because it has no verdict consumer.
+  @inlinable @inline(__always)
+  public func meteredObserve(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meterSource: ProbeInstructionMeterSource
+  ) {
+    _ = unsafe meteredHit(
+      point: point, cpu: cpu, context: context, meterSource: meterSource,
+      packet: .none)
+  }
+
+  /// Run one packet-filter hit and apply the single canonical verdict
+  /// conversion. An unarmed filter passes, an accepted redirect is resolved
+  /// through `redirectEndpointValid`, and every meter/composition refusal is
+  /// a drop. Network integration must use this operation rather than
+  /// reinterpreting `ProbeHitResult` at each call site.
+  @inlinable @inline(__always)
+  public func meteredFilterPacket(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meterSource: ProbeInstructionMeterSource,
+    packet: ProbePacket,
+    redirectEndpointValid: (UInt64) -> Bool
+  ) -> ProbePacketDecision {
+    probePacketDecision(
+      forHit: unsafe meteredHit(
+        point: point, cpu: cpu, context: context, meterSource: meterSource,
+        packet: packet, redirectEndpointValid: redirectEndpointValid))
+  }
+
+  /// Run one endpoint-filter hit and answer whether delivery proceeds. The
+  /// conversion is the same one used by `ProbeHookPoint.filterEndpoint`: an
+  /// unarmed point or accepted pass delivers; failed meter evidence, wrong
+  /// contexts, over-cost hits and every other verdict do not.
+  @inlinable @inline(__always)
+  public func meteredFilterEndpoint(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meterSource: ProbeInstructionMeterSource,
+    packet: ProbePacket
+  ) -> Bool {
+    probeEndpointDelivery(
+      forHit: unsafe meteredHit(
+        point: point, cpu: cpu, context: context, meterSource: meterSource,
+        packet: packet))
   }
 
   /// What the architecture port's `tarwin_probe_current_frame` must answer

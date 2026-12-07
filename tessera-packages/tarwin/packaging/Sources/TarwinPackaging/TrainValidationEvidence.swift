@@ -51,8 +51,11 @@ import TarwinUpdateAuthority
 // validation, 7 physical recovery disk-image validation, 8 exact local
 // mirror-layout validation, 9 carried recovery-media validation, 10 bootable
 // recovery-media validation, 11 complete mirror-release validation, 12 served
-// mirror object-payload validation, 13 served mirror discovery validation and
-// 14 complete served mirror-site validation. For
+// mirror object-payload validation, 13 served mirror discovery validation,
+// 14 complete served mirror-site validation, 15 served mirror package-fetch
+// validation, 16 catalog-selected served mirror package-fetch validation and
+// 17 exact publication-tree validation before packing.
+// For
 // single artifacts the subject is the artifact's whole byte object. For
 // directory layouts the subject is the canonical inventory object whose
 // digests bind the tree: TRL1 for a release layout and TRB1 for a release
@@ -62,7 +65,9 @@ import TarwinUpdateAuthority
 // count is the aggregate compared object bytes. A complete mirror release tree
 // likewise uses its canonical root-relative path/size/file-digest transcript,
 // with its byte count covering every catalog, metadata and publication-object
-// byte. A tree can therefore be audited without a second large-object pass,
+// byte. Exact publication validation uses a canonical path/size/object-digest
+// transcript of every publication object, with its byte count covering those
+// objects. A tree can therefore be audited without a second large-object pass,
 // while validation itself still performs the complete byte and authentication
 // checks before evidence is made.
 //
@@ -98,6 +103,18 @@ public enum TrainValidationEvidenceOperation: UInt64, Equatable, Sendable {
   case servedMirrorPayload = 12
   case servedMirrorDiscovery = 13
   case servedMirrorSite = 14
+  /// Validation that a retained TPK1 archive is exactly the canonical archive
+  /// a served mirror currently reconstructs under installation trust.
+  case servedMirrorFetch = 15
+  /// Validation that catalog-driven selection and installation-trust
+  /// reconstruction resolve a retained TPK1 archive to the same canonical
+  /// package. The outcome binds the complete catalog/metadata selection proof
+  /// as well as the object transfer proof of operation 15.
+  case servedMirrorSelectedFetch = 16
+  /// Validation of the exact publication directory before it is packed. Its
+  /// subject is the canonical path/size/object-digest transcript established
+  /// during validation rather than a reopened mutable tree.
+  case trainPublication = 17
 }
 
 /// The fixed canonical size of a format-version-1 validation evidence record.
@@ -444,6 +461,33 @@ private struct EvidenceOutcomeWriter {
     digest(report.documentDigest)
   }
 
+  mutating func servedMirrorFetch(_ report: TrainMirrorFetchReport) throws {
+    try publication(report.train)
+    let encodedMetadata = encodeTrainReleaseMetadata(report.metadata)
+    word(UInt64(encodedMetadata.count))
+    bytes.append(contentsOf: encodedMetadata)
+    word(UInt64(report.objects))
+    word(report.bytes)
+    word(report.packageBytes)
+    digest(report.packageDigest)
+    word(report.formatVersion)
+  }
+
+  mutating func mirrorSelection(_ report: TrainMirrorSelectionReport) {
+    word(UInt64(report.catalogEntries))
+    word(report.catalogBytes)
+    catalogEntry(report.entry)
+    let encodedMetadata = encodeTrainReleaseMetadata(report.metadata)
+    word(UInt64(encodedMetadata.count))
+    bytes.append(contentsOf: encodedMetadata)
+    word(report.metadataBytes)
+  }
+
+  mutating func servedMirrorSelectedFetch(_ report: TrainMirrorSelectedFetchReport) throws {
+    mirrorSelection(report.selection)
+    try servedMirrorFetch(report.package)
+  }
+
   mutating func servedMirrorSite(_ report: TrainMirrorSiteReport) throws {
     let catalog = encodeTrainReleaseCatalog(report.catalog)
     word(UInt64(catalog.count))
@@ -544,7 +588,8 @@ private func mirrorSiteTrainPopulation(
 /// This differs deliberately from the single-train digest because an omitted
 /// revocation member expands to a train-specific empty member for each train.
 private func validationPolicyDigest(
-  options: TrainPublicationValidationOptions, trains: [TrainPublicationReport]
+  options: TrainPublicationValidationOptions, trains: [TrainPublicationReport],
+  revocationOverrides: [[UInt8]?]? = nil
 ) throws -> (digest: Digest256, revocationBytes: UInt64) {
   var hash = SHA256()
   evidenceUpdateWord(&hash, UInt64(evidenceTrustByte(options.trust)), bytes: 1)
@@ -562,10 +607,14 @@ private func validationPolicyDigest(
     evidenceUpdateWord(&hash, UInt64(bytes.count))
     evidenceUpdateBytes(&hash, bytes)
   }
+  if let revocationOverrides, revocationOverrides.count != trains.count {
+    throw TrainValidationEvidenceError.unsupportedReport("revocation population is inconsistent")
+  }
   evidenceUpdateWord(&hash, UInt64(trains.count))
   var revocationBytes: UInt64 = 0
-  for train in trains {
-    let revocations = options.revocations ?? emptyRevocations(train: train.train)
+  for (index, train) in trains.enumerated() {
+    var revocations = options.revocations ?? emptyRevocations(train: train.train)
+    if let override = revocationOverrides?[index], let bytes = override { revocations = bytes }
     evidenceUpdateWord(&hash, UInt64(train.train.year), bytes: 1)
     evidenceUpdateWord(&hash, UInt64(train.train.month), bytes: 1)
     evidenceUpdateWord(&hash, UInt64(train.train.week), bytes: 1)
@@ -578,6 +627,20 @@ private func validationPolicyDigest(
     revocationBytes = total
   }
   return (hash.finish(), revocationBytes)
+}
+
+/// Resolve release-prefix keyed TRV1 members into the catalog population
+/// order whose trains and reports evidence binds. Unknown keys are rejected
+/// rather than silently omitted, because they are almost always an operator's
+/// mismatch between validation inputs and the catalog namespace.
+private func mirrorPopulationRevocationOverrides(
+  catalog: TrainReleaseCatalog, sourceRevocations: [String: [UInt8]]
+) throws -> [[UInt8]?] {
+  for prefix in sourceRevocations.keys.sorted()
+  where !catalog.entries.contains(where: { $0.releasePrefix == prefix }) {
+    throw TrainValidationEvidenceError.unsupportedReport("revocation source prefix is absent")
+  }
+  return catalog.entries.map { sourceRevocations[$0.releasePrefix] }
 }
 
 private func mirrorReleaseOutcomeDigest(
@@ -604,6 +667,24 @@ private func servedMirrorDiscoveryOutcomeDigest(
   var writer = EvidenceOutcomeWriter()
   writer.word(TrainValidationEvidenceOperation.servedMirrorDiscovery.rawValue)
   try writer.servedMirrorDiscovery(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func servedMirrorFetchOutcomeDigest(
+  report: TrainMirrorFetchReport
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(TrainValidationEvidenceOperation.servedMirrorFetch.rawValue)
+  try writer.servedMirrorFetch(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func servedMirrorSelectedFetchOutcomeDigest(
+  report: TrainMirrorSelectedFetchReport
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(TrainValidationEvidenceOperation.servedMirrorSelectedFetch.rawValue)
+  try writer.servedMirrorSelectedFetch(report)
   return evidenceSHA256(writer.bytes)
 }
 
@@ -726,6 +807,26 @@ private func fileSubjectEvidence(_ path: String) throws -> TrainValidationSubjec
     chunk.withUnsafeBytes { hash.update($0) }
   }
   return TrainValidationSubjectEvidence(bytes: total, digest: hash.finish())
+}
+
+/// Construct evidence for successful validation of an exact publication
+/// directory before packing. The subject is the canonical object-tree binding
+/// validation itself established: boot sets, signatures, manifests and image
+/// digests are never reread from their mutable publication paths after the
+/// semantic report succeeds. A report synthesized outside validation has no
+/// such binding and is refused.
+public func makeTrainPublicationValidationEvidence(
+  report: TrainPublicationReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  guard let tree = report.tree else {
+    throw TrainValidationEvidenceError.unsupportedReport("publication tree evidence is absent")
+  }
+  return try makeEvidence(
+    operation: .trainPublication, report: report,
+    subject: TrainValidationSubjectEvidence(bytes: tree.bytes, digest: tree.digest),
+    outcomeDigest: publicationOutcomeDigest(operation: .trainPublication, report: report),
+    options: options)
 }
 
 /// Construct evidence for successful end-to-end TPK1 package validation from
@@ -861,9 +962,14 @@ public func makeTrainMirrorLayoutValidationEvidence(
 /// can authenticate several train versions or kernel architectures; its
 /// direct train fields are the first canonical catalog entry, while the
 /// population digest and multi-train policy digest bind every entry.
+/// `sourceRevocations` is keyed by release prefix and supplies each
+/// source-specific TRV1 member used by validation; a missing key falls back
+/// to the operation-wide member or the train's empty member, exactly as the
+/// validator did.
 public func makeTrainMirrorReleaseValidationEvidence(
   report: TrainMirrorReleaseReport,
-  options: TrainPublicationValidationOptions
+  options: TrainPublicationValidationOptions,
+  sourceRevocations: [String: [UInt8]] = [:]
 ) throws -> TrainValidationEvidence {
   guard let primary = report.trains.first else {
     throw TrainValidationEvidenceError.unsupportedReport("mirror release train population is empty")
@@ -872,7 +978,10 @@ public func makeTrainMirrorReleaseValidationEvidence(
     throw TrainValidationEvidenceError.unsupportedReport("train kernel architecture is absent")
   }
   let population = try mirrorReleaseTrainPopulation(report: report)
-  let policy = try validationPolicyDigest(options: options, trains: report.trains)
+  let policy = try validationPolicyDigest(
+    options: options, trains: report.trains,
+    revocationOverrides: try mirrorPopulationRevocationOverrides(
+      catalog: report.catalog, sourceRevocations: sourceRevocations))
   return TrainValidationEvidence(
     operation: .mirrorRelease, train: primary.train, kernelArchitecture: architecture,
     trust: options.trust, securityVersion: primary.securityVersion, now: options.now,
@@ -924,6 +1033,54 @@ public func makeTrainMirrorDiscoveryValidationEvidence(
     options: options)
 }
 
+/// Construct evidence for successful served mirror package-fetch validation.
+/// The subject is the TPK1 byte object whose digest and size the served
+/// reconstruction bound and the exact local comparison proved. The outcome
+/// digest also binds the authenticated publication, canonical metadata,
+/// transfer population and TPK1 format spelling, so evidence cannot be reused
+/// for a different discoverable train even when its package digest collides
+/// accidentally or is copied across records.
+public func makeTrainMirrorFetchValidationEvidence(
+  report: TrainMirrorFetchReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .servedMirrorFetch, report: report.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.packageBytes, digest: report.packageDigest),
+    outcomeDigest: servedMirrorFetchOutcomeDigest(report: report),
+    options: options)
+}
+
+/// Construct evidence for successful catalog-selected mirror package-fetch
+/// validation. The subject remains the retained TPK1 byte object; the outcome
+/// additionally binds the catalog population count and bytes, the exact
+/// selected catalog entry and the catalog-bound TRM1 document that selected
+/// the release. A manually joined report whose selection metadata is not the
+/// metadata the package reconstruction used is rejected rather than allowed
+/// to create evidence for two different discovery states.
+public func makeTrainMirrorSelectedFetchValidationEvidence(
+  report: TrainMirrorSelectedFetchReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  guard report.selection.metadata == report.package.metadata else {
+    throw TrainValidationEvidenceError.unsupportedReport(
+      "selected metadata is not the reconstructed package metadata")
+  }
+  guard report.selection.entry.packageDigest == report.package.packageDigest,
+    report.selection.entry.packageBytes == report.package.packageBytes
+  else {
+    throw TrainValidationEvidenceError.unsupportedReport(
+      "selected catalog entry does not bind the reconstructed package")
+  }
+  return try makeEvidence(
+    operation: .servedMirrorSelectedFetch, report: report.package.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.package.packageBytes, digest: report.package.packageDigest),
+    outcomeDigest: servedMirrorSelectedFetchOutcomeDigest(report: report),
+    options: options)
+}
+
 /// Construct evidence for successful complete served mirror-site validation.
 /// The subject is the canonical complete document-tree transcript: catalog,
 /// every metadata object and every publication object whose bytes the mirror
@@ -931,9 +1088,12 @@ public func makeTrainMirrorDiscoveryValidationEvidence(
 /// authenticate several train versions or kernel architectures; its direct
 /// train fields are the first canonical catalog entry, while the population
 /// digest and multi-train policy digest bind every entry.
+/// `sourceRevocations` is keyed by release prefix and must reproduce every
+/// source-specific TRV1 member used by validation.
 public func makeTrainMirrorSiteValidationEvidence(
   report: TrainMirrorSiteReport,
-  options: TrainPublicationValidationOptions
+  options: TrainPublicationValidationOptions,
+  sourceRevocations: [String: [UInt8]] = [:]
 ) throws -> TrainValidationEvidence {
   guard let primary = report.trains.first else {
     throw TrainValidationEvidenceError.unsupportedReport("mirror site train population is empty")
@@ -942,7 +1102,10 @@ public func makeTrainMirrorSiteValidationEvidence(
     throw TrainValidationEvidenceError.unsupportedReport("train kernel architecture is absent")
   }
   let population = try mirrorSiteTrainPopulation(report: report)
-  let policy = try validationPolicyDigest(options: options, trains: report.trains)
+  let policy = try validationPolicyDigest(
+    options: options, trains: report.trains,
+    revocationOverrides: try mirrorPopulationRevocationOverrides(
+      catalog: report.catalog, sourceRevocations: sourceRevocations))
   return TrainValidationEvidence(
     operation: .servedMirrorSite, train: primary.train, kernelArchitecture: architecture,
     trust: options.trust, securityVersion: primary.securityVersion, now: options.now,
@@ -1162,11 +1325,31 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
     outcomeDigest: digests.3, policyDigest: digests.4, trainPopulation: population)
 }
 
+/// Whether one public evidence value is exactly representable as canonical
+/// TVV. The operation determines whether the population extension is
+/// required or forbidden, so encode-then-decode is the complete shape check
+/// rather than a digest-only comparison.
+func canonicalTrainValidationEvidence(
+  _ evidence: TrainValidationEvidence, encoded: [UInt8]
+) -> Bool {
+  guard let decoded = try? decodeTrainValidationEvidence(encoded) else { return false }
+  return decoded == evidence
+}
+
+func canonicalTrainValidationEvidence(_ evidence: TrainValidationEvidence) -> Bool {
+  canonicalTrainValidationEvidence(evidence, encoded: encodeTrainValidationEvidence(evidence))
+}
+
 /// Write one validation evidence artifact through the package's durability-
-/// ordered atomic output boundary. The output must not already exist.
+/// ordered atomic output boundary. The output must not already exist. A
+/// manually constructed value whose operation and train-population shape are
+/// not canonical TVV is refused before the output namespace is touched.
 public func emitTrainValidationEvidence(
   _ evidence: TrainValidationEvidence, output: String
 ) throws {
+  guard canonicalTrainValidationEvidence(evidence) else {
+    throw TrainValidationEvidenceError.malformedEvidence("train population format")
+  }
   var file: AtomicFileOutput
   do { file = try openAtomicFileOutput(output) }
   catch AtomicOutputError.conflict { throw TrainValidationEvidenceError.outputConflict(output) }

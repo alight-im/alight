@@ -114,14 +114,17 @@ final class LiveTrainDirectoryFixture {
   malformed[0] = 0
 
   let fixture = try #require(LiveTrainDirectoryFixture(capacity: update.count))
-  #expect(fixture.directory.pointee.currentTrain() == nil)
+  let initialTrain = fixture.directory.pointee.currentTrain()
+  #expect(initialTrain == nil)
   #expect(fixture.install(first) == .installed(TarwinTrainVersion(year: 26, month: 11, week: 1)!))
-  #expect(fixture.directory.pointee.currentTrain() == TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let firstTrain = fixture.directory.pointee.currentTrain()
+  #expect(firstTrain == TarwinTrainVersion(year: 26, month: 11, week: 1))
   #expect(fixture.install(update) == .installed(TarwinTrainVersion(year: 26, month: 11, week: 2)!))
   #expect(fixture.install(regression) == .nonMonotone)
   #expect(fixture.install(malformed) == .malformed)
   #expect(fixture.install([UInt8](repeating: 0, count: update.count + 1)) == .tooLarge)
-  #expect(fixture.directory.pointee.currentTrain() == TarwinTrainVersion(year: 26, month: 11, week: 2))
+  let updatedTrain = fixture.directory.pointee.currentTrain()
+  #expect(updatedTrain == TarwinTrainVersion(year: 26, month: 11, week: 2))
 
   let keys = try #require(VerifiedDeviceKeyFixture())
   fixture.withTrust(keys: keys, serial: [1, 2, 3]) { trust in
@@ -133,10 +136,46 @@ final class LiveTrainDirectoryFixture {
     #expect(!trust.probeImageRevoked(thirdDigest))
     #expect(trust.probeDeviceKeyRevoked())
     #expect(!trust.probeImageRevoked(ProbeBuildIdentifier(w0: 0, w1: 0, w2: 0, w3: 0)))
+    #expect(
+      trust.probeAdmissionFacts(image: secondDigest) == ProbeAdmissionFacts(
+        train: ProbeTrainVersion(year: 26, month: 11, week: 2),
+        deviceKeyRevoked: true, imageRevoked: true))
+    #expect(
+      trust.probeAdmissionFacts(image: thirdDigest) == ProbeAdmissionFacts(
+        train: ProbeTrainVersion(year: 26, month: 11, week: 2),
+        deviceKeyRevoked: true, imageRevoked: false))
   }
   fixture.withTrust(keys: keys, serial: [9, 8, 7]) { trust in
     #expect(!trust.probeDeviceKeyRevoked())
   }
+}
+
+@Test func initialTrainInstallPublishesOnlyTheExactTrainOnce() throws {
+  let wire = trainWire(year: 26, month: 1, week: 1, identifiers: [], deviceSerials: [])
+  let wrong = trainWire(year: 26, month: 1, week: 2, identifiers: [], deviceSerials: [])
+  let expected = try #require(TarwinTrainVersion(year: 26, month: 1, week: 1))
+  let fixture = try #require(LiveTrainDirectoryFixture(capacity: wire.count))
+
+  let wrongResult = wrong.withUnsafeBytes {
+    fixture.directory.pointee.installInitial($0, expectedTrain: expected)
+  }
+  let trainAfterWrongInitial = fixture.directory.pointee.currentTrain()
+  #expect(wrongResult == .unexpectedTrain)
+  #expect(trainAfterWrongInitial == nil)
+
+  let installed = wire.withUnsafeBytes {
+    fixture.directory.pointee.installInitial($0, expectedTrain: expected)
+  }
+  let trainAfterInitial = fixture.directory.pointee.currentTrain()
+  #expect(installed == .installed(expected))
+  #expect(trainAfterInitial == expected)
+
+  let second = wire.withUnsafeBytes {
+    fixture.directory.pointee.installInitial($0, expectedTrain: expected)
+  }
+  let trainAfterSecondInitial = fixture.directory.pointee.currentTrain()
+  #expect(second == .alreadyInstalled)
+  #expect(trainAfterSecondInitial == expected)
 }
 
 @Test func liveTrainTrustAdmitsOnlyAgainstTheInstalledTrainAndRevocations() throws {

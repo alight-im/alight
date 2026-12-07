@@ -145,6 +145,45 @@ private func withVerificationTrust<R>(
   #expect(tamperedAdmission == .signatureInvalid)
 }
 
+private final class ProbeRevocationSequence {
+  var lookups = 0
+}
+
+@Test func verificationRechecksOneAdmissionSnapshotAfterCryptography() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage())
+  let wire = try #require(keys.signedWire(image: image))
+  let sequence = ProbeRevocationSequence()
+
+  // The first post-digest snapshot is clean, while the snapshot after the
+  // hybrid primitives reports the build revoked. This is the same failure
+  // shape as a monotone train update landing while verification is inside
+  // Ed25519/ML-DSA: using only the earlier lookup would admit a probe the
+  // publication current at the admission decision had already revoked.
+  let admission = withVerificationTrust(
+    keys,
+    imageRevoked: { _ in
+      sequence.lookups += 1
+      return sequence.lookups > 1
+    }
+  ) { trust, scratch, work in
+    guard let verifier = ProbeSignatureVerifier(
+      trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+    else { return ProbeWireAdmission.malformedWire }
+    return wire.withUnsafeBytes {
+      admitVerifiedProbeAttachWire(
+        $0, verifier: verifier, architecture: .x64,
+        hardening: verifiedTestHardening, train: verifiedTestTrain)
+    }
+  }
+
+  guard case .imageRevoked = admission else {
+    Issue.record("a revocation published during verification was missed: \(admission)")
+    return
+  }
+  #expect(sequence.lookups == 2)
+}
+
 @Test func verificationStorageOverlappingImageIsMalformedBeforeCryptography() throws {
   let keys = try #require(VerifiedDeviceKeyFixture())
   let image = try #require(canonicalProbeImage())

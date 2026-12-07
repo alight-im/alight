@@ -1,11 +1,73 @@
 import ProbeAnalysis
+import TarwinCallKernel
+import TarwinObject
+import TarwinObjectCalls
 import TarwinProbe
 import TarwinSecurity
 import TarwinProbeVerified
+import TarwinSync
+import TarwinSyncCalls
+import TarwinSyscall
 
 let verifiedTestTrain = ProbeTrainVersion(year: 26, month: 1, week: 1)
 let verifiedTestHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
 let verifiedX64Text: [UInt8] = [0xf3, 0x0f, 0x1e, 0xfa, 0xc3]  // endbr64; ret
+
+struct MachineCopy: UserCopyPrimitive {
+  func loadUserByte(from address: UInt64) -> UInt8? { nil }
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { false }
+  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
+    false
+  }
+  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool { false }
+}
+
+struct MachineWord: PinnedWaitWord {
+  var physical: WaitAddress { WaitAddress(frame: 0, offset: 0) }
+  func load() -> UInt64? { nil }
+}
+
+/// A minimal ordinary call machine shared by adapter tests. It keeps every
+/// non-probe operation inert so evidence names the verified adapter's added
+/// behavior rather than a second hosted-kernel fixture.
+struct MachineBase: CallMachine {
+  typealias Copy = MachineCopy
+  typealias Word = MachineWord
+
+  var copy: MachineCopy { MachineCopy() }
+  var userRange: Range<UInt64> { 0..<0 }
+  var cpuSlot: Int { 0 }
+  var threadSlot: Int { 0 }
+
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (MachineWord) -> R) -> R? { nil }
+  func critical<R>(_ body: () -> R) -> R { body() }
+  func monotonic() -> UInt64 { 0 }
+  func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
+  func schedule(_ event: AddressChange, deadline: UInt64) {}
+  func park(_ ticket: SleepTicket) -> WaitEnd { .cancelled }
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+  func invalidated(process: UInt64, name: UInt64) {}
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func exitCurrentThread(code: Int64) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation { .invalidArgument }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult { .unsupported }
+}
 
 func verifiedHexBytes(_ hex: String) -> [UInt8] {
   var bytes: [UInt8] = []

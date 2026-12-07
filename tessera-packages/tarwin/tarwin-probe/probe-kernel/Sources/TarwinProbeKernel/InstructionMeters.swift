@@ -28,14 +28,16 @@ public enum ProbeInstructionMeterArmResult: Equatable, Sendable {
 /// The type does not read performance counters itself. An architecture port
 /// performs the hardware reservation and either records that exact completed
 /// fact with `recordArmed(cpu:)` or supplies the reservation operation to
-/// `armAll`. Attachment then queries `armed(cpus:)`, whose cost depends only
-/// on the fixed CPU population, never on the number of probes or hooks.
+/// `armAll`. Attachment then queries `armed(cpus:)` through the monotone
+/// armed count in constant time: the fast path never scans CPU words, probe
+/// history or hook state. Individual CPU evidence remains available through
+/// `armed(cpu:)` for boot diagnostics.
 @safe
 public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
   /// The exact CPU population represented by this bitset.
   public let cpus: UInt64
   private let words: UnsafeMutablePointer<Atomic<UInt64>>
-  private let wordCount: Int
+  private let armedCount: UnsafeMutablePointer<Atomic<UInt64>>
 
   /// Number of 64-bit evidence words needed for `cpus`.
   public static func wordCount(cpus: UInt64) -> UInt64? {
@@ -45,11 +47,15 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
 
   /// Bytes of pinned storage `ProbeInstructionMeters` needs for `cpus`, or
   /// nil when the population or its storage arithmetic cannot be represented.
+  /// The final word is the monotone count used by admission queries; the
+  /// preceding words are per-CPU evidence bits.
   public static func storageBytes(cpus: UInt64) -> UInt64? {
     guard let words = wordCount(cpus: cpus) else { return nil }
     let stride = UInt64(MemoryLayout<Atomic<UInt64>>.stride)
-    let (bytes, overflow) = words.multipliedReportingOverflow(by: stride)
-    return overflow ? nil : bytes
+    let (allWords, overflow) = words.addingReportingOverflow(1)
+    guard !overflow else { return nil }
+    let (bytes, multiplicationOverflow) = allWords.multipliedReportingOverflow(by: stride)
+    return multiplicationOverflow ? nil : bytes
   }
 
   /// Initialize the meter-evidence bitset over pinned storage. The storage
@@ -66,15 +72,16 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
       UInt(bitPattern: base) % UInt(MemoryLayout<Atomic<UInt64>>.alignment) == 0
     else { return nil }
     let count = Int(count64)
-    let typed = unsafe base.bindMemory(to: Atomic<UInt64>.self, capacity: count)
+    let typed = unsafe base.bindMemory(to: Atomic<UInt64>.self, capacity: count + 1)
     var index = 0
     while index < count {
       unsafe typed.advanced(by: index).initialize(to: Atomic(0))
       index += 1
     }
+    unsafe typed.advanced(by: count).initialize(to: Atomic(0))
     self.cpus = cpus
     unsafe self.words = typed
-    self.wordCount = count
+    unsafe self.armedCount = typed.advanced(by: count)
   }
 
   @inline(__always)
@@ -92,17 +99,16 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
   }
 
   /// Whether every CPU below `population` has recorded meter evidence. The
-  /// answer is false when `population` exceeds this object's exact population;
-  /// attach integration validates equality at boot, while this bounded query
-  /// remains total for diagnostic callers.
+  /// answer is false when `population` exceeds this object's exact population.
+  /// Because bits are never cleared and each successfully recorded CPU is
+  /// unique, the monotone count is the complete population answer. The query
+  /// is two loads and comparisons, independent of CPU, probe, hook or
+  /// attachment population. While concurrent boot arming is still publishing
+  /// count increments a query may fail closed; once `recordArmed` has returned
+  /// for every CPU the answer is exact.
   public func armed(cpus population: UInt64) -> Bool {
     guard population != 0, population <= cpus else { return false }
-    var cpu: UInt64 = 0
-    while cpu < population {
-      guard armed(cpu: cpu) else { return false }
-      cpu &+= 1
-    }
-    return true
+    return unsafe armedCount.pointee.load(ordering: .acquiring) >= population
   }
 
   /// Record that the architecture completed `cpu`'s boot-persistent meter
@@ -120,7 +126,10 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
       let exchanged = unsafe word.pointee.compareExchange(
         expected: old, desired: old | location.mask, ordering: .sequentiallyConsistent
       ).exchanged
-      if exchanged { return true }
+      if exchanged {
+        unsafe armedCount.pointee.wrappingAdd(1, ordering: .sequentiallyConsistent)
+        return true
+      }
     }
   }
 
@@ -144,6 +153,83 @@ public struct ProbeInstructionMeters: ~Copyable, @unchecked Sendable {
       cpu &+= 1
     }
     return .armed(newlyArmed: newly)
+  }
+}
+
+/// Read the current kernel-mode retired-instruction counter of `cpu` from
+/// pinned architecture state. The owner may be nil when the architecture's
+/// counter interface is global; when it is present it names boot-pinned state
+/// that outlives the probe composition. The function performs no allocation,
+/// sleeping or I/O and its cost is independent of the CPU, probe, hook and
+/// attachment populations.
+public typealias ProbeInstructionMeterReader =
+  @convention(c) (UnsafeRawPointer?, UInt64) -> UInt64
+
+/// The architecture counter source bound to exact probe meter evidence.
+/// `ProbeInstructionMeters` proves which CPUs have boot-persistent counter
+/// reservations; this value is the missing execution half of that evidence.
+/// It lets probe integration use the architecture's real per-CPU counter
+/// rather than an uncontrolled closure while keeping counter ownership and
+/// register programming in the architecture port.
+///
+/// A read is exposed only for a CPU whose reservation has been recorded.
+/// Because meter evidence is monotone and never disarmed, a successful first
+/// read before a hook hit means both meter samples inside that hit are valid
+/// for the same CPU. Mis-cpu or unarmed reads are nil rather than zero so a
+/// zero hardware reading can never be mistaken for enforcement evidence.
+@safe
+public struct ProbeInstructionMeterSource: @unchecked Sendable {
+  /// The exact CPU population of the bound evidence object.
+  public let cpus: UInt64
+  /// The pinned meter-evidence object whose bits gate counter reads.
+  public let evidence: UnsafePointer<ProbeInstructionMeters>
+  @usableFromInline let owner: UnsafeRawPointer?
+  @usableFromInline let reader: ProbeInstructionMeterReader
+
+  /// Bind `reader` to the pinned meter evidence. `evidence` and `owner` must
+  /// outlive every hook hit that uses this source. The initializer performs
+  /// no hardware operation and does not mark any CPU armed.
+  // Invariant: The caller's lifetime promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(
+    evidence: UnsafePointer<ProbeInstructionMeters>, owner: UnsafeRawPointer?,
+    reader: ProbeInstructionMeterReader
+  ) {
+    unsafe self.cpus = evidence.pointee.cpus
+    unsafe self.evidence = evidence
+    unsafe self.owner = owner
+    unsafe self.reader = reader
+  }
+
+  /// Whether this source names exactly `other` as its evidence object.
+  @inlinable @inline(__always)
+  public func hasEvidence(_ other: UnsafePointer<ProbeInstructionMeters>) -> Bool {
+    unsafe evidence == other
+  }
+
+  /// Whether `cpu` has recorded boot-persistent meter evidence.
+  @inlinable @inline(__always)
+  public func armed(cpu: UInt64) -> Bool {
+    guard cpu < cpus else { return false }
+    return unsafe evidence.pointee.armed(cpu: cpu)
+  }
+
+  /// Whether every CPU in this exact population has recorded evidence. This
+  /// is the constant-time admission query of `ProbeInstructionMeters`.
+  @inlinable @inline(__always)
+  public var admissionArmed: Bool {
+    unsafe evidence.pointee.armed(cpus: cpus)
+  }
+
+  /// Read `cpu`'s current kernel-mode retired-instruction counter, or nil
+  /// when the CPU is outside this population or its reservation has not been
+  /// recorded. The value is opaque except for differences between two reads
+  /// on the same CPU; architectures may wrap their hardware counter and use
+  /// the widening rule documented by their counter package.
+  @inlinable @inline(__always)
+  public func read(cpu: UInt64) -> UInt64? {
+    guard armed(cpu: cpu) else { return nil }
+    return unsafe reader(owner, cpu)
   }
 }
 

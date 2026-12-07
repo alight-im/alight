@@ -150,8 +150,11 @@ struct MirrorPackageFixture {
   var objectBytes: UInt64
 }
 
-func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackageFixture {
-  guard wholeImageSectors >= 2 else { throw MirrorFixtureFailure.invalid }
+func prepareMirrorPackage(
+  wholeImageSectors: UInt64 = 2, deltaEditions: Int = 1
+) throws -> MirrorPackageFixture {
+  guard wholeImageSectors >= 2, deltaEditions >= 1, deltaEditions <= 52
+  else { throw MirrorFixtureFailure.invalid }
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
@@ -173,11 +176,6 @@ func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackage
   let wholeDelta = try mirrorMakeDelta(
     baseRoot: .zero, baseTail: baseTail, targetRoot: targetRoot,
     targetHead: targetHead, targetTail: targetTail, sectors: wholeSectors)
-  let baseRoot = mirrorSha256([UInt8]("earlier base".utf8))
-  let delta = try mirrorMakeDelta(
-    baseRoot: baseRoot, baseTail: targetHead, targetRoot: targetRoot,
-    targetHead: targetHead, targetTail: targetTail, sectors: [targetHead: head])
-
   let bootA = try mirrorMakeBootSet(slot: "A", targetRoot: targetRoot)
   let bootB = try mirrorMakeBootSet(slot: "B", targetRoot: targetRoot)
   let bootSignature = [UInt8]([11, 12, 13, 14])
@@ -209,18 +207,24 @@ func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackage
     try publish("TRAIN-\(letter).SIG", manifestSignature)
   }
 
-  let edition = "FROM-" + mirrorDigestHex(baseRoot)
-  try publish(edition + "/IMAGE-A.TDL", delta)
-  try publish(edition + "/IMAGE-B.TDL", delta)
-  for slot in [BootSlot.a, BootSlot.b] {
-    let letter = slot == .a ? "A" : "B"
-    let bootSet = slot == .a ? bootA : bootB
-    let manifest = try mirrorMakeManifest(
-      train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
-      kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
-      targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: mirrorSha256(delta))
-    try publish(edition + "/TRAIN-\(letter).MAN", manifest)
-    try publish(edition + "/TRAIN-\(letter).SIG", manifestSignature)
+  for deltaIndex in 0..<deltaEditions {
+    let baseRoot = mirrorSha256([UInt8]("earlier base \(deltaIndex)".utf8))
+    let delta = try mirrorMakeDelta(
+      baseRoot: baseRoot, baseTail: targetHead, targetRoot: targetRoot,
+      targetHead: targetHead, targetTail: targetTail, sectors: [targetHead: head])
+    let edition = "FROM-" + mirrorDigestHex(baseRoot)
+    try publish(edition + "/IMAGE-A.TDL", delta)
+    try publish(edition + "/IMAGE-B.TDL", delta)
+    for slot in [BootSlot.a, BootSlot.b] {
+      let letter = slot == .a ? "A" : "B"
+      let bootSet = slot == .a ? bootA : bootB
+      let manifest = try mirrorMakeManifest(
+        train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
+        kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
+        targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: mirrorSha256(delta))
+      try publish(edition + "/TRAIN-\(letter).MAN", manifest)
+      try publish(edition + "/TRAIN-\(letter).SIG", manifestSignature)
+    }
   }
 
   let archive = FileManager.default.temporaryDirectory
@@ -281,6 +285,9 @@ enum MirrorBehavior {
   case conflictingDocumentLengths
   /// A whole-document response whose length field uses a non-decimal sign.
   case signedDocumentLength
+  /// The object's exact bytes after a short server-side delay, used to make
+  /// independent object transfers observably overlap when they are parallel.
+  case delayed
 }
 
 /// A small HTTP/1.1 mirror on a loopback port, answering range requests
@@ -294,10 +301,85 @@ final class MirrorServer: @unchecked Sendable {
   private var running = false
   private var lock = NSLock()
   private var connections: [Int32] = []
+  private var acceptedConnections = 0
+  private var activeRequests = 0
+  private var peakActiveRequests = 0
+  private var activeTargets: [String: Int] = [:]
+  private var requestedTargets: [String: Int] = [:]
+  private var overlappingTargetPairs = Set<String>()
   private(set) var port: UInt16 = 0
 
   init(prefix: String) {
     self.prefix = prefix
+  }
+
+  /// The greatest number of requests the server was answering at once. The
+  /// fixture uses this as evidence that independent object transfers overlap;
+  /// it is never part of the served contract itself.
+  func maximumActiveRequests() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return peakActiveRequests
+  }
+
+  private func requestStarted(_ target: String) {
+    lock.lock()
+    for active in activeTargets.keys {
+      let pair = active < target
+        ? active + "\0" + target
+        : target + "\0" + active
+      overlappingTargetPairs.insert(pair)
+    }
+    activeTargets[target, default: 0] += 1
+    requestedTargets[target, default: 0] += 1
+    activeRequests += 1
+    peakActiveRequests = max(peakActiveRequests, activeRequests)
+    lock.unlock()
+  }
+
+  private func requestFinished(_ target: String) {
+    lock.lock()
+    if let count = activeTargets[target], count > 1 {
+      activeTargets[target] = count - 1
+    } else {
+      activeTargets.removeValue(forKey: target)
+    }
+    activeRequests -= 1
+    lock.unlock()
+  }
+
+  /// How many transport connections the mirror has accepted. Keep-alive
+  /// object transfer must be bounded by worker and slot/prefix-transition
+  /// count, not by however many objects those workers transfer.
+  func acceptedConnectionCount() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return acceptedConnections
+  }
+
+  /// How many requests whose targets contained `fragment` the server has
+  /// accepted. Discovery-before-payload tests use this as evidence that a
+  /// selection refusal costs no image transfer at all.
+  func requestCount(containing fragment: String) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return requestedTargets.reduce(0) { count, target in
+      target.key.contains(fragment) ? count + target.value : count
+    }
+  }
+
+  /// Whether two overlapping requests named targets containing these two
+  /// fragments. Complete-site tests use the pair as evidence that object
+  /// transfer crosses release boundaries rather than serializing releases.
+  func sawOverlap(containing first: String, and second: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return overlappingTargetPairs.contains { pair in
+      let targets = pair.components(separatedBy: "\0")
+      guard targets.count == 2 else { return false }
+      return (targets[0].contains(first) && targets[1].contains(second))
+        || (targets[0].contains(second) && targets[1].contains(first))
+    }
   }
 
   func publish(_ name: String, bytes: [UInt8], behavior: MirrorBehavior = .exact) {
@@ -372,6 +454,7 @@ final class MirrorServer: @unchecked Sendable {
       }
       lock.lock()
       connections.append(connection)
+      acceptedConnections += 1
       lock.unlock()
       Thread.detachNewThread { [weak self] in self?.serve(connection) }
     }
@@ -411,7 +494,17 @@ final class MirrorServer: @unchecked Sendable {
       guard let end = headEnd else { return }
       let head = String(decoding: pending[0..<end], as: UTF8.self)
       pending = []
-      guard let response = answer(head) else { return }
+      var target = ""
+      for line in head.split(separator: "\r\n") where line.hasPrefix("GET ") {
+        let parts = line.split(separator: " ")
+        if parts.count >= 2 { target = String(parts[1]) }
+      }
+      requestStarted(target)
+      guard let response = answer(head) else {
+        requestFinished(target)
+        return
+      }
+      requestFinished(target)
       var remaining = response
       while !remaining.isEmpty {
         let sent = remaining.withUnsafeBytes { buffer in
@@ -446,6 +539,9 @@ final class MirrorServer: @unchecked Sendable {
     guard let entry = objects[target], entry.behavior != .missing else {
       return Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)
     }
+    if entry.behavior == .delayed {
+      Thread.sleep(forTimeInterval: 0.05)
+    }
     var bytes = entry.bytes
     if entry.behavior == .conflictingDocumentLengths, !haveRange {
       var text = "HTTP/1.1 200 OK\r\n"
@@ -459,7 +555,7 @@ final class MirrorServer: @unchecked Sendable {
       return Array(text.utf8) + bytes
     }
     switch entry.behavior {
-    case .exact, .missing, .conflictingDocumentLengths, .signedDocumentLength: break
+    case .exact, .missing, .conflictingDocumentLengths, .signedDocumentLength, .delayed: break
     case .tamper:
       if bytes.count > 1 { bytes[bytes.count / 2] ^= 0x5a }
     case .extend:
@@ -569,6 +665,73 @@ final class MirrorValidationTests: XCTestCase {
     XCTAssertEqual(report.objects, 16)
     XCTAssertEqual(report.bytes, fixture.objectBytes)
     XCTAssertNotEqual(report.treeDigest, .zero)
+  }
+
+  func testIndependentMirrorObjectsValidateInParallel() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel object transfer needs more than one host processor")
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      for object in ["IMAGE-A.TDL", "IMAGE-B.TDL"] {
+        if let bytes = fixture.objects[object] {
+          server.publish(object, bytes: bytes, behavior: .delayed)
+        }
+      }
+    }
+    defer { server.stop() }
+
+    let report = try validate(fixture, server: server)
+
+    XCTAssertEqual(report.objects, 16)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    XCTAssertGreaterThan(server.maximumActiveRequests(), 1)
+  }
+
+  func testConcurrentMirrorFailuresReportTheCanonicalFirstObject() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel failure ordering needs more than one host processor")
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      for object in ["BOOT-A.TIR", "IMAGE-A.TDL"] {
+        if let bytes = fixture.objects[object] {
+          server.publish(object, bytes: bytes, behavior: .tamper)
+        }
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectMismatch(let object, _) = error else {
+        XCTFail("expected objectMismatch, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "BOOT-A.TIR")
+    }
+  }
+
+  func testMaximumEditionMirrorValidationScale() throws {
+    let fixture = try prepareMirrorPackage(deltaEditions: 52)
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture)
+    defer { server.stop() }
+
+    let started = ContinuousClock.now
+    let report = try validate(fixture, server: server)
+    let elapsed = ContinuousClock.now - started
+
+    XCTAssertEqual(report.objects, 322)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    let processorBound = 2 * ProcessInfo.processInfo.activeProcessorCount
+    XCTAssertLessThanOrEqual(
+      server.acceptedConnectionCount(), min(report.objects, processorBound))
+    if report.objects > processorBound {
+      XCTAssertLessThan(server.acceptedConnectionCount(), report.objects)
+    }
+    print("maximum-edition mirror validation: \(report.objects) objects, \(report.bytes) bytes in \(elapsed)")
   }
 
   func testTamperedObjectFailsAtTheDifferingByte() throws {

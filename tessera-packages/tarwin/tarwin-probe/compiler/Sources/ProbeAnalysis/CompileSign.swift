@@ -11,21 +11,27 @@ public enum ProbeCompileSignResult: Sendable {
   case writeFailed
 }
 
+/// One synchronous device-key operation used by the compile pipeline. The
+/// operation never escapes compilation: custody backends with borrowed keyring
+/// or secure-element state can therefore sign without pretending that the
+/// compiler retains their private operation.
+private typealias ProbeImageSigner = (
+  UInt64, (UInt64) -> UInt8, (UInt64, UInt8) -> Bool
+) -> ProbeDeviceImageSigning
+
 /// The compile service's complete verified-native-image pipeline through the
 /// device-key boundary: analyze the structured probe, encode its manifest,
-/// emit the canonical ELF in memory, sign exactly those bytes with both device
-/// key halves, and only then expose image and detached signature through the
-/// caller's output writers. Output storage can still fail partway through the
-/// final copy; any result other than `signed` means the caller must destroy
-/// both partial outputs and present no artifact to the kernel.
-func compileAndSignVerifiedProbeImage(
+/// emit the canonical ELF in memory, sign exactly those bytes, and only then
+/// expose image and detached signature through the caller's output writers.
+/// Output storage can still fail partway through the final copy; any result
+/// other than `signed` means the caller must destroy both partial outputs and
+/// present no artifact to the kernel.
+private func compileAndSignVerifiedProbeImage(
   terms: [ProbeTerm], hook: ProbeHook, hookIdentifier: UInt64,
   maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
   hardening: UInt64,
   codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64,
-  elfFlags: UInt64,
-  ed25519Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
-  mldsa65Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  elfFlags: UInt64, signImage: ProbeImageSigner,
   writeImage: (UInt64, UInt8) -> Bool,
   writeSignature: (UInt64, UInt8) -> Bool
 ) -> ProbeCompileSignResult {
@@ -61,10 +67,9 @@ func compileAndSignVerifiedProbeImage(
   guard imageBytes == plan.imageBytes else { return .imageInvalid }
 
   var signature = [UInt8](repeating: 0, count: Int(ProbeDeviceSignatureLayout.bytes))
-  let signing = signProbeDeviceImage(
-    imageLength: imageBytes, imageByte: { image[Int($0)] },
-    ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign,
-    write: { index, byte in
+  let signing = signImage(
+    imageBytes, { image[Int($0)] },
+    { index, byte in
       guard index < UInt64(signature.count) else { return false }
       signature[Int(index)] = byte
       return true
@@ -85,22 +90,46 @@ func compileAndSignVerifiedProbeImage(
     cost: cost, imageBytes: imageBytes, signatureBytes: ProbeDeviceSignatureLayout.bytes)
 }
 
-/// Decode a bound canonical compiler verification artifact and run the
-/// complete compile/sign pipeline. The artifact is evidence input, not
-/// authority: its compile-input binding is recomputed over the canonical term
-/// prefix and exact native-code/compile facts, every term is analyzed again
-/// before manifest emission, and signing happens only after the emitted ELF
-/// exists. An unbound artifact or a binding mismatch reaches neither emission
-/// nor a private-key operation.
-public func compileAndSignVerifiedProbeArtifact(
-  artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
-  hook: ProbeHook, hookIdentifier: UInt64,
+/// Structured-image compile/sign entry kept as the package's internal testing
+/// boundary. It is the split-primitive adapter over the same synchronous core;
+/// production artifact entry points copy and bind their evidence before using
+/// either this shape or the hybrid operation.
+func compileAndSignVerifiedProbeImage(
+  terms: [ProbeTerm], hook: ProbeHook, hookIdentifier: UInt64,
   maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
   hardening: UInt64,
   codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64,
   elfFlags: UInt64,
   ed25519Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
   mldsa65Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  writeImage: (UInt64, UInt8) -> Bool,
+  writeSignature: (UInt64, UInt8) -> Bool
+) -> ProbeCompileSignResult {
+  compileAndSignVerifiedProbeImage(
+    terms: terms, hook: hook, hookIdentifier: hookIdentifier,
+    maps: maps, architecture: architecture, train: train, hardening: hardening,
+    codeBytes: codeBytes, codeByte: codeByte, entryOffset: entryOffset,
+    elfFlags: elfFlags,
+    signImage: { imageLength, imageByte, write in
+      signProbeDeviceImage(
+        imageLength: imageLength, imageByte: imageByte,
+        ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign, write: write)
+    },
+    writeImage: writeImage, writeSignature: writeSignature)
+}
+
+/// Decode a bound canonical compiler verification artifact and run one
+/// compile/sign pipeline. The artifact is evidence input, not authority: its
+/// compile-input binding is recomputed over the canonical term prefix and
+/// exact native-code/compile facts, every term is analyzed again before
+/// manifest emission, and signing happens only after the emitted ELF exists.
+private func compileAndSignVerifiedProbeArtifact(
+  artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
+  hook: ProbeHook, hookIdentifier: UInt64,
+  maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
+  hardening: UInt64, stackBytes: UInt64,
+  codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64,
+  elfFlags: UInt64, signImage: ProbeImageSigner,
   writeImage: (UInt64, UInt8) -> Bool,
   writeSignature: (UInt64, UInt8) -> Bool
 ) -> ProbeCompileSignResult {
@@ -143,6 +172,7 @@ public func compileAndSignVerifiedProbeArtifact(
     artifactLength: artifact.unboundLength, artifactByte: { artifactBytes[Int($0)] },
     hook: hook, hookIdentifier: hookIdentifier,
     maps: maps, architecture: architecture, train: train, hardening: hardening,
+    stackBytes: stackBytes,
     codeBytes: codeBytes, codeByte: { inputCode[Int($0)] }, entryOffset: entryOffset)
   else { return .artifactInvalid }
   guard expectedBinding == artifact.binding else { return .bindingMismatch }
@@ -150,7 +180,69 @@ public func compileAndSignVerifiedProbeArtifact(
     terms: artifact.terms, hook: hook, hookIdentifier: hookIdentifier,
     maps: maps, architecture: architecture, train: train, hardening: hardening,
     codeBytes: codeBytes, codeByte: { inputCode[Int($0)] }, entryOffset: entryOffset,
+    elfFlags: elfFlags, signImage: signImage,
+    writeImage: writeImage, writeSignature: writeSignature)
+}
+
+/// Decode a bound canonical compiler verification artifact and run the
+/// complete compile/sign pipeline through split primitive signing callbacks.
+/// An unbound artifact or a binding mismatch reaches neither emission nor a
+/// private-key operation.
+public func compileAndSignVerifiedProbeArtifact(
+  artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
+  hook: ProbeHook, hookIdentifier: UInt64,
+  maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
+  hardening: UInt64, stackBytes: UInt64,
+  codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64,
+  elfFlags: UInt64,
+  ed25519Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  mldsa65Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  writeImage: (UInt64, UInt8) -> Bool,
+  writeSignature: (UInt64, UInt8) -> Bool
+) -> ProbeCompileSignResult {
+  compileAndSignVerifiedProbeArtifact(
+    artifactLength: artifactLength, artifactByte: artifactByte,
+    hook: hook, hookIdentifier: hookIdentifier,
+    maps: maps, architecture: architecture, train: train, hardening: hardening,
+    stackBytes: stackBytes,
+    codeBytes: codeBytes, codeByte: codeByte, entryOffset: entryOffset,
     elfFlags: elfFlags,
-    ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign,
+    signImage: { imageLength, imageByte, write in
+      signProbeDeviceImage(
+        imageLength: imageLength, imageByte: imageByte,
+        ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign, write: write)
+    },
+    writeImage: writeImage, writeSignature: writeSignature)
+}
+
+/// Decode a bound canonical compiler verification artifact and run the
+/// complete compile/sign pipeline through one atomic hybrid device-key
+/// operation. This is the preferred boundary for keyring, secure-element and
+/// TPM custody because the two halves cannot be mixed across messages or key
+/// generations inside the compile service. `hybridSign` receives the canonical
+/// signing input and an output buffer of exactly `ProbeDeviceSignatureLayout.bytes`.
+public func compileAndSignVerifiedProbeArtifactHybrid(
+  artifactLength: UInt64, artifactByte: (UInt64) -> UInt8,
+  hook: ProbeHook, hookIdentifier: UInt64,
+  maps: [ProbeMapShape], architecture: ProbeArchitecture, train: ProbeTrainVersion,
+  hardening: UInt64, stackBytes: UInt64,
+  codeBytes: UInt64, codeByte: (UInt64) -> UInt8, entryOffset: UInt64,
+  elfFlags: UInt64,
+  hybridSign: (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer) -> Bool,
+  writeImage: (UInt64, UInt8) -> Bool,
+  writeSignature: (UInt64, UInt8) -> Bool
+) -> ProbeCompileSignResult {
+  compileAndSignVerifiedProbeArtifact(
+    artifactLength: artifactLength, artifactByte: artifactByte,
+    hook: hook, hookIdentifier: hookIdentifier,
+    maps: maps, architecture: architecture, train: train, hardening: hardening,
+    stackBytes: stackBytes,
+    codeBytes: codeBytes, codeByte: codeByte, entryOffset: entryOffset,
+    elfFlags: elfFlags,
+    signImage: { imageLength, imageByte, write in
+      signProbeDeviceImageHybrid(
+        imageLength: imageLength, imageByte: imageByte,
+        hybridSign: hybridSign, write: write)
+    },
     writeImage: writeImage, writeSignature: writeSignature)
 }

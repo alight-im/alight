@@ -45,13 +45,18 @@ public enum TrainMirrorReleaseError: Error, Equatable, CustomStringConvertible {
 
 /// One authenticated train package and the mirror URL prefix it is published
 /// under. The prefix is the catalog layout prefix, never a host path.
+/// `revocations` is this train's canonical TRV1 member when the release
+/// population does not share one member; nil inherits the operation-wide
+/// validation option, or the train's empty member when that is nil too.
 public struct TrainMirrorReleaseSource: Equatable {
   public var releasePrefix: String
   public var packagePath: String
+  public var revocations: [UInt8]?
 
-  public init(releasePrefix: String, packagePath: String) {
+  public init(releasePrefix: String, packagePath: String, revocations: [UInt8]? = nil) {
     self.releasePrefix = releasePrefix
     self.packagePath = packagePath
+    self.revocations = revocations
   }
 }
 
@@ -345,13 +350,13 @@ private func makeMirrorReleaseReport(
 /// same extracted bytes.
 private func stageMirrorReleaseSource(
   _ source: TrainMirrorReleaseSource, staging: URL,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> MirrorReleaseLeaf {
   let releaseRoot = mirrorReleaseRootURL(staging, prefix: source.releasePrefix)
   let objects = releaseRoot.appendingPathComponent("objects", isDirectory: true)
   let contents = try extractTrainPackage(
     path: source.packagePath, directory: objects.path, durable: false)
-  let report = try validate(objects)
+  let report = try validate(objects, source)
   try checkArchiveHeader(contents: contents, report: report)
   let metadata = try deriveMirrorReleaseMetadata(contents: contents, extraction: objects)
   let encodedMetadata = encodeTrainReleaseMetadata(metadata)
@@ -366,7 +371,7 @@ private func stageMirrorReleaseSource(
 
 private func stageTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], output: String,
-  validate: @escaping (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> TrainMirrorReleaseReport {
   try validateMirrorReleasePrefixes(sources)
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
@@ -413,8 +418,10 @@ public func stageTrainMirrorRelease(
   options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorReleaseReport {
   try validatedOptions(options)
-  return try stageTrainMirrorRelease(sources: sources, output: output) { extraction in
-    try validateTrainExtraction(extraction: extraction, options: options)
+  return try stageTrainMirrorRelease(sources: sources, output: output) { extraction, source in
+    var sourceOptions = options
+    if let revocations = source.revocations { sourceOptions.revocations = revocations }
+    return try validateTrainExtraction(extraction: extraction, options: sourceOptions)
   }
 }
 
@@ -425,7 +432,7 @@ func stageTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], output: String,
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainMirrorReleaseReport {
-  try stageTrainMirrorRelease(sources: sources, output: output) { extraction in
+  try stageTrainMirrorRelease(sources: sources, output: output) { extraction, _ in
     try validateTrainPublication(
       directory: extraction, authority: authority, securityFloor: securityFloor)
   }
@@ -436,14 +443,14 @@ func stageTrainMirrorRelease(
 /// validation itself is the exact `mirrorlayoutcheck` contract.
 private func validateMirrorReleaseSource(
   _ source: TrainMirrorReleaseSource, mirrorRoot: URL,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> MirrorReleaseLeaf {
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
   let contents = try extractTrainPackage(
     path: source.packagePath, directory: extraction.path, durable: false)
-  let report = try validate(extraction)
+  let report = try validate(extraction, source)
   try checkArchiveHeader(contents: contents, report: report)
   let metadata = try deriveMirrorReleaseMetadata(contents: contents, extraction: extraction)
   let encodedMetadata = encodeTrainReleaseMetadata(metadata)
@@ -464,7 +471,7 @@ private func validateMirrorReleaseSource(
 
 private func validateTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], mirror: String,
-  validate: @escaping (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL, TrainMirrorReleaseSource) throws -> TrainPublicationReport
 ) throws -> TrainMirrorReleaseReport {
   try validateMirrorReleasePrefixes(sources)
   let mirrorRoot = URL(fileURLWithPath: mirror, isDirectory: true)
@@ -502,8 +509,10 @@ public func validateTrainMirrorRelease(
   options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorReleaseReport {
   try validatedOptions(options)
-  return try validateTrainMirrorRelease(sources: sources, mirror: mirror) { extraction in
-    try validateTrainExtraction(extraction: extraction, options: options)
+  return try validateTrainMirrorRelease(sources: sources, mirror: mirror) { extraction, source in
+    var sourceOptions = options
+    if let revocations = source.revocations { sourceOptions.revocations = revocations }
+    return try validateTrainExtraction(extraction: extraction, options: sourceOptions)
   }
 }
 
@@ -514,7 +523,7 @@ func validateTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], mirror: String,
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainMirrorReleaseReport {
-  try validateTrainMirrorRelease(sources: sources, mirror: mirror) { extraction in
+  try validateTrainMirrorRelease(sources: sources, mirror: mirror) { extraction, _ in
     try validateTrainPublication(
       directory: extraction, authority: authority, securityFloor: securityFloor)
   }

@@ -2,9 +2,9 @@ import Foundation
 import TarwinProbeKernel
 import XCTest
 
-/// Meter arming and admission evidence are indexed bit operations over the
-/// fixed CPU population. They must not become quadratic or scan unrelated
-/// probe state as large CPU populations are represented.
+/// Meter arming is necessarily one architecture operation per CPU, while
+/// admission evidence is one atomic count comparison. The query must not scan
+/// CPU words or unrelated probe state as large CPU populations are represented.
 final class InstructionMeterBenchmarkTests: XCTestCase {
   private static func nanoseconds() -> UInt64 {
     var ts = timespec()
@@ -30,8 +30,9 @@ final class InstructionMeterBenchmarkTests: XCTestCase {
     }
   }
 
-  /// Nanoseconds divided by CPU count for one complete arming pass and one
-  /// admission query. Every timing excludes allocation and installation.
+  /// Nanoseconds divided by CPU count for one complete arming pass, and
+  /// nanoseconds for one complete admission query. Every timing excludes
+  /// allocation and installation.
   private func measure(cpus: UInt64) -> (arm: Double, query: Double) {
     var armBest = UInt64.max
     for _ in 0..<8 {
@@ -68,11 +69,11 @@ final class InstructionMeterBenchmarkTests: XCTestCase {
     XCTAssertTrue(observed)
     return (
       Double(armBest) / Double(cpus),
-      Double(queryBest) / Double(cpus) / 32
+      Double(queryBest) / 32
     )
   }
 
-  func testPerCPUMeterEvidenceCostDoesNotGrowWithPopulation() {
+  func testPerCPUMeterArmingCostIsLinearAndAdmissionQueryCostDoesNotGrowWithPopulation() {
     let small = measure(cpus: 64)
     let large = measure(cpus: 4_096)
     XCTAssertLessThan(large.arm, small.arm * 4 + 500)

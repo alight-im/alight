@@ -1,3 +1,4 @@
+import TarwinABI
 import TarwinCallKernel
 import TarwinObject
 import TarwinProbe
@@ -5,7 +6,33 @@ import TarwinProbeEntries
 import TarwinProbeKernel
 import TarwinProbeVerified
 import TarwinSync
+import TarwinSyscall
 import Testing
+
+private let verifiedProviderCallNumber = UInt64.max - 1
+
+/// A provider used to inspect the machine generation the verified
+/// integration puts inside the composed call chain. Its result is evidence:
+/// the probe-map key must have crossed both machine adapters from the pinned
+/// verified backing, not a separately constructed or incomplete machine.
+private struct ProviderProbe<M: ProbeCallMachine>: CallProvider {
+  var machine: M
+
+  func argumentCount(for number: UInt64) -> UInt32? {
+    number == verifiedProviderCallNumber ? 0 : nil
+  }
+
+  mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool { false }
+
+  mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let key = machine.probeMapKey()
+    return CallResult(
+      status: key.0, detail: key.1,
+      first: UInt64(machine.cpuSlot), second: UInt64(machine.threadSlot))
+  }
+}
 
 private struct CapacityBacking: ProbeVerifiedBacking {
   func sealVerifiedProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool { false }
@@ -16,7 +43,7 @@ private struct CapacityBacking: ProbeVerifiedBacking {
     _ memory: UnsafePointer<ObjectHeader>, bytes: UInt64
   ) -> ProbeMapMemory? { nil }
   func unpinVerifiedProbeMap(_ token: UInt64) {}
-  func verifiedProbeMapKey() -> (UInt64, UInt64) { (0, 0) }
+  func verifiedProbeMapKey() -> (UInt64, UInt64) { (19, 23) }
   func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64) { (0, 0) }
   func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool { false }
 }
@@ -42,7 +69,7 @@ final class ProbeIntegrationSpaceFixture {
   let resources: UnsafeMutablePointer<ResourceDirectory>
   let hooks: UnsafeMutablePointer<ProbeHookDirectory>
   let probes: UnsafeMutablePointer<KernelProbeSpace>
-  private var storage: [UnsafeMutableRawPointer] = []
+  private var storage: [UnsafeMutableRawPointer]
 
   private func allocation<T: ~Copyable>(_ type: T.Type) -> UnsafeMutablePointer<T> {
     let pointer = UnsafeMutablePointer<T>.allocate(capacity: 1)
@@ -73,12 +100,24 @@ final class ProbeIntegrationSpaceFixture {
     policy = ProbeKernelPolicy(
       architecture: .x64, hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
       train: verifiedTestTrain, cpus: cpus, byteQuota: 4096)
-    koids = allocation(KoidSource.self)
+    var initialStorage: [UnsafeMutableRawPointer] = []
+    let koidStorage = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
+    initialStorage.append(UnsafeMutableRawPointer(koidStorage))
+    let objectStorage = UnsafeMutablePointer<KernelObjectSpace>.allocate(capacity: 1)
+    initialStorage.append(UnsafeMutableRawPointer(objectStorage))
+    let resourceStorage = UnsafeMutablePointer<ResourceDirectory>.allocate(capacity: 1)
+    initialStorage.append(UnsafeMutableRawPointer(resourceStorage))
+    let hookStorage = UnsafeMutablePointer<ProbeHookDirectory>.allocate(capacity: 1)
+    initialStorage.append(UnsafeMutableRawPointer(hookStorage))
+    let probeStorage = UnsafeMutablePointer<KernelProbeSpace>.allocate(capacity: 1)
+    initialStorage.append(UnsafeMutableRawPointer(probeStorage))
+    koids = koidStorage
+    objects = objectStorage
+    resources = resourceStorage
+    hooks = hookStorage
+    probes = probeStorage
+    storage = initialStorage
     koids.initialize(to: KoidSource())
-    objects = allocation(KernelObjectSpace.self)
-    resources = allocation(ResourceDirectory.self)
-    hooks = allocation(ProbeHookDirectory.self)
-    probes = allocation(KernelProbeSpace.self)
 
     guard let addressWaits = queue(), let objectWaits = queue() else { return nil }
     let readers = slab(EpochReaderSlot.self, Int(cpus))
@@ -289,6 +328,169 @@ private func withIntegrationVerifier<R>(
         instructionMeters: UnsafePointer(smallMeters))
       #expect(exact != nil)
       #expect(mismatched == nil)
+
+      if let integration = exact {
+        let counterReads = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+        counterReads.initialize(to: 0)
+        defer {
+          counterReads.deinitialize(count: 1)
+          counterReads.deallocate()
+        }
+        let source = ProbeInstructionMeterSource(
+          evidence: UnsafePointer(meters), owner: UnsafeRawPointer(counterReads)
+        ) { owner, cpu in
+          let reads = UnsafeMutableRawPointer(mutating: owner!).assumingMemoryBound(to: UInt64.self)
+          reads.pointee += 1
+          return 1_000 + cpu
+        }
+        let pointObject = UnsafeMutablePointer<ProbeHookPoint>.allocate(capacity: 1)
+        defer { pointObject.deallocate() }
+        guard let hookPoint = ProbeHookPoint(identifier: 1, hook: .tracepoint) else {
+          Issue.record("hook point fixture refused")
+          return
+        }
+        pointObject.initialize(to: hookPoint)
+        defer { pointObject.deinitialize(count: 1) }
+        let point = UnsafePointer(pointObject)
+        var contextReads = 0
+        let inactive = integration.meteredHit(
+          point: point, cpu: 0,
+          context: {
+            contextReads += 1
+            return nil
+          }, meterSource: source)
+        guard case .inactive = inactive else {
+          Issue.record("unarmed metered hit was not inactive")
+          return
+        }
+        #expect(contextReads == 0)
+        #expect(counterReads.pointee == 0)
+        #expect(
+          integration.meteredFilterPacket(
+            point: point, cpu: 0, context: { nil }, meterSource: source,
+            packet: .none, redirectEndpointValid: { _ in true }) == .pass)
+        #expect(
+          integration.meteredFilterEndpoint(
+            point: point, cpu: 0, context: { nil }, meterSource: source,
+            packet: .none))
+        integration.meteredObserve(
+          point: point, cpu: 0, context: { nil }, meterSource: source)
+        #expect(counterReads.pointee == 0)
+
+        // Armed publication cannot compensate for missing meter evidence.
+        // The image token is deliberately invalid: reaching it is a test
+        // failure by crash, while the required fail-closed behavior returns
+        // before entry.
+        let claimed = point.pointee.claim(image: 0x1000)
+        #expect(claimed)
+        let armed = point.pointee.arm(image: 0x1000, worstCaseCost: 1)
+        #expect(armed)
+        let unmetered = integration.meteredHit(
+          point: point, cpu: 0, context: { nil }, meterSource: source)
+        guard case .budgetExceeded = unmetered else {
+          Issue.record("an unmetered armed hit reached the image")
+          return
+        }
+        #expect(
+          integration.meteredFilterPacket(
+            point: point, cpu: 0, context: { nil }, meterSource: source,
+            packet: .none, redirectEndpointValid: { _ in true }) == .drop)
+        #expect(
+          !integration.meteredFilterEndpoint(
+            point: point, cpu: 0, context: { nil }, meterSource: source,
+            packet: .none))
+        integration.meteredObserve(
+          point: point, cpu: 0, context: { nil }, meterSource: source)
+        #expect(counterReads.pointee == 0)
+        let drained = point.pointee.unpublishAndDrain(image: 0x1000)
+        #expect(drained)
+
+        let firstMeterArmed = meters.pointee.recordArmed(cpu: 0)
+        #expect(firstMeterArmed)
+        let secondMeterArmed = meters.pointee.recordArmed(cpu: 1)
+        #expect(secondMeterArmed)
+        let inactiveWithMeters = integration.meteredHit(
+          point: point, cpu: 0, context: { nil }, meterSource: source)
+        guard case .inactive = inactiveWithMeters else {
+          Issue.record("unarmed metered hit with armed counters was not inactive")
+          return
+        }
+        // The unarmed fast path does not sample the hardware counter.
+        #expect(counterReads.pointee == 0)
+
+        let wrongPopulation = ProbeInstructionMeterSource(
+          evidence: UnsafePointer(smallMeters), owner: nil
+        ) { _, cpu in cpu }
+        #expect(wrongPopulation.cpus != integration.probes.pointee.policy.cpus)
+      }
+    }
+  }
+}
+
+@Test func verifiedCallProviderUsesOneMachineGenerationForAttachRoutingAndLifecycle() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let imageSlotBytes = 8192
+  guard let fixture = ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: imageSlotBytes)
+  else {
+    Issue.record("probe-space fixture refused")
+    return
+  }
+  let dispatcherLayout = try #require(ProbeDispatcherStorageLayout(cpus: 2))
+  let dispatcherBacking = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: dispatcherLayout.totalBytes, alignment: 4096)
+  defer { dispatcherBacking.deallocate() }
+  let dispatcherObject = UnsafeMutablePointer<ProbeDispatcher>.allocate(capacity: 1)
+  defer { dispatcherObject.deallocate() }
+  let dispatcher = try #require(
+    dispatcherLayout.install(storage: dispatcherBacking, dispatcherAt: dispatcherObject))
+  defer { dispatcherObject.deinitialize(count: 1) }
+
+  withIntegrationVerifier(keys) { verifier in
+    var backingStore = CapacityBacking()
+    withUnsafePointer(to: &backingStore) { backing in
+      typealias Integration = VerifiedProbeKernelIntegration<
+        ProbeMemoryVerificationTrust, CapacityBacking>
+      guard let integration = Integration(
+        probes: UnsafePointer(fixture.probes), verifier: verifier,
+        backing: backing, dispatcher: UnsafePointer(dispatcher))
+      else {
+        Issue.record("exact integration refused")
+        return
+      }
+
+      // The provider chain never uses this process object in the test: the
+      // invoked number belongs to ProviderProbe, while Probe.attach is only
+      // type/routing evidence. Keeping the storage allocated but uninitialized
+      // avoids a second task-space fixture merely to satisfy the context's
+      // pinned-pointer type.
+      let processMemory = UnsafeMutableRawPointer.allocate(
+        byteCount: MemoryLayout<ProcessCallState>.size,
+        alignment: MemoryLayout<ProcessCallState>.alignment)
+      defer { processMemory.deallocate() }
+      let process = processMemory.assumingMemoryBound(to: ProcessCallState.self)
+      var provider = integration.callProvider(base: MachineBase()) { machine in
+        let calls = KernelCallContext(
+          space: UnsafePointer(fixture.objects), process: process, machine: machine)
+        return (calls, ProviderProbe(machine: machine))
+      }
+
+      #expect(provider.argumentCount(for: TarwinCall.probeAttach) == 7)
+      #expect(provider.argumentCount(for: verifiedProviderCallNumber) == 0)
+      #expect(provider.argumentCount(for: TarwinCall.processExit) == nil)
+
+      let probeSpace = UnsafePointer(fixture.probes)
+      #expect(provider.machine.probes == probeSpace)
+      #expect(provider.machine.base.verifier == verifier)
+      #expect(provider.wrapped.first.context.calls.machine.base.verifier == verifier)
+      #expect(provider.wrapped.first.context.calls.machine.probes == probeSpace)
+      #expect(provider.wrapped.second.machine.base.verifier == verifier)
+      #expect(provider.wrapped.second.machine.probes == probeSpace)
+
+      let result = [UInt64]().withUnsafeBufferPointer {
+        provider.invoke(number: verifiedProviderCallNumber, words: $0)
+      }
+      #expect(result.status == 19)
+      #expect(result.detail == 23)
     }
   }
 }

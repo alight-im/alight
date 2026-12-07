@@ -59,6 +59,8 @@ import Testing
   #expect(entry.low == 48 | (1 << 13) | (1 << 15) | (1 << 16))
   #expect(entry.high == 7 << 24)
   #expect(X64IOAPICRedirectionEntry(vector: 31, destination: 0) == nil)
+  #expect(X64IOAPICRedirectionEntry(vector: 0xfb, destination: 0) != nil)
+  #expect(X64IOAPICRedirectionEntry(vector: 0xfc, destination: 0) == nil)
   #expect(X64IOAPICRedirectionEntry(vector: 48, deliveryMode: .smi, destination: 0) == nil)
 
   let remapped = X64IOAPICRemappableRedirectionEntry(
@@ -80,19 +82,21 @@ import Testing
   #expect(single.data == 0)
 
   guard let highIndex = X64MSIRemappableMessage(
-    index: 0x8123, messageCount: 32, tableEntries: 65_536)
+    index: 0x8120, messageCount: 32, tableEntries: 65_536)
   else {
     Issue.record("high-index message")
     return
   }
-  #expect(highIndex.address == 0xfee0_247c)
+  #expect(highIndex.address == 0xfee0_241c)
   #expect(highIndex.data == 0)
   #expect(highIndex == X64MSIRemappableMessage(
-    index: 0x8123, messageCount: 1, tableEntries: 65_536))
+    index: 0x8120, messageCount: 1, tableEntries: 65_536))
 
   #expect(X64MSIRemappableMessage(index: 31, tableEntries: 32) != nil)
   #expect(X64MSIRemappableMessage(index: 0, messageCount: 32, tableEntries: 32) != nil)
   #expect(X64MSIRemappableMessage(index: 30, messageCount: 4, tableEntries: 32) == nil)
+  #expect(X64MSIRemappableMessage(index: 4, messageCount: 4, tableEntries: 64) != nil)
+  #expect(X64MSIRemappableMessage(index: 5, messageCount: 4, tableEntries: 64) != nil)
   #expect(X64MSIRemappableMessage(index: 32, tableEntries: 32) == nil)
   #expect(X64MSIRemappableMessage(index: 0, tableEntries: 0) == nil)
   #expect(X64MSIRemappableMessage(index: 0, tableEntries: 1) == nil)
@@ -115,6 +119,8 @@ import Testing
   #expect(irte.high == 0x1234 | (UInt64(2) << 16) | (UInt64(1) << 18))
   #expect(irte.low & (1 << 15) == 0)  // device remapping, never posted format
   #expect(X64InterruptRemappingEntry(vector: 31, destination: 9) == nil)
+  #expect(X64InterruptRemappingEntry(vector: 0xfb, destination: 9) != nil)
+  #expect(X64InterruptRemappingEntry(vector: 0xfc, destination: 9) == nil)
   #expect(X64InterruptRemappingEntry(vector: 64, destination: 9, deliveryMode: .smi) == nil)
   #expect(X64InterruptRemappingEntry(vector: 64, destination: 9, sourceID: 1) == nil)
   #expect(X64InterruptRemappingEntry(vector: 64, destination: 9, sourceValidationType: 1) == nil)

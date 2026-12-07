@@ -118,6 +118,9 @@ func layoutTrainWire(
     start: raw.advanced(by: 2048), count: wire.count)
   let overlappingLists = UnsafeMutableBufferPointer<ProbeTrainRevocationListSlot>(
     start: raw.assumingMemoryBound(to: ProbeTrainRevocationListSlot.self), count: 2)
-  #expect(ProbeTrainRevocationDirectory(
-    first: first, second: second, listStorage: overlappingLists) == nil)
+  let overlappingDirectory = ProbeTrainRevocationDirectory(
+    first: first, second: second, listStorage: overlappingLists)
+  var overlapRefused = false
+  if case .none = overlappingDirectory { overlapRefused = true }
+  #expect(overlapRefused)
 }

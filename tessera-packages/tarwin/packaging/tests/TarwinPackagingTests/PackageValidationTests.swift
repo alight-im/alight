@@ -175,6 +175,74 @@ private func preparePackage() throws -> PackageFixture {
     targetRoot: targetRoot, wholeImageBytes: UInt64(wholeDelta.count))
 }
 
+private func freshAuthority(_ fixture: PackageFixture) -> ArchiveFixtureAuthority {
+  ArchiveFixtureAuthority(
+    targetRoot: fixture.targetRoot, kernelDigest: fixture.authority.kernelDigest,
+    securityVersion: fixture.authority.securityVersion)
+}
+
+private func hex(_ digest: Digest256) -> String {
+  var text = ""
+  for index in 0..<32 {
+    let byte = digest.byte(index)
+    for nibble in [byte >> 4, byte & 15] {
+      text.unicodeScalars.append(Unicode.Scalar(nibble < 10 ? 0x30 + nibble : 0x57 + nibble))
+    }
+  }
+  return text
+}
+
+private func addDeltaEdition(
+  publication root: URL, baseRoot: Digest256, targetRoot: Digest256,
+  kernelDigest: Digest256, systemCallTable: Digest256
+) throws {
+  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let second = [UInt8](repeating: 0, count: systemSectorBytes)
+  var head = [UInt8](repeating: 0, count: systemSectorBytes)
+  for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }
+  let delta = try makeDelta(
+    baseRoot: baseRoot, baseTail: 3, targetRoot: targetRoot, targetHead: 4, targetTail: 5,
+    sectors: [3: second, 4: head])
+  let prefix = "FROM-\(hex(baseRoot))/"
+  guard
+    let bootAData = FileManager.default.contents(
+      atPath: root.appendingPathComponent("BOOT-A.TIR").path),
+    let bootBData = FileManager.default.contents(
+      atPath: root.appendingPathComponent("BOOT-B.TIR").path),
+    let bootSignatureData = FileManager.default.contents(
+      atPath: root.appendingPathComponent("BOOT-A.SIG").path)
+  else { throw FixtureFailure.invalid }
+  let bootA = [UInt8](bootAData)
+  let bootB = [UInt8](bootBData)
+  let bootSignature = [UInt8](bootSignatureData)
+  let manifestSignature = [UInt8]([21, 22, 23, 24])
+  try write(root, prefix + "IMAGE-A.TDL", delta)
+  try write(root, prefix + "IMAGE-B.TDL", delta)
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slot == .a ? "A" : "B"
+    let manifest = try makeManifest(
+      train: train, slot: slot, bootSet: slot == .a ? bootA : bootB,
+      bootSignature: bootSignature, kernelDigest: kernelDigest,
+      systemCallTable: systemCallTable, baseRoot: baseRoot, targetRoot: targetRoot,
+      deltaSize: UInt64(delta.count), deltaDigest: sha256(delta))
+    try write(root, prefix + "TRAIN-\(letter).MAN", manifest)
+    try write(root, prefix + "TRAIN-\(letter).SIG", manifestSignature)
+  }
+}
+
+private func regularFileBytes(_ root: URL) throws -> UInt64 {
+  guard let enumerator = FileManager.default.enumerator(
+    at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+  else { throw FixtureFailure.invalid }
+  var total: UInt64 = 0
+  for case let url as URL in enumerator {
+    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard values.isRegularFile == true else { continue }
+    total += UInt64(values.fileSize ?? 0)
+  }
+  return total
+}
+
 private func remove(_ fixture: PackageFixture) {
   try? FileManager.default.removeItem(at: fixture.publication)
   try? FileManager.default.removeItem(atPath: fixture.archive)
@@ -222,6 +290,77 @@ final class PackageValidationTests: XCTestCase {
         error as? TrainPublicationValidationError,
         .bootSetMismatch("security version is below the floor"))
     }
+  }
+
+  func testPublicationValidationEstablishesOneStableExactTreeBinding() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let first = try validateTrainPublication(
+      directory: fixture.publication, authority: freshAuthority(fixture))
+    let second = try validateTrainPublication(
+      directory: fixture.publication, authority: freshAuthority(fixture))
+    let firstTree = try XCTUnwrap(first.tree)
+    XCTAssertEqual(firstTree, try XCTUnwrap(second.tree))
+    XCTAssertEqual(firstTree.bytes, try regularFileBytes(fixture.publication))
+    let options = TrainPublicationValidationOptions(
+      trustedRoots: [TrustedSigningRoot(der: [1, 2, 3], signerClass: .tesseraRelease)],
+      trust: .certified, bootDrivers: ["drivers/nvme"], revocations: nil,
+      now: 1_800_000_000, securityFloor: 0)
+    let firstEvidence = try makeTrainPublicationValidationEvidence(
+      report: first, options: options)
+    let secondEvidence = try makeTrainPublicationValidationEvidence(
+      report: second, options: options)
+    XCTAssertEqual(firstEvidence.operation, .trainPublication)
+    XCTAssertEqual(firstEvidence.subject.bytes, firstTree.bytes)
+    XCTAssertEqual(firstEvidence.subject.digest, firstTree.digest)
+    XCTAssertEqual(secondEvidence, firstEvidence)
+
+    let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: copy) }
+    try FileManager.default.copyItem(at: fixture.publication, to: copy)
+    let copied = try validateTrainPublication(
+      directory: copy, authority: freshAuthority(fixture))
+    XCTAssertEqual(try XCTUnwrap(copied.tree), firstTree)
+  }
+
+  func testPublicationEvidenceNeverSurvivesAChangedAuthenticatedObject() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let report = try validateTrainPublication(
+      directory: fixture.publication, authority: freshAuthority(fixture))
+    XCTAssertNotNil(report.tree)
+
+    let signature = fixture.publication.appendingPathComponent("TRAIN-A.SIG")
+    var bytes = try XCTUnwrap(FileManager.default.contents(atPath: signature.path))
+    bytes[0] ^= 0x80
+    try Data(bytes).write(to: signature)
+    XCTAssertThrowsError(
+      try validateTrainPublication(
+        directory: fixture.publication, authority: freshAuthority(fixture))
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError, .manifestSignature("TRAIN-A.SIG"))
+    }
+  }
+
+  func testPublicationTreeEvidencePopulationReachesTheSignedDeltaBound() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let systemCallTable = sha256([9])
+    for index in 0..<trainPublicationMaximumDeltaEditions {
+      try addDeltaEdition(
+        publication: fixture.publication, baseRoot: sha256([UInt8(index), 77]),
+        targetRoot: fixture.targetRoot, kernelDigest: fixture.authority.kernelDigest,
+        systemCallTable: systemCallTable)
+    }
+    let started = ContinuousClock.now
+    let report = try validateTrainPublication(
+      directory: fixture.publication, authority: freshAuthority(fixture))
+    let elapsed = ContinuousClock.now - started
+    XCTAssertEqual(report.deltaBases.count, trainPublicationMaximumDeltaEditions)
+    let tree = try XCTUnwrap(report.tree)
+    XCTAssertEqual(tree.bytes, try regularFileBytes(fixture.publication))
+    print("maximum-edition publication validation: \(report.deltaBases.count) delta editions in \(elapsed)")
   }
 
   func testAnArchiveOfAnIncompletePublicationNeverAuthenticates() throws {

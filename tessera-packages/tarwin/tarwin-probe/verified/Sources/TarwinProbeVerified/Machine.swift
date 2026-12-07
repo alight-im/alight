@@ -47,7 +47,7 @@ public protocol ProbeVerifiedBacking: ~Copyable {
 public struct VerifiedProbeMachine<
   Base: CallMachine,
   Trust: ProbeVerificationTrust,
-  Backing: ProbeVerifiedBacking
+  Backing: ProbeVerifiedBacking & ~Copyable
 > {
   public typealias Copy = Base.Copy
   public typealias Word = Base.Word
@@ -196,4 +196,12 @@ public struct VerifiedProbeMachine<
   }
 }
 
-extension VerifiedProbeMachine: ProbeCallMachine {}
+/// The machine itself is a copyable adapter: every potentially owning piece
+/// is behind a pinned pointer (`verifier`, `backing` and meter evidence), so
+/// copying the adapter copies no key custody, executable-range ownership or
+/// probe object lifetime. The generic backing may be a noncopyable boot
+/// object; that ownership fact must not leak into the per-thread machine
+/// value merely because the machine names its type.
+extension VerifiedProbeMachine: Copyable where Backing: ~Copyable {}
+
+extension VerifiedProbeMachine: ProbeCallMachine where Backing: ~Copyable {}

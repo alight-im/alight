@@ -101,6 +101,13 @@ public enum ProbeTrainRevocationInstall: Equatable, Sendable {
   case malformed
   case tooLarge
   case nonMonotone
+  /// An initial-trust installation found a train already published. The
+  /// existing publication is left untouched because revocation state is
+  /// monotone and must never be replaced by a second boot identity.
+  case alreadyInstalled
+  /// The copied canonical member is well formed but is not the exact train
+  /// the boot composition authenticates as its initial probe train.
+  case unexpectedTrain
   case busy
 }
 
@@ -239,6 +246,25 @@ public struct ProbeTrainRevocationDirectory: ~Copyable, @unchecked Sendable {
   /// the inactive slot; no publication state was changed.
   @discardableResult
   public func install(_ update: UnsafeRawBufferPointer) -> ProbeTrainRevocationInstall {
+    unsafe install(update, initialTrain: nil)
+  }
+
+  /// Install the first authenticated train only when its copied canonical
+  /// member is exactly `expectedTrain`. The check happens after the input has
+  /// been copied into the inactive slot and validated there, so a mutable or
+  /// racing input cannot pass with one train and publish another. If any
+  /// train is already current the existing publication is authoritative and
+  /// the input is not copied.
+  @discardableResult
+  public func installInitial(
+    _ update: UnsafeRawBufferPointer, expectedTrain: TarwinTrainVersion
+  ) -> ProbeTrainRevocationInstall {
+    unsafe install(update, initialTrain: expectedTrain)
+  }
+
+  private func install(
+    _ update: UnsafeRawBufferPointer, initialTrain: TarwinTrainVersion?
+  ) -> ProbeTrainRevocationInstall {
     guard writer.compareExchange(
       expected: 0, desired: 1, ordering: .sequentiallyConsistent
     ).exchanged else { return .busy }
@@ -247,6 +273,7 @@ public struct ProbeTrainRevocationDirectory: ~Copyable, @unchecked Sendable {
     guard update.count <= capacity else { return .tooLarge }
     guard update.count != 0, let updateBase = update.baseAddress else { return .malformed }
     let nowCurrent = current.load(ordering: .acquiring)
+    if initialTrain != nil, nowCurrent != probeTrainNoCurrent { return .alreadyInstalled }
     let target: UInt64 = nowCurrent == 0 ? 1 : 0
     let targetBytes = unsafe bytes(target)
     guard unsafe !probeTrainRangesOverlap(update, UnsafeRawBufferPointer(targetBytes))
@@ -273,6 +300,10 @@ public struct ProbeTrainRevocationDirectory: ~Copyable, @unchecked Sendable {
       open(target)
       return .malformed
     }
+    if let initialTrain, updateList.train != initialTrain {
+      open(target)
+      return .unexpectedTrain
+    }
 
     if nowCurrent < probeTrainNoCurrent,
       let currentList = unsafe listSlot(nowCurrent).pointee.list,
@@ -291,9 +322,10 @@ public struct ProbeTrainRevocationDirectory: ~Copyable, @unchecked Sendable {
 
 /// Production-shaped live trust for the probe verifier: pinned device public
 /// key halves and certificate serial, external secure-element/TPM provenance,
-/// and the kernel's live train revocation directory. A train update can land
-/// between the verifier's key and image lookups; because updates are monotone
-/// supersets the answer can only become stricter, never revert to unrevoked.
+/// and the kernel's live train revocation directory. Admission consumes one
+/// snapshot taken while a revocation slot is held, so a train update cannot
+/// pair the newer train with the older list; the separate accessors below
+/// are diagnostics, not admission evidence.
 @safe
 public struct ProbeTrainVerificationTrust: ProbeVerificationTrust {
   public let ed25519Key: UnsafeRawBufferPointer
@@ -349,6 +381,28 @@ public struct ProbeTrainVerificationTrust: ProbeVerificationTrust {
   public func probeAdmissionTrain() -> ProbeTrainVersion? {
     guard let train = unsafe directory.pointee.currentTrain() else { return nil }
     return ProbeTrainVersion(year: train.year, month: train.month, week: train.week)
+  }
+
+  /// Read train, signer revocation and build revocation while holding the
+  /// same validated wire slot. The writer cannot replace those bytes until
+  /// the reader count drops, so the three facts cannot span a publication
+  /// boundary even when a train update is copying the inactive slot.
+  public func probeAdmissionFacts(image identifier: ProbeBuildIdentifier) -> ProbeAdmissionFacts? {
+    var encoded = InlineArray<32, UInt8>(repeating: 0)
+    var index = 0
+    while index < 32 {
+      encoded[index] = identifier.byte(UInt64(index))
+      index += 1
+    }
+    return withUnsafeBytes(of: &encoded) { bytes in
+      unsafe directory.pointee.withCurrentRevocationList { list in
+        let train = list.train
+        return ProbeAdmissionFacts(
+          train: ProbeTrainVersion(year: train.year, month: train.month, week: train.week),
+          deviceKeyRevoked: unsafe list.serialRevoked(role: .device, serial: deviceKeySerial),
+          imageRevoked: unsafe list.buildIdentifierRevoked(bytes))
+      }
+    }
   }
 }
 

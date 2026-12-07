@@ -16,17 +16,28 @@ private func withMeters<R>(cpus: UInt64, _ body: (UnsafeMutablePointer<ProbeInst
 
 @Test func instructionMetersBeginUnarmedAndRecordOnlyPopulationCPUs() {
   withMeters(cpus: 130) { meters in
-    #expect(!meters.pointee.armed(cpus: 130))
-    #expect(!meters.pointee.recordArmed(cpu: 130))
-    #expect(meters.pointee.recordArmed(cpu: 0))
-    #expect(meters.pointee.recordArmed(cpu: 64))
-    #expect(meters.pointee.recordArmed(cpu: 129))
-    #expect(!meters.pointee.recordArmed(cpu: 64))
-    #expect(meters.pointee.armed(cpu: 0))
-    #expect(meters.pointee.armed(cpu: 64))
-    #expect(meters.pointee.armed(cpu: 129))
-    #expect(!meters.pointee.armed(cpu: 1))
-    #expect(!meters.pointee.armed(cpus: 130))
+    let initiallyArmed = meters.pointee.armed(cpus: 130)
+    let refusedOutOfRange = meters.pointee.recordArmed(cpu: 130)
+    let cpu0Recorded = meters.pointee.recordArmed(cpu: 0)
+    let cpu64Recorded = meters.pointee.recordArmed(cpu: 64)
+    let cpu129Recorded = meters.pointee.recordArmed(cpu: 129)
+    let cpu64Repeated = meters.pointee.recordArmed(cpu: 64)
+    let cpu0Armed = meters.pointee.armed(cpu: 0)
+    let cpu64Armed = meters.pointee.armed(cpu: 64)
+    let cpu129Armed = meters.pointee.armed(cpu: 129)
+    let cpu1Armed = meters.pointee.armed(cpu: 1)
+    let populationArmed = meters.pointee.armed(cpus: 130)
+    #expect(!initiallyArmed)
+    #expect(!refusedOutOfRange)
+    #expect(cpu0Recorded)
+    #expect(cpu64Recorded)
+    #expect(cpu129Recorded)
+    #expect(!cpu64Repeated)
+    #expect(cpu0Armed)
+    #expect(cpu64Armed)
+    #expect(cpu129Armed)
+    #expect(!cpu1Armed)
+    #expect(!populationArmed)
   }
 }
 
@@ -37,18 +48,20 @@ private func withMeters<R>(cpus: UInt64, _ body: (UnsafeMutablePointer<ProbeInst
       calls.append(cpu)
       return cpu != 3
     }
+    let armedAfterFirst = meters.pointee.armed(cpus: 5)
     #expect(first == .refused(cpu: 3, newlyArmed: 3))
     #expect(calls == [0, 1, 2, 3])
-    #expect(!meters.pointee.armed(cpus: 5))
+    #expect(!armedAfterFirst)
 
     calls.removeAll()
     let retry = meters.pointee.armAll { cpu in
       calls.append(cpu)
       return true
     }
-    #expect(retry == .armed(newlyArmed: 1))
-    #expect(calls == [3])
-    #expect(meters.pointee.armed(cpus: 5))
+    let armedAfterRetry = meters.pointee.armed(cpus: 5)
+    #expect(retry == .armed(newlyArmed: 2))
+    #expect(calls == [3, 4])
+    #expect(armedAfterRetry)
 
     calls.removeAll()
     let complete = meters.pointee.armAll { cpu in
@@ -57,6 +70,30 @@ private func withMeters<R>(cpus: UInt64, _ body: (UnsafeMutablePointer<ProbeInst
     }
     #expect(complete == .armed(newlyArmed: 0))
     #expect(calls.isEmpty)
+  }
+}
+
+@Test func instructionMeterSourceReadsRealCountersOnlyForArmedPopulationCPUs() {
+  withMeters(cpus: 2) { meters in
+    let source = ProbeInstructionMeterSource(evidence: UnsafePointer(meters), owner: nil) { _, cpu in
+      100 + cpu
+    }
+    #expect(source.cpus == 2)
+    #expect(source.hasEvidence(UnsafePointer(meters)))
+    #expect(!source.admissionArmed)
+    #expect(source.read(cpu: 0) == nil)
+
+    let firstRecorded = meters.pointee.recordArmed(cpu: 0)
+    #expect(firstRecorded)
+    #expect(source.read(cpu: 0) == 100)
+    #expect(source.read(cpu: 1) == nil)
+    #expect(!source.admissionArmed)
+
+    let secondRecorded = meters.pointee.recordArmed(cpu: 1)
+    #expect(secondRecorded)
+    #expect(source.admissionArmed)
+    #expect(source.read(cpu: 1) == 101)
+    #expect(source.read(cpu: 2) == nil)
   }
 }
 

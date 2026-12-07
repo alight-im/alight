@@ -142,6 +142,101 @@ final class MirrorSiteTests: XCTestCase {
     XCTAssertGreaterThan(report.treeBytes, report.objectBytes)
   }
 
+  func testCompleteServedMirrorSiteTransfersReleaseObjectsInOneParallelPass() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel object transfer needs more than one host processor")
+    let older = try prepareMirrorSitePackage(week: 1)
+    defer { removeMirrorSitePackage(older) }
+    let newer = try prepareMirrorSitePackage(week: 2)
+    defer { removeMirrorSitePackage(newer) }
+    let inputs = [
+      MirrorSiteInput(releasePrefix: "/older/", package: older),
+      MirrorSiteInput(releasePrefix: "/newer/", package: newer),
+    ]
+    let server = try serveMirrorSite(inputs) { server in
+      for input in inputs {
+        guard let image = input.package.objects["IMAGE-A.TDL"] else { continue }
+        server.publish(
+          mirrorSitePath(
+            root: "/", releasePrefix: input.releasePrefix,
+            suffix: "objects/IMAGE-A.TDL"),
+          bytes: image, behavior: .delayed)
+      }
+    }
+    defer { server.stop() }
+
+    let report = try validateMirrorSite(inputs, server: server)
+
+    XCTAssertEqual(report.objects, older.objects.count + newer.objects.count)
+    XCTAssertTrue(
+      server.sawOverlap(
+        containing: "/newer/objects/IMAGE-A.TDL", and: "/older/objects/IMAGE-A.TDL"))
+  }
+
+  func testCompleteServedMirrorSiteParallelBenchmark() throws {
+    let older = try prepareMirrorSitePackage(week: 1)
+    defer { removeMirrorSitePackage(older) }
+    let newer = try prepareMirrorSitePackage(week: 2)
+    defer { removeMirrorSitePackage(newer) }
+    let inputs = [
+      MirrorSiteInput(releasePrefix: "/older/", package: older),
+      MirrorSiteInput(releasePrefix: "/newer/", package: newer),
+    ]
+    let server = try serveMirrorSite(inputs)
+    defer { server.stop() }
+
+    let started = ContinuousClock.now
+    let report = try validateMirrorSite(inputs, server: server)
+    let elapsed = ContinuousClock.now - started
+
+    XCTAssertEqual(report.objects, older.objects.count + newer.objects.count)
+    XCTAssertEqual(report.objectBytes, older.objectBytes + newer.objectBytes)
+    print(
+      "complete mirror site validation: \(report.releases.count) releases, "
+        + "\(report.objects) objects, \(report.objectBytes) bytes in \(elapsed)")
+  }
+
+  func testConcurrentSiteFailuresReportTheCanonicalReleaseOrder() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel failure ordering needs more than one host processor")
+    let older = try prepareMirrorSitePackage(week: 1)
+    defer { removeMirrorSitePackage(older) }
+    let newer = try prepareMirrorSitePackage(week: 2)
+    defer { removeMirrorSitePackage(newer) }
+    let inputs = [
+      MirrorSiteInput(releasePrefix: "/older/", package: older),
+      MirrorSiteInput(releasePrefix: "/newer/", package: newer),
+    ]
+    let server = try serveMirrorSite(inputs) { server in
+      if let image = newer.objects["IMAGE-A.TDL"] {
+        server.publish(
+          mirrorSitePath(
+            root: "/", releasePrefix: "/newer/", suffix: "objects/IMAGE-A.TDL"),
+          bytes: image, behavior: .tamper)
+      }
+      if let boot = older.objects["BOOT-A.TIR"] {
+        server.publish(
+          mirrorSitePath(
+            root: "/", releasePrefix: "/older/", suffix: "objects/BOOT-A.TIR"),
+          bytes: boot, behavior: .tamper)
+      }
+    }
+    defer { server.stop() }
+
+    // `/newer/` precedes `/older/` in prefix byte order, so its image failure
+    // is the sequential pass's first failure even though the older release's
+    // boot-set object is earlier inside its own object inventory.
+    XCTAssertThrowsError(try validateMirrorSite(inputs, server: server)) { error in
+      guard case TrainMirrorValidationError.objectMismatch(let object, _) = error else {
+        XCTFail("expected objectMismatch, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "IMAGE-A.TDL")
+    }
+  }
+
   func testOverlappingReleasePrefixesRefuseBeforeTouchingPackages() throws {
     let authority = MirrorFixtureAuthority(
       targetRoot: .zero, kernelDigest: .zero, securityVersion: 0)

@@ -48,6 +48,8 @@ let package = Package(
         .product(name: "TarwinProbeSecurity", package: "tarwin-probe"),
         .product(name: "TarwinProbeKernel", package: "TarwinProbeKernel"),
         .product(name: "ProbeAnalysis", package: "compiler"),
+        .product(name: "ProbeBuild", package: "compiler"),
         .product(name: "TarwinSecurity", package: "TarwinSecurity"),
+        .product(name: "TarwinABI", package: "TarwinSyscall"),
       ]),
   ])

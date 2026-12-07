@@ -25,7 +25,9 @@ public struct TrainPublicationValidationOptions {
   public var bootDrivers: [String]
   /// The canonical revocation member certificates are checked against. Nil
   /// uses an empty list of the publication's train and is suitable only for a
-  /// train known to revoke nothing.
+  /// train known to revoke nothing. An explicit member must embed that same
+  /// train version; validation rejects cross-train revocation evidence before
+  /// composing the authority.
   public var revocations: [UInt8]?
   /// Trusted certificate-validation instant, seconds since the Unix epoch.
   public var now: Int64
@@ -177,6 +179,14 @@ func withPlatformAuthority<R>(
     guard let revocationList = RevocationWireList(revocationBytes) else {
       throw TrainPublicationValidationError.invalidOptions("revocations are not a canonical revocation member")
     }
+    // TRV1 is train-carried evidence: a member naming one train can never
+    // authenticate or revoke signatures for another. Packaging otherwise
+    // composes authorities for every train a mirror carries, so the train
+    // boundary is enforced when the authority is formed rather than left as
+    // an operator convention.
+    guard revocationList.train == train else {
+      throw TrainPublicationValidationError.invalidOptions("revocations are for a different train")
+    }
     return try driverPointers.withUnsafeBufferPointer { drivers in
       guard let platform = PlatformTrainAuthority(
         roots: ExactSigningRoots(roots: options.trustedRoots), trust: options.trust,
@@ -192,7 +202,10 @@ func withPlatformAuthority<R>(
 
 /// Validate a published train directory under explicit installation trust.
 /// The directory layout is defined by `tarwin-train-publish`; this function
-/// independently checks every object a device can use from it.
+/// independently checks every object a device can use from it. The returned
+/// report also carries the canonical object-tree binding established during
+/// that same validation pass, so train-publication evidence never reopens a
+/// mutable publication object to reconstruct what was authenticated.
 public func validateTrainPublication(
   directory path: String, options: TrainPublicationValidationOptions
 ) throws -> TrainPublicationReport {
@@ -276,6 +289,14 @@ func authenticateRecoveryBootSet(
   return try revocations.withUnsafeBytes { revocationBytes in
     guard let revocationList = RevocationWireList(revocationBytes) else {
       throw TrainPublicationValidationError.invalidOptions("revocations are not a canonical revocation member")
+    }
+    // TRV1 is train-carried evidence: a member naming one train can never
+    // authenticate or revoke signatures for another. Packaging otherwise
+    // composes authorities for every train a mirror carries, so the train
+    // boundary is enforced when the authority is formed rather than left as
+    // an operator convention.
+    guard revocationList.train == train else {
+      throw TrainPublicationValidationError.invalidOptions("revocations are for a different train")
     }
     return try archiveBytes.withUnsafeBytes { archive in
       try signatureBytes.withUnsafeBytes { signature in

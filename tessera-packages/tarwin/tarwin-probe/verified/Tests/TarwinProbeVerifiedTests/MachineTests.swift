@@ -9,62 +9,6 @@ import TarwinSyncCalls
 import TarwinSyscall
 import Testing
 
-private struct MachineCopy: UserCopyPrimitive {
-  func loadUserByte(from address: UInt64) -> UInt8? { nil }
-  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { false }
-  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
-    false
-  }
-  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool { false }
-}
-
-private struct MachineWord: PinnedWaitWord {
-  var physical: WaitAddress { WaitAddress(frame: 0, offset: 0) }
-  func load() -> UInt64? { nil }
-}
-
-/// The verified machine only forwards ordinary call-machine behavior. This
-/// minimal conformer keeps the probe-specific tests focused on the adapter's
-/// added behavior rather than on a second copy of the kernel host fixture.
-private struct MachineBase: CallMachine {
-  typealias Copy = MachineCopy
-  typealias Word = MachineWord
-
-  var copy: MachineCopy { MachineCopy() }
-  var userRange: Range<UInt64> { 0..<0 }
-  var cpuSlot: Int { 0 }
-  var threadSlot: Int { 0 }
-
-  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (MachineWord) -> R) -> R? { nil }
-  func critical<R>(_ body: () -> R) -> R { body() }
-  func monotonic() -> UInt64 { 0 }
-  func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
-  func schedule(_ event: AddressChange, deadline: UInt64) {}
-  func park(_ ticket: SleepTicket) -> WaitEnd { .cancelled }
-  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
-  func objectInfo(
-    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
-    bytesAvailable: UInt64
-  ) -> ObjectInfoOutcome { .unsupported }
-  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
-  func invalidated(process: UInt64, name: UInt64) {}
-  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
-  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
-  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
-  func exitCurrentThread(code: Int64) {}
-  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
-  func prepareThread(
-    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
-    of process: UnsafeMutablePointer<ProcessCallState>
-  ) -> ThreadPreparation { .invalidArgument }
-  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
-  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
-  func apply(
-    _ policy: ThreadPolicy, toThread thread: UInt64,
-    of process: UnsafeMutablePointer<ProcessCallState>
-  ) -> ThreadApplyResult { .unsupported }
-}
-
 private final class MachineBackingState {
   var events: [String] = []
   var failTextSeal = false
@@ -219,10 +163,12 @@ private func withMachineVerifier<R>(
       // per-CPU evidence. The state event list proves the backing method was
       // not consulted once exact evidence was supplied.
       #expect(!machine.probeInstructionMetersArmed(cpus: 2))
-      #expect(meters.pointee.recordArmed(cpu: 0))
+      let cpu0Armed = meters.pointee.recordArmed(cpu: 0)
+      #expect(cpu0Armed)
       #expect(machine.probeInstructionMetersArmed(cpus: 1))
       #expect(!machine.probeInstructionMetersArmed(cpus: 2))
-      #expect(meters.pointee.recordArmed(cpu: 1))
+      let cpu1Armed = meters.pointee.recordArmed(cpu: 1)
+      #expect(cpu1Armed)
       #expect(machine.probeInstructionMetersArmed(cpus: 2))
       #expect(!machine.probeInstructionMetersArmed(cpus: 3))
       #expect(state.events.isEmpty)

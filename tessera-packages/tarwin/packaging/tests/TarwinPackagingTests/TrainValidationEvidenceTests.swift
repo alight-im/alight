@@ -20,7 +20,8 @@ private func evidencePublication() throws -> TrainPublicationReport {
     train: train, systemRoot: evidenceDigest([1]), securityVersion: 7,
     kernelDigest: evidenceDigest([2]), wholeImageBytes: 123_456, kernelChanged: true,
     firmwareChanged: false, tarbootChanged: false, trainWindow: TrainWindow(first: train),
-    deltaBases: [evidenceDigest([3]), evidenceDigest([4])], kernelArchitecture: .aarch64)
+    deltaBases: [evidenceDigest([3]), evidenceDigest([4])], kernelArchitecture: .aarch64,
+    tree: TrainPublicationTreeEvidence(bytes: 98_765, digest: evidenceDigest([5, 5])))
 }
 
 private func evidenceOptions(now: Int64 = 1_800_000_000) -> TrainPublicationValidationOptions {
@@ -81,8 +82,21 @@ private func evidenceMetadata(
     kernelChanged: train.kernelChanged, firmwareChanged: train.firmwareChanged,
     tarbootChanged: train.tarbootChanged, trainWindow: train.trainWindow,
     editions: [
-      TrainReleaseEdition(baseRoot: .zero, imageSize: train.wholeImageBytes, digest: evidenceDigest([4, 4]))
+      TrainReleaseEdition(baseRoot: .zero, imageSize: train.wholeImageBytes, imageDigest: evidenceDigest([4, 4]))
     ])
+}
+
+private func evidenceMirrorFetchReport() throws -> TrainMirrorFetchReport {
+  let train = try evidencePublication()
+  let entry = TrainReleaseCatalogEntry(
+    releasePrefix: "/trains/aarch64/", train: train.train, securityVersion: train.securityVersion,
+    kernelArchitecture: .aarch64, systemRoot: train.systemRoot,
+    packageDigest: evidenceDigest([6, 6]), packageBytes: 12_345,
+    metadataBytes: 240, metadataDigest: evidenceDigest([6, 7]))
+  let metadata = evidenceMetadata(for: train, entry: entry)
+  return TrainMirrorFetchReport(
+    train: train, metadata: metadata, objects: 16, bytes: 4_096,
+    packageDigest: entry.packageDigest, packageBytes: entry.packageBytes, formatVersion: 2)
 }
 
 private func evidenceMirrorSiteReport() throws -> TrainMirrorSiteReport {
@@ -136,6 +150,37 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(try checkTrainValidationEvidence(path: output, expected: evidence), evidence)
     let written = try XCTUnwrap(FileManager.default.contents(atPath: output))
     XCTAssertEqual([UInt8](written), encoded)
+  }
+
+  func testPublicationEvidenceUsesTheValidationEstablishedObjectTree() throws {
+    let report = try evidencePublication()
+    let tree = try XCTUnwrap(report.tree)
+    let evidence = try makeTrainPublicationValidationEvidence(
+      report: report, options: evidenceOptions())
+
+    XCTAssertEqual(evidence.operation, .trainPublication)
+    XCTAssertEqual(evidence.subject.bytes, tree.bytes)
+    XCTAssertEqual(evidence.subject.digest, tree.digest)
+    XCTAssertNil(evidence.trainPopulation)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+
+    var changed = report
+    changed.tree = TrainPublicationTreeEvidence(
+      bytes: tree.bytes, digest: evidenceDigest([5, 6]))
+    let changedEvidence = try makeTrainPublicationValidationEvidence(
+      report: changed, options: evidenceOptions())
+    XCTAssertNotEqual(changedEvidence, evidence)
+    XCTAssertNotEqual(changedEvidence.subject.digest, evidence.subject.digest)
+
+    var synthetic = report
+    synthetic.tree = nil
+    XCTAssertThrowsError(
+      try makeTrainPublicationValidationEvidence(report: synthetic, options: evidenceOptions())
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("publication tree evidence is absent"))
+    }
   }
 
   func testLayoutEvidenceUsesTheCanonicalInventoryAsItsSubject() throws {
@@ -243,6 +288,32 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(changedEvidence.subject, evidence.subject)
   }
 
+  func testServedMirrorFetchEvidenceBindsTheRetainedPackageAndReconstruction() throws {
+    let report = try evidenceMirrorFetchReport()
+    let evidence = try makeTrainMirrorFetchValidationEvidence(
+      report: report, options: evidenceOptions())
+
+    XCTAssertEqual(evidence.operation, .servedMirrorFetch)
+    XCTAssertEqual(evidence.subject.bytes, report.packageBytes)
+    XCTAssertEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertNil(evidence.trainPopulation)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+
+    var changedFormat = report
+    changedFormat.formatVersion = 1
+    let changedFormatEvidence = try makeTrainMirrorFetchValidationEvidence(
+      report: changedFormat, options: evidenceOptions())
+    XCTAssertNotEqual(changedFormatEvidence.outcomeDigest, evidence.outcomeDigest)
+    XCTAssertEqual(changedFormatEvidence.subject, evidence.subject)
+
+    var changedMetadata = report
+    changedMetadata.metadata.editions[0].imageSize += 1
+    let changedMetadataEvidence = try makeTrainMirrorFetchValidationEvidence(
+      report: changedMetadata, options: evidenceOptions())
+    XCTAssertNotEqual(changedMetadataEvidence.outcomeDigest, evidence.outcomeDigest)
+  }
+
   func testServedMirrorSiteEvidenceRoundTripsAsATrainPopulationRecord() throws {
     let report = try evidenceMirrorSiteReport()
     let evidence = try makeTrainMirrorSiteValidationEvidence(
@@ -322,6 +393,43 @@ final class TrainValidationEvidenceTests: XCTestCase {
       report: report, options: explicitOptions)
     XCTAssertEqual(explicitPolicy.revocationBytes, 6)
     XCTAssertNotEqual(explicitPolicy.policyDigest, base.policyDigest)
+  }
+
+  func testMirrorReleaseEvidenceBindsReleaseSpecificRevocationsInPopulationOrder() throws {
+    let report = try evidenceMirrorReleaseReport()
+    let firstTrain = report.trains[0].train
+    var firstRevocations = emptyRevocations(train: firstTrain)
+    // One canonical serial entry: role release, serial length one, serial 0x42.
+    firstRevocations[12] = 1
+    firstRevocations.append(contentsOf: [0, 1, 0, 0, 0x42])
+    firstRevocations.append(contentsOf: [UInt8](repeating: 0, count: 19))
+
+    let base = try makeTrainMirrorReleaseValidationEvidence(
+      report: report, options: evidenceOptions())
+    let bound = try makeTrainMirrorReleaseValidationEvidence(
+      report: report, options: evidenceOptions(),
+      sourceRevocations: ["/trains/aarch64/": firstRevocations])
+    XCTAssertEqual(base.revocationBytes, 40)
+    XCTAssertEqual(bound.revocationBytes, 64)
+    XCTAssertNotEqual(bound.policyDigest, base.policyDigest)
+
+    // The same member attached to the other catalog prefix changes the
+    // population transcript rather than merely the presence of the bytes.
+    let rebound = try makeTrainMirrorReleaseValidationEvidence(
+      report: report, options: evidenceOptions(),
+      sourceRevocations: ["/trains/x64/": firstRevocations])
+    XCTAssertEqual(rebound.revocationBytes, bound.revocationBytes)
+    XCTAssertNotEqual(rebound.policyDigest, bound.policyDigest)
+
+    XCTAssertThrowsError(
+      try makeTrainMirrorReleaseValidationEvidence(
+        report: report, options: evidenceOptions(),
+        sourceRevocations: ["/trains/foreign/": firstRevocations])
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("revocation source prefix is absent"))
+    }
   }
 
   func testMirrorReleaseEvidenceRejectsAnInconsistentReportPopulation() throws {

@@ -1,3 +1,5 @@
+import Foundation
+import ProbeBuild
 import TarwinObject
 import TarwinProbe
 import TarwinProbeEntries
@@ -40,7 +42,8 @@ private func installBootLayout(
   backingStore: UnsafeMutablePointer<BootStore>,
   dispatcher: UnsafeMutablePointer<ProbeDispatcher>,
   instructionMeters: UnsafeMutablePointer<ProbeInstructionMeters>,
-  policy: ProbeKernelPolicy
+  policy: ProbeKernelPolicy,
+  initialTrust: VerifiedProbeBootInitialTrust? = nil
 ) -> BootObjects? {
   guard let trainRegion = layout.trainStorage(in: storage) else { return nil }
   return layout.install(
@@ -57,7 +60,7 @@ private func installBootLayout(
     trust: { directory in
       layout.trainLayout.trust(in: trainRegion, directory: directory, thisDevice: true)
     },
-    ports: BootLayoutPorts())
+    ports: BootLayoutPorts(), initialTrust: initialTrust)
 }
 
 private final class BootObjectAllocations {
@@ -87,6 +90,61 @@ private final class BootObjectAllocations {
     revocationDirectory.deinitialize(count: 1)
     probeSpace.deinitialize(count: 1)
     hookDirectory.deinitialize(count: 1)
+  }
+}
+
+private func withBootProbeKeyring<R>(
+  keys: VerifiedDeviceKeyFixture,
+  _ body: (UnsafePointer<KernelKeyring>, UInt64, UInt64) -> R
+) -> R? {
+  var slots = [KeyringSlot](repeating: KeyringSlot(), count: 4)
+  return slots.withUnsafeMutableBufferPointer { storage in
+    guard var keyring = KernelKeyring(storage: storage) else { return nil }
+    var edSeed = keys.edSeed
+    var mlSeed = keys.mlSeed
+    guard let classical = edSeed.withUnsafeMutableBytes({
+      keyring.install(material: $0, as: .signing)
+    }), let postQuantum = mlSeed.withUnsafeMutableBytes({
+      keyring.install(material: $0, as: .postQuantumSigning)
+    }) else { return nil }
+    let pinned = UnsafeMutablePointer<KernelKeyring>.allocate(capacity: 1)
+    pinned.initialize(to: keyring)
+    defer {
+      pinned.deinitialize(count: 1)
+      pinned.deallocate()
+    }
+    return body(UnsafePointer(pinned), classical, postQuantum)
+  }
+}
+
+private func installBootWithIdentity(
+  layout: BootLayout,
+  storage: UnsafeMutableRawBufferPointer,
+  fixture: ProbeIntegrationSpaceFixture,
+  objects: BootObjectAllocations,
+  keyring: UnsafePointer<KernelKeyring>,
+  classical: UInt64,
+  postQuantum: UInt64,
+  serialBytes: [UInt8],
+  trainWireBytes: [UInt8]
+) -> BootObjects? {
+  var keyWork = [Int32](repeating: 0, count: mldsa65SigningWorkCount)
+  return keyWork.withUnsafeMutableBufferPointer { work in
+    serialBytes.withUnsafeBytes { serial in
+      trainWireBytes.withUnsafeBytes { train in
+        let identity = VerifiedProbeBootInitialTrust(
+          keyring: keyring, classical: classical, postQuantum: postQuantum,
+          deviceSerial: serial, initialTrain: train,
+          expectedTrain: verifiedTestTrain, keyWork: work)
+        return installBootLayout(
+          layout, storage: storage, fixture: fixture,
+          hookDirectory: objects.hookDirectory, probeSpace: objects.probeSpace,
+          revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
+          backingStore: objects.backingStore, dispatcher: objects.dispatcher,
+          instructionMeters: objects.instructionMeters, policy: fixture.policy,
+          initialTrust: identity)
+      }
+    }
   }
 }
 
@@ -173,43 +231,48 @@ private final class BootObjectAllocations {
     backingStore: objects.backingStore, dispatcher: objects.dispatcher,
     instructionMeters: objects.instructionMeters, policy: wrongPolicy) == nil)
 
-  let installed = try #require(installBootLayout(
-    layout, storage: storage, fixture: kernel,
-    hookDirectory: objects.hookDirectory, probeSpace: objects.probeSpace,
-    revocationDirectory: objects.revocationDirectory, verifier: objects.verifier,
-    backingStore: objects.backingStore, dispatcher: objects.dispatcher,
-    instructionMeters: objects.instructionMeters, policy: kernel.policy))
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let installed = try #require(withBootProbeKeyring(keys: keys) { keyring, classical, postQuantum in
+    installBootWithIdentity(
+      layout: layout, storage: storage, fixture: kernel, objects: objects,
+      keyring: keyring, classical: classical, postQuantum: postQuantum,
+      serialBytes: [9], trainWireBytes: trainWire)
+  } ?? nil)
   defer { objects.deinitializeInstalled() }
   #expect(installed.probeSpace == objects.probeSpace)
   #expect(installed.integration() != nil)
+  let composition = try #require(VerifiedProbeBootComposition(objects: installed))
+  #expect(composition.architecture.currentFrame(cpu: 0) == nil)
+  #expect(composition.architecture.recovery(programCounter: 0x1000, cpu: 0) == nil)
+  let compositionMeterSource = composition.meterSource(owner: nil) { _, cpu in cpu }
+  #expect(compositionMeterSource.cpus == kernel.policy.cpus)
+  #expect(compositionMeterSource.hasEvidence(UnsafePointer(objects.instructionMeters)))
+  let inactiveHook = UnsafeMutablePointer<ProbeHookPoint>.allocate(capacity: 1)
+  defer { inactiveHook.deallocate() }
+  if let hookPoint = ProbeHookPoint(identifier: 1, hook: .tracepoint) {
+    inactiveHook.initialize(to: hookPoint)
+    let inactive = composition.meteredHit(
+      point: UnsafePointer(inactiveHook), cpu: 0, context: { nil }, owner: nil,
+      reader: { _, cpu in cpu })
+    guard case .inactive = inactive else {
+      Issue.record("composition rebound an unarmed hit as active")
+      return
+    }
+    inactiveHook.deinitialize(count: 1)
+  }
 
   let trainRegion = try #require(layout.trainStorage(in: storage))
-  let keys = try #require(VerifiedDeviceKeyFixture())
   let edDestination = try #require(layout.trainLayout.ed25519Key(in: trainRegion))
   let mlDestination = try #require(layout.trainLayout.mldsa65Key(in: trainRegion))
-  keys.edPublic.withUnsafeBytes { key in
-    edDestination.copyMemory(from: key)
-  }
-  keys.mlPublic.withUnsafeBytes { key in
-    mlDestination.copyMemory(from: key)
-  }
-  ([9] as [UInt8]).withUnsafeBytes { serial in
-    #expect(layout.trainLayout.installDeviceSerial(in: trainRegion, serial: serial))
-  }
+  let serialDestination = try #require(layout.trainLayout.deviceSerial(in: trainRegion))
+  #expect(Array(edDestination) == keys.edPublic)
+  #expect(Array(mlDestination) == keys.mlPublic)
+  #expect(Array(serialDestination) == [9])
+  let publishedTrain = objects.revocationDirectory.pointee.currentTrain()
+  #expect(publishedTrain == TarwinTrainVersion(year: 26, month: 1, week: 1))
 
   let image = try #require(canonicalProbeImage(hookIdentifier: installed.canonicalHooks.audit))
   let signed = try #require(keys.signedWire(image: image))
-  let beforeTrain = signed.withUnsafeBytes {
-    admitVerifiedProbeAttachWire(
-      $0, verifier: objects.verifier.pointee, architecture: .x64,
-      hardening: verifiedTestHardening, train: verifiedTestTrain)
-  }
-  #expect(beforeTrain == .trainUnavailable)
-
-  trainWire.withUnsafeBytes { update in
-    #expect(objects.revocationDirectory.pointee.install(update) == .installed(
-      TarwinTrainVersion(year: 26, month: 1, week: 1)!))
-  }
   let afterTrain = signed.withUnsafeBytes {
     admitVerifiedProbeAttachWire(
       $0, verifier: objects.verifier.pointee, architecture: .x64,
@@ -221,14 +284,131 @@ private final class BootObjectAllocations {
   }
   #expect(verifiedProbeImageMatchesAttachment(
     admitted, hook: .audit, hookIdentifier: installed.canonicalHooks.audit, mapCount: 0))
-  #expect(objects.dispatcher.pointee.cpus == 2)
-  #expect(objects.hookDirectory.pointee.hook(installed.canonicalHooks.audit) == .audit)
+  let installedDispatcherCPUs = objects.dispatcher.pointee.cpus
+  let canonicalAuditHook = objects.hookDirectory.pointee.hook(installed.canonicalHooks.audit)
+  #expect(installedDispatcherCPUs == 2)
+  #expect(canonicalAuditHook == .audit)
   #expect(ProbeCanonicalHookSet.adopt(from: objects.hookDirectory.pointee) == installed.canonicalHooks)
-  #expect(!objects.instructionMeters.pointee.armed(cpus: 2))
-  #expect(installed.armInstructionMeters({ _ in true }) == .armed(newlyArmed: 2))
-  #expect(objects.instructionMeters.pointee.armed(cpus: 2))
+  let metersArmedBefore = objects.instructionMeters.pointee.armed(cpus: 2)
+  #expect(!metersArmedBefore)
+  #expect(composition.armInstructionMeters({ _ in true }) == .armed(newlyArmed: 2))
+  let metersArmedAfter = objects.instructionMeters.pointee.armed(cpus: 2)
+  #expect(metersArmedAfter)
   let additionalTracepoint = objects.hookDirectory.pointee.register(.tracepoint)
   #expect(additionalTracepoint == installed.canonicalHooks.audit + 1)
   #expect(ProbeCanonicalHookSet.adopt(from: objects.hookDirectory.pointee) == installed.canonicalHooks)
-  #expect(objects.hookDirectory.pointee.point(installed.canonicalHooks.audit) != nil)
+  let canonicalAuditPoint = objects.hookDirectory.pointee.point(installed.canonicalHooks.audit)
+  #expect(canonicalAuditPoint != nil)
+}
+
+@Test func initialTrustTrainMismatchFailsBeforeBootObjectsArePublished() throws {
+  let kernel = try #require(ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: 8192))
+  let correctWire = layoutTrainWire()
+  let wrongWire = layoutTrainWire(week: 2)
+  let layout = try #require(BootLayout(
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 7, cpus: 2,
+    revocationCapacity: correctWire.count, deviceSerialBytes: 1))
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 4096)
+  defer { storage.deallocate() }
+  let objects = BootObjectAllocations()
+  let keys = try #require(VerifiedDeviceKeyFixture())
+
+  let refused = withBootProbeKeyring(keys: keys) { keyring, classical, postQuantum in
+    installBootWithIdentity(
+      layout: layout, storage: storage, fixture: kernel, objects: objects,
+      keyring: keyring, classical: classical, postQuantum: postQuantum,
+      serialBytes: [9], trainWireBytes: wrongWire) == nil
+  }
+  #expect(refused == true)
+
+  let trainRegion = try #require(layout.trainStorage(in: storage))
+  let edDestination = try #require(layout.trainLayout.ed25519Key(in: trainRegion))
+  let mlDestination = try #require(layout.trainLayout.mldsa65Key(in: trainRegion))
+  let serialDestination = try #require(layout.trainLayout.deviceSerial(in: trainRegion))
+  #expect(Array(edDestination) == [UInt8](repeating: 0, count: 32))
+  #expect(Array(mlDestination) == [UInt8](repeating: 0, count: mldsa65PublicKeyByteCount))
+  #expect(Array(serialDestination) == [0])
+}
+
+@Test func initialTrustRequiresTheCanonicalDeviceSigningPair() throws {
+  let kernel = try #require(ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: 8192))
+  let trainWire = layoutTrainWire()
+  let layout = try #require(BootLayout(
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 7, cpus: 2,
+    revocationCapacity: trainWire.count, deviceSerialBytes: 1))
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 4096)
+  defer { storage.deallocate() }
+  let objects = BootObjectAllocations()
+  let keys = try #require(VerifiedDeviceKeyFixture())
+
+  let refused = withBootProbeKeyring(keys: keys) { keyring, classical, _ in
+    installBootWithIdentity(
+      layout: layout, storage: storage, fixture: kernel, objects: objects,
+      keyring: keyring, classical: classical, postQuantum: classical,
+      serialBytes: [9], trainWireBytes: trainWire) == nil
+  }
+  #expect(refused == true)
+}
+
+@Test func compilerSignedOutputAdmitsThroughTheAtomicBootComposition() throws {
+  let kernel = try #require(ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: 8192))
+  let trainWire = layoutTrainWire()
+  let layout = try #require(BootLayout(
+    probeSlots: 1, maximumImageBytes: 8192, hookPointCapacity: 7, cpus: 2,
+    revocationCapacity: trainWire.count, deviceSerialBytes: 1))
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 4096)
+  defer { storage.deallocate() }
+  let objects = BootObjectAllocations()
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let probePackage = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent()
+  let compiler = probePackage.appendingPathComponent("compiler")
+  let source = compiler.appendingPathComponent("tests/ProbeFrontendTests/Fixtures/observe.swift").path
+  let kit = compiler.appendingPathComponent("kit/ProbeKit.swift").path
+
+  var compiled: ProbeSignedBuild?
+  var compilerUnavailable = false
+  let installed = try #require(withBootProbeKeyring(keys: keys) { keyring, classical, postQuantum in
+    guard let boot = installBootWithIdentity(
+      layout: layout, storage: storage, fixture: kernel, objects: objects,
+      keyring: keyring, classical: classical, postQuantum: postQuantum,
+      serialBytes: [9], trainWireBytes: trainWire)
+    else { return nil as BootObjects? }
+    let random = [UInt8](repeating: 0, count: 32)
+    var keyWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    let build = random.withUnsafeBytes { randomness in
+      keyWork.withUnsafeMutableBufferPointer { work in
+        buildAndSignProbeWithKeyring(
+          source: source, kit: kit, architecture: .x64, hook: .audit,
+          hookIdentifier: boot.canonicalHooks.audit,
+          train: verifiedTestTrain, hardening: verifiedTestHardening,
+          keyring: keyring.pointee, classicalKey: classical, postQuantumKey: postQuantum,
+          random: randomness, work: work)
+      }
+    }
+    switch build {
+    case .success(let signed): compiled = signed
+    case .failure(.compiler): compilerUnavailable = true
+    case .failure(let failure):
+      Issue.record("compiler/keyring pipeline failed before admission: \(failure)")
+    }
+    return boot
+  } ?? nil)
+  defer { objects.deinitializeInstalled() }
+  if compilerUnavailable { return }
+  let signed = try #require(compiled)
+  #expect(signed.image.count <= 8192)
+  let wire = try #require(signed.attachWire)
+  let admission = wire.withUnsafeBytes {
+    admitVerifiedProbeAttachWire(
+      $0, verifier: objects.verifier.pointee, architecture: .x64,
+      hardening: verifiedTestHardening, train: verifiedTestTrain)
+  }
+  guard case .admitted(let admitted) = admission else {
+    Issue.record("boot composition refused real compiler output: \(admission)")
+    return
+  }
+  #expect(verifiedProbeImageMatchesAttachment(
+    admitted, hook: .audit, hookIdentifier: installed.canonicalHooks.audit, mapCount: 0))
 }

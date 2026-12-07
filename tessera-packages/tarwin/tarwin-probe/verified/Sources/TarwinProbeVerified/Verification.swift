@@ -11,11 +11,32 @@ import TarwinProbeSecurity
 // attaches. No key bytes, image bytes or mutable workspace are copied into
 // the verifier.
 
+/// One consistent train-admission snapshot. The train, signer revocation and
+/// exact image revocation in one value must all come from the same validated
+/// revocation publication: otherwise an update racing verification can pair
+/// the newer train with the older, smaller revocation list and admit a probe
+/// that publication revoked.
+public struct ProbeAdmissionFacts: Equatable, Sendable {
+  public let train: ProbeTrainVersion
+  public let deviceKeyRevoked: Bool
+  public let imageRevoked: Bool
+
+  public init(train: ProbeTrainVersion, deviceKeyRevoked: Bool, imageRevoked: Bool) {
+    self.train = train
+    self.deviceKeyRevoked = deviceKeyRevoked
+    self.imageRevoked = imageRevoked
+  }
+}
+
 /// The composition's trust source for probe verification. Implementations
-/// are expected to be pinned kernel objects whose answers are stable for one
-/// verification; key buffers are immutable trusted device-key material, not
-/// bytes taken from the signed artifact. `probeImageRevoked` is the current
-/// train revocation list's lookup of the BLAKE3-256 build identifier.
+/// are expected to be pinned kernel objects; key buffers are immutable
+/// trusted device-key material, not bytes taken from the signed artifact.
+/// Live revocation state may change while cryptography runs, which is exactly
+/// why the verifier re-reads admission after it. `probeAdmissionFacts` is the
+/// authoritative snapshot used by the verifier. The separate train and
+/// revocation accessors remain composition conveniences and diagnostics; they
+/// must not be reassembled into admission evidence because independent reads
+/// can span a train update.
 public protocol ProbeVerificationTrust {
   func probeEd25519PublicKey() -> UnsafeRawBufferPointer
   func probeMLDSA65PublicKey() -> UnsafeRawBufferPointer
@@ -27,6 +48,10 @@ public protocol ProbeVerificationTrust {
   /// member, never from bytes inside the probe. Nil is absence of train
   /// evidence and therefore fail-closed rather than admission of every train.
   func probeAdmissionTrain() -> ProbeTrainVersion?
+  /// Train, signer revocation and image revocation read as one publication.
+  /// Nil means there is no authenticated train publication or the live
+  /// publication could not be acquired inside its bounded retry window.
+  func probeAdmissionFacts(image identifier: ProbeBuildIdentifier) -> ProbeAdmissionFacts?
 }
 
 /// A trust source over memory pinned by the caller, useful for hosted
@@ -64,6 +89,16 @@ public protocol ProbeVerificationTrust {
   public func probeAdmissionTrain() -> ProbeTrainVersion? { admissionTrain }
   public func probeImageRevoked(_ identifier: ProbeBuildIdentifier) -> Bool {
     imageRevoked(identifier)
+  }
+
+  /// The immutable memory fixture has no separate publication generations,
+  /// but the verifier still consumes it through the same one-snapshot
+  /// contract as production train trust.
+  public func probeAdmissionFacts(image identifier: ProbeBuildIdentifier) -> ProbeAdmissionFacts? {
+    guard let admissionTrain else { return nil }
+    return ProbeAdmissionFacts(
+      train: admissionTrain, deviceKeyRevoked: keyRevoked,
+      imageRevoked: imageRevoked(identifier))
   }
 }
 
@@ -186,8 +221,10 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
   /// Verify the detached hybrid device-key signature over exactly `image`.
   /// The image bytes are read only from the caller's immutable pinned buffer;
   /// the canonical signing-input copy is built in the fixed scratch and never
-  /// escapes. Revocation is evaluated against the image's BLAKE3-256 build
-  /// identifier before either cryptographic primitive runs.
+  /// escapes. Revocation and train admission are evaluated as one atomic
+  /// publication snapshot before the cryptographic precheck and again after
+  /// the long hybrid verification, so a train update during cryptography
+  /// cannot leave a newly revoked build admitted.
   @unsafe public func verify(
     image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> ProbeImageVerification {
@@ -230,9 +267,10 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
     // either. Report the missing train fact rather than misnaming that absence
     // as a signer revocation; the post-signature read below remains the exact
     // admission train because a live update may publish while cryptography runs.
-    guard trust.probeAdmissionTrain() != nil else { return .trainUnavailable }
-    if trust.probeDeviceKeyRevoked() { return .signerRevoked }
-    if trust.probeImageRevoked(identifier) { return .imageRevoked(identifier) }
+    guard let preliminary = trust.probeAdmissionFacts(image: identifier)
+    else { return .trainUnavailable }
+    if preliminary.deviceKeyRevoked { return .signerRevoked }
+    if preliminary.imageRevoked { return .imageRevoked(identifier) }
 
     // Revocation has already been evaluated with finer granularity here, so
     // the primitive's revocation input is false. Its policy input remains the
@@ -252,9 +290,17 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       guard let signed = probeSignedImageTrain(
         length: UInt64(imageCount), read: { unsafe image[Int($0)] })
       else { return .trainMismatch }
-      guard let admissionTrain = trust.probeAdmissionTrain()
+      // Cryptography is the long part of admission. Re-read one atomic
+      // publication after it rather than pairing the pre-cryptography
+      // revocation list with whatever train is current now. A same-train
+      // monotone update that adds this build or signer is therefore still
+      // fail-closed, and an update completed before this snapshot is the
+      // train the admission decision names.
+      guard let admission = trust.probeAdmissionFacts(image: identifier)
       else { return .trainUnavailable }
-      guard signed.train == admissionTrain else { return .trainMismatch }
+      if admission.deviceKeyRevoked { return .signerRevoked }
+      if admission.imageRevoked { return .imageRevoked(identifier) }
+      guard signed.train == admission.train else { return .trainMismatch }
       return .authentic(identifier)
     case .invalid: return .malformedInput
     case .policyRejected: return .foreignDevice

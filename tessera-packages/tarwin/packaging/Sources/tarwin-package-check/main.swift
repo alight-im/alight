@@ -14,7 +14,7 @@ let usageText = """
          (--release-root <der> | --platform-root <der>)...
          --boot-driver <member>...
          [--trust certified|standard] [--revocations <file>]
-         [--now <seconds>] [--security-floor <version>]
+         [--now <seconds>] [--security-floor <version>] [--evidence <tvv>]
   """
 
 func usage() -> Never {
@@ -37,6 +37,7 @@ var publication: String?
 var drivers: [String] = []
 var roots: [TrustedSigningRoot] = []
 var revocations: [UInt8]?
+var evidencePath: String?
 var trustText = "certified"
 var now = Int64(Date().timeIntervalSince1970)
 var securityFloor: UInt64 = 0
@@ -57,6 +58,7 @@ while !arguments.isEmpty {
   case "--release-root": roots.append(TrustedSigningRoot(der: bytes(value), signerClass: .tesseraRelease))
   case "--platform-root": roots.append(TrustedSigningRoot(der: bytes(value), signerClass: .userPlatform))
   case "--revocations": revocations = bytes(value)
+  case "--evidence": evidencePath = value
   case "--trust": trustText = value
   case "--now": now = integer(name, value)
   case "--security-floor":
@@ -88,11 +90,10 @@ func hex(_ digest: Digest256) -> String {
 }
 
 do {
-  let report = try validateTrainPublication(
-    directory: publication,
-    options: TrainPublicationValidationOptions(
-      trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
-      now: now, securityFloor: securityFloor))
+  let options = TrainPublicationValidationOptions(
+    trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
+    now: now, securityFloor: securityFloor)
+  let report = try validateTrainPublication(directory: publication, options: options)
   print("train \(report.train.year).\(report.train.month).\(report.train.week)")
   print("system root \(hex(report.systemRoot))")
   print("security version \(report.securityVersion)")
@@ -106,6 +107,11 @@ do {
   }
   print("whole image \(report.wholeImageBytes) bytes")
   print("delta editions \(report.deltaBases.count)")
+  if let evidencePath {
+    let evidence = try makeTrainPublicationValidationEvidence(report: report, options: options)
+    try emitTrainValidationEvidence(evidence, output: evidencePath)
+    print("validation evidence train-publication")
+  }
 } catch let error as TrainPublicationValidationError {
   stop(1, error.description)
 } catch {

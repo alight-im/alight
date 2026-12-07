@@ -220,6 +220,16 @@ private func packageFolder(filePath: String = #filePath) -> URL {
         artifact: signed.artifact, image: signed.image, signature: signed.signature,
         text: signed.text, entryOffset: signed.entryOffset,
         worstCaseCost: signed.worstCaseCost + 1, stackBytes: signed.stackBytes)))
+
+  // The stack depth is not a hint outside the evidence chain either: the
+  // compile binding covers it, so a smaller or larger claimed depth falsifies
+  // the tuple even though artifact terms, text and image signature are intact.
+  #expect(
+    !audit(
+      ProbeSignedBuild(
+        artifact: signed.artifact, image: signed.image, signature: signed.signature,
+        text: signed.text, entryOffset: signed.entryOffset,
+        worstCaseCost: signed.worstCaseCost, stackBytes: signed.stackBytes + 8)))
   var wrongEdPublic = edPublic
   wrongEdPublic[0] ^= 1
   let wrongKeyAccepted = wrongEdPublic.withUnsafeBytes { edKey in
@@ -301,4 +311,28 @@ private func packageFolder(filePath: String = #filePath) -> URL {
     Issue.record("a non-pair reached compilation: \(result)")
     return
   }
+}
+
+@Test func signedBuildAttachWireIsExactlyTheImageThenDetachedSignature() {
+  let build = ProbeSignedBuild(
+    artifact: [0xaa], image: [1, 2, 3, 4], signature: [UInt8](repeating: 0x51, count: 3373),
+    text: [2, 3], entryOffset: 0, worstCaseCost: 9, stackBytes: 16)
+  let wire = build.attachWire
+  #expect(wire?.count == 4 + 3373)
+  #expect(wire?.prefix(4).map { $0 } == [1, 2, 3, 4])
+  #expect(wire?[4] == 0x51)
+  #expect(wire?.suffix(1).first == 0x51)
+
+  let malformed = ProbeSignedBuild(
+    artifact: [], image: [1], signature: [0x51], text: [], entryOffset: 0,
+    worstCaseCost: 0, stackBytes: 0)
+  #expect(malformed.attachWire == nil)
+
+  var written = 0
+  #expect(
+    writeProbeSignedBuildAttachWire(build, write: { index, byte in
+      written += 1
+      return index == UInt64(written - 1) && byte == (index < 4 ? build.image[Int(index)] : 0x51)
+    }))
+  #expect(written == 4 + 3373)
 }

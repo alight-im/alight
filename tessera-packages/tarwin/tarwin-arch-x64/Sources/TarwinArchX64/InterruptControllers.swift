@@ -165,7 +165,7 @@ public struct X64IOAPICRedirectionEntry: Equatable, Sendable {
     destination: UInt8
   ) {
     if deliveryMode == .fixed {
-      guard vector >= 32 else { return nil }
+      guard X64DeviceVectorSpace.validDeviceVector(vector) else { return nil }
     } else if deliveryMode == .nmi || deliveryMode == .extINT {
       guard vector == 0 else { return nil }
     } else {
@@ -225,7 +225,9 @@ public struct X64MSIRemappableMessage: Equatable, Sendable {
   /// the low data bits and is architectural evidence only for the run's
   /// shape: it must be a nonzero power of two no wider than MSI's 32-message
   /// capability and entirely inside the caller-proven table capacity, which
-  /// is the architectural power-of-two table size. The encoded address
+  /// is the architectural power-of-two table size. VT-d forms the effective
+  /// entry as `index + n` for message number `n`, so the index itself is not
+  /// required to be aligned. The encoded address
   /// carries index bits 14...0 at bits 19...5, index bit 15
   /// at bit 2, the subhandle-valid bit at bit 3 and the remappable-format
   /// bit at bit 4 beneath the architectural 0xfee message-signalling prefix.
@@ -272,7 +274,7 @@ public struct X64InterruptRemappingEntry: Equatable, Sendable {
     sourceValidationQualifier: UInt64 = 0
   ) {
     if deliveryMode == .fixed {
-      guard vector >= 32 else { return nil }
+      guard X64DeviceVectorSpace.validDeviceVector(vector) else { return nil }
     } else if deliveryMode == .nmi {
       guard vector == 0 else { return nil }
     } else {

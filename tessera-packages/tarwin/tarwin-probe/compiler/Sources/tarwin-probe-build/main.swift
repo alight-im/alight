@@ -199,7 +199,8 @@ if signedOutput != nil || artifactOutput != nil || publicKeysOutput != nil {
   case .failure(let failure): reportFailure(failure)
   case .success(let signed):
     write(signed.text, to: output)
-    write(signed.image + signed.signature, to: signedOutput)
+    guard let attachWire = signed.attachWire else { fail("the signed probe cannot form its attach wire") }
+    write(attachWire, to: signedOutput)
     if let artifactOutput { write(signed.artifact, to: artifactOutput) }
     if publicKeysOutput != nil { write(publicIdentity, to: publicKeysOutput!) }
     print(

@@ -1,6 +1,7 @@
 import Foundation
 import TarwinBoot
 import TarwinUpdate
+import TarwinUpdateAuthority
 import XCTest
 
 @testable import TarwinPackaging
@@ -26,13 +27,14 @@ private struct MirrorFetchFixture {
   var releasePrefix: String
 }
 
-// Build one authenticated train publication with real kernel images and one
-// delta edition, pack it, and derive the canonical metadata a conforming
-// mirror serves. Returns the objects keyed as the mirror serves them under
-// the release prefix.
+// Build one authenticated train publication with real kernel images and the
+// requested delta-edition population, pack it, and derive the canonical
+// metadata a conforming mirror serves. Returns the objects keyed as the
+// mirror serves them under the release prefix.
 private func prepareMirrorFetchFixture(
-  releasePrefix: String = "/release/", formatVersion: UInt64 = 2
+  releasePrefix: String = "/release/", formatVersion: UInt64 = 2, deltaEditions: Int = 1
 ) throws -> MirrorFetchFixture {
+  guard deltaEditions >= 1, deltaEditions <= 52 else { throw MirrorFetchFixtureFailure.invalid }
   let package = try prepareDiscoveryPackage()
   // Add one delta edition to the publication and repack so the fetch must
   // cover edition directories, not merely the whole-image objects.
@@ -55,23 +57,25 @@ private func prepareMirrorFetchFixture(
   let targetRoot = package.authority.targetRoot
   var head = [UInt8](repeating: 0, count: systemSectorBytes)
   for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }
-  let baseRoot = mirrorSha256([UInt8]("earlier base".utf8))
   let targetHead: UInt64 = 3
-  let delta = try mirrorMakeDelta(
-    baseRoot: baseRoot, baseTail: targetHead, targetRoot: targetRoot,
-    targetHead: targetHead, targetTail: targetHead + 1, sectors: [targetHead: head])
-  let edition = "FROM-" + mirrorDigestHex(baseRoot)
-  try mirrorWrite(root, edition + "/IMAGE-A.TDL", delta)
-  try mirrorWrite(root, edition + "/IMAGE-B.TDL", delta)
-  for slot in [BootSlot.a, BootSlot.b] {
-    let letter = slot == .a ? "A" : "B"
-    let bootSet = slot == .a ? bootABytes : bootBBytes
-    let manifest = try mirrorMakeManifest(
-      train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
-      kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
-      targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: mirrorSha256(delta))
-    try mirrorWrite(root, edition + "/TRAIN-\(letter).MAN", manifest)
-    try mirrorWrite(root, edition + "/TRAIN-\(letter).SIG", manifestSignature)
+  for deltaIndex in 0..<deltaEditions {
+    let baseRoot = mirrorSha256([UInt8]("earlier base \(deltaIndex)".utf8))
+    let delta = try mirrorMakeDelta(
+      baseRoot: baseRoot, baseTail: targetHead, targetRoot: targetRoot,
+      targetHead: targetHead, targetTail: targetHead + 1, sectors: [targetHead: head])
+    let edition = "FROM-" + mirrorDigestHex(baseRoot)
+    try mirrorWrite(root, edition + "/IMAGE-A.TDL", delta)
+    try mirrorWrite(root, edition + "/IMAGE-B.TDL", delta)
+    for slot in [BootSlot.a, BootSlot.b] {
+      let letter = slot == .a ? "A" : "B"
+      let bootSet = slot == .a ? bootABytes : bootBBytes
+      let manifest = try mirrorMakeManifest(
+        train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
+        kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
+        targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: mirrorSha256(delta))
+      try mirrorWrite(root, edition + "/TRAIN-\(letter).MAN", manifest)
+      try mirrorWrite(root, edition + "/TRAIN-\(letter).SIG", manifestSignature)
+    }
   }
 
   let archive = FileManager.default.temporaryDirectory
@@ -195,6 +199,99 @@ final class MirrorFetchTests: XCTestCase {
     let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
     let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
     XCTAssertEqual(reproduced, original)
+
+    let evidence = try makeTrainMirrorFetchValidationEvidence(
+      report: report,
+      options: TrainPublicationValidationOptions(
+        trustedRoots: [
+          TrustedSigningRoot(der: [9, 8, 7, 6], signerClass: .tesseraRelease)
+        ],
+        trust: .certified, bootDrivers: ["drivers/test"], revocations: nil,
+        now: 1_800_000_000, securityFloor: 0))
+    XCTAssertEqual(evidence.operation, .servedMirrorFetch)
+    XCTAssertEqual(evidence.subject.bytes, report.packageBytes)
+    XCTAssertEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+  }
+
+  func testMirrorFetchTransfersIndependentObjectsInParallel() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel object transfer needs more than one host processor")
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      for object in ["IMAGE-A.TDL", "IMAGE-B.TDL"] {
+        if let bytes = fixture.objects["objects/" + object] {
+          server.publish(inside + "objects/" + object, bytes: bytes, behavior: .delayed)
+        }
+      }
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let report = try fetch(fixture, server: server, output: output)
+
+    XCTAssertEqual(report.objects, 16)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    XCTAssertGreaterThan(server.maximumActiveRequests(), 1)
+  }
+
+  func testConcurrentMirrorFetchFailuresReportTheCanonicalFirstObject() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.activeProcessorCount > 1,
+      "parallel failure ordering needs more than one host processor")
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      for object in ["IMAGE-A.TDL", "IMAGE-B.TDL"] {
+        if let bytes = fixture.objects["objects/" + object] {
+          server.publish(inside + "objects/" + object, bytes: bytes, behavior: .extend)
+        }
+      }
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+
+    XCTAssertThrowsError(try fetch(fixture, server: server, output: output)) { error in
+      guard case TrainMirrorFetchError.objectOverlong(let object) = error else {
+        XCTFail("expected objectOverlong, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "IMAGE-A.TDL")
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+  }
+
+  func testMaximumEditionMirrorFetchScale() throws {
+    let fixture = try prepareMirrorFetchFixture(deltaEditions: 52)
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let output = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let started = ContinuousClock.now
+    let report = try fetch(fixture, server: server, output: output)
+    let elapsed = ContinuousClock.now - started
+
+    XCTAssertEqual(report.objects, 322)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    // Two small discovery documents use their own whole-document fetches;
+    // object transfer connections stay bounded by the workers and their one
+    // slot transition rather than growing with the 322-object payload.
+    let connectionBound = 2 * ProcessInfo.processInfo.activeProcessorCount + 2
+    XCTAssertLessThanOrEqual(server.acceptedConnectionCount(), connectionBound)
+    if report.objects + 2 > connectionBound {
+      XCTAssertLessThan(server.acceptedConnectionCount(), report.objects + 2)
+    }
+    let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+    let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
+    XCTAssertEqual(reproduced, original)
+    print("maximum-edition mirror fetch: \(report.objects) objects, \(report.bytes) bytes in \(elapsed)")
   }
 
   func testFetchReconstructsFromANonRootDocumentTree() throws {
@@ -479,5 +576,250 @@ final class MirrorFetchTests: XCTestCase {
     let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
     let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
     XCTAssertEqual(reproduced, original)
+  }
+
+  func testSelectedFetchCheckBindsSelectionAndRetainedPackageReproduction() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let before = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+
+    let report = try validateSelectedTrainMirrorPackageFetch(
+      host: "127.0.0.1", port: server.port,
+      kernelArchitecture: fixture.metadata.kernelArchitecture,
+      package: fixture.package.archive, authority: fixture.package.authority)
+
+    XCTAssertEqual(report.selection.entry.releasePrefix, fixture.releasePrefix)
+    XCTAssertEqual(report.selection.metadata, fixture.metadata)
+    XCTAssertEqual(report.package.packageDigest, fixture.metadata.packageDigest)
+    XCTAssertEqual(report.package.packageBytes, UInt64(before.count))
+    XCTAssertEqual(FileManager.default.contents(atPath: fixture.package.archive), before)
+
+    let evidence = try makeTrainMirrorSelectedFetchValidationEvidence(
+      report: report,
+      options: TrainPublicationValidationOptions(
+        trustedRoots: [
+          TrustedSigningRoot(der: [1, 2, 3, 4], signerClass: .tesseraRelease)
+        ],
+        trust: .certified, bootDrivers: ["drivers/test"], revocations: nil,
+        now: 1_800_000_000, securityFloor: 0))
+    XCTAssertEqual(evidence.operation, .servedMirrorSelectedFetch)
+    XCTAssertEqual(evidence.subject.bytes, report.package.packageBytes)
+    XCTAssertEqual(evidence.subject.digest, report.package.packageDigest)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+  }
+
+  func testSelectedFetchCheckValidatesWithinANonRootDocumentTree() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture, documentRoot: "/mirror/")
+    defer { server.stop() }
+    let before = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+
+    let report = try validateSelectedTrainMirrorPackageFetch(
+      host: "127.0.0.1", port: server.port, root: "/mirror/",
+      kernelArchitecture: fixture.metadata.kernelArchitecture,
+      package: fixture.package.archive, authority: fixture.package.authority)
+
+    XCTAssertEqual(report.selection.entry.releasePrefix, fixture.releasePrefix)
+    XCTAssertEqual(report.package.packageDigest, fixture.metadata.packageDigest)
+    XCTAssertEqual(FileManager.default.contents(atPath: fixture.package.archive), before)
+  }
+
+  func testSelectedFetchCheckAppliesTheSecurityFloorBeforeObjectTransfer() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+
+    XCTAssertThrowsError(
+      try validateSelectedTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port,
+        kernelArchitecture: fixture.metadata.kernelArchitecture,
+        package: fixture.package.archive, authority: fixture.package.authority,
+        securityFloor: fixture.metadata.securityVersion + 1)
+    ) { error in
+      guard case TrainMirrorSelectionError.securityFloorUnavailable = error else {
+        XCTFail("expected securityFloorUnavailable, got \(error)")
+        return
+      }
+    }
+    XCTAssertEqual(server.requestCount(containing: "/objects/"), 0)
+  }
+
+  func testSelectedFetchCheckRejectsATamperedRetainedPackageWithoutMutatingIt() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let copy = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: copy) }
+    try FileManager.default.copyItem(atPath: fixture.package.archive, toPath: copy)
+    var bytes = try XCTUnwrap(FileManager.default.contents(atPath: copy))
+    bytes[bytes.count - 33] ^= 0x40
+    try bytes.write(to: URL(fileURLWithPath: copy))
+    let tampered = try XCTUnwrap(FileManager.default.contents(atPath: copy))
+
+    XCTAssertThrowsError(
+      try validateSelectedTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port,
+        kernelArchitecture: fixture.metadata.kernelArchitecture,
+        package: copy, authority: fixture.package.authority)
+    ) { error in
+      guard case TrainMirrorFetchError.packageMismatch = error else {
+        XCTFail("expected packageMismatch, got \(error)")
+        return
+      }
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: copy), tampered)
+  }
+
+  func testMaximumEditionSelectedFetchCheckScale() throws {
+    let fixture = try prepareMirrorFetchFixture(deltaEditions: 52)
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let started = ContinuousClock.now
+
+    let report = try validateSelectedTrainMirrorPackageFetch(
+      host: "127.0.0.1", port: server.port,
+      kernelArchitecture: fixture.metadata.kernelArchitecture,
+      package: fixture.package.archive, authority: fixture.package.authority)
+
+    XCTAssertEqual(report.selection.entry.releasePrefix, fixture.releasePrefix)
+    XCTAssertEqual(report.package.train.deltaBases.count, 52)
+    XCTAssertEqual(report.package.objects, 322)
+    XCTAssertEqual(report.package.bytes, fixture.objectBytes)
+    XCTAssertEqual(report.package.packageDigest, fixture.metadata.packageDigest)
+    let elapsed = ContinuousClock.now - started
+    print(
+      "maximum-edition catalog-selected mirror fetch check: \(report.package.objects) objects, "
+        + "\(report.package.bytes) bytes in \(elapsed)")
+  }
+
+  func testFetchCheckValidatesARetainedPackageAgainstTheServedMirror() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let before = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+
+    let report = try validateTrainMirrorPackageFetch(
+      host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+      package: fixture.package.archive, authority: fixture.package.authority)
+
+    XCTAssertEqual(report.objects, 16)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    XCTAssertEqual(report.packageDigest, fixture.metadata.packageDigest)
+    XCTAssertEqual(report.packageDigest, mirrorSha256([UInt8](before)))
+    XCTAssertEqual(report.packageBytes, UInt64(before.count))
+    XCTAssertEqual(report.packageBytes, fixture.metadata.packageBytes)
+    let after = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+    XCTAssertEqual(after, before)
+  }
+
+  func testFetchCheckRejectsATamperedRetainedPackageWithoutMutatingIt() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let copy = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: copy) }
+    try FileManager.default.copyItem(atPath: fixture.package.archive, toPath: copy)
+    var bytes = try XCTUnwrap(FileManager.default.contents(atPath: copy))
+    bytes[bytes.count - 33] ^= 0x40
+    try bytes.write(to: URL(fileURLWithPath: copy))
+    let tampered = try XCTUnwrap(FileManager.default.contents(atPath: copy))
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+        package: copy, authority: fixture.package.authority)
+    ) { error in
+      guard case TrainMirrorFetchError.packageMismatch = error else {
+        XCTFail("expected packageMismatch, got \(error)")
+        return
+      }
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: copy), tampered)
+  }
+
+  func testFetchCheckRejectsAMissingRetainedPackage() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+        package: fetchOutputPath(), authority: fixture.package.authority)
+    ) { error in
+      guard case TrainMirrorFetchError.packageMismatch = error else {
+        XCTFail("expected packageMismatch, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testFetchCheckRejectsASymbolicLinkInsteadOfFollowingIt() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let link = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: link) }
+    try FileManager.default.createSymbolicLink(
+      atPath: link, withDestinationPath: fixture.package.archive)
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+        package: link, authority: fixture.package.authority)
+    ) { error in
+      guard case TrainMirrorFetchError.packageMismatch = error else {
+        XCTFail("expected packageMismatch, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testFetchCheckFailsWhenTheMirrorNoLongerReconstructsThePackage() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      if let bytes = fixture.objects["objects/IMAGE-A.TDL"] {
+        server.publish(inside + "objects/IMAGE-A.TDL", bytes: bytes, behavior: .tamper)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(
+      try validateTrainMirrorPackageFetch(
+        host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+        package: fixture.package.archive, authority: fixture.package.authority)
+    )
+  }
+
+  func testMaximumEditionMirrorFetchCheckScale() throws {
+    let fixture = try prepareMirrorFetchFixture(deltaEditions: 52)
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+
+    let started = ContinuousClock.now
+    let report = try validateTrainMirrorPackageFetch(
+      host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+      package: fixture.package.archive, authority: fixture.package.authority)
+    let elapsed = ContinuousClock.now - started
+
+    XCTAssertEqual(report.objects, 322)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+    print(
+      "maximum-edition mirror fetch check: \(report.objects) objects, "
+        + "\(report.bytes) bytes in \(elapsed)")
   }
 }

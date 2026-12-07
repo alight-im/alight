@@ -155,6 +155,40 @@ final class FirmwareFramebufferTests: XCTestCase {
     XCTAssertEqual(framebuffer.countPixels(in: framebuffer.displayArea, otherThan: .black), 0)
   }
 
+  func testTheDirectKernelApertureIsExactMemoryAndItsSlotIsReleased() throws {
+    let (domain, framebuffer) = try makePlatform(width: 16, height: 8, stride: 24)
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+    do {
+      let aperture = try XCTUnwrap(machine.mapFramebufferAperture())
+      XCTAssertEqual(aperture.physicalBase, framebuffer.physicalBase)
+      XCTAssertEqual(aperture.mode, framebuffer.mode)
+      XCTAssertEqual(UInt64(aperture.bytes.count), framebuffer.apertureBytes)
+      aperture.bytes.storeBytes(of: UInt32(0x00ff_ffff), toByteOffset: 0, as: UInt32.self)
+      XCTAssertEqual(
+        framebuffer.pixel(x: 0, y: 0), HostedPixel(red: 255, green: 255, blue: 255),
+        "immediate visibility is a valid write-combining drain")
+      aperture.orderingBarrier()
+      XCTAssertEqual(aperture.bytes.loadUnaligned(fromByteOffset: 0, as: UInt32.self), 0x00ff_ffff)
+    }
+
+    // The direct object consumes the same fixed device-mapping slot as the
+    // explicit MMIO mapping. More live mappings than the machine has slots
+    // must fail, while destruction must make every slot available again.
+    var held: [HostedFramebufferPixelMapping] = []
+    for _ in 0..<HostedMachine.maximumDeviceMappings {
+      held.append(try XCTUnwrap(machine.mapFramebufferAperture()))
+    }
+    XCTAssertNil(machine.mapFramebufferAperture(), "the fixed mapping table is full")
+    held.removeAll()
+    for round in 0..<8 {
+      do {
+        let aperture = try XCTUnwrap(
+          machine.mapFramebufferAperture(), "round \(round): teardown did not release the slot")
+        XCTAssertEqual(UInt64(aperture.bytes.count), framebuffer.apertureBytes)
+      }
+    }
+  }
+
   func testAHeadlessPlatformDescribesNoFramebufferAndAPlatformHasOneDisplay() throws {
     let headless = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
     XCTAssertNil(headless.framebuffer)

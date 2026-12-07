@@ -80,4 +80,13 @@ public struct ProbeRevocationVerificationTrust: ProbeVerificationTrust {
       unsafe revocationWire.buildIdentifierRevoked(bytes)
     }
   }
+
+  /// Immutable validated wire bytes are already one publication, so the
+  /// snapshot is a direct projection of that member.
+  public func probeAdmissionFacts(image identifier: ProbeBuildIdentifier) -> ProbeAdmissionFacts? {
+    guard let train = probeAdmissionTrain() else { return nil }
+    return ProbeAdmissionFacts(
+      train: train, deviceKeyRevoked: probeDeviceKeyRevoked(),
+      imageRevoked: probeImageRevoked(identifier))
+  }
 }

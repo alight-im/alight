@@ -239,7 +239,7 @@ public func buildProbe(
 private func boundProbeArtifact(
   terms: [ProbeTerm], hook: ProbeHook, hookIdentifier: UInt64, maps: [ProbeMapShape],
   architecture: ProbeArchitecture, train: ProbeTrainVersion, hardening: UInt64,
-  code: [UInt8], entryOffset: UInt64
+  code: [UInt8], entryOffset: UInt64, stackBytes: UInt64
 ) -> [UInt8]? {
   guard let unboundLength = ProbeVerificationArtifactLayout.bytes(terms: UInt64(terms.count)),
     unboundLength <= UInt64(Int.max)
@@ -253,7 +253,7 @@ private func boundProbeArtifact(
     let binding = probeCompileBindingDigest(
       artifactLength: unboundLength, artifactByte: { unbound[Int($0)] },
       hook: hook, hookIdentifier: hookIdentifier, maps: maps, architecture: architecture,
-      train: train, hardening: hardening,
+      train: train, hardening: hardening, stackBytes: stackBytes,
       codeBytes: UInt64(code.count), codeByte: { code[Int($0)] }, entryOffset: entryOffset)
   else { return nil }
   let artifactLength = unboundLength + ProbeVerificationArtifactLayout.bindingBytes
@@ -290,7 +290,7 @@ public func buildAndSignProbe(
     guard let artifact = boundProbeArtifact(
       terms: verified.terms, hook: hook, hookIdentifier: hookIdentifier, maps: maps,
       architecture: architecture, train: train, hardening: hardening,
-      code: build.text, entryOffset: build.entryOffset)
+      code: build.text, entryOffset: build.entryOffset, stackBytes: build.stackBytes)
     else { return .failure(.evidence) }
 
     var image: [UInt8] = []
@@ -298,7 +298,7 @@ public func buildAndSignProbe(
     let result = compileAndSignVerifiedProbeArtifact(
       artifactLength: UInt64(artifact.count), artifactByte: { artifact[Int($0)] },
       hook: hook, hookIdentifier: hookIdentifier, maps: maps, architecture: architecture,
-      train: train, hardening: hardening,
+      train: train, hardening: hardening, stackBytes: build.stackBytes,
       codeBytes: UInt64(build.text.count), codeByte: { build.text[Int($0)] },
       entryOffset: build.entryOffset, elfFlags: 0,
       ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign,
@@ -321,6 +321,79 @@ public func buildAndSignProbe(
         ProbeSignedBuild(
           artifact: artifact, image: image, signature: signature, text: build.text,
           entryOffset: build.entryOffset, worstCaseCost: cost, stackBytes: build.stackBytes))
+    case .analysisFailed, .artifactInvalid, .bindingMismatch, .manifestInvalid, .imageInvalid,
+      .signingFailed, .writeFailed:
+      return .failure(.signing(result))
+    }
+  }
+}
+
+/// Compile and sign one probe through one atomic hybrid device-key operation,
+/// then authenticate the complete result before publication. This is the
+/// preferred custody boundary for a kernel keyring, secure element or TPM
+/// composition that can sign both halves of the device key in one operation:
+/// `hybridSign` receives exactly the canonical signing input and an output
+/// buffer of exactly the detached hybrid signature size, so the compile service
+/// cannot mix primitive halves across messages or key generations. Public-key
+/// halves are validated before compilation and `verifyProbeSignedBuild` must
+/// accept the complete tuple before success is returned.
+public func buildAndSignProbeWithHybridDeviceSigner(
+  source: String, kit: String, architecture: ProbeArchitecture, hook: ProbeHook,
+  hookIdentifier: UInt64, maps: [ProbeMapShape] = [], train: ProbeTrainVersion,
+  hardening: UInt64,
+  hybridSign: (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer) -> Bool,
+  ed25519PublicKey: UnsafeRawBufferPointer,
+  mldsa65PublicKey: UnsafeRawBufferPointer,
+  verificationWork: UnsafeMutableBufferPointer<Int32>,
+  swiftc: String? = nil
+) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
+  guard ed25519PublicKey.count == 32, mldsa65PublicKey.count == 1952,
+    verificationWork.count >= 2048
+  else { return .failure(.signing(.signingFailed)) }
+  switch buildVerifiedProbe(
+    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps, swiftc: swiftc)
+  {
+  case .failure(let failure): return .failure(failure)
+  case .success(let verified):
+    let build = verified.build
+    guard let artifact = boundProbeArtifact(
+      terms: verified.terms, hook: hook, hookIdentifier: hookIdentifier, maps: maps,
+      architecture: architecture, train: train, hardening: hardening,
+      code: build.text, entryOffset: build.entryOffset, stackBytes: build.stackBytes)
+    else { return .failure(.evidence) }
+
+    var image: [UInt8] = []
+    var signature: [UInt8] = []
+    let result = compileAndSignVerifiedProbeArtifactHybrid(
+      artifactLength: UInt64(artifact.count), artifactByte: { artifact[Int($0)] },
+      hook: hook, hookIdentifier: hookIdentifier, maps: maps, architecture: architecture,
+      train: train, hardening: hardening, stackBytes: build.stackBytes,
+      codeBytes: UInt64(build.text.count), codeByte: { build.text[Int($0)] },
+      entryOffset: build.entryOffset, elfFlags: 0,
+      hybridSign: hybridSign,
+      writeImage: { index, byte in
+        guard index == UInt64(image.count) else { return false }
+        image.append(byte)
+        return true
+      },
+      writeSignature: { index, byte in
+        guard index == UInt64(signature.count) else { return false }
+        signature.append(byte)
+        return true
+      })
+    switch result {
+    case .signed(let cost, let imageBytes, let signatureBytes):
+      guard cost == build.worstCaseCost, imageBytes == UInt64(image.count),
+        signatureBytes == UInt64(signature.count)
+      else { return .failure(.evidence) }
+      let signed = ProbeSignedBuild(
+        artifact: artifact, image: image, signature: signature, text: build.text,
+        entryOffset: build.entryOffset, worstCaseCost: cost, stackBytes: build.stackBytes)
+      guard verifyProbeSignedBuild(
+        signed, ed25519PublicKey: ed25519PublicKey,
+        mldsa65PublicKey: mldsa65PublicKey, work: verificationWork)
+      else { return .failure(.signatureInvalid) }
+      return .success(signed)
     case .analysisFailed, .artifactInvalid, .bindingMismatch, .manifestInvalid, .imageInvalid,
       .signingFailed, .writeFailed:
       return .failure(.signing(result))

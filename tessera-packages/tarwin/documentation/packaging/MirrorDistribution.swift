@@ -88,6 +88,14 @@ enum MirrorDistributionGuide {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
+
+        tarwin-package-pack mirrorfetchselectedcheck --package <archive> \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> [--evidence <validation.tvv>] \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
         """#, language: "sh")
 
         DocText("Local mirror staging").docHeading(1).tocID("local-mirror-staging")
@@ -123,7 +131,7 @@ enum MirrorDistributionGuide {
         DocCode(#"""
         tarwin-package-pack mirrorrelease --output <mirror-root> \
           --release-prefix <path> --package <archive> \
-          [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
+          [--release-prefix <path> --package <archive>]... \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -139,7 +147,7 @@ enum MirrorDistributionGuide {
         """#, language: "sh")
 
         DocText(#"""
-        Every package's archive is verified, extracted and authenticated under installation trust before the output root appears. Its canonical TRM1 bytes are derived from the same digest-bound extraction that is staged, and the catalog is derived from those exact metadata bytes; metadata is never copied from a separately supplied file that could describe different bytes. The output root must not exist and is moved into place only after every object, metadata record and the catalog are complete. Input source order does not change the resulting tree: release prefixes are processed in byte order and catalog entries use the TRC1 canonical order.
+        Every package's archive is verified, extracted and authenticated under installation trust before the output root appears. Its canonical TRM1 bytes are derived from the same digest-bound extraction that is staged, and the catalog is derived from those exact metadata bytes; metadata is never copied from a separately supplied file that could describe different bytes. The output root must not exist and is moved into place only after every object, metadata record and the catalog are complete. Input source order does not change the resulting tree: release prefixes are processed in byte order and catalog entries use the TRC1 canonical order. One shared `--revocations` member is convenient for several architectures of one train. A mirror population of several train versions can instead attach `--package-revocations <member>` immediately after a source's `--package`; that member overrides the shared member for that source alone, omitted sources use the shared member or their train's empty member, and validation rejects any member whose embedded train is not the package's train.
         """#)
 
         DocText(#"""
@@ -147,7 +155,7 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. Its report carries a canonical complete-tree digest assembled from the catalog, canonical metadata and authenticated object digests validation already established; no artifact-sized object is reread solely for audit evidence. `--evidence` retains that validation as a TVV format-version-2 record whose train-population digest binds every catalog train, architecture, security fact and release prefix, and whose subject is the complete document tree. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
+        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. Its report carries a canonical complete-tree digest assembled from the catalog, canonical metadata and authenticated object digests validation already established; no artifact-sized object is reread solely for audit evidence. `--evidence` retains that validation as a TVV format-version-2 record whose train-population digest binds every catalog train, architecture, security fact and release prefix, whose catalog-ordered policy digest binds each train's effective revocation member, and whose subject is the complete document tree. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
         """#)
 
         DocText("Served-mirror object validation").docHeading(1).tocID("served-object-validation")
@@ -166,7 +174,7 @@ enum MirrorDistributionGuide {
         """#, language: "sh")
 
         DocText(#"""
-        `prefix` is the path the train's objects are published under, starting and ending with `/`, exactly as a device is configured with it; the port defaults to 80. The fetch covers the boot-set pair and the manifest, signature and image of the whole-image edition and of every delta edition under its `FROM-<base root>/` directory, for both slots. A conforming range response, the whole-object fallback, object-end answers and connection reuse behave exactly as they do on the device because the transport is the device's own implementation.
+        `prefix` is the path the train's objects are published under, starting and ending with `/`, exactly as a device is configured with it; the port defaults to 80. The fetch covers the boot-set pair and the manifest, signature and image of the whole-image edition and of every delta edition under its `FROM-<base root>/` directory, for both slots. A conforming range response, the whole-object fallback, object-end answers and connection reuse behave exactly as they do on the device because the transport is the device's own implementation. Independent objects are independent byte streams, so validation transfers them in parallel bounded to the host's processor count; object workers claim the canonical sequence dynamically, each keeping one device-transport connection open across the same-slot objects it claims, writing no shared state, and results collect in the same canonical object order a sequential pass uses. Once a failure is stored, workers do not claim later objects that cannot supersede it, although transfers already in flight finish. Parallelism changes wall time, never the compared bytes, report shape or first failure identity.
         """#)
 
         DocText(#"""
@@ -219,12 +227,16 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer. Its report also carries every payload's extraction-established tree digest and reconstructs the complete catalog/metadata/object document-tree transcript without another object pass; `--evidence` therefore emits the same TVV format-version-2 population evidence shape as local mirror-release validation.
+        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer. Object payloads then form one flattened canonical sequence across every release, transferred by one bounded worker pool rather than one pool per release serially, so a short release cannot leave processors idle behind a long release's tail. Workers claim that sequence dynamically rather than receiving fixed contiguous partitions, so one large object cannot strand the rest of the pool; they reuse connections inside the same-slot, same-prefix runs they claim, and canonical byte comparison order plus first failure identity are unchanged. Once a failure is stored, workers do not claim later objects that cannot supersede it, although transfers already in flight finish. Its report also carries every payload's extraction-established tree digest and reconstructs the complete catalog/metadata/object document-tree transcript without another object pass; `--evidence` therefore emits the same TVV format-version-2 population evidence shape as local mirror-release validation.
         """#)
 
 
         DocText(#"""
-        `evidencecheck` reproduces these network gates rather than trusting a stored digest. A served payload record takes `--package`, `--host`, optional `--port` and `--prefix`; a discovery record takes `--package`, `--host`, optional `--port`, optional `--root` and `--discovery-prefix`; and a complete-site record takes `--host`, optional `--port`, optional `--root` and the repeated `--release-prefix`/`--package` source pairs. The validator runs again and requires bit-for-bit structural evidence equality.
+        `evidencecheck` reproduces these network gates rather than trusting a stored digest. A served payload record takes `--package`, `--host`, optional `--port` and `--prefix`; a discovery record takes `--package`, `--host`, optional `--port`, optional `--root` and `--discovery-prefix`; and a complete-site record takes `--host`, optional `--port`, optional `--root` and the repeated `--release-prefix`/`--package` source pairs, plus any source-specific `--package-revocations` members used originally. The validator runs again and requires bit-for-bit structural evidence equality.
+        """#)
+
+        DocText(#"""
+        Local mirror-release evidence and served mirror-site evidence are only one channel audit when they bind the same catalog population. `evidencesetmirrorgate` evaluates the TVE1 population carrying them: exactly one `mirror-release` and one `served-mirror-site` record must be present, their format-version-2 population counts and digests must be identical, and their first-train facts and canonical installation-policy digests must agree. A valid pre-upload tree for one catalog generation cannot therefore be paired with valid post-upload evidence for another generation merely because both validations succeeded.
         """#)
 
         DocText("Train package reconstruction from a served mirror").docHeading(1).tocID("package-reconstruction")
@@ -236,6 +248,14 @@ enum MirrorDistributionGuide {
         DocCode(#"""
         tarwin-package-pack mirrorfetch \
           --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
+          [--evidence <validation.tvv>] \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack mirrorfetchcheck --package <archive> \
+          --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+          [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -243,7 +263,7 @@ enum MirrorDistributionGuide {
         """#, language: "sh")
 
         DocText(#"""
-        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, and the canonical catalog at the document root must carry an entry for that exact prefix whose train facts match the metadata and whose size and SHA-256 bind the metadata bytes. Discovery failure therefore costs no image transfer. Only then is every object of both slots and every edition the metadata names fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it. Object transfer is bounded before authentication: manifests use the fixed manifest record size, signatures use the device transport's signature capacity, images use the exact byte counts their TRM1 edition records publish, and boot-set archives cannot exceed the bound package byte count. The first excess byte is a reconstruction failure, so a hostile mirror cannot turn package reconstruction into an unbounded staging write.
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, and the canonical catalog at the document root must carry an entry for that exact prefix whose train facts match the metadata and whose size and SHA-256 bind the metadata bytes. Discovery failure therefore costs no image transfer. Only then is every object of both slots and every edition the metadata names fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it. Object transfer is bounded before authentication: manifests use the fixed manifest record size, signatures use the device transport's signature capacity, images use the exact byte counts their TRM1 edition records publish, and boot-set archives cannot exceed the bound package byte count. The first excess byte is a reconstruction failure, so a hostile mirror cannot turn package reconstruction into an unbounded staging write. Object transfers are independent and their destination files disjoint, so they run in parallel bounded to the host's processor count after edition directories are staged; workers claim that sequence dynamically rather than receiving fixed partitions, while each worker reuses one device-transport connection across the same-slot objects it claims; fetched byte counts and first failure identity remain those of canonical sequential object order. A stored failure closes the shared queue to later unstarted objects, which cannot supersede it, while transfers already in flight finish.
         """#)
 
         DocText(#"""
@@ -251,7 +271,15 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        Installation trust comes from the signed manifests inside the fetched objects, never from the channel or the metadata. The reconstruction is exactly what the mirror serves: metadata is discovery evidence, so a mirror that consistently drops a delta edition from both its metadata and its object tree reproduces the smaller publication it describes. Release automation holding the original artifact digest detects that substitution by comparing it against the reproduced digest the report carries.
+        Initial reconstruction is itself a complete validation of the output it publishes, so `mirrorfetch --evidence` retains the same format-version-1 operation evidence as the return-path check: the archive just written is the exact authenticated canonical reconstruction. `mirrorfetchcheck` closes the return path for a retained artifact. It performs the same bounded object transfer, installation-trust authentication and canonical reconstruction into private temporary storage, then byte-compares that reproduction with the package passed as `--package`. The retained archive is never replaced or written beside. A missing, linked, truncated or mutated archive, a valid archive of another train, changed served bytes or a discovery chain that no longer binds the same reconstruction all fail closed. Success means the local artifact and the mirror's current object tree are exactly one canonical TPK1 package; it is a complete validation operation, not a digest-only comparison. `--evidence` retains that success as a format-version-1 TVV record whose subject is the compared package object and whose outcome binds the authenticated publication, canonical metadata, transfer population and archive format spelling.
+        """#)
+
+        DocText(#"""
+        Catalog-driven reconstruction has the same return path. `mirrorfetchselectedcheck` resolves the newest entry for the requested architecture and security floor, performs the same bounded reconstruction into private temporary storage and byte-compares it with the retained archive without mutating that archive. Both `mirrorfetchselected` and `mirrorfetchselectedcheck` can retain the distinct `served-mirror-selected-fetch` operation evidence: the outcome binds the catalog population count and bytes, exact selected entry and selected TRM1 document beside the authenticated publication, object transfer population and TPK1 format spelling. `evidencecheck` reruns catalog selection with the architecture recorded in the evidence and the retained policy floor, reconstructs and compares the retained archive again, and therefore fails if the mirror now selects another release even when that other release is itself valid.
+        """#)
+
+        DocText(#"""
+        Installation trust comes from the signed manifests inside the fetched objects, never from the channel or the metadata. The reconstruction is exactly what the mirror serves: metadata is discovery evidence, so a mirror that consistently drops a delta edition from both its metadata and its object tree reproduces the smaller publication it describes. Release automation holding the original artifact digest detects that substitution by comparing it against the reproduced digest the report carries; `mirrorfetchcheck` performs that comparison as validation rather than trusting a filename or a previous fetch.
         """#)
     }
 }

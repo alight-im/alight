@@ -3,6 +3,52 @@ import TarwinObject
 import TarwinProbe
 import TarwinProbeEntries
 import TarwinProbeKernel
+import TarwinSecurity
+
+/// The initial device-trust facts of one verified-probe boot composition.
+/// These are composition-time pointers into already pinned keyring, serial
+/// and authenticated train memory; the structure neither copies nor owns any
+/// of them. `keyring` must denote the live kernel keyring for the duration
+/// of `VerifiedProbeBootStorageLayout.install`, `classical` and
+/// `postQuantum` two references that must form the canonical probe-role
+/// device signing key pair, `deviceSerial` that signer's exact certificate
+/// serial, `initialTrain` the already authenticated canonical revocation
+/// member for the train the kernel is running, and `keyWork` pinned ML-DSA
+/// public-key extraction scratch.
+///
+/// The initial train is still copied and validated inside the revocation
+/// directory before publication. Authentication of the train member itself
+/// remains the boot trust store's responsibility; this boundary makes the
+/// copy exact, atomic with object initialization and bound to the expected
+/// running train.
+@safe
+public struct VerifiedProbeBootInitialTrust {
+  public let keyring: UnsafePointer<KernelKeyring>
+  public let classical: UInt64
+  public let postQuantum: UInt64
+  public let deviceSerial: UnsafeRawBufferPointer
+  public let initialTrain: UnsafeRawBufferPointer
+  public let expectedTrain: ProbeTrainVersion
+  public let keyWork: UnsafeMutableBufferPointer<Int32>
+
+  public init(
+    keyring: UnsafePointer<KernelKeyring>,
+    classical: UInt64,
+    postQuantum: UInt64,
+    deviceSerial: UnsafeRawBufferPointer,
+    initialTrain: UnsafeRawBufferPointer,
+    expectedTrain: ProbeTrainVersion,
+    keyWork: UnsafeMutableBufferPointer<Int32>
+  ) {
+    unsafe self.keyring = keyring
+    self.classical = classical
+    self.postQuantum = postQuantum
+    unsafe self.deviceSerial = deviceSerial
+    unsafe self.initialTrain = initialTrain
+    self.expectedTrain = expectedTrain
+    unsafe self.keyWork = keyWork
+  }
+}
 
 /// The initialized object locations of one complete verified-probe boot
 /// composition. Every pointer names pinned boot memory whose backing tables
@@ -316,9 +362,15 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
   /// `trust` is a construction-time nonretained factory. It receives the
   /// pinned revocation-directory address before that object is initialized so
   /// production trust can reference the same directory the verifier will use;
-  /// it must not dereference the object yet. Device key extraction, serial
-  /// installation and train publication remain boot-policy steps deliberately
-  /// outside this memory-layout operation.
+  /// it must not dereference the object yet. When `initialTrust` is present,
+  /// installation also copies both public key halves through the keyring's
+  /// erasing extraction boundary, copies the exact signer serial and publishes
+  /// the authenticated initial train inside the not-yet-visible revocation
+  /// directory. The copied train is validated and compared with the running
+  /// train after copying; any failure erases the identity bytes and returns
+  /// nil before every object location is initialized. Omitting `initialTrust`
+  /// leaves the directory empty and fail-closed for compositions whose boot
+  /// trust store installs those facts through the same operations itself.
   // Invariant: The caller's pin and initialization promises, taken once.
   @_semantics("tarwin.context.any")
   public func install(
@@ -333,7 +385,8 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
     resources: UnsafePointer<ResourceDirectory>, policy: ProbeKernelPolicy,
     trust: (UnsafePointer<ProbeTrainRevocationDirectory>) -> Trust?,
-    ports: Ports, shadowStack: Bool = false
+    ports: Ports, shadowStack: Bool = false,
+    initialTrust: VerifiedProbeBootInitialTrust? = nil
   ) -> VerifiedProbeBootObjects<Trust, Ports>? {
     guard unsafe valid(storage: storage),
       unsafe objectLocationsValid(
@@ -342,7 +395,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
         backingStore: backingStore, dispatcher: dispatcher,
         instructionMeters: instructionMeters),
       policy.cpus == cpus,
-      let trustValue = trust(UnsafePointer(revocationDirectory)),
+      let trustValue = unsafe trust(UnsafePointer(revocationDirectory)),
       unsafe trustValue.probeEd25519PublicKey().count == 32,
       unsafe trustValue.probeMLDSA65PublicKey().count == 1952,
       let probeRegion = unsafe probeStorage(in: storage),
@@ -395,8 +448,41 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
         storage: dispatcherBacking, cpus: cpus, shadowStack: shadowStack),
       let meterValue = unsafe ProbeInstructionMeters(storage: meterRegion, cpus: cpus)
     else { return nil }
+
     guard let canonicalHooks = ProbeCanonicalHookSet.register(into: &hookValue)
     else { return nil }
+
+    if let initialTrust {
+      func eraseIdentity() {
+        unsafe ed25519Key.initializeMemory(as: UInt8.self, repeating: 0)
+        unsafe mldsa65Key.initializeMemory(as: UInt8.self, repeating: 0)
+        unsafe deviceSerial.initializeMemory(as: UInt8.self, repeating: 0)
+      }
+      guard let expectedTrain = TarwinTrainVersion(
+        year: initialTrust.expectedTrain.year,
+        month: initialTrust.expectedTrain.month,
+        week: initialTrust.expectedTrain.week),
+        let keyPair = unsafe initialTrust.keyring.pointee.deviceSigningPair(
+          classical: initialTrust.classical, postQuantum: initialTrust.postQuantum),
+        unsafe copyProbeDeviceVerificationKeys(
+          keyring: initialTrust.keyring.pointee,
+          classical: keyPair.classical,
+          postQuantum: keyPair.postQuantum,
+          intoEd25519: ed25519Key,
+          intoMLDSA65: mldsa65Key,
+          work: initialTrust.keyWork),
+        unsafe trainLayout.installDeviceSerial(in: trainRegion, serial: initialTrust.deviceSerial)
+      else {
+        eraseIdentity()
+        return nil
+      }
+      guard case .installed = unsafe revocationValue.installInitial(
+        initialTrust.initialTrain, expectedTrain: expectedTrain)
+      else {
+        eraseIdentity()
+        return nil
+      }
+    }
 
     unsafe hookDirectory.initialize(to: hookValue)
     unsafe probeSpace.initialize(to: spaceValue)

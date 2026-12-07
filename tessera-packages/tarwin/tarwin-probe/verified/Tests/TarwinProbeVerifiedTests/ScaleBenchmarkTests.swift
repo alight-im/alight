@@ -59,7 +59,43 @@ private func revocationTrustLookupCost(entries: Int, keys: VerifiedDeviceKeyFixt
   #expect(large < small * 8)
 }
 
-private func benchmarkTrainWire(identifiers: Int) -> [UInt8] {
+/// Cost of the complete admission snapshot (train plus signer and exact-image
+/// revocation) in the same canonical wire. The snapshot does two bounded
+/// binary searches under one acquisition rather than scanning the list or the
+/// probe population, so sixty-four times as many entries remains a small
+/// logarithmic multiple.
+private func revocationAdmissionSnapshotCost(entries: Int, keys: VerifiedDeviceKeyFixture) -> Double {
+  let wire = benchmarkTrainWire(identifiers: entries, serials: entries)
+  guard
+    let fixture = LiveTrainDirectoryFixture(capacity: wire.count)
+  else { return Double.infinity }
+  guard case .installed = fixture.install(wire) else { return Double.infinity }
+  return fixture.withTrust(keys: keys, serial: [1]) { trust in
+    let lookups = 100_000
+    var best = Double.infinity
+    for round in 0..<5 {
+      var hits = 0
+      let start = verifiedBenchmarkNanoseconds()
+      for step in 0..<lookups {
+        let value = UInt64(((step &* 7919) + round) % entries + 1)
+        if trust.probeAdmissionFacts(image: benchmarkIdentifier(value)) != nil { hits += 1 }
+      }
+      best = min(best, Double(verifiedBenchmarkNanoseconds() - start) / Double(lookups))
+      #expect(hits > 0)
+    }
+    return best
+  }
+}
+
+@Test func trainAdmissionSnapshotCostGrowsWithTheLogarithmOfEntries() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let small = revocationAdmissionSnapshotCost(entries: 64, keys: keys)
+  let large = revocationAdmissionSnapshotCost(entries: 4096, keys: keys)
+  print("probe admission snapshot: \(Int(small)) ns at 64 entries, \(Int(large)) ns at 4,096")
+  #expect(large < small * 8)
+}
+
+private func benchmarkTrainWire(identifiers: Int, serials: Int = 0) -> [UInt8] {
   var bytes: [UInt8] = [0x54, 0x52, 0x56, 0x31, 26, 11, 1, 0]
   func appendCount(_ value: Int) {
     var shift = 0
@@ -69,7 +105,7 @@ private func benchmarkTrainWire(identifiers: Int) -> [UInt8] {
     }
   }
   appendCount(identifiers)
-  appendCount(0)
+  appendCount(serials)
   appendCount(0)
   for value in 1...identifiers {
     var bytesOfValue = [UInt8](repeating: 0, count: 32)
@@ -77,6 +113,15 @@ private func benchmarkTrainWire(identifiers: Int) -> [UInt8] {
       bytesOfValue[index] = UInt8(truncatingIfNeeded: UInt64(value) >> UInt64(index * 8))
     }
     bytes.append(contentsOf: bytesOfValue)
+  }
+  if serials != 0 {
+    for value in 1...serials {
+      bytes.append(contentsOf: [1, 20, 0, 0])
+      bytes.append(contentsOf: [UInt8](repeating: 0, count: 12))
+      for index in 0..<8 {
+        bytes.append(UInt8(truncatingIfNeeded: UInt64(value) >> UInt64((7 - index) * 8)))
+      }
+    }
   }
   return bytes
 }

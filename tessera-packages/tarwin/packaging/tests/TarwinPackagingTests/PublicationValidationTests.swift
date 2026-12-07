@@ -449,6 +449,28 @@ final class PublicationValidationTests: XCTestCase {
     }
   }
 
+  func testExplicitRevocationsMustBelongToTheTrainBeingValidated() throws {
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let other = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 2))
+    var options = TrainPublicationValidationOptions(
+      trustedRoots: [TrustedSigningRoot(der: [1, 2, 3, 4], signerClass: .tesseraRelease)],
+      trust: .certified, bootDrivers: ["drivers/nvme"], revocations: nil, now: 1_800_000_000)
+    options.revocations = emptyRevocations(train: other)
+
+    var authorityBodyEntered = false
+    XCTAssertThrowsError(
+      try withPlatformAuthority(options: options, train: train, signatureBytes: 64) { _ in
+        authorityBodyEntered = true
+        return true
+      }
+    ) { error in
+      guard case .invalidOptions = error as? TrainPublicationValidationError else {
+        return XCTFail("expected revocation train refusal, got \(error)")
+      }
+    }
+    XCTAssertFalse(authorityBodyEntered)
+  }
+
   func testADeltaEditionsSignedWindowMustBeTheRootTrains() throws {
     let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
     let previous = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 10, week: 4))

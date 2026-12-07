@@ -31,6 +31,10 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
   case invalidDelta(String)
   case imageMismatch(String)
   case invalidOptions(String)
+  /// The object evidence validation established cannot form one canonical
+  /// tree transcript. This is an internal consistency failure or a byte-count
+  /// overflow, never a reason to weaken the namespace contract.
+  case evidenceInconsistent(String)
 
   public var description: String {
     switch self {
@@ -54,7 +58,25 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
     case .invalidDelta(let detail): return "invalid system image stream: \(detail)"
     case .imageMismatch(let detail): return "slot image objects differ: \(detail)"
     case .invalidOptions(let detail): return "invalid validation options: \(detail)"
+    case .evidenceInconsistent(let detail): return "publication evidence is inconsistent: \(detail)"
     }
+  }
+}
+
+/// The canonical object-tree binding established while a publication was
+/// validated. `bytes` is the aggregate size of every regular publication
+/// object. `digest` commits to the sorted path, size and whole-object SHA-256
+/// of each object in one framed transcript; large image digests come from the
+/// same streaming pass that proves the slots byte-identical, while small
+/// objects are digests of the exact bytes already read for authentication.
+/// Constructing evidence therefore never reopens a mutable publication object.
+public struct TrainPublicationTreeEvidence: Equatable, Sendable {
+  public var bytes: UInt64
+  public var digest: Digest256
+
+  public init(bytes: UInt64, digest: Digest256) {
+    self.bytes = bytes
+    self.digest = digest
   }
 }
 
@@ -81,12 +103,18 @@ public struct TrainPublicationReport: Equatable {
   /// validation was part of this proof. The authority-only test seam leaves
   /// this nil; production publication validation always establishes it.
   public var kernelArchitecture: KernelImageArchitecture?
+  /// Canonical evidence of the exact object tree validation authenticated.
+  /// Reports constructed by outside callers rather than returned by validation
+  /// may leave this nil; publication-evidence construction refuses those
+  /// reports rather than reopening objects to recreate the binding.
+  public var tree: TrainPublicationTreeEvidence?
 
   public init(
     train: TarwinTrainVersion, systemRoot: Digest256, securityVersion: UInt64,
     kernelDigest: Digest256, wholeImageBytes: UInt64, kernelChanged: Bool,
     firmwareChanged: Bool, tarbootChanged: Bool, trainWindow: TrainWindow,
-    deltaBases: [Digest256], kernelArchitecture: KernelImageArchitecture? = nil
+    deltaBases: [Digest256], kernelArchitecture: KernelImageArchitecture? = nil,
+    tree: TrainPublicationTreeEvidence? = nil
   ) {
     self.train = train
     self.systemRoot = systemRoot
@@ -99,6 +127,7 @@ public struct TrainPublicationReport: Equatable {
     self.trainWindow = trainWindow
     self.deltaBases = deltaBases
     self.kernelArchitecture = kernelArchitecture
+    self.tree = tree
   }
 }
 
@@ -149,6 +178,76 @@ private func readObject(_ root: URL, _ path: String) throws -> [UInt8] {
 
 private func sha256(_ bytes: [UInt8]) -> Digest256 {
   bytes.withUnsafeBytes { SHA256.hash($0) }
+}
+
+private func publicationTreeWord(_ hash: inout SHA256, _ value: UInt64) {
+  var frame = [UInt8](repeating: 0, count: 8)
+  for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+  frame.withUnsafeBytes { hash.update($0) }
+}
+
+private func publicationTreeBytes(_ hash: inout SHA256, _ bytes: [UInt8]) {
+  bytes.withUnsafeBytes { hash.update($0) }
+}
+
+private func publicationTreeDigest(_ hash: inout SHA256, _ digest: Digest256) {
+  var bytes = [UInt8](repeating: 0, count: 32)
+  for index in 0..<32 { bytes[index] = digest.byte(index) }
+  publicationTreeBytes(&hash, bytes)
+}
+
+/// Digests established by validation itself, keyed by canonical publication
+/// object path. No file is opened again to construct the transcript: small
+/// objects are already exact bytes in memory, and a slot image pair's one
+/// digest is the digest of the byte-identical streaming comparison.
+private struct PublicationTreeRecorder {
+  private struct ObjectEvidence {
+    var size: UInt64
+    var digest: Digest256
+  }
+
+  private var objects: [String: ObjectEvidence] = [:]
+
+  mutating func record(path: String, size: UInt64, digest: Digest256) throws {
+    guard objects[path] == nil else {
+      throw TrainPublicationValidationError.evidenceInconsistent("duplicate object \(path)")
+    }
+    objects[path] = ObjectEvidence(size: size, digest: digest)
+  }
+
+  mutating func record(path: String, bytes: [UInt8]) throws {
+    try record(path: path, size: UInt64(bytes.count), digest: sha256(bytes))
+  }
+
+  func finish(expectedObjects: Int) throws -> TrainPublicationTreeEvidence {
+    guard objects.count == expectedObjects else {
+      throw TrainPublicationValidationError.evidenceInconsistent(
+        "object population \(objects.count) is not \(expectedObjects)")
+    }
+    let ordered = objects.keys.sorted {
+      Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8))
+    }
+    var hash = SHA256()
+    publicationTreeBytes(&hash, Array("TPK1-publication-tree\0".utf8))
+    publicationTreeWord(&hash, UInt64(ordered.count))
+    var total: UInt64 = 0
+    for path in ordered {
+      guard let object = objects[path] else {
+        throw TrainPublicationValidationError.evidenceInconsistent("missing object \(path)")
+      }
+      let pathBytes = Array(path.utf8)
+      publicationTreeWord(&hash, UInt64(pathBytes.count))
+      publicationTreeBytes(&hash, pathBytes)
+      publicationTreeWord(&hash, object.size)
+      publicationTreeDigest(&hash, object.digest)
+      let added = total.addingReportingOverflow(object.size)
+      guard !added.overflow else {
+        throw TrainPublicationValidationError.evidenceInconsistent("object byte count overflows")
+      }
+      total = added.partialValue
+    }
+    return TrainPublicationTreeEvidence(bytes: total, digest: hash.finish())
+  }
 }
 
 private func digestHex(_ digest: Digest256) -> String {
@@ -320,7 +419,8 @@ private struct ManifestPair {
 }
 
 private func checkBootSet(
-  _ root: URL, slot: BootSlot, authority: TrainPackageAuthority
+  _ root: URL, slot: BootSlot, authority: TrainPackageAuthority,
+  recorder: inout PublicationTreeRecorder
 ) throws -> CheckedBootSet {
   let letter = slotLetter(slot)
   let archive = try readObject(root, "BOOT-\(letter).TIR")
@@ -343,6 +443,8 @@ private func checkBootSet(
     }
   }
   guard kernelSigned else { throw publicationError(.kernelSignature(slot)) }
+  try recorder.record(path: "BOOT-\(letter).TIR", bytes: archive)
+  try recorder.record(path: "BOOT-\(letter).SIG", bytes: signature)
   return CheckedBootSet(claims: claims, archive: archive, signature: signature)
 }
 
@@ -353,7 +455,8 @@ private struct EditionOutcome {
 
 private func checkEdition(
   _ root: URL, prefix: String, expectedBase: Digest256,
-  bootSets: BootSetPair, authority: TrainPackageAuthority
+  bootSets: BootSetPair, authority: TrainPackageAuthority,
+  recorder: inout PublicationTreeRecorder
 ) throws -> EditionOutcome {
   var manifests = ManifestPair(a: nil, b: nil)
   for slot in [BootSlot.a, BootSlot.b] {
@@ -394,6 +497,8 @@ private func checkEdition(
     guard manifest.baseRoot == expectedBase else {
       throw publicationError(.manifestMismatch(manifestPath + ": base root"))
     }
+    try recorder.record(path: manifestPath, bytes: manifestBytes)
+    try recorder.record(path: signaturePath, bytes: signature)
     manifests.set(manifest, slot: slot)
   }
   guard let manifestA = manifests.a, let manifestB = manifests.b else {
@@ -422,6 +527,8 @@ private func checkEdition(
   }
   try validateDeltaFile(
     fileURL(root, imageA), path: imageA, manifest: manifestA, scannedDigest: imageDigest)
+  try recorder.record(path: imageA, size: manifestA.deltaSize, digest: imageDigest)
+  try recorder.record(path: imageB, size: manifestA.deltaSize, digest: imageDigest)
   return EditionOutcome(manifest: manifestA, wholeImageBytes: manifestA.deltaSize)
 }
 
@@ -535,8 +642,9 @@ func validateTrainPublication(
 ) throws -> TrainPublicationReport {
   try rejectPartialObjects(root)
   try validatePublicationNamespace(root)
-  let bootA = try checkBootSet(root, slot: .a, authority: authority)
-  let bootB = try checkBootSet(root, slot: .b, authority: authority)
+  var recorder = PublicationTreeRecorder()
+  let bootA = try checkBootSet(root, slot: .a, authority: authority, recorder: &recorder)
+  let bootB = try checkBootSet(root, slot: .b, authority: authority, recorder: &recorder)
   let kernelArchitecture = try checkBootSetArtifacts(bootA, bootB, driverNames: artifactDrivers)
   guard bootA.claims.securityVersion >= securityFloor else {
     throw publicationError(.bootSetMismatch("security version is below the floor"))
@@ -549,7 +657,8 @@ func validateTrainPublication(
   let bootSets = BootSetPair(a: bootA, b: bootB)
 
   let whole = try checkEdition(
-    root, prefix: "", expectedBase: .zero, bootSets: bootSets, authority: authority)
+    root, prefix: "", expectedBase: .zero, bootSets: bootSets, authority: authority,
+    recorder: &recorder)
   guard whole.manifest.baseRoot.isZero else {
     throw publicationError(.manifestMismatch("root edition is not a whole image"))
   }
@@ -572,7 +681,8 @@ func validateTrainPublication(
       isDirectory.boolValue
     else { throw publicationError(.malformedEditionDirectory(name)) }
     let edition = try checkEdition(
-      root, prefix: name + "/", expectedBase: base, bootSets: bootSets, authority: authority)
+      root, prefix: name + "/", expectedBase: base, bootSets: bootSets, authority: authority,
+      recorder: &recorder)
     guard edition.manifest.train == whole.manifest.train,
       edition.manifest.window == whole.manifest.window,
       edition.manifest.targetRoot == whole.manifest.targetRoot,
@@ -588,11 +698,12 @@ func validateTrainPublication(
   guard let kernel = bootA.claims.kernel else {
     throw publicationError(.bootSetMismatch("missing kernel digest"))
   }
+  let tree = try recorder.finish(expectedObjects: 10 + deltaBases.count * 6)
   return TrainPublicationReport(
     train: whole.manifest.train, systemRoot: whole.manifest.targetRoot,
     securityVersion: whole.manifest.securityVersion, kernelDigest: kernel,
     wholeImageBytes: whole.wholeImageBytes, kernelChanged: whole.manifest.kernelChanged,
     firmwareChanged: whole.manifest.firmwareChanged,
     tarbootChanged: whole.manifest.tarbootChanged, trainWindow: whole.manifest.window,
-    deltaBases: deltaBases, kernelArchitecture: kernelArchitecture)
+    deltaBases: deltaBases, kernelArchitecture: kernelArchitecture, tree: tree)
 }

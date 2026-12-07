@@ -6,6 +6,7 @@ import Testing
 private let bindingTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
 private let bindingHardening = ProbeHardeningPolicy.minimumWord(for: .x64)
 private let bindingCode: [UInt8] = [0x90, 0x90, 0x90, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3]
+private let bindingStackBytes: UInt64 = 128
 
 private struct BindingFixture {
   let terms: [ProbeTerm]
@@ -24,7 +25,8 @@ private func makeBindingFixture(
   train: ProbeTrainVersion = bindingTrain,
   hardening: UInt64 = bindingHardening,
   code: [UInt8] = bindingCode,
-  entryOffset: UInt64 = 3
+  entryOffset: UInt64 = 3,
+  stackBytes: UInt64 = bindingStackBytes
 ) -> BindingFixture? {
   guard let unboundLength = ProbeVerificationArtifactLayout.bytes(terms: UInt64(terms.count))
   else { return nil }
@@ -38,6 +40,7 @@ private func makeBindingFixture(
       artifactLength: unboundLength, artifactByte: { unbound[Int($0)] },
       hook: hook, hookIdentifier: hookIdentifier,
       maps: maps, architecture: architecture, train: train, hardening: hardening,
+      stackBytes: stackBytes,
       codeBytes: UInt64(code.count), codeByte: { code[Int($0)] }, entryOffset: entryOffset)
   else { return nil }
   let boundLength = unboundLength + ProbeVerificationArtifactLayout.bindingBytes
@@ -62,6 +65,7 @@ private func compileBoundArtifact(
   hardening: UInt64 = bindingHardening,
   code: [UInt8] = bindingCode,
   entryOffset: UInt64 = 3,
+  stackBytes: UInt64 = bindingStackBytes,
   signCalls: inout Int,
   imageWrites: inout Int,
   signatureWrites: inout Int
@@ -70,6 +74,7 @@ private func compileBoundArtifact(
     artifactLength: UInt64(artifact.count), artifactByte: { artifact[Int($0)] },
     hook: hook, hookIdentifier: hookIdentifier,
     maps: maps, architecture: architecture, train: train, hardening: hardening,
+    stackBytes: stackBytes,
     codeBytes: UInt64(code.count), codeByte: { code[Int($0)] },
     entryOffset: entryOffset, elfFlags: 0,
     ed25519Sign: { _ in
@@ -147,6 +152,7 @@ private func compileBoundArtifact(
         artifactLength: fixture.unboundLength, artifactByte: { artifact[Int($0)] },
         hook: .tracepoint, hookIdentifier: 77,
         maps: [], architecture: .x64, train: bindingTrain, hardening: bindingHardening,
+        stackBytes: bindingStackBytes,
         codeBytes: UInt64(bindingCode.count), codeByte: { bindingCode[Int($0)] }, entryOffset: 3))
     var index: UInt64 = 0
     while index < ProbeVerificationArtifactLayout.bindingBytes {
@@ -200,6 +206,21 @@ private func compileBoundArtifact(
     }
     #expect(signCalls == 0 && imageWrites == 0 && signatureWrites == 0)
   }
+
+  // The verified stack depth is a compile fact bound with the native text:
+  // the same artifact and bytes under another depth do not authenticate.
+  var stackSignCalls = 0
+  var stackImageWrites = 0
+  var stackSignatureWrites = 0
+  let stackResult = compileBoundArtifact(
+    fixture.bound, stackBytes: bindingStackBytes + 8,
+    signCalls: &stackSignCalls, imageWrites: &stackImageWrites,
+    signatureWrites: &stackSignatureWrites)
+  guard case .bindingMismatch = stackResult else {
+    Issue.record("changed stack depth did not mismatch its compile binding")
+    return
+  }
+  #expect(stackSignCalls == 0 && stackImageWrites == 0 && stackSignatureWrites == 0)
 
   // Changing evidence bytes while keeping them parseable is also a mismatch:
   // the digest covers the canonical term bytes, not just the compile scalars.
@@ -271,6 +292,7 @@ private func compileBoundArtifact(
     },
     hook: .tracepoint, hookIdentifier: 77,
     maps: [], architecture: .x64, train: bindingTrain, hardening: bindingHardening,
+    stackBytes: bindingStackBytes,
     codeBytes: UInt64(bindingCode.count),
     codeByte: { index in
       let at = Int(index)
