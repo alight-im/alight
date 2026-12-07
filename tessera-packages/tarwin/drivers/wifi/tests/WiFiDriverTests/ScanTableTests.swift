@@ -186,9 +186,9 @@ final class ScanTableTests: XCTestCase {
       bssid: bssid, announcement: unflagged, signal: -20, observedChannel: 6, atNs: 0))
 
     // The SAE hash-to-element-only selector does not prevent a WPA2-PSK
-    // association, which never uses SAE. The same selector refuses a WPA3
-    // association because this driver implements only the incompatible
-    // hunting-and-pecking password-element derivation.
+    // association, which never uses SAE. A WPA3 association is admitted
+    // too, because the driver implements the hash-to-element derivation
+    // the selector demands.
     var pskTable = WiFiScanTable(lifetimeNs: 1000)
     guard let h2eOnly = announcement(
       ssid: "net", ratesBody: rateElements([0x82, 0xfb]))
@@ -206,7 +206,7 @@ final class ScanTableTests: XCTestCase {
     XCTAssertTrue(saeTable.observe(
       bssid: bssid, announcement: h2eSAE, signal: -20, observedChannel: 6, atNs: 0))
     XCTAssertTrue(saeTable.hasNetwork(ssid: name, atNs: 1))
-    XCTAssertNil(saeTable.candidate(ssid: name, atNs: 1, policy: .wpa3SAE))
+    XCTAssertNotNil(saeTable.candidate(ssid: name, atNs: 1, policy: .wpa3SAE))
 
     // PHY membership selectors are admission requirements too. The legacy
     // MLME does not implement HT, so a BSS that admits only HT-capable
@@ -220,7 +220,7 @@ final class ScanTableTests: XCTestCase {
     XCTAssertNil(htOnly.candidate(ssid: name, atNs: 1, policy: .wpa2PSK))
   }
 
-  func testSixGHzSAERemainsEvidenceUntilHashToElementExists() {
+  func testSixGHzSAEIsACandidateThroughHashToElement() {
     var table = WiFiScanTable(lifetimeNs: 1000)
     guard let sae = announcement(
       ssid: "net", managementProtectionCapable: true,
@@ -233,10 +233,10 @@ final class ScanTableTests: XCTestCase {
       bssid: bssid, announcement: sae, signal: -20, observedChannel: channel, atNs: 0))
     XCTAssertTrue(table.hasNetwork(ssid: Array("net".utf8), atNs: 1))
     // Six gigahertz SAE requires hash-to-element even without a separate
-    // membership selector. This driver implements only the incompatible
-    // hunting-and-pecking derivation, so fail closed rather than join with
-    // a derivation the band forbids.
-    XCTAssertNil(table.candidate(ssid: Array("net".utf8), atNs: 1, policy: .wpa3SAE))
+    // membership selector. The driver implements that derivation, so the
+    // network is a candidate like any other; the exchange itself chooses
+    // hash-to-element on this band's evidence.
+    XCTAssertNotNil(table.candidate(ssid: Array("net".utf8), atNs: 1, policy: .wpa3SAE))
   }
 
   func testCostIsBoundedAtCapacity() {

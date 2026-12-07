@@ -148,7 +148,7 @@ public struct WiFiScanTable {
   }
 
   /// The security policy a candidate must admit. The policies are the
-  /// two key management forms the driver implements; they are distinct
+  /// key management forms the driver implements; they are distinct
   /// because a WPA3 station never silently weakens itself into WPA2 and
   /// a WPA2 station cannot join an SAE-only network.
   public enum SelectionPolicy: Equatable {
@@ -163,11 +163,18 @@ public struct WiFiScanTable {
     /// exchange's whole purpose is defeated by unprotected teardown —
     /// so the network must advertise capability and BIP-CMAC-128
     /// outright rather than only when it requires protection. The driver
-    /// implements only hunting-and-pecking password-element derivation;
-    /// because 6 GHz requires hash-to-element even when no membership
-    /// selector says so, a 6 GHz SAE network is evidence but not a
-    /// candidate until that derivation exists.
+    /// implements both password-element derivations, so
+    /// hash-to-element-only networks and 6 GHz SAE are candidates like
+    /// any other.
     case wpa3SAE
+    /// Opportunistic wireless encryption of RFC 8110: the network offers
+    /// the OWE key management with CCMP everywhere. OWE carries no
+    /// credential, so nothing here can be weakened by joining; the
+    /// driver still demands management-protection capability and
+    /// BIP-CMAC-128 exactly as for SAE, because unprotected broadcast
+    /// teardown would defeat the confidentiality the association just
+    /// established.
+    case owe
   }
 
   /// Select the best candidate for one network name admitting the given
@@ -177,12 +184,10 @@ public struct WiFiScanTable {
   /// configuration, and a network is never reached through a candidate
   /// its own policy contradicts.
   public func candidate(ssid: [UInt8], atNs: UInt64, policy: SelectionPolicy = .wpa2PSK) -> Record? {
-    let usesSAE = policy == .wpa3SAE
     let eligible = records.filter {
       atNs &- $0.observedAtNs < lifetimeNs && $0.ssid == ssid
-        && !(usesSAE && $0.channel.band == .band6GHz)
         && $0.rates.admitsStation(
-          supportedRateUnits: WiFiElements.stationSupportedRateUnits, usesSAE: usesSAE)
+          supportedRateUnits: WiFiElements.stationSupportedRateUnits)
         && ($0.security.map { security in
           switch policy {
           case .wpa2PSK:
@@ -191,6 +196,9 @@ public struct WiFiScanTable {
                 || (security.managementProtectionCapable && security.managementCipherIsBIPCMAC))
           case .wpa3SAE:
             return security.hasSAE && security.pairwiseHasCCMP && security.groupCipherIsCCMP
+              && security.managementProtectionCapable && security.managementCipherIsBIPCMAC
+          case .owe:
+            return security.hasOWE && security.pairwiseHasCCMP && security.groupCipherIsCCMP
               && security.managementProtectionCapable && security.managementCipherIsBIPCMAC
           }
         } ?? false)

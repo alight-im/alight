@@ -255,6 +255,25 @@ public enum WiFiCrypto {
     hmacSHA256(key: salt, input)
   }
 
+  /// HKDF-Expand of RFC 5869 over SHA-256: T(1) = HMAC-SHA-256(prk,
+  /// info || 0x01), T(i) = HMAC-SHA-256(prk, T(i-1) || info || i),
+  /// concatenated until `bytes` output octets. The counter is a single
+  /// octet, so no request beyond 255 hash lengths is representable; a
+  /// zero-length request is not key material at all. OWE derives its
+  /// pairwise master key through exactly this construction.
+  public static func hkdfExpandSHA256(prk: [UInt8], info: [UInt8], bytes: Int) -> [UInt8]? {
+    guard bytes > 0, bytes <= 255 * 32 else { return nil }
+    var out: [UInt8] = []
+    var previous: [UInt8] = []
+    var counter: UInt8 = 1
+    while out.count < bytes {
+      out.append(contentsOf: hmacSHA256(key: prk, previous + info + [counter]))
+      previous = Array(out.suffix(32))
+      counter &+= 1
+    }
+    return Array(out.prefix(bytes))
+  }
+
   /// The 802.11 key derivation function over HMAC-SHA-256 (the
   /// specification's KDF-bits construction): for counter values beginning
   /// at one, HMAC-SHA-256(key, counter-le16 || label || data ||

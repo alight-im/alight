@@ -45,6 +45,12 @@ public struct WiFiMLME {
     case installGroupKey(key: [UInt8], identifier: UInt8, integrity: WiFiKeys.IntegrityKey?)
     /// All keys are cleared, on teardown or deauthentication.
     case clearKeys
+    /// The station's power-management mode edge. The preceding exact null
+    /// transition frame is the access-point-visible evidence; this action
+    /// tells station composition that subsequently emitted data frames must
+    /// carry the same Power Management bit. It does not itself schedule
+    /// radio sleep, which remains hardware/composition policy.
+    case powerSave(Bool)
   }
 
   /// Machine-readable failure evidence.
@@ -89,6 +95,11 @@ public struct WiFiMLME {
   enum Credential: Equatable {
     case psk(pmk: [UInt8])
     case sae(password: [UInt8])
+    /// Opportunistic wireless encryption: no credential exists at all,
+    /// which is exactly the point — the pairwise master key is a fresh
+    /// Diffie-Hellman product of each association, so nothing at rest
+    /// can ever decrypt anything.
+    case owe
   }
   let credential: Credential
   /// The selection policy the credential implies, so scan evidence is
@@ -97,6 +108,7 @@ public struct WiFiMLME {
     switch credential {
     case .psk: return .wpa2PSK
     case .sae: return .wpa3SAE
+    case .owe: return .owe
     }
   }
   /// The station's own hardware address.
@@ -153,6 +165,14 @@ public struct WiFiMLME {
   /// of stale commit state across attempts is never valid evidence.
   private var sae: WiFiSAE?
 
+  /// The in-progress OWE Diffie-Hellman exchange of one association
+  /// attempt, present only for OWE credentials from authentication
+  /// onward. The same lifecycle discipline as the dragonfly exchange
+  /// applies: one exchange object per attempt, so a retransmitted
+  /// association request repeats the byte-identical share and a new
+  /// attempt never carries a stale key pair.
+  private var owe: WiFiOWE?
+
   /// Whether the successful association response negotiated the WMM/QoS
   /// data form. EAPOL and ordinary network data use QoS data only on this
   /// exact evidence; legacy networks keep the non-QoS form. The value is
@@ -165,6 +185,19 @@ public struct WiFiMLME {
   /// connection and after teardown; absence is exact evidence, never a
   /// zero-dBm placeholder.
   public private(set) var linkQuality: WiFiLinkQuality?
+
+  /// Whether this station has told the access point it is in power-save
+  /// mode. This is protocol state, not a claim that the radio is presently
+  /// asleep: hardware composition owns the actual receiver power schedule.
+  public private(set) var powerSaveActive = false
+  /// Whether the most recent exact TIM evidence reported buffered
+  /// group-addressed traffic. It is refreshed only by beacons of the
+  /// associated BSSID on the association channel and clears with teardown.
+  public private(set) var powerSaveGroupBuffered = false
+  /// Whether a PS-Poll retrieval is outstanding. While true a repeated TIM
+  /// bit cannot emit duplicate polls; the More Data bit of retrieved traffic
+  /// is the boundary that either emits the next poll or ends retrieval.
+  public private(set) var powerSaveRetrievalOutstanding = false
 
   // Handshake state, present only while `state` is in handshake.
   private var target: WiFiScanTable.Record?
@@ -241,6 +274,29 @@ public struct WiFiMLME {
     self.table = WiFiScanTable()
   }
 
+  /// Begin a station for one enhanced-open (OWE) network. There is no
+  /// secret of any kind: the network admits anyone, and the association's
+  /// confidentiality comes entirely from the per-association
+  /// Diffie-Hellman exchange of RFC 8110. Scan evidence still decides
+  /// candidacy — only a network advertising the OWE key management is a
+  /// candidate, never a plaintext open network, because joining open
+  /// would silently strip the protection the configuration asked for.
+  public init?(
+    station: [UInt8], ssid: [UInt8], owe channels: [WiFiChannel]? = nil,
+    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil,
+    regulatoryDomain: WiFiRegulatoryDomain = .conservativeWorldwide
+  ) {
+    guard station.count == 6, (1...32).contains(ssid.count) else { return nil }
+    self.station = station
+    self.ssid = ssid
+    credential = .owe
+    self.channels = channels ?? WiFiChannel.band2GHzChannels(1...13)
+    self.regulatoryDomain = regulatoryDomain
+    self.entropy = entropy
+    sharedSequenceNumbers = sequenceNumbers
+    self.table = WiFiScanTable()
+  }
+
   private var sequenceCounter: UInt16 = 0
   private mutating func nextSequence() -> UInt16 {
     if let sharedSequenceNumbers { return sharedSequenceNumbers.next() }
@@ -258,6 +314,11 @@ public struct WiFiMLME {
     /// channel is band-qualified because hardware reported it and is never
     /// inferred from frame bytes.
     case frame([UInt8], signal: Int, channel: WiFiChannel, atNs: UInt64)
+    /// Wireless-service power-management command. True asks the machine to
+    /// enter legacy power-save mode and false asks it to return to active
+    /// mode. The command is meaningful only while connected; outside an
+    /// association there is no access point whose power state can change.
+    case powerSave(Bool, atNs: UInt64)
   }
 
   /// Feed one input; returns the actions the hardware contract and the
@@ -270,6 +331,8 @@ public struct WiFiMLME {
       return tick(atNs: atNs)
     case .frame(let bytes, let signal, let channel, let atNs):
       return frame(bytes, signal: signal, channel: channel, atNs: atNs)
+    case .powerSave(let active, atNs: _):
+      return setPowerSave(active)
     }
   }
 
@@ -413,8 +476,14 @@ public struct WiFiMLME {
     state = .authenticating(attempt: attempt)
     deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
     switch credential {
-    case .psk:
+    case .psk, .owe:
       sae = nil
+      // OWE authenticates open-system exactly as WPA2 does: the
+      // exchange itself lives inside the association request and
+      // response. A fresh exchange object per attempt is the correct
+      // lifecycle — the key pair is drawn lazily when the association
+      // request is composed and never leaves one attempt.
+      if case .owe = credential { owe = WiFiOWE() }
       guard
         let frame = WiFiFrames.encode(
           kind: .authentication, receiver: record.bssid, transmitter: station,
@@ -427,7 +496,21 @@ public struct WiFiMLME {
       return operationalTuneActions(for: record.channel, observation: record.regulatory)
         + [.transmit(frame)]
     case .sae(let password):
-      guard var exchange = WiFiSAE(password: password, address1: station, address2: record.bssid),
+      // The password-element derivation is invisible on the wire — the
+      // peer derives by its own evidence and the exchange simply fails
+      // on disagreement — so the choice must come from exact scan
+      // evidence rather than negotiation. Hash-to-element is mandatory
+      // when the BSS membership selector requires it and everywhere in
+      // 6 GHz; everywhere else hunting-and-pecking is the interoperable
+      // baseline every SAE network admits.
+      let requiresH2E = record.channel.band == .band6GHz
+        || record.rates.membershipSelectors.contains(
+          WiFiElements.WiFiBSSMembershipSelector.saeHashToElementOnly)
+      let exchangeOrNil: WiFiSAE? =
+        requiresH2E
+        ? WiFiSAE(h2ePassword: password, ssid: ssid)
+        : WiFiSAE(password: password, address1: station, address2: record.bssid)
+      guard var exchange = exchangeOrNil,
         let commit = exchange.composeCommit(entropy: entropy)
       else {
         state = .failed(.authenticationRejected)
@@ -511,14 +594,32 @@ public struct WiFiMLME {
     deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
     let keyManagement: WiFiElements.KeyManagement
     var pmkid: [UInt8]?
+    var dhParameter: [UInt8]?
     switch credential {
     case .psk: keyManagement = .psk
     case .sae:
       keyManagement = .sae
       pmkid = sae?.pmkid
+    case .owe:
+      keyManagement = .owe
+      // The request carries the station's public key share as one DH
+      // Parameter element. `composeKeyShare` draws the pair once per
+      // exchange object, so a retransmitted request is byte-identical;
+      // an entropy source that never yields a valid scalar fails the
+      // association rather than emitting anything guessable.
+      guard var exchange = owe,
+        let share = exchange.composeKeyShare(entropy: entropy),
+        let element = WiFiElements.composeDHParameter(group: WiFiOWE.group, publicKey: share)
+      else {
+        state = .failed(.associationRejected)
+        return [.failed(.associationRejected)]
+      }
+      owe = exchange
+      dhParameter = element
     }
     guard let body = WiFiFrames.associationRequestBody(
-      ssid: ssid, keyManagement: keyManagement, pmkid: pmkid, wmm: record.hasWMM),
+      ssid: ssid, keyManagement: keyManagement, pmkid: pmkid, wmm: record.hasWMM,
+      dhParameter: dhParameter),
       let frame = WiFiFrames.encode(
         kind: .associationRequest, receiver: record.bssid, transmitter: station,
         bssid: record.bssid, sequence: nextSequence(), body: body)
@@ -527,6 +628,68 @@ public struct WiFiMLME {
       return [.failed(.associationRejected)]
     }
     return [.transmit(frame)]
+  }
+
+  /// Apply one wireless-service power-management command. The transition
+  /// frame is emitted even though it is unprotected null data: that is the
+  /// legacy power-save contract, and carrying no payload means forgery can
+  /// deny service but cannot expose or corrupt network data. The machine
+  /// emits no duplicate transition when the requested state is already in
+  /// force.
+  private mutating func setPowerSave(_ active: Bool) -> [Action] {
+    guard case .connected = state, let record = target, powerSaveActive != active else { return [] }
+    guard
+      let frame = WiFiPowerSave.composePowerModeTransition(
+        enteringPowerSave: active, usesQoS: associationUsesQoS,
+        associationID: associationID, bssid: record.bssid, station: station,
+        sequence: nextSequence())
+    else { return [] }
+    powerSaveActive = active
+    powerSaveGroupBuffered = false
+    powerSaveRetrievalOutstanding = false
+    return [.transmit(frame), .powerSave(active)]
+  }
+
+  /// Power-save evidence of one beacon or retrieved data frame in the
+  /// connected state. TIM interpretation is keyed to this association's
+  /// AID and never to station order or traffic volume. Retrieval uses
+  /// PS-Poll serially: one outstanding poll, the next only when the access
+  /// point's More Data evidence says another buffered frame exists.
+  private mutating func powerSaveEvidence(
+    _ decoded: WiFiFrames.Frame, record: WiFiScanTable.Record
+  ) -> [Action] {
+    guard powerSaveActive else { return [] }
+    if decoded.kind == .beacon, decoded.transmitter == record.bssid,
+      let tim = WiFiPowerSave.trafficIndicationMap(beaconBody: decoded.body)
+    {
+      powerSaveGroupBuffered = tim.groupTrafficBuffered
+      let unicastBuffered = tim.buffersUnicast(associationID: associationID)
+      if !unicastBuffered {
+        powerSaveRetrievalOutstanding = false
+        return []
+      }
+      guard !powerSaveRetrievalOutstanding,
+        let poll = WiFiPowerSave.composePSPoll(
+          associationID: associationID, bssid: record.bssid, station: station)
+      else { return [] }
+      powerSaveRetrievalOutstanding = true
+      return [.transmit(poll)]
+    }
+    if powerSaveRetrievalOutstanding, [.data, .qosData].contains(decoded.kind),
+      decoded.fromDS, decoded.protectedFrame,
+      decoded.transmitter == record.bssid, decoded.receiver == station
+    {
+      guard decoded.moreData else {
+        powerSaveRetrievalOutstanding = false
+        return []
+      }
+      guard
+        let poll = WiFiPowerSave.composePSPoll(
+          associationID: associationID, bssid: record.bssid, station: station)
+      else { return [] }
+      return [.transmit(poll)]
+    }
+    return []
   }
 
   private mutating func frame(
@@ -611,7 +774,12 @@ public struct WiFiMLME {
         let authentication = WiFiFrames.decodeAuthentication(decoded.body)
       else { return [] }
       if authentication.algorithm == 3 { return saeAuthenticationFrame(authentication, body: decoded.body, record: record, attempt: attempt, atNs: atNs) }
-      guard case .psk = credential, authentication.algorithm == 0, authentication.sequence == 2,
+      let openSystemCredential: Bool
+      switch credential {
+      case .psk, .owe: openSystemCredential = true
+      case .sae: openSystemCredential = false
+      }
+      guard openSystemCredential, authentication.algorithm == 0, authentication.sequence == 2,
         authentication.status == 0
       else {
         state = .failed(.authenticationRejected)
@@ -635,11 +803,9 @@ public struct WiFiMLME {
       // outside this driver's implemented association kinds), malformed or
       // semantically different security evidence contradicts the scan
       // record and is noise rather than association evidence.
-      let usesSAE: Bool
-      if case .sae = credential { usesSAE = true } else { usesSAE = false }
       guard let responseRates = WiFiElements.rateEvidence(response.elements),
         responseRates.admitsStation(
-          supportedRateUnits: WiFiElements.stationSupportedRateUnits, usesSAE: usesSAE)
+          supportedRateUnits: WiFiElements.stationSupportedRateUnits)
       else { return [] }
       switch WiFiElements.rsn(response.elements) {
       case .none: break
@@ -657,6 +823,34 @@ public struct WiFiMLME {
       // that was scanned; either direction of contradiction makes the
       // correct data-frame form unknowable, so fail closed.
       guard responseWMM == record.hasWMM else { return [] }
+      // An OWE association completes only through the response's DH
+      // Parameter element. Absence is noise — the bytes are
+      // unauthenticated until the handshake, so a stripped element can
+      // never be attributed as the network's failure, and the stage
+      // deadline is the honest boundary. Ambiguous evidence (a
+      // duplicated or malformed parameter) and a cryptographically
+      // invalid key are worse than noise: RFC 8110 makes an invalid key
+      // failure of the association outright, and contradictory
+      // cryptographic evidence can never be a legitimate answer.
+      if case .owe = credential {
+        switch WiFiElements.dhParameter(response.elements) {
+        case .none:
+          return []
+        case .some(.none):
+          state = .failed(.associationRejected)
+          return [.failed(.associationRejected)]
+        case .some(.some(let share)):
+          guard share.group == WiFiOWE.group, owe != nil,
+            owe?.acceptPeerKey(group: share.group, publicKey: share.publicKey) == .completed
+          else {
+            state = .failed(.associationRejected)
+            return [.failed(.associationRejected)]
+          }
+        }
+      }
+      guard response.associationID > 0,
+        response.associationID <= WiFiPowerSave.maximumAssociationID
+      else { return [] }
       associationUsesQoS = responseWMM
       associationID = response.associationID
       state = .handshake(stage: 0)
@@ -672,6 +866,10 @@ public struct WiFiMLME {
       else { return [] }
       return handshakeFrame(keyFrame: keyFrame, record: record, stage: stage, atNs: atNs)
     case .connected:
+      if let record = target, channel == record.channel {
+        let powerActions = powerSaveEvidence(decoded, record: record)
+        if !powerActions.isEmpty { return powerActions }
+      }
       // The group key handshake rotates the network's group temporal key
       // while connected. Message 1 of two is group-typed, acknowledged,
       /// MIC-proven and carries the wrapped new GTK; the supplicant
@@ -732,6 +930,7 @@ public struct WiFiMLME {
       switch credential {
       case .psk(let pmk): activePMK = pmk
       case .sae: activePMK = sae?.pmk
+      case .owe: activePMK = owe?.pmk
       }
       guard let activePMK,
         let derived = WiFiKeys.derivePairwise(
@@ -752,6 +951,7 @@ public struct WiFiMLME {
       switch credential {
       case .psk: messageKeyManagement = .psk
       case .sae: messageKeyManagement = .sae
+      case .owe: messageKeyManagement = .owe
       }
       guard
         let reply = WiFiKeys.composeKeyFrame(
@@ -856,7 +1056,7 @@ public struct WiFiMLME {
       let frame = WiFiFrames.encode(
         kind: associationUsesQoS ? .qosData : .data,
         receiver: record.bssid, transmitter: station, bssid: record.bssid,
-        sequence: nextSequence(), toDS: true,
+        sequence: nextSequence(), toDS: true, powerManagement: powerSaveActive,
         body: WiFiFrames.dataBody(eapol: reply))
     else { return [] }
     // The new GTK replaces the old one in the hardware before the
@@ -883,6 +1083,9 @@ public struct WiFiMLME {
     sae = nil
     associationUsesQoS = false
     linkQuality = nil
+    powerSaveActive = false
+    powerSaveGroupBuffered = false
+    powerSaveRetrievalOutstanding = false
     sessionKCK = nil
     sessionKEK = nil
     sessionIntegrityKey = nil

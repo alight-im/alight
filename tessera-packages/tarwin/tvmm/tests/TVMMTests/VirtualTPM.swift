@@ -426,16 +426,18 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 
   let initial = tpm.execute(command(0x8001, 0x178, []))
   #expect(word(initial, 6, 4) == 0)
-  #expect(initial.count == 27)
+  #expect(initial.count == 35)
   #expect(word(initial, 10, 8) == 0)
-  #expect(word(initial, 18, 4) != 0)
-  #expect(initial[26] == 1)
+  #expect(word(initial, 18, 8) == 0)
+  #expect(word(initial, 26, 4) != 0)
+  #expect(initial[34] == 1)
 
   clock.advance(nanoseconds: 1_234_500_000)
   let later = tpm.execute(command(0x8001, 0x178, []))
   #expect(word(later, 6, 4) == 0)
   #expect(word(later, 10, 8) == 1_234)
-  #expect(later[26] == 1)
+  #expect(word(later, 18, 8) == 1_234)
+  #expect(later[34] == 1)
   #expect(word(later, 10, 8) >= word(initial, 10, 8))
 }
 
@@ -463,10 +465,41 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   let restoredReading = restored.execute(command(0x8001, 0x178, []))
   #expect(word(restoredReading, 6, 4) == 0)
   #expect(word(restoredReading, 10, 8) == capturedClock)
-  #expect(restoredReading[26] == 1)
+  #expect(word(restoredReading, 18, 8) == capturedClock)
+  #expect(restoredReading[34] == 1)
   destinationClock.advance(nanoseconds: 750_000_000)
   let progressed = restored.execute(command(0x8001, 0x178, []))
   #expect(word(progressed, 10, 8) == capturedClock + 750)
+  #expect(word(progressed, 18, 8) == capturedClock + 750)
+}
+
+/// A host clock that violates its monotonic contract does not make TPM
+/// evidence retreat. The unsafe indication latches and is part of stopped
+/// state, so restoring onto a healthy host clock cannot erase that evidence.
+@Test func tpmClockHostRetreatLatchesUnsafeIntoSnapshot() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  clock.advance(nanoseconds: 1_000_000_000)
+  clock.now = 0
+
+  var writer = StateWriter()
+  tpm.encodeState(into: &writer)
+
+  let retreated = tpm.execute(command(0x8001, 0x178, []))
+  #expect(word(retreated, 6, 4) == 0)
+  #expect(word(retreated, 10, 8) == 1_000)
+  #expect(word(retreated, 18, 8) == 1_000)
+  #expect(retreated[34] == 0)
+
+  let destinationClock = TPMClock()
+  var restored = try #require(tpmFixture(clock: destinationClock))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  let restoredReading = restored.execute(command(0x8001, 0x178, []))
+  #expect(word(restoredReading, 10, 8) == 1_000)
+  #expect(word(restoredReading, 18, 8) == 1_000)
+  #expect(restoredReading[34] == 0)
 }
 
 /// TPM2_GetTestResult reports the observable self-test state rather than
@@ -523,6 +556,67 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(commands == [0x134, 0x137, 0x138, 0x13c, 0x13d, 0x143, 0x144, 0x145, 0x14e, 0x14f, 0x169, 0x178, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x182])
 }
 
+/// TPM_CAP_HANDLES enumerates exactly the VM image's preprovisioned NV
+/// indexes in handle order, paginates by the architectural property/count
+/// contract and reports no runtime object handle families.
+@Test func tpmCapabilityHandlesEnumerateExactlyTheNvInventory() throws {
+  let first = try #require(
+    VirtualTPMNVIndex(index: 0x0100_0020, attributes: 0x0004_0000, data: [1], authorization: []))
+  let second = try #require(
+    VirtualTPMNVIndex(index: 0x0100_0010, attributes: 0x0004_0000, data: [2], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [first, second]))
+  _ = tpm.execute(startupClear())
+  func capability(_ property: UInt32, _ count: UInt32) -> [UInt8] {
+    tpm.execute(command(
+      0x8001, 0x17a, be(1, 4) + be(UInt64(property), 4) + be(UInt64(count), 4)))
+  }
+
+  let both = capability(0x0100_0000, 8)
+  #expect(word(both, 6, 4) == 0)
+  #expect(both[10] == 0 && word(both, 11, 4) == 1)
+  #expect(word(both, 15, 4) == 2)
+  #expect(word(both, 19, 4) == 0x0100_0010)
+  #expect(word(both, 23, 4) == 0x0100_0020)
+
+  let page = capability(0x0100_0000, 1)
+  #expect(page[10] == 1 && word(page, 15, 4) == 1)
+  #expect(word(page, 19, 4) == 0x0100_0010)
+  let rest = capability(0x0100_0011, 8)
+  #expect(rest[10] == 0 && word(rest, 15, 4) == 1)
+  #expect(word(rest, 19, 4) == 0x0100_0020)
+  #expect(word(capability(0x8000_0000, 8), 15, 4) == 0)
+}
+
+/// TPM_CAP_PCR_PROPERTIES publishes the exact reset/save matrix of the
+/// locality-zero profile, while empty capability families are empty lists
+/// rather than unsupported-capability errors.
+@Test func tpmCapabilityPcrPropertiesAndEmptyFamiliesUseCanonicalLists() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  func capability(_ cap: UInt32, _ property: UInt32, _ count: UInt32 = 8) -> [UInt8] {
+    tpm.execute(command(
+      0x8001, 0x17a, be(UInt64(cap), 4) + be(UInt64(property), 4) + be(UInt64(count), 4)))
+  }
+
+  let properties = capability(7, 0)
+  #expect(word(properties, 6, 4) == 0)
+  #expect(properties[10] == 0 && word(properties, 11, 4) == 7)
+  #expect(word(properties, 15, 4) == 2)
+  #expect(Array(properties[19..<27]) == [0, 0, 0, 0, 3, 0xff, 0xff, 0xff])
+  #expect(Array(properties[27..<35]) == [0, 0, 0, 2, 3, 0, 0, 0x81])
+  let onlyReset = capability(7, 1)
+  #expect(word(onlyReset, 15, 4) == 1)
+  #expect(Array(onlyReset[19..<27]) == [0, 0, 0, 2, 3, 0, 0, 0x81])
+  #expect(word(capability(7, 3), 15, 4) == 0)
+
+  for cap in [UInt32(3), 4, 8, 9, 10] {
+    let empty = capability(cap, 0)
+    #expect(word(empty, 6, 4) == 0)
+    #expect(empty[10] == 0 && word(empty, 11, 4) == UInt64(cap))
+    #expect(word(empty, 15, 4) == 0)
+  }
+}
+
 /// TPM2_Shutdown is not the machine reset that permits TPM2_Startup again:
 /// a guest cannot clear PCRs and invent a different boot by command.
 @Test func tpmShutdownDoesNotLetTheGuestStartAgain() throws {
@@ -545,13 +639,15 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 
 /// The explicit machine reset boundary is the architectural `_TPM_Init`:
 /// it advances resetCount, permits Startup(STATE), resumes the PCRs saved by
-/// Shutdown(STATE), counts that restart and keeps monotonic time continuous.
+/// Shutdown(STATE), counts that restart and keeps the powered Clock continuous.
+/// TPMS_TIME_INFO.time restarts at the reset boundary itself, so time spent
+/// before Startup remains visible rather than being hidden by Startup.
 @Test func tpmMachineResetResumesShutdownStateAndCountsTheRestart() throws {
   let clock = TPMClock()
   var tpm = try #require(tpmFixture(clock: clock))
   #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
   let firstClock = tpm.execute(command(0x8001, 0x178, []))
-  let firstResetCount = word(firstClock, 18, 4)
+  let firstResetCount = word(firstClock, 26, 4)
   let digest = [UInt8](repeating: 0x5a, count: 32)
   #expect(word(tpm.execute(extendPcrCommand(8, digest: digest)), 6, 4) == 0)
   let readCommand = command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 1, 0])
@@ -561,16 +657,18 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   clock.advance(nanoseconds: 100_000_000)
   tpm.machineReset()
   #expect(word(tpm.execute(command(0x8001, 0x178, [])), 6, 4) != 0)
+  clock.advance(nanoseconds: 25_000_000)
   #expect(word(tpm.execute(command(0x8001, 0x144, [0, 1])), 6, 4) == 0)
   let resumed = tpm.execute(readCommand)
   #expect(word(resumed, 6, 4) == 0)
   #expect(Array(resumed[30..<62]) == Array(measured[30..<62]))
 
   let restartedClock = tpm.execute(command(0x8001, 0x178, []))
-  #expect(word(restartedClock, 18, 4) == firstResetCount + 1)
-  #expect(word(restartedClock, 22, 4) == 1)
-  #expect(word(restartedClock, 10, 8) >= word(firstClock, 10, 8) + 100)
-  #expect(restartedClock[26] == 1)
+  #expect(word(restartedClock, 26, 4) == firstResetCount + 1)
+  #expect(word(restartedClock, 30, 4) == 1)
+  #expect(word(restartedClock, 18, 8) == word(firstClock, 18, 8) + 125)
+  #expect(word(restartedClock, 10, 8) == 25)
+  #expect(restartedClock[34] == 1)
 }
 
 /// TPM2_PCR_Read's digest list holds at most eight digests; when more PCRs

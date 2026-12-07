@@ -14,11 +14,52 @@ public enum WiFiElements {
     public static let ssid: UInt8 = 0
     public static let supportedRates: UInt8 = 1
     public static let dsParameters: UInt8 = 3
+    public static let tim: UInt8 = 5
     public static let country: UInt8 = 7
     public static let powerConstraint: UInt8 = 32
     public static let extendedSupportedRates: UInt8 = 50
     public static let rsn: UInt8 = 48
     public static let vendorSpecific: UInt8 = 221
+    /// The extension element wrapper: its first value byte is the real
+    /// extension identifier and the remainder the extension's value.
+    public static let extended: UInt8 = 255
+  }
+
+  /// Extension identifiers inside element 255.
+  public enum ExtensionID {
+    /// The Diffie-Hellman Parameter element of RFC 8110: a two-octet
+    /// little-endian finite cyclic group followed by the public key.
+    public static let dhParameter: UInt8 = 32
+  }
+
+  /// The one Diffie-Hellman Parameter element of a frame body's element
+  /// list. Returns nil when none exists and `.some(nil)` when the
+  /// evidence is ambiguous — duplicated parameters, a truncated
+  /// extension wrapper or a value too short to hold a group and key —
+  /// because ambiguous cryptographic evidence is worse than none. The
+  /// group and key bytes themselves are returned uninterpreted; their
+  /// cryptographic validity is the exchange object's decision.
+  public static func dhParameter(_ elements: [Element]) -> (group: UInt16, publicKey: [UInt8])?? {
+    var found: (group: UInt16, publicKey: [UInt8])?
+    for element in elements where element.id == ID.extended {
+      guard !element.bytes.isEmpty, element.bytes[0] == ExtensionID.dhParameter else { continue }
+      guard found == nil else { return .some(nil) }
+      guard let parsed = WiFiOWE.parseDHParameterValue(Array(element.bytes[1...]))
+      else { return .some(nil) }
+      found = parsed
+    }
+    guard let found else { return nil }
+    return .some(found)
+  }
+
+  /// Compose one complete Diffie-Hellman Parameter element for an
+  /// association request: identifier 255, the extension identifier 32,
+  /// then the group and public key value bytes. The length is exact; no
+  /// padding ever follows the key.
+  public static func composeDHParameter(group: UInt16, publicKey: [UInt8]) -> [UInt8]? {
+    let value = WiFiOWE.dhParameterValue(group: group, publicKey: publicKey)
+    guard value.count + 1 <= 255 else { return nil }
+    return [ID.extended, UInt8(value.count + 1), ExtensionID.dhParameter] + value
   }
 
   /// One decoded element of a frame body: identifier and exact bytes.
@@ -131,10 +172,10 @@ public enum WiFiElements {
   /// BSS membership selector values carried in the same wire bytes as
   /// supported rates. Values 120...127 are selectors, not rates; the high
   /// bit marks them as membership requirements. The driver implements none
-  /// of the PHY or feature selectors yet. Selector 123 is the WPA3 SAE
-  /// hash-to-element-only requirement, which does not constrain a WPA2-PSK
-  /// association but cannot be satisfied by this driver's implemented
-  /// hunting-and-pecking SAE exchange.
+  /// of the PHY or feature selectors. Selector 123 is the WPA3 SAE
+  /// hash-to-element-only requirement; it does not constrain a WPA2-PSK
+  /// association, and the driver implements hash-to-element, so it is no
+  /// barrier to a WPA3 one either.
   public enum WiFiBSSMembershipSelector {
     public static let saeHashToElementOnly: UInt8 = 123
   }
@@ -188,15 +229,14 @@ public enum WiFiElements {
     /// admitted: it is not evidence of a rate at which every station in
     /// the BSS can exchange frames. PHY/feature membership selectors are
     /// refused because this implementation does not claim those features.
-    /// The SAE H2E-only selector is ignored for WPA2-PSK and refused for
-    /// SAE until hash-to-element is implemented; joining it with the older
-    /// hunting-and-pecking derivation would violate the BSS's stated
-    /// admission requirement.
-    public func admitsStation(supportedRateUnits: Set<UInt8>, usesSAE: Bool) -> Bool {
+    /// The SAE H2E-only selector is admitted for every key management:
+    /// it never constrained WPA2-PSK, and the driver implements the
+    /// hash-to-element derivation it demands of SAE.
+    public func admitsStation(supportedRateUnits: Set<UInt8>) -> Bool {
       guard !basicUnits.isEmpty, basicUnits.isSubset(of: supportedRateUnits)
       else { return false }
       for selector in membershipSelectors {
-        if selector == WiFiBSSMembershipSelector.saeHashToElementOnly, !usesSAE { continue }
+        if selector == WiFiBSSMembershipSelector.saeHashToElementOnly { continue }
         return false
       }
       return true
@@ -251,6 +291,10 @@ public enum WiFiElements {
     /// comes from the dragonfly exchange, never from the passphrase
     /// alone, which is the offline-dictionary resistance WPA3 exists for.
     case sae = 0x000f_ac08
+    /// Opportunistic wireless encryption of RFC 8110: an unauthenticated
+    /// Diffie-Hellman exchange inside association itself, giving open
+    /// networks confidentiality without any credential at all.
+    case owe = 0x000f_ac12
     case other = 0
   }
 
@@ -273,6 +317,8 @@ public enum WiFiElements {
     public let hasPSK: Bool
     /// True when the network offers SAE key management.
     public let hasSAE: Bool
+    /// True when the network offers OWE key management.
+    public let hasOWE: Bool
     /// True when the network can protect management frames.
     public let managementProtectionCapable: Bool
     /// True when the network demands protected management frames. A driver
@@ -326,11 +372,13 @@ public enum WiFiElements {
     else { return .some(nil) }
     var hasPSK = false
     var hasSAE = false
+    var hasOWE = false
     for _ in 0..<akmCount {
       let selector = UInt32(bytes[position]) << 24 | UInt32(bytes[position + 1]) << 16
         | UInt32(bytes[position + 2]) << 8 | UInt32(bytes[position + 3])
       if selector == KeyManagement.psk.rawValue { hasPSK = true }
       if selector == KeyManagement.sae.rawValue { hasSAE = true }
+      if selector == KeyManagement.owe.rawValue { hasOWE = true }
       position += 4
     }
     var managementProtectionCapable = false
@@ -367,7 +415,7 @@ public enum WiFiElements {
     return .some(
       RSNEvidence(
         groupCipherIsCCMP: group == CipherSuite.ccmp.rawValue,
-        pairwiseHasCCMP: pairwiseHasCCMP, hasPSK: hasPSK, hasSAE: hasSAE,
+        pairwiseHasCCMP: pairwiseHasCCMP, hasPSK: hasPSK, hasSAE: hasSAE, hasOWE: hasOWE,
         managementProtectionCapable: managementProtectionCapable,
         managementProtectionRequired: managementProtectionRequired,
         managementCipherIsBIPCMAC: managementCipherIsBIPCMAC))

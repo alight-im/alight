@@ -103,6 +103,12 @@ public struct WiFiStationBinding<H: WiFiHardware> {
       case .installGroupKey(let key, let identifier, let integrity):
         try hardware.installGroupKey(key: key, identifier: identifier, integrity: integrity)
       case .clearKeys: try hardware.clearKeys()
+      case .powerSave(_):
+        // Radio sleep scheduling is composition policy above the frame
+        // contract. The binding must still transmit the exact transition
+        // and PS-Poll frames; nothing physical is implied by forwarding
+        // this edge here.
+        break
       case .connected, .failed: break
       }
     }

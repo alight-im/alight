@@ -136,6 +136,25 @@ final class WiFiNetworkTests: XCTestCase {
     XCTAssertEqual(rig.completions, [NetFrameDone(direction: .transmit, queue: 0, id: id, epoch: Rig.epoch, bytes: UInt32(ethernet.count))!])
   }
 
+  func testPowerSaveStateIsCarriedInEverySubsequentDataFrame() throws {
+    let rig = Rig()
+    rig.dataPath.connected()
+    rig.dataPath.setPowerSave(true)
+    _ = rig.send(rig.ethernet(payload: [1]), slot: 0)
+    rig.service()
+    guard let sleeping = rig.hardware.frames.first,
+      let decodedSleeping = try? WiFiFrames.decode(sleeping)
+    else { return XCTFail("no sleeping transmission") }
+    XCTAssertTrue(decodedSleeping.powerManagement)
+    rig.dataPath.setPowerSave(false)
+    _ = rig.send(rig.ethernet(payload: [2]), slot: 1)
+    rig.service()
+    guard rig.hardware.frames.count == 2,
+      let decodedAwake = try? WiFiFrames.decode(rig.hardware.frames[1])
+    else { return XCTFail("no awake transmission") }
+    XCTAssertFalse(decodedAwake.powerManagement)
+  }
+
   func testQoSAssociationTransmitsAndReceivesQoSData() {
     let rig = Rig()
     rig.dataPath.connected(usesQoS: true)

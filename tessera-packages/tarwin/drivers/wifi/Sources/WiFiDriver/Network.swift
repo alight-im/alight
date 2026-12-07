@@ -120,6 +120,11 @@ public final class WiFiNetworkDataPath {
   /// data frame form for ordinary traffic. This changes only on the exact
   /// connection edge; teardown returns the path to non-QoS evidence.
   private var usesQoS = false
+  /// Whether the station is in access-point-visible power-save mode. The
+  /// Power Management bit of every subsequently emitted frame must repeat
+  /// this state; leaving it only on the transition frame would let later
+  /// traffic contradict the mode the access point was told.
+  private var powerSaveActive = false
 
   /// The fixed interface description of this path: one queue, no offload
   /// bits and exact link reporting. The MTU is the Ethernet payload size.
@@ -175,6 +180,7 @@ public final class WiFiNetworkDataPath {
     guard phase == .disconnected else { return false }
     phase = .connected
     self.usesQoS = usesQoS
+    powerSaveActive = false
     link.connected = true
     return true
   }
@@ -186,6 +192,7 @@ public final class WiFiNetworkDataPath {
     guard phase == .connected else { return false }
     phase = .disconnected
     usesQoS = false
+    powerSaveActive = false
     link.connected = false
     held.removeAll(keepingCapacity: true)
     heldHead = 0
@@ -199,6 +206,14 @@ public final class WiFiNetworkDataPath {
     link.connected = false
     held.removeAll(keepingCapacity: true)
     heldHead = 0
+  }
+
+  /// Applies the MLME's power-management edge to subsequent data frames.
+  /// This does not block transmission: a dozing station may transmit, but
+  /// each emitted frame must carry the same Power Management state until
+  /// the transition that wakes the station completes.
+  public func setPowerSave(_ active: Bool) {
+    powerSaveActive = active
   }
 
   /// Installs the network stack's receive filter. Group membership is
@@ -258,8 +273,14 @@ public final class WiFiNetworkDataPath {
   private func pump(notifyStack: inout Bool) {
     publish(notifyStack: &notifyStack)
     var record = RingRecord()
+    // The posts bound is ring-evidence memory discipline: posted receive
+    // buffers accumulate only here, so their count is what must be
+    // bounded. The held queue is deliberately not part of this gate —
+    // it fills only from radio input, and consuming posted buffers is
+    // exactly what drains it, so gating consumption on held space would
+    // deadlock a full backlog against the very records that empty it.
     while phase != .failed, phase != .removed, doneHead == done.count,
-      posts.count - postHead < frameBacklog, held.count - heldHead < frameBacklog
+      posts.count - postHead < frameBacklog
     {
       let step = requests.pop(into: &record)
       guard case .transferred = step else {
@@ -361,7 +382,8 @@ public final class WiFiNetworkDataPath {
       let radioFrame = WiFiFrames.encode(
         kind: usesQoS ? .qosData : .data,
         receiver: bssid, transmitter: station, bssid: Array(ethernet[0..<6]),
-        sequence: sequence, toDS: true, protected: true, body: translated.body)
+        sequence: sequence, toDS: true, powerManagement: powerSaveActive,
+        protected: true, body: translated.body)
     else {
       finishTransmit(frame, sent: false)
       return
@@ -499,6 +521,12 @@ public final class WiFiNetworkInterface: NetworkInterfaceEndpoint, @unchecked Se
     box.withLock { $0.path.disconnected() }
   }
   public func remove() { box.withLock { $0.path.remove() } }
+
+  /// Applies the MLME's power-management edge to subsequently emitted
+  /// data frames; see `WiFiNetworkDataPath.setPowerSave(_:)`.
+  public func setPowerSave(_ active: Bool) {
+    box.withLock { $0.path.setPowerSave(active) }
+  }
 
   /// Radio input; see `WiFiNetworkDataPath.received(frame:)`.
   public func received(frame bytes: [UInt8]) -> Bool {

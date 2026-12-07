@@ -168,7 +168,7 @@ public enum WiFiCCMPEncapsulation {
   }
 
   private static func headerLength(of frame: WiFiFrames.Frame) -> Int {
-    frame.kind == .qosData ? 26 : 24
+    frame.kind == .qosData || frame.kind == .qosNullData ? 26 : 24
   }
 
   private static func priority(of frame: WiFiFrames.Frame) -> UInt8 {
@@ -177,7 +177,7 @@ public enum WiFiCCMPEncapsulation {
 
   private static func isManagement(_ frame: WiFiFrames.Frame) -> Bool {
     switch frame.kind {
-    case .data, .qosData: return false
+    case .data, .nullData, .qosData, .qosNullData: return false
     default: return true
     }
   }
@@ -232,7 +232,7 @@ public enum WiFiCCMPEncapsulation {
     aad.append(contentsOf: decoded.bssid)
     aad.append(bytes[22] & 0x0f)
     aad.append(0)
-    if decoded.kind == .qosData {
+    if decoded.kind == .qosData || decoded.kind == .qosNullData {
       aad.append(priority(of: decoded))
       aad.append(0)
     }
@@ -493,7 +493,7 @@ public final class WiFiSoftwareCCMPRadio: WiFiHardware {
       // After pairwise keys exist, plaintext data is outside the RSNA data
       // plane. Scan and pre-key handshake traffic is unchanged because this
       // filter becomes active only with key installation.
-      if pairwiseKey != nil, decoded.kind == .data || decoded.kind == .qosData {
+      if pairwiseKey != nil, (decoded.kind == .data || decoded.kind == .qosData) {
         return nil
       }
       // Once management protection is installed, unicast robust teardown is
@@ -636,7 +636,7 @@ extension WiFiCCMPEncapsulation {
   /// on the classification.
   static func nonceManagementKind(_ frame: WiFiFrames.Frame) -> Bool {
     switch frame.kind {
-    case .data, .qosData: return false
+    case .data, .nullData, .qosData, .qosNullData: return false
     default: return true
     }
   }

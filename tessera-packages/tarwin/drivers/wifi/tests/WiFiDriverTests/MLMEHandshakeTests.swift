@@ -297,7 +297,7 @@ final class MLMEHandshakeTests: XCTestCase {
     XCTAssertNil(integrity)
     guard case .transmit = actions[1], case .connected(let associationID) = actions[2]
     else { return XCTFail("missing message 4 or connection: \(actions)") }
-    XCTAssertEqual(0xc007, associationID)
+    XCTAssertEqual(7, associationID)
     guard case .connected = mlme.state else { return XCTFail("not connected") }
 
     // Link quality begins as the scan evidence the association consumed,
@@ -531,12 +531,12 @@ final class MLMEHandshakeTests: XCTestCase {
   /// derived keys and the GTK the scripted access point installed.
   private func connectFully(
     _ mlme: inout WiFiMLME, managementProtectionRequired: Bool = false,
-    includeIntegrityKey: Bool = true
+    includeIntegrityKey: Bool = true, wmm: Bool = false
   ) -> (
     keys: WiFiKeys.PairwiseKeys, gtk: [UInt8], anonce: [UInt8],
     integrity: WiFiKeys.IntegrityKey?, actions: [WiFiMLME.Action]
   )? {
-    reachHandshake(&mlme, managementProtectionRequired: managementProtectionRequired)
+    reachHandshake(&mlme, managementProtectionRequired: managementProtectionRequired, wmm: wmm)
     let anonce = [UInt8](repeating: 0x5a, count: 32)
     guard
       let message1 = WiFiKeys.composeKeyFrame(
@@ -764,5 +764,142 @@ final class MLMEHandshakeTests: XCTestCase {
       [.clearKeys, .failed(.tornDown(9))],
       mlme.advance(.frame(protected, signal: -40, channel: 6, atNs: 60_001)))
   }
+
+
+  /// Beacon bytes for the associated network with one appended TIM element.
+  private func beaconWithTIM(dtimCount: UInt8, bitmapControl: UInt8, bitmap: [UInt8]) -> [UInt8] {
+    var body = beaconBody()
+    body.append(WiFiElements.ID.tim)
+    body.append(UInt8(3 + bitmap.count))
+    body.append(contentsOf: [dtimCount, 3, bitmapControl])
+    body.append(contentsOf: bitmap)
+    guard
+      let frame = WiFiFrames.encode(
+        kind: .beacon, receiver: WiFiFrames.broadcast, transmitter: ap, bssid: ap,
+        sequence: 5, body: body)
+    else { fatalError("TIM beacon fixture failed") }
+    return frame
+  }
+
+  private func bufferedDataFrame(moreData: Bool) -> [UInt8] {
+    guard
+      var frame = WiFiFrames.encode(
+        kind: .data, receiver: sta, transmitter: ap, bssid: ap, sequence: 9,
+        fromDS: true, protected: true, body: [1, 2, 3])
+    else { fatalError("buffered data fixture failed") }
+    if moreData { frame[1] |= 0x20 }
+    return frame
+  }
+
+  func testPowerSaveTransitionUsesExactUnprotectedNullFrameOnceConnected() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    // The command is meaningless before an association exists: there is no
+    // access point whose station power state could change.
+    XCTAssertEqual([], mlme.advance(.powerSave(true, atNs: 1)))
+    guard connectFully(&mlme) != nil else { return XCTFail("connection failed") }
+    let actions = mlme.advance(.powerSave(true, atNs: 10_000))
+    XCTAssertEqual(2, actions.count)
+    guard case .transmit(let frame) = actions[0], let decoded = try? WiFiFrames.decode(frame)
+    else { return XCTFail("no null transition emitted: \(actions)") }
+    XCTAssertEqual(.nullData, decoded.kind)
+    XCTAssertTrue(decoded.powerManagement)
+    XCTAssertFalse(decoded.protectedFrame)
+    XCTAssertTrue(decoded.toDS)
+    XCTAssertTrue(decoded.body.isEmpty)
+    XCTAssertTrue(mlme.powerSaveActive)
+    XCTAssertEqual(.powerSave(true), actions[1])
+    // Repeating the command is not a duplicate network-visible transition.
+    XCTAssertEqual([], mlme.advance(.powerSave(true, atNs: 10_001)))
+  }
+
+  func testWMMPowerSaveTransitionUsesQoSNull() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    guard connectFully(&mlme, wmm: true) != nil else { return XCTFail("WMM connection failed") }
+    XCTAssertTrue(mlme.associationUsesQoS)
+    let actions = mlme.advance(.powerSave(true, atNs: 10_000))
+    guard actions.count == 2, case .transmit(let frame) = actions[0],
+      let decoded = try? WiFiFrames.decode(frame)
+    else { return XCTFail("no WMM null transition: \(actions)") }
+    XCTAssertEqual(.qosNullData, decoded.kind)
+    XCTAssertEqual(0, decoded.qosControl)
+    XCTAssertTrue(decoded.powerManagement)
+    XCTAssertTrue(decoded.body.isEmpty)
+  }
+
+  func testPowerSaveTIMDrivesSerialPSPollRetrievalUntilMoreDataClears() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    guard connectFully(&mlme) != nil else { return XCTFail("connection failed") }
+    _ = mlme.advance(.powerSave(true, atNs: 10_000))
+    // DTIM count zero, group bit set, offset zero, AID 7 present. The
+    // association fixture's AID is the low fourteen bits of 0xc007, seven.
+    let beacon = beaconWithTIM(dtimCount: 0, bitmapControl: 1, bitmap: [0x80])
+    let actions = mlme.advance(.frame(beacon, signal: -42, channel: 6, atNs: 11_000))
+    XCTAssertEqual(1, actions.count)
+    guard case .transmit(let poll) = actions[0]
+    else { return XCTFail("TIM did not retrieve buffered traffic: \(actions)") }
+    XCTAssertEqual([0xa4, 0x00, 0x07, 0xc0] + ap + sta, poll)
+    XCTAssertTrue(mlme.powerSaveRetrievalOutstanding)
+    XCTAssertTrue(mlme.powerSaveGroupBuffered)
+    // A repeated beacon while the first retrieval is outstanding cannot
+    // duplicate the poll or reorder retrieval.
+    XCTAssertEqual([], mlme.advance(.frame(beacon, signal: -42, channel: 6, atNs: 11_100)))
+    // A plaintext data-shaped frame is not connected data-plane evidence
+    // and cannot either continue or end the retrieval state.
+    guard
+      let plaintext = WiFiFrames.encode(
+        kind: .data, receiver: sta, transmitter: ap, bssid: ap, sequence: 8,
+        fromDS: true, protected: false, body: [1, 2, 3])
+    else { return XCTFail("plaintext fixture") }
+    XCTAssertEqual([], mlme.advance(.frame(plaintext, signal: -42, channel: 6, atNs: 11_150)))
+    XCTAssertTrue(mlme.powerSaveRetrievalOutstanding)
+    // More Data set means exactly one more buffered frame may be retrieved;
+    // the answer is one further PS-Poll, not a burst.
+    let more = mlme.advance(
+      .frame(bufferedDataFrame(moreData: true), signal: -42, channel: 6, atNs: 11_200))
+    XCTAssertEqual(1, more.count)
+    guard case .transmit(let nextPoll) = more[0] else { return XCTFail("no continuation poll") }
+    XCTAssertEqual(poll, nextPoll)
+    XCTAssertTrue(mlme.powerSaveRetrievalOutstanding)
+    // More Data clear is the access point's end-of-buffered-traffic edge.
+    XCTAssertEqual(
+      [], mlme.advance(
+        .frame(bufferedDataFrame(moreData: false), signal: -42, channel: 6, atNs: 11_300)))
+    XCTAssertFalse(mlme.powerSaveRetrievalOutstanding)
+  }
+
+  func testPowerSaveBeaconWithoutAssociationBitDoesNotPollAndWrongChannelIsNoise() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    guard connectFully(&mlme) != nil else { return XCTFail("connection failed") }
+    _ = mlme.advance(.powerSave(true, atNs: 10_000))
+    let withoutAID = beaconWithTIM(dtimCount: 0, bitmapControl: 0, bitmap: [0])
+    XCTAssertEqual([], mlme.advance(.frame(withoutAID, signal: -42, channel: 1, atNs: 11_000)))
+    XCTAssertEqual([], mlme.advance(.frame(withoutAID, signal: -42, channel: 6, atNs: 11_001)))
+    XCTAssertFalse(mlme.powerSaveRetrievalOutstanding)
+    // The group bit outside the DTIM boundary is not group-buffered evidence.
+    let beforeDTIM = beaconWithTIM(dtimCount: 1, bitmapControl: 1, bitmap: [0])
+    XCTAssertEqual([], mlme.advance(.frame(beforeDTIM, signal: -42, channel: 6, atNs: 11_002)))
+    XCTAssertFalse(mlme.powerSaveGroupBuffered)
+  }
+
+  func testLeavingPowerSaveEmitsPowerBitClearAndEndsRetrieval() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    guard connectFully(&mlme) != nil else { return XCTFail("connection failed") }
+    _ = mlme.advance(.powerSave(true, atNs: 10_000))
+    let beacon = beaconWithTIM(dtimCount: 0, bitmapControl: 0, bitmap: [0x80])
+    _ = mlme.advance(.frame(beacon, signal: -42, channel: 6, atNs: 11_000))
+    XCTAssertTrue(mlme.powerSaveRetrievalOutstanding)
+    let actions = mlme.advance(.powerSave(false, atNs: 12_000))
+    XCTAssertEqual(2, actions.count)
+    guard case .transmit(let frame) = actions[0], let decoded = try? WiFiFrames.decode(frame)
+    else { return XCTFail("no wake transition emitted") }
+    XCTAssertEqual(.nullData, decoded.kind)
+    XCTAssertFalse(decoded.powerManagement)
+    XCTAssertFalse(decoded.protectedFrame)
+    XCTAssertEqual(.powerSave(false), actions[1])
+    XCTAssertFalse(mlme.powerSaveActive)
+    XCTAssertFalse(mlme.powerSaveRetrievalOutstanding)
+    XCTAssertFalse(mlme.powerSaveGroupBuffered)
+  }
+
 
 }

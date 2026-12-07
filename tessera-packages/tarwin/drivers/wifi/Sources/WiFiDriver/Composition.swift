@@ -77,6 +77,8 @@ public final class WiFiStationInterfaceComposition<H: WiFiHardware> {
       switch action {
       case .connected:
         if network.connected(usesQoS: binding.mlme.associationUsesQoS) { linkChanged?() }
+      case .powerSave(let active):
+        network.setPowerSave(active)
       case .clearKeys, .failed:
         if network.disconnected() { linkChanged?() }
       case .transmit, .tune, .scanChannel, .installKeys, .installGroupKey:

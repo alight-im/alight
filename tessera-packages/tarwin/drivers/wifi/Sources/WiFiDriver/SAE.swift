@@ -26,6 +26,20 @@ public struct WiFiSAE {
   /// fallback.
   public static let group: UInt16 = 19
 
+  /// The password-element derivation the exchange used. The wire never
+  /// carries it — each side derives by its own evidence and the exchange
+  /// simply fails when they disagree — but the machine's scan evidence
+  /// chooses it exactly and the tests pin that choice.
+  public enum PWEDerivation: Equatable {
+    /// Hunting-and-pecking over the concatenated sorted addresses.
+    case huntingAndPecking
+    /// Hash-to-element over the network SSID.
+    case hashToElement
+  }
+
+  /// Which derivation produced this exchange's password element.
+  public let derivation: PWEDerivation
+
   public enum State: Equatable {
     /// No commit composed yet.
     case initial
@@ -84,6 +98,26 @@ public struct WiFiSAE {
       password: password, address1: address1, address2: address2)
     else { return nil }
     passwordElement = element
+    derivation = .huntingAndPecking
+  }
+
+  /// Derive the password element by hash-to-element for one password
+  /// and one network SSID. H2E exists because hunting-and-pecking's
+  /// iteration count is password-dependent timing evidence; here the
+  /// element is a single-pass map with no secret-dependent control
+  /// flow. The network name enters the derivation rather than the
+  /// addresses: both parties compute identically regardless of role,
+  /// and the element never transfers across network names. The exchange
+  /// above the element is byte-identical either way — commit, confirm
+  /// and key derivation do not know how the element was found — so the
+  /// derivation choice is exactly this initializer.
+  public init?(h2ePassword: [UInt8], ssid: [UInt8]) {
+    guard !h2ePassword.isEmpty,
+      let element = WiFiSAEHashToElement.derivePasswordElement(
+        password: h2ePassword, ssid: ssid)
+    else { return nil }
+    passwordElement = element
+    derivation = .hashToElement
   }
 
   /// The hunting-and-pecking derivation. For counters beginning at one,

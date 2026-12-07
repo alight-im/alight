@@ -89,6 +89,17 @@ public enum WiFiP256 {
     0x3bce_3c3e_27d2_604b, 0x651d_06b0_cc53_b0f6, 0xb3eb_bd55_7698_86bc, 0x5ac6_35d8_aa3a_93e7,
   ])
 
+  /// The curve's base point. Diffie-Hellman key shares are scalar
+  /// multiples of exactly this point; the dragonfly exchange never uses
+  /// it because its elements derive from the password instead.
+  public static let generator = Point.affine(
+    x: Word(limbs: [
+      0xf4a1_3945_d898_c296, 0x7703_7d81_2deb_33a0, 0xf8bc_e6e5_63a4_40f2, 0x6b17_d1f2_e12c_4247,
+    ]),
+    y: Word(limbs: [
+      0xcbb6_4068_37bf_51f5, 0x2bce_3357_6b31_5ece, 0x8ee7_eb4a_7c0f_9e16, 0x4fe3_42e2_fe1a_7f9b,
+    ]))
+
   /// Wrapping addition with the carry out.
   static func addRaw(_ a: Word, _ b: Word) -> (Word, UInt64) {
     var out = [UInt64](repeating: 0, count: 4)
@@ -259,7 +270,7 @@ public enum WiFiP256 {
 
   /// One curve point in affine coordinates. The point at infinity is
   /// represented separately because it has no affine coordinates.
-  public enum Point: Equatable {
+  public enum Point: Equatable, Sendable {
     case infinity
     case affine(x: Word, y: Word)
 

@@ -222,6 +222,31 @@ final class SoftwareCCMPTests: XCTestCase {
     XCTAssertNil(radio.receive(WiFiRawIndication(frame: tamperedBIP, signal: -40, channel: channel)))
   }
 
+  func testGroupKeyIdentifierAndRotationBoundaries() throws {
+    let raw = RawRadio()
+    let radio = WiFiSoftwareCCMPRadio(raw: raw)
+    try install(radio)
+    let plaintext = WiFiFrames.encode(
+      kind: .data, receiver: WiFiFrames.broadcast, transmitter: accessPoint, bssid: accessPoint,
+      sequence: 9, fromDS: true, protected: true, body: [5, 4, 3, 2])!
+    guard let wrongIdentifier = WiFiCCMPEncapsulation.encrypt(
+      frame: plaintext, key: groupKey, keyIdentifier: 2, packetNumber: 1),
+      let correct = WiFiCCMPEncapsulation.encrypt(
+        frame: plaintext, key: groupKey, keyIdentifier: 1, packetNumber: 1)
+    else { return XCTFail("group encapsulation failed") }
+    XCTAssertNil(radio.receive(WiFiRawIndication(frame: wrongIdentifier, signal: -40, channel: 6)))
+    XCTAssertNotNil(radio.receive(WiFiRawIndication(frame: correct, signal: -40, channel: 6)))
+    XCTAssertNil(radio.receive(WiFiRawIndication(frame: correct, signal: -40, channel: 6)))
+
+    let rotated = [UInt8](repeating: 0x25, count: 16)
+    try radio.installGroupKey(key: rotated, identifier: 2, integrity: nil)
+    XCTAssertNil(radio.receive(WiFiRawIndication(frame: correct, signal: -40, channel: 6)))
+    guard let rotatedFrame = WiFiCCMPEncapsulation.encrypt(
+      frame: plaintext, key: rotated, keyIdentifier: 2, packetNumber: 1)
+    else { return XCTFail("rotated encapsulation failed") }
+    XCTAssertNotNil(radio.receive(WiFiRawIndication(frame: rotatedFrame, signal: -40, channel: 6)))
+  }
+
   func testKeyRotationAndClearingRetireReplayAndDecryptionEvidence() throws {
     let raw = RawRadio()
     let radio = WiFiSoftwareCCMPRadio(raw: raw)

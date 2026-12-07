@@ -228,6 +228,17 @@ public struct VirtualTPM {
   /// the guest clock still never retreats.
   private var clockAnchorNanoseconds: UInt64
   private var clockLogicalMilliseconds: UInt64
+  /// TPMS_TIME_INFO.time is uptime since the architectural _TPM_Init
+  /// power/reset boundary. It is deliberately independent of Clock, which is
+  /// the powered evidence clock carried across that boundary. Both are logical
+  /// values re-anchored at snapshot and migration rather than reinterpreted
+  /// host epochs.
+  private var timeAnchorNanoseconds: UInt64
+  private var timeLogicalMilliseconds: UInt64
+  /// Once the host's monotonic-clock contract is violated or the logical
+  /// clock saturates, evidence already reported cannot be proven unique again.
+  /// The unsafe indication therefore latches for the lifetime of the chip.
+  private var clockSafe = true
   private var resetCount: UInt32 = 1
   private var restartCount: UInt32 = 0
   private var pcrs: [[UInt8]]
@@ -260,8 +271,11 @@ public struct VirtualTPM {
     self.entropy = entropy
     self.clock = clock
     self.platformAuthorization = platformAuthorization
-    clockAnchorNanoseconds = clock.monotonicNanoseconds()
+    let anchor = clock.monotonicNanoseconds()
+    clockAnchorNanoseconds = anchor
     clockLogicalMilliseconds = 0
+    timeAnchorNanoseconds = anchor
+    timeLogicalMilliseconds = 0
     nv = map
     pcrs = Self.initialPcrs()
   }
@@ -274,17 +288,39 @@ public struct VirtualTPM {
     return value
   }
 
-  /// The current logical clock in milliseconds. Construction, snapshot and
-  /// migration re-anchor the value; they never reinterpret host epochs as
-  /// guest time. A host-clock contract violation is clamped at the anchor
-  /// rather than allowed to make TPM time retreat.
-  private func clockReading() -> (clock: UInt64, safe: Bool) {
-    let now = clock.monotonicNanoseconds()
-    let backwards = now < clockAnchorNanoseconds
-    let delta = backwards ? 0 : now - clockAnchorNanoseconds
+  /// Elapsed whole milliseconds between one logical anchor and the host
+  /// clock, clamped rather than allowed to retreat if the host violates the
+  /// monotonic-clock contract.
+  private static func elapsedMilliseconds(from anchor: UInt64, logical: UInt64, now: UInt64)
+    -> (value: UInt64, hostFailure: Bool)
+  {
+    let backwards = now < anchor
+    let delta = backwards ? 0 : now - anchor
     let elapsed = delta / 1_000_000
-    let (sum, overflow) = clockLogicalMilliseconds.addingReportingOverflow(elapsed)
-    return (overflow ? UInt64.max : sum, !backwards && !overflow)
+    let (sum, overflow) = logical.addingReportingOverflow(elapsed)
+    return (overflow ? UInt64.max : sum, backwards || overflow)
+  }
+
+  /// The current TPMS_CLOCK_INFO.clock in milliseconds. Construction,
+  /// snapshot and migration re-anchor the value; they never reinterpret host
+  /// epochs as guest time. A host-clock contract violation or saturation is
+  /// latched: evidence already reported cannot become provably unique again.
+  private func clockReading() -> (clock: UInt64, safe: Bool) {
+    let reading = Self.elapsedMilliseconds(
+      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
+      now: clock.monotonicNanoseconds())
+    return (reading.value, clockSafe && !reading.hostFailure)
+  }
+
+  /// TPMS_TIME_INFO.time: milliseconds since _TPM_Init. Startup does not
+  /// restart this value: the reference architecture starts it at power/reset
+  /// precisely so the interval before Startup is visible. Unlike Clock this
+  /// value is reset at the machine reset boundary. It uses the same host
+  /// monotonic input, but its logical anchor is independent.
+  private func timeReading() -> UInt64 {
+    Self.elapsedMilliseconds(
+      from: timeAnchorNanoseconds, logical: timeLogicalMilliseconds,
+      now: clock.monotonicNanoseconds()).value
   }
 
   private static func success(tag: UInt16, body: [UInt8], sessions: Bool) -> [UInt8] {
@@ -564,15 +600,22 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
-  /// TPM2_ClockRead. The clock is VM-local monotonic milliseconds rather
-  /// than wall time. `safe` is affirmative only while the host clock contract
-  /// is holding and the logical value has not saturated; snapshot and
-  /// migration carry the logical value explicitly instead of trusting either
-  /// host's epoch.
-  private func clockRead(_ command: [UInt8]) -> [UInt8] {
+  /// TPM2_ClockRead. The response is the architectural TPMS_TIME_INFO:
+  /// uptime since the _TPM_Init power/reset boundary first, then
+  /// TPMS_CLOCK_INFO's powered clock, reset/restart counters and safe
+  /// indication. The clocks are VM-local monotonic milliseconds rather than
+  /// wall time. `safe` latches off after a host-clock contract violation or
+  /// saturation; snapshot and migration carry the logical values explicitly
+  /// instead of trusting either host's epoch.
+  private mutating func clockRead(_ command: [UInt8]) -> [UInt8] {
     guard command.count == 10 else { return Self.failure(Self.rcCommandSize) }
+    let probe = Self.elapsedMilliseconds(
+      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
+      now: clock.monotonicNanoseconds())
+    if probe.hostFailure { clockSafe = false }
     let reading = clockReading()
     var body: [UInt8] = []
+    tpmAppendBE(&body, timeReading(), 8)
     tpmAppendBE(&body, reading.clock, 8)
     tpmAppendBE(&body, UInt64(resetCount), 4)
     tpmAppendBE(&body, UInt64(restartCount), 4)
@@ -618,6 +661,17 @@ public struct VirtualTPM {
       tpmAppendBE(&entry, 0x000b, 2)
       tpmAppendBE(&entry, 4, 4)
       return finishList([entry])
+    case 1:  // TPM_CAP_HANDLES: the preprovisioned NV index inventory.
+      // The property selects the handle type in its high byte and the first
+      // handle in its low bytes. Runtime-defined, persistent, transient,
+      // session and policy handles do not exist in this profile.
+      guard property >> 24 == 0x01 else { return finishList([]) }
+      let entries = nv.keys.sorted().filter { $0 >= property }.map { handle in
+        var out: [UInt8] = []
+        tpmAppendBE(&out, UInt64(handle), 4)
+        return out
+      }
+      return finishList(entries)
     case 2:  // TPM_CAP_COMMANDS
       let commands: [(UInt32, UInt32)] = [
         (0x134, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
@@ -632,12 +686,40 @@ public struct VirtualTPM {
         return out
       }
       return finishList(entries)
+    case 3, 4:  // TPM_CAP_PP_COMMANDS and TPM_CAP_AUDIT_COMMANDS: none.
+      return finishList([])
     case 5:  // TPM_CAP_PCRS: one SHA-256 bank with PCRs 0...23.
       var entry: [UInt8] = []
       tpmAppendBE(&entry, 0x000b, 2)
       entry.append(3)
       entry.append(contentsOf: [0xff, 0xff, 0xff])
       return finishList([entry])
+    case 7:  // TPM_CAP_PCR_PROPERTIES: Shutdown(STATE) coverage and locality-zero reset.
+      // Only the properties meaningful in tvmm's locality-zero profile are
+      // present. SAVE covers the complete bank because this implementation
+      // saves and restores the whole bank atomically. RESET_L0 names exactly
+      // debug PCR 16 and application PCR 23. The locality-zero extend property
+      // is absent by the specification when no other locality exists.
+      var properties: [(tag: UInt32, selection: [UInt8])] = []
+      if property <= 0 {
+        properties.append((0, [0xff, 0xff, 0xff]))
+      }
+      if property <= 2 {
+        var reset: [UInt8] = [0, 0, 0]
+        reset[16 / 8] |= UInt8(1 << (16 % 8))
+        reset[23 / 8] |= UInt8(1 << (23 % 8))
+        properties.append((2, reset))
+      }
+      let entries = properties.map { property in
+        var out: [UInt8] = []
+        tpmAppendBE(&out, UInt64(property.tag), 4)
+        out.append(3)
+        out.append(contentsOf: property.selection)
+        return out
+      }
+      return finishList(entries)
+    case 8, 9, 10:  // ECC curves, auth policies and ACT handles: none exist.
+      return finishList([])
     case 6:  // TPM_CAP_TPM_PROPERTIES, fixed group.
       let fixed: UInt32 = 0x100
       let values: [(UInt32, UInt32)] = [
@@ -818,7 +900,10 @@ public struct VirtualTPM {
       out.put(UInt64(key), 4)
       out.bytes += hierarchyProofs[key]!
     }
-    out.put(clockReading().clock, 8)
+    let clockEvidence = clockReading()
+    out.put(clockEvidence.clock, 8)
+    out.put(timeReading(), 8)
+    out.put(clockEvidence.safe)
     out.put(UInt64(resetCount), 4)
     out.put(UInt64(restartCount), 4)
   }
@@ -858,6 +943,8 @@ public struct VirtualTPM {
     }
     guard !reader.failed, proofs.values.allSatisfy({ $0.count == 32 }) else { return false }
     let recordedClock = reader.take(8)
+    let recordedTime = reader.take(8)
+    let recordedSafe = reader.flag()
     let recordedResetCount = UInt32(reader.take(4))
     let recordedRestartCount = UInt32(reader.take(4))
     guard !reader.failed, recordedResetCount != 0 else { return false }
@@ -868,8 +955,12 @@ public struct VirtualTPM {
     savedPcrs = saved
     nv = indexes
     hierarchyProofs = proofs
-    clockAnchorNanoseconds = clock.monotonicNanoseconds()
+    let anchor = clock.monotonicNanoseconds()
+    clockAnchorNanoseconds = anchor
     clockLogicalMilliseconds = recordedClock
+    timeAnchorNanoseconds = anchor
+    timeLogicalMilliseconds = recordedTime
+    clockSafe = recordedSafe
     resetCount = recordedResetCount
     restartCount = recordedRestartCount
     return true
@@ -879,12 +970,16 @@ public struct VirtualTPM {
   /// not itself choose CLEAR or STATE: it makes the TPM uninitialized again so
   /// only the next TPM2_Startup can select which shutdown state, if any,
   /// resumes. The monotonic clock continues across reset, while resetCount
-  /// advances and restartCount returns to zero.
+  /// advances and restartCount returns to zero. TPMS_TIME_INFO.time starts
+  /// here, before the following Startup, as the architecture's power/reset
+  /// uptime does.
   public mutating func machineReset() {
     initialized = false
     tested = false
     if resetCount != UInt32.max { resetCount += 1 }
     restartCount = 0
+    timeLogicalMilliseconds = 0
+    timeAnchorNanoseconds = clock.monotonicNanoseconds()
   }
 
   /// Execute one complete TPM command buffer. The result is always one complete

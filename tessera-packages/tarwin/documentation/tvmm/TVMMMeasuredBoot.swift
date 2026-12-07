@@ -29,7 +29,7 @@ enum TVMMMeasuredBoot {
         """#)
 
         DocText(#"""
-        TPM2_ClockRead exposes VM-local monotonic milliseconds, not host wall-clock time. The Linux backend supplies CLOCK_MONOTONIC as an explicit machine input and the device keeps a logical anchor so migration between host clock epochs cannot reinterpret that epoch as guest evidence. A backwards or saturating clock is reported unsafe rather than allowed to retreat; there is no ClockSet command in the profile, so the guest cannot move the evidence clock itself.
+        TPM2_ClockRead returns the architectural TPMS_TIME_INFO whole: uptime since the _TPM_Init power/reset boundary (including time before the following Startup), then the powered Clock, resetCount, restartCount and safe. Both time values are VM-local monotonic milliseconds, not host wall-clock time. The Linux backend supplies CLOCK_MONOTONIC as an explicit machine input and the device keeps independent logical anchors so migration between host clock epochs cannot reinterpret either epoch as guest evidence. A backwards or saturating clock latches safe off rather than letting evidence retreat; there is no ClockSet command in the profile, so the guest cannot move the evidence clock itself.
         """#)
 
         DocText("Measurements and event log").docHeading(1).tocID("measurements")
@@ -53,13 +53,13 @@ enum TVMMMeasuredBoot {
         """#)
 
         DocText(#"""
-        TPM2_Shutdown is not a machine reset. Shutdown(STATE) saves PCRs for the next Startup(STATE), while Shutdown(CLEAR) discards them, but neither operation lets the guest execute Startup again. The machine owner has an explicit TPM reset entry point for the architectural _TPM_Init boundary; it detaches the FIFO transport, makes the TPM uninitialized, advances resetCount and permits the next Startup to select CLEAR or STATE. This closes the otherwise obvious attack in which a guest reboots only the TPM and presents a different boot history.
+        TPM2_Shutdown is not a machine reset. Shutdown(STATE) saves PCRs for the next Startup(STATE), while Shutdown(CLEAR) discards them, but neither operation lets the guest execute Startup again. The machine owner has an explicit TPM reset entry point for the architectural _TPM_Init boundary; it detaches the FIFO transport, makes the TPM uninitialized, advances resetCount, restarts uptime there and permits the next Startup to select CLEAR or STATE. This closes the otherwise obvious attack in which a guest reboots only the TPM and presents a different boot history.
         """#)
 
         DocText("Stopped state").docHeading(1).tocID("stopped-state")
 
         DocText(#"""
-        The TPM stopped-state record carries only guest-mutable state: whether Startup completed, whether SelfTest completed, the PCR update counter, all PCR banks, PCRs saved by Shutdown(STATE), the logical clock and reset/restart counters, hash-check proof state, and each preprovisioned NV index's attributes and contents. The index inventory, initial authorization and platform authorization are machine configuration and are not restored from untrusted record bytes. Restore validates the complete record before changing the live device; a mismatched inventory or malformed index leaves the TPM untouched. The serialized clock is the logical value at capture; restore re-anchors it to the destination host's monotonic clock so different host epochs cannot move TPM time by their offset.
+        The TPM stopped-state record carries only guest-mutable state: whether Startup completed, whether SelfTest completed, the PCR update counter, all PCR banks, PCRs saved by Shutdown(STATE), the logical uptime and powered clock values, their latched safe indication and reset/restart counters, hash-check proof state, and each preprovisioned NV index's attributes and contents. The index inventory, initial authorization and platform authorization are machine configuration and are not restored from untrusted record bytes. Restore validates the complete record before changing the live device; a mismatched inventory or malformed index leaves the TPM untouched. The serialized clock and uptime are the logical values at capture; restore re-anchors both to the destination host's monotonic clock so different host epochs cannot move TPM time by their offset.
         """#)
 
         DocText(#"""

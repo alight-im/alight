@@ -68,6 +68,16 @@ enum WiFiStationDriver {
         Key installation ordering is part of the construction. The pairwise and group keys are installed into the hardware after message 3 verifies and before message 4 is emitted. Earlier, and the keys exist before proof; later, and the network's first protected frame could arrive before its key does. The machine emits the installation, the reply and the connection notification as one ordered action group, and the composition binding applies actions in order without resequencing.
         """#)
 
+        DocText("Two ways to find the password element").docHeading(1).tocID("h2e")
+
+        DocText(#"""
+        WPA3's dragonfly exchange begins from a password element, and there are two standardised ways to derive it. Hunting-and-pecking loops a seeded search until the candidate lands on the curve; the iteration count depends on the password, which is timing evidence an observer can turn into offline-dictionary advantage. Hash-to-element removes the secret-dependent control flow entirely: the password is seeded under the network's SSID with HKDF, expanded into two wide candidates under the construction's exact labels, reduced modulo the field prime as whole strings and mapped onto the curve by the simplified Shallue-van de Woestijne construction, whose output is a curve point for every input. Adding the two independent images keeps the encode a random-oracle construction rather than a reversible map.
+        """#)
+
+        DocText(#"""
+        The wire never carries which derivation a side used — each party derives by its own evidence and the exchange simply fails at proof time when they disagree, exactly like a wrong password. That makes the choice itself a security-critical piece of scan-evidence interpretation rather than a negotiation: hash-to-element is mandatory when the BSS membership selector 123 requires it and everywhere in 6 GHz, while legacy bands without the selector keep hunting-and-pecking, the interoperable baseline every deployed SAE network admits. Because the exchange above the element is byte-identical either way, the whole choice is one initialiser of the same decision object; behavioral tests pin both directions — a network advertising the selector connects only when the station derives by hash-to-element, and an unmarked network still connects by hunting-and-pecking.
+        """#)
+
         DocText("Cryptographic provenance").docHeading(1).tocID("crypto")
 
         DocText(#"""
@@ -150,10 +160,20 @@ enum WiFiStationDriver {
         The exchange is not decoration beside the association; it is bound into it. The association request carries the SAE key management selector and the exchange's PMKID, so the access point can bind the association to the exact protocol instance that proved the password, and the handshake's message 2 carries the same SAE selector inside the proof of consistency. Candidate selection treats the policies as distinct in both directions: a WPA3 station never weakens itself into a WPA2 network, a WPA2 station is never a candidate for an SAE-only network, and an SAE network without management frame protection is refused outright, because unprotected teardown would defeat the exchange's entire purpose.
         """#)
 
+        DocText("Power save is wire state before it is radio state").docHeading(1).tocID("power-save")
+
+        DocText(#"""
+        Legacy power saving begins as an access-point-visible protocol state, not as a hardware low-power mode. A Null function data frame — QoS Null on a WMM association — carries the Power Management bit that says which mode the station enters after that frame exchange. The driver emits that exact transition once per service command, never as repeated traffic, and afterwards every network data frame repeats the same bit because otherwise later traffic would contradict the state the access point was told. Those null transition frames are unprotected even inside an RSNA: they carry no MSDU, and the independent mac80211 construction treats the same frame as do-not-encrypt. A forged transition can deny service, but it cannot expose or rewrite payload traffic.
+        """#)
+
+        DocText(#"""
+        While dozing, beacon evidence is interpreted by association rather than by noise or traffic volume. The Traffic Indication Map is strictly parsed: a zero DTIM period or a count outside the period is malformed, the group-traffic bit means buffered multicast only at the DTIM boundary, and the compressed bitmap offset is wire arithmetic rather than a convenient zero-based array index. That arithmetic is parity-tested against Linux's `bitmapControl & 0xfe` rule. When the bit for this association identifier appears, retrieval is serial PS-Poll: one sixteen-byte control frame, no duplicate while the retrieval is outstanding, the next poll only when a retrieved frame's More Data bit says another frame remains, and retrieval closed when that bit clears. Radio sleep, beacon wake timing and dynamic timeout policy stay with the hardware composition because only it knows receiver power and wake latency; what this layer guarantees is that entering, leaving and retrieving are exact protocol behavior rather than side effects of traffic.
+        """#)
+
         DocText("What remains").docHeading(1).tocID("remaining")
 
         DocText(#"""
-        Protected action frames beyond the teardown forms, beacon protection, operating-class regulatory power interpretation where a composition carries the normative tables, roaming, native multicast filtering and an actual chipset binding remain open. Hash-to-element password derivation, the remaining groups and anti-clogging token service beyond echoing are refinements of the implemented exchange rather than new machinery. Each addition is additive: the machine's states, the parsing discipline, the connected-interface boundary and the hardware contract are shaped so they arrive without disturbing what the handshake and network data path already prove.
+        Protected action frames beyond the teardown forms, beacon protection, operating-class regulatory power interpretation where a composition carries the normative tables, roaming, Wi-Fi 6/6E/7 multi-link operation, OWE, enterprise authentication, wake-on-wireless integration, native multicast filtering and an actual chipset binding remain open. Radio sleep scheduling joins the implemented power-save wire machine only with that binding. Hash-to-element password derivation, the remaining groups and anti-clogging token service beyond echoing are refinements of the implemented exchange rather than new machinery. Each addition is additive: the machine's states, the parsing discipline, the connected-interface boundary and the hardware contract are shaped so they arrive without disturbing what the handshake and network data path already prove.
         """#)
     }
 }
