@@ -101,6 +101,33 @@ public struct ClientApiRemote: CairnRemote {
     return Page(items: items, next: answer.optionalUnsigned("next"))
   }
 
+  public func ownChangesets(
+    in repository: String, author: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64> {
+    try await changesetPage(in: repository, [
+      ("state", "open"), ("author", author), ("after", cursor.map(String.init)), ("limit", String(limit)),
+    ])
+  }
+
+  public func changesetsToReview(
+    in repository: String, reviewer: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64> {
+    try await changesetPage(in: repository, [
+      ("state", "review"), ("notBy", reviewer), ("after", cursor.map(String.init)), ("limit", String(limit)),
+    ])
+  }
+
+  private func changesetPage(
+    in repository: String, _ parameters: [(String, String?)]
+  ) async throws -> Page<ChangesetSummary, UInt64> {
+    let answer = try await api.get(Self.repo(repository) + "/changesets" + Self.query(parameters))
+    var items: [ChangesetSummary] = []
+    for item in try answer.elements(at: "items") {
+      items.append(try ChangesetSummary(json: item))
+    }
+    return Page(items: items, next: answer.optionalUnsigned("next"))
+  }
+
   public func changeset(_ id: UInt64, in repository: String) async throws -> ChangesetDetail {
     try ChangesetDetail(json: try await api.get(Self.repo(repository) + "/changesets/\(id)"))
   }

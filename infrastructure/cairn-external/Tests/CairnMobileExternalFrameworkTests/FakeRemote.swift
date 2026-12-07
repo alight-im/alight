@@ -65,7 +65,11 @@ actor FakeRemote: CairnRemote {
   func repositories() async throws -> [RepositorySummary] {
     calls.append("repositories")
     try checkToken()
-    return [RepositorySummary(name: "tessera", main: main), RepositorySummary(name: "tools", main: 3)]
+    // The person last touched `tessera`.
+    return [
+      RepositorySummary(name: "tessera", main: main, touchedAt: Date(timeIntervalSince1970: 5_000)),
+      RepositorySummary(name: "tools", main: 3),
+    ]
   }
 
   func overview(of repository: String) async throws -> RepositoryOverview {
@@ -140,6 +144,33 @@ actor FakeRemote: CairnRemote {
     return Page(
       items: (first...last).map { summary($0, state: .review) },
       next: last < UInt64(changesetCount) ? last : nil)
+  }
+
+  /// Requests by someone other than `ada`, as `ownChangesets` and
+  /// `changesetsToReview` tell them apart; `ada` wrote the rest.
+  var othersRequests: Set<UInt64> = []
+  func set(othersRequests: Set<UInt64>) { self.othersRequests = othersRequests }
+
+  func ownChangesets(
+    in repository: String, author: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64> {
+    calls.append("own \(author)")
+    let mine = (1...UInt64(changesetCount)).filter { !othersRequests.contains($0) && author == "ada" }
+    return Page(items: mine.prefix(limit).map { summary($0, state: .review) }, next: nil)
+  }
+
+  func changesetsToReview(
+    in repository: String, reviewer: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64> {
+    calls.append("review not by \(reviewer)")
+    let theirs = othersRequests.sorted().filter { _ in reviewer == "ada" }
+    return Page(items: theirs.prefix(limit).map { other($0) }, next: nil)
+  }
+
+  private func other(_ id: UInt64) -> ChangesetSummary {
+    var summary = summary(id, state: .review)
+    summary.author = "bob"
+    return summary
   }
 
   func changeset(_ id: UInt64, in repository: String) async throws -> ChangesetDetail {

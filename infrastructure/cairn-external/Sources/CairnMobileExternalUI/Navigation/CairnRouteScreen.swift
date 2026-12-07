@@ -25,6 +25,8 @@
         ChangesetRoute(remote: remote, repository: repository, id: id)
       case .landedChange(let sequence):
         LandedChangeRoute(remote: remote, repository: repository, sequence: sequence)
+      case .allRequests:
+        AllRequestsRoute(remote: remote, repository: repository)
       }
     }
   }
@@ -58,6 +60,21 @@
     }
 
     public var body: some View { ChangesetScreen(model: model) }
+  }
+
+  /// Every request of the repository under one filter, opened from the
+  /// inbox.
+  struct AllRequestsRoute: View {
+    @State private var model: ChangesetListModel
+
+    init(remote: any CairnRemote, repository: String) {
+      _model = State(initialValue: ChangesetListModel(remote: remote, repository: repository))
+    }
+
+    var body: some View {
+      ChangesetListScreen(model: model)
+        .navigationTitle("All Requests")
+    }
   }
 
   /// A landed change's screen, its model made once for the sequence it shows.

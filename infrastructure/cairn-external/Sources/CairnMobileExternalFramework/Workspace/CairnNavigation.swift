@@ -1,38 +1,41 @@
 import Foundation
 
-/// The app's sections: tabs on iPhone, sidebar rows on iPad.
+/// The app's places: icon-only tabs on iPhone, sidebar rows on iPad. Server
+/// health is not a place: it shows only while something is wrong, and in
+/// Settings.
 public enum CairnSection: String, CaseIterable, Identifiable, Hashable, Sendable {
-  case requests
-  case files
+  /// What needs the person: requests to review, their own, what landed.
+  case inbox
+  /// The repository's files.
+  case code
+  /// Landed changes.
   case history
-  case health
 
   public var id: Self { self }
 
   public var title: String {
     switch self {
-    case .requests: "Requests"
-    case .files: "Files"
+    case .inbox: "Inbox"
+    case .code: "Code"
     case .history: "History"
-    case .health: "Server"
     }
   }
 
-  /// The SF Symbol that stands for the section.
+  /// The SF Symbol that stands for the section; each reads without a label
+  /// (a tray of things waiting, a page of code, a clock).
   public var systemImage: String {
     switch self {
-    case .requests: "arrow.triangle.pull"
-    case .files: "folder"
-    case .history: "clock.arrow.circlepath"
-    case .health: "waveform.path.ecg"
+    case .inbox: "tray.full"
+    case .code: "chevron.left.forwardslash.chevron.right"
+    case .history: "clock"
     }
   }
 
   /// Whether the section lists things beside a detail column on iPad.
   public var hasDetailColumn: Bool {
     switch self {
-    case .requests, .history: true
-    case .files, .health: false
+    case .inbox, .history: true
+    case .code: false
     }
   }
 }
@@ -46,4 +49,6 @@ public enum CairnRoute: Hashable, Sendable {
   case changeset(UInt64)
   /// The change that landed as this sequence.
   case landedChange(UInt64)
+  /// Every request of the repository, under a filter.
+  case allRequests
 }

@@ -46,6 +46,16 @@ public protocol CairnRemote: Sendable {
   func changesets(
     in repository: String, filter: ChangesetFilter, cursor: UInt64?, limit: Int
   ) async throws -> Page<ChangesetSummary, UInt64>
+  /// A page of `author`'s requests in play, from their own index on the
+  /// server (`state=open&author=`), oldest first.
+  func ownChangesets(
+    in repository: String, author: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64>
+  /// A page of the requests in review that someone other than `reviewer`
+  /// wrote (`state=review&notBy=`), oldest first.
+  func changesetsToReview(
+    in repository: String, reviewer: String, cursor: UInt64?, limit: Int
+  ) async throws -> Page<ChangesetSummary, UInt64>
   /// A request with its revisions.
   func changeset(_ id: UInt64, in repository: String) async throws -> ChangesetDetail
   /// A page of a revision's diff (the latest revision when nil), from the

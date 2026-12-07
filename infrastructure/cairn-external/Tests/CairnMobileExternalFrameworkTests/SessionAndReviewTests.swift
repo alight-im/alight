@@ -111,6 +111,8 @@ struct SessionAndReviewTests {
     #expect(model.shownRevision == nil)
   }
 
+  /// A kept repository the server no longer lists gives way to the one the
+  /// person touched last.
   @Test func theWorkspacePicksARepositoryTheServerStillLists() async {
     let remote = FakeRemote()
     let connection = CairnConnection(

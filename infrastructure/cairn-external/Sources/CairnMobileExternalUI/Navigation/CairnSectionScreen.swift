@@ -3,8 +3,9 @@
   import SwiftUI
 
   /// One section's page for the browsed repository, the same on iPhone and
-  /// iPad. On iPad the Requests and History lists drive the detail column
-  /// through the selections; on iPhone those are nil and rows push.
+  /// iPad, titled with the repository; the title's menu switches it. On
+  /// iPad the Inbox and History lists drive the detail column through the
+  /// selections; on iPhone those are nil and rows push.
   public struct CairnSectionScreen: View {
     let workspace: CairnWorkspace
     let section: CairnSection
@@ -25,36 +26,48 @@
 
     public var body: some View {
       Group {
-        if section == .health {
-          HealthScreen(workspace: workspace, account: account)
-        } else if let repository = workspace.repository {
+        if let repository = workspace.repository {
           Group {
             switch section {
-            case .requests:
-              RequestsSection(remote: workspace.remote, repository: repository, selection: selectedChangeset)
-            case .files:
+            case .inbox:
+              InboxSection(
+                remote: workspace.remote, repository: repository, person: account?.username ?? "",
+                selection: selectedChangeset)
+            case .code:
               FilesSection(remote: workspace.remote, repository: repository, main: workspace.overview?.repository.main)
             case .history:
               HistorySection(remote: workspace.remote, repository: repository, selection: selectedSequence)
-            case .health:
-              EmptyView()
             }
           }
           .id(repository)
+        } else if workspace.needsRepositoryChoice {
+          RepositoryPicker(workspace: workspace)
         } else if workspace.hasLoadedRepositories {
           ContentUnavailableView(
             "No Repositories", systemImage: "externaldrive",
-            description: Text("This account cannot read any repository on \(workspace.server)."))
+            description: Text("This account can't read any repository on \(workspace.server). Ask an owner to share one with you."))
+        } else if let problem = workspace.problem {
+          ContentUnavailableView {
+            Label("Couldn't Load Repositories", systemImage: "exclamationmark.triangle")
+          } description: {
+            Text(problem.summary)
+          } actions: {
+            Button("Try Again") { Task { await workspace.refresh() } }
+          }
         } else {
           ProgressView()
         }
       }
-      .navigationTitle(section == .health ? section.title : workspace.repository ?? section.title)
+      .navigationTitle(workspace.repository ?? section.title)
+      .toolbarTitleMenu {
+        if workspace.repository != nil { RepositoryMenuItems(workspace: workspace) }
+      }
     }
   }
 
-  /// The browsed repository, and the menu that picks another.
-  public struct RepositoryMenu: View {
+  /// The repositories to choose from, when the person has several and none
+  /// stands out: the ones they touched first.
+  public struct RepositoryPicker: View {
     let workspace: CairnWorkspace
 
     public init(workspace: CairnWorkspace) {
@@ -62,35 +75,70 @@
     }
 
     public var body: some View {
-      Menu {
-        ForEach(workspace.repositories) { repository in
-          Button {
-            Task { await workspace.select(repository.name) }
-          } label: {
-            if repository.name == workspace.repository {
-              Label(repository.name, systemImage: "checkmark")
-            } else {
-              Text(repository.name)
+      List {
+        Section {
+          ForEach(RepositoryChoice.ordered(workspace.repositories)) { repository in
+            Button {
+              Task { await workspace.select(repository.name) }
+            } label: {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(repository.name).font(.body.weight(.medium))
+                if !repository.description.isEmpty {
+                  Text(repository.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+              }
             }
+            .foregroundStyle(.primary)
           }
+        } header: {
+          Text("Choose a Repository")
+        } footer: {
+          Text("Cairn opens this one from now on. Switch from the title at any time.")
         }
-      } label: {
-        Label(workspace.repository ?? "Repository", systemImage: "externaldrive")
       }
-      .disabled(workspace.repositories.isEmpty)
     }
   }
 
-  struct RequestsSection: View {
-    @State private var model: ChangesetListModel
-    let selection: Binding<UInt64?>?
+  /// The repository switcher, as the navigation title's menu: the ones the
+  /// person touched first, then the rest by name.
+  public struct RepositoryMenuItems: View {
+    let workspace: CairnWorkspace
 
-    init(remote: any CairnRemote, repository: String, selection: Binding<UInt64?>?) {
-      _model = State(initialValue: ChangesetListModel(remote: remote, repository: repository))
+    public init(workspace: CairnWorkspace) {
+      self.workspace = workspace
+    }
+
+    public var body: some View {
+      ForEach(RepositoryChoice.ordered(workspace.repositories)) { repository in
+        Button {
+          Task { await workspace.select(repository.name) }
+        } label: {
+          if repository.name == workspace.repository {
+            Label(repository.name, systemImage: "checkmark")
+          } else {
+            Text(repository.name)
+          }
+        }
+      }
+    }
+  }
+
+  struct InboxSection: View {
+    @State private var model: InboxModel
+    let selection: Binding<UInt64?>?
+    @Environment(\.cairnProblemReporter) private var reporter
+
+    init(remote: any CairnRemote, repository: String, person: String, selection: Binding<UInt64?>?) {
+      _model = State(initialValue: InboxModel(remote: remote, repository: repository, person: person))
       self.selection = selection
     }
 
-    var body: some View { ChangesetListScreen(model: model, selection: selection) }
+    var body: some View {
+      InboxScreen(model: model, selection: selection)
+        .onChange(of: model.problem?.summary) { _, _ in
+          if let problem = model.problem { reporter?.report(problem) }
+        }
+    }
   }
 
   struct HistorySection: View {
@@ -123,16 +171,29 @@
     var body: some View {
       FolderRoute(remote: remote, repository: repository, path: "", sequence: sequence)
         .id(sequence)
+        .safeAreaInset(edge: .top) {
+          if let sequence {
+            HStack {
+              Label("Files as of \(sequence)", systemImage: "clock.arrow.circlepath")
+                .font(.footnote.weight(.medium))
+              Spacer()
+              Button("Back to Main") { self.sequence = nil }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+          }
+        }
         .toolbar {
           ToolbarItem(placement: .primaryAction) {
             Menu {
-              Button("At Main", systemImage: "arrow.up.to.line") { sequence = nil }
-              Button("At a Sequence…", systemImage: "number") {
+              Button("Browse at Sequence…", systemImage: "number") {
                 typed = sequence.map(String.init) ?? ""
                 choosing = true
               }
             } label: {
-              Label(sequence.map { "At \($0)" } ?? "At Main", systemImage: "clock")
+              Label("More", systemImage: "ellipsis")
             }
           }
         }

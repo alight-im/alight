@@ -9,20 +9,25 @@ public struct RepositorySummary: Sendable, Hashable, Identifiable {
   public var main: UInt64
   /// The owner's one-line description; empty when none was written.
   public var description: String
+  /// When the signed-in account last touched it (a request of theirs was
+  /// pushed, landed or abandoned); nil when it never did.
+  public var touchedAt: Date?
 
   public var id: String { name }
 
   /// A repository named `name` whose main is at `main`.
-  public init(name: String, main: UInt64, description: String = "") {
+  public init(name: String, main: UInt64, description: String = "", touchedAt: Date? = nil) {
     self.name = name
     self.main = main
     self.description = description
+    self.touchedAt = touchedAt
   }
 
   init(json: JSONValue) throws(CairnWireError) {
     name = try json.text(at: "name")
     main = try json.unsigned(at: "main")
     description = json.optionalText("description") ?? ""
+    touchedAt = json.optionalUnsigned("touchedAt").map { Date(timeIntervalSince1970: TimeInterval($0)) }
   }
 }
 

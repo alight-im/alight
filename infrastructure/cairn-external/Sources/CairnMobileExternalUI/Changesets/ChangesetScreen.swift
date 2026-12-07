@@ -2,9 +2,11 @@
   import CairnMobileExternalFramework
   import SwiftUI
 
-  /// One request: where it stands, its review with the approve button and
-  /// comments, its revisions and the shown revision's diff, paged a few
-  /// files at a time. A queued request is followed until it lands.
+  /// One request, read like a Mail message: its title, author and state;
+  /// the files and diffs of the shown revision, paged a few files at a time
+  /// (a revision picker only when there are several); then the review and
+  /// conversation. Approve is the one primary action, in the bar, when the
+  /// person may approve. A queued request is followed until it lands.
   public struct ChangesetScreen: View {
     let model: ChangesetModel
     @State private var draft = ""
@@ -17,9 +19,9 @@
       List {
         if let detail = model.detail {
           ChangesetHeader(detail: detail, landing: model.landing, notices: model.notices)
-          reviewSection
-          revisionsSection(detail)
+          if detail.revisions.count > 1 { revisionsSection(detail) }
           diffSection
+          reviewSection
         } else if let problem = model.problem {
           ProblemRow(problem: problem) { await model.load() }
         } else {
@@ -30,19 +32,23 @@
           }
         }
       }
-      .navigationTitle("#\(model.id)")
+      .navigationTitle("Request #\(model.id)")
+      #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+      #endif
+      // The one thing to do here, when the person may do it: approve the
+      // shown revision. It is the screen's primary action, in the bar.
       .toolbar {
-        ToolbarItem(placement: .primaryAction) {
-          if model.canApprove {
-            Button {
+        if model.canApprove {
+          ToolbarItem(placement: .primaryAction) {
+            Button(model.isApproving ? "Approving…" : "Approve", systemImage: "checkmark.seal") {
               Task { await model.approve() }
-            } label: {
-              Label("Approve", systemImage: "checkmark.seal")
             }
             .disabled(model.isApproving)
           }
         }
       }
+      .sensoryFeedback(.success, trigger: model.isApproving) { wasApproving, isApproving in wasApproving && !isApproving }
       .refreshable { await model.load() }
       .task { if model.detail == nil { await model.load() } }
       // While it is queued, watch it land; a new landing state restarts it.
@@ -51,7 +57,7 @@
 
     @ViewBuilder private var reviewSection: some View {
       if let review = model.review {
-        Section("Review") {
+        Section("Review and Conversation") {
           if let harmony = review.harmony {
             HarmonyReviewRow(review: harmony)
           }

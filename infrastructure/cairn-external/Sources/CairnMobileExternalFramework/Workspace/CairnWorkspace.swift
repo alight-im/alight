@@ -29,9 +29,17 @@ public final class CairnWorkspace {
     self.repository = repository
   }
 
+  /// The repository the person chose themselves (``select(_:)``), for the
+  /// app to keep for the next launch; nil until they choose.
+  public private(set) var chosenRepository: String?
+
+  /// Whether the person has to choose a repository: they have several and
+  /// none was opened here or touched by them.
+  public private(set) var needsRepositoryChoice = false
+
   /// Reads the repository list and the browsed repository's overview. With
-  /// no repository chosen yet, or one the server no longer lists, it picks
-  /// the first.
+  /// no repository chosen yet, or one the server no longer lists, it opens
+  /// the one ``RepositoryChoice`` picks, or asks.
   public func refresh() async {
     isRefreshing = true
     defer { isRefreshing = false }
@@ -43,14 +51,24 @@ public final class CairnWorkspace {
       record(CairnProblem("load the repositories", error))
       return
     }
-    if repository.map({ name in !repositories.contains { $0.name == name } }) ?? true {
-      repository = repositories.first?.name
+    switch RepositoryChoice.pick(from: repositories, lastOpened: repository) {
+    case .repository(let name):
+      repository = name
+      needsRepositoryChoice = false
+    case .ask:
+      repository = nil
+      needsRepositoryChoice = true
+    case .none:
+      repository = nil
+      needsRepositoryChoice = false
     }
     await refreshOverview()
   }
 
   /// Browses `name`.
   public func select(_ name: String) async {
+    needsRepositoryChoice = false
+    chosenRepository = name
     guard name != repository else { return }
     repository = name
     overview = nil

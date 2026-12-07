@@ -73,15 +73,17 @@
   struct CairnShell: View {
     let session: CairnSession
     @State private var workspace: CairnWorkspace
-    @State private var section: CairnSection = .requests
-    @AppStorage("cairn.repository") private var keptRepository = ""
+    @State private var section: CairnSection = .inbox
+    @AppStorage("cairn.chosenRepository") private var keptRepository = ""
     #if os(iOS)
       @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
 
     init(connection: CairnConnection, session: CairnSession) {
       self.session = session
-      let kept = UserDefaults.standard.string(forKey: "cairn.repository")
+      // Only a repository the person chose is kept: one the app opened on
+      // its own never decides the next launch.
+      let kept = UserDefaults.standard.string(forKey: "cairn.chosenRepository")
       _workspace = State(initialValue: CairnWorkspace(connection: connection, repository: kept))
     }
 
@@ -94,7 +96,9 @@
         }
       }
       .task { await workspace.refresh() }
-      .onChange(of: workspace.repository) { _, repository in keptRepository = repository ?? "" }
+      .onChange(of: workspace.chosenRepository) { _, repository in
+        if let repository { keptRepository = repository }
+      }
     }
 
     private var isCompact: Bool {
@@ -118,9 +122,6 @@
           Tab(tab.title, systemImage: tab.systemImage, value: tab) {
             NavigationStack {
               CairnSectionScreen(workspace: workspace, section: tab, account: session.connection?.account)
-                .toolbar {
-                  ToolbarItem(placement: .cancellationAction) { RepositoryMenu(workspace: workspace) }
-                }
                 .cairnRoutes(remote: workspace.remote, repository: workspace.repository ?? "")
             }
           }
@@ -161,7 +162,7 @@
         NavigationStack {
           CairnSectionScreen(
             workspace: workspace, section: section, account: session.connection?.account,
-            selectedChangeset: section == .requests ? $changeset : nil,
+            selectedChangeset: section == .inbox ? $changeset : nil,
             selectedSequence: section == .history ? $sequence : nil
           )
           .cairnRoutes(remote: workspace.remote, repository: workspace.repository ?? "")
@@ -185,7 +186,7 @@
     @ViewBuilder private var detail: some View {
       if let repository = workspace.repository {
         switch section {
-        case .requests:
+        case .inbox:
           if let changeset {
             ChangesetRoute(remote: workspace.remote, repository: repository, id: changeset).id(changeset)
           } else {
@@ -197,7 +198,7 @@
           } else {
             ContentUnavailableView("No Change Selected", systemImage: "clock.arrow.circlepath")
           }
-        case .files, .health:
+        case .code:
           ContentUnavailableView(section.title, systemImage: section.systemImage)
         }
       }
