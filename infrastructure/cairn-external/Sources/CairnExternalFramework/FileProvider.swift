@@ -1117,7 +1117,7 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
         throw ClientError(
           "Cairn workspace \(workspaceId) is not available in the shared app-group store")
       }
-      let api = try ClientApi(config: ClientConfig.load())
+      let api = try Control.machineApi()
       return Workspace(
         api: api, cache: BlobCache(), state: state, platform: platform,
         store: store)

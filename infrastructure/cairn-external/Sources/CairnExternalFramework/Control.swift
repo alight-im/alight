@@ -221,6 +221,25 @@ public enum Control {
     return .keep
   }
 
+  /// The machine's client, for every process that serves workspaces for
+  /// days (the daemon and the FSKit extension): it follows `config.json`,
+  /// so a `cairn login` to another server or a new token reaches it at the
+  /// next request, and it takes its server and token from the file only
+  /// (see ``daemonEnvironment(_:)``). A client that read the file once kept
+  /// a development `127.0.0.1:8800` in the FSKit extension for three days
+  /// after the login moved on (2026-12-07): every read of a file not yet
+  /// downloaded failed with `EIO` while `cairn cat` served it.
+  public static func machineApi(
+    homeDirectory: URL = ClientConfig.home(),
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    transport: any ClientTransport = URLSessionTransport()
+  ) throws -> ClientApi {
+    try ClientApi(
+      following: FollowedConfig(
+        homeDirectory: homeDirectory, environment: daemonEnvironment(environment)),
+      transport: transport)
+  }
+
   /// The environment a daemon starts with. The machine's daemon (no
   /// `CAIRN_HOME`) serves every command on the machine for days, so it takes
   /// its server and token from `config.json` only: a `CAIRN_SERVER` or
@@ -941,9 +960,7 @@ public actor Daemon {
     // and `cairn login` to another server must reach it without a restart.
     // The machine's daemon follows config.json only; see
     // `Control.daemonEnvironment`.
-    let api = try ClientApi(
-      following: FollowedConfig(
-        environment: Control.daemonEnvironment(ProcessInfo.processInfo.environment)))
+    let api = try Control.machineApi()
     self.api = api
     self.settings = { await api.settings() }
     do {

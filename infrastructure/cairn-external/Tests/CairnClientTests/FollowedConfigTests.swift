@@ -243,3 +243,81 @@ struct DaemonVerdictTests {
     }
   }
 }
+
+/// Answers a blob request with Cloudflare's 530 the first time, then with
+/// the blob; any other request with an empty object.
+private actor FlakyBlobTransport: ClientTransport {
+  let blob: Data
+  private(set) var blobRequests = 0
+
+  init(blob: Data) { self.blob = blob }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    let isBlob = url.path.contains("/vcs/blobs/")
+    if isBlob { blobRequests += 1 }
+    let status = isBlob && blobRequests == 1 ? 530 : 200
+    guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (isBlob && status == 200 ? blob : Data("{}".utf8), response)
+  }
+}
+
+@Suite("the machine's client in long-lived processes")
+struct MachineApiTests {
+  /// The FSKit and File Provider extensions build their client this way:
+  /// a login after the volume mounted must reach its next download.
+  @Test func aLoginAfterTheMountReachesTheNextDownload() async throws {
+    let home = try home(server: "http://127.0.0.1:8800", token: "first")
+    defer { removeHome(home) }
+    let transport = RecordingTransport()
+    let api = try Control.machineApi(
+      homeDirectory: home, environment: ["CAIRN_HOME": home.path], transport: transport)
+
+    _ = try await api.getApi("/health")
+    #expect(try await transport.last().host == "127.0.0.1")
+
+    try ClientConfig(server: "https://cairn.example", token: "second").save(homeDirectory: home)
+    _ = try await api.getApi("/health")
+    let after = try await transport.last()
+    #expect(after.host == "cairn.example")
+    #expect(after.authorization == "Bearer second")
+  }
+
+  /// A download that fails (an origin answering 530) is not kept: the next
+  /// read downloads again and serves the right bytes, and nothing partial
+  /// is left in the cache.
+  @Test func aFailedDownloadDoesNotStick() async throws {
+    let home = try home(server: "http://cairn.example", token: "token")
+    let blobs = home.appendingPathComponent("blobs", isDirectory: true)
+    defer { removeHome(home) }
+    let payload = Data("the file's contents".utf8)
+    let id = blobId(of: payload)
+    let transport = FlakyBlobTransport(blob: payload)
+    let api = try Control.machineApi(
+      homeDirectory: home, environment: ["CAIRN_HOME": home.path], transport: transport)
+    let cache = BlobCache(directory: blobs)
+
+    await #expect(throws: (any Error).self) {
+      _ = try await cache.openForReading(api: api, id: id)
+    }
+    #expect(!FileManager.default.fileExists(atPath: cache.path(of: id).path(percentEncoded: false)))
+
+    let opened = try await cache.openForReading(api: api, id: id)
+    defer { opened.close() }
+    var buffer = [UInt8](repeating: 0, count: payload.count)
+    let read = try buffer.withUnsafeMutableBytes { try opened.read(into: $0, at: 0) }
+    #expect(read == payload.count)
+    #expect(Data(buffer) == payload)
+    #expect(await transport.blobRequests == 2)
+  }
+}
+
+/// Removes a test home; a failure to remove it is recorded, not ignored.
+private func removeHome(_ home: URL) {
+  do {
+    try FileManager.default.removeItem(at: home)
+  } catch {
+    Issue.record("could not remove \(home.path): \(error)")
+  }
+}

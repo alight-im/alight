@@ -29,7 +29,7 @@
       let state = try workspaceState(for: resource)
       let store = LocalStore(home: ClientConfig.home())
       let workspace = Workspace(
-        api: try ClientApi(config: ClientConfig.load()),
+        api: try Control.machineApi(),
         cache: BlobCache(directory: store.blobsDirectory),
         state: state, platform: BackingPlatform(store: store), store: store)
       let volume = WorkspaceVolume(
