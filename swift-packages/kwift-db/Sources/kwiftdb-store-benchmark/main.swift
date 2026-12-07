@@ -12,6 +12,8 @@ import KwiftDB
 ///   same rows read one key at a time, from a store written interleaved so
 ///   every conversation spans many tables, right after the writes and again
 ///   once upkeep has settled;
+/// - a restart: 55,000 records and 60,000 overwrites closed, opened again
+///   and read back in pages of 4,096, as a service's store does at open;
 /// - a recorded run's first page with 2,000 and with 20,000 held writes
 ///   sorting after it, which should cost the same.
 ///
@@ -61,9 +63,64 @@ func conversationKey(_ conversation: Int, _ message: Int) -> [UInt8] {
   Array("m-\(String(format: "%04d", conversation))-\(String(format: "%04d", message))".utf8)
 }
 
+/// A service's restart, alone with `--only restart` (`--passes` read passes).
+func restartPhase(passes: Int) async throws {
+  let clock = ContinuousClock()
+  // A service's restart: 55,000 records written, then a minute's worth of
+  // overwrites to 300 of them, closed and opened again, and every record
+  // read back in pages of 4,096 (what the ACS store does at open).
+  let restartRoot = root.appending(path: "restart")
+  var restart: Database? = try Database(directory: restartRoot)
+  let record = [UInt8](repeating: 5, count: 600)
+  func recordKey(_ number: Int) -> [UInt8] { Array("r/\(String(format: "%06d", number))".utf8) }
+  for start in stride(from: 0, to: 55_000, by: 500) {
+    var batch = WriteBatch()
+    for number in start..<start + 500 { batch.put(record, for: recordKey(number)) }
+    try await restart!.writeBatch(batch)
+  }
+  for round in 0..<200 {
+    var batch = WriteBatch()
+    for host in 0..<300 { batch.put(record + [UInt8(round & 0xff)], for: recordKey(host * 7)) }
+    try await restart!.writeBatch(batch)
+  }
+  var started = clock.now
+  try await restart!.close()
+  let closing = clock.now - started
+  restart = nil
+  started = clock.now
+  let reopened = try Database(directory: restartRoot)
+  let opening = clock.now - started
+  func milliseconds(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) * 1e3 + Double(duration.components.attoseconds) / 1e15
+  }
+  let restartTables = ((try? FileManager.default.contentsOfDirectory(atPath: restartRoot.path)) ?? []).filter { $0.hasSuffix(".table") }.count
+  var timings: [Double] = []
+  for _ in 0..<passes {
+    started = clock.now
+    var next: [UInt8] = Array("r/".utf8)
+    var count = 0
+    while true {
+      let page = try await reopened.scanPrefix(from: next, to: Array("r0".utf8), count: 4_096)
+      count += page.count
+      guard let last = page.last, page.count == 4_096 else { break }
+      next = last.key + [0]
+    }
+    timings.append(milliseconds(clock.now - started))
+    precondition(count == 55_000)
+  }
+  print(String(format: "restart of 55,000 records: close %.0f ms, open %.0f ms with %d tables, read every record %@ ms",
+               milliseconds(closing), milliseconds(opening), restartTables, timings.map { String(format: "%.0f", $0) }.joined(separator: ", ")))
+  try await reopened.close()
+
+}
+
 func run() async throws {
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: root) }
+  if option("--only") == "restart" {
+    try await restartPhase(passes: Int(option("--passes") ?? "2") ?? 2)
+    return
+  }
   print("store benchmark in \(root.path), \(rowCount) rows of 2 KB")
 
   let automatic = try Store(directory: root.appending(path: "automatic"))
@@ -116,6 +173,8 @@ func run() async throws {
     report("200 point reads and one-key scans", points)
   }
   try await reads.close()
+
+  try await restartPhase(passes: 2)
 
   // A recorded run's first page, with many held writes sorting after it:
   // the page reads only through its last key, so it costs the same however
