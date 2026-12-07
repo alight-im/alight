@@ -133,7 +133,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
     line("RV64-PROBE landing-pads=", featureCode(integrity.landingPads))
     line("RV64-PROBE shadow-stacks=", featureCode(integrity.shadowStacks))
     serial("RV64-PROBE shortfall: ")
-    serial(admitted.mandatory ? "none" : hartShortfall(admitted))
+    serial(admitted.mandatory ? "none" : rv64ProcessorShortfall(admitted))
     serial("\r\n")
     reported += 1
     return nil

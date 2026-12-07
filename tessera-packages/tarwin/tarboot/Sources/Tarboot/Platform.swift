@@ -1,3 +1,5 @@
+import TarwinBoot
+
 // Admission of normalized facts discovered by firmware. Missing discovery
 // results must not be reported as a supported version or capability.
 public struct PlatformFacts {
@@ -148,13 +150,65 @@ public struct CpuIntersection {
 
 public func addProcessor(_ state: inout CpuIntersection, mandatory: Bool, optional: UInt64) -> Bool
 {
-  if !mandatory || state.count >= 4096 || state.refused {
+  if !mandatory || state.count >= UInt32(FirmwareProcessor.maximumCount) || state.refused {
     state.refused = true
     return false
   }
   state.common = state.count == 0 ? optional : state.common & optional
   state.count += 1
   return true
+}
+
+/// The result of binding the processor that executed tarboot to firmware's
+/// enabled-processor inventory.
+///
+/// Firmware inventory discovery establishes which processors exist; the
+/// architecture probe establishes what the boot processor is. Section 5.1
+/// admission is complete only when those two evidence sets name the same
+/// machine. This checked binding is intentionally separate from the feature
+/// intersection: a boot processor missing from the inventory is malformed
+/// machine evidence even when its own registers satisfy every feature.
+public enum BootProcessorInventoryAdmission: Equatable, Sendable {
+  /// The boot processor occurs exactly once, at this inventory position.
+  case admitted(index: Int)
+  /// The inventory contains no processor at all.
+  case emptyInventory
+  /// No inventory entry carries the boot processor's hardware identity.
+  case bootProcessorAbsent
+  /// More than one entry carries the boot processor's hardware identity.
+  /// Normal discovery parsers already reject duplicate identities; retaining
+  /// the evidence here keeps a manually staged or future inventory source
+  /// fail-closed as well.
+  case duplicateBootProcessor
+  /// The input exceeds Tarwin's normative physical-processor bound. The
+  /// bound is machine evidence, not a truncation permission.
+  case inventoryExceedsSupportedBound
+}
+
+/// Bind `bootHardwareID` to exactly one entry of firmware's immutable
+/// processor inventory.
+///
+/// The scan is total, bounded by `FirmwareProcessor.maximumCount` and uses no
+/// allocation or firmware re-reads. It does not prove that any entry has the
+/// architecture's mandatory features; callers still admit every entry's own
+/// evidence into `CpuIntersection`. Success means only that the processor
+/// which read its own boot evidence is one of the processors firmware
+/// enabled, so skipping it while enumerating secondaries cannot drop it out
+/// of the machine-wide inventory.
+public func admitBootProcessorInventory(
+  _ inventory: UnsafeBufferPointer<FirmwareProcessor>, bootHardwareID: UInt64
+) -> BootProcessorInventoryAdmission {
+  guard !inventory.isEmpty else { return .emptyInventory }
+  guard inventory.count <= FirmwareProcessor.maximumCount else {
+    return .inventoryExceedsSupportedBound
+  }
+  var bootIndex: Int?
+  for index in inventory.indices where inventory[index].hardwareID == bootHardwareID {
+    guard bootIndex == nil else { return .duplicateBootProcessor }
+    bootIndex = index
+  }
+  guard let bootIndex else { return .bootProcessorAbsent }
+  return .admitted(index: bootIndex)
 }
 
 /// Proof that the platform and its complete processor inventory passed the

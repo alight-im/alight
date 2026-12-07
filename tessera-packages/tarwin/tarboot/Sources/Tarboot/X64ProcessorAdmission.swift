@@ -39,7 +39,14 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
   public let vectorCarrylessMultiply: Bool
   public let invariantCounter: Bool
   public let deadlineTimer: Bool
-  public let x2APICAndTSC: Bool
+  /// CPUID leaf 1 reports the local APIC itself.
+  public let localAPIC: Bool
+  /// CPUID leaf 1 reports the timestamp counter.
+  public let timestampCounter: Bool
+  /// CPUID leaf 1 reports model-specific-register access.
+  public let modelSpecificRegisters: Bool
+  /// CPUID leaf 1 reports x2APIC operation.
+  public let x2APIC: Bool
   public let supervisorMemoryProtections: Bool
   public let virtualization: Bool
 
@@ -47,7 +54,8 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
     mandatory: Bool, optionalFeatures: UInt64,
     namedBaseline: Bool, shadowStack: Bool, indirectBranchTracking: Bool,
     vectorCarrylessMultiply: Bool, invariantCounter: Bool, deadlineTimer: Bool,
-    x2APICAndTSC: Bool, supervisorMemoryProtections: Bool, virtualization: Bool
+    localAPIC: Bool, timestampCounter: Bool, modelSpecificRegisters: Bool, x2APIC: Bool,
+    supervisorMemoryProtections: Bool, virtualization: Bool
   ) {
     self.mandatory = mandatory
     self.optionalFeatures = optionalFeatures
@@ -57,10 +65,37 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
     self.vectorCarrylessMultiply = vectorCarrylessMultiply
     self.invariantCounter = invariantCounter
     self.deadlineTimer = deadlineTimer
-    self.x2APICAndTSC = x2APICAndTSC
+    self.localAPIC = localAPIC
+    self.timestampCounter = timestampCounter
+    self.modelSpecificRegisters = modelSpecificRegisters
+    self.x2APIC = x2APIC
     self.supervisorMemoryProtections = supervisorMemoryProtections
     self.virtualization = virtualization
   }
+}
+
+/// The first section 5.1 requirement one admitted-evidence processor misses,
+/// in stable diagnostic order.
+///
+/// This is operator evidence for the TARWIN-B0004 line, not an admission
+/// rule: `admitX64ProcessorEvidence` remains the only decoder. Individual
+/// rows are ordered before the broad x64.v3 closure because that closure
+/// includes some of them; the aggregate answer must not make the precise
+/// evidence unreachable. A processor for which the decoder returned nil has
+/// malformed evidence, not a feature shortfall this function can name.
+public func x64ProcessorShortfall(_ processor: X64ProcessorAdmission) -> StaticString {
+  if !processor.shadowStack { return "a CPU lacks CET shadow stacks" }
+  if !processor.indirectBranchTracking { return "a CPU lacks CET indirect branch tracking" }
+  if !processor.vectorCarrylessMultiply { return "a CPU lacks vector carryless multiply" }
+  if !processor.namedBaseline { return "a CPU is below x64.v3" }
+  if !processor.supervisorMemoryProtections { return "a CPU lacks SMEP, SMAP or UMIP" }
+  if !processor.localAPIC { return "a CPU lacks a local APIC" }
+  if !processor.timestampCounter { return "a CPU lacks a timestamp counter" }
+  if !processor.modelSpecificRegisters { return "a CPU lacks model-specific registers" }
+  if !processor.x2APIC { return "a CPU lacks x2APIC" }
+  if !processor.invariantCounter { return "a CPU lacks an invariant TSC" }
+  if !processor.deadlineTimer { return "a CPU lacks the TSC-deadline timer" }
+  return "a CPU lacks VMX with EPT, unrestricted guest and posted interrupts, or SVM with NPT and AVIC"
 }
 
 @inline(__always) private func has(_ raw: UnsafeBufferPointer<UInt64>, _ index: Int, _ mask: UInt64)
@@ -93,8 +128,10 @@ public func admitX64ProcessorEvidence(
   let vectorCarrylessMultiply = haveLeaf7 && has(raw, 14, 1 << 10)
   let invariantCounter = haveExtended7 && has(raw, 23, 1 << 8)
   let deadlineTimer = standardMaximum >= 1 && has(raw, 10, 1 << 24)
-  let x2APICAndTSC = standardMaximum >= 1 && has(raw, 10, 1 << 21)
-    && has(raw, 11, (1 << 4) | (1 << 5) | (1 << 9))
+  let localAPIC = standardMaximum >= 1 && has(raw, 11, 1 << 9)
+  let timestampCounter = standardMaximum >= 1 && has(raw, 11, 1 << 4)
+  let modelSpecificRegisters = standardMaximum >= 1 && has(raw, 11, 1 << 5)
+  let x2APIC = standardMaximum >= 1 && has(raw, 10, 1 << 21)
 
   // TVISA x64.v3. The first two masks are the same baseline masks used by
   // the architecture package: CPUID.1:ECX (SSE3, PCLMUL, SSSE3, FMA, CX16,
@@ -208,8 +245,9 @@ public func admitX64ProcessorEvidence(
   if avx10Vector256 { optionalFeatures |= 1 << 5 }
   if avx10Vector512 { optionalFeatures |= 1 << 6 }
 
-  let mandatory = namedBaseline && invariantCounter && deadlineTimer && x2APICAndTSC
-    && supervisorMemoryProtections && virtualization
+  let mandatory = namedBaseline && invariantCounter && deadlineTimer && localAPIC
+    && timestampCounter && modelSpecificRegisters && x2APIC && supervisorMemoryProtections
+    && virtualization
 
   return X64ProcessorAdmission(
     mandatory: mandatory, optionalFeatures: optionalFeatures,
@@ -217,7 +255,8 @@ public func admitX64ProcessorEvidence(
     indirectBranchTracking: indirectBranchTracking,
     vectorCarrylessMultiply: vectorCarrylessMultiply,
     invariantCounter: invariantCounter, deadlineTimer: deadlineTimer,
-    x2APICAndTSC: x2APICAndTSC,
+    localAPIC: localAPIC, timestampCounter: timestampCounter,
+    modelSpecificRegisters: modelSpecificRegisters, x2APIC: x2APIC,
     supervisorMemoryProtections: supervisorMemoryProtections,
     virtualization: virtualization)
 }

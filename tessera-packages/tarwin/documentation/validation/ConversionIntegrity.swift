@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 21,404 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 21,462 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -406,7 +406,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `libtessera/README.md` — 495 carried lines, 4 typed headings, page `tarwin/libtessera/operator-contract`, `package-owned/TarwinLibtesseraOperatorContract.swift`.
+        `libtessera/README.md` — 513 carried lines, 4 typed headings, page `tarwin/libtessera/operator-contract`, `package-owned/TarwinLibtesseraOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -458,7 +458,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-ipc/README.md` — 662 carried lines, 20 typed headings, page `tarwin/ipc/operator-contract`, `package-owned/TarwinIpcOperatorContract.swift`.
+        `tarwin-ipc/README.md` — 688 carried lines, 20 typed headings, page `tarwin/ipc/operator-contract`, `package-owned/TarwinIpcOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -474,7 +474,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-power/README.md` — 1323 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
+        `tarwin-power/README.md` — 1336 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -536,7 +536,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-power/decisions.md` — 209 carried lines, page `tarwin/power/package-decision-proposals`, `package-owned/TarwinPowerPackageDecisionProposals.swift`.
+        `tarwin-power/decisions.md` — 210 carried lines, page `tarwin/power/package-decision-proposals`, `package-owned/TarwinPowerPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""

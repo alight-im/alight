@@ -25,19 +25,6 @@ func enterKernel(_ entry: UInt64, _ tbib: UInt64) -> Never
 @_silgen_name("tarboot_stop")
 func stopProcessor() -> Never
 
-/// The first section 5.1 requirement one processor misses, for the line
-/// printed after TARWIN-B0004. Admission itself is `admitX64ProcessorEvidence`.
-func processorShortfall(_ processor: X64ProcessorAdmission) -> StaticString {
-  if !processor.shadowStack { return "a CPU lacks CET shadow stacks" }
-  if !processor.indirectBranchTracking { return "a CPU lacks CET indirect branch tracking" }
-  if !processor.namedBaseline { return "a CPU is below x64.v3" }
-  if !processor.supervisorMemoryProtections { return "a CPU lacks SMEP, SMAP or UMIP" }
-  if !processor.x2APICAndTSC { return "a CPU lacks x2APIC" }
-  if !processor.invariantCounter { return "a CPU lacks an invariant TSC" }
-  if !processor.deadlineTimer { return "a CPU lacks the TSC-deadline timer" }
-  return "a CPU lacks VMX with EPT, unrestricted guest and posted interrupts, or SVM with NPT and AVIC"
-}
-
 enum ProcessorSurvey {
   case admitted(CpuIntersection, bootHardwareID: UInt64)
   case refused(StaticString)
@@ -61,8 +48,15 @@ func visitProcessors(
   for index in 0..<inventory.count { seen[index] = 0 }
   readProcessorEvidence(words)
   if let refusal = visit(evidence) { return (bootHardwareID, refusal) }
-  guard let bootIndex = inventory.firstIndex(where: { $0.hardwareID == bootHardwareID })
-  else { return (bootHardwareID, "the boot CPU is not in the processor inventory") }
+  let bootIndex: Int
+  switch admitBootProcessorInventory(inventory, bootHardwareID: bootHardwareID) {
+  case .admitted(let index):
+    bootIndex = index
+  case .emptyInventory, .inventoryExceedsSupportedBound:
+    return (bootHardwareID, "no processor inventory")
+  case .bootProcessorAbsent, .duplicateBootProcessor:
+    return (bootHardwareID, "the boot CPU is not in the processor inventory")
+  }
   seen[bootIndex] = 1
   if inventory.count == 1 { return (bootHardwareID, nil) }
 
@@ -102,7 +96,7 @@ func surveyProcessors(
     }
     guard processor.mandatory,
       addProcessor(&intersection, mandatory: true, optional: processor.optionalFeatures)
-    else { return processorShortfall(processor) }
+    else { return x64ProcessorShortfall(processor) }
     return nil
   }
   if let refusal = survey.refusal { return .refused(refusal) }

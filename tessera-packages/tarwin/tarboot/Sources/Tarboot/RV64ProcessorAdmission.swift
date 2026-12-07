@@ -99,6 +99,35 @@ public struct RV64ProcessorAdmission: Equatable, Sendable {
   }
 }
 
+/// The first section 5.1 requirement one admitted-evidence hart misses, in
+/// stable diagnostic order.
+///
+/// This is operator evidence for the TARWIN-B0004 line, not an admission
+/// rule: `admitRV64ProcessorEvidence` remains the only decoder. Keeping the
+/// mapping beside that decoder lets the UEFI application and raw payload
+/// report the same shortfall instead of drifting into architecture-specific
+/// copies. A hart for which the decoder returned nil has malformed evidence,
+/// not a feature shortfall this function can name.
+public func rv64ProcessorShortfall(_ hart: RV64ProcessorAdmission) -> StaticString {
+  if !hart.shadowStack { return "a hart lacks Zicfiss" }
+  if !hart.landingPad { return "a hart lacks Zicfilp" }
+  if !hart.profileBaseline { return "a hart is below RVA23U64" }
+  if !hart.hypervisor { return "a hart lacks the H extension" }
+  if !hart.sstc { return "a hart lacks Sstc" }
+  if !hart.svpbmt { return "a hart lacks Svpbmt" }
+  if !hart.svinval { return "a hart lacks Svinval" }
+  if !hart.svnapot { return "a hart lacks Svnapot" }
+  if !hart.sv48 { return "a hart lacks Sv48" }
+  if !hart.supervisorProfile { return "a hart is below RVA23S64" }
+  if !hart.supervisorShadowStack { return "firmware gives supervisor mode no shadow stacks" }
+  if !hart.supervisorLandingPad { return "firmware gives supervisor mode no landing pads" }
+  if !hart.supervisorAIA { return "a hart lacks Ssaia" }
+  if !hart.interruptFile { return "a hart has no IMSIC interrupt file" }
+  if !hart.wiredDomain { return "no APLIC delivers to the IMSIC" }
+  if !hart.sbi2 { return "firmware is below SBI 2.0" }
+  return "a hart has no usable vector register length"
+}
+
 // AR-011 extension positions used by the admission decoder. They are a
 // Tarwin discovery encoding; RISC-V assigns no architectural extension numbers.
 private enum RvBootExtensionBit {

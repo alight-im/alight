@@ -25,7 +25,7 @@ let payloadMachine = ElfMachine.aarch64
 /// evidence, and wait until PSCI reports it off again.
 func probeSecondary(
   _ hardwareID: UInt64, words: UnsafeMutablePointer<UInt64>
-) -> AArch64ProcessorAdmission? {
+) -> UnsafeBufferPointer<UInt64>? {
   for index in 0..<18 { words[index] = 0 }
   guard secureMonitorCall(0xc400_0004, hardwareID, 0, 0) == 1,
     secureMonitorCall(
@@ -41,7 +41,7 @@ func probeSecondary(
     spins += 1
     guard spins < 50_000_000 else { return nil }
   }
-  return admitAArch64ProcessorEvidence(UnsafeBufferPointer(start: words, count: 17))
+  return UnsafeBufferPointer(start: words, count: 17)
 }
 
 
@@ -49,7 +49,8 @@ func admitMachineProcessors(
   _ tree: PhysicalBytes, _ console: Console, _ arenaState: UnsafeMutablePointer<Arena>
 ) -> MachineProcessors {
   guard treeSupportsEL2PSCI(tree),
-    let processors = arenaState.pointee.array(FirmwareProcessor.self, 256),
+    let processors = arenaState.pointee.array(
+      FirmwareProcessor.self, FirmwareProcessor.maximumCount),
     let processorCount = treeProcessors(tree, family: .arm64, into: processors),
     processorCount > 0,
     let words = arenaState.pointee.array(UInt64.self, 18)?.baseAddress
@@ -57,15 +58,30 @@ func admitMachineProcessors(
   let processorInventory = UnsafeBufferPointer(rebasing: processors[..<processorCount])
   readProcessorEvidence(words)
   let bootHardwareID = words[11] & 0xff_00ff_ffff
+  switch admitBootProcessorInventory(processorInventory, bootHardwareID: bootHardwareID) {
+  case .admitted(_):
+    break
+  case .emptyInventory, .inventoryExceedsSupportedBound:
+    refuseMachine(console, "no PSCI processor inventory")
+  case .bootProcessorAbsent, .duplicateBootProcessor:
+    refuseMachine(console, "the boot CPU is not in the processor inventory")
+  }
   var intersection = CpuIntersection(count: 0, common: 0, refused: false)
-  guard let bootCPU = admitAArch64ProcessorEvidence(UnsafeBufferPointer(start: words, count: 17)),
-    addProcessor(&intersection, mandatory: bootCPU.mandatory, optional: bootCPU.optionalFeatures)
-  else { refuseMachine(console, "the boot CPU lacks a mandatory feature") }
+  func admit(_ evidence: UnsafeBufferPointer<UInt64>) -> StaticString? {
+    guard let processor = admitAArch64ProcessorEvidence(evidence)
+    else { return "a CPU did not report its features" }
+    guard processor.mandatory,
+      addProcessor(&intersection, mandatory: true, optional: processor.optionalFeatures)
+    else { return aarch64ProcessorShortfall(processor) }
+    return nil
+  }
+  if let refusal = admit(UnsafeBufferPointer(start: words, count: 17)) {
+    refuseMachine(console, refusal)
+  }
   for processor in processorInventory where processor.hardwareID != bootHardwareID {
-    guard let secondary = probeSecondary(processor.hardwareID, words: words),
-      addProcessor(
-        &intersection, mandatory: secondary.mandatory, optional: secondary.optionalFeatures)
-    else { refuseMachine(console, "a secondary CPU lacks a mandatory feature") }
+    guard let secondary = probeSecondary(processor.hardwareID, words: words)
+    else { refuseMachine(console, "a CPU did not report its features") }
+    if let refusal = admit(secondary) { refuseMachine(console, refusal) }
   }
   return MachineProcessors(
     intersection: intersection, inventory: processorInventory, bootHardwareID: bootHardwareID)

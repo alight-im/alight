@@ -711,11 +711,37 @@ enum TarwinIpcOperatorContract {
         request header apart from the transaction LibTessera owns, supplies canonical
         padding, enters the transport once, matches the response transaction and
         ordinal against the transaction actually sent, validates exact error replies
-        and closes handles attached to a response too malformed to dispatch. Method
+        and closes handles attached to a response too malformed to dispatch.
+        `ServiceAsyncClient` owns the same identity rules for asynchronous
+        `Channel.call`: submission validates the request before one kernel entry and
+        returns the transaction the transport actually wrote, while completion
+        validates the terminal Service packet, separates kernel transport errors
+        from copied service errors and uses the same response-and-handle containment
+        rules before generated result decoding. `ServiceAsyncClientCallTable` is the
+        fixed production routing half for concurrent calls: caller-pinned slots mint
+        generation-checked completion keys, completion indexes one slot directly and
+        no operation scans unrelated live or completed calls. Cancellation uses the
+        same live-key routing to `Port.cancel` without releasing the operation's slot
+        or pinned response storage; only the exactly-once terminal completion ends it.
+        The
+        wire format's low flag bits (RESPONSE, ERROR, EVENT) are transport routing
+        owned by these runtimes alone: a request, reply, error or event may carry
+        protocol-defined bits only above them, a generated answer that sets a low
+        bit is replaced by the exact Unsupported error rather than published, and
+        replies and events expose their high bits to generated decoders with the
+        proved routing bits removed. Method
         argument and result coding remains generated; the runtime owns the transport
         identity and ownership rules no generated method may reinterpret.
-        `ServiceClientBenchmarkTests` measures repeated calls at small and large
-        completed-call history and fails when their cost grows.
+        `ServiceEventWriter` and `ServiceEventReader` give one-way service events the
+        same fixed-storage treatment: generated code codes only the event body while
+        the runtime writes or validates the exact transport header, preserves the
+        all-or-nothing handle ownership rule, closes undispatched handles and drains
+        a pump activation under an explicit positive message limit rather than
+        looping unboundedly behind a refilled channel. `ServiceClientBenchmarkTests`,
+        `ServiceAsyncClientBenchmarkTests` and `ServiceEventBenchmarkTests` measure
+        repeated calls, asynchronous submission/completion, publication, receipt and
+        bounded draining at small and large completed-operation history and fail when
+        their cost grows.
 
         ```sh
         cd services

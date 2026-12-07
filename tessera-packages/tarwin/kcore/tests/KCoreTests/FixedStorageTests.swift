@@ -476,3 +476,206 @@ import Testing
   print("summary rank/select: \(probes) pairs in \(small) at 64 bits, \(large) at 4194304 bits")
   #expect(exact && large < small * 24 + .milliseconds(10))
 }
+
+/// Formation over already seeded leaves is a parity problem: every query and
+/// every later incremental mutation must behave as if the bitmap had been
+/// built by setting exactly those bits one at a time. Corrupting one summary
+/// lane must be visible to the quiescent validator, and rebuilding must make
+/// the authoritative leaves and all three trees agree again.
+@Test func fixedSummaryBitsetPreservingFormationMatchesReferenceAndRebuilds() {
+  var exact = true
+  for leafCount in [1, 2, 63, 64, 65, 257] {
+    let capacity = leafCount * 64
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var seed = UInt64(leafCount) &* 0x9e37_79b9_7f4a_7c15
+    for index in leaves.indices {
+      seed ^= seed << 13
+      seed ^= seed >> 7
+      seed ^= seed << 17
+      leaves[index] = seed
+    }
+    // Force the three leaf states a selection tree must distinguish: a full
+    // leaf where there is one, an empty leaf and a final leaf with both a
+    // set high bit and at least one clear bit.
+    if leafCount > 1 { leaves[0] = UInt64.max }
+    if leafCount > 2 { leaves[1] = 0 }
+    leaves[leafCount - 1] |= UInt64(1) << 63
+    leaves[leafCount - 1] &= ~(UInt64(1) << 1)
+    var reference = leaves
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(
+          preservingWords: leafBuffer, summary: summaryBuffer)
+        else {
+          Issue.record("preserving summary bitset storage was refused")
+          exact = false
+          return
+        }
+
+        func referencePopulation() -> Int {
+          var population = 0
+          for word in reference { population += word.nonzeroBitCount }
+          return population
+        }
+        func referenceRank(before bit: Int) -> Int {
+          var result = 0
+          let fullWords = bit / 64
+          for index in 0..<fullWords { result += reference[index].nonzeroBitCount }
+          let inside = bit & 63
+          if inside != 0 {
+            result += (reference[fullWords] & ((UInt64(1) << UInt64(inside)) - 1)).nonzeroBitCount
+          }
+          return result
+        }
+        func referenceSelect(_ rank: Int) -> Int? {
+          var remaining = rank
+          for wordIndex in reference.indices {
+            let word = reference[wordIndex]
+            let population = word.nonzeroBitCount
+            if remaining >= population {
+              remaining -= population
+              continue
+            }
+            for offset in 0..<64 where word & (UInt64(1) << UInt64(offset)) != 0 {
+              if remaining == 0 { return wordIndex * 64 + offset }
+              remaining -= 1
+            }
+          }
+          return nil
+        }
+        func referenceFirst(set wanted: Bool) -> Int? {
+          for wordIndex in reference.indices {
+            let word = wanted ? reference[wordIndex] : ~reference[wordIndex]
+            if word != 0 { return wordIndex * 64 + word.trailingZeroBitCount }
+          }
+          return nil
+        }
+
+        exact = bits.validate() && exact
+        exact = bits.count() == referencePopulation() && exact
+        exact = bits.firstSet() == referenceFirst(set: true) && exact
+        exact = bits.firstClear() == referenceFirst(set: false) && exact
+        for query in [0, 1, 2, 63, 64, 65, capacity / 2, capacity - 1, capacity]
+        where query <= capacity {
+          exact = bits.rank(before: query) == referenceRank(before: query) && exact
+        }
+        let initialPopulation = referencePopulation()
+        for rank in [0, initialPopulation / 2, initialPopulation - 1] where rank >= 0 {
+          exact = bits.select(rank) == referenceSelect(rank) && exact
+        }
+
+        // Incremental mutation after formation must repair the same trees
+        // the rebuild produced, rather than relying on a freshly zeroed
+        // bitmap shape.
+        var state = UInt64(leafCount) &* 0xd6e8_feb8_6659_fd93
+        for step in 0..<240 {
+          state = state &* 6364136223846793005 &+ 1442695040888963407
+          let bit = Int((state >> 33) % UInt64(capacity))
+          let leaf = bit / 64
+          let mask = UInt64(1) << UInt64(bit & 63)
+          if (state & 0x8000) != 0 {
+            exact = bits.set(bit) && exact
+            reference[leaf] |= mask
+          } else {
+            exact = bits.clear(bit) && exact
+            reference[leaf] &= ~mask
+          }
+          if step % 37 == 0 {
+            let query = Int((state >> 41) % UInt64(capacity + 1))
+            exact = bits.rank(before: query) == referenceRank(before: query) && exact
+          }
+        }
+        exact = bits.count() == referencePopulation() && exact
+        exact = bits.firstSet() == referenceFirst(set: true) && exact
+        exact = bits.firstClear() == referenceFirst(set: false) && exact
+        exact = bits.validate() && exact
+
+        // The validator is evidence only if it notices a lane that no longer
+        // describes the leaves. Rebuilding must restore behavior rather than
+        // masking the corruption behind the still-authoritative leaf bits.
+        summaryBuffer[0] ^= 1
+        exact = !bits.validate() && exact
+        bits.rebuildSummaryFromLeaves()
+        exact = bits.validate() && exact
+        exact = bits.count() == referencePopulation() && exact
+        exact = bits.firstSet() == referenceFirst(set: true) && exact
+        exact = bits.firstClear() == referenceFirst(set: false) && exact
+        let finalPopulation = referencePopulation()
+        if finalPopulation != 0 {
+          let rank = finalPopulation / 2
+          exact = bits.select(rank) == referenceSelect(rank) && exact
+        }
+      }
+    }
+  }
+  #expect(exact)
+}
+
+/// Benchmark: rebuilding is a controlled formation/deserialization pass over
+/// authoritative leaves, so it must remain linear in their width. A quadratic
+/// scan of summaries against leaves would multiply cost by the 64-times width
+/// ratio again here; the generous bound admits cache and scheduler noise while
+/// excluding that shape.
+@Test func fixedSummaryBitsetRebuildCostTracksLeafWidthNotWidthSquared() {
+  let clock = ContinuousClock()
+  let repetitions = 5_000
+  var exact = true
+  func measure(leafCount: Int) -> Duration {
+    var leaves = [UInt64](repeating: 0xaa55_aa55_aa55_aa55, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    var best: Duration?
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(
+          preservingWords: leafBuffer, summary: summaryBuffer)
+        else {
+          Issue.record("summary rebuild benchmark storage was refused")
+          exact = false
+          return
+        }
+        for round in 0..<5 {
+          let elapsed = clock.measure {
+            for step in 0..<repetitions {
+              leafBuffer[step % leafCount] ^= UInt64(1) << UInt64((step + round) & 63)
+              bits.rebuildSummaryFromLeaves()
+            }
+          }
+          exact = bits.validate() && exact
+          best = best.map { min($0, elapsed) } ?? elapsed
+        }
+      }
+    }
+    guard let best else {
+      Issue.record("summary rebuild benchmark did not run")
+      return .zero
+    }
+    return best
+  }
+  let small = measure(leafCount: 64)
+  let large = measure(leafCount: 4_096)
+  print("summary rebuild: \(repetitions) rebuilds in \(small) at 64 leaves, \(large) at 4096 leaves")
+  #expect(exact && large < small * 192 + .milliseconds(2))
+}
+
+/// The preserving form has exactly the same fail-closed storage-shape rule
+/// as the zeroing form: a summary too small for the leaf width is not a
+/// bitmap with approximate indexes.
+@Test func fixedSummaryBitsetPreservingFormationRefusesShortSummary() {
+  let leafCount = 65
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  var shortSummary = [UInt64](
+    repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount) - 1)
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    shortSummary.withUnsafeMutableBufferPointer { summaryBuffer in
+      if case .some = FixedSummaryBitset(
+        preservingWords: leafBuffer, summary: summaryBuffer)
+      {
+        Issue.record("preserving formation accepted short summary storage")
+      }
+    }
+  }
+}

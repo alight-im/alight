@@ -1,4 +1,5 @@
 import Tarboot
+import TarwinBoot
 import Testing
 
 private func evidenceFacts(
@@ -136,4 +137,46 @@ private func admittedProcessors(_ count: UInt32 = 1) -> CpuIntersection {
   #expect(
     completed && processors.count == 4096 && !processors.refused
       && processors.common == UInt64.max - 1)
+}
+
+private func inventoryAdmission(
+  _ entries: [FirmwareProcessor], bootHardwareID: UInt64
+) -> BootProcessorInventoryAdmission {
+  entries.withUnsafeBufferPointer { inventory in
+    admitBootProcessorInventory(inventory, bootHardwareID: bootHardwareID)
+  }
+}
+
+@Test func bootProcessorInventoryBindingFindsExactlyOneBootProcessor() {
+  let entries = [
+    FirmwareProcessor(hardwareID: 9, acpiUID: nil),
+    FirmwareProcessor(hardwareID: 7, acpiUID: nil),
+    FirmwareProcessor(hardwareID: 11, acpiUID: nil),
+  ]
+  #expect(inventoryAdmission(entries, bootHardwareID: 7) == .admitted(index: 1))
+}
+
+@Test func bootProcessorInventoryBindingSeparatesAbsenceDuplicationAndEmptyInput() {
+  let entries = [FirmwareProcessor(hardwareID: 9, acpiUID: nil)]
+  #expect(inventoryAdmission([], bootHardwareID: 9) == .emptyInventory)
+  #expect(inventoryAdmission(entries, bootHardwareID: 7) == .bootProcessorAbsent)
+  #expect(inventoryAdmission(entries + entries, bootHardwareID: 9) == .duplicateBootProcessor)
+}
+
+@Test func bootProcessorInventoryBindingScansTheCompleteSupportedInventory() {
+  let entries = (0..<FirmwareProcessor.maximumCount).map {
+    FirmwareProcessor(hardwareID: UInt64($0), acpiUID: nil)
+  }
+  let last = UInt64(FirmwareProcessor.maximumCount - 1)
+  #expect(
+    inventoryAdmission(entries, bootHardwareID: last)
+      == .admitted(index: FirmwareProcessor.maximumCount - 1))
+}
+
+@Test func bootProcessorInventoryBindingRefusesInputBeyondTheSupportedInventory() {
+  let entries = (0...FirmwareProcessor.maximumCount).map {
+    FirmwareProcessor(hardwareID: UInt64($0), acpiUID: nil)
+  }
+  #expect(
+    inventoryAdmission(entries, bootHardwareID: 0) == .inventoryExceedsSupportedBound)
 }

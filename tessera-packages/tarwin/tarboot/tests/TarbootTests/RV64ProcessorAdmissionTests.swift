@@ -38,6 +38,12 @@ private func rvAdmission(
   }
 }
 
+private func rvShortfallText(_ text: StaticString) -> String {
+  String(
+    decoding: UnsafeBufferPointer(start: text.utf8Start, count: text.utf8CodeUnitCount),
+    as: UTF8.self)
+}
+
 private let notCalled = UInt64.max
 private let notSupported = UInt64(bitPattern: -2)
 private let deniedLocked = UInt64(bitPattern: -13)
@@ -161,6 +167,44 @@ private func integrity(
   var unalignedVectorLength = snapshot
   unalignedVectorLength[6] = 24
   #expect(rvAdmission(unalignedVectorLength)?.mandatory == false)
+}
+
+@Test func rv64ShortfallEvidenceSeparatesMissingMandatoryRows() {
+  let snapshot = rvBootSnapshot()
+  var admissions: [RV64ProcessorAdmission] = []
+  func damaged(_ bit: UInt64) {
+    var lacking = snapshot
+    lacking[1 + Int(bit / 64)] &= ~(UInt64(1) << (bit % 64))
+    if let admitted = rvAdmission(lacking) { admissions.append(admitted) }
+  }
+  damaged(29)  // Zicfiss
+  damaged(30)  // Zicfilp
+  damaged(6)  // H
+  damaged(58)  // Sstc
+
+  var noSV48 = snapshot
+  noSV48[5] = 0
+  if let admitted = rvAdmission(noSV48) { admissions.append(admitted) }
+  var sbi1 = snapshot
+  sbi1[4] = 1 << 24
+  if let admitted = rvAdmission(sbi1) { admissions.append(admitted) }
+  if let admitted = rvAdmission(snapshot, interrupts: .none) { admissions.append(admitted) }
+  if let admitted = rvAdmission(
+    snapshot,
+    integrity: RV64SupervisorIntegrityEvidence(landingPads: .unavailable, shadowStacks: .unavailable))
+  {
+    admissions.append(admitted)
+  }
+  var noVectorLength = snapshot
+  noVectorLength[6] = 0
+  if let admitted = rvAdmission(noVectorLength) { admissions.append(admitted) }
+
+  #expect(admissions.count == 9)
+  let diagnostics = admissions.map { admitted -> String in
+    #expect(!admitted.mandatory)
+    return rvShortfallText(rv64ProcessorShortfall(admitted))
+  }
+  #expect(Set(diagnostics).count == diagnostics.count)
 }
 
 @Test func rv64BootAdmissionNeedsTheInterruptFileAndTheWiredDomainBesideSsaia() {

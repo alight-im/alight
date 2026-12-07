@@ -5,17 +5,30 @@ private func admission(_ raw: [UInt64]) -> AArch64ProcessorAdmission? {
   raw.withUnsafeBufferPointer { admitAArch64ProcessorEvidence($0) }
 }
 
-@Test func aarch64BootAdmissionRequiresEveryMandatoryFeature() {
-  let fields = [
-    (1, 16, 1), (1, 20, 1), (1, 8, 1), (1, 24, 1), (2, 4, 1), (2, 0, 1),
-    (3, 16, 1), (3, 20, 2), (3, 28, 1), (3, 44, 1), (3, 52, 2), (4, 4, 1),
-    (4, 20, 2), (4, 12, 1), (4, 16, 1), (4, 32, 1), (4, 36, 1), (6, 20, 1),
-    (7, 8, 1), (7, 20, 2), (8, 32, 1),
-  ]
+private let aarch64MandatoryFields = [
+  (1, 16, 1), (1, 20, 1), (1, 8, 1), (1, 24, 1), (2, 4, 1), (2, 0, 1),
+  (3, 16, 1), (3, 20, 2), (3, 28, 1), (3, 44, 1), (3, 52, 2), (4, 4, 1),
+  (4, 20, 2), (4, 12, 1), (4, 16, 1), (4, 32, 1), (4, 36, 1), (6, 20, 1),
+  (7, 8, 1), (7, 20, 2), (8, 32, 1),
+]
+
+private func aarch64MandatorySnapshot() -> [UInt64] {
   var words = [UInt64](repeating: 0, count: 12)
   words[0] = 8
   words[9] = 62_500_000
-  for (index, shift, value) in fields { words[index] |= UInt64(value) << shift }
+  for (index, shift, value) in aarch64MandatoryFields { words[index] |= UInt64(value) << shift }
+  return words
+}
+
+private func shortfallText(_ text: StaticString) -> String {
+  String(
+    decoding: UnsafeBufferPointer(start: text.utf8Start, count: text.utf8CodeUnitCount),
+    as: UTF8.self)
+}
+
+@Test func aarch64BootAdmissionRequiresEveryMandatoryFeature() {
+  let fields = aarch64MandatoryFields
+  let words = aarch64MandatorySnapshot()
 
   #expect(admission(words)?.mandatory == true)
   for (index, shift, _) in fields {
@@ -46,6 +59,46 @@ private func admission(_ raw: [UInt64]) -> AArch64ProcessorAdmission? {
   var malformedFrequency = words
   malformedFrequency[9] |= UInt64(1) << 32
   #expect(admission(malformedFrequency) == nil)
+}
+
+@Test func aarch64ShortfallEvidenceSeparatesMissingMandatoryRows() {
+  let words = aarch64MandatorySnapshot()
+  var damaged: [[UInt64]] = []
+
+  var el1 = words
+  el1[0] = 4
+  damaged.append(el1)
+  var noEL2 = words
+  noEL2[1] &= ~(15 << 8)
+  damaged.append(noEL2)
+  var noVHE = words
+  noVHE[7] &= ~(15 << 8)
+  damaged.append(noVHE)
+  var noGranule = words
+  noGranule[6] &= ~(15 << 20)
+  damaged.append(noGranule)
+  var noPAN2 = words
+  noPAN2[7] &= ~(15 << 20)
+  damaged.append(noPAN2)
+  var noGIC = words
+  noGIC[1] &= ~(15 << 24)
+  damaged.append(noGIC)
+  var noTimer = words
+  noTimer[9] = 0
+  damaged.append(noTimer)
+  var belowBase = words
+  belowBase[3] &= ~(15 << 16)
+  damaged.append(belowBase)
+
+  let diagnostics = damaged.map { snapshot -> String in
+    guard let admitted = admission(snapshot) else {
+      Issue.record("damaged feature evidence must remain decodable")
+      return ""
+    }
+    #expect(!admitted.mandatory)
+    return shortfallText(aarch64ProcessorShortfall(admitted))
+  }
+  #expect(Set(diagnostics).count == diagnostics.count)
 }
 
 @Test func aarch64BootAdmissionDecodesOptionalFeatureBits() {

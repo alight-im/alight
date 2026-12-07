@@ -251,7 +251,32 @@ public struct FixedSummaryBitset: ~Copyable {
     unsafe self.words = words
     unsafe self.summary = summary
     for i in words.indices { unsafe words[i] = 0 }
-    rebuildEmptySummary()
+    rebuildSummaryFromLeaves()
+  }
+
+  /// Pin both buffers while preserving leaf bits already seeded in `words`.
+  /// Formation rebuilds both selection trees and the population tree from
+  /// those authoritative leaves before the bitmap is published. This is the
+  /// boot-memory and deserialized-table form: seeding fixed allocation state
+  /// must not require zeroing it and then paying one logarithmic mutation for
+  /// every bit merely to construct the index that describes it.
+  ///
+  /// The same pinning, disjointness and exclusivity invariants as the zeroing
+  /// initializer apply. Bits already set in the leaves are therefore initial
+  /// ownership state of the composition, not mutations performed by kcore.
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // buffers are disjoint, pinned for the bitmap's lifetime and used by
+  // nothing else. This initializer reads leaf words only over their own
+  // indices and writes summary words only inside the validated summary extent.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    preservingWords words: UnsafeMutableBufferPointer<UInt64>,
+    summary: UnsafeMutableBufferPointer<UInt64>
+  ) {
+    guard summary.count >= Self.summaryWords(forLeafWords: words.count) else { return nil }
+    unsafe self.words = words
+    unsafe self.summary = summary
+    rebuildSummaryFromLeaves()
   }
 
   // Invariant: `bit` is checked against `capacity`; division by 64 therefore
@@ -398,19 +423,24 @@ public struct FixedSummaryBitset: ~Copyable {
     }
   }
 
-  /// Build both trees for an all-clear bitmap. The set-present tree is
-  /// empty; every leaf is present in the clear-present tree. Each level is
-  /// constructed once from the level below it, so initialization is linear in
-  /// the pinned storage rather than a mutation of every bit.
-  // Invariant: Every level width and offset is the same arithmetic that
-  // sized `summary`; child scans stop at the level's width before indexing.
+  /// Whether one leaf word contains the state tracked by one selection tree.
+  /// Every bit of a leaf is addressable because capacity is word-granular, so
+  /// a clear-present leaf is exactly a word that is not `UInt64.max`.
   @_semantics("tarwin.context.any")
-  private mutating func rebuildEmptySummary() {
-    for i in unsafe summary.indices { unsafe summary[i] = 0 }
+  private static func leafHasSelectionState(_ word: UInt64, trackingSet: Bool) -> Bool {
+    trackingSet ? word != 0 : word != UInt64.max
+  }
+
+  /// Rebuild one bit-packed selection tree from the authoritative leaf words.
+  /// Level zero records whether each leaf has the tracked state; every higher
+  /// bit records whether the corresponding child summary word is nonzero.
+  // Invariant: Every level width and offset is the same arithmetic that
+  // sized `summary`; child scans stop at the level's width before indexing,
+  // and leaf reads stay inside the pinned leaf buffer.
+  @_semantics("tarwin.context.any")
+  private mutating func rebuildSelectionTree(treeBase: Int, trackingSet: Bool) {
     let leafWords = unsafe words.count
-    guard leafWords != 0 else { return }
     let levels = Self.levelCount(leafWords: leafWords)
-    let base = Self.treeWords(forLeafWords: leafWords)
     var level = 0
     while level < levels {
       let width = Self.levelWidth(leafWords: leafWords, level: level)
@@ -423,7 +453,10 @@ public struct FixedSummaryBitset: ~Copyable {
           let end = min(firstChild + 64, leafWords)
           var child = firstChild
           while child < end {
-            bits |= UInt64(1) << UInt64(child & 63)
+            let leafWord = unsafe words[child]
+            if Self.leafHasSelectionState(leafWord, trackingSet: trackingSet) {
+              bits |= UInt64(1) << UInt64(child & 63)
+            }
             child += 1
           }
         } else {
@@ -432,17 +465,164 @@ public struct FixedSummaryBitset: ~Copyable {
           let end = min(firstChild + 64, childWidth)
           var child = firstChild
           while child < end {
-            if unsafe summary[base + childOffset + child] != 0 {
+            if unsafe summary[treeBase + childOffset + child] != 0 {
               bits |= UInt64(1) << UInt64(child & 63)
             }
             child += 1
           }
         }
-        unsafe summary[base + offset + wordIndex] = bits
+        unsafe summary[treeBase + offset + wordIndex] = bits
         wordIndex += 1
       }
       level += 1
     }
+  }
+
+  /// Rebuild the machine-word population tree from the authoritative leaves.
+  /// Level zero is one exact population counter per leaf word; every higher
+  /// counter sums up to 64 counters of the level below it.
+  // Invariant: Every population width and offset is the same arithmetic that
+  // reserved the population tree inside `summary`; child scans stop at the
+  // level's width and leaf reads stay inside the pinned leaf buffer.
+  @_semantics("tarwin.context.any")
+  private mutating func rebuildPopulationTree() {
+    let leafWords = unsafe words.count
+    let levels = Self.populationLevelCount(leafWords: leafWords)
+    let populationBase = Self.treeWords(forLeafWords: leafWords) * 2
+    var level = 0
+    while level < levels {
+      let width = Self.populationLevelWidth(leafWords: leafWords, level: level)
+      let offset = Self.populationLevelOffset(leafWords: leafWords, level: level)
+      var node = 0
+      while node < width {
+        var count = 0
+        if level == 0 {
+          count = unsafe words[node].nonzeroBitCount
+        } else {
+          let childWidth = Self.populationLevelWidth(leafWords: leafWords, level: level - 1)
+          let childOffset = Self.populationLevelOffset(leafWords: leafWords, level: level - 1)
+          let firstChild = node * 64
+          let end = min(firstChild + 64, childWidth)
+          var child = firstChild
+          while child < end {
+            count += Int(unsafe summary[populationBase + childOffset + child])
+            child += 1
+          }
+        }
+        unsafe summary[populationBase + offset + node] = UInt64(count)
+        node += 1
+      }
+      level += 1
+    }
+  }
+
+  /// Rebuild every summary tree from the current authoritative leaf words.
+  ///
+  /// The normal mutation paths maintain the trees incrementally in tree
+  /// height. This operation is deliberately linear in the pinned leaf width
+  /// and is for initialization, controlled deserialization or debug recovery
+  /// of an already serialized bitmap, not for hot allocation paths. Because
+  /// the bitmap is single-owner synchronization-wise, no concurrent mutation
+  /// may be in flight; external serialization is the same ownership invariant
+  /// every mutation already relies on.
+  // Invariant: Both buffers were range-validated at formation. All reads and
+  // writes below use indices produced by the same layout arithmetic that
+  // sized them, and spare summary words are first returned to zero.
+  @_semantics("tarwin.context.any")
+  public mutating func rebuildSummaryFromLeaves() {
+    for i in unsafe summary.indices { unsafe summary[i] = 0 }
+    let leafWords = unsafe words.count
+    guard leafWords != 0 else { return }
+    let selectionTreeWords = Self.treeWords(forLeafWords: leafWords)
+    rebuildSelectionTree(treeBase: 0, trackingSet: true)
+    rebuildSelectionTree(treeBase: selectionTreeWords, trackingSet: false)
+    rebuildPopulationTree()
+  }
+
+  /// Validate both selection trees and the population tree against the
+  /// authoritative leaf words. This quiescent diagnostic scans the leaf and
+  /// summary storage, so it belongs in invariant tests, debug checkpoints and
+  /// controlled initialization rather than a hot path. True means every tree
+  /// lane is exactly the state the leaves contain; spare summary capacity is
+  /// outside the logical format and is not part of the comparison.
+  // Invariant: Every index is produced by the fixed layout arithmetic whose
+  // total size formation checked against `summary`; leaf indices are bounded
+  // by `words.count`. The validator only reads both pinned buffers.
+  @_semantics("tarwin.context.any")
+  public func validate() -> Bool {
+    let leafWords = unsafe words.count
+    let selectionTreeWords = Self.treeWords(forLeafWords: leafWords)
+    let selectionLevels = Self.levelCount(leafWords: leafWords)
+    for tree in 0..<2 {
+      let trackingSet = tree == 0
+      let treeBase = trackingSet ? 0 : selectionTreeWords
+      var level = 0
+      while level < selectionLevels {
+        let width = Self.levelWidth(leafWords: leafWords, level: level)
+        let offset = Self.levelOffset(leafWords: leafWords, level: level)
+        var wordIndex = 0
+        while wordIndex < width {
+          var expected: UInt64 = 0
+          let firstChild = wordIndex * 64
+          if level == 0 {
+            let end = min(firstChild + 64, leafWords)
+            var child = firstChild
+            while child < end {
+              let leafWord = unsafe words[child]
+              if Self.leafHasSelectionState(leafWord, trackingSet: trackingSet) {
+                expected |= UInt64(1) << UInt64(child & 63)
+              }
+              child += 1
+            }
+          } else {
+            let childWidth = Self.levelWidth(leafWords: leafWords, level: level - 1)
+            let childOffset = Self.levelOffset(leafWords: leafWords, level: level - 1)
+            let end = min(firstChild + 64, childWidth)
+            var child = firstChild
+            while child < end {
+              if unsafe summary[treeBase + childOffset + child] != 0 {
+                expected |= UInt64(1) << UInt64(child & 63)
+              }
+              child += 1
+            }
+          }
+          guard unsafe summary[treeBase + offset + wordIndex] == expected else { return false }
+          wordIndex += 1
+        }
+        level += 1
+      }
+    }
+
+    let populationLevels = Self.populationLevelCount(leafWords: leafWords)
+    let populationBase = selectionTreeWords * 2
+    var level = 0
+    while level < populationLevels {
+      let width = Self.populationLevelWidth(leafWords: leafWords, level: level)
+      let offset = Self.populationLevelOffset(leafWords: leafWords, level: level)
+      var node = 0
+      while node < width {
+        var expected = 0
+        if level == 0 {
+          expected = unsafe words[node].nonzeroBitCount
+        } else {
+          let childWidth = Self.populationLevelWidth(leafWords: leafWords, level: level - 1)
+          let childOffset = Self.populationLevelOffset(leafWords: leafWords, level: level - 1)
+          let firstChild = node * 64
+          let end = min(firstChild + 64, childWidth)
+          var child = firstChild
+          while child < end {
+            expected += Int(unsafe summary[populationBase + childOffset + child])
+            child += 1
+          }
+        }
+        guard unsafe summary[populationBase + offset + node] == UInt64(expected) else {
+          return false
+        }
+        node += 1
+      }
+      level += 1
+    }
+    return true
   }
 
   /// Add `delta` to the leaf counter and every ancestor counter. The same
@@ -526,7 +706,7 @@ public struct FixedSummaryBitset: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func clearAll() {
     for i in unsafe words.indices { unsafe words[i] = 0 }
-    rebuildEmptySummary()
+    rebuildSummaryFromLeaves()
   }
 
   /// Select the first leaf word with the state the tree at `treeBase`

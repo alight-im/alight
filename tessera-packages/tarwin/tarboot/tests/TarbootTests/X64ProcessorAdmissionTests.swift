@@ -5,6 +5,12 @@ private func admission(_ raw: [UInt64]) -> X64ProcessorAdmission? {
   raw.withUnsafeBufferPointer { admitX64ProcessorEvidence($0) }
 }
 
+private func x64ShortfallText(_ text: StaticString) -> String {
+  String(
+    decoding: UnsafeBufferPointer(start: text.utf8Start, count: text.utf8CodeUnitCount),
+    as: UTF8.self)
+}
+
 private func capableX64(vmx: Bool = true) -> [UInt64] {
   var words = [UInt64](repeating: 0, count: 44)
   words[0] = 0xd
@@ -87,6 +93,40 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   missingX2APIC = words
   missingX2APIC[11] &= ~(1 << 4)
   #expect(admission(missingX2APIC)?.mandatory == false)
+}
+
+@Test func x64ShortfallEvidenceSeparatesMissingMandatoryRows() {
+  let words = capableX64()
+  var damaged: [[UInt64]] = []
+  func without(_ index: Int, _ bit: Int) {
+    var lacking = words
+    lacking[index] &= ~(UInt64(1) << bit)
+    damaged.append(lacking)
+  }
+  without(14, 7)  // shadow stacks
+  without(15, 20)  // indirect branch tracking
+  without(14, 10)  // vector carryless multiply
+  without(14, 9)  // VAES in the x64.v3 closure
+  without(13, 7)  // SMEP
+  without(11, 9)  // local APIC
+  without(11, 4)  // timestamp counter
+  without(11, 5)  // model-specific registers
+  without(10, 21)  // x2APIC
+  without(23, 8)  // invariant TSC
+  without(10, 24)  // TSC-deadline timer
+  var noVirtualizationControls = words
+  noVirtualizationControls[40] = 0
+  damaged.append(noVirtualizationControls)
+
+  let diagnostics = damaged.map { snapshot -> String in
+    guard let admitted = admission(snapshot) else {
+      Issue.record("damaged feature evidence must remain decodable")
+      return ""
+    }
+    #expect(!admitted.mandatory)
+    return x64ShortfallText(x64ProcessorShortfall(admitted))
+  }
+  #expect(Set(diagnostics).count == diagnostics.count)
 }
 
 @Test func x64BootAdmissionRequiresVMXControlsOrSVMNPTAndAVIC() {

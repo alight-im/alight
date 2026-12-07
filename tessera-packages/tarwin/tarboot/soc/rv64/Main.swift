@@ -83,7 +83,8 @@ func admitMachineProcessors(
     refuseMachine(console, "tarboot was not entered in HS-mode")
   }
   guard let sbiVersion = sbi(sbiBase, 0),
-    let processors = arenaState.pointee.array(FirmwareProcessor.self, 256),
+    let processors = arenaState.pointee.array(
+      FirmwareProcessor.self, FirmwareProcessor.maximumCount),
     let processorCount = treeProcessors(tree, family: .rv64, into: processors),
     processorCount > 0,
     let snapshot = arenaState.pointee.array(UInt64.self, rv64DiscoverySnapshotWords),
@@ -91,10 +92,17 @@ func admitMachineProcessors(
   else { refuseMachine(console, "no SBI hart inventory") }
   let processorInventory = UnsafeBufferPointer(rebasing: processors[..<processorCount])
   let bootHardwareID = bootHartID()
+  switch admitBootProcessorInventory(processorInventory, bootHardwareID: bootHardwareID) {
+  case .admitted(_):
+    break
+  case .emptyInventory, .inventoryExceedsSupportedBound:
+    refuseMachine(console, "no SBI hart inventory")
+  case .bootProcessorAbsent, .duplicateBootProcessor:
+    refuseMachine(console, "the boot hart is not in the processor inventory")
+  }
   var intersection = CpuIntersection(count: 0, common: 0, refused: false)
-  var withoutIntegrity = false
   // `words` holds the record the hart being admitted wrote about itself.
-  func admit(_ hart: UInt64, vlenb: UInt64) -> Bool {
+  func admit(_ hart: UInt64, vlenb: UInt64) -> StaticString? {
     guard
       treeRV64ProcessorEvidence(
         tree, hardwareID: hart, sbiVersion: sbiVersion, vlenb: vlenb, into: snapshot),
@@ -102,34 +110,23 @@ func admitMachineProcessors(
       let admitted = admitRV64ProcessorEvidence(
         UnsafeBufferPointer(snapshot),
         interrupts: treeRV64InterruptEvidence(tree, hardwareID: hart), integrity: integrity)
-    else { return false }
-    if admitted.shadowStack && admitted.landingPad
-      && !(admitted.supervisorShadowStack && admitted.supervisorLandingPad)
-    {
-      withoutIntegrity = true
-    }
-    return addProcessor(
-      &intersection, mandatory: admitted.mandatory, optional: admitted.optionalFeatures)
+    else { return "firmware does not describe a hart" }
+    guard admitted.mandatory,
+      addProcessor(&intersection, mandatory: true, optional: admitted.optionalFeatures)
+    else { return rv64ProcessorShortfall(admitted) }
+    return nil
   }
   let bootVlenb = readVectorLengthBytes()
   readSupervisorIntegrity(words + 2)
-  guard admit(bootHardwareID, vlenb: bootVlenb) else {
-    refuseMachine(
-      console,
-      withoutIntegrity
-        ? "firmware gives supervisor mode no landing pads or shadow stacks"
-        : "the boot hart lacks a mandatory feature")
+  if let refusal = admit(bootHardwareID, vlenb: bootVlenb) {
+    refuseMachine(console, refusal)
   }
   for processor in processorInventory where processor.hardwareID != bootHardwareID {
     // Threads move between harts: one vector register length for all.
-    guard let vlenb = probeSecondary(processor.hardwareID, words: words), vlenb == bootVlenb,
-      admit(processor.hardwareID, vlenb: vlenb)
-    else {
-      refuseMachine(
-        console,
-        withoutIntegrity
-          ? "firmware gives a secondary hart no landing pads or shadow stacks in supervisor mode"
-          : "a secondary hart lacks a mandatory feature")
+    guard let vlenb = probeSecondary(processor.hardwareID, words: words), vlenb == bootVlenb
+    else { refuseMachine(console, "a hart did not report the boot hart's vector length") }
+    if let refusal = admit(processor.hardwareID, vlenb: vlenb) {
+      refuseMachine(console, refusal)
     }
   }
   return MachineProcessors(

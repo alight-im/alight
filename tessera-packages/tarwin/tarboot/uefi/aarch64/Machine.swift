@@ -69,13 +69,14 @@ func visitProcessors(
   readProcessorEvidence(words)
   let bootHardwareID = words[11] & 0xff_00ff_ffff
   if let refusal = visit(evidence) { return (bootHardwareID, refusal) }
-  var foundBoot = false
-  for processor in inventory where processor.hardwareID == bootHardwareID {
-    foundBoot = true
+  switch admitBootProcessorInventory(inventory, bootHardwareID: bootHardwareID) {
+  case .admitted(_):
     break
+  case .emptyInventory, .inventoryExceedsSupportedBound:
+    return (bootHardwareID, "no processor inventory")
+  case .bootProcessorAbsent, .duplicateBootProcessor:
+    return (bootHardwareID, "the boot CPU is not in the processor inventory")
   }
-  guard foundBoot
-  else { return (bootHardwareID, "the boot CPU is not in the processor inventory") }
   for processor in inventory where processor.hardwareID != bootHardwareID {
     guard let secondary = probeSecondary(processor.hardwareID, words: words)
     else { return (bootHardwareID, "a CPU did not report its features") }
@@ -104,20 +105,13 @@ func surveyProcessors(
   guard validTarwinPSCIVersion(packedPSCIVersion)
   else { return .refused("PSCI is below 1.1") }
   var intersection = CpuIntersection(count: 0, common: 0, refused: false)
-  var bootEvidence = true
   let survey = visitProcessors(inventory: inventory, words: words) { evidence in
     guard let processor = admitAArch64ProcessorEvidence(evidence)
     else { return "a CPU did not report its features" }
     observe(evidence, processor)
-    let wasBoot = bootEvidence
-    bootEvidence = false
-    guard addProcessor(
-      &intersection, mandatory: processor.mandatory, optional: processor.optionalFeatures)
-    else {
-      let reason: StaticString =
-        wasBoot ? "the boot CPU lacks a mandatory feature" : "a CPU lacks a mandatory feature"
-      return reason
-    }
+    guard processor.mandatory,
+      addProcessor(&intersection, mandatory: true, optional: processor.optionalFeatures)
+    else { return aarch64ProcessorShortfall(processor) }
     return nil
   }
   if let refusal = survey.refusal { return .refused(refusal) }

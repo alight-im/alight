@@ -69,28 +69,6 @@ func probeSecondary(_ hart: UInt64, words: UnsafeMutablePointer<UInt64>) -> UInt
   return words[0]
 }
 
-/// The first section 5.1 requirement one hart misses, for the line printed
-/// after TARWIN-B0004. Admission itself is `admitRV64ProcessorEvidence`.
-func hartShortfall(_ hart: RV64ProcessorAdmission) -> StaticString {
-  if !hart.profileBaseline { return "a hart is below RVA23U64" }
-  if !hart.supervisorProfile { return "a hart is below RVA23S64" }
-  if !hart.hypervisor { return "a hart lacks the H extension" }
-  if !hart.sstc { return "a hart lacks Sstc" }
-  if !hart.svpbmt { return "a hart lacks Svpbmt" }
-  if !hart.svinval { return "a hart lacks Svinval" }
-  if !hart.svnapot { return "a hart lacks Svnapot" }
-  if !hart.sv48 { return "a hart lacks Sv48" }
-  if !hart.shadowStack { return "a hart lacks Zicfiss" }
-  if !hart.landingPad { return "a hart lacks Zicfilp" }
-  if !hart.supervisorShadowStack { return "firmware gives supervisor mode no shadow stacks" }
-  if !hart.supervisorLandingPad { return "firmware gives supervisor mode no landing pads" }
-  if !hart.supervisorAIA { return "a hart lacks Ssaia" }
-  if !hart.interruptFile { return "a hart has no IMSIC interrupt file" }
-  if !hart.wiredDomain { return "no APLIC delivers to the IMSIC" }
-  if !hart.sbi2 { return "firmware is below SBI 2.0" }
-  return "a hart has no usable vector register length"
-}
-
 /// The integrity record in a hart's probe words, reduced.
 func probedIntegrity(_ words: UnsafeMutablePointer<UInt64>) -> RV64SupervisorIntegrityEvidence? {
   rv64SupervisorIntegrityEvidence(
@@ -175,7 +153,7 @@ func surveyHarts(
     }
     guard admitted.mandatory,
       addProcessor(&intersection, mandatory: true, optional: admitted.optionalFeatures)
-    else { return hartShortfall(admitted) }
+    else { return rv64ProcessorShortfall(admitted) }
     return nil
   }
   if let refusal = survey.refusal { return .refused(refusal) }

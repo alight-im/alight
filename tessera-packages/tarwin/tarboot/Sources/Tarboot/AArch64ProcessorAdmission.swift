@@ -27,9 +27,42 @@ public struct AArch64ProcessorAdmission: Equatable, Sendable {
   /// them.
   public let optionalFeatures: UInt64
 
-  public init(mandatory: Bool, optionalFeatures: UInt64) {
+  // Individual mandatory evidence, retained so both loader forms can report
+  // the same first shortfall without redecoding the architectural snapshot.
+  /// The complete fixed `aarch64.base` instruction and system-feature
+  /// closure decoded from the ID registers.
+  public let architectureClosure: Bool
+  /// CurrentEL is EL2 in the evidence captured on this CPU.
+  public let runningAtEL2: Bool
+  /// The CPU implements EL2 at all.
+  public let el2Implemented: Bool
+  /// The CPU implements FEAT_VHE.
+  public let virtualHostExtensions: Bool
+  /// The CPU implements FEAT_PAN2.
+  public let pan2: Bool
+  /// The CPU implements the 16 KiB translation granule.
+  public let translationGranule16: Bool
+  /// The CPU implements the GICv3 system-register interface.
+  public let gicv3SystemRegisters: Bool
+  /// The generic timer reports a nonzero architectural frequency.
+  public let genericTimer: Bool
+
+  public init(
+    mandatory: Bool, optionalFeatures: UInt64, architectureClosure: Bool,
+    runningAtEL2: Bool, el2Implemented: Bool, virtualHostExtensions: Bool,
+    pan2: Bool, translationGranule16: Bool, gicv3SystemRegisters: Bool,
+    genericTimer: Bool
+  ) {
     self.mandatory = mandatory
     self.optionalFeatures = optionalFeatures
+    self.architectureClosure = architectureClosure
+    self.runningAtEL2 = runningAtEL2
+    self.el2Implemented = el2Implemented
+    self.virtualHostExtensions = virtualHostExtensions
+    self.pan2 = pan2
+    self.translationGranule16 = translationGranule16
+    self.gicv3SystemRegisters = gicv3SystemRegisters
+    self.genericTimer = genericTimer
   }
 }
 
@@ -121,5 +154,33 @@ public func admitAArch64ProcessorEvidence(
     mandatory:
       baseline && el2 && el2Implemented && vhe && translationGranule16 && pan2 && gicv3
       && genericTimer,
-    optionalFeatures: optional)
+    optionalFeatures: optional,
+    architectureClosure: baseline,
+    runningAtEL2: el2,
+    el2Implemented: el2Implemented,
+    virtualHostExtensions: vhe,
+    pan2: pan2,
+    translationGranule16: translationGranule16,
+    gicv3SystemRegisters: gicv3,
+    genericTimer: genericTimer)
+}
+
+/// The first section 5.1 requirement one admitted-evidence CPU misses, in
+/// stable diagnostic order.
+///
+/// This is operator evidence for the TARWIN-B0004 line, not an admission
+/// rule: `admitAArch64ProcessorEvidence` remains the only decoder. Keeping
+/// the mapping beside that decoder lets the UEFI application and raw payload
+/// report the same shortfall instead of collapsing unlike failures into one
+/// generic feature message. A CPU for which the decoder returned nil has
+/// malformed evidence, not a feature shortfall this function can name.
+public func aarch64ProcessorShortfall(_ processor: AArch64ProcessorAdmission) -> StaticString {
+  if !processor.runningAtEL2 { return "tarboot was not entered at EL2" }
+  if !processor.el2Implemented { return "a CPU does not implement EL2" }
+  if !processor.virtualHostExtensions { return "a CPU lacks VHE" }
+  if !processor.translationGranule16 { return "a CPU lacks the 16 KiB translation granule" }
+  if !processor.pan2 { return "a CPU lacks PAN2" }
+  if !processor.gicv3SystemRegisters { return "a CPU lacks the GICv3 system-register interface" }
+  if !processor.genericTimer { return "a CPU has no usable generic timer frequency" }
+  return "a CPU is below aarch64.base"
 }
