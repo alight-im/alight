@@ -17,6 +17,12 @@ public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
 /// VIRTIO_NET_F_CTRL_VQ: the device has a control virtqueue. Multi-queue
 /// depends on it; by itself it changes nothing the device does.
 public let virtioNetCtrlVqFeature: UInt64 = 1 << 17
+/// VIRTIO_NET_F_CTRL_RX: the control queue carries promiscuous/all-multicast
+/// mode commands and the MAC filtering tables. CTRL_VLAN and CTRL_RX_EXTRA
+/// are never negotiated: the family contract has no VLAN filtering — a
+/// negotiated device's empty VLAN table would drop every tagged frame — and
+/// no filter state needs the extra suppression modes.
+public let virtioNetCtrlRxFeature: UInt64 = 1 << 18
 /// VIRTIO_NET_F_MQ: the device can use more than one transmit/receive queue
 /// pair once the control queue selects them. Multiqueue is disabled by
 /// default, so negotiating it alone keeps the device on its first pair.
@@ -58,7 +64,7 @@ public struct NetConfiguration: Equatable {
     | virtioNetGuestUso6Feature | virtioNetGuestUso4Feature
     | virtioNetHostEcnFeature | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
     | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | virtioNetMqFeature
-    | virtioNetRssFeature | virtioNetCtrlVqFeature | (1 << 16) | (1 << 5) | (1 << 3)
+    | virtioNetRssFeature | virtioNetCtrlVqFeature | virtioNetCtrlRxFeature | (1 << 16) | (1 << 5) | (1 << 3)
     | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
   // STATUS, MAC, MTU, CTRL_VQ, MQ, RSS, checksums, TCP and UDP segmentation
   // in both directions, exact header lengths
@@ -71,16 +77,21 @@ public struct NetConfiguration: Equatable {
   public let queuePairs: UInt32
   /// RSS capability evidence when VIRTIO_NET_F_RSS was negotiated.
   public let rss: NetRssCapabilities?
+  /// Whether VIRTIO_NET_F_CTRL_RX was negotiated: the control queue may
+  /// carry receive-filtering commands. Without it the driver MUST NOT issue
+  /// them, and exact family filtering is software-only.
+  public let receiveFiltering: Bool
 
   public init(
     mac: [UInt8], linkUp: Bool?, mtu: UInt16?, queuePairs: UInt32 = 1,
-    rss: NetRssCapabilities? = nil
+    rss: NetRssCapabilities? = nil, receiveFiltering: Bool = false
   ) {
     self.mac = mac
     self.linkUp = linkUp
     self.mtu = mtu
     self.queuePairs = queuePairs
     self.rss = rss
+    self.receiveFiltering = receiveFiltering
   }
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
@@ -103,10 +114,11 @@ public struct NetConfiguration: Equatable {
     if offered & (virtioNetGuestTso4Feature | virtioNetGuestTso6Feature) == 0 {
       bits &= ~virtioNetGuestEcnFeature
     }
-    // Multi-queue depends on the control virtqueue: a device offering MQ
-    // without CTRL_VQ is offering nothing the driver may take.
+    // Multi-queue, RSS and receive filtering all depend on the control
+    // virtqueue: a device offering them without CTRL_VQ is offering nothing
+    // the driver may take.
     if offered & virtioNetCtrlVqFeature == 0 {
-      bits &= ~(virtioNetMqFeature | virtioNetRssFeature)
+      bits &= ~(virtioNetMqFeature | virtioNetRssFeature | virtioNetCtrlRxFeature)
     }
     return bits
   }
@@ -149,7 +161,9 @@ public struct NetConfiguration: Equatable {
         pairs >= 1, pairs <= 0x8000,
         rss.map({ $0.keyBytes >= 40 && $0.indirectionEntries >= 128 }) != false
       else { return nil }
-      return Self(mac: mac, linkUp: link, mtu: mtu, queuePairs: pairs, rss: rss)
+      return Self(
+        mac: mac, linkUp: link, mtu: mtu, queuePairs: pairs, rss: rss,
+        receiveFiltering: features & virtioNetCtrlRxFeature != 0)
     }
     return nil
   }

@@ -213,6 +213,15 @@ public struct X64AmdViControl: Equatable, Sendable {
     setting(Self.eventLogEnable, to: enabled)
   }
 
+  /// Enable or suppress event-log interrupt publication without touching any
+  /// other control bit. During overflow recovery this transition is separate
+  /// from restarting the log so the interrupt edge cannot precede ownership
+  /// of the control image that enables production again.
+  @_semantics("tarwin.context.any")
+  public func withEventInterruptEnabled(_ enabled: Bool) -> Self {
+    setting(Self.eventInterruptEnable, to: enabled)
+  }
+
   /// Stop or restart the page-request log without touching any other control
   /// bit. Overflow restart requires composition to drain every present record
   /// and clear the status overflow evidence first; this method is only the
@@ -220,6 +229,15 @@ public struct X64AmdViControl: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public func withPageRequestLogEnabled(_ enabled: Bool) -> Self {
     setting(Self.pageRequestLogEnable, to: enabled)
+  }
+
+  /// Enable or suppress page-request interrupt publication without touching
+  /// any other control bit. The interrupt is restored before the log control
+  /// during overflow recovery, never after new records may already have been
+  /// produced.
+  @_semantics("tarwin.context.any")
+  public func withPageRequestInterruptEnabled(_ enabled: Bool) -> Self {
+    setting(Self.pageRequestInterruptEnable, to: enabled)
   }
 }
 

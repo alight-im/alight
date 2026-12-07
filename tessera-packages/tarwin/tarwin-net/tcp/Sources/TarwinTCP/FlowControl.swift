@@ -106,7 +106,9 @@ public struct TcpSendBuffer {
 /// presence bit per byte in owner-supplied words. Duplicate retransmissions
 /// are compared byte for byte; inconsistent overlap is explicit evidence
 /// rather than being silently preferred either way. The scalar occupancy
-/// count drives the advertised window, so consumption never scans history.
+/// count drives consumption, while the advertised right edge is a separate
+/// sequence edge so RFC 1122 receiver silly-window avoidance can withhold
+/// small right-edge growth after partial application reads.
 public struct TcpReassemblyWindow {
   private let bytes: UnsafeMutableRawBufferPointer
   private let bits: UnsafeMutableBufferPointer<UInt64>
@@ -114,31 +116,63 @@ public struct TcpReassemblyWindow {
   /// RCV.NXT: the cumulative contiguous receive edge. This advances when
   /// bytes arrive, never when the application reads.
   public private(set) var receiveNext: TcpSequenceNumber
+  /// The first sequence number the peer may not send. It normally advances
+  /// only after a read frees at least the RFC 1122 SWS increment; arrival
+  /// never advances it, so a compliant peer cannot consume memory the
+  /// receiver has deliberately withheld.
+  public private(set) var receiveRightEdge: TcpSequenceNumber
   /// The next byte the application has not consumed. Bytes between this
   /// and receiveNext are acknowledged but still occupy receive memory.
   public private(set) var readNext: TcpSequenceNumber
   public private(set) var occupancy = 0
+  /// Byte increment at which the receive right edge may advance. Connection
+  /// composition sets this to the connection's maximum segment size; the
+  /// effective RFC 1122 threshold is the smaller of it and half the window.
+  public var sillyWindowAvoidanceUnit: Int
 
   public init?(
     bytes: UnsafeMutableRawBufferPointer,
     bits: UnsafeMutableBufferPointer<UInt64>,
-    receiveNext: TcpSequenceNumber
+    receiveNext: TcpSequenceNumber,
+    sillyWindowAvoidanceUnit: Int = 536
   ) {
     guard bytes.count > 0, bytes.count <= (1 << 30), bytes.count & (bytes.count - 1) == 0,
-      bits.count >= (bytes.count + 63) / 64
+      bits.count >= (bytes.count + 63) / 64, sillyWindowAvoidanceUnit > 0
     else { return nil }
     self.bytes = bytes
     self.bits = bits
     self.mask = UInt32(bytes.count - 1)
     self.receiveNext = receiveNext
+    self.receiveRightEdge = receiveNext + bytes.count
     self.readNext = receiveNext
+    self.sillyWindowAvoidanceUnit = sillyWindowAvoidanceUnit
     for i in 0..<bits.count { bits[i] = 0 }
   }
 
   public var capacity: Int { bytes.count }
   /// RFC 9293 RCV.WND: bytes the peer may still put beyond RCV.NXT. FIN and
-  /// SYN sequence units are connection state, not byte occupancy.
-  public var advertisedWindow: Int { capacity - occupancy }
+  /// SYN sequence units are connection state, not byte occupancy. This is
+  /// the distance to the advertised right edge, not merely free memory:
+  /// small application reads remain withheld until their accumulated growth
+  /// reaches the RFC 1122 MSS-or-half-buffer increment.
+  public var advertisedWindow: Int {
+    guard receiveNext.isAtOrBefore(receiveRightEdge) else { return 0 }
+    return receiveNext.bytesForward(to: receiveRightEdge)
+  }
+
+  /// Free byte memory, including memory currently withheld from the peer
+  /// by receiver silly-window avoidance.
+  public var freeBytes: Int { capacity - occupancy }
+
+  /// Advance the advertised right edge when memory freed by application
+  /// reads crosses the RFC 1122 increment. The edge never moves backward:
+  /// occupancy already inside the window remains valid sequence space.
+  private mutating func reopenWindowAfterRead() {
+    let increase = freeBytes - advertisedWindow
+    let threshold = max(1, min(sillyWindowAvoidanceUnit, max(1, capacity / 2)))
+    guard increase >= threshold else { return }
+    receiveRightEdge = receiveNext + freeBytes
+  }
 
   private func position(_ sequence: TcpSequenceNumber) -> Int {
     Int(sequence.rawValue & mask)
@@ -176,6 +210,12 @@ public struct TcpReassemblyWindow {
       return result
     }
 
+    // The advertised edge alone is the admission limit. Within that edge the
+    // power-of-two ring has exactly one slot for every admissible sequence
+    // number, and the presence bit forbids overwriting an occupied slot.
+    // Free memory therefore must not further shorten the range: doing so
+    // would make a large retransmission stop at leading duplicate bytes and
+    // never reach a later hole.
     let amount = min(payload.count - inputAt, max(0, advertisedWindow - offset))
     result.clippedBytes += payload.count - inputAt - amount
     guard amount > 0 else { return result }
@@ -238,6 +278,7 @@ public struct TcpReassemblyWindow {
     }
     readNext = readNext + amount
     occupancy -= amount
+    reopenWindowAfterRead()
     return amount
   }
 

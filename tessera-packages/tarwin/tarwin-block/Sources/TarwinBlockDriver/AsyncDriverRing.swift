@@ -83,11 +83,19 @@ public struct BlockDriverAsyncCompletionDrain: Equatable {
 /// scan through prior operation history.
 ///
 /// Malformed, stale and wrong-queue request records are consumed once and
-/// counted but never reach media or receive a fabricated completion. Endpoint
-/// cursor corruption is terminal for the pair. `finish` may be called from
-/// the device owner's serialized completion path, including an interrupt
-/// bottom half, but the same serialization as `drain` is required; neither
-/// method sleeps, allocates or reenters the media backend.
+/// counted but never reach media or receive a fabricated completion, including
+/// when every slot is occupied: a hostile malformed record must not become
+/// permanent ring backpressure merely because valid media admission is full.
+/// Ring consumption is destructive, so when the head record is valid and no
+/// slot is free the pair retains that one private validated copy in fixed
+/// state. The copy is never media evidence and never receives a completion;
+/// it is either admitted to a later-freed slot in ring order or dropped with
+/// the old epoch, in which case the kernel scheduler still owns the operation
+/// and replays it into the replacement epoch. Endpoint cursor corruption is
+/// terminal for the pair. `finish` may be called from the device owner's
+/// serialized completion path, including an interrupt bottom half, but the
+/// same serialization as `drain` is required; neither method sleeps,
+/// allocates or reenters the media backend.
 public struct BlockDriverAsyncRingPair: ~Copyable {
   public let queue: UInt32
   public let epoch: UInt64
@@ -101,6 +109,12 @@ public struct BlockDriverAsyncRingPair: ~Copyable {
   private var freeHead: Int32 = -1
   private var completeHead: Int32 = -1
   private var completeTail: Int32 = -1
+  /// One valid ring-head request consumed while every slot was occupied.
+  /// This is not a second operation slab and not backend occupancy: it is
+  /// the fixed handoff state needed because consuming a ring record cannot
+  /// be undone. It is admitted before any later ring record once a slot
+  /// exists, preserving consumption order without scanning or reallocating.
+  private var heldRequest: BlockRequest?
   public private(set) var inFlightCount: UInt32 = 0
   public private(set) var retainedCompletionCount: UInt32 = 0
   private var terminalFault: (BlockDriverRingHalf, BlockDriverRingFault)?
@@ -142,8 +156,16 @@ public struct BlockDriverAsyncRingPair: ~Copyable {
 
   /// Number of slots either in hardware flight or retaining unpublished
   /// completion evidence. This is admission evidence for the device owner;
-  /// it never requires a scan of the slot slab.
+  /// it never requires a scan of the slot slab. A held ring-head request is
+  /// deliberately not included: it occupies no hardware submission slot.
   public var occupiedCount: UInt32 { inFlightCount + retainedCompletionCount }
+
+  /// Whether one valid request has been consumed from the ring but not yet
+  /// admitted to media because every slot was occupied. This is exact
+  /// fixed-state evidence for the composition; it does not gate recovery,
+  /// because the operation was never backend work and the scheduler replays
+  /// it if the epoch is replaced before admission.
+  public var hasUnadmittedRequest: Bool { heldRequest != nil }
 
   /// Set polling mode on both endpoint halves. Polling does not alter
   /// completion ownership or exact-once ordering.
@@ -257,9 +279,12 @@ public struct BlockDriverAsyncRingPair: ~Copyable {
   /// Completion publication is attempted before new request consumption and
   /// again with any remaining completion budget after newly started immediate
   /// completions. At most `requestBudget` kernel request records are consumed
-  /// and at most `completionBudget` completion records are published. Request
-  /// consumption stops before a pop when no slot is free, leaving the ring
-  /// record as backpressure rather than dropping or double-acknowledging it.
+  /// and at most `completionBudget` completion records are published. A
+  /// malformed record is consumed even when no slot is free because it needs
+  /// no submission resource. A valid record consumed behind full slots is
+  /// held as the one fixed ring-head copy and admitted before any later ring
+  /// record once a slot is freed; a zero request budget does not admit it,
+  /// which is what lets recovery stop new media work after consumption.
   ///
   /// `start` receives a private validated request copy and the unique token
   /// of its slot. It must not reenter this pair. `.accepted` requires exactly
@@ -307,10 +332,35 @@ public struct BlockDriverAsyncRingPair: ~Copyable {
 
     publish(completionBudget)
 
+    func admit(_ request: BlockRequest) {
+      let index = Int(freeHead)
+      freeHead = slots[index].nextFree
+      slots[index].nextFree = -1
+      slots[index].id = request.id
+      slots[index].state = .starting
+      served += 1
+      switch start(request, UInt32(index)) {
+      case .accepted:
+        slots[index].state = .inFlight
+        inFlightCount += 1
+      case .completed(let status):
+        linkCompletion(at: index, status: status)
+      }
+    }
+
     service: while endpointStop == nil, consumed < requestBudget {
-      guard freeHead >= 0 else {
-        slotCapacity = true
-        break service
+      // A valid record already consumed behind full slots is the ring's
+      // logical head. Admit it before copying any later record, but never
+      // when this turn has no request budget: recovery uses a zero budget to
+      // mean that no further media work may start.
+      if let held = heldRequest {
+        guard freeHead >= 0 else {
+          slotCapacity = true
+          break service
+        }
+        heldRequest = nil
+        admit(held)
+        continue
       }
       var raw = RingRecord()
       switch requests.pop(into: &raw) {
@@ -321,19 +371,16 @@ public struct BlockDriverAsyncRingPair: ~Copyable {
           malformed += 1
           continue
         }
-        let index = Int(freeHead)
-        freeHead = slots[index].nextFree
-        slots[index].nextFree = -1
-        slots[index].id = request.id
-        slots[index].state = .starting
-        served += 1
-        switch start(request, UInt32(index)) {
-        case .accepted:
-          slots[index].state = .inFlight
-          inFlightCount += 1
-        case .completed(let status):
-          linkCompletion(at: index, status: status)
+        guard freeHead >= 0 else {
+          // Consumption cannot be undone. Keep exactly this ring-head copy in
+          // fixed state rather than dropping it, double-acknowledging it or
+          // letting malformed traffic behind full media admission become
+          // permanent backpressure.
+          heldRequest = request
+          slotCapacity = true
+          break service
         }
+        admit(request)
       case .wait:
         break service
       case .wrongSide:

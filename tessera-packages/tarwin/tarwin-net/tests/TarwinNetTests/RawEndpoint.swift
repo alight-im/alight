@@ -81,6 +81,47 @@ final class RawEndpointTests: XCTestCase {
     XCTAssertEqual(worker.rawReceiveBuffer(30), 8)
   }
 
+  func testRawEndpointDestructionLeavesTransportPortOwnershipUntouched() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (7, nil) })
+    XCTAssertTrue(worker.createEndpoint(koid: 30, family: 0, proto: 2))
+    XCTAssertNil(
+      worker.bindRawEndpoint(
+        30, process: 30, local: [192, 0, 2, 2], port: 17, packets: 2, bytes: 128,
+        entitlements: NetWorker.networkRaw))
+    XCTAssertTrue(worker.createEndpoint(koid: 31, family: 0, proto: 1))
+    XCTAssertNil(
+      worker.bindEndpoint(
+        31, local: [192, 0, 2, 2], port: 17, entitlements: NetWorker.networkServer))
+
+    worker.destroyEndpoint(koid: 30)
+    XCTAssertTrue(worker.createEndpoint(koid: 32, family: 0, proto: 1))
+    XCTAssertEqual(
+      worker.bindEndpoint(
+        32, local: [192, 0, 2, 2], port: 17, entitlements: NetWorker.networkServer),
+      .addressInUse)
+  }
+
+  func testRevokedRawEndpointDestructionStillLeavesTransportOwnershipUntouched() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (7, nil) })
+    XCTAssertTrue(worker.createEndpoint(koid: 30, family: 0, proto: 2))
+    XCTAssertNil(
+      worker.bindRawEndpoint(
+        30, process: 30, local: [192, 0, 2, 2], port: 17, packets: 2, bytes: 128,
+        entitlements: NetWorker.networkRaw))
+    XCTAssertTrue(worker.createEndpoint(koid: 31, family: 0, proto: 1))
+    XCTAssertNil(
+      worker.bindEndpoint(
+        31, local: [192, 0, 2, 2], port: 17, entitlements: NetWorker.networkServer))
+
+    worker.revokeEndpoint(30)
+    worker.destroyEndpoint(koid: 30)
+    XCTAssertTrue(worker.createEndpoint(koid: 32, family: 0, proto: 1))
+    XCTAssertEqual(
+      worker.bindEndpoint(
+        32, local: [192, 0, 2, 2], port: 17, entitlements: NetWorker.networkServer),
+      .addressInUse)
+  }
+
   func testRawIcmpTapKeepsWireChecksumWhileIcmpEndpointOwnsIt() {
     let pump = NetPump(capacity: 4)
     guard

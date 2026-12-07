@@ -79,13 +79,6 @@ public final class NetPump {
   public let table: ConnectionTable
   private var timers = TimerQueue()
   private var pacers = FlowPacerMap()
-  private var background: Set<UInt64> = []
-  /// Class-boxed because TcpListener is noncopyable (same constraint as
-  /// ConnectionTable's slots).
-  private final class ListenerBox {
-    var listener: TcpListener
-    init(_ listener: consuming TcpListener) { self.listener = listener }
-  }
   /// Last-reported state per connection, for transition notification.
   /// Endpoint completions (§15 connect/accept) and waitAsync signals are
   /// composition's rendering of these transitions.
@@ -234,16 +227,23 @@ public final class NetPump {
   /// this; manual session management (tests) leaves it off.
   public var automaticSessions = false
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
-  private var listeners: [UInt64: ListenerBox] = [:]
-  /// Registration-order intrusive links, one chain per local port. A
-  /// listener only ever takes a segment sent to its port, so input demux
-  /// walks the chain of the segment's destination port and nothing else:
-  /// its cost does not grow with the listeners on other ports, and removal
-  /// through the links stays constant-time.
-  private var listenerHead: [UInt16: UInt64] = [:]
-  private var listenerTail: [UInt16: UInt64] = [:]
-  private var listenerNext: [UInt64: UInt64] = [:]
-  private var listenerPrevious: [UInt64: UInt64] = [:]
+  /// Listener objects in fixed owner memory (decision NET-144). The table
+  /// is indexed by exact listener id, so timer and packet service never scan
+  /// unrelated listeners and no class box or dictionary grows behind the
+  /// kernel composition owner. The hosted store only retains that memory.
+  private let listenerObjectStore: TcpListenerObjectStore
+  private let listenerObjects: TcpListenerObjectTable
+  /// Registration-order intrusive chains in fixed owner memory (decision
+  /// NET-142). Input walks only the chain of the segment's destination port;
+  /// unrelated listener population never enters that traversal.
+  private let listenerChainStore: PumpListenerChainStore
+  private let listenerChains: PumpListenerChains
+  /// Exact Background membership in fixed owner memory (decision NET-145).
+  /// Connection and listener ids are disjoint, so one image bounded by both
+  /// object capacities carries every mark without a Swift `Set` growing
+  /// behind kernel composition.
+  private let trafficMarkStore: PumpTrafficMarkStore
+  private let trafficMarks: PumpTrafficMarks
   private var nextListenerOrdinal: UInt64 = 0
   /// MPTCP session state: the pipe owns scheduling/reassembly, the pump
   /// owns the subflow↔connection binding. Session ids are their own
@@ -320,16 +320,13 @@ public final class NetPump {
   }
   private let joinDirectory = JoinDirectory()
   private var sessions: [UInt64: SessionBox] = [:]
-  /// Connections whose automatic multipath adoption completed since the
-  /// composition last drained this notification queue. State transitions
-  /// remain a separate, lossless fact: adoption is the exact event the
-  /// endpoint table needs, and draining it cannot consume connect/close
-  /// transition evidence.
-  private var multipathAdoptions: [UInt64] = []
-  /// connectionId → (session, subflow) for input post-processing.
-  private var connectionSession: [UInt64: (session: UInt64, subflow: UInt64)] = [:]
-  /// Active joins minted but not yet sent must recheck session path policy.
-  private var pendingJoinSessions: [UInt64: UInt64] = [:]
+  /// Fixed connection-local indexes (decision NET-141): session bindings,
+  /// pending joins, token attribution, egress-retry membership and adoption
+  /// notifications live in one owner-measured image bounded by the connection
+  /// table rather than in dictionaries, sets and arrays that grow behind the
+  /// composition owner. The hosted store only retains that memory.
+  private let connectionTablesStore: PumpConnectionTablesStore
+  private let connectionTables: PumpConnectionTables
   private var nextSessionOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
   /// connection-table ids (generation occupies at most bits 32...62).
@@ -339,16 +336,6 @@ public final class NetPump {
   /// half-open listener negotiations and sessions. Key uniqueness checks
   /// read only this index; they never scan unrelated transport state.
   private let multipathTokens = MultipathTokenRegistry()
-  /// Last token reservation attributed to each connection. Connection
-  /// multipath state can appear at connect, disappear at fallback and end
-  /// at a terminal state; rearm is the single synchronization point.
-  private var connectionMultipathTokens: [UInt64: UInt32] = [:]
-  /// Connections whose kernel-owned output last reached egress and was
-  /// refused. They are retried once per serialized pass; inbox/timer events
-  /// and bridge departure wakeups already provide the pass boundaries, so
-  /// this set does not fabricate a spinning timer while a tunnel or ring
-  /// remains full.
-  private var egressRetry: Set<UInt64> = []
   private struct SessionKeyPair: Hashable {
     let localKey: UInt64, peerKey: UInt64
   }
@@ -371,11 +358,21 @@ public final class NetPump {
   /// of this pump (decision NET-133). A loopback composition sizes them from
   /// its transmit queue's worst simultaneous frame occupancy; publication
   /// beyond them is ordinary backpressure.
+  ///
+  /// `listenerCapacity` is the fixed simultaneous-listener geometry of the
+  /// demultiplexing chains and object table (decisions NET-142 and NET-144).
+  /// Worker composition passes twice endpoint admission because one
+  /// dual-stack endpoint can own a primary and an IPv4-shadow listener.
+  /// Direct hosted composition should pass its measured listener population;
+  /// `tryAddListener` refuses beyond this explicit memory rather than
+  /// growing it dynamically. Background membership uses the same measured
+  /// listener geometry beside connection capacity (decision NET-145).
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
-    loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048
+    loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
+    listenerCapacity: Int = 1024
   ) {
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
@@ -387,6 +384,23 @@ public final class NetPump {
     else { preconditionFailure("loopback reinjection memory does not format") }
     self.loopbackStore = loopbackStore
     loopbackQueue = loopbackStore.queue
+    guard let connectionTablesStore = PumpConnectionTablesStore(capacity: capacity)
+    else { preconditionFailure("pump connection-index memory does not format") }
+    self.connectionTablesStore = connectionTablesStore
+    connectionTables = connectionTablesStore.tables
+    guard let listenerChainStore = PumpListenerChainStore(capacity: listenerCapacity)
+    else { preconditionFailure("pump listener-chain memory does not format") }
+    self.listenerChainStore = listenerChainStore
+    listenerChains = listenerChainStore.chains
+    guard let listenerObjectStore = TcpListenerObjectStore(capacity: listenerCapacity)
+    else { preconditionFailure("pump listener-object memory does not format") }
+    self.listenerObjectStore = listenerObjectStore
+    listenerObjects = listenerObjectStore.table
+    guard let trafficMarkStore = PumpTrafficMarkStore(
+      connections: capacity, listeners: listenerCapacity)
+    else { preconditionFailure("pump traffic-mark memory does not format") }
+    self.trafficMarkStore = trafficMarkStore
+    trafficMarks = trafficMarkStore.marks
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -394,7 +408,7 @@ public final class NetPump {
   public func add(_ connection: consuming TcpConnection, background: Bool = false) -> UInt64? {
     guard let id = table.insert(consume connection) else { return nil }
     pacers.ensure(id)
-    if background { self.background.insert(id) }
+    if background { trafficMarks.insert(id) }
     if let state = table.withConnection(id, { $0.state }) { states.upsert(id, state) }
     rearm(id)
     return id
@@ -405,29 +419,29 @@ public final class NetPump {
   /// inherited by every stream it establishes afterwards.
   public func setBackground(_ id: UInt64, _ on: Bool) {
     let live =
-      NetPump.isListener(id) ? listeners[id] != nil : table.withConnection(id, { _ in true }) == true
-    if on && live { background.insert(id) } else { background.remove(id) }
+      NetPump.isListener(id) ? listenerObjects.contains(id) : table.withConnection(id, { _ in true }) == true
+    if on && live { trafficMarks.insert(id) } else { trafficMarks.remove(id) }
   }
 
   /// Whether a connection's or a listener's traffic is marked `Background`.
-  public func isBackground(_ id: UInt64) -> Bool { background.contains(id) }
+  public func isBackground(_ id: UInt64) -> Bool { trafficMarks.contains(id) }
 
   /// Connections the table holds, in any state.
   public var connectionCount: Int { table.count }
 
   /// Remove and discard a connection: pacing state and timer die with it.
   public func remove(_ id: UInt64) {
-    if let binding = connectionSession[id] {
+    if let binding = connectionTables.subflows[id] {
       _ = detachSubflow(session: binding.session, connection: id)
     }
     _ = table.remove(id)
-    if let token = connectionMultipathTokens.removeValue(forKey: id) {
+    if let token = connectionTables.multipathTokens.take(id) {
       multipathTokens.release(token)
     }
-    pendingJoinSessions.removeValue(forKey: id)
-    egressRetry.remove(id)
+    _ = connectionTables.pendingJoins.remove(id)
+    _ = connectionTables.egressRetries.remove(id)
     pacers.remove(id)
-    background.remove(id)
+    trafficMarks.remove(id)
     states.remove(id)
     timers.disarm(id)
   }
@@ -451,14 +465,14 @@ public final class NetPump {
       live = false
     }
     let token = live && key != nil ? mptcpToken(key!, sha256: sha256) : nil
-    let old = connectionMultipathTokens[id]
+    let old = connectionTables.multipathTokens[id]
     guard old != token else { return }
     if let old { multipathTokens.release(old) }
     if let token {
       multipathTokens.reserve(token)
-      connectionMultipathTokens[id] = token
+      connectionTables.multipathTokens[id] = token
     } else {
-      connectionMultipathTokens.removeValue(forKey: id)
+      _ = connectionTables.multipathTokens.remove(id)
     }
   }
 
@@ -481,7 +495,11 @@ public final class NetPump {
       syncConnectionMultipathToken(id, state: nil, key: nil)
     }
     if let state { _ = pacers.setRate(id, bytesPerSecond: state.rate) }
-    if state?.outputRetry == true { egressRetry.insert(id) } else { egressRetry.remove(id) }
+    if state?.outputRetry == true {
+      _ = connectionTables.egressRetries.insert(id)
+    } else {
+      _ = connectionTables.egressRetries.remove(id)
+    }
     if let current = state?.tcpState, let previous = states.state(of: id), previous != current {
       transitions.append((id, previous, current))
       states.upsert(id, current)
@@ -491,7 +509,7 @@ public final class NetPump {
     {
       adoptMultipath(connectionId: id)
     }
-    if let binding = connectionSession[id], let box = sessions[binding.session] {
+    if let binding = connectionTables.subflows[id], let box = sessions[binding.session] {
       let terminal = state.map {
         $0.tcpState == .closed || $0.tcpState == .reset || $0.tcpState == .timedOut
       } ?? true
@@ -500,17 +518,17 @@ public final class NetPump {
       }
     }
     var deadline = state?.deadline
-    if let binding = connectionSession[id], let box = sessions[binding.session],
+    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
       let probe = box.pipe.removalProbeDeadline(binding.subflow)
     {
       deadline = deadline.map { min($0, probe) } ?? probe
     }
-    if let binding = connectionSession[id], let box = sessions[binding.session],
+    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
       let failAck = box.pipe.failAckDeadline(binding.subflow)
     {
       deadline = deadline.map { min($0, failAck) } ?? failAck
     }
-    if let binding = connectionSession[id], let box = sessions[binding.session],
+    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
       let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
       box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
     {
@@ -529,7 +547,9 @@ public final class NetPump {
   @discardableResult
   public func serviceEgressRetry(at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
     var serviced = 0
-    for id in egressRetry.sorted() {
+    var retryIds: [UInt64] = []
+    connectionTables.egressRetries.forEach { retryIds.append($0) }
+    for id in retryIds {
       guard pump(id, at: now, publish: publish) || table.withConnection(id, { _ in true }) != nil else { continue }
       serviced += 1
     }
@@ -569,9 +589,21 @@ public final class NetPump {
   /// endpoint from plain-stream to session-stream shape, so passes never
   /// scan unrelated endpoints looking for adoption.
   public func drainMultipathAdoptions() -> [UInt64] {
-    let out = multipathAdoptions
-    multipathAdoptions = []
+    var out: [UInt64] = []
+    while let id = connectionTables.multipathAdoptions.popFirst() { out.append(id) }
     return out
+  }
+
+  /// Record one endpoint-visible adoption exactly once while it remains
+  /// undrained. The worker reads current session state when it drains the
+  /// notification, so a second adoption of the same connection before then
+  /// carries no additional fact. Correct geometry makes append success a
+  /// proof: live connection ids cannot outnumber the connection table whose
+  /// capacity sized this FIFO.
+  private func recordMultipathAdoption(_ connectionId: UInt64) {
+    let adoptions = connectionTables.multipathAdoptions
+    guard !adoptions.contains(connectionId) else { return }
+    guard adoptions.append(connectionId) else { preconditionFailure() }
   }
 
   private func connectionFlow(of id: UInt64) -> TcpFlow? {
@@ -601,7 +633,7 @@ public final class NetPump {
   /// connection a bare emit closure.
   private func egressContext(_ id: UInt64) -> (flow: UInt64, background: Bool)? {
     guard let flow = connectionFlow(of: id) else { return nil }
-    return (pacingFlow(of: flow), background.contains(id))
+    return (pacingFlow(of: flow), trafficMarks.contains(id))
   }
 
   /// Publish one segment of a connection with what the connection said of
@@ -646,7 +678,7 @@ public final class NetPump {
   @discardableResult
   public func pump(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let ctx = egressContext(id) else { return false }
-    if let binding = connectionSession[id], let box = sessions[binding.session],
+    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
       box.pipe.hasPendingControl(binding.subflow)
     {
       _ = table.withConnection(id) { conn in
@@ -667,7 +699,7 @@ public final class NetPump {
     // Acknowledgments just opened windows and retransmission state just
     // settled — waiting for composition to notice would strand data the
     // scheduler already holds. Cheap when nothing is pending.
-    if let binding = connectionSession[id] {
+    if let binding = connectionTables.subflows[id] {
       _ = serviceSession(binding.session, at: now, publish: publish)
     }
     return progressed
@@ -682,7 +714,7 @@ public final class NetPump {
     data: ArraySlice<UInt8> = [], publish: (NetEgress) -> Bool
   ) -> Bool {
     guard let ctx = egressContext(id) else { return false }
-    if let session = pendingJoinSessions[id] {
+    if let session = connectionTables.pendingJoins[id] {
       guard let box = sessions[session], !box.pipe.fastClosed,
         table.withConnection(id, {
           box.pipe.session.permitsPeerJoin(address: $0.path.remoteAddress, port: $0.path.remotePort)
@@ -697,7 +729,7 @@ public final class NetPump {
         }
       }
     } ?? false
-    if connected { pendingJoinSessions.removeValue(forKey: id) }
+    if connected { _ = connectionTables.pendingJoins.remove(id) }
     return connected
   }
 
@@ -725,7 +757,7 @@ public final class NetPump {
     _ id: UInt64, _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64,
     publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard connectionSession[id] == nil, let ctx = egressContext(id) else { return false }
+    guard connectionTables.subflows[id] == nil, let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
       conn.writeReferenced(range, release: { sink.report(source: $0, delivered: $1) }, at: now) { (segment: TcpEmission) in
@@ -804,7 +836,7 @@ public final class NetPump {
         pumpListener(id, at: now, publish: publish)
       } else {
         signalObjects.insert(.connection(id))
-        if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
+        if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
         pump(id, at: now, publish: publish)
       }
     }
@@ -861,7 +893,7 @@ public final class NetPump {
   ) -> Bool {
     guard let id = table.find(flow) else { return false }
     signalObjects.insert(.connection(id))
-    if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
+    if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
     let result = table.withConnection(id) { conn in
       let accepted = conn.input(segment, at: now, admit: admit)
       // Session subflows: every input drains mapping/control events into
@@ -869,7 +901,7 @@ public final class NetPump {
       // back down — the ordering contract MpPipe.input defines. From here
       // the connection's receive window belongs to the pipe; endpoints
       // read the session, never the connection.
-      if accepted, let binding = connectionSession[id], let box = sessions[binding.session] {
+      if accepted, let binding = connectionTables.subflows[id], let box = sessions[binding.session] {
         box.pipe.input(subflow: binding.subflow, connection: &conn)
       }
       return accepted
@@ -918,7 +950,7 @@ public final class NetPump {
     }
     multipathTokens.release(token)
     sessions.removeValue(forKey: session)
-    for entry in box.subflows { connectionSession[entry.connection] = nil }
+    for entry in box.subflows { connectionTables.subflows[entry.connection] = nil }
   }
 
   /// Connection ids currently attached to a session. Endpoint close uses
@@ -946,7 +978,7 @@ public final class NetPump {
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionSession[id] == nil,
+      !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionTables.subflows[id] == nil,
       !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
     guard let identity = table.withConnection(id, { conn in
@@ -975,7 +1007,7 @@ public final class NetPump {
     // never completes, exactly as a full connection table refuses.
     guard box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1) else { return false }
     box.subflows.append((subflow: subflow, connection: id))
-    connectionSession[id] = (session: session, subflow: subflow)
+    connectionTables.subflows[id] = (session: session, subflow: subflow)
     // A listener may have accepted MP_CAPABLE and first data together,
     // before the session existed. Transfer that pending mapping now.
     let adopted = table.withConnection(id) { conn in
@@ -1005,13 +1037,13 @@ public final class NetPump {
   /// it (same semantics as the pipe's MP_TCPRST handling).
   @discardableResult
   public func detachSubflow(session: UInt64, connection id: UInt64) -> Bool {
-    guard let box = sessions[session], let binding = connectionSession[id],
+    guard let box = sessions[session], let binding = connectionTables.subflows[id],
       binding.session == session
     else { return false }
     _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
     box.pipe.removeSubflow(binding.subflow)
     box.subflows.removeAll { $0.connection == id }
-    connectionSession[id] = nil
+    connectionTables.subflows[id] = nil
     return true
   }
 
@@ -1153,9 +1185,9 @@ public final class NetPump {
     conn.delayedAcknowledgementDelay = delayedAcknowledgementDelay
     // A subflow carries its session's endpoint traffic, so it carries the
     // endpoint's QoS mark (§21.5); every subflow of a session has the same.
-    let marked = box.subflows.first.map { background.contains($0.connection) } ?? false
+    let marked = box.subflows.first.map { trafficMarks.contains($0.connection) } ?? false
     guard let id = add(consume conn, background: marked) else { return nil }
-    pendingJoinSessions[id] = session
+    connectionTables.pendingJoins[id] = session
     return id
   }
 
@@ -1169,7 +1201,7 @@ public final class NetPump {
   /// Composition needs this when adoption is automatic: accept() reports
   /// connection ids, sessions are the data surface.
   public func sessionFor(connection id: UInt64) -> UInt64? {
-    connectionSession[id]?.session
+    connectionTables.subflows[id]?.session
   }
 
   /// Resolve only an unambiguous, live receiver token. A collision must
@@ -1326,7 +1358,7 @@ public final class NetPump {
   /// number. Idempotent — bound connections return immediately. Anything
   /// plain or unvalidated is left alone: plain TCP needs no session.
   private func adoptMultipath(connectionId: UInt64) {
-    guard connectionSession[connectionId] == nil else { return }
+    guard connectionTables.subflows[connectionId] == nil else { return }
     let info = table.withConnection(connectionId) { conn in
       let checksum: Bool
       if case .capable(let negotiated) = conn.multipathOutcome {
@@ -1365,7 +1397,7 @@ public final class NetPump {
           session: sessionId, connection: connectionId, subflow: nextSubflow,
           mss: UInt64(max(1, info.mss)))
         {
-          multipathAdoptions.append(connectionId)
+          recordMultipathAdoption(connectionId)
           // The backup bit is the JOINING host's request about data the
           // OTHER side sends — it binds the receiver's scheduler only.
           if passive, info.backup == true {
@@ -1388,7 +1420,7 @@ public final class NetPump {
       if attachSubflow(
         session: sessionId, connection: connectionId, subflow: 1, mss: UInt64(max(1, info.mss)))
       {
-        multipathAdoptions.append(connectionId)
+        recordMultipathAdoption(connectionId)
       }
     }
   }
@@ -1405,63 +1437,54 @@ public final class NetPump {
     }
   }
 
-  /// Register a listener. The id shares the timer registry and the pacing
-  /// infrastructure with connections but is disjoint from connection ids.
-  public func addListener(_ listener: consuming TcpListener) -> UInt64 {
+  /// Register a listener when its fixed object and chain memory admit it.
+  /// The id shares the timer registry and pacing infrastructure with
+  /// connections but is disjoint from connection ids. Nil means the
+  /// composition admitted more listeners than its explicit geometry; no
+  /// listener or chain state changes in that case.
+  public func tryAddListener(_ listener: consuming TcpListener) -> UInt64? {
     nextListenerOrdinal &+= 1
     let id = NetPump.listenerBit | nextListenerOrdinal
     let port = listener.localPort
-    listeners[id] = ListenerBox(consume listener)
-    listeners[id]?.listener.delayedAcknowledgementDelay = delayedAcknowledgementDelay
-    if let tail = listenerTail[port] {
-      listenerNext[tail] = id
-      listenerPrevious[id] = tail
-    } else {
-      listenerHead[port] = id
+    guard listenerObjects.insert(id, consume listener) else { return nil }
+    guard listenerChains.append(id, port: port) else {
+      if let orphaned = listenerObjects.remove(id) { _ = consume orphaned }
+      return nil
     }
-    listenerTail[port] = id
+    listenerObjects.withListener(id) {
+      $0.delayedAcknowledgementDelay = delayedAcknowledgementDelay
+    }
     pacers.ensure(id)
     rearmListener(id)
     return id
   }
 
+  /// Register a listener whose admission the composition has already proven
+  /// fits its fixed geometry. `tryAddListener` is the honest failure surface;
+  /// this compatibility operation traps only on owner-memory misuse.
+  public func addListener(_ listener: consuming TcpListener) -> UInt64 {
+    guard let id = tryAddListener(consume listener) else { preconditionFailure() }
+    return id
+  }
+
   public func removeListener(_ id: UInt64) {
-    guard let box = listeners[id] else { return }
+    guard listenerObjects.contains(id) else { return }
     // Retiring the listener retires every half-open token reservation with
     // it, even when the composition removes it without a separate close.
-    box.listener.close(multipathTokenChange: applyMultipathTokenChange)
-    let port = box.listener.localPort
-    let previous = listenerPrevious[id]
-    let next = listenerNext[id]
-    if let previous {
-      if let next {
-        listenerNext[previous] = next
-      } else {
-        listenerNext.removeValue(forKey: previous)
-      }
-    } else {
-      listenerHead[port] = next
+    listenerObjects.withListener(id) {
+      $0.close(multipathTokenChange: applyMultipathTokenChange)
     }
-    if let next {
-      if let previous {
-        listenerPrevious[next] = previous
-      } else {
-        listenerPrevious.removeValue(forKey: next)
-      }
-    } else {
-      listenerTail[port] = previous
-    }
-    listenerNext.removeValue(forKey: id)
-    listenerPrevious.removeValue(forKey: id)
-    listeners[id] = nil
+    guard listenerChains.remove(id) else { preconditionFailure() }
+    guard let removed = listenerObjects.remove(id) else { preconditionFailure() }
+    _ = consume removed
     pacers.remove(id)
-    background.remove(id)
+    trafficMarks.remove(id)
     timers.disarm(id)
   }
 
   private func rearmListener(_ id: UInt64) {
-    guard let box = listeners[id] else { return }
-    if let deadline = box.listener.nextDeadline {
+    guard let deadline = listenerObjects.withListener(id, { $0.nextDeadline }) else { return }
+    if let deadline {
       timers.arm(id, at: deadline)
     } else {
       timers.disarm(id)
@@ -1480,12 +1503,14 @@ public final class NetPump {
   /// paced egress as connection output.
   @discardableResult
   public func pumpListener(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
-    guard let box = listeners[id] else { return false }
-    box.listener.pump(
-      at: now,
-      emit: { path, bytes in
-        self.emitPacket(id, now, self.flow(of: path), self.background.contains(id), bytes, publish)
-      }, multipathTokenChange: applyMultipathTokenChange)
+    guard listenerObjects.contains(id) else { return false }
+    listenerObjects.withListener(id) { listener in
+      listener.pump(
+        at: now,
+        emit: { path, bytes in
+          self.emitPacket(id, now, self.flow(of: path), self.trafficMarks.contains(id), bytes, publish)
+        }, multipathTokenChange: applyMultipathTokenChange)
+    }
     rearmListener(id)
     return true
   }
@@ -1513,47 +1538,49 @@ public final class NetPump {
     // Token uniqueness queries hit the independently class-boxed multiset:
     // no snapshot, no scan, and no re-entry into the listener being mutated.
     let multipathTokens = self.multipathTokens
-    var listenerCursor = listenerHead[path.localPort]
+    var listenerCursor = listenerChains.head(forPort: path.localPort)
     while let id = listenerCursor {
-      guard let box = listeners[id] else {
-        listenerCursor = listenerNext[id]
+      guard listenerObjects.contains(id) else {
+        listenerCursor = listenerChains.next(after: id)
         continue
       }
-      let nextListener = listenerNext[id]
+      let nextListener = listenerChains.next(after: id)
       // The listener asks `permit` only for a segment it matched, so the
       // endpoint filter sees exactly the packets this listener would take.
       var filtered = false
       var promoted: TcpListenInput?
-      segment.withArrival { arrival in
-        promoted = box.listener.inputPromoting(
-          arrival, path: path, interface: interface, epoch: epoch, at: now,
-          permit: { (_: TcpArrival) in
-            guard permit(segment) else { return false }
-            if let listenerFilter, !listenerFilter(id) {
-              filtered = true
-              return false
-            }
-            return true
-          },
-          initial: { initialForPath?(path) ?? initial() },
-          canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
-          emit: { p, bytes in
-            self.emitPacket(
-              id, now, self.flow(of: p), self.background.contains(id), packetCopy(bytes), publish)
-          },
-          multipathTokenInUse: { token in
-            multipathTokens.contains(token)
-          }, multipathTokenChange: applyMultipathTokenChange,
-          makeConnection: {
-            path, localNext, peer, payload, capacity, timestampOffset, now, control,
-            multipathResponder, multipathJoinResponder, earlySynReceived in
-            table.makeConnection(
-              accepted: path, localNext: localNext, peer: peer, payload: payload,
-              capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
-              multipathResponder: multipathResponder,
-              multipathJoinResponder: multipathJoinResponder,
-              earlySynReceived: earlySynReceived)
-          })
+      listenerObjects.withListener(id) { listener in
+        segment.withArrival { arrival in
+          promoted = listener.inputPromoting(
+            arrival, path: path, interface: interface, epoch: epoch, at: now,
+            permit: { (_: TcpArrival) in
+              guard permit(segment) else { return false }
+              if let listenerFilter, !listenerFilter(id) {
+                filtered = true
+                return false
+              }
+              return true
+            },
+            initial: { initialForPath?(path) ?? initial() },
+            canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
+            emit: { p, bytes in
+              self.emitPacket(
+                id, now, self.flow(of: p), self.trafficMarks.contains(id), packetCopy(bytes), publish)
+            },
+            multipathTokenInUse: { token in
+              multipathTokens.contains(token)
+            }, multipathTokenChange: applyMultipathTokenChange,
+            makeConnection: {
+              path, localNext, peer, payload, capacity, timestampOffset, now, control,
+              multipathResponder, multipathJoinResponder, earlySynReceived in
+              table.makeConnection(
+                accepted: path, localNext: localNext, peer: peer, payload: payload,
+                capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
+                multipathResponder: multipathResponder,
+                multipathJoinResponder: multipathJoinResponder,
+                earlySynReceived: earlySynReceived)
+            })
+        }
       }
       // Invariant: `withArrival` ran its body, which assigned the result.
       let result = promoted.take()!
@@ -1576,7 +1603,7 @@ public final class NetPump {
         if let connectionId = table.insert(consume connection) {
           signalObjects.insert(.connection(connectionId))
           pacers.ensure(connectionId)
-          if background.contains(id) { background.insert(connectionId) }
+          if trafficMarks.contains(id) { trafficMarks.insert(connectionId) }
           if let state = table.withConnection(connectionId, { $0.state }) {
             states.upsert(connectionId, state)
           }
@@ -1584,7 +1611,7 @@ public final class NetPump {
           let joined = table.withConnection(connectionId) {
             $0.multipathIsPassive && $0.multipathJoinSessionKeys != nil
           } ?? false
-          if automaticSessions && joined && connectionSession[connectionId] == nil {
+          if automaticSessions && joined && connectionTables.subflows[connectionId] == nil {
             _ = table.withConnection(connectionId) { $0.rejectUnattachedJoin() }
           }
           rearm(connectionId)
@@ -1691,7 +1718,7 @@ public final class NetPump {
     else { return .noTuple }
     guard let id = table.find(flow) else { return .noConnection }
     signalObjects.insert(.connection(id))
-    if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
+    if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
     let disposition: IcmpErrorDisposition = table.withConnection(id) { conn in
       switch error.kind {
       case .fragmentationNeeded(let mtu):
@@ -2822,7 +2849,7 @@ public final class NetPump {
       else { return .malformed }
       if let endpointFilter,
         let id = table.find(segmentFlow),
-        !endpointFilter(.connection(id, session: connectionSession[id]?.session), packet)
+        !endpointFilter(.connection(id, session: connectionTables.subflows[id]?.session), packet)
       {
         // Dropped on delivery: the connection never sees the segment, so
         // the peer's retransmission is what recovers it.

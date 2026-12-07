@@ -9,7 +9,7 @@ final class NetConfigurationTests: XCTestCase {
     let b: [UInt8] = [2, 1, 2, 3, 4, 5, 1, 0, 1, 0, 0xdc, 5]
     var generation: UInt32 = 0
     let config = NetConfiguration.snapshot(
-      features: NetConfiguration.deviceBits, configBytes: 12,
+      features: NetConfiguration.deviceBits & ~virtioNetRssFeature, configBytes: 12,
       generation: { generation },
       read: { i in
         if i == 10 { generation = 1 }
@@ -30,7 +30,7 @@ final class NetConfigurationTests: XCTestCase {
     XCTAssertNil(mac?.linkUp)
   }
   func testRejectsShortChangingAndInvalidSnapshots() {
-    let bits = NetConfiguration.deviceBits
+    let bits = NetConfiguration.deviceBits & ~virtioNetRssFeature
     var g: UInt32 = 0
     XCTAssertNil(
       NetConfiguration.snapshot(

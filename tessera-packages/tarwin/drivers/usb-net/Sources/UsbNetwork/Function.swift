@@ -1,3 +1,4 @@
+import NetworkInterface
 import TarwinDeviceKit
 
 // The USB communication classes that carry Ethernet (DeviceKit.md section
@@ -174,6 +175,6 @@ public func usbNetworkAddress(stringDescriptor: [UInt8]) -> [UInt8]? {
       high = digit
     }
   }
-  guard address[0] & 1 == 0, address.contains(where: { $0 != 0 }) else { return nil }
-  return address
+  guard let station = NetworkHardwareAddress(bytes: address), station.isStation else { return nil }
+  return station.bytes
 }

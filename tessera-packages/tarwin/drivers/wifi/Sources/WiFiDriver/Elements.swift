@@ -14,8 +14,11 @@ public enum WiFiElements {
     public static let ssid: UInt8 = 0
     public static let supportedRates: UInt8 = 1
     public static let dsParameters: UInt8 = 3
+    public static let country: UInt8 = 7
+    public static let powerConstraint: UInt8 = 32
     public static let extendedSupportedRates: UInt8 = 50
     public static let rsn: UInt8 = 48
+    public static let vendorSpecific: UInt8 = 221
   }
 
   /// One decoded element of a frame body: identifier and exact bytes.
@@ -63,6 +66,143 @@ public enum WiFiElements {
     return .some(match.bytes[0])
   }
 
+  /// The Country element of a network announcement. Returns nil when the
+  /// element is absent and `.some(nil)` when present but malformed or
+  /// duplicated. The element is a regulatory claim, not authority by
+  /// itself; `WiFiCountryEvidence` preserves exactly what was claimed so
+  /// composition policy can narrow an independently authoritative domain
+  /// without ever widening it.
+  public static func country(_ elements: [Element]) -> WiFiCountryEvidence?? {
+    let matches = elements.filter { $0.id == ID.country }
+    if matches.count > 1 { return .some(nil) }
+    guard let match = matches.first else { return nil }
+    return .some(WiFiCountryEvidence(bytes: match.bytes))
+  }
+
+  /// The one-byte Power Constraint element, in dB. It reduces the
+  /// transmit-power ceilings carried by the Country element. Returns nil
+  /// when absent and `.some(nil)` when present but malformed or duplicated.
+  public static func powerConstraint(_ elements: [Element]) -> UInt8?? {
+    let matches = elements.filter { $0.id == ID.powerConstraint }
+    if matches.count > 1 { return .some(nil) }
+    guard let match = matches.first else { return nil }
+    guard match.bytes.count == 1 else { return .some(nil) }
+    return .some(match.bytes[0])
+  }
+
+  /// Whether the exact WMM Parameter element is present. Returns nil when
+  /// no WMM parameter exists and `.some(nil)` when duplicate or malformed
+  /// parameter evidence makes the network's QoS capability ambiguous. The
+  /// accepted form is the Microsoft OUI 00:50:f2, type 2, subtype 1,
+  /// version 1 parameter element with its exact 24-byte body. WMM
+  /// Information elements (subtype zero) are station evidence and are not
+  /// access-point capability evidence here.
+  public static func wmmParameter(_ elements: [Element]) -> Bool?? {
+    var found = false
+    for element in elements where element.id == ID.vendorSpecific {
+      guard element.bytes.count >= 5,
+        element.bytes[0...2] == [0x00, 0x50, 0xf2], element.bytes[3] == 2,
+        element.bytes[4] == 1
+      else { continue }
+      guard !found, element.bytes.count == 24, element.bytes[5] == 1,
+        element.bytes[7] == 0
+      else { return .some(nil) }
+      found = true
+    }
+    return found ? .some(true) : nil
+  }
+
+  /// The WMM Information element body the station places in an association
+  /// request when the network advertises WMM. QoS Info zero means no UAPSD
+  /// service periods and best-effort traffic only; the driver does not
+  /// invent power-save or admission-control state it does not implement.
+  public static func composeWMMInformation() -> [UInt8] {
+    [ID.vendorSpecific, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0]
+  }
+
+  /// Rate units of 500 kbit/s the station implementation supports. The
+  /// first four are the 802.11b/g rates and the remaining eight the OFDM
+  /// rates advertised by this driver's probe and association requests.
+  public static let stationBasicRateUnits: [UInt8] = [2, 4, 11, 22]
+  public static let stationExtendedRateUnits: [UInt8] = [12, 18, 24, 36, 48, 72, 96, 108]
+  public static let stationSupportedRateUnits: Set<UInt8> = Set(
+    stationBasicRateUnits + stationExtendedRateUnits)
+
+  /// BSS membership selector values carried in the same wire bytes as
+  /// supported rates. Values 120...127 are selectors, not rates; the high
+  /// bit marks them as membership requirements. The driver implements none
+  /// of the PHY or feature selectors yet. Selector 123 is the WPA3 SAE
+  /// hash-to-element-only requirement, which does not constrain a WPA2-PSK
+  /// association but cannot be satisfied by this driver's implemented
+  /// hunting-and-pecking SAE exchange.
+  public enum WiFiBSSMembershipSelector {
+    public static let saeHashToElementOnly: UInt8 = 123
+  }
+
+  /// The rate evidence of one network announcement. `supportedUnits` is
+  /// in transmitted order with the basic-rate bit stripped; duplicates are
+  /// malformed because they make the advertised set ambiguous. `basicUnits`
+  /// is the network's mandatory BSS basic-rate subset. A station may join
+  /// only when it implements every mandatory unit; optional rates the
+  /// network lacks do not prevent association because the station never
+  /// has to use them. `membershipSelectors` is the exact set of encoded
+  /// BSS membership requirements in the same elements.
+  public struct WiFiRateEvidence: Equatable, Sendable {
+    public let supportedUnits: [UInt8]
+    public let basicUnits: Set<UInt8>
+    public let membershipSelectors: Set<UInt8>
+
+    /// Parses concatenated supported-rate payload bytes. Rate unit zero is
+    /// reserved wire data, not a rate the station may interpret as free
+    /// operation. Values 120...127 are membership-selector numbers rather
+    /// than rates; they are malformed without the requirement bit and are
+    /// never added to the rate set. Empty evidence is unusable because a
+    /// beacon or probe response must carry at least one supported rate.
+    public init?(wireBytes: [UInt8]) {
+      guard !wireBytes.isEmpty else { return nil }
+      var supported: [UInt8] = []
+      var seenRates: Set<UInt8> = []
+      var basic: Set<UInt8> = []
+      var selectors: Set<UInt8> = []
+      for byte in wireBytes {
+        let units = byte & 0x7f
+        guard units != 0 else { return nil }
+        if (120...127).contains(units) {
+          guard byte & 0x80 != 0, !selectors.contains(units) else { return nil }
+          selectors.insert(units)
+          continue
+        }
+        guard !seenRates.contains(units) else { return nil }
+        seenRates.insert(units)
+        supported.append(units)
+        if byte & 0x80 != 0 { basic.insert(units) }
+      }
+      guard !supported.isEmpty else { return nil }
+      supportedUnits = supported
+      basicUnits = basic
+      membershipSelectors = selectors
+    }
+
+    /// Whether this station implementation satisfies every mandatory BSS
+    /// basic rate and membership requirement. An empty basic set is not
+    /// admitted: it is not evidence of a rate at which every station in
+    /// the BSS can exchange frames. PHY/feature membership selectors are
+    /// refused because this implementation does not claim those features.
+    /// The SAE H2E-only selector is ignored for WPA2-PSK and refused for
+    /// SAE until hash-to-element is implemented; joining it with the older
+    /// hunting-and-pecking derivation would violate the BSS's stated
+    /// admission requirement.
+    public func admitsStation(supportedRateUnits: Set<UInt8>, usesSAE: Bool) -> Bool {
+      guard !basicUnits.isEmpty, basicUnits.isSubset(of: supportedRateUnits)
+      else { return false }
+      for selector in membershipSelectors {
+        if selector == WiFiBSSMembershipSelector.saeHashToElementOnly, !usesSAE { continue }
+        return false
+      }
+      return true
+    }
+  }
+
   /// Supported rate bytes of both rate elements concatenated in element
   /// order. Each rate byte's high bit marks a basic rate; the low seven
   /// bits are units of 500 kbit/s.
@@ -81,6 +221,15 @@ public enum WiFiElements {
       out.append(contentsOf: element.bytes)
     }
     return seenBase ? out : nil
+  }
+
+  /// Strict rate evidence of the mandatory Supported Rates element and
+  /// any Extended Supported Rates element. Both absence and malformed
+  /// structure are nil here because a network announcement without exact
+  /// rate evidence is unusable for admission either way.
+  public static func rateEvidence(_ elements: [Element]) -> WiFiRateEvidence? {
+    guard let wireBytes = rates(elements) else { return nil }
+    return WiFiRateEvidence(wireBytes: wireBytes)
   }
 
   /// Cipher suite selectors of the RSN element. Only CCMP-128 is admitted

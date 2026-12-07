@@ -352,13 +352,14 @@ final class NodeDriverTests: XCTestCase {
       let endpoint = try XCTUnwrap(bench.endpoint)
       XCTAssertEqual(bench.manager.registered?.family, NetworkInterfaceFamily.familyName)
       let address = try XCTUnwrap(usbNetworkAddress(stringDescriptor: stringDescriptor(options.address)))
-      XCTAssertEqual(endpoint.description.hardwareAddress, address)
+      XCTAssertEqual(endpoint.description.hardwareAddress.bytes, address)
       XCTAssertEqual(bench.manager.properties["net.macAddress"], .bytes(address))
       XCTAssertEqual(
         endpoint.description.maximumTransmissionUnit, Int(options.maxSegmentBytes) - 14)
       XCTAssertLessThanOrEqual(
         endpoint.description.minimumTransmissionUnit, endpoint.description.maximumTransmissionUnit)
       XCTAssertEqual(endpoint.description.queues, 1)
+      XCTAssertEqual(endpoint.description.wakeOnPattern, options.remoteWake)
       XCTAssertNotNil(bench.bus.adapter.packetFilter)
       XCTAssertEqual(bench.bus.opened, 1)
       bench.assertClean()
@@ -394,6 +395,46 @@ final class NodeDriverTests: XCTestCase {
     // Both peers were woken, not polled.
     XCTAssertGreaterThan(bench.bus.signals, 0)
     XCTAssertGreaterThan(bench.environment.stackSignals, 0)
+    bench.assertClean()
+  }
+
+  func testReceiveFilterIsEnforcedInSoftwareBeyondTheHardwarePrefix() async throws {
+    let bench = try Bench(ecm())
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    let endpoint = try XCTUnwrap(bench.endpoint)
+    guard case .success = endpoint.setReceiveFilter(NetworkReceiveFilter(multicast: [])) else {
+      return XCTFail("empty group filter refused")
+    }
+
+    var groupFrame = frame(180, seed: 61)
+    groupFrame.replaceSubrange(0..<6, with: [0x01, 0, 0x5e, 0, 0, 9])
+    var foreignUnicast = frame(181, seed: 62)
+    foreignUnicast.replaceSubrange(0..<6, with: [0x02, 0, 0, 0, 0, 9])
+    var broadcast = frame(182, seed: 63)
+    broadcast.replaceSubrange(0..<6, with: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    for _ in 0..<3 { _ = try bench.post() }
+    bench.bus.adapter.receive(groupFrame)
+    bench.bus.adapter.receive(foreignUnicast)
+    bench.bus.adapter.receive(broadcast)
+    XCTAssertTrue(bench.run { bench.done.contains { $0.direction == .receive } })
+    let first = bench.done.filter { $0.direction == .receive }.map { bench.bytes(of: $0) }
+    XCTAssertEqual(first, [broadcast])
+
+    // The adapter model passes every frame to the host even after its
+    // imperfect hardware filter is programmed. The driver still owns the
+    // exact residual family filter, so a listed group now passes without a
+    // foreign unicast ever becoming network input.
+    let group = NetworkHardwareAddress(0x01, 0, 0x5e, 0, 0, 9)
+    guard case .success = endpoint.setReceiveFilter(NetworkReceiveFilter(multicast: [group])) else {
+      return XCTFail("group filter refused")
+    }
+    _ = try bench.post()
+    bench.bus.adapter.receive(groupFrame)
+    bench.bus.adapter.receive(foreignUnicast)
+    XCTAssertTrue(
+      bench.run { bench.done.filter { $0.direction == .receive }.count == 2 })
+    let all = bench.done.filter { $0.direction == .receive }.map { bench.bytes(of: $0) }
+    XCTAssertEqual(all, [broadcast, groupFrame])
     bench.assertClean()
   }
 
@@ -492,12 +533,15 @@ final class NodeDriverTests: XCTestCase {
     let bench = try Bench(ecm())
     guard case .success = await bench.start() else { return XCTFail("did not start") }
     let endpoint = try XCTUnwrap(bench.endpoint)
-    let groups: [[UInt8]] = [[0x01, 0, 0x5e, 0, 0, 1], [0x33, 0x33, 0, 0, 0, 1]]
+    let groups: [NetworkHardwareAddress] = [
+      NetworkHardwareAddress(0x01, 0, 0x5e, 0, 0, 1),
+      NetworkHardwareAddress(0x33, 0x33, 0, 0, 0, 1),
+    ]
     let before = bench.bus.adapter.packetFilter
     guard case .success = endpoint.setReceiveFilter(NetworkReceiveFilter(multicast: groups)) else {
       return XCTFail("filter refused")
     }
-    XCTAssertTrue(bench.run { bench.bus.adapter.multicast == groups })
+    XCTAssertTrue(bench.run { bench.bus.adapter.multicast == groups.map(\.bytes) })
     guard case .success = endpoint.setReceiveFilter(NetworkReceiveFilter(promiscuous: true)) else {
       return XCTFail("filter refused")
     }
@@ -507,7 +551,7 @@ final class NodeDriverTests: XCTestCase {
     // An individual address is not a group to listen to.
     guard
       case .failure(.invalidRequest) = endpoint.setReceiveFilter(
-        NetworkReceiveFilter(multicast: [[0x02, 0, 0, 0, 0, 1]]))
+        NetworkReceiveFilter(multicast: [NetworkHardwareAddress(0x02, 0, 0, 0, 0, 1)]))
     else { return XCTFail("an individual address was accepted") }
     guard case .failure(.invalidRequest) = endpoint.framesWaiting(queue: 1) else {
       return XCTFail("a queue the interface does not have was accepted")
@@ -627,6 +671,7 @@ final class NodeDriverTests: XCTestCase {
     guard case .success = await bench.start() else { return XCTFail("did not start") }
     XCTAssertEqual(bench.manager.info.properties["power.wakeCapable"], .bool(true))
     XCTAssertEqual(UsbNetworkNodeDriver.manifestEntry.power.wakeEvents, ["network"])
+    XCTAssertEqual(try XCTUnwrap(bench.endpoint).description.wakeOnPattern, true)
     let session = try XCTUnwrap(bench.bus.sessions.values.first)
     XCTAssertTrue(bench.run { session.outstanding > 0 })
     guard case .success = await bench.driver.suspend(target: .standby) else {

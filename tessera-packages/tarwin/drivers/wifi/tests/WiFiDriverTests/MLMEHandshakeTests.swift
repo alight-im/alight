@@ -31,7 +31,15 @@ final class MLMEHandshakeTests: XCTestCase {
 
   /// Compose a beacon body for the scripted network: exact fixed fields,
   /// SSID, DS channel and the WPA2-PSK/CCMP RSN element.
-  private func beaconBody(managementProtectionRequired: Bool = false) -> [UInt8] {
+  private func wmmParameterElement() -> [UInt8] {
+    var element: [UInt8] = [
+      WiFiElements.ID.vendorSpecific, 24, 0x00, 0x50, 0xf2, 2, 1, 1, 0, 0,
+    ]
+    element.append(contentsOf: [UInt8](repeating: 0, count: 16))
+    return element
+  }
+
+  private func beaconBody(managementProtectionRequired: Bool = false, wmm: Bool = false) -> [UInt8] {
     var body: [UInt8] = [UInt8](repeating: 1, count: 8)
     body.append(contentsOf: [100, 0])
     body.append(contentsOf: [0x01, 0x00])
@@ -39,20 +47,25 @@ final class MLMEHandshakeTests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 6])
     body.append(
       contentsOf: WiFiElements.composeRSN(
         managementProtectionCapable: managementProtectionRequired,
         managementProtectionRequired: managementProtectionRequired))
+    if wmm { body.append(contentsOf: wmmParameterElement()) }
     return body
   }
 
   private func managementFrame(
-    kind: WiFiFrames.Kind, from: [UInt8], to: [UInt8], bssid: [UInt8], body: [UInt8]
+    kind: WiFiFrames.Kind, from: [UInt8], to: [UInt8], bssid: [UInt8], body: [UInt8],
+    protected: Bool = false
   ) -> [UInt8] {
     guard
       let frame = WiFiFrames.encode(
-        kind: kind, receiver: to, transmitter: from, bssid: bssid, sequence: 1, body: body)
+        kind: kind, receiver: to, transmitter: from, bssid: bssid, sequence: 1,
+        protected: protected, body: body)
     else { fatalError("test frame encode failed") }
     return frame
   }
@@ -60,16 +73,18 @@ final class MLMEHandshakeTests: XCTestCase {
   /// Drive the machine through scan, authentication and association
   /// against the scripted access point, returning the machine mid
 /// handshake and the actions of the association response step.
-  private func reachHandshake(_ mlme: inout WiFiMLME, managementProtectionRequired: Bool = false) {
+  private func reachHandshake(
+    _ mlme: inout WiFiMLME, managementProtectionRequired: Bool = false, wmm: Bool = false
+  ) {
     var actions = mlme.advance(.start(atNs: 0))
     XCTAssertEqual(2, actions.count)
-    guard case .scanChannel(6, let dwell) = actions[0], dwell == WiFiMLME.dwellNs,
+    guard case .scanChannel(6, nil, let dwell, _) = actions[0], dwell == WiFiMLME.dwellNs,
       case .transmit = actions[1]
     else { return XCTFail("scan did not open with tune and probe: \(actions)") }
     // A beacon arrives during the dwell.
     let beacon = managementFrame(
       kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap,
-      body: beaconBody(managementProtectionRequired: managementProtectionRequired))
+      body: beaconBody(managementProtectionRequired: managementProtectionRequired, wmm: wmm))
     actions = mlme.advance(.frame(beacon, signal: -40, channel: 6, atNs: 1000))
     XCTAssertEqual([], actions)
     // The scan ends at the dwell boundary; authentication begins.
@@ -82,21 +97,29 @@ final class MLMEHandshakeTests: XCTestCase {
     XCTAssertEqual(0, fields.algorithm)
     XCTAssertEqual(1, fields.sequence)
     // The access point answers with a successful open-system sequence 2.
+    // The exact bytes reported on another channel are stale or hostile
+    // cross-channel evidence first: they cannot advance authentication.
     let answer = managementFrame(
       kind: .authentication, from: ap, to: sta, bssid: ap,
       body: WiFiFrames.encodeAuthentication(algorithm: 0, sequence: 2, status: 0))
+    XCTAssertEqual([], mlme.advance(.frame(answer, signal: -40, channel: 1, atNs: 1999)))
     actions = mlme.advance(.frame(answer, signal: -40, channel: 6, atNs: 2000))
     guard actions.count == 1, case .transmit(let request) = actions[0]
     else { return XCTFail("no association request transmitted: \(actions)") }
     guard let decodedRequest = try? WiFiFrames.decode(request)
     else { return XCTFail("association request malformed") }
     XCTAssertEqual(.associationRequest, decodedRequest.kind)
+    if wmm {
+      XCTAssertEqual(WiFiElements.composeWMMInformation(), Array(decodedRequest.body.suffix(9)))
+    }
     // The association response carries status zero and an association ID.
     var responseBody: [UInt8] = [0x01, 0x00, 0, 0, 7, 0xc0]
-    responseBody.append(
-      contentsOf: WiFiElements.composeRSN(
-        managementProtectionCapable: managementProtectionRequired,
-        managementProtectionRequired: managementProtectionRequired))
+    guard let responseRates = WiFiFrames.stationRatesBody()
+    else { return XCTFail("rate fixture") }
+    responseBody.append(contentsOf: responseRates)
+    if wmm { responseBody.append(contentsOf: wmmParameterElement()) }
+    // Ordinary non-FT association responses carry Supported Rates but no
+    // RSN element; the scan record remains the network's security evidence.
     let response = managementFrame(
       kind: .associationResponse, from: ap, to: sta, bssid: ap, body: responseBody)
     actions = mlme.advance(.frame(response, signal: -40, channel: 6, atNs: 3000))
@@ -115,6 +138,94 @@ final class MLMEHandshakeTests: XCTestCase {
         body: WiFiFrames.dataBody(eapol: eapol))
     else { fatalError("eapol frame encode failed") }
     return frame
+  }
+
+  func testContradictoryAssociationRateOrSecurityEvidenceNeverAssociates() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    _ = mlme.advance(.start(atNs: 0))
+    let beacon = managementFrame(
+      kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap, body: beaconBody())
+    _ = mlme.advance(.frame(beacon, signal: -40, channel: 6, atNs: 1000))
+    _ = mlme.advance(.tick(atNs: WiFiMLME.dwellNs + 1))
+    let authentication = managementFrame(
+      kind: .authentication, from: ap, to: sta, bssid: ap,
+      body: WiFiFrames.encodeAuthentication(algorithm: 0, sequence: 2, status: 0))
+    _ = mlme.advance(.frame(authentication, signal: -40, channel: 6, atNs: 2000))
+    guard case .associating = mlme.state else { return XCTFail("not associating") }
+
+    func responseBody(includeRates: Bool, managementProtection: Bool?) -> [UInt8] {
+      var body: [UInt8] = [0x01, 0x00, 0, 0, 7, 0xc0]
+      if includeRates, let rates = WiFiFrames.stationRatesBody() { body.append(contentsOf: rates) }
+      if let managementProtection {
+        body.append(contentsOf: WiFiElements.composeRSN(
+          managementProtectionCapable: managementProtection,
+          managementProtectionRequired: managementProtection))
+      }
+      return body
+    }
+    func answer(includeRates: Bool, managementProtection: Bool?, atNs: UInt64) -> [WiFiMLME.Action] {
+      let frame = managementFrame(
+        kind: .associationResponse, from: ap, to: sta, bssid: ap,
+        body: responseBody(includeRates: includeRates, managementProtection: managementProtection))
+      return mlme.advance(.frame(frame, signal: -40, channel: 6, atNs: atNs))
+    }
+
+    // The response's own Supported Rates evidence is mandatory. An RSN
+    // element is normally absent outside fast transition; when present it
+    // may not contradict the semantic policy scan evidence admitted.
+    XCTAssertEqual([], answer(includeRates: false, managementProtection: nil, atNs: 3000))
+    guard case .associating = mlme.state else { return XCTFail("rateless answer associated") }
+    XCTAssertEqual([], answer(includeRates: true, managementProtection: true, atNs: 3001))
+    guard case .associating = mlme.state else { return XCTFail("contradictory answer associated") }
+    XCTAssertEqual([], answer(includeRates: true, managementProtection: nil, atNs: 3002))
+    guard case .handshake(0) = mlme.state else {
+      return XCTFail("valid answer did not open the handshake")
+    }
+  }
+
+  func testWMMAssociationUsesQoSDataForHandshakeEvidence() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    reachHandshake(&mlme, wmm: true)
+    XCTAssertTrue(mlme.associationUsesQoS)
+    let anonce = [UInt8](repeating: 0x5a, count: 32)
+    guard
+      let message1 = WiFiKeys.composeKeyFrame(
+        pairwise: true, install: false, acknowledge: true, micKCK: nil, secure: false,
+        encryptedKeyData: false, keyLength: 16, replayCounter: 10, nonce: anonce, keyData: [])
+    else { return XCTFail("message 1 composition failed") }
+    let actions = mlme.advance(.frame(eapolFrame(message1), signal: -40, channel: 6, atNs: 4000))
+    guard actions.count == 1, case .transmit(let reply) = actions[0],
+      let decoded = try? WiFiFrames.decode(reply)
+    else { return XCTFail("no QoS message 2 transmitted: \(actions)") }
+    XCTAssertEqual(.qosData, decoded.kind)
+    XCTAssertEqual(0, decoded.qosControl)
+    XCTAssertNotNil(WiFiFrames.eapolPayload(of: decoded.body))
+  }
+
+  func testContradictoryAssociationWMMEvidenceNeverAssociates() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    _ = mlme.advance(.start(atNs: 0))
+    let beacon = managementFrame(
+      kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap, body: beaconBody(wmm: true))
+    _ = mlme.advance(.frame(beacon, signal: -40, channel: 6, atNs: 1000))
+    _ = mlme.advance(.tick(atNs: WiFiMLME.dwellNs + 1))
+    let authentication = managementFrame(
+      kind: .authentication, from: ap, to: sta, bssid: ap,
+      body: WiFiFrames.encodeAuthentication(algorithm: 0, sequence: 2, status: 0))
+    _ = mlme.advance(.frame(authentication, signal: -40, channel: 6, atNs: 2000))
+    var responseBody: [UInt8] = [0x01, 0x00, 0, 0, 7, 0xc0]
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rate fixture") }
+    responseBody.append(contentsOf: rates)
+    // The scan said WMM but the answer omits it. The frame-form contract
+    // is contradictory, so the machine stays associating rather than
+    // guessing whether EAPOL and data are QoS or non-QoS.
+    let response = managementFrame(
+      kind: .associationResponse, from: ap, to: sta, bssid: ap, body: responseBody)
+    XCTAssertEqual([], mlme.advance(.frame(response, signal: -40, channel: 6, atNs: 3000)))
+    guard case .associating = mlme.state else {
+      return XCTFail("contradictory WMM evidence associated")
+    }
+    XCTAssertFalse(mlme.associationUsesQoS)
   }
 
   func testFullHandshakeReachesConnected() throws {
@@ -188,6 +299,36 @@ final class MLMEHandshakeTests: XCTestCase {
     else { return XCTFail("missing message 4 or connection: \(actions)") }
     XCTAssertEqual(0xc007, associationID)
     guard case .connected = mlme.state else { return XCTFail("not connected") }
+
+    // Link quality begins as the scan evidence the association consumed,
+    // rather than pretending a new connection knows nothing about the link.
+    var quality = try XCTUnwrap(mlme.linkQuality)
+    XCTAssertEqual(-40, quality.latestSignalDbm)
+    XCTAssertEqual(1000, quality.latestAtNs)
+    XCTAssertEqual(-40, quality.latestBeaconSignalDbm)
+    XCTAssertEqual(1, quality.sampleCount)
+    // A louder beacon of another BSS is not evidence about this link.
+    let foreign: [UInt8] = [0x02, 0x00, 0x00, 0x00, 0xcc, 0xdd]
+    let foreignBeacon = managementFrame(
+      kind: .beacon, from: foreign, to: WiFiFrames.broadcast, bssid: foreign,
+      body: beaconBody())
+    _ = mlme.advance(.frame(foreignBeacon, signal: -20, channel: 6, atNs: 5500))
+    quality = try XCTUnwrap(mlme.linkQuality)
+    XCTAssertEqual(-40, quality.latestSignalDbm)
+    XCTAssertEqual(1000, quality.latestAtNs)
+    XCTAssertEqual(1, quality.sampleCount)
+    // A beacon of the associated BSS refreshes both the latest sample and
+    // the beacon baseline at the composition clock's exact time.
+    let connectedBeacon = managementFrame(
+      kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap,
+      body: beaconBody())
+    XCTAssertEqual([], mlme.advance(.frame(connectedBeacon, signal: -52, channel: 6, atNs: 6000)))
+    quality = try XCTUnwrap(mlme.linkQuality)
+    XCTAssertEqual(-52, quality.latestSignalDbm)
+    XCTAssertEqual(6000, quality.latestAtNs)
+    XCTAssertEqual(-52, quality.latestBeaconSignalDbm)
+    XCTAssertEqual(6000, quality.latestBeaconAtNs)
+    XCTAssertEqual(2, quality.sampleCount)
   }
 
   /// Pad a GTK KDE to the key wrap's input shape with zero padding; the
@@ -254,6 +395,54 @@ final class MLMEHandshakeTests: XCTestCase {
     guard case .handshake(1) = mlme.state else { return XCTFail("state disturbed") }
   }
 
+  func testActiveProbeUsesAFreshRandomizedScanAddress() throws {
+    var draws: [[UInt8]?] = [
+      [0x10, 0x20, 0x30, 0x40, 0x50, 0x60] + [UInt8](repeating: 0, count: 26),
+      [0x71, 0x62, 0x53, 0x44, 0x35, 0x26] + [UInt8](repeating: 0, count: 26),
+    ]
+    guard
+      var mlme = WiFiMLME(
+        station: sta, ssid: Array(network.utf8), passphrase: Array(passphrase.utf8),
+        channels: [6],
+        entropy: {
+          guard !draws.isEmpty else { return nil }
+          return draws.removeFirst()
+        })
+    else { return XCTFail("mlme construction failed") }
+
+    struct MissingScanEvidence: Error {}
+    func scanEvidence(atNs: UInt64) throws -> (address: [UInt8], probeTransmitter: [UInt8]) {
+      let actions = mlme.advance(.start(atNs: atNs))
+      guard actions.count == 2,
+        case .scanChannel(_, _, _, .some(let address)) = actions[0],
+        case .transmit(let probeBytes) = actions[1],
+        let probe = try? WiFiFrames.decode(probeBytes)
+      else { throw MissingScanEvidence() }
+      return (address, probe.transmitter)
+    }
+
+    let first = try scanEvidence(atNs: 0)
+    XCTAssertEqual(first.address, first.probeTransmitter)
+    XCTAssertNotEqual(first.address, sta)
+    XCTAssertEqual(0x02, first.address[0] & 0x03)
+    let second = try scanEvidence(atNs: 10_000)
+    XCTAssertEqual(second.address, second.probeTransmitter)
+    XCTAssertNotEqual(second.address, first.address)
+    XCTAssertNotEqual(second.address, sta)
+    XCTAssertEqual(0x02, second.address[0] & 0x03)
+  }
+
+  func testMissingScanEntropyMakesScanningPassiveRatherThanIdentifying() throws {
+    guard
+      var mlme = WiFiMLME(
+        station: sta, ssid: Array(network.utf8), passphrase: Array(passphrase.utf8),
+        channels: [6], entropy: { nil })
+    else { return XCTFail("mlme construction failed") }
+    let actions = mlme.advance(.start(atNs: 0))
+    guard actions.count == 1, case .scanChannel(_, _, _, .none) = actions[0]
+    else { return XCTFail("scan was not passive-only: \(actions)") }
+  }
+
   func testScanEmptyAndTimeouts() throws {
     guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
     _ = mlme.advance(.start(atNs: 0))
@@ -277,6 +466,8 @@ final class MLMEHandshakeTests: XCTestCase {
     foreignBody.append(WiFiElements.ID.ssid)
     foreignBody.append(UInt8(otherName.count))
     foreignBody.append(contentsOf: otherName)
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rate fixture") }
+    foreignBody.append(contentsOf: rates)
     foreignBody.append(contentsOf: WiFiElements.composeRSN())
     let beacon = managementFrame(
       kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap, body: foreignBody)
@@ -297,6 +488,8 @@ final class MLMEHandshakeTests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rate fixture") }
+    body.append(contentsOf: rates)
     let beacon = managementFrame(
       kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap, body: body)
     _ = mlme.advance(.frame(beacon, signal: -20, channel: 6, atNs: 1000))
@@ -492,6 +685,31 @@ final class MLMEHandshakeTests: XCTestCase {
     guard case .failed(.tornDown(8)) = mlme.state else {
       return XCTFail("valid protected teardown not honored")
     }
+    XCTAssertNil(mlme.linkQuality)
+  }
+
+  func testPMFConnectionRejectsPlaintextUnicastTeardownAndHonorsProtectedEvidence() throws {
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    guard connectFully(&mlme, managementProtectionRequired: true) != nil
+    else { return XCTFail("pmf connection failed") }
+    // The MLME cannot itself decrypt CCMP, but the hardware contract
+    // preserves the Protected Frame bit only after decrypting and
+    // authenticating a protected frame. The plaintext byte pattern below
+    // is therefore exactly what a spoofing peer can emit, while the
+    // protected version represents the hardware's post-decryption delivery.
+    let plaintext = managementFrame(
+      kind: .deauthentication, from: ap, to: sta, bssid: ap,
+      body: WiFiFrames.encodeReason(8))
+    XCTAssertEqual([], mlme.advance(.frame(plaintext, signal: -40, channel: 6, atNs: 70_000)))
+    guard case .connected = mlme.state else {
+      return XCTFail("plaintext robust teardown disturbed a PMF connection")
+    }
+    let protected = managementFrame(
+      kind: .deauthentication, from: ap, to: sta, bssid: ap,
+      body: WiFiFrames.encodeReason(8), protected: true)
+    XCTAssertEqual(
+      [.clearKeys, .failed(.tornDown(8))],
+      mlme.advance(.frame(protected, signal: -40, channel: 6, atNs: 70_001)))
   }
 
   func testPMFRequiredNetworkWithoutIGTKNeverConnects() throws {

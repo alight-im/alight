@@ -1,5 +1,5 @@
-/// The station MLME: scan, open-system authentication, association and
-/// the WPA2 four-way handshake as one explicit state machine.
+/// The station MLME: scan, authentication, association and the WPA2 or
+/// WPA3-personal key establishment as one explicit state machine.
 ///
 /// Every transition is a pure decision over the current state, one input
 /// and the composition's clock. The machine emits exact actions for the
@@ -16,8 +16,18 @@ public struct WiFiMLME {
   public enum Action: Equatable {
     /// Transmit these exact frame bytes.
     case transmit([UInt8])
-    /// Begin listening on one channel for scan evidence.
-    case scanChannel(UInt8, dwellNs: UInt64)
+    /// Tune to the operational channel of the selected network before
+    /// association traffic. Scanning can end on a different channel, so
+    /// authentication never relies on incidental radio state.
+    case tune(WiFiChannel, maximumTransmitPowerdBm: Int?)
+    /// Begin listening on one channel for scan evidence. The power ceiling
+    /// is the regulatory evidence applying to that channel and must be
+    /// enforced for any probe the machine emits beside the tune action.
+    /// `scanAddress` is the randomized individual address the radio must
+    /// accept while scanning when active probes are possible; nil means no
+    /// randomized-address evidence exists and scanning is passive only.
+    case scanChannel(
+      WiFiChannel, maximumTransmitPowerdBm: Int?, dwellNs: UInt64, scanAddress: [UInt8]?)
     /// Install the pairwise temporal key and group key with the hardware;
     /// the exact moment is after message 3 verifies and before message 4
     /// is emitted, so no unprotected data can leak and no protected frame
@@ -92,9 +102,39 @@ public struct WiFiMLME {
   /// The station's own hardware address.
   public let station: [UInt8]
 
-  /// Channels scanned in order. The driver's initial implementation is
-  /// the 2.4 GHz band channels 1...13 in ascending order.
-  public let channels: [UInt8]
+  /// Band-qualified primary channels scanned in configuration order.
+  /// Integer literals in source remain the historical 2.4 GHz spelling;
+  /// runtime values carry their band explicitly so channel 1 in 2.4 GHz can
+  /// never be confused with channel 1 in 6 GHz.
+  public let channels: [WiFiChannel]
+  /// The composition's regulatory-domain evidence. Scan admission, probe
+  /// behavior and transmit-power ceilings all come from these rules; a
+  /// channel without affirmative evidence is never scanned.
+  public let regulatoryDomain: WiFiRegulatoryDomain
+  private struct ScanEntry: Equatable {
+    let channel: WiFiChannel
+    let decision: WiFiRegulatoryDecision
+  }
+  /// The channels of this scan attempt after regulatory filtering, frozen
+  /// at scan start so evidence arriving during one attempt cannot change
+  /// the machine's ordering underneath it.
+  private var scanEntries: [ScanEntry] = []
+  /// The randomized locally-administered individual address of the
+  /// current scan attempt, or nil when fresh entropy was unavailable and
+  /// active probing is therefore impossible. It is redrawn at every scan
+  /// start and never used for authentication, association or data.
+  private var scanAddress: [UInt8]?
+  /// The channel the machine has most recently instructed hardware to use.
+  /// Association traffic tunes explicitly when this differs from the
+  /// candidate's channel rather than relying on the final scan position.
+  private var tunedChannel: WiFiChannel?
+  /// The power ceiling of the most recent tune action. A separate validity
+  /// bit is needed because nil is itself a valid ceiling value (no tighter
+  /// ceiling than hardware capability); scanning and association must still
+  /// retune when network regulatory evidence lowers that value on the same
+  /// channel.
+  private var tunedPowerIsSet = false
+  private var tunedMaximumTransmitPowerdBm: Int?
 
   /// Hardware entropy for the handshake's supplicant nonce. The nonce is
   /// random per handshake; deriving it from handshake-visible material
@@ -112,6 +152,19 @@ public struct WiFiMLME {
   /// protocol instance is bound to one commit exchange and retransmission
   /// of stale commit state across attempts is never valid evidence.
   private var sae: WiFiSAE?
+
+  /// Whether the successful association response negotiated the WMM/QoS
+  /// data form. EAPOL and ordinary network data use QoS data only on this
+  /// exact evidence; legacy networks keep the non-QoS form. The value is
+  /// reset with every association's key state.
+  public private(set) var associationUsesQoS = false
+
+  /// Link-quality evidence of the connected association, seeded from the
+  /// scan observation being joined and updated only by frames whose
+  /// transmitter address is the associated BSSID on its channel. Nil before
+  /// connection and after teardown; absence is exact evidence, never a
+  /// zero-dBm placeholder.
+  public private(set) var linkQuality: WiFiLinkQuality?
 
   // Handshake state, present only while `state` is in handshake.
   private var target: WiFiScanTable.Record?
@@ -148,8 +201,9 @@ public struct WiFiMLME {
   /// pass their shared `WiFiSequenceNumbers`; the nil default is a private
   /// counter for offline or association-only use.
   public init?(
-    station: [UInt8], ssid: [UInt8], passphrase: [UInt8], channels: [UInt8]? = nil,
-    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil
+    station: [UInt8], ssid: [UInt8], passphrase: [UInt8], channels: [WiFiChannel]? = nil,
+    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil,
+    regulatoryDomain: WiFiRegulatoryDomain = .conservativeWorldwide
   ) {
     guard station.count == 6, (1...32).contains(ssid.count),
       let pmk = WiFiCrypto.pairwiseMasterKey(passphrase: passphrase, ssid: ssid)
@@ -157,7 +211,8 @@ public struct WiFiMLME {
     self.station = station
     self.ssid = ssid
     credential = .psk(pmk: pmk)
-    self.channels = channels ?? Array(1...13)
+    self.channels = channels ?? WiFiChannel.band2GHzChannels(1...13)
+    self.regulatoryDomain = regulatoryDomain
     self.entropy = entropy
     sharedSequenceNumbers = sequenceNumbers
     self.table = WiFiScanTable()
@@ -170,15 +225,17 @@ public struct WiFiMLME {
   /// The password has no length contract beyond non-emptiness; the
   /// PBKDF2 passphrase bounds are a WPA2 artifact.
   public init?(
-    station: [UInt8], ssid: [UInt8], saePassword: [UInt8], channels: [UInt8]? = nil,
-    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil
+    station: [UInt8], ssid: [UInt8], saePassword: [UInt8], channels: [WiFiChannel]? = nil,
+    entropy: @escaping () -> [UInt8]?, sequenceNumbers: WiFiSequenceNumbers? = nil,
+    regulatoryDomain: WiFiRegulatoryDomain = .conservativeWorldwide
   ) {
     guard station.count == 6, (1...32).contains(ssid.count), !saePassword.isEmpty
     else { return nil }
     self.station = station
     self.ssid = ssid
     credential = .sae(password: saePassword)
-    self.channels = channels ?? Array(1...13)
+    self.channels = channels ?? WiFiChannel.band2GHzChannels(1...13)
+    self.regulatoryDomain = regulatoryDomain
     self.entropy = entropy
     sharedSequenceNumbers = sequenceNumbers
     self.table = WiFiScanTable()
@@ -197,8 +254,10 @@ public struct WiFiMLME {
     case start(atNs: UInt64)
     /// The composition's clock advanced; deadlines are re-evaluated.
     case tick(atNs: UInt64)
-    /// One complete frame arrived, already FCS-validated by hardware.
-    case frame([UInt8], signal: Int, channel: UInt8, atNs: UInt64)
+    /// One complete frame arrived, already FCS-validated by hardware. The
+    /// channel is band-qualified because hardware reported it and is never
+    /// inferred from frame bytes.
+    case frame([UInt8], signal: Int, channel: WiFiChannel, atNs: UInt64)
   }
 
   /// Feed one input; returns the actions the hardware contract and the
@@ -219,30 +278,71 @@ public struct WiFiMLME {
   /// same body with the wildcard SSID; this driver probes directed
   /// because the network it serves is known by name, and a probe the
   /// network answers is stronger evidence than a passive dwell alone.
+  /// Active probes use the scan attempt's randomized locally-administered
+  /// address, never the station address whose continuity would make the
+  /// scan trackable. Without fresh entropy the correct behavior is passive
+  /// scanning, not a privacy-losing probe.
   private mutating func probeRequest() -> [UInt8]? {
-    guard let body = WiFiFrames.probeRequestBody(ssid: ssid) else { return nil }
+    guard let scanAddress, let body = WiFiFrames.probeRequestBody(ssid: ssid) else { return nil }
     return WiFiFrames.encode(
-      kind: .probeRequest, receiver: WiFiFrames.broadcast, transmitter: station,
+      kind: .probeRequest, receiver: WiFiFrames.broadcast, transmitter: scanAddress,
       bssid: WiFiFrames.broadcast, sequence: nextSequence(), body: body)
   }
 
-  /// Enter one scan channel: tune the radio and emit the directed probe.
-  /// The probe is best-effort evidence gathering; a hardware refusal of
-  /// it is the composition's problem, not a scan failure, because passive
-  /// evidence on the same channel remains valid.
+  /// Draw the scan attempt's randomized individual address. The local
+  /// bit is set and the group bit cleared exactly; the station address is
+  /// never used even in the vanishingly unlikely event that the random
+  /// bits reproduce it. Nil means the entropy source supplied no fresh
+  /// evidence, in which case scanning remains passive.
+  private func randomizedScanAddress() -> [UInt8]? {
+    guard let random = entropy(), random.count >= 6 else { return nil }
+    var address = Array(random.prefix(6))
+    address[0] = (address[0] & 0xfe) | 0x02
+    if address == station { address[address.count - 1] ^= 1 }
+    return address
+  }
+
+  /// Enter one admitted scan channel: tune the radio and emit the directed
+  /// probe only when the regulatory evidence permits initiating scan
+  /// transmissions. Passive scanning still gathers beacons and probe
+  /// responses, so lack of active-scan permission is never a reason to
+  /// treat the channel as absent.
   private mutating func enterChannel(_ index: Int, atNs: UInt64) -> [Action] {
+    let entry = scanEntries[index]
     state = .scanning(channelIndex: index)
     deadlineNs = atNs &+ WiFiMLME.dwellNs
-    var actions: [Action] = [.scanChannel(channels[index], dwellNs: WiFiMLME.dwellNs)]
-    if let probe = probeRequest() { actions.append(.transmit(probe)) }
+    tunedChannel = entry.channel
+    tunedPowerIsSet = true
+    tunedMaximumTransmitPowerdBm = entry.decision.maximumTransmitPowerdBm
+    var actions: [Action] = [
+      .scanChannel(
+        entry.channel, maximumTransmitPowerdBm: entry.decision.maximumTransmitPowerdBm,
+        dwellNs: WiFiMLME.dwellNs, scanAddress: scanAddress),
+    ]
+    if entry.decision.use.probesActively, let probe = probeRequest() {
+      actions.append(.transmit(probe))
+    }
     return actions
   }
 
   private mutating func start(atNs: UInt64) -> [Action] {
-    guard !channels.isEmpty else { return [.failed(.scanEmpty)] }
     table = WiFiScanTable()
+    scanAddress = randomizedScanAddress()
     target = nil
     sae = nil
+    associationUsesQoS = false
+    linkQuality = nil
+    tunedChannel = nil
+    tunedPowerIsSet = false
+    tunedMaximumTransmitPowerdBm = nil
+    scanEntries = channels.compactMap { channel in
+      let decision = regulatoryDomain.decision(for: channel)
+      return decision.use.scannable ? ScanEntry(channel: channel, decision: decision) : nil
+    }
+    guard !scanEntries.isEmpty else {
+      state = .failed(.scanEmpty)
+      return [.failed(.scanEmpty)]
+    }
     return enterChannel(0, atNs: atNs)
   }
 
@@ -252,7 +352,7 @@ public struct WiFiMLME {
     case .scanning(let index):
       guard atNs >= deadlineNs else { return [] }
       let next = index + 1
-      if next < channels.count {
+      if next < scanEntries.count {
         return enterChannel(next, atNs: atNs)
       }
       guard let record = table.candidate(ssid: ssid, atNs: atNs, policy: selectionPolicy) else {
@@ -288,10 +388,28 @@ public struct WiFiMLME {
     }
   }
 
+  /// Actions needed before transmitting operational traffic on `channel`.
+  /// Scanning may finish on a later channel than the selected candidate;
+  /// without this explicit transition authentication would be emitted on
+  /// whatever frequency the scan happened to end on.
+  private mutating func operationalTuneActions(
+    for channel: WiFiChannel, observation: WiFiRegulatoryObservation?
+  ) -> [Action] {
+    let power = regulatoryDomain.powerCeiling(for: channel, constrainedBy: observation)
+    guard tunedChannel != channel || !tunedPowerIsSet
+      || tunedMaximumTransmitPowerdBm != power
+    else { return [] }
+    tunedChannel = channel
+    tunedPowerIsSet = true
+    tunedMaximumTransmitPowerdBm = power
+    return [.tune(channel, maximumTransmitPowerdBm: power)]
+  }
+
   private mutating func beginAuthentication(
     _ record: WiFiScanTable.Record, atNs: UInt64, attempt: Int = 0
   ) -> [Action] {
     target = record
+    associationUsesQoS = false
     state = .authenticating(attempt: attempt)
     deadlineNs = atNs &+ WiFiMLME.responseTimeoutNs
     switch credential {
@@ -306,7 +424,8 @@ public struct WiFiMLME {
         state = .failed(.authenticationRejected)
         return [.failed(.authenticationRejected)]
       }
-      return [.transmit(frame)]
+      return operationalTuneActions(for: record.channel, observation: record.regulatory)
+        + [.transmit(frame)]
     case .sae(let password):
       guard var exchange = WiFiSAE(password: password, address1: station, address2: record.bssid),
         let commit = exchange.composeCommit(entropy: entropy)
@@ -324,7 +443,8 @@ public struct WiFiMLME {
         state = .failed(.authenticationRejected)
         return [.failed(.authenticationRejected)]
       }
-      return [.transmit(frame)]
+      return operationalTuneActions(for: record.channel, observation: record.regulatory)
+        + [.transmit(frame)]
     }
   }
 
@@ -398,7 +518,7 @@ public struct WiFiMLME {
       pmkid = sae?.pmkid
     }
     guard let body = WiFiFrames.associationRequestBody(
-      ssid: ssid, keyManagement: keyManagement, pmkid: pmkid),
+      ssid: ssid, keyManagement: keyManagement, pmkid: pmkid, wmm: record.hasWMM),
       let frame = WiFiFrames.encode(
         kind: .associationRequest, receiver: record.bssid, transmitter: station,
         bssid: record.bssid, sequence: nextSequence(), body: body)
@@ -410,7 +530,7 @@ public struct WiFiMLME {
   }
 
   private mutating func frame(
-    _ bytes: [UInt8], signal: Int, channel: UInt8, atNs: UInt64
+    _ bytes: [UInt8], signal: Int, channel: WiFiChannel, atNs: UInt64
   ) -> [Action] {
     let decoded: WiFiFrames.Frame
     do {
@@ -424,11 +544,20 @@ public struct WiFiMLME {
     // group-addressed robust frames cannot use CCMP and are validated
     // here through BIP before their reason is believed.
     if [.deauthentication, .disassociation].contains(decoded.kind),
-      let record = target, decoded.transmitter == record.bssid
+      let record = target, channel == record.channel, decoded.transmitter == record.bssid
     {
       var authenticated = false
       if decoded.receiver == station, WiFiFrames.decodeReason(decoded.body) != nil {
-        authenticated = true
+        // Once PMF key material exists, a unicast robust teardown is
+        // credible only after the hardware has authenticated its CCMP
+        // protection. The hardware contract preserves the Protected Frame
+        // bit as that evidence; accepting plaintext here would let any
+        // spoofed frame tear down a protected association even though the
+        // peer cannot know the pairwise key.
+        let connectedWithManagementProtection: Bool
+        if case .connected = state { connectedWithManagementProtection = sessionIntegrityKey != nil }
+        else { connectedWithManagementProtection = false }
+        authenticated = !connectedWithManagementProtection || decoded.protectedFrame
       } else if WiFiManagementProtection.isGroupAddressedRobustTeardown(decoded),
         managementProtectionActive(record), let integrity = sessionIntegrityKey,
         let packetNumber = WiFiManagementProtection.validate(
@@ -448,12 +577,28 @@ public struct WiFiMLME {
         }
       }
     }
+    // Connected link quality is transmitter-address evidence, never a
+    // security proof of origin. A frame carrying the associated BSSID on
+    // the association channel is relevant to the wireless
+    // service's quality report even when the protocol machine will discard
+    // it as noise for state-machine purposes. Teardown above runs first,
+    // so an authenticated teardown cannot also manufacture newer quality.
+    if case .connected = state, let record = target, channel == record.channel,
+      decoded.transmitter == record.bssid
+    {
+      linkQuality?.record(
+        signalDbm: signal, beacon: decoded.kind == .beacon, atNs: atNs)
+    }
     // Frames not addressed to this station or broadcast are never the
     // station's business. Scan evidence is the one exception, where
     // beacons and probe responses of any network feed the table.
     switch state {
-    case .scanning:
-      guard [.beacon, .probeResponse].contains(decoded.kind),
+    case .scanning(let index):
+      // Hardware owns channel evidence. A frame reported on anything but
+      // the channel the machine just tuned is stale or hostile cross-band
+      // evidence and cannot refresh the scan table.
+      guard scanEntries.indices.contains(index), scanEntries[index].channel == channel,
+        [.beacon, .probeResponse].contains(decoded.kind),
         let announcement = WiFiFrames.decodeAnnouncement(decoded.body)
       else { return [] }
       _ = table.observe(
@@ -461,7 +606,7 @@ public struct WiFiMLME {
         observedChannel: channel, atNs: atNs)
       return []
     case .authenticating(let attempt):
-      guard let record = target, decoded.kind == .authentication,
+      guard let record = target, channel == record.channel, decoded.kind == .authentication,
         decoded.transmitter == record.bssid, decoded.receiver == station,
         let authentication = WiFiFrames.decodeAuthentication(decoded.body)
       else { return [] }
@@ -474,7 +619,7 @@ public struct WiFiMLME {
       }
       return beginAssociation(record, atNs: atNs)
     case .associating:
-      guard let record = target, decoded.kind == .associationResponse,
+      guard let record = target, channel == record.channel, decoded.kind == .associationResponse,
         decoded.transmitter == record.bssid, decoded.receiver == station,
         let response = WiFiFrames.decodeAssociationResponse(decoded.body)
       else { return [] }
@@ -482,13 +627,45 @@ public struct WiFiMLME {
         state = .failed(.associationRejected)
         return [.failed(.associationRejected)]
       }
+      // A successful association response is still unauthenticated bytes
+      // until the handshake, but it cannot lower the rate evidence that
+      // admitted this candidate. Ordinary non-FT association responses do
+      // not carry an RSN element, so absence is correct rather than a
+      // downgrade. When one is present (notably fast-transition forms
+      // outside this driver's implemented association kinds), malformed or
+      // semantically different security evidence contradicts the scan
+      // record and is noise rather than association evidence.
+      let usesSAE: Bool
+      if case .sae = credential { usesSAE = true } else { usesSAE = false }
+      guard let responseRates = WiFiElements.rateEvidence(response.elements),
+        responseRates.admitsStation(
+          supportedRateUnits: WiFiElements.stationSupportedRateUnits, usesSAE: usesSAE)
+      else { return [] }
+      switch WiFiElements.rsn(response.elements) {
+      case .none: break
+      case .some(.some(let responseSecurity)) where responseSecurity == record.security: break
+      default: return []
+      }
+      let responseWMM: Bool
+      switch WiFiElements.wmmParameter(response.elements) {
+      case .some(.some(let value)): responseWMM = value
+      case .some(.none): return []
+      case .none: responseWMM = false
+      }
+      // WMM capability is part of the frame-form contract the association
+      // will use. A legitimate response repeats the capability evidence
+      // that was scanned; either direction of contradiction makes the
+      // correct data-frame form unknowable, so fail closed.
+      guard responseWMM == record.hasWMM else { return [] }
+      associationUsesQoS = responseWMM
       associationID = response.associationID
       state = .handshake(stage: 0)
       deadlineNs = atNs &+ WiFiMLME.handshakeTimeoutNs
       replayStarted = false
       return []
     case .handshake(let stage):
-      guard let record = target, decoded.kind == .data,
+      guard let record = target, channel == record.channel,
+        [.data, .qosData].contains(decoded.kind),
         decoded.transmitter == record.bssid, decoded.receiver == station,
         let payload = WiFiFrames.eapolPayload(of: decoded.body),
         let keyFrame = WiFiKeys.parseKeyFrame(payload)
@@ -503,7 +680,7 @@ public struct WiFiMLME {
       // the four-way handshake: the network retransmits, and a proof
       // failure never tears the connection down on unauthenticated
       // evidence.
-      if decoded.kind == .data, let record = target,
+      if [.data, .qosData].contains(decoded.kind), let record = target, channel == record.channel,
         decoded.transmitter == record.bssid, decoded.receiver == station,
         let payload = WiFiFrames.eapolPayload(of: decoded.body),
         let keyFrame = WiFiKeys.parseKeyFrame(payload)
@@ -584,7 +761,8 @@ public struct WiFiMLME {
           keyData: WiFiElements.composeRSN(
             managementProtectionCapable: true, keyManagement: messageKeyManagement)),
         let frame = WiFiFrames.encode(
-          kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+          kind: associationUsesQoS ? .qosData : .data,
+          receiver: record.bssid, transmitter: station, bssid: record.bssid,
           sequence: nextSequence(), toDS: true,
           body: WiFiFrames.dataBody(eapol: reply))
       else { return failHandshake() }
@@ -621,7 +799,8 @@ public struct WiFiMLME {
           replayCounter: keyFrame.replayCounter, nonce: [UInt8](repeating: 0, count: 32),
           keyData: []),
         let frame = WiFiFrames.encode(
-          kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+          kind: associationUsesQoS ? .qosData : .data,
+          receiver: record.bssid, transmitter: station, bssid: record.bssid,
           sequence: nextSequence(), toDS: true,
           body: WiFiFrames.dataBody(eapol: reply))
       else { return failHandshake() }
@@ -631,6 +810,8 @@ public struct WiFiMLME {
       integrityPacketNumber = group.integrity?.initialPacketNumber ?? 0
       groupReplayStarted = false
       state = .connected(associationID: associationID)
+      linkQuality = WiFiLinkQuality(
+        scanSignalDbm: record.signal, observedAtNs: record.observedAtNs)
       return [
         .installKeys(
           pairwise: derived.temporal, group: group.key, groupIdentifier: group.identifier,
@@ -673,7 +854,8 @@ public struct WiFiMLME {
         encryptedKeyData: false, keyLength: 16, replayCounter: keyFrame.replayCounter,
         nonce: [UInt8](repeating: 0, count: 32), keyData: []),
       let frame = WiFiFrames.encode(
-        kind: .data, receiver: record.bssid, transmitter: station, bssid: record.bssid,
+        kind: associationUsesQoS ? .qosData : .data,
+        receiver: record.bssid, transmitter: station, bssid: record.bssid,
         sequence: nextSequence(), toDS: true,
         body: WiFiFrames.dataBody(eapol: reply))
     else { return [] }
@@ -699,6 +881,8 @@ public struct WiFiMLME {
     // The exchange object holds the association's pairwise master key;
     // it is key material of the torn-down association and dies with it.
     sae = nil
+    associationUsesQoS = false
+    linkQuality = nil
     sessionKCK = nil
     sessionKEK = nil
     sessionIntegrityKey = nil

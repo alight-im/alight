@@ -63,15 +63,17 @@ private final class ConnectionHarness {
 
 private func wireSegment(
   sequence: UInt32, acknowledgment: UInt32, flags: TcpFlags,
-  window: UInt16 = 4_000, payload: [UInt8] = [], options: TcpHeaderOptions = TcpHeaderOptions()
+  window: UInt16 = 4_000, urgentPointer: UInt16 = 0, payload: [UInt8] = [],
+  options: TcpHeaderOptions = TcpHeaderOptions()
 ) -> [UInt8] {
-  var bytes = [UInt8](repeating: 0, count: 256)
+  var bytes = [UInt8](repeating: 0, count: 256 + payload.count)
   return payload.withUnsafeBufferPointer { payloadBytes in
     bytes.withUnsafeMutableBufferPointer { output in
       guard let length = tcpWriteSegment(
         into: output, sourcePort: 2_000, destinationPort: 1_000,
         sequence: TcpSequenceNumber(sequence), acknowledgment: TcpSequenceNumber(acknowledgment),
-        flags: flags, window: window, options: options, payload: payloadBytes)
+        flags: flags, window: window, urgentPointer: urgentPointer,
+        options: options, payload: payloadBytes)
       else { fatalError("test segment does not fit") }
       return Array(output[..<length])
     }
@@ -160,6 +162,64 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     syn.removeAll()
   }
 
+  func testReceiverSwsWindowUpdatesAreWireVisibleOnlyAtTheRfcIncrement() {
+    let harness = ConnectionHarness(iss: 1_000, mss: 100) { configuration in
+      configuration.localWindowScale = 0
+    }
+    _ = harness.capture { emit in
+      XCTAssertTrue(harness.core.openActive(now: 1_000, emit: emit))
+    }
+    var options = TcpHeaderOptions()
+    options.maximumSegmentSize = 100
+    let synAckBytes = wireSegment(
+      sequence: 5_000, acknowledgment: 1_001, flags: [.syn, .ack], options: options)
+    _ = withView(synAckBytes) { view in
+      harness.capture { emit in
+        _ = harness.core.input(view, ipMark: nil, now: 2_000, emit: emit)
+      }
+    }
+    XCTAssertEqual(harness.core.state, .established)
+
+    let fill = [UInt8](repeating: 3, count: 1_024)
+    let fillBytes = wireSegment(sequence: 5_001, acknowledgment: 1_001, flags: [.ack], payload: fill)
+    let fillAcks = withView(fillBytes) { view in
+      harness.capture { emit in
+        _ = harness.core.input(view, ipMark: nil, now: 3_000, emit: emit)
+      }
+    }
+    XCTAssertEqual(fillAcks.last?.transmit.window, 0)
+    XCTAssertEqual(fillAcks.last?.transmit.acknowledgment, TcpSequenceNumber(6_025))
+
+    var firstRead = [UInt8](repeating: 0, count: 50)
+    let smallReadEmissions = firstRead.withUnsafeMutableBufferPointer { output in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.receive(into: output, now: 4_000, emit: emit), 50)
+      }
+    }
+    XCTAssertTrue(smallReadEmissions.isEmpty,
+      "the first fifty freed bytes remain below the connection's MSS-sized SWS increment")
+
+    var secondRead = [UInt8](repeating: 0, count: 50)
+    let windowUpdate = secondRead.withUnsafeMutableBufferPointer { output in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.receive(into: output, now: 5_000, emit: emit), 50)
+      }
+    }
+    XCTAssertEqual(windowUpdate.count, 1)
+    XCTAssertEqual(windowUpdate[0].transmit.window, 100)
+    XCTAssertEqual(windowUpdate[0].transmit.acknowledgment, TcpSequenceNumber(6_025))
+    XCTAssertEqual(windowUpdate[0].transmit.cause, .acknowledgment)
+
+    var thirdRead = [UInt8](repeating: 0, count: 50)
+    let withheldAgain = thirdRead.withUnsafeMutableBufferPointer { output in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.receive(into: output, now: 6_000, emit: emit), 50)
+      }
+    }
+    XCTAssertTrue(withheldAgain.isEmpty,
+      "after reopening one increment, another small read starts withholding again")
+  }
+
   func testSimultaneousOpenWaitsInSynReceivedUntilAck() {
     let harness = ConnectionHarness(iss: 10_000)
     _ = harness.capture { emit in
@@ -219,6 +279,40 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     let read = output.withUnsafeMutableBufferPointer { harness.core.receive(into: $0) }
     XCTAssertEqual(read, 8)
     XCTAssertEqual(output, first + second)
+  }
+
+  func testUrgentMarkedPayloadRemainsOrdinaryInStreamSequenceSpace() {
+    let harness = ConnectionHarness(iss: 1_000)
+    _ = harness.capture { emit in _ = harness.core.openActive(now: 0, emit: emit) }
+    let synAckBytes = wireSegment(sequence: 5_000, acknowledgment: 1_001, flags: [.syn, .ack])
+    _ = withView(synAckBytes) { view in
+      harness.capture { emit in _ = harness.core.input(view, ipMark: nil, now: 1, emit: emit) }
+    }
+
+    // RFC 9293 urgent processing is in-stream in Tarwin because LibTessera
+    // exposes no out-of-band surface. The URG flag and pointer therefore
+    // neither drop nor reorder the bytes they mark.
+    let payload: [UInt8] = [9, 8, 7, 6]
+    let urgentBytes = wireSegment(
+      sequence: 5_001, acknowledgment: 1_001, flags: [.ack, .urg], urgentPointer: 4,
+      payload: payload)
+    _ = withView(urgentBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertTrue(events.dataAvailable)
+      }
+    }
+    guard let acknowledgmentDeadline = harness.core.delayedAcknowledgmentTimer()
+    else { return XCTFail("urgent-marked in-stream payload did not become cumulative acknowledgment state") }
+    var output = [UInt8](repeating: 0, count: 4)
+    XCTAssertEqual(output.withUnsafeMutableBufferPointer { harness.core.receive(into: $0) }, 4)
+    XCTAssertEqual(output, payload)
+
+    let acknowledgments = harness.capture { emit in
+      XCTAssertTrue(harness.core.delayedAcknowledgmentExpired(now: acknowledgmentDeadline, emit: emit))
+    }
+    XCTAssertEqual(acknowledgments.last?.transmit.acknowledgment, TcpSequenceNumber(5_005))
+    XCTAssertEqual(acknowledgments.last?.transmit.cause, .delayedAcknowledgment)
   }
 
   func testRetransmissionTimeoutRepairsHandshakeSyn() {

@@ -5,7 +5,7 @@ import UsbHost
 // operations the connection manager is built of, and the enumerator that
 // walks the router tree.
 
-public enum Usb4AccessError: Error, Equatable {
+public enum Usb4AccessError: Error, Equatable, Sendable {
   case refused(Usb4ConfigError)
   case timedOut
   case channel(DriverError)
@@ -104,10 +104,26 @@ public struct Usb4RouterNode: Equatable, Sendable {
   public var route: Usb4Route
   public var vendorID: UInt16
   public var deviceID: UInt16
+  /// The router-unique ID of ROUTER_CS_7 and ROUTER_CS_8 when the router
+  /// answered its required configuration space. Unlike a route string this
+  /// survives unplugging and replugging at another port.
+  public var uid: UInt64?
+  /// Validated device-ROM identity evidence. Absence means the router has
+  /// no usable DROM or does not implement the operation; it is never filled
+  /// in from strings or descriptors of another device.
+  public var drom: Usb4DromIdentity?
+  /// Why DROM evidence was read but could not be trusted. An unsupported
+  /// operation is legitimate absence and is not recorded as an error.
+  public var dromError: Usb4DromError?
   public var depth: Int
   public var maxPort: Int
   public var upstreamPort: Int
   public var adapters: [Usb4Adapter]
+
+  /// The exact identity a tunnel-approval service may display and remember.
+  public var identity: Usb4DeviceIdentity {
+    Usb4DeviceIdentity(vendorID: vendorID, deviceID: deviceID, uid: uid, drom: drom)
+  }
 }
 
 /// The fabric as one enumeration pass found it, host router first.
@@ -142,8 +158,12 @@ public struct Usb4Enumerator {
     while !queue.isEmpty {
       let route = queue.removeFirst()
       guard seen.insert(route.raw).inserted, route.depth <= 6 else { continue }
+      // One control read covers the router identity, topology fields and
+      // the two UID dwords at ROUTER_CS_7/8. Reading them together keeps
+      // enumeration at one router-space access per router rather than making
+      // identity a second pass whose cost scales with history.
       guard case let .success(routerSpace) = channel.readConfig(
-        route: route, space: .router, offset: 0, length: 4, delay: delay, now: &now)
+        route: route, space: .router, offset: 0, length: 9, delay: delay, now: &now)
       else {
         topology.inaccessible.append((route, 0))
         continue
@@ -185,10 +205,26 @@ public struct Usb4Enumerator {
           queue.append(route.down(UInt8(number)))
         }
       }
+      var drom: Usb4DromIdentity?
+      var dromError: Usb4DromError?
+      if route != .host {
+        switch channel.readDrom(route: route, delay: delay, now: &now) {
+        case let .success(identity):
+          drom = identity
+        case .failure(.operation(.unsupported)):
+          // A router without a DROM operation is within the architecture.
+          // Approval receives the configuration-space identity alone.
+          break
+        case let .failure(error):
+          dromError = error
+        }
+      }
       topology.routers.append(
         Usb4RouterNode(
           route: route, vendorID: UInt16(truncatingIfNeeded: routerSpace[0]),
-          deviceID: UInt16(truncatingIfNeeded: routerSpace[0] >> 16), depth: depth, maxPort: maxPort,
+          deviceID: UInt16(truncatingIfNeeded: routerSpace[0] >> 16),
+          uid: UInt64(routerSpace[7]) | UInt64(routerSpace[8]) << 32,
+          drom: drom, dromError: dromError, depth: depth, maxPort: maxPort,
           upstreamPort: upstreamPort, adapters: adapters))
     }
     return topology

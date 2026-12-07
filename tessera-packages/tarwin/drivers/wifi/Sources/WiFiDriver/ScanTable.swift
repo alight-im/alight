@@ -13,11 +13,25 @@ public struct WiFiScanTable {
   public struct Record: Equatable {
     public let bssid: [UInt8]
     public let ssid: [UInt8]
-    public let channel: UInt8
+    public let channel: WiFiChannel
     /// Receive signal strength in the hardware contract's signed dBm
     /// scale. Stronger is less negative.
     public let signal: Int
     public let security: WiFiElements.RSNEvidence?
+    /// Strictly parsed supported-rate evidence of the announcement. The
+    /// mandatory basic-rate subset is part of candidate admission: the
+    /// station cannot join a BSS that requires a rate it does not implement.
+    public let rates: WiFiElements.WiFiRateEvidence
+    /// Strictly parsed Country and Power Constraint claims of this exact
+    /// announcement. They are evidence only: a composition may use them to
+    /// narrow independently authoritative regulatory policy but the network
+    /// can never widen scanning, channel availability or power through them.
+    public let regulatory: WiFiRegulatoryObservation?
+    /// True when the announcement carries an exact WMM Parameter element.
+    /// This is QoS capability evidence, not permission to invent admission
+    /// control or power-save behavior: the driver uses it only to choose
+    /// the QoS data frame form with best-effort TID zero.
+    public let hasWMM: Bool
     /// The table clock time of the latest observation.
     public let observedAtNs: UInt64
   }
@@ -42,10 +56,10 @@ public struct WiFiScanTable {
   /// older record wholesale; scan evidence is never merged piecemeal.
   public mutating func observe(
     bssid: [UInt8], announcement: WiFiFrames.NetworkAnnouncement, signal: Int,
-    observedChannel: UInt8, atNs: UInt64
+    observedChannel: WiFiChannel, atNs: UInt64
   ) -> Bool {
     guard bssid.count == 6, let ssid = WiFiElements.ssid(announcement.elements),
-      !ssid.isEmpty
+      !ssid.isEmpty, let rates = WiFiElements.rateEvidence(announcement.elements)
     else { return false }
     let security: WiFiElements.RSNEvidence?
     switch WiFiElements.rsn(announcement.elements) {
@@ -53,19 +67,52 @@ public struct WiFiScanTable {
     case .some(.none): return false  // Malformed RSN evidence.
     case .none: security = nil
     }
-    // The channel comes from the DS parameters element when present and
-    // from the hardware observation channel otherwise; a malformed DS
-    // element is malformed evidence for the whole frame.
-    var channel: UInt8
-    switch WiFiElements.dsChannel(announcement.elements) {
-    case .some(.some(let value)): channel = value
+    // Regulatory elements are parsed before the record exists. Malformed
+    // or duplicated singleton regulatory evidence refuses the whole
+    // announcement just as malformed RSN evidence does: partial regulatory
+    // state is worse than no observation because transmit power is a
+    // compliance boundary.
+    let country: WiFiCountryEvidence?
+    switch WiFiElements.country(announcement.elements) {
+    case .some(.some(let evidence)): country = evidence
     case .some(.none): return false
-    case .none: channel = observedChannel
+    case .none: country = nil
+    }
+    let powerConstraint: UInt8
+    switch WiFiElements.powerConstraint(announcement.elements) {
+    case .some(.some(let value)): powerConstraint = value
+    case .some(.none): return false
+    case .none: powerConstraint = 0
+    }
+    let regulatory = country.map {
+      WiFiRegulatoryObservation(country: $0, powerConstraintDb: powerConstraint)
+    }
+    let hasWMM: Bool
+    switch WiFiElements.wmmParameter(announcement.elements) {
+    case .some(.some(let value)): hasWMM = value
+    case .some(.none): return false
+    case .none: hasWMM = false
+    }
+
+    // The channel comes from the hardware. A DS parameters element is
+    // meaningful only in the 2.4 GHz band and must corroborate that exact
+    // observation; accepting a contradictory element would let a frame
+    // heard on one frequency create candidate evidence for another. The
+    // element is absent on the 5 and 6 GHz bands, where the hardware's
+    // band-qualified observation is the only exact channel evidence.
+    let channel = observedChannel
+    switch WiFiElements.dsChannel(announcement.elements) {
+    case .some(.some(let value)):
+      guard observedChannel.band == .band2GHz,
+        WiFiChannel(band: .band2GHz, number: value) == observedChannel
+      else { return false }
+    case .some(.none): return false
+    case .none: break
     }
     expire(atNs: atNs)
     let record = Record(
       bssid: bssid, ssid: ssid, channel: channel, signal: signal, security: security,
-      observedAtNs: atNs)
+      rates: rates, regulatory: regulatory, hasWMM: hasWMM, observedAtNs: atNs)
     if let index = records.firstIndex(where: { $0.bssid == bssid }) {
       records[index] = record
       return true
@@ -115,7 +162,11 @@ public struct WiFiScanTable {
     /// Protected management frames are not optional under SAE — the
     /// exchange's whole purpose is defeated by unprotected teardown —
     /// so the network must advertise capability and BIP-CMAC-128
-    /// outright rather than only when it requires protection.
+    /// outright rather than only when it requires protection. The driver
+    /// implements only hunting-and-pecking password-element derivation;
+    /// because 6 GHz requires hash-to-element even when no membership
+    /// selector says so, a 6 GHz SAE network is evidence but not a
+    /// candidate until that derivation exists.
     case wpa3SAE
   }
 
@@ -126,8 +177,12 @@ public struct WiFiScanTable {
   /// configuration, and a network is never reached through a candidate
   /// its own policy contradicts.
   public func candidate(ssid: [UInt8], atNs: UInt64, policy: SelectionPolicy = .wpa2PSK) -> Record? {
+    let usesSAE = policy == .wpa3SAE
     let eligible = records.filter {
       atNs &- $0.observedAtNs < lifetimeNs && $0.ssid == ssid
+        && !(usesSAE && $0.channel.band == .band6GHz)
+        && $0.rates.admitsStation(
+          supportedRateUnits: WiFiElements.stationSupportedRateUnits, usesSAE: usesSAE)
         && ($0.security.map { security in
           switch policy {
           case .wpa2PSK:

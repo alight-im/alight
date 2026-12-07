@@ -59,9 +59,10 @@ is written from the binding and nothing holds it to real hardware.
 
 ## Not here
 
-- The manager runtime that joins standard `gpio-ranges` on a GPIO
-  controller to `PinGPIOController` does not exist yet, the binding's
-  interrupt controller part, and vendor compatibles with their quirks.
-- A conformer of `PinctrlSingleEnvironment`, and the manager code that
-  maps a device's `pinctrl-N` properties onto states: the driver runtime
-  does not exist yet.
+- The binding's interrupt-controller part and vendor compatibles with
+  their quirks.
+- A production conformer of `PinctrlSingleEnvironment`. The platform
+  composition layer already joins standard `gpio-ranges` to
+  `PinGPIOController` and resolves a consumer's `pinctrl-N` state nodes;
+  what remains here is the driver-runtime environment that gives
+  `PinctrlSingleDriver` its register block and lifecycle services.

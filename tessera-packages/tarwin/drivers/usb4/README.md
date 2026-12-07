@@ -44,7 +44,21 @@ space gives its type, a trained lane adapter (a nonzero current speed in
 below it. Every router and adapter is read exactly once; what cannot be
 read is listed in `inaccessible` rather than guessed. `readConfig` and
 `writeConfig` are the waited-for form of the channel's operations, pumping
-`service` through a delay source.
+`service` through a delay source. Device-router enumeration also reads the
+stable router UID and validated DROM identity, so a device is recognised as
+itself rather than as the accidental port at which it appeared.
+
+`Drom.swift` implements native USB4 router operations over ROUTER_CS_9,
+ROUTER_CS_25 and ROUTER_CS_26, with bounded polling and distinct unsupported,
+operation-failure and timeout evidence. The DROM reader performs the
+architecture's dword-aligned, sixteen-dword-maximum reads, exact arbitrary
+byte alignment and strict revision-3 image validation: UID CRC-8, data
+CRC32C, reserved length bits, entry boundaries, printable ASCII identity
+strings, the USB4 product descriptor and lane-port entries. Well-formed
+unknown entries remain extensibility, but a malformed or corrupt image
+contributes no partial identity. PCIe approval now receives
+`Usb4DeviceIdentity`: silicon vendor/device, stable UID and validated DROM
+names and product identifiers when the router proves them.
 
 `Usb4Tunneling` (`Tunnels.swift`) establishes USB3, PCIe and DisplayPort
 tunnels: the lane chain to a device router is traced through the topology,
@@ -132,16 +146,17 @@ forgets the interface's state and rebuilds both at resume, as above.
 
 DisplayPort bandwidth allocation mode, display-policy driven pairing and
 activation, USB3 isochronous bandwidth allocation and reclaim, interdomain
-service, retimer access, the DROM's richer device identity for the approval
-decision, and protocol-ring tunnel data paths beyond the control channel.
+service, retimer access, and protocol-ring tunnel data paths beyond the
+control channel.
 
 ## Simulation
 
 `Usb4Simulation` is a memory-backed host interface plus a router network:
 the NHI emulation consumes posted transmit descriptors, answers their
 packets through the network, fills posted receive descriptors with the
-answers and with plug events the routers raise, and can be told to corrupt
-a frame or go silent. Tests cover the wire formats (including the CRC32C
+answers and with plug events the routers raise, models native router
+operations including DROM_READ, and can be told to corrupt a frame, go
+silent or leave an operation valid forever. Tests cover the wire formats (including the CRC32C
 vector), read/write round trips, refusal of absent routers, retries after
 corruption, timeout of a dead fabric, fabric enumeration with bounded
 access counts, and plug/unplug events in both directions. `HotplugTests`

@@ -13,7 +13,7 @@ public enum WiFiP256 {
   /// A 256-bit unsigned integer as four little-endian 64-bit limbs.
   /// Arithmetic on values of this type is exact wrapping computer
   /// arithmetic; the modular operations below reduce explicitly.
-  public struct Word: Equatable {
+  public struct Word: Equatable, Sendable {
     public var limbs: [UInt64]
 
     /// The zero value.

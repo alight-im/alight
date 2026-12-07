@@ -57,6 +57,16 @@ public struct VirtioNetMultiQueue: ~Copyable {
   /// unlike the pairs command, §5.1.6.5.6.2 keys nothing on placement.
   private var rssTransmitLimit: UInt32?
   private var rssOutstanding = false
+  /// The receive-filtering lane of the same control queue: which mode
+  /// commands and MAC tables the device has acknowledged, what target
+  /// program is in flight and the one outstanding filtering command.
+  /// Filtering commands share the one-outstanding-command serialization of
+  /// the control queue with activation and RSS.
+  public private(set) var rxFilter = NetRxFilterSteering()
+  /// Whether VIRTIO_NET_F_CTRL_RX was negotiated. Without it the driver
+  /// MUST NOT issue filtering commands; exact family filtering is then
+  /// software-only and programming targets are accepted as no-ops.
+  public let receiveFilteringNegotiated: Bool
 
   /// Build the per-pair owners. `queueSizes` is one `(receive, transmit)`
   /// virtqueue size per chosen pair in pair order; the sizes may differ
@@ -67,10 +77,12 @@ public struct VirtioNetMultiQueue: ~Copyable {
   /// and `establishedControl()`.
   public init?(
     maximum: UInt32, chosen: UInt32, controlQueue: Bool,
-    queueSizes: [(receive: Int, transmit: Int)], epoch: UInt64
+    queueSizes: [(receive: Int, transmit: Int)], epoch: UInt64,
+    receiveFiltering: Bool = false
   ) {
     guard let plan = NetMultiQueue(maximum: maximum, chosen: chosen, controlQueue: controlQueue),
-      queueSizes.count == Int(chosen), epoch != 0
+      queueSizes.count == Int(chosen), epoch != 0,
+      !receiveFiltering || controlQueue
     else { return nil }
     var lanes: [VirtioNetPairLane] = []
     lanes.reserveCapacity(queueSizes.count)
@@ -83,16 +95,21 @@ public struct VirtioNetMultiQueue: ~Copyable {
     self.plan = plan
     self.lanes = lanes
     self.epoch = epoch
+    receiveFilteringNegotiated = receiveFiltering
   }
 
   /// Build equal-sized queues, the common virtio-net composition.
-  public init?(maximum: UInt32, chosen: UInt32, controlQueue: Bool, queueSize: Int, epoch: UInt64) {
+  public init?(
+    maximum: UInt32, chosen: UInt32, controlQueue: Bool, queueSize: Int, epoch: UInt64,
+    receiveFiltering: Bool = false
+  ) {
     guard NetMultiQueue(maximum: maximum, chosen: chosen, controlQueue: controlQueue) != nil
     else { return nil }
     self.init(
       maximum: maximum, chosen: chosen, controlQueue: controlQueue,
       queueSizes: [(receive: Int, transmit: Int)](
-        repeating: (queueSize, queueSize), count: Int(chosen)), epoch: epoch)
+        repeating: (queueSize, queueSize), count: Int(chosen)), epoch: epoch,
+      receiveFiltering: receiveFiltering)
   }
 
   private func lane(_ pair: UInt32) -> VirtioNetPairLane? {
@@ -127,7 +144,7 @@ public struct VirtioNetMultiQueue: ~Copyable {
   /// RSS command is outstanding no activation is issued: the control queue
   /// carries one outstanding command at a time in this composition.
   public mutating func activation() -> UInt32? {
-    guard !broken, !rssOutstanding else { return nil }
+    guard !broken, !rssOutstanding, rxFilter.outstanding == nil else { return nil }
     return plan.activation()
   }
 
@@ -136,7 +153,7 @@ public struct VirtioNetMultiQueue: ~Copyable {
   /// as §5.1.6.5.6.1 keys it.
   @discardableResult
   public mutating func placedActivation() -> Bool {
-    guard !broken, !rssOutstanding else { return false }
+    guard !broken, !rssOutstanding, rxFilter.outstanding == nil else { return false }
     return plan.placedActivation()
   }
 
@@ -172,6 +189,7 @@ public struct VirtioNetMultiQueue: ~Copyable {
     _ configuration: NetRssConfiguration, capabilities: NetRssCapabilities
   ) -> [UInt8]? {
     guard !broken, !rssOutstanding, plan.requestedPairs == nil,
+      rxFilter.outstanding == nil,
       lanes.allSatisfy({ $0.receiveEstablished })
     else { return nil }
     return netRssCommandBytes(
@@ -188,7 +206,7 @@ public struct VirtioNetMultiQueue: ~Copyable {
   public mutating func placedRss(
     _ configuration: NetRssConfiguration, capabilities: NetRssCapabilities
   ) -> Bool {
-    guard !broken, !rssOutstanding,
+    guard !broken, !rssOutstanding, rxFilter.outstanding == nil,
       rssCommandBytes(configuration, capabilities: capabilities) != nil
     else { return false }
     rssOutstanding = true
@@ -221,6 +239,56 @@ public struct VirtioNetMultiQueue: ~Copyable {
 
   /// Whether an RSS command is outstanding on the control queue.
   public var rssCommandOutstanding: Bool { rssOutstanding }
+
+  /// Whether a receive-filtering command is outstanding on the control
+  /// queue.
+  public var rxFilterCommandOutstanding: Bool { rxFilter.outstanding != nil }
+
+  /// Begin programming the device towards one filtering target. True means
+  /// the program was accepted; when CTRL_RX was never negotiated the target
+  /// is accepted as a no-op because exact admission is software-only and
+  /// there is simply nothing to program. False means the composition is
+  /// broken or the target is not wire-valid.
+  @discardableResult
+  public mutating func programReceiveFilter(_ target: NetRxFilterState) -> Bool {
+    guard !broken else { return false }
+    guard receiveFilteringNegotiated else { return true }
+    return rxFilter.program(target: target)
+  }
+
+  /// The filtering command to publish on the control queue next, or nil
+  /// while any control command of any kind is outstanding. As with
+  /// activation and RSS, the single owning caller publishes what it vended
+  /// before asking for anything else: the vend is idempotent until
+  /// `placedRxFilter` records it.
+  public func pendingRxFilterCommand() -> NetRxFilterCommand? {
+    guard !broken, receiveFilteringNegotiated, !rssOutstanding,
+      plan.requestedPairs == nil
+    else { return nil }
+    return rxFilter.nextCommand()
+  }
+
+  /// Record the vended filtering command placed in the control queue's
+  /// available ring. False when another control command kind became
+  /// outstanding first: nothing may then be published for this lane.
+  @discardableResult
+  public mutating func placedRxFilter() -> Bool {
+    guard !broken, !rssOutstanding, plan.requestedPairs == nil else { return false }
+    return rxFilter.placed()
+  }
+
+  /// Apply one validated completion of the outstanding filtering command.
+  /// An accepted command becomes part of the filtering in force; a refusal
+  /// abandons the rest of the program with the divergence visible in the
+  /// lane's `converged`. Malformed completion evidence breaks the whole
+  /// device composition closed.
+  @discardableResult
+  public mutating func completeRxFilter(_ ack: NetControlAck) -> Bool {
+    guard !broken else { return false }
+    let completed = rxFilter.complete(ack)
+    if rxFilter.broken { broken = true }
+    return completed && !broken
+  }
 
   /// Publish one validated frame or receive posting on the lane its ring
   /// record names. The record's queue word is the zero-based pair and its
@@ -384,6 +452,7 @@ public struct VirtioNetMultiQueue: ~Copyable {
     plan = fresh
     rssTransmitLimit = nil
     rssOutstanding = false
+    rxFilter.reset()
     epoch = newEpoch
     return true
   }

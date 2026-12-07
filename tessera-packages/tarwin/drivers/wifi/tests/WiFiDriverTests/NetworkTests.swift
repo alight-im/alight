@@ -51,7 +51,7 @@ final class WiFiNetworkTests: XCTestCase {
     var frames: [[UInt8]] = []
     var refuse = false
     struct Refusal: Error {}
-    func tune(channel: UInt8) throws {}
+    func tune(channel: WiFiChannel, maximumTransmitPowerdBm: Int?, scanAddress: [UInt8]?) throws {}
     func transmit(_ frame: [UInt8]) throws {
       if refuse { throw Refusal() }
       frames.append(frame)
@@ -134,6 +134,31 @@ final class WiFiNetworkTests: XCTestCase {
     XCTAssertEqual(decoded.bssid, Array(ethernet[0..<6]))
     XCTAssertEqual(Array(decoded.body[6...]), Array(ethernet[12...]))
     XCTAssertEqual(rig.completions, [NetFrameDone(direction: .transmit, queue: 0, id: id, epoch: Rig.epoch, bytes: UInt32(ethernet.count))!])
+  }
+
+  func testQoSAssociationTransmitsAndReceivesQoSData() {
+    let rig = Rig()
+    rig.dataPath.connected(usesQoS: true)
+    let ethernet = rig.ethernet(payload: [8, 8, 8])
+    _ = rig.send(ethernet)
+    rig.service()
+    guard let radio = rig.hardware.frames.first,
+      let decoded = try? WiFiFrames.decode(radio)
+    else { return XCTFail("no QoS radio transmission") }
+    XCTAssertEqual(.qosData, decoded.kind)
+    XCTAssertEqual(0, decoded.qosControl)
+    XCTAssertNotNil(WiFiEthernetTranslation.body(ethernet: ethernet))
+    var body = WiFiEthernetTranslation.snapPrefix
+    body += [0x08, 0x00, 8, 8, 8]
+    let inbound = WiFiFrames.encode(
+      kind: .qosData, receiver: Rig.station, transmitter: Rig.bssid,
+      bssid: [2, 0, 0, 0, 0, 8], sequence: 0, fromDS: true, protected: true,
+      body: body)!
+    let post = rig.post(slot: 6)
+    rig.service()
+    XCTAssertTrue(rig.dataPath.received(frame: inbound))
+    rig.service()
+    XCTAssertTrue(rig.completions.contains { $0.id == post })
   }
 
   func testReceiveIsTranslatedIntoPostedBuffer() {

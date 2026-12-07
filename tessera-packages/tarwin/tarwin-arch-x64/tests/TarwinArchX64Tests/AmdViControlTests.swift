@@ -93,10 +93,23 @@ import Testing
   #expect(stoppedEvents.rawValue == control.rawValue & ~(UInt64(1) << 2))
   #expect(stoppedEvents.withEventLogEnabled(true) == control)
 
+  let eventInterruptOnly = control.withEventLogEnabled(false).withEventInterruptEnabled(true)
+  #expect(!eventInterruptOnly.eventLogEnabled)
+  #expect(eventInterruptOnly.eventInterruptEnabled)
+  #expect(control.withEventInterruptEnabled(false).rawValue == control.rawValue & ~(UInt64(1) << 3))
+
   let stoppedRequests = control.withPageRequestLogEnabled(false)
   #expect(!stoppedRequests.pageRequestLogEnabled)
   #expect(stoppedRequests.rawValue == control.rawValue & ~(UInt64(1) << 13))
   #expect(stoppedRequests.withPageRequestLogEnabled(true) == control)
+
+  let pageInterruptOnly = control.withPageRequestLogEnabled(false)
+    .withPageRequestInterruptEnabled(true)
+  #expect(!pageInterruptOnly.pageRequestLogEnabled)
+  #expect(pageInterruptOnly.pageRequestInterruptEnabled)
+  #expect(
+    control.withPageRequestInterruptEnabled(false).rawValue
+      == control.rawValue & ~(UInt64(1) << 14))
 
   #expect(
     X64AmdViControl.supportedRunningImage(

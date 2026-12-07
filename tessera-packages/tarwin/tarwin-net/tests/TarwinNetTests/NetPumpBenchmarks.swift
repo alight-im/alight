@@ -61,7 +61,7 @@ final class NetPumpBenchmarkTests: XCTestCase {
   /// A segment for no connection is offered to the listeners on its own
   /// destination port only: the listeners on other ports cost it nothing.
   func testListenerDemuxCostDoesNotGrowWithListenersOnOtherPorts() {
-    let pump = NetPump(capacity: 4)
+    let pump = NetPump(capacity: 4, listenerCapacity: 20_001)
     func listener(_ port: UInt16) -> TcpListener {
       TcpListener(
         serverEntitled: true, local: [192, 0, 2, 2], port: port, interface: 1, epoch: 1,

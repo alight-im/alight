@@ -42,10 +42,15 @@ Transactions are bounded by `SPILimits.framesPerTransfer`.
   diagnostics.
 
 The PL022 has one chip-select output, driven active low. Board routing
-that multiplexes more devices behind GPIO expanders, or a peripheral whose
-select is active high, must be represented by honest board control logic
-rather than by inventing extra chip selects or silently driving the wrong
-polarity in this driver.
+that assigns one GPIO line to each logical device is represented by
+`SPIGPIOChipSelectController`: construction parks every line inactive,
+each transfer rewrites the logical target to the upstream select, asserts
+exactly the selected line and deselects it after success or failure. GPIO
+and device polarity evidence must agree electrically; contradictory or
+unsupported firmware evidence is refused before the first device-visible
+write. A demultiplexer or expander whose lines are not one direct GPIO per
+device still needs its own board control surface rather than invented chip
+selects.
 TI synchronous serial and Microwire frame formats are not Motorola SPI and
 are deliberately not claimed as `SPI` support. Interrupt-driven and DMA
 transfer engines are unnecessary for this synchronous family endpoint and
@@ -79,5 +84,5 @@ snapshots.
 - Peripheral-mode operation, TI synchronous serial format, Microwire
   format, interrupt-driven asynchronous completion and DMA. None is part of
   the presently implemented Motorola SPI host family surface.
-- Multiple chip selects behind board-level demultiplexers; these need real
-  firmware/board evidence and a GPIO-controlled select layer.
+- Board-level demultiplexers and expanders that are not one direct GPIO per
+  device; these need their own exact firmware evidence and control surface.

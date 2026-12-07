@@ -187,18 +187,24 @@ conditions are implemented and regression-tested.
     the worker wake deadline. The ≤ 8 µs round-trip target remains
     unmeasured on reference hardware.
 
-RFC 6724 mechanism evidence: `IPv6AddressPolicyTable` is fixed-memory
-composable policy configuration, with exact-prefix replacement, removal,
-move and longest-prefix lookup. The source selector consumes it as an
-override/fallback layer and the new destination selector orders usable
-destination/source pairs through rules 2–10, including scoped comparison,
-mobility reversal, custom precedence/labels, native-transition evidence,
-mapped IPv4 participation and stable ties. Wire-order conformance tests and
+RFC 6724 mechanism and per-interface composition evidence:
+`IPv6AddressPolicyTable` is fixed-memory composable policy configuration,
+with exact-prefix replacement, removal, move and longest-prefix lookup.
+The source selector consumes it as an override/fallback layer and the
+destination selector orders usable destination/source pairs through rules
+2–10, including scoped comparison, mobility reversal, custom
+precedence/labels, native-transition evidence, mapped IPv4 participation
+and stable ties. The mechanisms now live in the TarwinNet module and its
+kernel-profile compiled set, not only the separate IPv6 profile package.
+`NetWorker.sourceAddress(forRemote:at:)` applies the RFC 6724 pairwise
+rules to the fixed interface inventory for IPv6 output, including valid
+but deprecated candidates, outgoing-interface identity, RFC 8981 temporary
+preference and longest-prefix selection. Wire-order conformance tests and
 dual-stack default-policy examples live in
-`ipv6/Tests/TarwinNetIPv6Tests/IPv6AddressSelectionTests.swift`. Applying a
-custom policy table across a production multi-interface network service
-remains composition integration; per-interface workers still perform the
-smaller source-inventory choice documented in `NetWorker`.
+`tests/TarwinNetTests/IPv6AddressSelection.swift`; worker integration
+coverage proves longest-prefix selection. Applying a custom policy table
+across a production multi-interface network service and constructing
+multi-interface destination candidate sets remain composition integration.
 
 ## §21.2 Endpoints — zero copy
 
@@ -826,9 +832,10 @@ and capacity-edge behavior are covered in
 `tests/TarwinNetTests/EndpointTable.swift`; the underlying fixed-probe cost
 guarantee remains `WordMapBenchmarkTests`.
 
-NET-137 converts endpoint creation metadata. Family, protocol, the
-creation-time dual-stack bit and the pre-bind IpV6Only override are one
-`EndpointMetadataTable` record per endpoint object in fixed owner memory,
+NET-137 converts endpoint creation metadata. Family, protocol,
+the creation-time dual-stack bit, creation-time Background QoS and the
+pre-bind IpV6Only override are one `EndpointMetadataTable` record per
+endpoint object in fixed owner memory,
 rather than one dictionary for metadata and another for overrides. Creation
 still publishes metadata only after endpoint admission succeeds, explicit
 pre-bind mutation preserves the absent/false distinction, destruction
@@ -836,13 +843,102 @@ removes the record with the binding, and readback decodes the same fixed
 record. Exact round-trip, override mutation, capacity atomicity and removal
 coverage live in `tests/TarwinNetTests/EndpointTable.swift`.
 
+NET-138 converts dual-stack shadow ownership. Primary-to-shadow and
+shadow-to-primary listener associations are additional exact-key
+`EndpointReverseTable` indexes in the worker's fixed reverse-index memory,
+with the same doubled listener geometry as ownership attribution. IPv4
+shadow port claims are scalar `EndpointShadowPortClaimTable` records keyed
+by endpoint object: the IPv4 bytes are packed in wire order beside the port
+instead of being retained as per-endpoint arrays in a dictionary. Claim
+insertion still happens only after tuple-conflict admission, connected-tuple
+migration and destruction take the exact claim once, and capacity is the
+same endpoint admission bound. Scalar round-trip, atomic capacity refusal,
+take semantics and dictionary-oracle churn live in
+`tests/TarwinNetTests/EndpointTable.swift`; worker behavior proves shadow
+IPv4 ports and listener associations are released for reuse after endpoint
+destruction in `tests/TarwinNetTests/NetWorker.swift`.
+
+NET-139 converts endpoint-side primary tuple ownership. `EndpointTupleClaim`
+packs the four- or sixteen-byte network-order local address into scalar
+high/low words beside its width and port; `EndpointTupleClaimTable` holds
+one exact-key fixed record per admitted endpoint. The worker still renders
+bytes only at the boundary of the unconverted port-owner indexes, public
+readback and packet composition. Binding, bindless listen, datagram/raw
+creation and connected-tuple migration publish the same scalar record;
+destruction takes it once and releases exactly the address and port it
+names. Scalar round-trip, invalid-width refusal, capacity atomicity, take
+semantics and dictionary-oracle churn live in
+`tests/TarwinNetTests/EndpointTable.swift`; endpoint destruction reuse
+behavior remains covered in the dual-stack worker tests.
+
+NET-140 converts transport port ownership and wildcard conflict detection.
+`EndpointPortOwnership` replaces the worker's variable-width tuple-keyed
+dictionaries of holder sets and its ReuseAddress set with one fixed owner
+image: exact scalar tuple keys in a half-full open-addressed index, a
+separate width+port aggregate index for the reverse fact wildcard claims
+need, and one doubly linked intrusive claim node per primary or dual-stack
+shadow tuple. Exact conflict lookup inspects only the queried tuple's chain
+plus the same-port wildcard chain; wildcard lookup inspects only holders of
+the queried width+port. Node memory is exactly twice endpoint admission,
+while ReuseAddress membership is exact-key memory bounded by endpoint
+admission. Claim removal unlinks both chains through the node rather than
+scanning unrelated addresses on the port, and backward-shift deletion keeps
+key probes bounded after churn. Raw endpoints remain outside this transport
+ownership because they are copy taps whose equal tuples intentionally do not
+conflict; destruction therefore uses stable endpoint identity rather than
+revocable binding state to decide whether a transport claim exists, releases
+only claims the endpoint actually made, and still takes its scalar binding
+record. Behavioral coverage in
+`tests/TarwinNetTests/EndpointTable.swift` includes socket overlap and
+reuse parity, atomic duplicate/capacity/removal behavior, attachment,
+dictionary-of-sets oracle churn and fixed-capacity deletion probes. Worker
+scale coverage now uses explicit endpoint geometry for its 2,048-binding
+wildcard probe, and
+`tests/TarwinNetTests/RawEndpoint.swift` proves destroying a raw tap cannot
+release a transport endpoint's port ownership.
+
+NET-143 converts small endpoint option state. One
+`EndpointOptionStateTable` exact-key record per admitted endpoint carries
+pre-handshake TCP options, the numbered KeepAlive parameter template,
+Broadcast, DSCP, HopLimit, ReceiveTimestamps, Linger, BindToInterface,
+stream/datagram/raw buffer choices and ReceiveErrorQueue. The fixed record
+preserves presence for explicit false, zero and default-valued choices;
+BindToInterface is inline `InterfaceName` storage rather than a
+dictionary-retained byte array. Pending TCP options are canonical
+last-set-wins fields rather than an append-and-replay log, repeated mutation
+reuses the same record, clearing the final fact releases it, and endpoint
+destruction removes every option fact atomically. Stream SendBuffer state is
+published only after a live mechanism resize accepts it. Presence,
+round-trip, capacity atomicity, dictionary-oracle churn, move and worker
+destruction/reuse coverage live in
+`tests/TarwinNetTests/EndpointTable.swift`.
+
 Not converted: the rest of the pump and the worker remain classes holding
-dictionaries and arrays of connections, sessions, mailboxes, listener
-alternate/canonical maps, endpoint option state and queued operations, and
-the other unconverted files of `Sources/TarwinNet` remain hosted. Pipe
-memory geometry, pipe protocol mechanics, active Fast Open cookie-cache
+session object boxes and dictionaries or arrays of sessions, mailboxes and
+queued operations, and the other unconverted files of `Sources/TarwinNet`
+remain hosted. NET-141 moved connection-local pump indexes (session
+bindings, pending joins, token attribution, retry membership and adoption
+notifications) into one fixed owner image bounded by connection-table
+capacity, with dictionary-oracle churn coverage and a 100,000-connection
+lookup benchmark. NET-142 moved listener demultiplexing chains into fixed
+intrusive owner memory, made full listener geometry honest through
+`tryAddListener`, and sized worker composition at twice endpoint admission
+for dual-stack primary/shadow listeners. NET-144 then removed the pump's
+per-listener class boxes and registration dictionary: `TcpListenerObjectTable`
+places noncopyable listener objects in aligned fixed owner slots, with a
+free-slot stack, reverse slot-owner facts and an exact-key listener-id index
+in owner words. Registration is atomic across the object table and port
+chains, removal closes half-open state before object destruction, and the
+20,000-listener demultiplexing benchmark now exercises fixed object lookup.
+NET-145 replaces the pump's Background-membership `Set` with one fixed
+exact-key image bounded by connection plus listener object capacity; exact
+scalar traffic ids make creation, mutation, inheritance and destruction
+constant-cost under unrelated population. Pipe memory geometry, pipe
+protocol mechanics, active Fast Open cookie-cache
 geometry, loopback reinjection memory, interface-address inventory, endpoint
-object bindings, reverse endpoint attribution and endpoint creation metadata
-no longer belong to that remainder. The remaining conversion is therefore
-the rest of the pump/worker owner graph and retirement or externalization of
+object bindings, reverse endpoint attribution, endpoint creation metadata,
+dual-stack shadow ownership, endpoint-side primary tuple ownership,
+transport port ownership and small endpoint option state no longer belong to
+that remainder. The remaining conversion is therefore session object
+ownership, mailboxes, operation queues and retirement or externalization of
 hosted compatibility adapters.

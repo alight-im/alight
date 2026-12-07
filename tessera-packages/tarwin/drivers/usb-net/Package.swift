@@ -6,20 +6,17 @@ let package = Package(
   products: [
     .library(name: "UsbNetwork", targets: ["UsbNetwork"]),
     .library(name: "UsbNetworkSimulation", targets: ["UsbNetworkSimulation"]),
-    .library(name: "NetworkInterface", targets: ["NetworkInterface"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
-    .package(path: "../../tarwin-net"), .package(path: "../usb"),
+    .package(path: "../../tarwin-net"), .package(path: "../network-interface"),
+    .package(path: "../usb"),
   ],
   targets: [
     .target(
-      name: "NetworkInterface",
-      dependencies: [.product(name: "TarwinDeviceKit", package: "tarwin-device")]),
-    .target(
       name: "UsbNetwork",
       dependencies: [
-        "NetworkInterface",
+        .product(name: "NetworkInterface", package: "network-interface"),
         .product(name: "UsbHost", package: "usb"),
         .product(name: "UsbDeviceRing", package: "usb"),
         .product(name: "UsbHostDriver", package: "usb"),
@@ -36,7 +33,8 @@ let package = Package(
     .testTarget(
       name: "UsbNetworkTests",
       dependencies: [
-        "UsbNetwork", "UsbNetworkSimulation", "NetworkInterface",
+        "UsbNetwork", "UsbNetworkSimulation",
+        .product(name: "NetworkInterface", package: "network-interface"),
         .product(name: "UsbHostDriver", package: "usb"),
         .product(name: "UsbHost", package: "usb"),
         .product(name: "UsbDeviceRing", package: "usb"),

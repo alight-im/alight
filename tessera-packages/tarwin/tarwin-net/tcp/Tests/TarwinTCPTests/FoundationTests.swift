@@ -122,6 +122,44 @@ final class TcpFoundationTests: XCTestCase {
     }
   }
 
+  func testReassemblyReceiverSwsWithholdsSmallRightEdgeGrowth() {
+    var storage = [UInt8](repeating: 0, count: 16)
+    var bitWords = [UInt64](repeating: 0, count: 1)
+    storage.withUnsafeMutableBufferPointer { rawStorage in
+      bitWords.withUnsafeMutableBufferPointer { bits in
+        guard var window = TcpReassemblyWindow(
+          bytes: UnsafeMutableRawBufferPointer(rawStorage), bits: bits,
+          receiveNext: TcpSequenceNumber(1000), sillyWindowAvoidanceUnit: 536)
+        else { return XCTFail("valid reassembly window rejected") }
+        XCTAssertEqual(window.advertisedWindow, 16)
+
+        let fill = [UInt8](repeating: 7, count: 16)
+        fill.withUnsafeBufferPointer {
+          let inserted = window.insert(sequence: TcpSequenceNumber(1000), payload: $0)
+          XCTAssertEqual(inserted.newlyReceivedBytes, 16)
+        }
+        XCTAssertEqual(window.advertisedWindow, 0)
+
+        var output = [UInt8](repeating: 0, count: 4)
+        XCTAssertEqual(output.withUnsafeMutableBufferPointer { window.takeContiguous(into: $0) }, 4)
+        XCTAssertEqual(window.freeBytes, 4)
+        XCTAssertEqual(window.advertisedWindow, 0,
+          "four bytes of a sixteen-byte window remain below the half-buffer SWS increment")
+        XCTAssertEqual(output.withUnsafeMutableBufferPointer { window.takeContiguous(into: $0) }, 4)
+        XCTAssertEqual(window.advertisedWindow, 8,
+          "the accumulated half-buffer increment reopens exactly the free memory")
+        XCTAssertEqual(window.receiveRightEdge, TcpSequenceNumber(1024))
+
+        let refill = [UInt8](repeating: 8, count: 8)
+        refill.withUnsafeBufferPointer {
+          let inserted = window.insert(sequence: TcpSequenceNumber(1016), payload: $0)
+          XCTAssertEqual(inserted.newlyReceivedBytes, 8)
+        }
+        XCTAssertEqual(window.advertisedWindow, 0)
+      }
+    }
+  }
+
   func testReassemblyTracksOutOfOrderDuplicatesAndConflicts() {
     var storage = [UInt8](repeating: 0, count: 16)
     var bitWords = [UInt64](repeating: 0, count: 1)
@@ -160,6 +198,40 @@ final class TcpFoundationTests: XCTestCase {
         XCTAssertEqual(taken, 8)
         XCTAssertEqual(output, [8, 7, 6, 5, 1, 2, 3, 4])
         XCTAssertEqual(window.receiveNext, TcpSequenceNumber(1008))
+        XCTAssertFalse(window.hasOutOfOrderBytes)
+      }
+    }
+  }
+
+  func testOverlappingRetransmissionScansPastDuplicatesToFillLaterHoles() {
+    var storage = [UInt8](repeating: 0, count: 16)
+    var bitWords = [UInt64](repeating: 0, count: 1)
+    storage.withUnsafeMutableBufferPointer { rawStorage in
+      bitWords.withUnsafeMutableBufferPointer { bits in
+        guard var window = TcpReassemblyWindow(
+          bytes: UnsafeMutableRawBufferPointer(rawStorage), bits: bits,
+          receiveNext: TcpSequenceNumber(1000))
+        else { return XCTFail("valid reassembly window rejected") }
+
+        let tail = [UInt8](repeating: 3, count: 4)
+        tail.withUnsafeBufferPointer {
+          XCTAssertEqual(window.insert(sequence: TcpSequenceNumber(1012), payload: $0).newlyReceivedBytes, 4)
+        }
+        XCTAssertEqual(window.receiveNext, TcpSequenceNumber(1000))
+
+        // A retransmitted whole-window segment begins with twelve bytes of
+        // empty sequence space and ends in the occupied tail. Its full range
+        // is inside the advertised edge; occupancy must decide duplication
+        // byte by byte rather than free-memory length truncating the scan.
+        let whole = [UInt8](repeating: 3, count: 16)
+        let inserted = whole.withUnsafeBufferPointer {
+          window.insert(sequence: TcpSequenceNumber(1000), payload: $0)
+        }
+        XCTAssertEqual(inserted.clippedBytes, 0)
+        XCTAssertEqual(inserted.newlyReceivedBytes, 12)
+        XCTAssertEqual(inserted.duplicateBytes, 4)
+        XCTAssertFalse(inserted.conflictingOverlap)
+        XCTAssertEqual(window.receiveNext, TcpSequenceNumber(1016))
         XCTAssertFalse(window.hasOutOfOrderBytes)
       }
     }

@@ -165,6 +165,44 @@ final class FrameElementTests: XCTestCase {
     else { return XCTFail("extended RSN accepted") }
   }
 
+  func testQoSDataRoundTripAndWMMEvidence() throws {
+    guard
+      let bytes = WiFiFrames.encode(
+        kind: .qosData, receiver: ap, transmitter: sta, bssid: ap, sequence: 42,
+        toDS: true, protected: true, body: [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1])
+    else { return XCTFail("QoS encode failed") }
+    let decoded = try WiFiFrames.decode(bytes)
+    XCTAssertEqual(.qosData, decoded.kind)
+    XCTAssertEqual(0, decoded.qosControl)
+    XCTAssertEqual([0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1], decoded.body)
+    // The QoS control field is header structure, never payload. Setting
+    // Order implies an HT-control field this legacy path cannot align, so
+    // that form is unimplemented rather than shifted into body bytes.
+    var ordered = bytes
+    ordered[1] |= 0x80
+    XCTAssertThrowsError(try WiFiFrames.decode(ordered)) { error in
+      XCTAssertEqual(error as? WiFiFrames.FrameError, .unimplemented)
+    }
+
+    var wmmParameter: [UInt8] = [
+      WiFiElements.ID.vendorSpecific, 24, 0x00, 0x50, 0xf2, 2, 1, 1, 0, 0,
+    ]
+    wmmParameter.append(contentsOf: [UInt8](repeating: 0, count: 16))
+    guard let elements = WiFiElements.walk(wmmParameter),
+      case .some(.some(true)) = WiFiElements.wmmParameter(elements)
+    else { return XCTFail("WMM parameter refused") }
+    let duplicated = wmmParameter + wmmParameter
+    guard let duplicateElements = WiFiElements.walk(duplicated),
+      case .some(.none) = WiFiElements.wmmParameter(duplicateElements)
+    else { return XCTFail("duplicate WMM accepted") }
+
+    guard let plain = WiFiFrames.associationRequestBody(ssid: Array("net".utf8)),
+      let qos = WiFiFrames.associationRequestBody(ssid: Array("net".utf8), wmm: true)
+    else { return XCTFail("association fixture") }
+    XCTAssertFalse(plain.count == qos.count)
+    XCTAssertEqual(WiFiElements.composeWMMInformation(), Array(qos.suffix(9)))
+  }
+
   func testEAPOLDemultiplexing() {
     let payload: [UInt8] = [1, 3, 0, 95]
     let body = WiFiFrames.dataBody(eapol: payload)

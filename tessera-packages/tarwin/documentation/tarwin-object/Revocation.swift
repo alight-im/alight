@@ -63,6 +63,8 @@ enum Revocation {
 
         DocText(#"""
         Object.wait is also an in-flight operation for the whole time its thread is blocked. It is not merely a scheduler sleep: admission depends on Wait authority through the exact handle, close of that handle must cancel it, replacement that withdraws Wait must cancel it, and object destruction must complete it in the same registration order as every other object operation. The revocation layer therefore records blocking waits directly in the object-owned operation registry rather than in a second object population. A nonzero wait mask marks the record as a synchronous wait; zero is not a legal wait mask and remains the exact not-a-wait marker. Timeout and thread interruption are ordinary bounded-wait endings rather than capability cancellation, but they still retire the operation ticket and route exactly once.
+
+        ObjectRightsLifetime.waitBlocking is the complete admission edge for that operation. It consumes the generic handle resolution and nonzero kind-mask validation, enters the exact object lock derived from the pinned object, copies the revocation object koid from that object itself and revalidates the same handle generation before publishing operation metadata. The synchronization layer still owns sleeping, deadlines and thread wakeup; this edge deliberately publishes only the rights-aware in-flight operation evidence. If the signal word is already satisfied at the object-lock linearization point, admission completes immediately and consumes neither a route nor an operation slot.
         """#)
 
         DocText(#"""

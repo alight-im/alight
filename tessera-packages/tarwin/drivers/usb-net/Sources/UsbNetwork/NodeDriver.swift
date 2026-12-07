@@ -257,23 +257,16 @@ public final class UsbNetworkInterfaceEndpoint: NetworkInterfaceEndpoint {
   }
 
   public func setReceiveFilter(_ filter: NetworkReceiveFilter) -> Result<Void, DriverError> {
-    if let groups = filter.multicast {
-      for group in groups {
-        guard group.count == 6, group[0] & 1 == 1 else {
-          return .failure(.invalidRequest("not a group address"))
-        }
-      }
-    }
-    var wanted = UsbNetworkFilter()
-    wanted.promiscuous = filter.promiscuous
-    wanted.multicast = filter.multicast
-    let phase = core.turn { $0.setFilter(wanted) }
+    if case .failure(let error) = filter.validate() { return .failure(error) }
+    let phase = core.turn { $0.setFilter(filter) }
     if let error = gone(phase) { return .failure(error) }
     return .success(())
   }
 
   public func framesWaiting(queue: Int) -> Result<Void, DriverError> {
-    guard queue == 0 else { return .failure(.invalidRequest("the interface has one queue")) }
+    guard NetworkInterfaceFamily.validQueue(queue, in: description) else {
+      return .failure(.invalidRequest("the interface has one queue"))
+    }
     let phase = core.turn { $0.service() }
     if let error = gone(phase) { return .failure(error) }
     return .success(())
@@ -413,13 +406,21 @@ public final class UsbNetworkNodeDriver: Driver {
       _ = core.close(to: .stopped)
       return .failure(error)
     }
-    let description = NetworkInterfaceDescription(
-      hardwareAddress: registration.hardwareAddress,
-      minimumTransmissionUnit: min(
-        Self.minimumTransmissionUnit, registration.maximumTransmissionUnit),
-      maximumTransmissionUnit: registration.maximumTransmissionUnit, queues: registration.queues,
-      offloads: registration.offloads, reportsLink: registration.reportsLink, wakeOnPattern: false)
-    context.setProperty(key: "net.macAddress", value: .bytes(registration.hardwareAddress))
+    let hardwareAddress = registration.hardwareAddress
+    guard
+      let description = NetworkInterfaceDescription(
+        hardwareAddress: hardwareAddress,
+        minimumTransmissionUnit: min(
+          Self.minimumTransmissionUnit, registration.maximumTransmissionUnit),
+        maximumTransmissionUnit: registration.maximumTransmissionUnit, queues: registration.queues,
+        offloads: NetworkInterfaceOffloads(rawValue: registration.offloads),
+        reportsLink: registration.reportsLink,
+        wakeOnPattern: usb.device.configuration.remoteWakeup)
+    else {
+      _ = core.close(to: .stopped)
+      return .failure(.invalidRequest("the device described an invalid network interface"))
+    }
+    context.setProperty(key: "net.macAddress", value: .bytes(hardwareAddress.bytes))
     let endpoint = UsbNetworkInterfaceEndpoint(core: core, description: description)
     if case .failure(let error) = context.register(
       node: own, implementation: endpoint, as: NetworkInterfaceFamily.self)

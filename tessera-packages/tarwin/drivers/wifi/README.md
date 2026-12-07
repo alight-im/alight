@@ -34,9 +34,15 @@ machine's actions in their contract order.
   primitive is parity-tested against its specification document's
   published vectors.
 - The MLME state machine: scan across the configured channel list with
-  per-channel dwell, deterministic candidate selection (strongest
-  signal, BSSID byte order as tie-break), bounded authentication and
-  association attempts, then the four-way handshake. Handshake messages
+  per-channel dwell and active probes sent from a fresh randomized
+  locally-administered individual address per scan attempt. The scan tune
+  action carries that address to hardware, which must admit its unicast
+  probe responses while scanning; operational tuning explicitly withdraws
+  the scan address before authentication. Without fresh entropy scanning
+  is passive only rather than identifying the station. Candidate selection
+  is deterministic (strongest signal, BSSID byte order as tie-break).
+  Authentication and association attempts are bounded before the four-way
+  handshake. Handshake messages
   are validated for exact shape, strictly advancing replay evidence and
   CMAC proof before anything is believed; noise is discarded and the
   stage deadline is the failure boundary, so hostile input can neither
@@ -46,15 +52,73 @@ machine's actions in their contract order.
   before its key exists.
 - The scan table: bounded capacity, exact lifetime aging, wholesale
   replacement of refreshed evidence and refusal of malformed frames.
-  A network is a candidate only when its own published policy admits
-  the station's configuration: WPA2-PSK with CCMP pairwise and group.
-  When protected management frames are required, the network must also
+  Channel evidence is band-qualified across 2.4, 5 and 6 GHz; in 2.4 GHz
+  a DS-parameters element must corroborate the hardware's channel rather
+  than being allowed to move evidence across frequencies, and frames
+  reported on any other channel cannot enter an attempt. Supported-rate
+  evidence is mandatory and strictly parsed; a network remains evidence
+  even when its BSS basic-rate set is incompatible, but it is never a
+  candidate unless the station implements every mandatory rate. Encoded
+  BSS membership selectors in the same wire bytes are admission
+  requirements, never rates: unsupported PHY/feature selectors refuse
+  candidacy, and an SAE hash-to-element-only selector refuses this
+  driver's hunting-and-pecking WPA3 implementation while leaving WPA2-PSK
+  unaffected. Because 6 GHz requires hash-to-element even without that
+  selector, WPA3 scan evidence there is likewise never a candidate until
+  the derivation exists. A network is a candidate only when its own published policy
+  admits the
+  station's configuration: WPA2-PSK with CCMP pairwise and group. When
+  protected management frames are required, the network must also
   advertise capability and BIP-CMAC-128; Open, WEP, TKIP-only and
-  unknown-management-cipher networks are never candidates.
-- 802.11w BIP-CMAC-128 validation of group-addressed deauthentication
-  and disassociation frames: exact MMIE shape, little-endian IPN replay
-  discipline, header flag masking, truncated AES-CMAC proof and
-  installation/rotation of the IGTK beside the GTK.
+  unknown-management-cipher networks are never candidates. Association
+  responses are parsed as fixed fields plus an exact element list: their
+  own mandatory rate evidence must admit the station. Ordinary non-FT
+  responses correctly carry no RSN element; when one is present it may
+  only carry the scan evidence's same semantic security policy. A
+  contradictory or malformed answer is noise, never a downgrade path.
+  WMM Parameter evidence is parsed with the same exactness: when scan
+  and association-response evidence agree the association uses QoS data
+  frames, the station advertises the WMM Information element in its
+  request, and contradictory answers never associate. Legacy networks
+  keep non-QoS data.
+- Regulatory-domain evidence (`Regulatory.swift`): exact band/channel
+  geometry, non-overlapping regional rules, active versus passive scan
+  admission, prohibition without affirmative evidence and transmit-power
+  ceilings carried into the hardware tune action. Scanning passively is
+  scanning: prohibited channels are skipped, passive-only channels are
+  not actively probed, and a candidate found before the final scan
+  channel is explicitly tuned back before authentication traffic.
+- Strict parsing of Country and Power Constraint elements: channel/power
+  subbands expand through the exact band rasters with monotonic,
+  non-overlapping coverage; power is signed; operating-class triplets,
+  environment bytes and zero padding are validated rather than skipped.
+  Scan records carry the resulting observation with the announcement.
+  `powerConstrained(by:)` lets composition apply same-region evidence
+  only downward against the authoritative system domain, and the MLME
+  applies the same narrowing to operational tunes for the selected
+  network; network bytes cannot widen permission, scanning behavior or
+  transmit power, and a conflicting country is never silently preferred.
+- Software CCMP for raw radios (`SoftwareCCMP.swift`): RFC 3610 CCM in
+  the exact 802.11 parameterisation, masked-header AAD and nonce
+  construction parity-checked against the independent Linux mac80211
+  rules, correct split packet-number endianness, group/pairwise key
+  selection, monotonic transmit packet numbers and fixed-width replay
+  windows. The adapter is below the MLME, so unprotected scan and
+  handshake traffic remains protocol traffic while protected input is
+  delivered only after MIC proof and replay admission. Unicast robust
+  teardown is filtered when management protection is installed.
+- 802.11w validation of robust teardown frames: BIP-CMAC-128 MMIE
+  shape, little-endian IPN replay discipline, header flag masking and
+  truncated AES-CMAC proof for group-addressed deauthentication and
+  disassociation; connected unicast teardown is believed only with the
+  hardware-authenticated Protected Frame evidence when an IGTK exists.
+  The IGTK installs and rotates beside the GTK.
+- Connected link-quality evidence (`LinkQuality.swift`): the scan sample
+  whose candidate evidence was consumed seeds the report, frames whose
+  transmitter address is the associated BSSID on its channel refresh exact
+  latest signal and composition-clock evidence, beacon signal is kept as a distinct
+  baseline and teardown erases the report rather than leaving stale quality
+  evidence. Foreign-BSS input never contributes.
 - The hardware contract and composition binding (`Hardware.swift`).
 - The connected-station network interface (`Network.swift`): Tarwin's
   network ring contract on one queue, exact Ethernet to 802.11 LLC/SNAP
@@ -99,16 +163,21 @@ rejection, refusal status and policy mismatch evidence.
 
 ## What is not yet implemented
 
-- The 5 GHz and 6 GHz bands and their regulatory-domain evidence.
 - A specific radio: no hardware family binding exists yet. The contract
   is written so one binding (an ath9k-class or iwlwifi-class chipset, or
   the USB dongles the USB host driver already serves) supplies tuning,
   transmission and key installation without changing any decision.
-- CCMP encryption of data traffic and unicast robust management frames
-  itself; the hardware contract installs keys into the radio, which is
-  where those ciphers belong for every chipset family with hardware
-  cryptography. Broadcast robust management frames cannot use CCMP, so
-  their BIP MMIE validation is implemented in the decision core.
+- A specific hardware cryptography binding. `SoftwareCCMP.swift` now
+  implements the complete CCMP construction in the driver for radios that
+  expose a raw physical data plane: RFC 3610 AES-CCM-128 with the 802.11
+  thirteen-octet nonce, masked-header AAD, split packet-number encoding,
+  key identifiers, encapsulation/decapsulation and fixed-width replay
+  windows. `WiFiSoftwareCCMPRadio` adapts that implementation to the same
+  `WiFiHardware` contract without changing the MLME or network interface,
+  so a radio with silicon CCM can still use the hardware-cryptography
+  binding while a raw radio uses software CCMP. Broadcast robust
+  management frames cannot use CCMP, so their BIP MMIE validation remains
+  in the decision core.
 - Roaming and power-save beyond the hardware contract. Registration with
   DeviceKit is present as the `NetworkInterface` endpoint shape, but no
   radio-family node driver can publish it until a first hardware binding
@@ -117,8 +186,10 @@ rejection, refusal status and policy mismatch evidence.
 ## Tests
 
 `WiFiDriverTests` covers the published specification vectors of every
-cryptographic primitive, frame and element round trips and malformed-input
-refusal, network-ring translation/ownership/filtering behavior, scan-table
+cryptographic primitive (including RFC 3610 AES-CCM for CCMP), frame and
+element round trips and malformed-input refusal, software-CCMP wire
+construction, proof-before-delivery, key rotation and fixed-window replay
+behavior, network-ring translation/ownership/filtering behavior, scan-table
 behavior including capacity and aging at scale, and
 the full handshake against a scripted access point whose half is computed
 independently through the same constructions: message shape, replay
@@ -126,6 +197,12 @@ discipline, tampered-proof discard with deadline failure, key installation
 ordering, required-IGTK admission and the connected-state teardown on
 deauthentication. BIP uses the published IEEE Std 802.11-2012 M.9.1
 broadcast-deauthentication vector, independently checked through OpenSSL,
-plus tamper, replay, wrong-key and header-masking behavior. Suite-selector
-byte order and IGTK KDE shape are byte-exact parity tests against the
-specification and hostap fixture forms.
+plus tamper, replay, wrong-key and header-masking behavior; connected
+unicast teardown tests prove plaintext is noise once an IGTK exists while
+hardware-authenticated protected evidence is honored. Regulatory tests
+cover band-qualified frequencies and scan admission, strict mandatory
+rate evidence and basic-rate admission, strict Country and Power
+Constraint parsing, signed subband power, exact scan-record exposure,
+same-channel operational retuning, power-only narrowing and bounded repeat
+behavior. Suite-selector byte order and IGTK KDE shape are byte-exact
+parity tests against the specification and hostap fixture forms.

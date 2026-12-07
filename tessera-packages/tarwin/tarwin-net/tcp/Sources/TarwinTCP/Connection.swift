@@ -263,7 +263,8 @@ public struct TcpConnectionCore {
     guard let send = TcpSendBuffer(
       bytes: sendBytes, firstSequence: initialSendSequence + 1),
       let receive = TcpReassemblyWindow(
-        bytes: receiveBytes, bits: receiveBits, receiveNext: TcpSequenceNumber(0)),
+        bytes: receiveBytes, bits: receiveBits, receiveNext: TcpSequenceNumber(0),
+        sillyWindowAvoidanceUnit: maximumSegmentSize),
       let control = configuration.congestion
         ?? TcpCongestionControl.default(maximumSegmentSize: maximumSegmentSize),
       (1...65_535).contains(maximumSegmentSize), flightRecords.count > 0
@@ -549,7 +550,8 @@ public struct TcpConnectionCore {
     initialReceiveSequence = segment.sequence
     guard let replacement = TcpReassemblyWindow(
       bytes: receiveStorage, bits: receiveBitStorage,
-      receiveNext: segment.sequence + 1)
+      receiveNext: segment.sequence + 1,
+      sillyWindowAvoidanceUnit: maximumSegmentSize)
     else { return false }
     receiveWindow = replacement
     if acceptSynPayload {
@@ -564,6 +566,7 @@ public struct TcpConnectionCore {
     if let peerMss = options.maximumSegmentSize, peerMss > 0 {
       peerMaximumSegmentSize = Int(peerMss)
       maximumSegmentSize = min(maximumSegmentSize, peerMaximumSegmentSize)
+      receiveWindow.sillyWindowAvoidanceUnit = maximumSegmentSize
     }
     selectiveAcknowledgments = configuration.selectiveAcknowledgments && options.sackPermitted
     timestamps = configuration.timestamps && options.timestamp != nil
@@ -618,11 +621,36 @@ public struct TcpConnectionCore {
   }
 
   /// Read acknowledged contiguous payload to the application. Reading
-  /// frees flow-control memory but never changes the acknowledgment edge;
-  /// the next emitted segment advertises the larger window.
+  /// frees flow-control memory but never changes the acknowledgment edge.
+  /// Receiver silly-window avoidance may withhold the corresponding right
+  /// edge until the RFC 1122 increment; the next emitted segment advertises
+  /// whatever edge is then open. Compositions that can emit immediately
+  /// should use the timed form below.
   @discardableResult
   public mutating func receive(into output: UnsafeMutableBufferPointer<UInt8>) -> Int {
     receiveWindow.takeContiguous(into: output)
+  }
+
+  /// Read and emit a window-update acknowledgment when this read reopens
+  /// the RFC 1122 withheld right edge. A small read whose freed memory is
+  /// still withheld emits nothing: the peer must not be invited to consume
+  /// the window in small increments. When the update also carries pending
+  /// cumulative acknowledgment state, delayed-acknowledgment state is
+  /// retired exactly as for any other ACK.
+  @discardableResult
+  public mutating func receive(
+    into output: UnsafeMutableBufferPointer<UInt8>, now: UInt64, emit handler: TcpEmitHandler
+  ) -> Int {
+    let windowBefore = receiveWindow.advertisedWindow
+    let amount = receiveWindow.takeContiguous(into: output)
+    guard amount > 0, receiveWindow.advertisedWindow > windowBefore else { return amount }
+    emit(
+      sequence: sendNext, flags: [.ack], payloadBytes: 0,
+      cause: .acknowledgment, now: now, handler: handler)
+    acknowledgmentPending = false
+    unacknowledgedContiguousBytes = 0
+    delayedAcknowledgmentDeadline = nil
+    return amount
   }
 
   /// Begin local close. The FIN is emitted only after every previously
@@ -736,7 +764,8 @@ public struct TcpConnectionCore {
     initialReceiveSequence = segment.sequence
     if let replacement = TcpReassemblyWindow(
       bytes: receiveStorage, bits: receiveBitStorage,
-      receiveNext: segment.sequence + 1)
+      receiveNext: segment.sequence + 1,
+      sillyWindowAvoidanceUnit: maximumSegmentSize)
     {
       receiveWindow = replacement
     }
@@ -744,6 +773,7 @@ public struct TcpConnectionCore {
     if let peerMss = options.maximumSegmentSize, peerMss > 0 {
       peerMaximumSegmentSize = Int(peerMss)
       maximumSegmentSize = min(maximumSegmentSize, peerMaximumSegmentSize)
+      receiveWindow.sillyWindowAvoidanceUnit = maximumSegmentSize
     }
     selectiveAcknowledgments = selectiveAcknowledgments && options.sackPermitted
     timestamps = timestamps && options.timestamp != nil

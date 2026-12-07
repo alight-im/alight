@@ -22,16 +22,16 @@ final class SAEVectorTests: XCTestCase {
     return out
   }
 
-  private let station = bytes("024200112233")
-  private let accessPoint = bytes("024200aabbcc")
+  private lazy var station = bytes("024200112233")
+  private lazy var accessPoint = bytes("024200aabbcc")
   private let password = Array("correct horse".utf8)
 
   // The scripted scalar components of the reference vectors, in the
   // order the exchange draws them: random, then mask.
-  private let staRandom = bytes("00102030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff0")
-  private let staMask = bytes("002030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff001")
-  private let apRandom = bytes("0030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff00102")
-  private let apMask = bytes("00405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff0010203")
+  private lazy var staRandom = bytes("00102030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff0")
+  private lazy var staMask = bytes("002030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff001")
+  private lazy var apRandom = bytes("0030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff00102")
+  private lazy var apMask = bytes("00405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff0010203")
 
   private func scriptedEntropy(_ values: [[UInt8]]) -> () -> [UInt8]? {
     var remaining = values
@@ -194,7 +194,7 @@ final class SAEVectorTests: XCTestCase {
       XCTFail("exchange construction failed")
       return
     }
-    guard let staCommit = sta.composeCommit(entropy: scriptedEntropy([staRandom, staMask])),
+    guard sta.composeCommit(entropy: scriptedEntropy([staRandom, staMask])) != nil,
       let apCommit = ap.composeCommit(entropy: scriptedEntropy([apRandom, apMask]))
     else {
       XCTFail("commit composition failed")

@@ -3,9 +3,10 @@
 ///
 /// The driver implements exactly the frame forms a WPA2 personal station
 /// emits and consumes: open-system authentication, association, probe,
-/// deauthentication and disassociation management frames, plus the data
-/// frame shape that carries EAPOL key material. Frame control bit layouts,
-/// sequence control and addressing follow the specification exactly; a
+/// deauthentication and disassociation management frames, plus the
+/// non-QoS and best-effort QoS data frame shapes that carry EAPOL key
+/// material and network payload. Frame control bit layouts, sequence
+/// control and addressing follow the specification exactly; a
 /// frame whose type, flags or length contradict the implemented form is
 /// malformed input, never interpreted by proximity.
 public enum WiFiFrames {
@@ -30,6 +31,10 @@ public enum WiFiFrames {
     case disassociation
     /// Non-QoS data carrying a payload such as an EAPOL exchange.
     case data
+    /// QoS data with best-effort or other TID evidence in its two-byte
+    /// QoS control field. The implementation emits only TID zero but must
+    /// decode the form because WMM associations carry ordinary traffic in it.
+    case qosData
 
     /// Type bits (2 bits) and subtype bits (4 bits) as transmitted in the
     /// frame control field, type in bits 2...3 and subtype in bits 4...7.
@@ -44,6 +49,7 @@ public enum WiFiFrames {
       case .deauthentication: return (0, 12)
       case .disassociation: return (0, 10)
       case .data: return (2, 0)
+      case .qosData: return (2, 8)
       }
     }
   }
@@ -75,6 +81,10 @@ public enum WiFiFrames {
     public let moreFragments: Bool
     public let protectedFrame: Bool
     public let order: Bool
+    /// The two-byte QoS control field of QoS data, little-endian as on the
+    /// wire; nil for every other implemented frame form. The MLME preserves
+    /// it as evidence but does not implement admission control or UAPSD.
+    public let qosControl: UInt16?
     public let body: [UInt8]
   }
 
@@ -86,8 +96,9 @@ public enum WiFiFrames {
     case unimplemented
   }
 
-  /// Decode a management or non-QoS data frame without FCS bytes. The
-  /// hardware contract strips and validates the frame check sequence; a
+  /// Decode a management, non-QoS data or best-effort QoS data frame
+  /// without FCS bytes. The hardware contract strips and validates the
+  /// frame check sequence; a
   /// frame reaching this codec is already byte-complete. Protection bits
   /// are carried as exact evidence rather than interpreted here: CCMP
   /// validation of unicast protected frames is the hardware boundary,
@@ -109,7 +120,17 @@ public enum WiFiFrames {
     let sequence = UInt16(bytes[22]) >> 4 | UInt16(bytes[23]) << 4
     let fragment = bytes[22] & 0xf
     let duration = UInt16(bytes[2]) | UInt16(bytes[3]) << 8
-    let body = Array(bytes[24...])
+    let isQoSData = type == 2 && subtype == 8
+    // A QoS data frame carries its two-byte control field after sequence
+    // control. If Order is set there is also an HT-control field whose
+    // length changes header layout; that form is outside this legacy data
+    // path and is rejected rather than misaligned into payload bytes.
+    if isQoSData && control & (1 << 15) != 0 { throw FrameError.unimplemented }
+    let headerBytes = isQoSData ? 26 : 24
+    guard bytes.count >= headerBytes else { throw FrameError.malformed }
+    let qosControl: UInt16? = isQoSData
+      ? UInt16(bytes[24]) | UInt16(bytes[25]) << 8 : nil
+    let body = Array(bytes[headerBytes...])
     let kind: Kind
     switch (type, subtype) {
     case (0, 0): kind = .associationRequest
@@ -121,6 +142,7 @@ public enum WiFiFrames {
     case (0, 12): kind = .deauthentication
     case (0, 10): kind = .disassociation
     case (2, 0): kind = .data
+    case (2, 8): kind = .qosData
     default: throw FrameError.unimplemented
     }
     // A station never receives a frame with both distribution-system bits
@@ -134,7 +156,8 @@ public enum WiFiFrames {
       sequence: sequence, fragment: fragment, duration: duration, toDS: toDS, fromDS: fromDS,
       retry: control & (1 << 11) != 0, powerManagement: control & (1 << 12) != 0,
       moreData: control & (1 << 13) != 0, moreFragments: control & (1 << 10) != 0,
-      protectedFrame: control & (1 << 14) != 0, order: control & (1 << 15) != 0, body: body)
+      protectedFrame: control & (1 << 14) != 0, order: control & (1 << 15) != 0,
+      qosControl: qosControl, body: body)
   }
 
   /// True when the protected-frame bit of the raw frame control field is
@@ -160,7 +183,7 @@ public enum WiFiFrames {
     guard let typeSubtype = kind.typeSubtype, isAddress(receiver), isAddress(transmitter),
       isAddress(bssid), isAddress(receiver), sequence < 4096
     else { return nil }
-    if kind != .data && (toDS || fromDS) { return nil }
+    if (kind != .data && kind != .qosData) && (toDS || fromDS) { return nil }
     var control: UInt16 = UInt16(typeSubtype.type) << 2 | UInt16(typeSubtype.subtype) << 4
     if toDS { control |= 1 << 8 }
     if fromDS { control |= 1 << 9 }
@@ -173,6 +196,12 @@ public enum WiFiFrames {
     out.append(contentsOf: bssid)
     out.append(UInt8(truncatingIfNeeded: (sequence & 0xf) << 4))
     out.append(UInt8(truncatingIfNeeded: sequence >> 4))
+    if kind == .qosData {
+      // Best-effort TID zero, normal acknowledgement policy and no mesh,
+      // UAPSD or admission-control state. Reserved bits remain zero rather
+      // than being guessed by the network data path.
+      out.append(contentsOf: [0, 0])
+    }
     out.append(contentsOf: body)
     return out
   }
@@ -206,20 +235,26 @@ public enum WiFiFrames {
     ]
   }
 
-  /// The fixed fields of an association response or reassociation
-  /// response: capability, status code and the association identifier.
+  /// The fixed fields and exact element list of an association response
+  /// or reassociation response: capability, status code and association
+  /// identifier, then the elements. Trailing elements are part of the
+  /// security boundary because rate and RSN evidence in them can contradict
+  /// the scan evidence that made the network a candidate.
   public struct AssociationResponseFields: Equatable {
     public let capability: UInt16
     public let status: UInt16
     public let associationID: UInt16
+    public let elements: [WiFiElements.Element]
   }
 
   public static func decodeAssociationResponse(_ body: [UInt8]) -> AssociationResponseFields? {
-    guard body.count >= 6 else { return nil }
+    guard body.count >= 6, let elements = WiFiElements.walk(Array(body[6...]))
+    else { return nil }
     return AssociationResponseFields(
       capability: UInt16(body[0]) | UInt16(body[1]) << 8,
       status: UInt16(body[2]) | UInt16(body[3]) << 8,
-      associationID: UInt16(body[4]) | UInt16(body[5]) << 8)
+      associationID: UInt16(body[4]) | UInt16(body[5]) << 8,
+      elements: elements)
   }
 
   /// The fixed fields of a beacon or probe response: the eight-byte
@@ -270,8 +305,12 @@ public enum WiFiFrames {
   /// The station's rate elements, shared by probe requests and
   /// association requests so the two can never disagree.
   public static func stationRatesBody() -> [UInt8]? {
-    let base: [UInt8] = [0x82, 0x84, 0x8b, 0x96]
-    let extended: [UInt8] = [12, 18, 24, 36, 48, 72, 96, 108]
+    // The first element carries the high-bit basic-rate form; the
+    // extended element carries OFDM rates without the bit. Both lists are
+    // the same rate evidence scan admission uses, so a network cannot be
+    // admitted on a mandatory rate the station does not itself advertise.
+    let base = WiFiElements.stationBasicRateUnits.map { $0 | 0x80 }
+    let extended = WiFiElements.stationExtendedRateUnits
     guard base.count <= 8 else { return nil }
     return [WiFiElements.ID.supportedRates, UInt8(base.count)] + base
       + [WiFiElements.ID.extendedSupportedRates, UInt8(extended.count)] + extended
@@ -285,7 +324,8 @@ public enum WiFiFrames {
   /// specification requires so the access point can bind the association
   /// to the exact protocol instance that proved the password.
   public static func associationRequestBody(
-    ssid: [UInt8], keyManagement: WiFiElements.KeyManagement = .psk, pmkid: [UInt8]? = nil
+    ssid: [UInt8], keyManagement: WiFiElements.KeyManagement = .psk, pmkid: [UInt8]? = nil,
+    wmm: Bool = false
   ) -> [UInt8]? {
     guard (1...32).contains(ssid.count), let rates = stationRatesBody() else { return nil }
     var body: [UInt8] = [0x01, 0x00]  // ESS capability.
@@ -301,6 +341,7 @@ public enum WiFiFrames {
     body.append(
       contentsOf: WiFiElements.composeRSN(
         managementProtectionCapable: true, keyManagement: keyManagement, pmkid: pmkid))
+    if wmm { body.append(contentsOf: WiFiElements.composeWMMInformation()) }
     return body
   }
 

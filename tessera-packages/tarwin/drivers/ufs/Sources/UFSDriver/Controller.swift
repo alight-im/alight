@@ -121,6 +121,33 @@ private func descriptor(_ t: Transfer, id: UInt8, index: UInt8 = 0) throws -> [U
   return Array(r[32..<32 + n])
 }
 
+/// Read one 32-bit device attribute. Attribute replies carry no data
+/// segment; the 32-bit value occupies the query value word rather than the
+/// descriptor area used by discovery.
+private func readAttribute(_ t: Transfer, id: UInt8, index: UInt8 = 0) throws -> UInt32 {
+  var req = [UInt8](repeating: 0, count: 32)
+  req[0] = 0x16
+  req[5] = 1  // standard read request
+  req[12] = 3  // READ ATTRIBUTE
+  req[13] = id
+  req[14] = index
+  let r = try t.sync(req, expect: 0x36)
+  guard r[6] == 0 else { throw UFSError.command }
+  guard r[12..<16] == req[12..<16], r[5] == req[5], r.be(18, 2) == r.be(10, 2)
+  else { throw UFSError.malformed }
+  return UInt32(r.be(20, 4))
+}
+
+/// START STOP UNIT carrying a UFS power condition in byte four. IMMED stays
+/// clear: completion is positive evidence that the requested device power
+/// transition is complete, not merely accepted for later execution.
+func startStopPowerCommand(_ mode: UFSDevicePowerMode) -> [UInt8] {
+  var cdb = [UInt8](repeating: 0, count: 16)
+  cdb[0] = 0x1b
+  cdb[4] = mode.rawValue << 4
+  return cdb
+}
+
 func scsiRequest(lun: UInt8, cdb: [UInt8], bytes: UInt32 = 0, read: Bool = false) -> [UInt8] {
   precondition(cdb.count == 16)
   var req = [UInt8](repeating: 0, count: 32)
@@ -203,6 +230,22 @@ public final class UFSController {
   /// The conservative flush barrier: a flush starts only on an idle device,
   /// and nothing later is admitted until that flush completes.
   private var flushSlots: Set<Int> = []
+  /// Exact original publication evidence used by fatal-fault recovery. The
+  /// copied ring record names immutable kernel-retained DMA grants; replay
+  /// order is the order in which this controller first rang the hardware,
+  /// not the order in which independent legacy slots completed.
+  private struct ReplayEntry {
+    let record: RingRecord
+    let sequence: UInt64
+  }
+  private var replayEntries: [Int: ReplayEntry] = [:]
+  private var replaySequence: UInt64 = 0
+  private var replaying = false
+  /// A partial recovery cannot admit ordinary polling or new work: older
+  /// writes may be absent while younger ones are live. `recoverFromFatalFault`
+  /// remains admitted so it can positively clear the hardware and restart the
+  /// complete ordered replay.
+  private var recoveryBroken = false
   private init(
     _ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8, discard: UInt32,
     zero: UInt32
@@ -359,10 +402,164 @@ public final class UFSController {
         unit, lun, mode: flags, discard: maxDiscard != 0, zero: maxZero != 0),
       epoch, lun, discard: maxDiscard, zero: maxZero)
   }
+  /// Whether the serialized driver has positive evidence that the UniPro
+  /// link is in Hibern8. Automatic-entry interrupt evidence is folded into
+  /// this state before the next submission or poll.
+  public var linkIsHibern8: Bool { transfer.linkHibern8 }
+
+  /// Read the device's current bPowerMode attribute. Like every synchronous
+  /// control exchange in this legacy-slot transport, the read is admitted
+  /// only while no block command is live; the transport does not multiplex a
+  /// synchronous control reply against unrelated slot completions.
+  public func readDevicePowerMode() throws -> UFSDevicePowerMode {
+    guard tokens.isEmpty else { throw UFSError.busy }
+    let value = try readAttribute(transfer, id: 2)
+    guard value <= UInt32(UInt8.max), let mode = UFSDevicePowerMode(rawValue: UInt8(value))
+    else { throw UFSError.malformed }
+    return mode
+  }
+
+  /// Move the whole UFS device to one exact power mode through START STOP
+  /// UNIT on the device well-known logical unit. The command is synchronous
+  /// and IMMED is clear, so a successful return is terminal device evidence.
+  /// The caller must drain all block work first; power change behind live DMA
+  /// or command ownership is never attempted.
+  public func setDevicePowerMode(_ mode: UFSDevicePowerMode) throws {
+    guard tokens.isEmpty else { throw UFSError.busy }
+    let status = try transfer.sync(
+      scsiRequest(lun: 0xd0, cdb: startStopPowerCommand(mode)), expect: 0x21)
+    guard exactSCSISuccess(status) else { throw UFSError.command }
+  }
+
+  /// Enter UniPro Hibern8 after the transfer list is idle. Successful return
+  /// means the final host/device hibernate effect was observed. While in
+  /// Hibern8 ordinary block submission refuses with `UFSError.suspended` and
+  /// never rings a UTP doorbell.
+  public func enterHibern8() throws {
+    guard tokens.isEmpty else { throw UFSError.busy }
+    try transfer.enterHibern8()
+  }
+
+  /// Leave UniPro Hibern8 and wait for the final exit effect before any UTP
+  /// work can be admitted. Calling this while the link is already active is
+  /// an exact no-op.
+  public func exitHibern8() throws {
+    try transfer.exitHibern8()
+  }
+
+  /// Program or disable controller auto-Hibern8. Support is proven from the
+  /// controller capability register and the exact encoded value is read back;
+  /// a controller that drops or rewrites the value is faulty rather than a
+  /// controller with a different policy.
+  public func configureAutoHibern8(_ setting: UFSAutoHibern8) throws {
+    try transfer.configureAutoHibern8(setting)
+  }
+
+  /// Read the endpoints' maximum link capabilities and form the fastest
+  /// complete mode they both advertise. The host transmit direction is bound
+  /// by the peer's receive capability, exactly as the UniPro direction
+  /// contract requires. No partial or asymmetric lane shape is invented.
+  public func probeMaximumLinkPowerMode() throws -> UFSLinkPowerMode {
+    guard tokens.isEmpty else { throw UFSError.busy }
+    return try transfer.probeMaximumLinkPowerMode()
+  }
+
+  /// Change the UniPro link to a complete caller-admitted power mode. All
+  /// gear, lane, termination, series and timeout attributes are written
+  /// before the asynchronous PA_PWRMODE transition; the call returns only
+  /// after the final power-mode effect and PWR_LOCAL terminal status.
+  public func changeLinkPowerMode(_ mode: UFSLinkPowerMode) throws {
+    guard tokens.isEmpty else { throw UFSError.busy }
+    try transfer.changeLinkPowerMode(mode)
+  }
+
+  /// Suspend the block device in the only safe order: complete the device
+  /// power transition first and only then drop the link into Hibern8. If the
+  /// Hibern8 half fails, the device-mode half is not hidden or lied about;
+  /// the caller can invoke `resumePower` while the link is still active.
+  public func suspendPower(deviceMode: UFSDevicePowerMode, hibern8: Bool = true) throws {
+    guard deviceMode != .active else { throw UFSError.configuration }
+    try setDevicePowerMode(deviceMode)
+    if hibern8 { try enterHibern8() }
+  }
+
+  /// Resume in the reverse order: restore the link before issuing the device
+  /// power command. START STOP UNIT is synchronous, so a successful return is
+  /// positive active-device evidence rather than a merely queued transition.
+  public func resumePower() throws {
+    try exitHibern8()
+    try setDevicePowerMode(.active)
+  }
+
+  /// Recover live block ownership after a fatal controller fault in this
+  /// driver instance. The platform must still guarantee that the original DMA
+  /// grants remain pinned; that is the block layer's restart contract. This
+  /// method first uses UTRLCLR and a host-controller reset to gain positive
+  /// evidence that the old hardware no longer owns any transfer slot, then
+  /// republishes every still-uncompleted request in original doorbell order.
+  ///
+  /// Replay is valid for the storage contract because each already accepted
+  /// request is idempotent at its logical blocks: reads and flushes may be
+  /// repeated, writes rewrite the same bytes, and UNMAP/WRITE SAME repeated
+  /// over the same range converges to the same medium state. The conservative
+  /// flush barrier means a live flush can never have younger live work behind
+  /// it. If recovery fails after a partial replay, ordinary submission and
+  /// polling stay closed; retrying this method starts by clearing that partial
+  /// generation again, so no request is admitted out of order or forgotten.
+  public func recoverFromFatalFault(
+    allows: (UInt64, UInt64, Bool) -> Bool,
+    readVector: (UInt64) -> BlockDmaVector?
+  ) throws {
+    let backup = replayEntries
+    let entries = backup.values.sorted { $0.sequence < $1.sequence }
+    do {
+      try transfer.resetForFatalRecovery()
+      // Link/controller reset can legitimately raise one unit attention.
+      // Consume and retry it exactly as discovery does before replaying data;
+      // a persistent or different SCSI failure is not permission to write.
+      let ready = scsiRequest(lun: lun, cdb: .init(repeating: 0, count: 16))
+      var status = try transfer.sync(ready, expect: 0x21)
+      if senseKey(status) == 6 { status = try transfer.sync(ready, expect: 0x21) }
+      guard exactSCSISuccess(status) else { throw UFSError.command }
+    } catch {
+      recoveryBroken = true
+      throw error
+    }
+    tokens.removeAll(keepingCapacity: true)
+    flushSlots.removeAll(keepingCapacity: true)
+    replayEntries.removeAll(keepingCapacity: true)
+    replaying = true
+    var replacement: [Int: ReplayEntry] = [:]
+    do {
+      for entry in entries {
+        let before = Set(tokens.keys)
+        try submit(entry.record, allows: allows, readVector: readVector)
+        let added = tokens.keys.filter { !before.contains($0) }
+        guard added.count == 1, let slot = added.first else { throw UFSError.malformed }
+        replacement[slot] = ReplayEntry(record: entry.record, sequence: entry.sequence)
+      }
+    } catch {
+      replaying = false
+      replayEntries = backup
+      recoveryBroken = true
+      throw error
+    }
+    replaying = false
+    replayEntries = replacement
+    recoveryBroken = false
+  }
+
+  private func noteSubmitted(slot: Int, record: RingRecord) {
+    replayEntries[slot] = ReplayEntry(record: record, sequence: replaySequence)
+    replaySequence += 1
+  }
+
   public func submit(
     _ record: borrowing RingRecord, allows: (UInt64, UInt64, Bool) -> Bool,
     readVector: (UInt64) -> BlockDmaVector?
   ) throws {
+    guard replaying || !recoveryBroken else { throw UFSError.device }
+    guard replaying || replaySequence != UInt64.max else { throw UFSError.configuration }
     guard let r = BlockRequest(record: record, epoch: epoch, queue: 0), limits.supports(r) else {
       throw UFSError.configuration
     }
@@ -378,6 +575,7 @@ public final class UFSController {
       let unmap = unmapPayload(lba: r.lba, blocks: UInt32(r.blocks))
       let slot = try transfer.submitControl(lun: lun, cdb: unmap.cdb, dataOut: unmap.list)
       tokens[slot] = r.id
+      if !replaying { noteSubmitted(slot: slot, record: record) }
       return
     }
     if r.op == .zero {
@@ -390,6 +588,7 @@ public final class UFSController {
           lun: lun, cdb: writeSameZeroCommand(lba: r.lba, blocks: UInt32(r.blocks))),
         expect: 0x21)
       tokens[slot] = r.id
+      if !replaying { noteSubmitted(slot: slot, record: record) }
       return
     }
     let bytes = r.blocks.multipliedReportingOverflow(by: UInt64(limits.blockBytes))
@@ -417,16 +616,20 @@ public final class UFSController {
       scsiRequest(lun: lun, cdb: cdb, bytes: UInt32(bytes.partialValue), read: r.op == .read),
       expect: 0x21, spans: spans)
     tokens[slot] = r.id
+    if !replaying { noteSubmitted(slot: slot, record: record) }
     if r.op == .flush { flushSlots.insert(slot) }
   }
   public func poll() throws -> BlockCompletion? {
+    guard !recoveryBroken else { throw UFSError.device }
     guard let answer = try transfer.poll() else { return nil }
     guard let id = tokens.removeValue(forKey: answer.slot) else { throw UFSError.malformed }
+    replayEntries.removeValue(forKey: answer.slot)
     flushSlots.remove(answer.slot)
     let ok = exactSCSISuccess(answer.response)
     return BlockCompletion(id: id, epoch: epoch, queue: 0, status: ok ? .ok : .media)
   }
   public func stop() throws {
+    guard !recoveryBroken else { throw UFSError.device }
     guard tokens.isEmpty else { throw UFSError.busy }
     try transfer.stop()
   }

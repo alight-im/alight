@@ -1,3 +1,4 @@
+import NetworkInterface
 import Synchronization
 import TarwinDeviceKit
 import TarwinIPC
@@ -58,7 +59,7 @@ enum UsbNetworkLayout {
 /// no offloads.
 public struct UsbNetworkRegistration: Equatable, Sendable {
   public let model: UsbNetworkModel
-  public let hardwareAddress: [UInt8]
+  public let hardwareAddress: NetworkHardwareAddress
   /// The largest Ethernet frame, header included, and so the size of
   /// every receive buffer the stack posts.
   public let maximumFrameBytes: Int
@@ -109,14 +110,11 @@ public struct UsbNetworkService: Sendable {
   public var notifyStack = false
 }
 
-/// The receive filter (CDC ECM 6.2.4). Frames to the station's own address
-/// and broadcasts always pass.
-public struct UsbNetworkFilter: Equatable, Sendable {
-  public var promiscuous = false
-  /// Group addresses to receive; nil for every group address.
-  public var multicast: [[UInt8]]? = nil
-  public init() {}
-}
+/// The receive filter (CDC ECM 6.2.4) is exactly the `NetworkInterface`
+/// family's filter. Hardware filtering is only a prefix of that contract:
+/// whatever an imperfect device filter passes is filtered again in software
+/// before a frame may consume a posted network-ring buffer.
+public typealias UsbNetworkFilter = NetworkReceiveFilter
 
 public final class UsbNetworkDriver {
   public enum State: Equatable, Sendable {
@@ -292,11 +290,19 @@ public final class UsbNetworkDriver {
     return result
   }
 
-  /// Changes which frames the device passes up.
+  /// Changes which frames the device passes up. An invalid family filter
+  /// is not installed at all: the previous exact filter remains in force
+  /// rather than hardware being programmed with an individual address as if
+  /// it were a group.
   public func setFilter(_ filter: UsbNetworkFilter) -> UsbNetworkService {
     var result = UsbNetworkService()
+    guard filter.validationRefusal == nil else { return result }
     self.filter = filter
-    if state == .running || state == .suspended { enqueueFilter() }
+    // A suspended function is off the bus. The new exact filter already
+    // governs residual admission here; its hardware prefix is programmed
+    // when resume puts the function back, never as traffic that would
+    // defeat the suspension.
+    if state == .running { enqueueFilter() }
     flush(&result)
     return result
   }
@@ -319,6 +325,10 @@ public final class UsbNetworkDriver {
     var result = UsbNetworkService()
     guard state == .suspended else { return result }
     state = .running
+    // Filter changes made while suspended are control state the device has
+    // not seen yet. Reprogram the prefix as part of putting the function
+    // back on the bus; residual admission never depended on that prefix.
+    _ = enqueueFilter()
     submitIdle()
     pump(&result)
     flush(&result)
@@ -664,15 +674,14 @@ public final class UsbNetworkDriver {
     // A function without the request passes what it passes.
     guard settable else { return false }
     if let groups = filter.multicast, !filter.promiscuous, !groups.isEmpty,
-      groups.count <= Int(function.multicastFilters), function.multicastFiltersArePerfect,
-      groups.allSatisfy({ $0.count == 6 })
+      groups.count <= Int(function.multicastFilters), function.multicastFiltersArePerfect
     {
       enqueue(
         Control(
           setup: UsbSetup(
             requestType: 0x21, request: 0x40, value: UInt16(groups.count),
             index: UInt16(function.controlInterface)),
-          output: groups.flatMap { $0 }, inputLength: 0, purpose: .multicastFilters))
+          output: groups.flatMap(\.bytes), inputLength: 0, purpose: .multicastFilters))
       enqueuePacketFilter(allMulticast: false)
     } else {
       enqueuePacketFilter(allMulticast: filter.multicast?.isEmpty != true)
@@ -693,9 +702,14 @@ public final class UsbNetworkDriver {
   }
 
   private func ready(_ result: inout UsbNetworkService) {
+    guard
+      let hardwareAddress = NetworkHardwareAddress(bytes: address), hardwareAddress.isStation
+    else {
+      return fail(.unsupported("the device has no station hardware address"), &result)
+    }
     state = .running
     let registration = UsbNetworkRegistration(
-      model: function.model, hardwareAddress: address, maximumFrameBytes: maximumFrame,
+      model: function.model, hardwareAddress: hardwareAddress, maximumFrameBytes: maximumFrame,
       reportsLink: function.notification != nil)
     self.registration = registration
     linkConnected = function.notification == nil
@@ -817,9 +831,26 @@ public final class UsbNetworkDriver {
           statistics.receiveErrors += 1
         }
       }
-      if !frames.isEmpty { held.append(Held(lane: lane, bytes: bytes, frames: frames)) }
+      let admitted = frames.filter { passesReceiveFilter(bytes, range: $0) }
+      if !admitted.isEmpty { held.append(Held(lane: lane, bytes: bytes, frames: admitted)) }
     }
     submitIdle()
+  }
+
+  /// Whether one received Ethernet frame passes the exact family filter.
+  /// CDC hardware filtering is a performance prefix only: a function with
+  /// no multicast request, an imperfect filter or the all-multicast bit can
+  /// pass extra destinations, and those bytes must never consume a posted
+  /// network-ring buffer.
+  private func passesReceiveFilter(_ bytes: [UInt8], range: Range<Int>) -> Bool {
+    guard range.lowerBound >= 0, range.upperBound <= bytes.count, range.count >= 6,
+      let station = NetworkHardwareAddress(bytes: address)
+    else { return false }
+    let first = range.lowerBound
+    let destination = NetworkHardwareAddress(
+      bytes[first], bytes[first + 1], bytes[first + 2],
+      bytes[first + 3], bytes[first + 4], bytes[first + 5])
+    return filter.accepts(destination: destination, station: station)
   }
 
   /// Moves received frames into posted buffers, oldest first, and puts a

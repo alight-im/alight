@@ -5,8 +5,11 @@ import XCTest
 /// Behavioral tests of the scan table: observation, exact aging,
 /// replacement discipline and deterministic candidate selection.
 final class ScanTableTests: XCTestCase {
-  private func announcement(ssid: String, channel: UInt8 = 6, secure: Bool = true)
-    -> WiFiFrames.NetworkAnnouncement?
+  private func announcement(
+    ssid: String, channel: UInt8 = 6, secure: Bool = true, ratesBody: [UInt8]? = nil,
+    managementProtectionCapable: Bool = false, managementProtectionRequired: Bool = false,
+    keyManagement: WiFiElements.KeyManagement = .psk, includeDSParameters: Bool = true
+  ) -> WiFiFrames.NetworkAnnouncement?
   {
     var body: [UInt8] = [UInt8](repeating: 0, count: 8)
     body.append(contentsOf: [100, 0])
@@ -15,8 +18,17 @@ final class ScanTableTests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(name.count))
     body.append(contentsOf: name)
-    body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, channel])
-    if secure { body.append(contentsOf: WiFiElements.composeRSN()) }
+    let rateBytes = ratesBody ?? WiFiFrames.stationRatesBody() ?? []
+    body.append(contentsOf: rateBytes)
+    if includeDSParameters {
+      body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, channel])
+    }
+    if secure {
+      body.append(contentsOf: WiFiElements.composeRSN(
+        managementProtectionCapable: managementProtectionCapable,
+        managementProtectionRequired: managementProtectionRequired,
+        keyManagement: keyManagement))
+    }
     return WiFiFrames.decodeAnnouncement(body)
   }
 
@@ -29,7 +41,7 @@ final class ScanTableTests: XCTestCase {
     XCTAssertTrue(table.observe(bssid: strong, announcement: one, signal: -40, observedChannel: 6, atNs: 0))
     let candidate = table.candidate(ssid: Array("net".utf8), atNs: 10)
     XCTAssertEqual(strong, candidate?.bssid)
-    XCTAssertEqual(6, candidate?.channel)
+    XCTAssertEqual(WiFiChannel(band: .band2GHz, number: 6), candidate?.channel)
   }
 
   func testTieBreaksDeterministicallyByBSSID() {
@@ -92,6 +104,139 @@ final class ScanTableTests: XCTestCase {
     // A truncated BSSID is never evidence.
     guard let one = announcement(ssid: "net") else { return XCTFail("fixture") }
     XCTAssertFalse(table.observe(bssid: [1, 2, 3], announcement: one, signal: -30, observedChannel: 6, atNs: 0))
+    // A DS element contradicting the hardware's channel is cross-channel
+    // evidence and cannot create a record for either frequency.
+    XCTAssertFalse(table.observe(bssid: bssid, announcement: one, signal: -30, observedChannel: 1, atNs: 0))
+  }
+
+  func testMandatoryRateEvidenceControlsCandidateAdmission() {
+    func rateElements(_ base: [UInt8], extended: [UInt8] = []) -> [UInt8] {
+      var out = [WiFiElements.ID.supportedRates, UInt8(base.count)] + base
+      if !extended.isEmpty {
+        out += [WiFiElements.ID.extendedSupportedRates, UInt8(extended.count)] + extended
+      }
+      return out
+    }
+    let bssid: [UInt8] = [2, 0, 0, 0, 0, 9]
+    let name = Array("net".utf8)
+
+    // Rate evidence is mandatory scan evidence: absent, duplicated or
+    // reserved-zero rate bytes are malformed rather than interpretable.
+    for rates in [
+      [],
+      rateElements([0x82, 0x82]),
+      rateElements([0x80]),
+    ] {
+      var table = WiFiScanTable(lifetimeNs: 1000)
+      guard let broken = announcement(ssid: "net", ratesBody: rates)
+      else { return XCTFail("malformed rate fixture") }
+      XCTAssertFalse(table.observe(
+        bssid: bssid, announcement: broken, signal: -30, observedChannel: 6, atNs: 0))
+    }
+
+    // A basic rate the station does not implement excludes the BSS even
+    // though the record remains exact scan evidence of a network by name.
+    var unsupported = WiFiScanTable(lifetimeNs: 1000)
+    guard let unsupportedAnnouncement = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0xc0]))
+    else { return XCTFail("unsupported fixture") }
+    XCTAssertTrue(unsupported.observe(
+      bssid: bssid, announcement: unsupportedAnnouncement, signal: -20,
+      observedChannel: 6, atNs: 0))
+    XCTAssertTrue(unsupported.hasNetwork(ssid: name, atNs: 1))
+    XCTAssertNil(unsupported.candidate(ssid: name, atNs: 1))
+
+    // An optional network-only rate is not mandatory evidence and does
+    // not exclude the BSS; an empty basic-rate set does because there is
+    // no agreed BSS-wide rate.
+    var optional = WiFiScanTable(lifetimeNs: 1000)
+    guard let optionalAnnouncement = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0x84, 0x8b, 0x96, 0x40]))
+    else { return XCTFail("optional fixture") }
+    XCTAssertTrue(optional.observe(
+      bssid: bssid, announcement: optionalAnnouncement, signal: -20,
+      observedChannel: 6, atNs: 0))
+    XCTAssertNotNil(optional.candidate(ssid: name, atNs: 1))
+
+    var noBasic = WiFiScanTable(lifetimeNs: 1000)
+    guard let noBasicAnnouncement = announcement(
+      ssid: "net", ratesBody: rateElements([2, 4]))
+    else { return XCTFail("no-basic fixture") }
+    XCTAssertTrue(noBasic.observe(
+      bssid: bssid, announcement: noBasicAnnouncement, signal: -20,
+      observedChannel: 6, atNs: 0))
+    XCTAssertNil(noBasic.candidate(ssid: name, atNs: 1))
+  }
+
+  func testBSSMembershipSelectorsControlAdmission() {
+    func rateElements(_ base: [UInt8]) -> [UInt8] {
+      [WiFiElements.ID.supportedRates, UInt8(base.count)] + base
+    }
+    let bssid: [UInt8] = [2, 0, 0, 0, 0, 10]
+    let name = Array("net".utf8)
+
+    // Selector numbers 120...127 are not rates. Without the membership
+    // requirement bit they are malformed wire evidence rather than an
+    // odd high-numbered rate.
+    var malformed = WiFiScanTable(lifetimeNs: 1000)
+    guard let unflagged = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0x7b]))
+    else { return XCTFail("unflagged selector fixture") }
+    XCTAssertFalse(malformed.observe(
+      bssid: bssid, announcement: unflagged, signal: -20, observedChannel: 6, atNs: 0))
+
+    // The SAE hash-to-element-only selector does not prevent a WPA2-PSK
+    // association, which never uses SAE. The same selector refuses a WPA3
+    // association because this driver implements only the incompatible
+    // hunting-and-pecking password-element derivation.
+    var pskTable = WiFiScanTable(lifetimeNs: 1000)
+    guard let h2eOnly = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0xfb]))
+    else { return XCTFail("H2E selector fixture") }
+    XCTAssertTrue(pskTable.observe(
+      bssid: bssid, announcement: h2eOnly, signal: -20, observedChannel: 6, atNs: 0))
+    XCTAssertNotNil(pskTable.candidate(ssid: name, atNs: 1, policy: .wpa2PSK))
+
+    var saeTable = WiFiScanTable(lifetimeNs: 1000)
+    guard let h2eSAE = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0xfb]),
+      managementProtectionCapable: true, managementProtectionRequired: true,
+      keyManagement: .sae)
+    else { return XCTFail("H2E SAE fixture") }
+    XCTAssertTrue(saeTable.observe(
+      bssid: bssid, announcement: h2eSAE, signal: -20, observedChannel: 6, atNs: 0))
+    XCTAssertTrue(saeTable.hasNetwork(ssid: name, atNs: 1))
+    XCTAssertNil(saeTable.candidate(ssid: name, atNs: 1, policy: .wpa3SAE))
+
+    // PHY membership selectors are admission requirements too. The legacy
+    // MLME does not implement HT, so a BSS that admits only HT-capable
+    // stations remains scan evidence but never becomes a candidate.
+    var htOnly = WiFiScanTable(lifetimeNs: 1000)
+    guard let htAnnouncement = announcement(
+      ssid: "net", ratesBody: rateElements([0x82, 0xff]))
+    else { return XCTFail("HT selector fixture") }
+    XCTAssertTrue(htOnly.observe(
+      bssid: bssid, announcement: htAnnouncement, signal: -20, observedChannel: 6, atNs: 0))
+    XCTAssertNil(htOnly.candidate(ssid: name, atNs: 1, policy: .wpa2PSK))
+  }
+
+  func testSixGHzSAERemainsEvidenceUntilHashToElementExists() {
+    var table = WiFiScanTable(lifetimeNs: 1000)
+    guard let sae = announcement(
+      ssid: "net", managementProtectionCapable: true,
+      managementProtectionRequired: true, keyManagement: .sae,
+      includeDSParameters: false),
+      let channel = WiFiChannel(band: .band6GHz, number: 1)
+    else { return XCTFail("6 GHz fixture") }
+    let bssid: [UInt8] = [2, 0, 0, 0, 0, 11]
+    XCTAssertTrue(table.observe(
+      bssid: bssid, announcement: sae, signal: -20, observedChannel: channel, atNs: 0))
+    XCTAssertTrue(table.hasNetwork(ssid: Array("net".utf8), atNs: 1))
+    // Six gigahertz SAE requires hash-to-element even without a separate
+    // membership selector. This driver implements only the incompatible
+    // hunting-and-pecking derivation, so fail closed rather than join with
+    // a derivation the band forbids.
+    XCTAssertNil(table.candidate(ssid: Array("net".utf8), atNs: 1, policy: .wpa3SAE))
   }
 
   func testCostIsBoundedAtCapacity() {
@@ -123,6 +268,8 @@ final class ScanTableTests: XCTestCase {
       body.append(WiFiElements.ID.ssid)
       body.append(UInt8(name.count))
       body.append(contentsOf: name)
+      guard let rates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+      body.append(contentsOf: rates)
       var rsn = WiFiElements.composeRSN(
         managementProtectionCapable: true, managementProtectionRequired: true)
       if let selectorType {

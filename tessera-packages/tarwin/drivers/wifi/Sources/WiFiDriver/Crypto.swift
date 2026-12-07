@@ -362,7 +362,7 @@ public enum WiFiCrypto {
     return flat
   }
 
-  private static func aesEncryptBlock(_ input: [UInt8], flat: [UInt8]) -> [UInt8] {
+  static func aesEncryptBlock(_ input: [UInt8], flat: [UInt8]) -> [UInt8] {
     // FIPS-197 state is column-major: byte row + 4 * column of the block.
     var state = input
     func addRoundKey(_ round: Int) {

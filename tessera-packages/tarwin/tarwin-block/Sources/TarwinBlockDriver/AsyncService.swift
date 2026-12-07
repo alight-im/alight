@@ -98,6 +98,11 @@ public struct BlockDriverAsyncService: ~Copyable {
   public var inFlightTotal: UInt32 { fanout.inFlightTotal }
   /// Exact completions retained behind old-ring capacity.
   public var retainedCompletionTotal: UInt32 { fanout.retainedCompletionTotal }
+  /// Exact valid ring-head requests consumed behind full slots but never
+  /// admitted to media. They are scheduler-owned rather than backend
+  /// occupancy and therefore do not gate replacement: an epoch exchange
+  /// drops them with the old fanout and the kernel replays the operations.
+  public var unadmittedRequestTotal: UInt32 { fanout.unadmittedRequestTotal }
   /// Whether either endpoint of any lane has latched terminal wire evidence.
   public var isFailed: Bool { fanout.isFailed }
 
@@ -132,7 +137,7 @@ public struct BlockDriverAsyncService: ~Copyable {
       laneBudget: laneBudget,
       perLaneRequestBudget: admitting ? perLaneRequestBudget : 0,
       perLaneCompletionBudget: perLaneCompletionBudget,
-      operationBudget: admitting ? operationBudget : 1,
+      operationBudget: admitting ? operationBudget : 0,
       start: start)
   }
 
@@ -167,7 +172,7 @@ public struct BlockDriverAsyncService: ~Copyable {
       laneBudget: laneBudget,
       perLaneRequestBudget: 0,
       perLaneCompletionBudget: perLaneCompletionBudget,
-      operationBudget: 1
+      operationBudget: 0
     ) { _, _ in
       // Request admission is zero in recovery, so this boundary is
       // unreachable. A definitive terminal answer is still the only honest

@@ -33,8 +33,12 @@ public enum BlockDriverRingStop: Equatable {
   case budget
   case completionCapacity
   /// Fixed lane operation storage is full. Valid work remains unpublished
-  /// behind this backpressure rather than being consumed without a hardware
-  /// submission resource or exact completion-evidence slot.
+  /// to media behind this backpressure rather than being dropped or
+  /// acknowledged without a hardware submission resource or exact
+  /// completion-evidence slot. In the asynchronous pair at most one valid
+  /// ring-head record may already have been consumed into fixed private
+  /// handoff state so malformed traffic cannot use full slots as permanent
+  /// ring backpressure.
   case slotCapacity
   case endpointFault(BlockDriverRingHalf, BlockDriverRingFault)
 }

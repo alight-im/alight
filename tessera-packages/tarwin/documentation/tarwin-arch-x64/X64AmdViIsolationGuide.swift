@@ -85,6 +85,30 @@ enum X64AmdViIsolationGuide {
         Consumption returns the exact byte offset that composition must publish to the head register. Copying or decoding the record is a caller responsibility before that step. If the MMIO publication fails after the cursor advanced, the unit owner cannot reconstruct the prior ownership state by software alone and must repair or reset the ring rather than silently consuming the record again. The cursor is therefore an exact ownership state machine, not a ring-memory driver and not an overwrite-erratum policy.
         """#)
 
+        DocText("Overflow recovery is a separate exact transition").docHeading(1).tocID("overflow-recovery")
+
+        DocText(#"""
+        An overflowed event or enhanced-PPR log is evidence that hardware stopped production because software did not consume quickly enough. Restarting the control bit immediately would hide that ownership boundary. The unit owner first drains every validly observed record through the log cursor, publishes the final head and accounts for the fact that hardware may have been unable to produce later records. Only then may control-plane recovery begin.
+        """#)
+
+        DocText(#"""
+        The recovery plan is fixed and validate-then-write. It requires overflow evidence with the log's running bit already clear, polls that stopped state again before mutation, writes and proves a control image with both logging and its interrupt disabled, acknowledges exactly the overflow W1C bit, proves that acknowledgement cleared, restores the interrupt while production is still off, proves that intermediate image, re-enables production with the original complete control image, proves it and polls the running bit. Restoring notification before production prevents a newly written record from arriving while its interrupt is still masked. Guest-APIC logging has no recovery case because it is outside Tarwin's supported unit profile.
+        """#)
+
+        DocText("Cold activation is an exact register program").docHeading(1).tocID("cold-activation")
+
+        DocText(#"""
+        AMD-Vi activation cannot be reduced to setting the unit-enable bit after writing a few base registers. The device table has its own architectural size encoding: low register bits zero through eight are the number of 4 KiB pages minus one, so the largest encodable table is exactly 2 MiB and covers all 65,536 requester identifiers. The architecture validates that encoding strictly, including reserved low and high address bits, and separately checks that the table covers the highest requester the unit can route. Ring bases remain the independent validated objects described above.
+        """#)
+
+        DocText(#"""
+        A cold-start plan is admitted only before any register write. Firmware or a prior kernel must not still own the unit: unit enablement, command execution, event or page-request logging and guest translation are refusal evidence in the initial control image, and the corresponding running bits must also be absent from status. Device-table, command-ring, event-ring and enhanced-PPR memory extents must be pairwise disjoint because one pinned page cannot simultaneously be two machine objects. Feature evidence must cover mandatory INVALIDATE_IOMMU_ALL, conjunctive guest/PASID translation evidence when GTEn is selected, x2APIC interrupt entries when selected, enhanced page requests when that service is selected and EFR2's 2K interrupt-table mode before control mode one is used.
+        """#)
+
+        DocText(#"""
+        The admitted plan is a fixed ordered write/readback/poll program. It programs and proves the device-table base; programs and proves each ring base before zeroing and proving that ring's head and tail; writes and proves the complete not-yet-unit-enabled control image; performs the separate unit-enable write and readback; then polls exactly the running bits required by the selected profile. The architecture package does not supply the MMIO primitive, timeout or quiescence policy. It does make skipping readback, enabling the unit early, silently sharing memory or treating a still-running firmware engine as adoptable state impossible inside the plan type.
+        """#)
+
         DocText("Control and status images make enablement explicit").docHeading(1).tocID("control-status")
 
         DocText(#"""
@@ -145,7 +169,7 @@ enum X64AmdViIsolationGuide {
         """#)
 
         DocText(#"""
-        Host tests prove serializer round trips, complete GLX and guest-paging-depth placement, refusal before mutation, malformed-evidence rejection, ring offset behavior, PASID splitting across all architectural table depths, exact entry ownership, quarantined context retirement, constant-cost context operations across a populated table, EFR2 interrupt-table scale admission, exact 2K control/message selection and aligned interrupt-message runs. They do not prove hardware execution. QEMU or physical-machine probes remain separate evidence layers. Unit discovery through ACPI IVRS, memory ownership, command-ring execution, PASID policy, process-root pinning, device-group recovery and page-request service belong to device composition and are intentionally outside these architectural serializers.
+        Host tests prove serializer round trips, complete GLX and guest-paging-depth placement, refusal before mutation, malformed-evidence rejection, ring offset behavior, PASID splitting across all architectural table depths, exact entry ownership, quarantined context retirement, constant-cost context operations across a populated table, EFR2 interrupt-table scale admission, exact 2K control/message selection, aligned interrupt-message runs, strict device-table size encoding, disjoint cold-start memory admission and exact activation operation order. They do not prove hardware execution. QEMU or physical-machine probes remain separate evidence layers. Unit discovery through ACPI IVRS, memory pinning, MMIO execution of the validated activation program, command completion recovery, PASID policy, process-root pinning, device-group recovery and page-request service belong to device composition and are intentionally outside these architectural serializers.
         """#)
     }
 }

@@ -46,7 +46,7 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
     let slots = UnsafeMutableBufferPointer<BlockDriverAsyncSlot>.allocate(capacity: depth)
     for index in slots.indices { slots.initializeElement(at: index, to: BlockDriverAsyncSlot()) }
     defer {
-      slots.deinitialize(count: depth)
+      slots.deinitialize()
       slots.deallocate()
     }
     return body(slots)
@@ -217,7 +217,7 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
     XCTAssertEqual(outcome.3, 0)
   }
 
-  func testSlotCapacityLeavesValidWorkUnpublishedInTheRequestRing() {
+  func testSlotCapacityHoldsOneValidRingHeadWithoutStartingMedia() {
     let outcome = withDataRing { mapping, _ in
       withSlots(2) { slots in
         guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
@@ -246,10 +246,11 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
         return (first, second, thirdToken != nil, driver.inFlightCount)
       }
     }
-    XCTAssertEqual(outcome.0.requests, 2)
+    XCTAssertEqual(outcome.0.requests, 3)
     XCTAssertEqual(outcome.0.served, 2)
     XCTAssertEqual(outcome.0.stop, .slotCapacity)
-    XCTAssertEqual(outcome.1.requests, 1)
+    XCTAssertEqual(outcome.1.requests, 0)
+    XCTAssertEqual(outcome.1.served, 1)
     XCTAssertTrue(outcome.2)
     XCTAssertEqual(outcome.3, 2)
   }
@@ -278,13 +279,20 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
         let publish = driver.publishCompletions(budget: 8)
         let completionsOnWire = publish.completions
         let retained = publish.remaining
-        // Every retained completion still occupies its slot, so the fifth
-        // request remains unpublished ring backpressure.
+        // The fifth valid request is fixed ring-head handoff state, not media
+        // work. Publishing the four retained completions frees their slots,
+        // after which the held ring head is admitted before any later record.
         let occupiedWhileRetained = driver.occupiedCount
         var popped = 0
         while popCompletion(&kernelCompletions) != nil { popped += 1 }
         let drainAfterSpace = driver.publishCompletions(budget: 8)
-        let admitted = driver.drain(requestBudget: 5, completionBudget: 8) { _, _ in .accepted }
+        var fifthToken: UInt32? = nil
+        let admitted = driver.drain(requestBudget: 5, completionBudget: 8) { _, token in
+          fifthToken = token
+          return .accepted
+        }
+        if let fifthToken { XCTAssertTrue(driver.finish(token: fifthToken, status: .ok)) }
+        _ = driver.publishCompletions(budget: 1)
         var rest: [UInt64] = []
         while let completion = popCompletion(&kernelCompletions) { rest.append(completion.id) }
         return (
@@ -292,17 +300,17 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
           popped, drainAfterSpace, admitted, rest)
       }
     }
-    XCTAssertEqual(outcome.0.requests, 4)
+    XCTAssertEqual(outcome.0.requests, 5)
+    XCTAssertEqual(outcome.0.served, 4)
     XCTAssertEqual(outcome.0.stop, .slotCapacity)
     XCTAssertEqual(outcome.1, 4)
     XCTAssertEqual(outcome.2, 4)
     XCTAssertEqual(outcome.3, 0)
     XCTAssertEqual(outcome.4, 0)
     XCTAssertEqual(outcome.5, 4)
-    // No retention survived: the wire held all four. Freeing the slots admits
-    // the fifth request, whose completion follows in id order.
     XCTAssertEqual(outcome.6.remaining, 0)
-    XCTAssertEqual(outcome.7.requests, 1)
+    XCTAssertEqual(outcome.7.requests, 0)
+    XCTAssertEqual(outcome.7.served, 1)
     XCTAssertEqual(outcome.8, [5])
   }
 
@@ -378,6 +386,123 @@ final class BlockDriverAsyncRingPairTests: XCTestCase {
     XCTAssertEqual(outcome.1, 0)
     XCTAssertEqual(outcome.2, 0)
     XCTAssertEqual(outcome.3, .wait)
+  }
+
+  func testMalformedRequestIsConsumedWhileSlotsAreFullAndValidHeadIsHeld() {
+    let outcome = withDataRing { mapping, _ in
+      withSlots(1) { slots in
+        guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
+          var kernelCompletions = mapping.endpoint(completion: true, producer: false),
+          var driver = BlockDriverAsyncRingPair(
+            queue: queue, epoch: epoch, mapping: mapping, slots: slots)
+        else { fatalError("fresh async ring did not attach") }
+        XCTAssertEqual(kernelRequests.push(flush(60).record()), .transferred(notifyPeer: false))
+        var malformedRecord = flush(61).record()
+        malformedRecord.words[15] = 1
+        XCTAssertEqual(kernelRequests.push(malformedRecord), .transferred(notifyPeer: false))
+        XCTAssertEqual(kernelRequests.push(flush(62).record()), .transferred(notifyPeer: false))
+
+        var started: [UInt64] = []
+        let first = driver.drain(requestBudget: 8, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        let heldAfterFullSlots = driver.hasUnadmittedRequest
+        XCTAssertTrue(driver.finish(token: 0, status: .ok))
+        _ = driver.publishCompletions(budget: 1)
+        _ = popCompletion(&kernelCompletions)
+        let second = driver.drain(requestBudget: 1, completionBudget: 1) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        return (first, heldAfterFullSlots, second, driver.hasUnadmittedRequest, started)
+      }
+    }
+    XCTAssertEqual(outcome.0.requests, 3)
+    XCTAssertEqual(outcome.0.malformed, 1)
+    XCTAssertEqual(outcome.0.served, 1)
+    XCTAssertEqual(outcome.0.stop, .slotCapacity)
+    XCTAssertTrue(outcome.1)
+    XCTAssertEqual(outcome.2.requests, 0)
+    XCTAssertEqual(outcome.2.served, 1)
+    XCTAssertFalse(outcome.3)
+    XCTAssertEqual(outcome.4, [60, 62])
+  }
+
+  func testHeldRingHeadDoesNotStartMediaWithoutARequestBudget() {
+    let outcome = withDataRing { mapping, _ in
+      withSlots(1) { slots in
+        guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
+          var kernelCompletions = mapping.endpoint(completion: true, producer: false),
+          var driver = BlockDriverAsyncRingPair(
+            queue: queue, epoch: epoch, mapping: mapping, slots: slots)
+        else { fatalError("fresh async ring did not attach") }
+        XCTAssertEqual(kernelRequests.push(flush(70).record()), .transferred(notifyPeer: false))
+        XCTAssertEqual(kernelRequests.push(flush(71).record()), .transferred(notifyPeer: false))
+        var started: [UInt64] = []
+        _ = driver.drain(requestBudget: 2, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        XCTAssertTrue(driver.finish(token: 0, status: .ok))
+        _ = driver.publishCompletions(budget: 1)
+        _ = popCompletion(&kernelCompletions)
+        let zero = driver.drain(requestBudget: 0, completionBudget: 1) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        let stillHeld = driver.hasUnadmittedRequest
+        let admitted = driver.drain(requestBudget: 1, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        return (zero, stillHeld, admitted, started)
+      }
+    }
+    XCTAssertEqual(outcome.0.served, 0)
+    XCTAssertTrue(outcome.1)
+    XCTAssertEqual(outcome.2.served, 1)
+    XCTAssertEqual(outcome.3, [70, 71])
+  }
+
+  func testHeldRingHeadIsAdmittedBeforeLaterRingRecords() {
+    let outcome = withDataRing { mapping, _ in
+      withSlots(1) { slots in
+        guard var kernelRequests = mapping.endpoint(completion: false, producer: true),
+          var kernelCompletions = mapping.endpoint(completion: true, producer: false),
+          var driver = BlockDriverAsyncRingPair(
+            queue: queue, epoch: epoch, mapping: mapping, slots: slots)
+        else { fatalError("fresh async ring did not attach") }
+        XCTAssertEqual(kernelRequests.push(flush(80).record()), .transferred(notifyPeer: false))
+        XCTAssertEqual(kernelRequests.push(flush(81).record()), .transferred(notifyPeer: false))
+        var started: [UInt64] = []
+        _ = driver.drain(requestBudget: 2, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        XCTAssertEqual(kernelRequests.push(flush(82).record()), .transferred(notifyPeer: false))
+
+        XCTAssertTrue(driver.finish(token: 0, status: .ok))
+        _ = driver.publishCompletions(budget: 1)
+        _ = popCompletion(&kernelCompletions)
+        let firstFree = driver.drain(requestBudget: 8, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        let heldAfterFirstFree = driver.hasUnadmittedRequest
+        XCTAssertTrue(driver.finish(token: 0, status: .ok))
+        _ = driver.publishCompletions(budget: 1)
+        _ = popCompletion(&kernelCompletions)
+        _ = driver.drain(requestBudget: 1, completionBudget: 0) { request, _ in
+          started.append(request.id)
+          return .accepted
+        }
+        return (firstFree, heldAfterFirstFree, started)
+      }
+    }
+    XCTAssertEqual(outcome.0.served, 1)
+    XCTAssertTrue(outcome.1)
+    XCTAssertEqual(outcome.2, [80, 81, 82])
   }
 
   func testZeroBudgetTouchesNothingAndCorruptedPeerCursorIsTerminal() {

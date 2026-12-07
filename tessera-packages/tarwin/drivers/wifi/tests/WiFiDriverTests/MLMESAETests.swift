@@ -35,6 +35,8 @@ final class MLMESAETests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 6])
     // The scripted network is WPA3-only: SAE key management, protected
     // management frames required and capable, CCMP everywhere.
@@ -131,10 +133,10 @@ final class MLMESAETests: XCTestCase {
     XCTAssertTrue(containsSubsequence(decodedRequest.body, pmkid))
     // Association completes as usual.
     var responseBody: [UInt8] = [0x01, 0x00, 0, 0, 7, 0xc0]
-    responseBody.append(
-      contentsOf: WiFiElements.composeRSN(
-        managementProtectionCapable: true, managementProtectionRequired: true,
-        keyManagement: .sae))
+    guard let responseRates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+    responseBody.append(contentsOf: responseRates)
+    // As in WPA2, an ordinary non-FT association response carries no RSN
+    // element; scan evidence is the network policy the handshake must prove.
     let response = managementFrame(
       kind: .associationResponse, from: ap, to: sta, bssid: ap, body: responseBody)
     actions = mlme.advance(.frame(response, signal: -40, channel: 6, atNs: 4000))
@@ -228,6 +230,8 @@ final class MLMESAETests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 6])
     body.append(contentsOf: WiFiElements.composeRSN(managementProtectionCapable: true))
     let beacon = managementFrame(
@@ -250,6 +254,8 @@ final class MLMESAETests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { fatalError("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 6])
     // SAE key management but no management protection capability.
     body.append(contentsOf: WiFiElements.composeRSN(keyManagement: .sae))

@@ -23,7 +23,9 @@ public final class WiFiStationInterfaceComposition<H: WiFiHardware> {
   public let network: WiFiNetworkInterface
   /// Called after link actually changes. The composition runtime uses this
   /// to make the network stack query the endpoint; it is never invoked for
-  /// repeated edges or failure before connection.
+  /// repeated edges or failure before connection. The QoS data-form bit is
+/// copied from the MLME's association evidence on that edge, never inferred
+/// by the network path.
   public var linkChanged: (@Sendable () -> Void)?
   /// Called when radio input wrote a completion while the network stack
   /// was idle. Ring-originated service still returns its own notification
@@ -74,10 +76,10 @@ public final class WiFiStationInterfaceComposition<H: WiFiHardware> {
     for action in actions {
       switch action {
       case .connected:
-        if network.connected() { linkChanged?() }
+        if network.connected(usesQoS: binding.mlme.associationUsesQoS) { linkChanged?() }
       case .clearKeys, .failed:
         if network.disconnected() { linkChanged?() }
-      case .transmit, .scanChannel, .installKeys, .installGroupKey:
+      case .transmit, .tune, .scanChannel, .installKeys, .installGroupKey:
         break
       }
     }

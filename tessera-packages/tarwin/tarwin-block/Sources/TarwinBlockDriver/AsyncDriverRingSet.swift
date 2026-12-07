@@ -20,8 +20,11 @@ import TarwinIPC
 /// visited, at most `perLaneRequestBudget` new request records are consumed
 /// on one lane, at most `perLaneCompletionBudget` completion records are
 /// published on one lane, and at most `operationBudget` new request records
-/// are consumed in total. Slot pressure, completion backpressure and idle
-/// lanes are lane-local evidence: none of them starves the other lanes.
+/// are consumed in total. A zero operation budget is therefore a valid
+/// completion-only service turn: it admits no further request records but
+/// still visits the bounded lanes for exactly-once completion publication.
+/// Slot pressure, completion backpressure and idle lanes are lane-local
+/// evidence: none of them starves the other lanes.
 /// Endpoint corruption stops the turn with exact lane, ring-half and endpoint
 /// evidence because other bytes in that driver instance's shared memory can
 /// no longer be interpreted confidently.
@@ -61,6 +64,11 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
   /// accounting behind `pendingCompletionLanes` and is never recomputed by
   /// scanning queues during a record drain.
   private var retainedCompletionLaneTotal: UInt32 = 0
+  /// Exact total of valid ring-head requests consumed behind full lane slots
+  /// but not yet admitted to media. These are not backend occupancy and do
+  /// not gate recovery; the count exists so bounded service evidence remains
+  /// exact without scanning attached lanes.
+  public private(set) var unadmittedRequestTotal: UInt32 = 0
 
   /// Initialize one lane in fresh uninitialized pinned pair storage. The
   /// storage must not already contain a live pair at `index`; initialization
@@ -99,6 +107,7 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
     var retained: UInt32 = 0
     var retainedLanes: UInt32 = 0
     var inFlight: UInt32 = 0
+    var unadmitted: UInt32 = 0
     let depth = unsafe pairs[0].depth
     for index in pairs.indices {
       guard unsafe pairs[index].queue == UInt32(index), unsafe pairs[index].epoch == epoch,
@@ -106,6 +115,7 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
       else { return nil }
       retained += unsafe pairs[index].retainedCompletionCount
       if unsafe pairs[index].hasPendingCompletion { retainedLanes += 1 }
+      if unsafe pairs[index].hasUnadmittedRequest { unadmitted += 1 }
       inFlight += unsafe pairs[index].inFlightCount
     }
     self.queueCount = queueCount
@@ -115,6 +125,7 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
     retainedCompletionTotal = retained
     retainedCompletionLaneTotal = retainedLanes
     inFlightTotal = inFlight
+    unadmittedRequestTotal = unadmitted
   }
 
   /// Construct the fanout owner directly from the registered control-plane
@@ -212,15 +223,19 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
     var notifyCompletionPeer = false
     var lane = nextLane
 
-    while lanesVisited < laneBudget, lanesVisited < queueCount, requests < operationBudget {
-      let remaining = operationBudget - requests
+    while lanesVisited < laneBudget, lanesVisited < queueCount,
+      operationBudget == 0 || requests < operationBudget
+    {
+      let remaining = operationBudget > requests ? operationBudget - requests : 0
       let before = unsafe pairs[Int(lane)].retainedCompletionCount
       let beforeInFlight = unsafe pairs[Int(lane)].inFlightCount
+      let beforeUnadmitted = unsafe pairs[Int(lane)].hasUnadmittedRequest
       let laneDrain = unsafe pairs[Int(lane)].drain(
         requestBudget: min(perLaneRequestBudget, remaining),
         completionBudget: perLaneCompletionBudget, start: start)
       let after = unsafe pairs[Int(lane)].retainedCompletionCount
       let afterInFlight = unsafe pairs[Int(lane)].inFlightCount
+      let afterUnadmitted = unsafe pairs[Int(lane)].hasUnadmittedRequest
       if after >= before {
         retainedCompletionTotal += after - before
       } else {
@@ -235,6 +250,13 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
         inFlightTotal += afterInFlight - beforeInFlight
       } else {
         inFlightTotal -= beforeInFlight - afterInFlight
+      }
+      if beforeUnadmitted != afterUnadmitted {
+        if afterUnadmitted {
+          unadmittedRequestTotal += 1
+        } else {
+          unadmittedRequestTotal -= 1
+        }
       }
       lanesVisited += 1
       requests += laneDrain.requests
@@ -262,7 +284,7 @@ public struct BlockDriverAsyncRingSet: ~Copyable {
     nextLane = lane
 
     let stop: BlockDriverFanoutStop
-    if requests >= operationBudget {
+    if operationBudget != 0, requests >= operationBudget {
       stop = .operationBudget
     } else if lanesVisited >= laneBudget && laneBudget < queueCount {
       stop = .laneBudget

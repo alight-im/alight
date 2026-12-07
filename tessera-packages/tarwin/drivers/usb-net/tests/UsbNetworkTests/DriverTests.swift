@@ -1,3 +1,4 @@
+import NetworkInterface
 import TarwinDeviceKit
 import TarwinNetWire
 import UsbNetwork
@@ -58,7 +59,7 @@ final class DriverTests: XCTestCase {
     let registration = try XCTUnwrap(try rig.start())
     XCTAssertEqual(rig.events, [.ready(registration)])
     XCTAssertEqual(registration.model, .networkControl)
-    XCTAssertEqual(registration.hardwareAddress, [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f])
+    XCTAssertEqual(registration.hardwareAddress.bytes, [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f])
     XCTAssertEqual(registration.maximumFrameBytes, Int(rig.adapter.options.maxSegmentBytes))
     XCTAssertTrue(registration.reportsLink)
     XCTAssertFalse(rig.driver.linkConnected)
@@ -371,15 +372,18 @@ final class DriverTests: XCTestCase {
 
   func testReceiveFilterFollowsWhatTheStackAsksFor() throws {
     let rig = try readyRig()
-    let groups: [[UInt8]] = [[0x01, 0, 0x5e, 0, 0, 1], [0x33, 0x33, 0, 0, 0, 1]]
+    let groups: [NetworkHardwareAddress] = [
+      NetworkHardwareAddress(0x01, 0, 0x5e, 0, 0, 1),
+      NetworkHardwareAddress(0x33, 0x33, 0, 0, 0, 1),
+    ]
     var filter = UsbNetworkFilter()
     filter.multicast = groups
     _ = rig.driver.setFilter(filter)
     try rig.run { rig.adapter.packetFilter == 0b11100 }
-    XCTAssertEqual(rig.adapter.multicast, groups)
+    XCTAssertEqual(rig.adapter.multicast, groups.map(\.bytes))
 
     // More groups than the adapter can hold: every group passes instead.
-    filter.multicast = (0..<20).map { [0x01, 0, 0x5e, 0, 1, UInt8($0)] }
+    filter.multicast = (0..<20).map { NetworkHardwareAddress(0x01, 0, 0x5e, 0, 1, UInt8($0)) }
     _ = rig.driver.setFilter(filter)
     try rig.run { rig.adapter.packetFilter == 0b01110 }
 
@@ -391,6 +395,46 @@ final class DriverTests: XCTestCase {
     _ = rig.driver.setFilter(filter)
     try rig.run { rig.adapter.packetFilter == 0b01101 }
     XCTAssertEqual(rig.adapter.packetFilter, 0b01101)
+    rig.assertClean()
+  }
+
+  func testResidualReceiveFilterAppliesInsideNetworkControlBlocks() throws {
+    let rig = try readyRig()
+    var filter = UsbNetworkFilter()
+    filter.multicast = []
+    _ = rig.driver.setFilter(filter)
+    try rig.run { rig.adapter.packetFilter == 0b01100 }
+
+    func destination(_ bytes: [UInt8], _ destination: [UInt8]) -> [UInt8] {
+      var frame = bytes
+      frame.replaceSubrange(0..<6, with: destination)
+      return frame
+    }
+    let broadcast = destination(frame(240, seed: 71), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    let group = destination(frame(241, seed: 72), [0x01, 0, 0x5e, 0, 0, 8])
+    let directed = frame(242, seed: 73)
+    rig.adapter.receive(group)
+    rig.adapter.receive(broadcast)
+    rig.adapter.receive(group)
+    rig.adapter.receive(directed)
+    XCTAssertEqual(try take(rig, 2, buffers: 4), [broadcast, directed])
+    rig.assertClean()
+  }
+
+  func testFilterChangedWhileSuspendedIsNotPutOnTheBusUntilResume() throws {
+    let rig = try readyRig()
+    _ = rig.driver.suspend()
+    try rig.run { rig.session.outstanding == 0 }
+    var filter = UsbNetworkFilter()
+    filter.multicast = []
+    _ = rig.driver.setFilter(filter)
+    try rig.run(turns: 30) { false }
+    XCTAssertEqual(rig.session.outstanding, 0)
+    XCTAssertEqual(rig.adapter.packetFilter, 0b01110)
+
+    _ = rig.driver.resume()
+    try rig.run { rig.adapter.packetFilter == 0b01100 }
+    XCTAssertEqual(rig.driver.state, .running)
     rig.assertClean()
   }
 
@@ -463,6 +507,22 @@ final class DriverTests: XCTestCase {
     for _ in 0..<20 { try rig.turn() }
     XCTAssertFalse(rig.events.contains(.wokeUp))
     XCTAssertEqual(rig.driver.state, .suspended)
+  }
+
+  // MARK: Network-family contract parity
+
+  func testFamilyOffloadValidationIsTheNetworkWireContractExactly() {
+    for bits: UInt32 in [0, 1, 2, 4, 8, 16, 3, 9, 24, 31, 32] {
+      let offloads = NetworkInterfaceOffloads(rawValue: bits)
+      for segmentSize: UInt32 in [0, 1, 1200] {
+        for vlanTag: UInt16 in [0, 100] {
+          XCTAssertEqual(
+            offloads.validFrameMetadata(segmentSize: segmentSize, vlanTag: vlanTag),
+            netFrameOffloadsValid(bits, segmentSize) && netFrameVlanValid(bits, vlanTag),
+            "bits \(bits), segment size \(segmentSize), VLAN \(vlanTag)")
+        }
+      }
+    }
   }
 
   // MARK: Errors

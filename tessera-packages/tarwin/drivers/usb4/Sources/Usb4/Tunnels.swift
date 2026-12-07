@@ -347,7 +347,7 @@ public final class Usb4Tunneling {
   /// input on the next input adapter, because the same number crosses the
   /// lane.
   private func allocatePath(
-    _ legs: [Usb4Leg], topology: Usb4Topology, endpointHop: UInt16 = Self.firstTunnelHop
+    _ legs: [Usb4Leg], topology: Usb4Topology, endpointHop: UInt16 = Usb4Tunneling.firstTunnelHop
   ) -> [Usb4AllocatedHop]? {
     var allocated: [(hop: UInt16, key: Usb4HopKey)] = []
     var path: [Usb4AllocatedHop] = []
@@ -1097,8 +1097,11 @@ public protocol Usb4TunnelPolicy: Sendable {
   /// while it is not.
   var systemUnlocked: Bool { get }
   /// Whether this device identity is approved for PCIe tunneling, either
-  /// from before or by asking the user now.
-  func approvePCIeTunnel(vendorID: UInt16, deviceID: UInt16, route: Usb4Route) -> Bool
+  /// from before or by asking the user now. The identity carries the
+  /// router's silicon vendor/device, stable UID and validated DROM product
+  /// evidence when the router proved it, so approval can be of the device
+  /// rather than of the accidental port at which it appeared.
+  func approvePCIeTunnel(identity: Usb4DeviceIdentity, route: Usb4Route) -> Bool
 }
 
 /// Applies the tunnel policy to a fabric: USB3 wherever a device router
@@ -1141,8 +1144,7 @@ public struct Usb4TunnelManager {
         tunneling.pciTunnels[router.route.raw] == nil
       {
         guard policy.systemUnlocked,
-          policy.approvePCIeTunnel(
-            vendorID: router.vendorID, deviceID: router.deviceID, route: router.route)
+          policy.approvePCIeTunnel(identity: router.identity, route: router.route)
         else {
           pendingApproval.insert(router.route.raw)
           if newly { established.append(router.route) }

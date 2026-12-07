@@ -12,7 +12,7 @@ final class BindingTests: XCTestCase {
   /// radio state.
   final class RecordingHardware: WiFiHardware {
     enum Event: Equatable {
-      case tune(UInt8)
+      case tune(WiFiChannel)
       case transmit
       case installKeys
       case installGroupKey
@@ -20,11 +20,15 @@ final class BindingTests: XCTestCase {
     }
 
     var log: [Event] = []
+    var scanAddressEvidence: [[UInt8]?] = []
     var refuseTransmit = false
 
     struct Refusal: Error {}
 
-    func tune(channel: UInt8) throws { log.append(.tune(channel)) }
+    func tune(channel: WiFiChannel, maximumTransmitPowerdBm: Int?, scanAddress: [UInt8]?) throws {
+      log.append(.tune(channel))
+      scanAddressEvidence.append(scanAddress)
+    }
     func transmit(_ frame: [UInt8]) throws {
       if refuseTransmit { throw Refusal() }
       log.append(.transmit)
@@ -78,6 +82,8 @@ final class BindingTests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 1])
     body.append(contentsOf: WiFiElements.composeRSN())
     guard
@@ -98,10 +104,17 @@ final class BindingTests: XCTestCase {
     XCTAssertThrowsError(try binding.apply(.tick(atNs: 3 * WiFiMLME.dwellNs + 3)))
     // The transmit was attempted and refused; nothing after it exists,
     // and no key state was ever touched.
-    XCTAssertEqual([.tune(6), .tune(11)], hardware.log.filter {
+    // Scanning moved through 6 and 11, but selection heard the network
+    // on 1: the binding must tune back to the operational channel before
+    // the authentication transmit it then refuses.
+    XCTAssertEqual([.tune(6), .tune(11), .tune(1)], hardware.log.filter {
       if case .tune = $0 { return true }
       return false
     })
+    // Scan tuning supplied randomized-address admission; the operational
+    // retune explicitly withdrew it before authentication traffic.
+    guard case .some(.none) = hardware.scanAddressEvidence.last
+    else { return XCTFail("operational tune retained scan-address admission") }
     XCTAssertEqual(0, hardware.log.filter { $0 == .installKeys || $0 == .clearKeys }.count)
   }
 
@@ -117,6 +130,8 @@ final class BindingTests: XCTestCase {
     body.append(WiFiElements.ID.ssid)
     body.append(UInt8(ssid.count))
     body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rate fixture") }
+    body.append(contentsOf: rates)
     body.append(contentsOf: WiFiElements.composeRSN())
     guard let announcement = WiFiFrames.decodeAnnouncement(body)
     else { return XCTFail("fixture failed") }

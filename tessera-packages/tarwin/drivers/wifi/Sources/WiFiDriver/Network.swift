@@ -116,6 +116,10 @@ public final class WiFiNetworkDataPath {
   private var heldHead = 0
   private var done: [NetFrameDone] = []
   private var doneHead = 0
+  /// Whether the association negotiated WMM and therefore uses the QoS
+  /// data frame form for ordinary traffic. This changes only on the exact
+  /// connection edge; teardown returns the path to non-QoS evidence.
+  private var usesQoS = false
 
   /// The fixed interface description of this path: one queue, no offload
   /// bits and exact link reporting. The MTU is the Ethernet payload size.
@@ -163,11 +167,14 @@ public final class WiFiNetworkDataPath {
   }
 
   /// Marks the association connected. No frames are admitted before this
-  /// exact edge, however early they arrive on the ring or radio.
+  /// exact edge, however early they arrive on the ring or radio. `usesQoS`
+  /// is the MLME's exact association evidence and selects the emitted data
+  /// frame form; it is never inferred from traffic.
   @discardableResult
-  public func connected() -> Bool {
+  public func connected(usesQoS: Bool = false) -> Bool {
     guard phase == .disconnected else { return false }
     phase = .connected
+    self.usesQoS = usesQoS
     link.connected = true
     return true
   }
@@ -178,6 +185,7 @@ public final class WiFiNetworkDataPath {
   public func disconnected() -> Bool {
     guard phase == .connected else { return false }
     phase = .disconnected
+    usesQoS = false
     link.connected = false
     held.removeAll(keepingCapacity: true)
     heldHead = 0
@@ -351,7 +359,8 @@ public final class WiFiNetworkDataPath {
     // destination carried in the codec's positional `bssid` field.
     guard
       let radioFrame = WiFiFrames.encode(
-        kind: .data, receiver: bssid, transmitter: station, bssid: Array(ethernet[0..<6]),
+        kind: usesQoS ? .qosData : .data,
+        receiver: bssid, transmitter: station, bssid: Array(ethernet[0..<6]),
         sequence: sequence, toDS: true, protected: true, body: translated.body)
     else {
       finishTransmit(frame, sent: false)
@@ -371,7 +380,7 @@ public final class WiFiNetworkDataPath {
     guard phase == .connected else { return }
     let decoded: WiFiFrames.Frame
     do { decoded = try WiFiFrames.decode(bytes) } catch { return }
-    guard decoded.kind == .data, decoded.fromDS, !decoded.toDS,
+    guard [.data, .qosData].contains(decoded.kind), decoded.fromDS, !decoded.toDS,
       decoded.protectedFrame,
       decoded.fragment == 0, !decoded.moreFragments,
       decoded.transmitter == bssid,
@@ -476,11 +485,11 @@ public final class WiFiNetworkInterface: NetworkInterfaceEndpoint, @unchecked Se
   /// the family counter shape has no narrower field for.
   public var statistics: WiFiNetworkStatistics { box.withLock { $0.path.statistics } }
 
-  /// Raises link on the exact association edge; true only when this call
-  /// changed link state and the stack therefore needs an interface-change
-  /// notification.
-  @discardableResult public func connected() -> Bool {
-    box.withLock { $0.path.connected() }
+  /// Raises link on the exact association edge, carrying the MLME's exact
+  /// QoS frame-form evidence; true only when this call changed link state
+  /// and the stack therefore needs an interface-change notification.
+  @discardableResult public func connected(usesQoS: Bool = false) -> Bool {
+    box.withLock { $0.path.connected(usesQoS: usesQoS) }
   }
 
   /// Lowers link on teardown or failure; true only when this call changed

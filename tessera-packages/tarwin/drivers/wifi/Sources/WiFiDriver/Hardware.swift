@@ -11,9 +11,15 @@
 /// hardware delivers have their FCS validated and stripped, and frames
 /// the MLME emits are complete MAC frames the hardware may not rewrite.
 public protocol WiFiHardware {
-  /// Tune the radio to one channel of the 2.4 GHz band and begin or end
-  /// listening. Scan evidence is delivered through `indication`.
-  func tune(channel: UInt8) throws
+  /// Tune the radio to one band-qualified primary channel.
+  /// `maximumTransmitPowerdBm` is the regulatory ceiling the
+  /// radio must enforce while tuned there; nil carries no ceiling tighter
+  /// than the hardware's own minimum capability. `scanAddress` is present
+  /// only for scan tuning: the radio must accept unicast probe responses
+  /// to that randomized individual address while it remains on the scan
+  /// channel. Operational tuning passes nil and must restore reception of
+  /// the station address rather than retaining scan-address admission.
+  func tune(channel: WiFiChannel, maximumTransmitPowerdBm: Int?, scanAddress: [UInt8]?) throws
   /// Transmit one complete MAC frame. The hardware appends the FCS,
   /// honours airtime access and performs its own retransmissions. Header
   /// evidence is never rewritten: when the caller sets the Protected Frame
@@ -56,9 +62,9 @@ public protocol WiFiHardware {
 public struct WiFiIndication: Equatable {
   public let frame: [UInt8]
   public let signal: Int
-  public let channel: UInt8
+  public let channel: WiFiChannel
 
-  public init(frame: [UInt8], signal: Int, channel: UInt8) {
+  public init(frame: [UInt8], signal: Int, channel: WiFiChannel) {
     self.frame = frame
     self.signal = signal
     self.channel = channel
@@ -86,7 +92,11 @@ public struct WiFiStationBinding<H: WiFiHardware> {
     for action in actions {
       switch action {
       case .transmit(let frame): try hardware.transmit(frame)
-      case .scanChannel(let channel, _): try hardware.tune(channel: channel)
+      case .scanChannel(let channel, let power, _, let scanAddress):
+        try hardware.tune(
+          channel: channel, maximumTransmitPowerdBm: power, scanAddress: scanAddress)
+      case .tune(let channel, let power):
+        try hardware.tune(channel: channel, maximumTransmitPowerdBm: power, scanAddress: nil)
       case .installKeys(let pairwise, let group, let identifier, let integrity):
         try hardware.installKeys(
           pairwise: pairwise, group: group, groupIdentifier: identifier, integrity: integrity)

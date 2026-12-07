@@ -9,9 +9,11 @@ final class TestPolicy: Usb4TunnelPolicy, @unchecked Sendable {
   var unlocked = true
   var approved = true
   var asked: [(vendor: UInt16, device: UInt16)] = []
+  var identities: [Usb4DeviceIdentity] = []
   var systemUnlocked: Bool { unlocked }
-  func approvePCIeTunnel(vendorID: UInt16, deviceID: UInt16, route: Usb4Route) -> Bool {
-    asked.append((vendorID, deviceID))
+  func approvePCIeTunnel(identity: Usb4DeviceIdentity, route: Usb4Route) -> Bool {
+    asked.append((identity.vendorID, identity.deviceID))
+    identities.append(identity)
     return approved
   }
 }

@@ -117,10 +117,35 @@ final class EndpointMetadataStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one worker's endpoint option-state table (decision
+/// NET-143). Kernel composition measures `EndpointOptionStateTable` inside
+/// its fixed worker image; this owner lets hosted composition use the same
+/// exact-key fixed-memory mechanism rather than parallel dictionaries, sets
+/// and byte arrays for small endpoint options.
+final class EndpointOptionStateStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointOptionStateTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointOptionStateTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointOptionStateTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one worker's reverse endpoint indexes (decision
-/// NET-136). The connection and session indexes admit at most one association
-/// per endpoint object; the listener index admits two because one dual-stack
-/// listener endpoint owns a primary IPv6 listener and its IPv4 shadow. Kernel
+/// NET-136) and dual-stack listener associations (decision NET-138). The
+/// connection and session indexes admit at most one association per endpoint
+/// object; the listener index admits two because one dual-stack listener
+/// endpoint owns a primary IPv6 listener and its IPv4 shadow. The alternate
+/// and canonical listener indexes have the same explicit geometry. Kernel
 /// composition measures `EndpointReverseTable` storage inside its fixed
 /// worker image; this owner lets hosted composition use the same exact-key
 /// fixed-memory attribution rather than dictionaries.
@@ -129,32 +154,42 @@ final class EndpointReverseStore {
   let connections: EndpointReverseTable
   let sessions: EndpointReverseTable
   let listeners: EndpointReverseTable
+  let listenerAlternates: EndpointReverseTable
+  let canonicalListeners: EndpointReverseTable
 
   init?(endpointLimit: Int) {
     guard endpointLimit > 0, endpointLimit <= Int.max / 2,
       let connectionWords = EndpointReverseTable.storageWords(capacity: endpointLimit),
       let sessionWords = EndpointReverseTable.storageWords(capacity: endpointLimit),
-      let listenerWords = EndpointReverseTable.storageWords(capacity: endpointLimit * 2)
+      let listenerWords = EndpointReverseTable.storageWords(capacity: endpointLimit * 2),
+      let alternateWords = EndpointReverseTable.storageWords(capacity: endpointLimit * 2),
+      let canonicalWords = EndpointReverseTable.storageWords(capacity: endpointLimit * 2)
     else { return nil }
-    guard connectionWords <= Int.max - sessionWords,
-      connectionWords + sessionWords <= Int.max - listenerWords
-    else { return nil }
-    let total = connectionWords + sessionWords + listenerWords
+    var total = 0
+    for part in [connectionWords, sessionWords, listenerWords, alternateWords, canonicalWords] {
+      guard part <= Int.max - total else { return nil }
+      total += part
+    }
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: total)
     guard let base = words.baseAddress else {
       words.deallocate()
       return nil
     }
-    let connectionStorage = UnsafeMutableBufferPointer<UInt64>(
-      start: base, count: connectionWords)
-    let sessionStorage = UnsafeMutableBufferPointer<UInt64>(
-      start: base.advanced(by: connectionWords), count: sessionWords)
-    let listenerStorage = UnsafeMutableBufferPointer<UInt64>(
-      start: base.advanced(by: connectionWords + sessionWords), count: listenerWords)
+    var offset = 0
+    func slice(_ count: Int) -> UnsafeMutableBufferPointer<UInt64> {
+      let start = base.advanced(by: offset)
+      offset += count
+      return UnsafeMutableBufferPointer<UInt64>(start: start, count: count)
+    }
     guard let connections = EndpointReverseTable(
-      formatting: connectionStorage, capacity: endpointLimit),
-      let sessions = EndpointReverseTable(formatting: sessionStorage, capacity: endpointLimit),
-      let listeners = EndpointReverseTable(formatting: listenerStorage, capacity: endpointLimit * 2)
+      formatting: slice(connectionWords), capacity: endpointLimit),
+      let sessions = EndpointReverseTable(formatting: slice(sessionWords), capacity: endpointLimit),
+      let listeners = EndpointReverseTable(
+        formatting: slice(listenerWords), capacity: endpointLimit * 2),
+      let listenerAlternates = EndpointReverseTable(
+        formatting: slice(alternateWords), capacity: endpointLimit * 2),
+      let canonicalListeners = EndpointReverseTable(
+        formatting: slice(canonicalWords), capacity: endpointLimit * 2)
     else {
       words.deallocate()
       return nil
@@ -163,6 +198,194 @@ final class EndpointReverseStore {
     self.connections = connections
     self.sessions = sessions
     self.listeners = listeners
+    self.listenerAlternates = listenerAlternates
+    self.canonicalListeners = canonicalListeners
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's primary tuple-claim table (decision
+/// NET-139). Kernel composition measures `EndpointTupleClaimTable` inside
+/// its fixed worker image; this owner lets hosted composition use the same
+/// exact-key fixed-memory endpoint ownership rather than a dictionary
+/// retaining one byte array per endpoint.
+final class EndpointTupleClaimStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointTupleClaimTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointTupleClaimTable.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointTupleClaimTable(formatting: words, capacity: capacity)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's dual-stack shadow port-claim table
+/// (decision NET-138). Kernel composition measures
+/// `EndpointShadowPortClaimTable` inside its fixed worker image; this owner
+/// lets hosted composition use the same exact-key fixed-memory ownership
+/// rather than a dictionary holding byte arrays.
+final class EndpointShadowPortClaimStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointShadowPortClaimTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointShadowPortClaimTable.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointShadowPortClaimTable(formatting: words, capacity: capacity)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's port-ownership indexes (decision
+/// NET-140). Kernel composition measures `EndpointPortOwnership` inside its
+/// fixed worker image; this owner lets hosted composition use the same exact
+/// scalar tuple indexes, intrusive holder chains and bounded ReuseAddress
+/// membership rather than dictionaries of sets.
+final class EndpointPortOwnershipStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let ownership: EndpointPortOwnership
+
+  init?(endpointLimit: Int) {
+    guard let needed = EndpointPortOwnership.storageWords(endpointLimit: endpointLimit)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let ownership = EndpointPortOwnership(formatting: words, endpointLimit: endpointLimit)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.ownership = ownership
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's connection-local index image (decision
+/// NET-141). Kernel composition measures `PumpConnectionTables` inside its
+/// fixed pump image; this owner lets the hosted pump use the same exact-key
+/// bindings, ordered retry membership and FIFO adoption notifications rather
+/// than parallel dictionaries, sets and arrays.
+final class PumpConnectionTablesStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let tables: PumpConnectionTables
+
+  init?(capacity: Int) {
+    guard let needed = PumpConnectionTables.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let tables = PumpConnectionTables(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.tables = tables
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's listener demultiplexing chains (decision
+/// NET-142). Kernel composition measures `PumpListenerChains` inside its
+/// fixed pump image; this owner lets the hosted pump use exact fixed memory
+/// rather than the four dictionaries that previously held heads, tails and
+/// intrusive links.
+final class PumpListenerChainStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let chains: PumpListenerChains
+
+  init?(capacity: Int) {
+    guard let needed = PumpListenerChains.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let chains = PumpListenerChains(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.chains = chains
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's fixed listener-object table (decision
+/// NET-144). Kernel composition measures the object bytes and index words
+/// inside its fixed pump image; this owner lets the hosted pump place every
+/// `TcpListener` in owner slots rather than in one class box per listener.
+/// Live objects end before either allocation is released because listener
+/// destruction can release exact backlog storage the value owns.
+final class TcpListenerObjectStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TcpListenerObjectTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = TcpListenerObjectTable.objectBytes(capacity: capacity),
+      let wordCount = TcpListenerObjectTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<TcpListener>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = TcpListenerObjectTable(
+      formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// The hosted owner of one pump's Background-traffic membership (decision
+/// NET-145). Kernel composition measures the exact-key image beside the
+/// connection and listener object tables; this owner lets the hosted pump
+/// retain the same fixed membership instead of a growing Swift `Set`.
+final class PumpTrafficMarkStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let marks: PumpTrafficMarks
+
+  init?(connections connectionCapacity: Int, listeners listenerCapacity: Int) {
+    guard let needed = PumpTrafficMarks.storageWords(
+      connections: connectionCapacity, listeners: listenerCapacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let marks = PumpTrafficMarks(
+      formatting: words, connections: connectionCapacity, listeners: listenerCapacity)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.marks = marks
   }
 
   deinit { words.deallocate() }

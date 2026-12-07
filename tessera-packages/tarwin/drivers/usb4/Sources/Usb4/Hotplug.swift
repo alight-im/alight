@@ -43,7 +43,7 @@ extension Usb4Enumerator {
       let route = queue.removeFirst()
       guard seen.insert(route.raw).inserted, route.depth <= 6 else { continue }
       guard case let .success(routerSpace) = channel.readConfig(
-        route: route, space: .router, offset: 0, length: 4, delay: delay, now: &now)
+        route: route, space: .router, offset: 0, length: 9, delay: delay, now: &now)
       else {
         topology.inaccessible.append((route, 0))
         continue
@@ -81,10 +81,24 @@ extension Usb4Enumerator {
           queue.append(route.down(UInt8(number)))
         }
       }
+      var drom: Usb4DromIdentity?
+      var dromError: Usb4DromError?
+      if route != .host {
+        switch channel.readDrom(route: route, delay: delay, now: &now) {
+        case let .success(identity):
+          drom = identity
+        case .failure(.operation(.unsupported)):
+          break
+        case let .failure(error):
+          dromError = error
+        }
+      }
       topology.routers.append(
         Usb4RouterNode(
           route: route, vendorID: UInt16(truncatingIfNeeded: routerSpace[0]),
-          deviceID: UInt16(truncatingIfNeeded: routerSpace[0] >> 16), depth: depth, maxPort: maxPort,
+          deviceID: UInt16(truncatingIfNeeded: routerSpace[0] >> 16),
+          uid: UInt64(routerSpace[7]) | UInt64(routerSpace[8]) << 32,
+          drom: drom, dromError: dromError, depth: depth, maxPort: maxPort,
           upstreamPort: upstreamPort, adapters: adapters))
     }
   }

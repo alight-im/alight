@@ -676,6 +676,20 @@ final class NetWorkerEndpointTests: XCTestCase {
     { XCTAssertEqual(error, .invalidTuple) } else { XCTFail("cross-family wildcard connected") }
   }
 
+  func testIPv6BoundTupleRoundTripsThroughScalarFixedMemory() {
+    let worker = makeWorker()
+    let local: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78,
+      0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44]
+    XCTAssertTrue(worker.createEndpoint(koid: 55, family: 1))
+    XCTAssertNil(worker.bindEndpoint(55, local: local, port: 40_123, entitlements: client))
+    XCTAssertEqual(worker.boundTuple(of: 55)?.local, local)
+    XCTAssertEqual(worker.boundTuple(of: 55)?.port, 40_123)
+
+    worker.destroyEndpoint(koid: 55)
+    XCTAssertTrue(worker.createEndpoint(koid: 56, family: 1))
+    XCTAssertNil(worker.bindEndpoint(56, local: local, port: 40_123, entitlements: client))
+  }
+
   func testIpv6SourceSelectionPrefersTemporaryAddress() {
     let worker = makeWorker()
     let stable: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
@@ -694,6 +708,20 @@ final class NetWorkerEndpointTests: XCTestCase {
         preferredUntil: 0, temporary: true)!
     ])
     XCTAssertEqual(worker.sourceAddress(forRemote: remote, at: 1), stable)
+  }
+
+  func testIpv6SourceSelectionUsesRfc6724LongestPrefix() {
+    let worker = makeWorker()
+    let broad: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let close: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78,
+      0, 0, 0, 0, 0, 0, 0, 2]
+    let remote: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78,
+      0, 0, 0, 0, 0, 0, 0, 9]
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v6, bytes: broad, prefixLength: 32)!,
+      InterfaceAddress(family: .v6, bytes: close, prefixLength: 64)!
+    ])
+    XCTAssertEqual(worker.sourceAddress(forRemote: remote, at: 1), close)
   }
 
   func testInterfaceAddressReplacementHonorsFixedInventoryAtomically() {
@@ -742,7 +770,9 @@ final class NetWorkerEndpointTests: XCTestCase {
   }
 
   func testWildcardConflictLookupIgnoresUnrelatedPortScale() {
-    let worker = makeWorker()
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      endpointLimit: 4096)
     _ = worker.createEndpoint(koid: 900)
     XCTAssertNil(worker.bindEndpoint(900, local: [192, 0, 2, 2], port: 1, entitlements: server))
     for i: UInt64 in 0..<2_048 {
@@ -766,6 +796,50 @@ final class NetWorkerEndpointTests: XCTestCase {
     print("wildcard port-conflict probe ns at 2048 unrelated bindings", Double(best) / 200)
     XCTAssertTrue(conflict)
     XCTAssertGreaterThan(best, 0)
+  }
+
+  func testReuseAddressDoesNotExistBeforeEndpointCreation() {
+    let worker = makeWorker()
+    worker.setReuseAddress(70, true)
+    XCTAssertTrue(worker.createEndpoint(koid: 70))
+    XCTAssertTrue(worker.createEndpoint(koid: 71))
+    worker.setReuseAddress(71, true)
+    XCTAssertNil(
+      worker.bindEndpoint(71, local: [192, 0, 2, 2], port: 80, entitlements: server))
+    XCTAssertEqual(
+      worker.bindEndpoint(70, local: [192, 0, 2, 2], port: 80, entitlements: server),
+      .addressInUse)
+  }
+
+  func testRevokedTransportEndpointDestructionReleasesItsPortClaim() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 90))
+    XCTAssertNil(
+      worker.bindEndpoint(90, local: [192, 0, 2, 2], port: 80, entitlements: server))
+
+    worker.revokeEndpoint(90)
+    worker.destroyEndpoint(koid: 90)
+    XCTAssertTrue(worker.createEndpoint(koid: 91))
+    XCTAssertNil(
+      worker.bindEndpoint(91, local: [192, 0, 2, 2], port: 80, entitlements: server))
+  }
+
+  func testReuseAddressDoesNotSurviveEndpointDestruction() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 80))
+    XCTAssertTrue(worker.createEndpoint(koid: 81))
+    worker.setReuseAddress(80, true)
+    worker.setReuseAddress(81, true)
+    XCTAssertNil(
+      worker.bindEndpoint(80, local: [192, 0, 2, 2], port: 80, entitlements: server))
+    XCTAssertNil(
+      worker.bindEndpoint(81, local: [192, 0, 2, 2], port: 80, entitlements: server))
+
+    worker.destroyEndpoint(koid: 80)
+    XCTAssertTrue(worker.createEndpoint(koid: 80))
+    XCTAssertEqual(
+      worker.bindEndpoint(80, local: [192, 0, 2, 2], port: 80, entitlements: server),
+      .addressInUse)
   }
 
   func testListenerConflictsEvenWhenBothEndpointsReuseAddress() {
@@ -1112,6 +1186,15 @@ final class NetWorkerOptionTests: XCTestCase {
     XCTAssertNil(worker.endpointOption(2, matching: "TcpUserTimeout"))
   }
 
+
+  func testPendingKeepAlivePreservesSignedCountBitPattern() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 6)
+    XCTAssertNil(worker.setEndpointOption(6, .keepAlive(idle: 100, interval: 50, count: -1)))
+    XCTAssertEqual(
+      worker.endpointOption(6, matching: "KeepAlive"),
+      .keepAlive(idle: 100, interval: 50, count: -1))
+  }
 
   func testFastOpenPendingLastSetWins() {
     let worker = makeWorker()
@@ -1962,5 +2045,31 @@ final class NetWorkerDualStackTests: XCTestCase {
         6, process: 7, local: [10, 0, 0, 1], port: 5200, packets: 4, bytes: 8192,
         entitlements: client),
       .addressInUse)
+
+    // Destruction releases the scalar fixed-memory shadow claim exactly once:
+    // the same IPv4 tuple becomes available rather than remaining owned by a
+    // stale byte-array dictionary entry.
+    worker.destroyEndpoint(koid: 5)
+    XCTAssertNil(worker.bindDatagramEndpoint(
+      6, process: 7, local: [10, 0, 0, 1], port: 5200, packets: 4, bytes: 8192,
+      entitlements: client))
+  }
+
+  func testDestroyingDualStackListenerReleasesShadowPortAndAssociations() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 9, family: 1, proto: 0, dualStack: true))
+    XCTAssertNil(worker.listenEndpoint(
+      9, local: wildcard6, port: 5300, backlog: 2, receiveBytes: 4096, entitlements: server))
+    XCTAssertTrue(worker.createEndpoint(koid: 10, family: 0, proto: 0))
+    XCTAssertEqual(
+      worker.listenEndpoint(
+        10, local: [10, 0, 0, 1], port: 5300, backlog: 2, receiveBytes: 4096,
+        entitlements: server),
+      .addressInUse)
+
+    worker.destroyEndpoint(koid: 9)
+    XCTAssertNil(worker.listenEndpoint(
+      10, local: [10, 0, 0, 1], port: 5300, backlog: 2, receiveBytes: 4096,
+      entitlements: server))
   }
 }

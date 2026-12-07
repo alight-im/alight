@@ -11,6 +11,7 @@ let package = Package(
   dependencies: [
     .package(path: "../../tarwin-net"), .package(path: "../../tarwin-block"),
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
+    .package(path: "../network-interface"),
   ],
   targets: [
     .target(
@@ -18,6 +19,7 @@ let package = Package(
       dependencies: [
         "VirtioGuest", .product(name: "TarwinNetWire", package: "tarwin-net"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "NetworkInterface", package: "network-interface"),
       ]),
     .target(name: "VirtioGuest", dependencies: []),
     .target(
@@ -31,6 +33,7 @@ let package = Package(
       dependencies: [
         "VirtioGuest", "VirtioBlockService", "VirtioNetService",
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "NetworkInterface", package: "network-interface"),
       ], path: "tests/VirtioGuestTests"),
   ]
 )

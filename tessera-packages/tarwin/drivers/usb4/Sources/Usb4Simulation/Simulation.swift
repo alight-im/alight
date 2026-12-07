@@ -47,6 +47,12 @@ public final class SimulatedRouter {
   public var ports: [Int: SimulatedPort] = [:]
   /// The router configuration space, dwords.
   public var routerSpace: [UInt32]
+  /// The byte image the router's DROM_READ operation serves. Nil models a
+  /// router that legitimately does not implement DROM access.
+  public var dromBytes: [UInt8]?
+  /// When true a started router operation never clears OV, modelling a
+  /// router-local operation engine that dies after accepting the operation.
+  public var operationsNeverComplete = false
   /// Frames this router wants the host interface to deliver (events).
   public var outbox: [(type: Usb4PacketType, packet: Usb4Packet)] = []
 
@@ -59,6 +65,11 @@ public final class SimulatedRouter {
       | UInt32(depth & 7) << 20 | UInt32(1) << 24
     space[2] = UInt32(truncatingIfNeeded: route.raw)
     space[3] = UInt32(truncatingIfNeeded: route.raw >> 32) & 0x7fff_ffff | 1 << 31
+    // A deterministic router-unique fixture identity in ROUTER_CS_7/8.
+    // Tests override it when identity itself is the behavior under test.
+    let uid = UInt64(0x4d15_ec00_0000_0000) | route.raw
+    space[7] = UInt32(truncatingIfNeeded: uid)
+    space[8] = UInt32(truncatingIfNeeded: uid >> 32)
     routerSpace = space
     for number in 0...portCount {
       ports[number] = SimulatedPort(number: number)
@@ -207,6 +218,14 @@ public final class SimulatedNetwork {
     case .router:
       guard offset >= 0, offset + data.count <= router.routerSpace.count else { return false }
       router.routerSpace.replaceSubrange(offset..<offset + data.count, with: data)
+      // Starting a router operation is a write of opcode|OV to ROUTER_CS_26.
+      // The model's operation engine completes immediately unless a test
+      // explicitly makes it die with OV still set.
+      if offset <= Usb4RouterOperationRegisters.control,
+        Usb4RouterOperationRegisters.control < offset + data.count
+      {
+        runRouterOperation(router)
+      }
       return true
     case .port:
       guard let adapter = router.ports[Int(port)], offset >= 0,
@@ -239,6 +258,58 @@ public final class SimulatedNetwork {
     default:
       return false
     }
+  }
+
+  /// The router-local operation engine for operations the model implements.
+  /// Completion is written back to ROUTER_CS_26 in the same configuration
+  /// write, which is a valid fast device: the driver still discovers it by
+  /// polling OV clear rather than assuming synchronous completion.
+  private func runRouterOperation(_ router: SimulatedRouter) {
+    let controlIndex = Usb4RouterOperationRegisters.control
+    let started = router.routerSpace[controlIndex]
+    guard started & Usb4RouterOperationRegisters.valid != 0 else { return }
+    guard !router.operationsNeverComplete else { return }
+
+    let opcode = UInt16(truncatingIfNeeded: started)
+    var completion = UInt32(opcode)
+    if opcode == Usb4RouterOperationOpcode.dromRead.rawValue, let image = router.dromBytes {
+      let metadata = router.routerSpace[Usb4RouterOperationRegisters.metadata]
+      // DROM metadata: dword address in bits 14:2 and dword count in bits
+      // 19:15. The operation data buffer is sixteen dwords.
+      let dwordAddress = Int(metadata >> 2 & 0x1fff)
+      let dwords = Int(metadata >> 15 & 0x1f)
+      let byteAddress = dwordAddress * 4
+      let byteCount = dwords * 4
+      if dwords >= 1, dwords <= Usb4RouterOperationRegisters.dataDwords,
+        byteAddress >= 0, byteCount >= 0, byteAddress < image.count
+      {
+        for index in 0..<Usb4RouterOperationRegisters.dataDwords {
+          router.routerSpace[Usb4RouterOperationRegisters.data + index] = 0
+        }
+        // The architecture reads whole dwords while a DROM length is a byte
+        // count. As with the backing flash the reference implementation's
+        // reader assumes, bytes in the final aligned dword beyond the declared
+        // image read as zero; a block wholly beyond the image is an operation
+        // failure.
+        for index in 0..<dwords {
+          var word: UInt32 = 0
+          for byte in 0..<4 {
+            let position = byteAddress + index * 4 + byte
+            if position < image.count {
+              word |= UInt32(image[position]) << UInt32(byte * 8)
+            }
+          }
+          router.routerSpace[Usb4RouterOperationRegisters.data + index] = word
+        }
+      } else {
+        // Operation-specific failure: the router implements DROM_READ, but
+        // this metadata does not name readable bytes.
+        completion |= 1 << 24
+      }
+    } else {
+      completion |= Usb4RouterOperationRegisters.notSupported
+    }
+    router.routerSpace[controlIndex] = completion
   }
 
   /// The PCIe link training model: a PCIe adapter reaches L0 when its
@@ -370,9 +441,13 @@ public final class SimulatedNhi: Usb4RegisterBlock {
           writeBack(descriptorAt, fields: updated)
           continue
         }
-        let words = (0..<payload.count / 4).map {
-          UInt32(payload[$0 * 4]) << 24 | UInt32(payload[$0 * 4 + 1]) << 16
-            | UInt32(payload[$0 * 4 + 2]) << 8 | UInt32(payload[$0 * 4 + 3])
+        var words: [UInt32] = []
+        words.reserveCapacity(payload.count / 4)
+        for wordIndex in 0..<payload.count / 4 {
+          let base = wordIndex * 4
+          words.append(
+            UInt32(payload[base]) << 24 | UInt32(payload[base + 1]) << 16
+              | UInt32(payload[base + 2]) << 8 | UInt32(payload[base + 3]))
         }
         if let packet = Usb4Packet.decode(type: type.rawValue, words: words),
           let answer = network.answer(packet)

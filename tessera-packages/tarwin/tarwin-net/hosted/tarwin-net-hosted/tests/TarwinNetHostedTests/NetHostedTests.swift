@@ -474,6 +474,17 @@ final class NetHostedTests: XCTestCase {
     }
     #endif
 
+    XCTAssertEqual(try client.lingerDeadline(), 0)
+    try client.setLinger(seconds: 3)
+    XCTAssertEqual(try client.lingerDeadline(), 3)
+    try client.setLinger(seconds: 0)
+    XCTAssertEqual(try client.lingerDeadline(), 0,
+      "zero is Tarwin's graceful-background close rather than an immediate reset")
+    XCTAssertThrowsError(try listener.setLinger(seconds: 3)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL),
+        "Linger is stream state, not listener accept-queue state")
+    }
+
     try client.setHopLimit(37)
     XCTAssertEqual(try client.hopLimit(), 37)
     try client.setTypeOfService(32)
@@ -489,6 +500,18 @@ final class NetHostedTests: XCTestCase {
     }
 
     let datagram = try n.datagram(app: "app", on: v4)
+    try datagram.setReceiveBuffer(bytes: 65_536)
+    XCTAssertEqual(try datagram.receiveBuffer(), 65_536)
+    try datagram.setSendBuffer(bytes: 65_536)
+    XCTAssertEqual(try datagram.sendBuffer(), 65_536)
+    XCTAssertThrowsError(try datagram.setReceiveBuffer(bytes: 0)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try client.setReceiveBuffer(bytes: 65_536)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL),
+        "datagram buffer budgets are not stream resizing options")
+    }
+
     try datagram.setBindToInterface(interfaceIndex: 1)
     XCTAssertEqual(try datagram.bindToInterface(), 1,
       "the numeric interface constraint round-trips without a host interface-name lookup")
