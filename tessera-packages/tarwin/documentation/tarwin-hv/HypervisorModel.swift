@@ -60,7 +60,15 @@ enum TarwinHypervisorModel {
         DocText("x64 APIC backing pages").docHeading(1).tocID("apic-backing")
 
         DocText(#"""
-        APICv/AVIC backing pages are hardware-owned architectural state, not a second software interrupt controller. On AMD AVIC the backing page can receive IRR bits while a target is entered and can hold the completed value of an unaccelerated APIC write. Tarwin keeps routing, arbitration, startup-IPI state and timer behavior in the in-kernel local-APIC model, then imports only the facts hardware has committed at the exit boundary. This prevents the most important posted-interrupt race: once hardware has written an IRR bit for a target that is not running, software must wake that target but must never execute the same IPI command again.
+        APICv/AVIC backing pages are hardware-owned architectural state, not a second software interrupt controller. On AMD AVIC the backing page can receive IRR bits while a target is entered and can hold the completed value of an unaccelerated APIC write. Intel APICv similarly owns the virtual-APIC page while VMX non-root execution is active: posted-interrupt processing can commit IRR bits there, virtual-interrupt delivery can consume them into ISR, virtualized EOI can clear ISR, and register virtualization can complete value-only APIC writes without an exit. Tarwin keeps routing, arbitration, startup-IPI state and timer behavior in the in-kernel local-APIC model, then publishes that model before entry and imports only the facts hardware has committed at the exit boundary. This prevents the most important posted-interrupt race: once hardware has written an IRR bit for a target that is not running, software must wake that target but must never execute the same IPI command again.
+        """#)
+
+        DocText(#"""
+        The backing-page map is machine-owned pinned storage indexed by vCPU. Intel validates the virtual-APIC pages and the separate naturally aligned 64-byte posted-interrupt descriptors as one machine-wide placement: neither object may alias another vCPU's backing memory. The pinned APIC-access page is host memory backing the guest architectural APIC page, not the virtual-APIC page; the EPT composition must map guest physical 0xfee0_0000 to exactly that host page. Before entry the machine atomically claims and clears the descriptor's posted-vector and outstanding-notification bits into software IRR state; a concurrent post after a word's atomic exchange remains in the descriptor for the next synchronization. The VMCS composition is all-or-nothing. A vCPU that supplies backing receives the TPR shadow, virtualized APIC accesses and x2APIC MSRs, APIC-register virtualization, virtual-interrupt delivery and posted interrupts together; a processor missing any part of that composition is not exposed as a half-accelerated machine. EOI-exit bitmaps are programmed so every external vector's virtualized EOI is observed at the boundary where software priority state must agree with hardware.
+        """#)
+
+        DocText(#"""
+        Intel delivery synchronization is a state transition, not a bitmap copy. New IRR bits are fixed edge-triggered interrupts hardware committed while the vCPU was entered. A software IRR bit that vanished from backing while the corresponding ISR bit appeared was consumed by virtual-interrupt delivery; it moves exactly once from pending to in service. An in-service bit that vanished was ended by virtualized EOI. Low exception-vector bits in either hardware bitmap are corruption and fail closed. Value-only register bytes are imported through the ordinary APIC capture/restore validator rather than trusted as hardware-shaped data.
         """#)
 
         DocText(#"""
@@ -68,7 +76,17 @@ enum TarwinHypervisorModel {
         """#)
 
         DocText(#"""
-        Unaccelerated backing-page accesses preserve AMD's trap/fault distinction. Trap writes are instruction-complete when the exit occurs; the kernel reads the completed architectural value and applies its side effects exactly once. Fault accesses are decoded as scalar MOV-family instructions and completed as reads or writes against the same software APIC register model. Vector moves and multi-effect instructions remain outside the accelerated path's scalar authority and fail closed rather than inventing a memory effect.
+        Unaccelerated backing-page accesses preserve the two architectures' different completion evidence. AMD trap writes are instruction-complete when the exit occurs; the kernel reads the completed architectural value and applies its side effects exactly once, while fault accesses are decoded as scalar MOV-family instructions. Intel separates an after-the-fact APIC-write exit from an APIC-access exit. The former already committed bytes to the virtual-APIC page, so software applies only the architectural side effect — most importantly exactly one interrupt-command send — without stepping RIP again. The latter is decoded and emulated as an access that has not completed. Vector moves and multi-effect instructions remain outside the accelerated path's scalar authority and fail closed rather than inventing a memory effect.
+        """#)
+
+        DocText("Architectural time virtualization").docHeading(1).tocID("time-virtualization")
+
+        DocText(#"""
+        x64 guest time is one exact transformation on both virtualization families: the host timestamp counter is multiplied by the hardware fixed-point ratio, then the architectural additive offset is applied with wrapping 64-bit arithmetic. VMX stores its 16.48 multiplier in the VMCS. SVM stores no ratio in the VMCB: the ratio is per-physical-CPU MSR state and therefore belongs to the low-level VMRUN entry sequence. `SVMProcessor.enter` receives the exact 8.32 value it must install atomically with entry. An unscaled vCPU on ratio-capable hardware programs identity rather than inheriting a ratio left behind by a previous vCPU on that CPU; hardware without the facility never offers a differently scaled guest.
+        """#)
+
+        DocText(#"""
+        The software-visible clock paths use the same transformation as hardware. RDMSR and saved register-set TSC values are scaled host time plus the offset; WRMSR and migration restore choose the additive offset against the scaled host count, never the raw count. TSC-deadline conversion is inverted through the ratio at the caller's sampled host instant and rounds forward, so a virtual timer cannot fire before the guest-visible deadline. This is what lets one machine migrate between processors while preserving the frequency contract it was created with.
         """#)
 
         DocText("Translation shootdowns and identifier reuse").docHeading(1).tocID("translation-maintenance")
@@ -91,6 +109,20 @@ enum TarwinHypervisorModel {
 
         DocText(#"""
         AMD ASIDs use the same ownership rule with SVM's architectural flush point. One pool belongs to one physical CPU; a lease is numeric ASID, generation and pool owner together. A dynamic-ASID machine cannot enter through the static no-pool run path. Migration or generation mismatch allocates before VMRUN, and pool wrap sets TLB_CONTROL exactly once: the first successful VMRUN consumes the all-ASID flush and the bit is cleared before any later VMRUN in the same slice. Repeating the flush would only cost performance, but failing to consume it exactly at the reuse boundary would be a correctness bug.
+        """#)
+
+        DocText(#"""
+        rv64 VMIDs follow aarch64's machine-wide ownership shape rather than SVM's per-CPU shape because hgatp.VMID names the virtual machine's G-stage context. Machine composition uses the minimum implemented width reported across every hart, rejects absent or out-of-field width evidence and admits the feature only when the nonzero identifier space is strictly larger than the entering-hart count; zero remains reserved and generation wrap needs that headroom. A lease is shared by all vCPUs of the machine and is stable across migration within one generation. Generation transition reserves identifiers active on harts, makes each hart owe one local HFENCE.GVMA before its next install and never reuses a sleeping VM's old number underneath a new owner. A VMID machine cannot enter through the no-allocator run path; the entering hart writes hgatp's VMID only after any required invalidation has completed.
+        """#)
+
+        DocText("Assigned-device MMIO in stage two").docHeading(1).tocID("device-mmio-stage-two")
+
+        DocText(#"""
+        Device assignment does not turn an MMIO aperture into ordinary guest RAM merely because both occupy the guest physical address space. The hypervisor publishes device leaves with the architecture's non-cacheable/device memory type while preserving the same read and write permission bits used for RAM. On aarch64 the stage-two descriptor carries Device-nGnRE directly in memory-attribute field one. On Intel EPT the descriptor memory type is UC. On AMD NPT the leaf carries the x64 nested PAT encoding for UC. On rv64 the leaf selects PBMT IO when uniform Svpbmt evidence exists; when the extension is absent the PBMT field remains zero because it is reserved, and the physical aperture's PMA supplies the device ordering. In every format execute is refused before publication: instruction fetch from MMIO is not a normal-memory operation, and a hypervisor cannot emulate device execution safely by making the aperture cacheable.
+        """#)
+
+        DocText(#"""
+        The distinction is semantic rather than a cache tuning hint. A device leaf belongs to the isolated aperture proven by device ownership and assignment, while a RAM leaf belongs to a pinned memory object; the table implementation only proves the two cannot alias its own table arena. Nested stage-two walkers decode device leaves as translations with their exact permissions rather than rejecting their memory type as corruption. Permission repair used by write tracking preserves the leaf's memory class: rearming or clearing a write trap may alter access bits, but it must never silently turn Device-nGnRE, UC or PBMT-IO memory into write-back RAM. This is the composition point at which §23.5's MMIO assignment requirement becomes an architectural mapping contract.
         """#)
 
         DocText("Dirty memory and run exits").docHeading(1).tocID("dirty-memory")

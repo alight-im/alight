@@ -223,6 +223,49 @@ public struct X64LocalApicRegisters: Sendable {
     return true
   }
 
+  /// Synchronize delivery state with an Intel APICv backing page after an
+  /// entry. `requested` and `inService` are the hardware bitmaps as they now
+  /// stand. New request bits are hardware-committed fixed edges; a software
+  /// request absent from the backing page was consumed by virtual-interrupt
+  /// delivery (and is in service when the interrupt has not yet ended), while
+  /// a software in-service bit absent there was ended by virtualized EOI.
+  /// The whole transition is validated and then committed so corrupt backing
+  /// evidence cannot leave a half-synchronized APIC.
+  public mutating func synchronizeBackedDelivery(
+    requested: VectorSet, inService backedService: VectorSet
+  ) -> Bool {
+    guard requested.a & 0xffff == 0, backedService.a & 0xffff == 0 else { return false }
+    var next = self
+    guard next.acceptBackedEdgeInterrupts(requested) else { return false }
+    var vector: UInt64 = 16
+    while vector < 256 {
+      let backedRequest = bit(requested, vector)
+      let backedActive = bit(backedService, vector)
+      if bit(next.pending, vector), !backedRequest {
+        next.pending.change(vector, false)
+        if backedActive { next.inService.change(vector, true) }
+      }
+      if bit(next.inService, vector), !backedActive {
+        next.inService.change(vector, false)
+      }
+      vector += 1
+    }
+    self = next
+    return true
+  }
+
+  /// Complete an EOI hardware already committed to a backing page. The exit
+  /// qualification names the vector even when boundary synchronization has
+  /// already observed its ISR bit clear, so this operation remains exactly
+  /// once and still reports the level-triggered resampling effect.
+  public mutating func endBackedInterrupt(vector: UInt8) -> X64ApicWrite {
+    guard vector >= 16 else { return .fault }
+    let vector64 = UInt64(vector)
+    let level = bit(triggerMode, vector64)
+    if bit(inService, vector64) { inService.change(vector64, false) }
+    return .endOfInterrupt(vector: vector, levelTriggered: level)
+  }
+
   public mutating func acceptNmi() { if mode != .disabled { nmiPending = true } }
 
   /// Take the pending non-maskable interrupt for injection.

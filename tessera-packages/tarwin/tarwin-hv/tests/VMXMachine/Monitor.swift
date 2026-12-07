@@ -544,10 +544,19 @@ struct Monitor: ~Copyable {
     case 0: expected = 16
     case 1: expected = 2
     case 2: expected = 1
-    case 3: expected = 24
+    case 3: expected = UInt64(X64SystemRegisters.wordCount)
+    case 4: expected = UInt64(X64ExtendedRegisters.wordCount)
+    case 5: expected = UInt64(X64ApicState.wordCount)
     default: return complete(slot, Status.unsupported)
     }
     guard a[3] == expected else { return complete(slot, Status.invalidArgument) }
+    // Sets 4 and 5 are defined only when the stopped instruction has been
+    // completed; before then the architectural context is not the state
+    // after that instruction. The mailbox has no concurrent user pin to
+    // validate, so this backing performs the same busy refusal here.
+    if a[1] >= 4, cpus[index]!.cpu.completion.owed {
+      return complete(slot, Status.busy)
+    }
     switch (a[1], write) {
     case (0, false):
       for word in 0..<16 { payload[word] = cpus[index]!.registers[Self.bank(word)] }
@@ -577,7 +586,7 @@ struct Monitor: ~Copyable {
         cpus[index]!.cpu.captureSystem(&processor)
       }
       for word in 0..<24 { payload[word] = cpus[index]!.system[word] }
-    default:
+    case (3, true):
       guard payload[3] & (1 << 12) == 0, payload[2] & (1 << 13 | 1 << 14) == 0,
         payload[5] <= 0xffff, payload[7] <= 0xffff
       else { return complete(slot, Status.invalidArgument) }
@@ -586,6 +595,62 @@ struct Monitor: ~Copyable {
       }
       for word in 0..<24 { cpus[index]!.system[word] = payload[word] }
       cpus[index]!.cpu.systemDirty = true
+    case (4, false):
+      var captured = false
+      withUnsafeTemporaryAllocation(of: UInt64.self, capacity: X64ExtendedRegisters.wordCount) {
+        image in
+        load(index)
+        guard cpus[index]!.cpu.captureExtended(&processor, bus: bus, into: image) else { return }
+        // DR0...DR3 and DR6 travel with this vCPU's thread context rather
+        // than its VMCS. When it is the loaded vCPU their live processor
+        // values are its state; otherwise the slot tuple is the state that
+        // `load` saved when it was switched away.
+        if loaded == index {
+          cpus[index]!.debug = (dr(0), dr(1), dr(2), dr(3), dr(6))
+        }
+        let debug = cpus[index]!.debug
+        image[X64ExtendedRegisters.dr0] = debug.0
+        image[X64ExtendedRegisters.dr0 + 1] = debug.1
+        image[X64ExtendedRegisters.dr0 + 2] = debug.2
+        image[X64ExtendedRegisters.dr0 + 3] = debug.3
+        image[X64ExtendedRegisters.dr6] = debug.4
+        for word in 0..<X64ExtendedRegisters.wordCount { payload[word] = image[word] }
+        captured = true
+      }
+      guard captured else { return complete(slot, Status.busy) }
+    case (4, true):
+      var accepted = false
+      withUnsafeTemporaryAllocation(of: UInt64.self, capacity: X64ExtendedRegisters.wordCount) {
+        image in
+        for word in 0..<X64ExtendedRegisters.wordCount { image[word] = payload[word] }
+        let words = UnsafeBufferPointer(image)
+        guard cpus[index]!.cpu.validExtended(words, processor) else { return }
+        load(index)
+        cpus[index]!.cpu.loadExtended(&processor, bus: &bus, from: words)
+        cpus[index]!.debug = (
+          image[X64ExtendedRegisters.dr0], image[X64ExtendedRegisters.dr0 + 1],
+          image[X64ExtendedRegisters.dr0 + 2], image[X64ExtendedRegisters.dr0 + 3],
+          image[X64ExtendedRegisters.dr6])
+        if loaded == index {
+          setDr(0, cpus[index]!.debug.0)
+          setDr(1, cpus[index]!.debug.1)
+          setDr(2, cpus[index]!.debug.2)
+          setDr(3, cpus[index]!.debug.3)
+          setDr(6, cpus[index]!.debug.4)
+        }
+        accepted = true
+      }
+      guard accepted else { return complete(slot, Status.invalidArgument) }
+    case (5, false):
+      let state = bus.access(cpu: index) { $0.capture() }
+      state.copy(into: UnsafeMutableBufferPointer(start: payload, count: X64ApicState.wordCount))
+    case (5, true):
+      guard
+        let state = X64ApicState(UnsafeBufferPointer(start: payload, count: X64ApicState.wordCount)),
+        bus.access(cpu: index, { $0.restore(state) })
+      else { return complete(slot, Status.invalidArgument) }
+    default:
+      return complete(slot, Status.unsupported)
     }
     complete(slot, 0)
   }

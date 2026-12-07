@@ -90,6 +90,25 @@ public protocol ArmProcessor {
   /// VMIDs, because kcore's allocator consumes the flush obligation when it is
   /// reported and a false failure cannot be rolled back safely.
   mutating func invalidateVMIDTranslations()
+
+  /// Capture the stopped vCPU's EL1 system context into the architectural
+  /// slots zero through twenty-two of `words` (`ArmExtendedRegisters`).
+  /// Slots twenty-three through thirty-one are software migration metadata
+  /// and are the caller's to write. False is consistency failure, never a
+  /// partial architectural image the caller may use.
+  mutating func captureSystem(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  /// Install previously validated architectural slots zero through
+  /// twenty-two. The implementation either installs the whole image or
+  /// leaves the stopped context unchanged; malformed input has already been
+  /// refused, so false is hardware/context inconsistency rather than a guest
+  /// validation result.
+  mutating func loadSystem(from words: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Capture or install the complete 130-word AdvSIMD/floating-point image
+  /// of register set six. The implementation may use the hardware's lazy
+  /// vector machinery internally, but the stopped image it reports is always
+  /// the architectural non-lazy register contents.
+  mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool
 }
 
 /// Immutable machine facts of one aarch64 virtual CPU.
@@ -188,6 +207,14 @@ public struct ArmGuestCpu {
   private var stealRecordEnabled = false
   private var kicked = false
   private var halted = false
+  /// Halt/startup facts restored while the vCPU is stopped. They are not
+  /// instruction-completion state: the next admitted run consumes them in
+  /// the same way as a halt reached on this machine.
+  private var resumeHalted = false
+  private var awaitingStartup = false
+  /// The migration-carrying scheduling-time origin. It starts as the machine
+  /// configuration's origin and changes only through validated set 4 restore.
+  private var clockOrigin: UInt64
 
   public init?(
     configuration: ArmGuestConfiguration,
@@ -206,6 +233,7 @@ public struct ArmGuestCpu {
     self.configuration = configuration
     self.registers = registers
     self.spEL1 = spEL1
+    clockOrigin = configuration.clockOrigin
     timer.writeOffset(configuration.counterOffset, at: 0) { _ in true }
     stealRecordEnabled = configuration.stealTimeRecord != 0
   }
@@ -226,13 +254,111 @@ public struct ArmGuestCpu {
   }
 
   private func nanoseconds(sinceOrigin counter: UInt64) -> UInt64 {
-    let product = (counter &- configuration.clockOrigin).multipliedFullWidth(by: 1_000_000_000)
+    let product = (counter &- clockOrigin).multipliedFullWidth(by: 1_000_000_000)
     guard product.high < configuration.counterHz else { return .max }
     return configuration.counterHz.dividingFullWidth(product).quotient
   }
 
   /// A paravirtual kick addressed to this vCPU: its halt ends.
   public mutating func kick() { kicked = true }
+
+  // MARK: Stopped context transfer (register sets 4 and 6)
+
+  /// True when `words` can be installed as this vCPU's extended state. In
+  /// addition to the machine-independent architecture validation, the Arm
+  /// PV_TIME record is machine-fixed because the guest discovers its address
+  /// rather than registering one: a restore may not move that ABI object.
+  public func validExtended(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+    typealias R = ArmExtendedRegisters
+    guard ArmExtendedRegisters.valid(
+      words, physicalBits: configuration.physicalBits, features: configuration.features)
+    else { return false }
+    let encodedSteal = configuration.stealTimeRecord == 0 ? 0 : configuration.stealTimeRecord | 1
+    return words[R.stealTime] == encodedSteal
+  }
+
+  /// Capture register set four. `counter` is one physical-counter sample
+  /// taken by the caller while the vCPU is stopped; it is used only for the
+  /// dynamic timer status bit. The machine-independent slots are filled by
+  /// this policy after the processor supplies architectural slots zero
+  /// through twenty-two. False means no complete image exists.
+  public mutating func captureExtended<P: ArmProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>, atCounter counter: UInt64
+  ) -> Bool {
+    typealias R = ArmExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed, p.captureSystem(into: words) else { return false }
+    // The virtual timer is kernel-owned state. Overwrite its slots rather
+    // than trusting an implementation to duplicate policy state correctly.
+    words[R.cntvCtl] = timer.readControl(at: counter)
+    words[R.cntvCval] = timer.readCompare()
+    words[R.cntvoff] = timer.readOffset()
+    var activity: UInt64 = 0
+    if halted || resumeHalted { activity |= R.halted }
+    if awaitingStartup { activity |= R.awaitingStartup }
+    words[R.activity] = activity
+    words[R.clock] = 0
+    words[R.stealTime] = configuration.stealTimeRecord == 0 ? 0 : configuration.stealTimeRecord | 1
+    words[R.clockOrigin] = clockOrigin
+    for index in 27..<R.wordCount { words[index] = 0 }
+    return true
+  }
+
+  /// Install a validated extended image. Validation is repeated at this
+  /// boundary so a direct kernel caller receives the same all-or-nothing
+  /// contract as the syscall fixture; false changes neither processor nor
+  /// software state. Restore rewrites the stopped instruction boundary, as
+  /// every architectural context restore does.
+  @discardableResult
+  public mutating func loadExtended<P: ArmProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    typealias R = ArmExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed, validExtended(words), p.loadSystem(from: words)
+    else { return false }
+    timer.restore(
+      offset: words[R.cntvoff], compare: words[R.cntvCval], control: words[R.cntvCtl])
+    let activity = words[R.activity]
+    halted = false
+    resumeHalted = activity & R.halted != 0
+    awaitingStartup = activity & R.awaitingStartup != 0
+    kicked = false
+    clockOrigin = words[R.clockOrigin]
+    stealRecordEnabled = words[R.stealTime] & 1 != 0
+    completion.redirected()
+    access = nil
+    return true
+  }
+
+  /// Capture register set six, the base architectural vector state.
+  public mutating func captureVector<P: ArmProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    precondition(words.count == ArmVectorState.wordCount)
+    return !completion.owed && !failed && p.captureVector(into: words)
+  }
+
+  /// Install a validated vector image atomically at the processor boundary.
+  @discardableResult
+  public mutating func loadVector<P: ArmProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    precondition(words.count == ArmVectorState.wordCount)
+    guard !completion.owed, !failed, ArmVectorState.valid(words) else { return false }
+    return p.loadVector(from: words)
+  }
+
+  /// Resume the stolen-time account from the restored guest record once the
+  /// machine has pinned it. Arm's record address is machine-fixed, so this
+  /// operation has no address argument to disagree with the restored image.
+  public mutating func resumeSteal<P: ArmProcessor>(_ p: inout P) {
+    guard stealRecordEnabled,
+      let record = p.guestRecord(
+        physical: configuration.stealTimeRecord, length: StealTimeAccount.recordSize)
+    else { return }
+    steal.resume(from: record.load(fromByteOffset: 8, as: UInt64.self))
+  }
 
   // MARK: Timer and interrupt publication
 
@@ -562,8 +688,9 @@ public struct ArmGuestCpu {
     }
     access = nil
     publishSteal(&p)
-    if halted {
+    if halted || resumeHalted {
       halted = false
+      resumeHalted = false
       kicked = false
     }
 

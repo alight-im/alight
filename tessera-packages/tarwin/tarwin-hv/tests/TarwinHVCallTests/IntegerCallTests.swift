@@ -504,6 +504,132 @@ private func writeContext(
   call(set, name, &p, selector: selector, count: UInt64(words.count), error: error)
 }
 
+@Test func rv64InterruptControllerSetTransfersTheCompleteImsicFile() throws {
+  withFixture(.rv64, userWords: RVInterruptFileState.wordCount) { p, name, _ in
+    // The selector exists only when the backing has an interrupt file, and
+    // its width is the backing's architecture-specific width rather than
+    // the x64 local-APIC width.
+    call(get, name, &p, selector: 5, count: UInt64(RVInterruptFileState.wordCount), error: 10)
+    p.context.interruptFile = GuestInterruptFile(lastID: 127)
+    #expect(p.context.interruptFile?.post(9) == true)
+    #expect(p.context.interruptFile?.setEnabled(9, true) == true)
+    #expect(
+      p.context.interruptFile?.writeIndirect(IMSICIndirectRegister.eidelivery, value: 1, mask: 1)
+        == true)
+
+    call(get, name, &p, selector: 5, count: UInt64(RVInterruptFileState.wordCount))
+    #expect(p.context.memory[RVInterruptFileState.lastIdentityWord] == 127)
+    #expect(p.context.memory[RVInterruptFileState.deliveryWord] == 1)
+    #expect(p.context.memory[RVInterruptFileState.pendingWordBase] == UInt64(1) << 9)
+    #expect(p.context.memory[RVInterruptFileState.enabledWordBase] == UInt64(1) << 9)
+
+    // Replace the live file with a different valid image through the same
+    // system call. The restored file then behaves architecturally: its
+    // lowest eligible pending identity is claimed by TOPEI.
+    p.context.interruptFile = GuestInterruptFile(lastID: 127)
+    p.context.memory[RVInterruptFileState.pendingWordBase] = UInt64(1) << 12
+    p.context.memory[RVInterruptFileState.enabledWordBase] = UInt64(1) << 12
+    p.context.memory[RVInterruptFileState.thresholdWord] = 0
+    call(set, name, &p, selector: 5, count: UInt64(RVInterruptFileState.wordCount))
+    #expect(p.context.interruptFile?.top() == 12)
+    #expect(p.context.interruptFile?.claim() == 12)
+    #expect(p.context.interruptFile?.top() == 0)
+
+    // Malformed restoration is a call-level invalid result and leaves the
+    // file untouched.
+    #expect(p.context.interruptFile?.post(20) == true)
+    let before = p.context.interruptFile?.capture()
+    p.context.memory[RVInterruptFileState.pendingWordBase] |= 1
+    call(set, name, &p, selector: 5, count: UInt64(RVInterruptFileState.wordCount), error: 1)
+    #expect(p.context.interruptFile?.capture() == before)
+  }
+}
+
+@Test func rv64ContextSetsTransferValidatedSystemAndVectorState() throws {
+  withFixture(.rv64, userWords: 64) { p, name, _ in
+    var backing = [UInt64](repeating: 0, count: 64)
+    backing.withUnsafeMutableBufferPointer { storage in
+      p.context.rvContext = storage.baseAddress
+      RVExtendedRegisters.reset(into: .init(rebasing: storage[0..<16]))
+      RVVectorState.reset(into: .init(rebasing: storage[16..<50]))
+
+      // The widths are the rv64 layouts, not the x64 ones.
+      call(get, name, &p, selector: 4, count: UInt64(X64ExtendedRegisters.wordCount), error: 1)
+      call(get, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount))
+      #expect(p.context.memory[RVExtendedRegisters.status] == 2 << 32)
+
+      // A legal VS-mode image installs as a whole: Sv39 translation, the
+      // timer compare of a machine with Sstc, supervisor timer enabled.
+      for index in 0..<64 { p.context.memory[index] = 0 }
+      p.context.memory[RVExtendedRegisters.status] = 2 << 32
+      p.context.memory[RVExtendedRegisters.atp] = 8 << 60 | 0x1234
+      p.context.memory[RVExtendedRegisters.timecmp] = 1_000_000
+      p.context.memory[RVExtendedRegisters.ie] = 1 << 5
+      call(set, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount))
+      #expect(storage[RVExtendedRegisters.atp] == 8 << 60 | 0x1234)
+      #expect(storage[RVExtendedRegisters.timecmp] == 1_000_000)
+
+      // An unreachable image — SD clear while FS is dirty — is refused at
+      // the call and the installed state is untouched.
+      p.context.memory[RVExtendedRegisters.status] = 2 << 32 | 3 << 13
+      call(set, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount), error: 1)
+      #expect(storage[RVExtendedRegisters.status] == 2 << 32)
+
+      // Vector state: an undefined rounding mode never reaches the backing.
+      for index in 0..<34 { p.context.memory[index] = 0 }
+      p.context.memory[RVVectorState.fcsr] = 4 << 5
+      call(set, name, &p, selector: 6, count: UInt64(RVVectorState.wordCount))
+      #expect(storage[16 + RVVectorState.fcsr] == 4 << 5)
+      p.context.memory[RVVectorState.fcsr] = 7 << 5
+      call(set, name, &p, selector: 6, count: UInt64(RVVectorState.wordCount), error: 1)
+      #expect(storage[16 + RVVectorState.fcsr] == 4 << 5)
+    }
+  }
+}
+
+@Test func aarch64InterruptControllerSetTransfersTheRedistributorSlice() throws {
+  withFixture(.aarch64, userWords: ArmGicv3CpuState.wordCount) { p, name, _ in
+    // Without a vGIC backing the selector is unavailable; with one its
+    // width is the aarch64 per-vCPU slice, not the x64 or rv64 widths.
+    call(get, name, &p, selector: 5, count: UInt64(ArmGicv3CpuState.wordCount), error: 10)
+    p.context.gic = VGicv3(cpuCount: 1) { _ in 0 }
+    #expect(p.context.gic?.setRedistributorEnabled(0, true) == true)
+    #expect(p.context.gic?.setPrivateEnabled(0, 9, true) == true)
+    #expect(p.context.gic?.setPrivatePriority(0, 9, 0x40) == true)
+    #expect(p.context.gic?.receiveSGI(0, 9) == true)
+
+    call(get, name, &p, selector: 5, count: UInt64(ArmGicv3CpuState.wordCount))
+    #expect(p.context.memory[ArmGicv3CpuState.pending] == UInt64(1) << 9)
+    #expect(p.context.memory[ArmGicv3CpuState.enabled] == UInt64(1) << 9)
+    #expect(p.context.memory[ArmGicv3CpuState.flags] & 1 == 1)
+    // Line 9's priority is byte 1 of the second priority word.
+    #expect(p.context.memory[ArmGicv3CpuState.priorities + 1] >> 8 & 0xff == 0x40)
+
+    // A malformed image — a level-triggered line pending against its low
+    // input — is refused at the call and leaves the controller untouched.
+    let before = p.context.gic?.captureCpuInterruptState(0)
+    p.context.memory[ArmGicv3CpuState.edge] = 0
+    p.context.memory[ArmGicv3CpuState.pending] = 1 << 20
+    call(set, name, &p, selector: 5, count: UInt64(ArmGicv3CpuState.wordCount), error: 1)
+    #expect(p.context.gic?.captureCpuInterruptState(0) == before)
+
+    // A valid image installs as a whole and the controller then delivers
+    // exactly what the state machine computes for it.
+    var image = ArmGicv3CpuState()
+    image.words[ArmGicv3CpuState.edge] = 0xffff_ffff
+    image.words[ArmGicv3CpuState.group1] = 0xffff_ffff
+    image.words[ArmGicv3CpuState.pending] = 1 << 7
+    image.words[ArmGicv3CpuState.enabled] = 1 << 7
+    image.words[ArmGicv3CpuState.flags] = 1
+    withUnsafeTemporaryAllocation(of: UInt64.self, capacity: ArmGicv3CpuState.wordCount) { words in
+      image.copy(into: words)
+      for index in 0..<ArmGicv3CpuState.wordCount { p.context.memory[index] = words[index] }
+    }
+    call(set, name, &p, selector: 5, count: UInt64(ArmGicv3CpuState.wordCount))
+    #expect(p.context.gic?.captureCpuInterruptState(0) == image)
+  }
+}
+
 @Test func contextSetsMoveAStoppedCpuToAnotherAndAreX64Only() throws {
   var first = [UInt64](repeating: 0, count: 1048), second = first
   try first.withUnsafeMutableBufferPointer { source in

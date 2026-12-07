@@ -10,9 +10,9 @@ private final class CompositionUnitFixture {
   let alignment: Int
   let slots: Int
   let backing: UnsafeMutableRawBufferPointer
-  var descriptors: [LazyVectorArea]
-  var records: [LazyVectorAreaRecord]
-  var bankState = LazyVectorAreaBankState()
+  let descriptors: UnsafeMutableBufferPointer<LazyVectorArea>
+  let records: UnsafeMutableBufferPointer<LazyVectorAreaRecord>
+  let bankState: UnsafeMutablePointer<LazyVectorAreaBankState>
 
   init(bytes: Int, alignment: Int, slots: Int) {
     self.bytes = bytes
@@ -22,11 +22,23 @@ private final class CompositionUnitFixture {
     backing = UnsafeMutableRawBufferPointer.allocate(
       byteCount: plan.totalBytes, alignment: alignment)
     backing.initializeMemory(as: UInt8.self, repeating: 0xcc)
-    descriptors = [LazyVectorArea](repeating: LazyVectorArea(address: 0, count: 0), count: slots)
-    records = [LazyVectorAreaRecord](repeating: LazyVectorAreaRecord(), count: slots)
+    descriptors = .allocate(capacity: slots)
+    descriptors.initialize(repeating: LazyVectorArea(address: 0, count: 0))
+    records = .allocate(capacity: slots)
+    records.initialize(repeating: LazyVectorAreaRecord())
+    bankState = .allocate(capacity: 1)
+    bankState.initialize(to: LazyVectorAreaBankState())
   }
 
-  deinit { backing.deallocate() }
+  deinit {
+    bankState.deinitialize(count: 1)
+    bankState.deallocate()
+    records.deinitialize()
+    records.deallocate()
+    descriptors.deinitialize()
+    descriptors.deallocate()
+    backing.deallocate()
+  }
 
   var backingBase: UInt64 { UInt64(UInt(bitPattern: backing.baseAddress!)) }
 
@@ -34,20 +46,14 @@ private final class CompositionUnitFixture {
     unit: ExtendedVectorUnit, backingBase: UInt64? = nil,
     descriptorCount: Int? = nil, recordCount: Int? = nil
   ) -> LazyVectorUnitBootStorage {
-    descriptors.withUnsafeMutableBufferPointer { areas in
-      records.withUnsafeMutableBufferPointer { records in
-        withUnsafeMutablePointer(to: &bankState) { state in
-          let areaSlice = UnsafeMutableBufferPointer(
-            start: areas.baseAddress, count: descriptorCount ?? slots)
-          let recordSlice = UnsafeMutableBufferPointer(
-            start: records.baseAddress, count: recordCount ?? slots)
-          return unsafe LazyVectorUnitBootStorage(
-            unit: unit, bytes: bytes, alignment: alignment, slots: slots,
-            backingBase: backingBase ?? self.backingBase,
-            areas: areaSlice, records: recordSlice, state: state)
-        }
-      }
-    }
+    let areaSlice = UnsafeMutableBufferPointer(
+      start: descriptors.baseAddress, count: descriptorCount ?? slots)
+    let recordSlice = UnsafeMutableBufferPointer(
+      start: records.baseAddress, count: recordCount ?? slots)
+    return unsafe LazyVectorUnitBootStorage(
+      unit: unit, bytes: bytes, alignment: alignment, slots: slots,
+      backingBase: backingBase ?? self.backingBase,
+      areas: areaSlice, records: recordSlice, state: bankState)
   }
 }
 
@@ -164,25 +170,15 @@ final class LazyVectorCompositionTests: XCTestCase {
   func testOverlappingBookkeepingMemoryIsRejectedEvenWhenBackingIsDisjoint() {
     let sve = CompositionUnitFixture(bytes: 128, alignment: 16, slots: 1)
     let sme = CompositionUnitFixture(bytes: 128, alignment: 16, slots: 1)
-    let outcome = sve.descriptors.withUnsafeMutableBufferPointer { sharedAreas in
-      sve.records.withUnsafeMutableBufferPointer { sveRecords in
-        sme.records.withUnsafeMutableBufferPointer { smeRecords in
-          withUnsafeMutablePointer(to: &sve.bankState) { sveState in
-            withUnsafeMutablePointer(to: &sme.bankState) { smeState in
-              let first = unsafe LazyVectorUnitBootStorage(
-                unit: .sve, bytes: sve.bytes, alignment: sve.alignment, slots: sve.slots,
-                backingBase: sve.backingBase,
-                areas: sharedAreas, records: sveRecords, state: sveState)
-              let second = unsafe LazyVectorUnitBootStorage(
-                unit: .sme, bytes: sme.bytes, alignment: sme.alignment, slots: sme.slots,
-                backingBase: sme.backingBase,
-                areas: sharedAreas, records: smeRecords, state: smeState)
-              return compose([first, second])
-            }
-          }
-        }
-      }
-    }
+    let first = unsafe LazyVectorUnitBootStorage(
+      unit: .sve, bytes: sve.bytes, alignment: sve.alignment, slots: sve.slots,
+      backingBase: sve.backingBase,
+      areas: sve.descriptors, records: sve.records, state: sve.bankState)
+    let second = unsafe LazyVectorUnitBootStorage(
+      unit: .sme, bytes: sme.bytes, alignment: sme.alignment, slots: sme.slots,
+      backingBase: sme.backingBase,
+      areas: sve.descriptors, records: sme.records, state: sme.bankState)
+    let outcome = compose([first, second])
     XCTAssertTrue(refused(outcome, as: .overlappingMemory(.sme)))
   }
 

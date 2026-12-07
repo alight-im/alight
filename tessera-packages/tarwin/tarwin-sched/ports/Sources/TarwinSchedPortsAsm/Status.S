@@ -28,3 +28,37 @@ tarwin_sched_ports_fpsr_write:
     ret
 
 #endif
+
+/*
+ * Cross-domain read ordering for paravirtual steal-time consistent-copy
+ * reads.  These instructions are unprivileged and are emitted for each
+ * freestanding kernel target; hosted builds neither instantiate the
+ * production barrier types nor need this ELF-only assembly interface.
+ */
+#if !defined(__linux__) && !defined(__APPLE__)
+#if defined(__aarch64__)
+.text
+.balign 16
+.globl tarwin_sched_ports_paravirtual_read_barrier
+.type tarwin_sched_ports_paravirtual_read_barrier, %function
+tarwin_sched_ports_paravirtual_read_barrier:
+    dmb sy
+    ret
+#elif defined(__riscv) && (__riscv_xlen == 64)
+.text
+.balign 4
+.globl tarwin_sched_ports_paravirtual_read_barrier
+.type tarwin_sched_ports_paravirtual_read_barrier, %function
+tarwin_sched_ports_paravirtual_read_barrier:
+    fence rw, rw
+    ret
+#elif defined(__x86_64__)
+.text
+.balign 16
+.globl tarwin_sched_ports_paravirtual_read_barrier
+.type tarwin_sched_ports_paravirtual_read_barrier, @function
+tarwin_sched_ports_paravirtual_read_barrier:
+    lfence
+    ret
+#endif
+#endif

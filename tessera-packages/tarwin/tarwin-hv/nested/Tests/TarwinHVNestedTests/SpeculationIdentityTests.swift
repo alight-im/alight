@@ -191,6 +191,22 @@ final class SpeculationIdentityTests: XCTestCase {
     XCTAssertEqual(mode2A, nestedInnerGuestIdentity(
       outer: 7, translationMode: 2, stage1Configuration: 0x1f, stage1Root: 0x2000),
       "re-entering one inner address space keeps its principal")
+    XCTAssertNotEqual(mode2A, nestedInnerGuestIdentity(
+      outer: 7, translationMode: 2, stage1Configuration: 0x1f, stage1Root: 0x2000,
+      stage1HighHalfConfiguration: 0x1f, stage1HighHalfRoot: 0x4000),
+      "an aarch64 high-half bank is part of the inner address-space principal")
+    XCTAssertNotEqual(
+      nestedInnerGuestIdentity(
+        outer: 7, translationMode: 2, stage1Configuration: 0x1f, stage1Root: 0x2000,
+        stage1HighHalfConfiguration: 0x1f, stage1HighHalfRoot: 0x4000),
+      nestedInnerGuestIdentity(
+        outer: 7, translationMode: 2, stage1Configuration: 0x1f, stage1Root: 0x2000,
+        stage1HighHalfConfiguration: 0x1f, stage1HighHalfRoot: 0x5000),
+      "different high-half roots are different inner principals")
+    XCTAssertEqual(direct, nestedInnerGuestIdentity(
+      outer: 7, translationMode: 0, stage1Configuration: 0xffff, stage1Root: 0x2000,
+      stage1HighHalfConfiguration: 0xffff, stage1HighHalfRoot: 0x4000),
+      "direct translation ignores high-half control words left in the page")
     // Machine guest identities are small numbers with the nested bit clear.
     for outer: UInt64 in [0, 1, 2, 511, 4096] {
       let inner = nestedInnerGuestIdentity(

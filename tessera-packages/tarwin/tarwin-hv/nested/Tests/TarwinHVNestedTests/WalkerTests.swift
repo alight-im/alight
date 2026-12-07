@@ -1266,4 +1266,68 @@ final class WalkerTests: XCTestCase {
     }
   }
 
+
+  func testArmHighHalfBankSelectsIndependentBanksAndFaultsTheCanonicalHole() {
+    var (memory, stage2) = makeIdentityMachine()
+    let lowRoot: UInt64 = 0x10000
+    let lowLevel2: UInt64 = 0x14000
+    let lowLevel3: UInt64 = 0x18000
+    let lowData: UInt64 = 0x40000
+    let highRoot: UInt64 = 0x20000
+    let highLevel2: UInt64 = 0x24000
+    let highLevel3: UInt64 = 0x28000
+    let highData: UInt64 = 0x50000
+    let lowVA: UInt64 = 0x2000
+
+    _ = memory.store64(lowRoot, armTable(lowLevel2))
+    _ = memory.store64(lowLevel2, armTable(lowLevel3))
+    _ = memory.store64(lowLevel3, armLeaf(lowData, ap: 1, af: true))
+    _ = memory.store64(highRoot, armTable(highLevel2))
+    _ = memory.store64(highLevel2, armTable(highLevel3))
+    _ = memory.store64(highLevel3, armLeaf(highData, ap: 1, af: true))
+
+    let lowConfiguration = ArmStageOneConfiguration(
+      virtualBits: 37, granuleShift: 14)
+    let highConfiguration = ArmStageOneConfiguration(
+      virtualBits: 38, granuleShift: 14)
+    guard let low = NestedStageOneDescription(
+      mode: 1, packedConfiguration: NestedStageOneDescription.arm(
+        configuration: lowConfiguration, rootIntermediateAddress: lowRoot).packedConfiguration,
+      rootIntermediateAddress: lowRoot),
+      let high = NestedStageOneDescription(
+        mode: 1, packedConfiguration: NestedStageOneDescription.arm(
+          configuration: highConfiguration, rootIntermediateAddress: highRoot).packedConfiguration,
+        rootIntermediateAddress: highRoot),
+      let bank = ArmStageOneBank(low: low, high: high)
+    else {
+      XCTFail("valid aarch64 banks must construct")
+      return
+    }
+
+    let highVA = (UInt64.max << 38) | lowVA
+    let hole = (UInt64(1) << 37) | lowVA
+    XCTAssertEqual(
+      bank.translate(
+        virtualAddress: lowVA, operation: .read, privilege: .user,
+        stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: lowData + lowVA, intermediateAddress: lowData + lowVA,
+        permissions: .all))
+    XCTAssertEqual(
+      bank.translate(
+        virtualAddress: highVA, operation: .read, privilege: .user,
+        stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: highData + lowVA, intermediateAddress: highData + lowVA,
+        permissions: .all),
+      "the TTBR1 canonical form must select the independent high table")
+    XCTAssertEqual(
+      bank.translate(
+        virtualAddress: hole, operation: .read, privilege: .user,
+        stage2: stage2, memory: memory),
+      .fault(.nonCanonical(hole)),
+      "the hole between TTBR0 and TTBR1 is neither table's input")
+  }
+
+
 }

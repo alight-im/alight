@@ -76,10 +76,107 @@ private func threadNow() -> UInt64 {
   // A zero-mask TOPEI access is a read: no claim side effect. A nonzero
   // mask claims even when the write payload is zero, matching the AIA CSR
   // contract and QEMU's behavior.
-  #expect(file.writeTopEI(mask: 0) == (UInt64(9) << 16) | 9)
+  let writeNoClaim = file.writeTopEI(mask: 0)
+  #expect(writeNoClaim == (UInt64(9) << 16) | 9)
   #expect(file.top() == 9)
-  #expect(file.writeTopEI(mask: 1) == (UInt64(9) << 16) | 9)
+  let writeClaim = file.writeTopEI(mask: 1)
+  #expect(writeClaim == (UInt64(9) << 16) | 9)
   #expect(file.topEI() == 0)
+}
+
+@Test func imsicInterruptFileStateRoundTripPreservesArchitecturalBehavior() throws {
+  var source = try #require(GuestInterruptFile(lastID: 127))
+  let mut1 = source.post(5)
+  #expect(mut1)
+  let mut2 = source.post(64)
+  #expect(mut2)
+  let mut3 = source.setEnabled(5, true)
+  #expect(mut3)
+  let mut4 = source.setEnabled(64, true)
+  #expect(mut4)
+  let mut5 = source.writeIndirect(IMSICIndirectRegister.eidelivery, value: 1, mask: 1)
+  #expect(mut5)
+  let mut6 = source.writeIndirect(IMSICIndirectRegister.eithreshold, value: 100, mask: 0x7ff)
+  #expect(mut6)
+  let snapshot = source.capture()
+
+  var restored = try #require(GuestInterruptFile(lastID: 127))
+  let mut7 = restored.restore(snapshot)
+  #expect(mut7)
+  #expect(restored.capture() == snapshot)
+  #expect(restored.readIndirect(IMSICIndirectRegister.eip0) == source.readIndirect(IMSICIndirectRegister.eip0))
+  #expect(restored.readIndirect(IMSICIndirectRegister.eip0 + 2) == source.readIndirect(IMSICIndirectRegister.eip0 + 2))
+  #expect(restored.top() == source.top())
+  #expect(restored.lineAsserted == source.lineAsserted)
+  let mut8 = restored.claim() == source.claim()
+  #expect(mut8)
+}
+
+@Test func imsicInterruptFileRestoreRefusesMalformedImagesAtomically() throws {
+  var file = try #require(GuestInterruptFile(lastID: 127))
+  let mut9 = file.post(5)
+  #expect(mut9)
+  let mut10 = file.setEnabled(5, true)
+  #expect(mut10)
+  let mut11 = file.writeIndirect(IMSICIndirectRegister.eidelivery, value: 1, mask: 1)
+  #expect(mut11)
+  let before = file.capture()
+
+  func refusing(_ mutate: (inout RVInterruptFileState) -> Void) -> RVInterruptFileState {
+    var image = before
+    mutate(&image)
+    let mut12 = file.restore(image)
+    #expect(!mut12)
+    #expect(file.capture() == before)
+    return image
+  }
+
+  _ = refusing { $0.words[RVInterruptFileState.lastIdentityWord] = 63 }
+  _ = refusing { $0.words[RVInterruptFileState.deliveryWord] = 2 }
+  _ = refusing { $0.words[RVInterruptFileState.thresholdWord] = 2048 }
+  _ = refusing { $0.words[RVInterruptFileState.pendingWordBase] |= 1 }
+  _ = refusing { $0.words[RVInterruptFileState.enabledWordBase] |= 1 }
+  _ = refusing { $0.words[RVInterruptFileState.pendingWordBase + 1] |= UInt64(1) << 63 }
+  _ = refusing { $0.words[RVInterruptFileState.enabledWordBase + 2] = 1 }
+
+  // A valid image of a differently sized file is not resizable metadata:
+  // it belongs to another machine configuration and is refused unchanged.
+  var small = try #require(GuestInterruptFile(lastID: 63))
+  let mut13 = small.restore(before)
+  #expect(!mut13)
+  let empty = try #require(GuestInterruptFile(lastID: 63))
+  #expect(small.capture() == empty.capture())
+}
+
+@Test func imsicInterruptFileStateTransferCostDoesNotGrowWithInterruptHistory() throws {
+  var file = try #require(GuestInterruptFile(lastID: 2047))
+  let batch = 1_000
+  var times: [UInt64] = []
+  var checksum: UInt64 = 0
+  for round in 0..<8 {
+    // Populate a different dense prefix before each batch. Capture and
+    // restore always traverse the architectural bitmap-word bound, never
+    // the history accumulated by prior rounds.
+    for identity in 1...512 where identity % (round + 2) == 0 {
+      let mut14 = file.post(UInt16(identity))
+      #expect(mut14)
+      let mut15 = file.setEnabled(UInt16(identity), true)
+      #expect(mut15)
+    }
+    let start = threadNow()
+    for _ in 0..<batch {
+      let image = file.capture()
+      checksum &+= image.words[RVInterruptFileState.pendingWordBase]
+      let mut16 = file.restore(image)
+      #expect(mut16)
+    }
+    times.append(threadNow() - start)
+  }
+  print("imsic state transfer batch times (ns per \(batch)): \(times)")
+  #expect(checksum != 0)
+  let early = times[..<4].sorted()[1]
+  let late = times[4...].sorted()[1]
+  #expect(late <= max(early * 3, 20_000_000))
 }
 
 @Test func imsicResetRetainsPendingEdgesButDropsEnablementAndDelivery() throws {
@@ -95,7 +192,8 @@ private func threadNow() -> UInt64 {
   #expect(!file.lineAsserted)
   #expect(file.readIndirect(IMSICIndirectRegister.eip0) == UInt64(1) << 33)
   #expect(file.readIndirect(IMSICIndirectRegister.eie0) == 0)
-  #expect(file.claim() == 0)
+  let claimedNone = file.claim()
+  #expect(claimedNone == 0)
   #expect(file.setEnabled(33, true) == true)
   #expect(file.top() == 33)
 }

@@ -92,6 +92,20 @@ public struct ArmVirtualTimer: Sendable {
     return commit(next, at: physical, signal: signal)
   }
 
+  /// Restore already validated timer state beneath a stopped-vCPU context
+  /// transfer. The level output is deliberately made unknown rather than
+  /// preserved: the interrupt controller is restored as its own register set,
+  /// and the next serialized timer update republishes a level transition
+  /// exactly once. No clock is sampled here because the control snapshot's
+  /// dynamic ISTATUS bit is not independent state.
+  public mutating func restore(offset: UInt64, compare: UInt64, control: UInt64) {
+    self.offset = offset
+    self.compare = compare
+    enabled = control & 1 != 0
+    masked = control & 2 != 0
+    asserted = false
+  }
+
   /// CNTVOFF is a full-width wrapping offset. The hypervisor owns migration
   /// reanchoring; this type does not clamp or fabricate monotonicity.
   @discardableResult

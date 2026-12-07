@@ -78,6 +78,22 @@ public struct DirtyRing {
     return extent.trapWrites(false, detach: detach, invalidate: invalidate, install: install)
   }
 
+  /// Consume one classified write fault through a sparse multi-page address
+  /// space. A full ring returns `.dirtyLogRefused` before the architecture is
+  /// touched; a sealed ring is `.failed`. Successful publication precedes the
+  /// exact translation transition, so hardware failure only causes an extra
+  /// copied page rather than lost dirty evidence.
+  public mutating func retryWrite(
+    ipa: UInt64, space: inout GuestAddressSpace,
+    change: (UInt64, UInt64, UInt64, UInt64) -> Bool
+  ) -> GuestAddressSpaceWriteRetryOutcome {
+    guard valid else { return .failed }
+    return space.retryWriteForPage(
+      at: ipa,
+      mark: { page in publish(firstPage: page, count: 1) },
+      change: change)
+  }
+
   /// Emit at most `limit` entries in sequence order. An entry is consumed
   /// only after `emit` accepts it, so a failed copy cannot lose it. Entry
   /// corruption seals the ring: continuing could skip or reorder dirty pages.

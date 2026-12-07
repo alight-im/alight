@@ -118,3 +118,42 @@ public func changeMapping(
   }
   return false
 }
+
+/// Result of dispatching one map/unmap train call through a multi-extent
+/// guest address space. The detailed outcome is retained for kernel object
+/// policy instead of being flattened at the architectural composition layer.
+public enum GuestAddressSpaceChange: Equatable, Sendable {
+  case notMappingCall
+  case map(GuestAddressSpaceMapOutcome)
+  case unmap(GuestAddressSpaceUnmapOutcome)
+}
+
+/// Typed virtual-machine memory-call dispatch for a real sparse address
+/// space. The guest limit and page size are machine invariants already owned
+/// by `space`; the call cannot reprogram them per mapping. `memorySize` is
+/// the backing memory object's size for this individual map call. Unmap calls
+/// pass exact ownership evidence to `GuestAddressSpace.unmap`, including its
+/// refusal to split one pinned backing extent.
+public func changeAddressSpaceMapping(
+  _ number: UInt64, _ space: inout GuestAddressSpace, _ guest: UInt64,
+  _ offset: UInt64, _ length: UInt64, _ memorySize: UInt64,
+  _ permissions: UInt64, _ rights: UInt64,
+  _ pin: (UInt64, UInt64) -> UInt64,
+  _ install: (UInt64, UInt64, UInt64, UInt64) -> Bool,
+  _ unpin: (UInt64) -> Void,
+  _ detach: (UInt64, UInt64) -> Bool,
+  _ flush: (UInt64, UInt64) -> Bool
+) -> GuestAddressSpaceChange {
+  if number == TarwinCall.virtualMachineMap {
+    return .map(space.map(
+      guest: guest, offset: offset, length: length, memorySize: memorySize,
+      permissions: permissions, rights: rights,
+      pinMemory: pin, install: install, unpin: unpin))
+  }
+  if number == TarwinCall.virtualMachineUnmap {
+    return .unmap(space.unmap(
+      guest: guest, length: length,
+      detach: detach, shootdown: flush, unpin: unpin))
+  }
+  return .notMappingCall
+}

@@ -15,6 +15,9 @@ public enum NestedTranslationMode: Equatable, Sendable {
   /// tables, whose walkers themselves make their table accesses through
   /// stage two.
   case stage1(NestedStageOneDescription)
+  /// AArch64 stage one with both architectural translation-table banks:
+  /// TTBR0 for the low canonical half and TTBR1 for the high canonical half.
+  case armStage1Bank(ArmStageOneBank)
 }
 
 /// The all-or-nothing page-spanning memory bus TVISA instructions use. An
@@ -86,6 +89,18 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
         virtualAddress: address, operation: operation, privilege: privilege,
         stage2: stage2, memory: memory, protectionKey: protectionKey)
       switch result {
+      case .fault(let fault): return .failure(fault)
+      case .translated(let host, _, let permissions):
+        guard permissions.contains(nestedRequiredPermission(operation)) else {
+          return .failure(.stage1Permission(address, operation))
+        }
+        return .success(host)
+      }
+    case .armStage1Bank(let bank):
+      switch bank.translate(
+        virtualAddress: address, operation: operation, privilege: privilege,
+        stage2: stage2, memory: memory)
+      {
       case .fault(let fault): return .failure(fault)
       case .translated(let host, _, let permissions):
         guard permissions.contains(nestedRequiredPermission(operation)) else {

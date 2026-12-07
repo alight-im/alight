@@ -212,6 +212,68 @@ public struct VGicv3Distributor {
   }
 }
 
+/// Register set 5 on aarch64, per vCPU: the redistributor slice of the
+/// machine's interrupt state (the SGI/PPI bitmaps, priorities and delivery
+/// controls of one CPU). The distributor, ITS and list registers are
+/// machine-level or run-path state captured through their own surfaces;
+/// this is exactly the per-vCPU portion §24.4 moves with the vCPU.
+///
+///    0 enabled bitmap   1 pending bitmap   2 active bitmap
+///    3 level bitmap     4 edge bitmap      5 group1 bitmap
+///    6 flags: bit 0 the redistributor's delivery enable, bits 15:8 the
+///      priority mask
+///    7...10 the 32 priorities, eight per word, line 0 in the low byte of
+///      word 7
+///   11 zero
+///
+/// The running priority is not carried: it is derived state, recomputed
+/// from the active lines on restore as after every end of interrupt.
+public struct ArmGicv3CpuState: Equatable, Sendable {
+  public static let wordCount = 12
+  public static let enabled = 0, pending = 1, active = 2, level = 3, edge = 4, group1 = 5
+  public static let flags = 6, priorities = 7
+  public var words: InlineArray<12, UInt64>
+
+  public init() { words = .init(repeating: 0) }
+
+  public init?(_ buffer: UnsafeBufferPointer<UInt64>) {
+    guard buffer.count == Self.wordCount else { return nil }
+    words = .init(repeating: 0)
+    for i in 0..<Self.wordCount { words[i] = buffer[i] }
+  }
+
+  public func copy(into buffer: UnsafeMutableBufferPointer<UInt64>) {
+    precondition(buffer.count == Self.wordCount)
+    for i in 0..<Self.wordCount { buffer[i] = words[i] }
+  }
+
+  /// True when the image is one the state machine can itself reach. The
+  /// bitmaps are 32-bit state, and the flags carry no bit beyond the two
+  /// defined fields. For a level-triggered PPI the pending bit is the input
+  /// level — the invariant `writePending` and `signalPPI` both maintain —
+  /// with exactly one exception: a line the CPU has acknowledged is active
+  /// with its pending bit consumed, and is repended only when it is
+  /// deactivated with the input still high.
+  public func valid() -> Bool {
+    for index in ArmGicv3CpuState.enabled...ArmGicv3CpuState.group1
+    where words[index] >> 32 != 0 { return false }
+    for id: UInt32 in 16..<32 {
+      let mask = UInt64(1) << id
+      guard words[ArmGicv3CpuState.edge] & mask == 0 else { continue }
+      let input = words[ArmGicv3CpuState.level] & mask != 0
+      let pending = words[ArmGicv3CpuState.pending] & mask != 0
+      let active = words[ArmGicv3CpuState.active] & mask != 0
+      if input != pending, !(active && input && !pending) { return false }
+    }
+    return words[ArmGicv3CpuState.flags] & ~0xff01 == 0 && words[11] == 0
+  }
+
+  public static func == (a: ArmGicv3CpuState, b: ArmGicv3CpuState) -> Bool {
+    for i in 0..<wordCount where a.words[i] != b.words[i] { return false }
+    return true
+  }
+}
+
 /// Per-CPU SGI/PPI state for the architecture bound of 512 virtual CPUs.
 /// Priorities are packed eight to a word; all updates are single-bit or
 /// single-byte operations under the VM interrupt-controller lock.
@@ -383,6 +445,47 @@ public struct VGicv3Redistributors {
   fileprivate func currentRunningPriority(_ cpu: Int) -> UInt8 {
     runningPriority[cpu]
   }
+
+  /// Snapshot one CPU's private interrupt state. The running priority is
+  /// derived and recomputed on restore, so it is not part of the image.
+  public func capture(cpu: Int) -> ArmGicv3CpuState? {
+    guard cpu >= 0 && cpu < 512 else { return nil }
+    var state = ArmGicv3CpuState()
+    state.words[ArmGicv3CpuState.enabled] = enabled[cpu]
+    state.words[ArmGicv3CpuState.pending] = pending[cpu]
+    state.words[ArmGicv3CpuState.active] = active[cpu]
+    state.words[ArmGicv3CpuState.level] = level[cpu]
+    state.words[ArmGicv3CpuState.edge] = edge[cpu]
+    state.words[ArmGicv3CpuState.group1] = group1[cpu]
+    state.words[ArmGicv3CpuState.flags] =
+      (redistributorEnabled[cpu] != 0 ? 1 : 0) | UInt64(priorityMask[cpu]) << 8
+    for word in 0..<4 { state.words[ArmGicv3CpuState.priorities + word] = priorityWords[cpu * 4 + word] }
+    return state
+  }
+
+  /// Install a snapshot. The image is validated as reachable before anything
+  /// changes; the running priority is then recomputed from the active lines
+  /// exactly as `recomputeRunningPriority` does after an end of interrupt,
+  /// so restore cannot invent a priority ceiling no acknowledgement raised.
+  public mutating func restore(cpu: Int, state: ArmGicv3CpuState) -> Bool {
+    guard cpu >= 0 && cpu < 512, state.valid() else { return false }
+    enabled[cpu] = state.words[ArmGicv3CpuState.enabled]
+    pending[cpu] = state.words[ArmGicv3CpuState.pending]
+    active[cpu] = state.words[ArmGicv3CpuState.active]
+    level[cpu] = state.words[ArmGicv3CpuState.level]
+    edge[cpu] = state.words[ArmGicv3CpuState.edge]
+    group1[cpu] = state.words[ArmGicv3CpuState.group1]
+    let flags = state.words[ArmGicv3CpuState.flags]
+    redistributorEnabled[cpu] = flags & 1 != 0 ? 1 : 0
+    priorityMask[cpu] = UInt8(flags >> 8 & 0xff)
+    for word in 0..<4 { priorityWords[cpu * 4 + word] = state.words[ArmGicv3CpuState.priorities + word] }
+    var best: UInt8 = 0xff
+    for id: UInt32 in 0..<32 where active[cpu] & (UInt64(1) << id) != 0 {
+      if let p = priority(cpu, id), higherPriority(p, than: best) { best = p }
+    }
+    runningPriority[cpu] = best
+    return true
+  }
 }
 
 public enum VGicv3InterruptSource: Equatable {
@@ -520,6 +623,16 @@ public struct VGicv3 {
   }
   public mutating func writePrivatePending(_ cpu: Int, _ id: UInt32, _ value: Bool) -> Bool {
     validCpu(cpu) && redistributors.writePending(cpu, id, value)
+  }
+
+  /// §24.4 snapshot and restore of one vCPU's private interrupt state.
+  /// Restore validates the complete image before any bitmap changes, so a
+  /// malformed migration image leaves the controller untouched.
+  public func captureCpuInterruptState(_ cpu: Int) -> ArmGicv3CpuState? {
+    validCpu(cpu) ? redistributors.capture(cpu: cpu) : nil
+  }
+  public mutating func restoreCpuInterruptState(_ cpu: Int, state: ArmGicv3CpuState) -> Bool {
+    validCpu(cpu) && redistributors.restore(cpu: cpu, state: state)
   }
 
   private func spiTarget(_ id: UInt32) -> Int? {

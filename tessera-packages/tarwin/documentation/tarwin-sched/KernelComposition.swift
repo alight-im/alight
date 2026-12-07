@@ -17,6 +17,8 @@ enum TarwinSchedulerKernelComposition {
 
         DocText(#"""
         The single scheduler lock is more than a data-structure lock: it is the machine-frame ownership protocol. Interrupts are masked before it is taken, the preemption window opens before lock acquisition work, and the lock remains held across a selected switch. Because a remote processor can still be executing a thread its queue no longer has running, entry first settles the current processor until the machine and queue agree. A removed thread resuming is a kernel fault, not a retryable race.
+
+        The embedded thread record's residency is queue truth, not merely object existence. An owner embeds the record before admission, so it starts at the not-resident sentinel rather than at processor zero; a successful create or migration publishes the exact processor, and successful removal returns the record to not-resident even while the owning object remains alive for teardown. Residency queries therefore cannot confuse a never-admitted or removed thread with a real resident of CPU zero.
         """#)
 
         DocText(#"""
@@ -65,6 +67,10 @@ enum TarwinSchedulerKernelComposition {
         The scheduler forwards that frequency as `frequencyWriteAccepted(cpu:hz:)`, through every portable machine wrapper, instead of asking process-energy accounting to re-read a later shared frequency. It drains the same boundary again immediately after a frequency or thermal pass because a synchronous local write accepted inside the request is already exact evidence; waiting for an unrelated later pass would charge intervening execution to the old control point. This preserves section 26.5's exact old-rate interval even when several coordinated requests complete before a member observes them. A zero frequency is invalid machine composition. Implementations without pending frequency hardware use the default no-boundary hook, while explicit legacy `frequencyChanged` composition remains available for boundaries whose evidence the platform already trusts.
         """#)
 
+        DocText(#"""
+        Battery-owner reporting is composed on the scheduler rather than beside it. `sampleEnergyAccount` and `energyAccountPage` enter the scheduler lock, take one Monotonic instant inside that serialization, project exact open CPU intervals through the run book's inverse account-to-CPU links and leave before export continues. Every row in a page therefore has the same instant, while cost follows live rows and CPUs actually bound to them rather than machine CPU count or process-table capacity. The lock-held yield contract is deliberately a bounded fixed-memory copy: allocation, sleeping, another lock or scheduler reentry would turn reporting into a scheduler-latency bug. Contradictory inverse evidence remains a row marked unavailable with committed usage rather than disappearing as zero-energy work.
+        """#)
+
         DocText("Realtime job reservation transactions").docHeading(1).tocID("realtime-job-reservation-transactions")
 
         DocText(#"""
@@ -87,6 +93,34 @@ enum TarwinSchedulerKernelComposition {
 
         DocText(#"""
         QoS propagation is a graph under the scheduler lock. A waiter can raise its owner's effective class only through a validated edge and inherited classes are applied to the run queue that actually holds the owner. Synchronous IPC donation separates the architectural thread executing the frame from the scheduling subject charged for the work. CPU-time and process-energy hooks occur at the exact dispatch or frequency boundary, never as after-the-fact observer estimates.
+        """#)
+
+        DocText("Paravirtual CPU accounting").docHeading(1).tocID("paravirtual-cpu-accounting")
+
+        DocText(#"""
+        Tarwin-as-guest accounting separates three clocks that bare-metal execution can often treat as one. The Monotonic scheduler clock continues while the host steals a virtual CPU; the architectural invariant counter measures machine execution intervals; and the process/thread CPU clock may advance only for time the host actually ran that virtual CPU while a chargeable thread occupied it. `ParavirtualSchedulerCPUAccountingState` joins the fixed kernel object-clock directory with the time package's machine-wide steal-charge table under the same scheduler lock. `ParavirtualSchedulerCPUAccountingBinding` is only a copyable handle to that pinned state, so every processor can resolve the same migrated thread without copying noncopyable lanes or duplicating run ownership.
+        """#)
+
+        DocText(#"""
+        Boundary ordering is exact. An incoming run first consumes the interval since the previous charge boundary as uncharged idle or scheduler handoff time, then opens at the post-boundary charge cursor. An outgoing run first partitions its finishing interval into host-run and stolen time, then closes the exact process-clock token at the cursor. Host-stolen time therefore reaches no thread, while pre-accounting lifetime steal totals never enter the first interval. A transiently torn host publication consumes no interval and is retried in a fixed bounded number of consistent-copy reads at the same boundary instant; persistent unavailability, lane corruption, wrong object identity or a process-clock refusal fails the accounting epoch closed. The bounded retry cannot hide a corrupt clock, and the scheduler must never resume a partial clock after missing boundary evidence.
+        """#)
+
+        DocText(#"""
+        The binding reinterprets the accounting adapter's counter argument as the serialized Monotonic boundary instant. It is not the value committed to process clocks. This distinction is necessary on a virtual machine: committing a raw architectural counter would charge host-preempted time, while committing a live preview could double-charge evidence that the real boundary still owed. `DualCounterCPUWorkIntervalAccountingMachine` keeps that Monotonic accounting boundary separate from the invariant-frequency counter pair owed to WorkInterval accounting, so neither owner receives the other's clock units. Live ThreadCpu and ProcessCpu publication uses the state's serialized `withChargeMachine` edge so timer projection and comparator repair consume the same coherent charge evidence.
+        """#)
+
+        DocText(#"""
+        `tarwin-sched/ports` supplies the production ordering evidence and boot admission edge for that composition. The architecture barrier type executes `dmb sy` on aarch64, `fence rw,rw` on rv64 and `lfence` on x64 inside each half of the time package's host-record consistent-copy read; the portable scheduler does not assume that one compiler's dependency ordering is an architecture contract. `admitParavirtualSchedulerLaneSet` validates exactly one lane per virtual CPU, exact CPU coverage, no duplicates and the architecture record format before mutating accounting state, then admits the complete set in bounded linear boot passes through caller-pinned bitset scratch. A malformed lane set is therefore composition evidence rather than a partially live machine, while the architecture-specific x64, rv64 and aarch64 forms fix the correct host wire format at the port boundary.
+        """#)
+
+        DocText("Paravirtual waiting hints").docHeading(1).tocID("paravirtual-waiting-hints")
+
+        DocText(#"""
+        Scheduler waits that know the virtual CPU they wait on use `KernelSchedulerPlatform.spinWait(on:spins:)` rather than a raw architectural pause. The current use is exact and narrow: while one CPU waits for another CPU to finish switching away from a removed thread, the holder CPU is known and the wait remains bounded by repeated observation of queue-owned machine state. `spins` counts the architectural fallback pauses already spent so a platform can keep its own bounded escalation policy without hiding ownership identity.
+        """#)
+
+        DocText(#"""
+        Only positive host evidence changes behavior. When the platform proves that the holder virtual CPU is preempted, section 23.7 makes continued spinning wasted runner-up time, so the composition yields toward that holder. Missing steal-time records, unknown preemption state, an invalid CPU, a bare-metal machine or a refused directed hint all remain the ordinary `spinHint` fallback. The hook never sleeps inside the scheduler, never allocates and never treats absent evidence as proof that the holder is running; it is a machine-evidence edge, not a scheduling-policy heuristic.
         """#)
 
         DocText("Hosted composition").docHeading(1).tocID("hosted-composition")

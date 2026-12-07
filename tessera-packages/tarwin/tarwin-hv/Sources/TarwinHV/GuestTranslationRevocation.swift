@@ -5,7 +5,7 @@ import TarwinMM
 ///
 /// One value belongs to one guest translation-context identity: an x64 VPID
 /// or EPT context identity chosen by the machine owner, an aarch64 VMID, or
-/// an rv64 G-stage ASID. The numeric meaning of that identity is deliberately
+/// an rv64 hgatp VMID. The numeric meaning of that identity is deliberately
 /// not interpreted here. What this type guarantees is narrower and therefore
 /// portable: the extent passed to the architecture invalidation operations is
 /// exactly the detached guest extent, only CPUs resident in this context are
@@ -48,7 +48,7 @@ public struct GuestTranslationRevocation: ~Copyable {
   /// Invalidate every cached translation of this context identity.
   ///
   /// This is the lifecycle operation used before a VMID, VPID/EPT context or
-  /// G-stage ASID may be reused for a different virtual machine. Unlike
+  /// hgatp VMID may be reused for a different virtual machine. Unlike
   /// `retirePages` it owns no backing extent: the caller's allocator keeps the
   /// identifier quarantined from `.pending` until `completion()` reports the
   /// same odd ticket complete. The invalidation closures receive only the

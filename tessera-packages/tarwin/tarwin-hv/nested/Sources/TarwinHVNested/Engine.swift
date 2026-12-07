@@ -132,8 +132,9 @@ public enum NestedInnerRunResult: Equatable, Sendable {
 /// neither of which the machine it is nested under can produce.
 ///
 /// The derivation is keyed by the inner address space — translation mode,
-/// stage-one configuration and stage-one root — because that is the
-/// principal boundary the residue question has. The register page cannot
+/// stage-one configuration and stage-one root, including the independent
+/// aarch64 high-half bank when present — because that is the principal
+/// boundary the residue question has. The register page cannot
 /// key it: one outer vCPU has exactly one window page, which its hypervisor
 /// reuses for every inner vCPU it ever runs, so page keying would conflate
 /// every sibling inner guest into one principal. Two vCPUs of one inner
@@ -146,16 +147,25 @@ public enum NestedInnerRunResult: Equatable, Sendable {
 /// identities are small numbers with the bit clear, so no inner principal
 /// is ever an outer one.
 public func nestedInnerGuestIdentity(
-  outer: UInt64, translationMode: UInt64, stage1Configuration: UInt64, stage1Root: UInt64
+  outer: UInt64, translationMode: UInt64, stage1Configuration: UInt64, stage1Root: UInt64,
+  stage1HighHalfConfiguration: UInt64 = 0, stage1HighHalfRoot: UInt64 = 0
 ) -> UInt64 {
   // Direct translation has no stage one: every direct-mode inner guest of
   // one outer guest shares the outer address space, so the ignored control
   // words must not manufacture distinct principals out of leftover writes.
   let keyingRoot = translationMode == 0 ? 0 : stage1Root
   let keyingConfiguration = translationMode == 0 ? 0 : stage1Configuration
+  let keyingHighRoot = translationMode == 0 ? 0 : stage1HighHalfRoot
+  let keyingHighConfiguration = translationMode == 0 ? 0 : stage1HighHalfConfiguration
   var z = outer ^ (keyingRoot &+ 0x9E37_79B9_7F4A_7C15)
   z = z &+ translationMode &* 0xBF58_476D_1CE4_E5B9
   z = z ^ keyingConfiguration &* 0x94D0_49BB_1331_11EB
+  // Zero high-half words are the low-only encoding and therefore leave the
+  // established principal unchanged. Once enabled the high bank is address-
+  // space state exactly like TTBR0: two inner guests that differ only there
+  // must not see one another's buffer or predictor residue.
+  z = z &+ keyingHighRoot &* 0x9E37_79B9_7F4A_7C15
+  z = z ^ keyingHighConfiguration &* 0xBF58_476D_1CE4_E5B9
   z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
   z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
   z = z ^ (z >> 31)
@@ -254,7 +264,27 @@ public struct NestedVirtualizationEngine: Sendable {
             value: control.stage1Configuration,
             reason: .badStageOneConfiguration)))
       }
-      mode = .stage1(description)
+      if control.stage1HighHalfEnabled {
+        // Control validation has already proven both descriptions. Construct
+        // them through the same public validator anyway: the run must fail as
+        // malformed control rather than trusting a bit pattern because it was
+        // read once, since the serialized lane is the only mutation exclusion.
+        guard let highDescription = NestedStageOneDescription(
+          mode: 1,
+          packedConfiguration: control.stage1HighHalfConfiguration,
+          rootIntermediateAddress: control.stage1HighHalfRoot),
+          let bank = ArmStageOneBank(low: description, high: highDescription)
+        else {
+          return .controlFailure(
+            .control(NestedControlError(
+              slot: NestedRegisterLayout.stage1HighHalfConfiguration,
+              value: control.stage1HighHalfConfiguration,
+              reason: .badStageOneConfiguration)))
+        }
+        mode = .armStage1Bank(bank)
+      } else {
+        mode = .stage1(description)
+      }
     }
 
     let bus = NestedTranslatedMemoryBus(
@@ -270,7 +300,9 @@ public struct NestedVirtualizationEngine: Sendable {
       instructionBudget: instructionBudget,
       guestIdentity: nestedInnerGuestIdentity(
         outer: guestIdentity, translationMode: control.translationMode,
-        stage1Configuration: control.stage1Configuration, stage1Root: control.stage1Root))
+        stage1Configuration: control.stage1Configuration, stage1Root: control.stage1Root,
+        stage1HighHalfConfiguration: control.stage1HighHalfConfiguration,
+        stage1HighHalfRoot: control.stage1HighHalfRoot))
     control.state = state
     let instructionsExecuted = state.executed &- enteredExecuted
 

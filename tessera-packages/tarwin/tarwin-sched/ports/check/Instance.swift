@@ -1,5 +1,6 @@
 import TarwinSched
 import TarwinSchedPorts
+import TarwinTime
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
 import TarwinArchAarch64
@@ -238,6 +239,71 @@ public func checkRvSchedulerIdleLaneInstance(
   case .firmwareRefusedFallback: return 3
   case .firmwareFailureFallback: return 4
   case .malformedFallback: return 5
+  }
+}
+#endif
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate complete aarch64 paravirtual lane-set validation and
+/// admission over the production `dmb sy` ordering port. The pinned inputs
+/// are composition memory; this function is compile evidence only and is
+/// never linked or run.
+@_semantics("tarwin.context.any")
+@unsafe public func checkArmParavirtualSchedulerLaneSetInstance(
+  lanes: UnsafeBufferPointer<ParavirtualStealLane>,
+  state: UnsafeMutablePointer<ParavirtualSchedulerCPUAccountingState>,
+  visited: UnsafeMutableBufferPointer<UInt64>
+) -> UInt64 {
+  var binding = unsafe ArmParavirtualSchedulerCPUAccountingBinding(state: state)
+  _ = binding.isBound(1)
+  switch unsafe admitArmParavirtualSchedulerLaneSet(
+    lanes: lanes, into: state, at: 0, visited: visited)
+  {
+  case .admitted: return 1
+  case .invalid: return 2
+  case .chargeRefused: return 3
+  }
+}
+#endif
+
+#if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate complete x64 paravirtual lane-set validation and admission
+/// over the production `lfence` ordering port. Compile evidence only.
+@_semantics("tarwin.context.any")
+@unsafe public func checkX64ParavirtualSchedulerLaneSetInstance(
+  lanes: UnsafeBufferPointer<ParavirtualStealLane>,
+  state: UnsafeMutablePointer<ParavirtualSchedulerCPUAccountingState>,
+  visited: UnsafeMutableBufferPointer<UInt64>
+) -> UInt64 {
+  var binding = unsafe X64ParavirtualSchedulerCPUAccountingBinding(state: state)
+  _ = binding.isBound(1)
+  switch unsafe admitX64ParavirtualSchedulerLaneSet(
+    lanes: lanes, into: state, at: 0, visited: visited)
+  {
+  case .admitted: return 1
+  case .invalid: return 2
+  case .chargeRefused: return 3
+  }
+}
+#endif
+
+#if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate complete rv64 paravirtual lane-set validation and admission
+/// over the production `fence rw,rw` ordering port. Compile evidence only.
+@_semantics("tarwin.context.any")
+@unsafe public func checkRv64ParavirtualSchedulerLaneSetInstance(
+  lanes: UnsafeBufferPointer<ParavirtualStealLane>,
+  state: UnsafeMutablePointer<ParavirtualSchedulerCPUAccountingState>,
+  visited: UnsafeMutableBufferPointer<UInt64>
+) -> UInt64 {
+  var binding = unsafe Rv64ParavirtualSchedulerCPUAccountingBinding(state: state)
+  _ = binding.isBound(1)
+  switch unsafe admitRv64ParavirtualSchedulerLaneSet(
+    lanes: lanes, into: state, at: 0, visited: visited)
+  {
+  case .admitted: return 1
+  case .invalid: return 2
+  case .chargeRefused: return 3
   }
 }
 #endif

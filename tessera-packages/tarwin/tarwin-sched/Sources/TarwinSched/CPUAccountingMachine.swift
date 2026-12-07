@@ -1,8 +1,11 @@
 import TarwinTime
 
-/// Source of the current CPU's invariant-frequency counter. The scheduler
-/// samples it only at serialized execution-boundary hooks, so implementations
-/// may read an architectural counter, a per-CPU copy or a platform counter.
+/// Source of the current CPU's execution-accounting boundary evidence. In a
+/// bare-metal composition this is normally the invariant-frequency counter;
+/// in a paravirtual composition it is the serialized Monotonic boundary
+/// instant from which the binding derives its exact charge cursor. The
+/// scheduler samples it only at serialized execution-boundary hooks and does
+/// not interpret its units; the accounting binding owns that contract.
 public protocol SchedulerCounterSource {
   @_semantics("tarwin.context.any")
   mutating func sample() -> UInt64
@@ -11,8 +14,11 @@ public protocol SchedulerCounterSource {
 /// Process/thread CPU-clock owner boundary. The implementation resolves a
 /// kernel thread KOID to its caller-owned `ThreadCPUTime` and process
 /// `ProcessCPUTime` objects, opens a lane run at an execution boundary and
-/// later closes exactly that run. Returning nil or false is an accounting
-/// failure, never a reason for the scheduler to fabricate or drop time.
+/// later closes exactly that run. The meaning of `counter` is part of the
+/// binding's machine contract: an invariant counter tick on bare metal, or
+/// the boundary's Monotonic instant when the binding performs paravirtual
+/// steal-time accounting. Returning nil or false is an accounting failure,
+/// never a reason for the scheduler to fabricate or drop time.
 public protocol SchedulerCPUAccountingBinding: ~Copyable {
   @_semantics("tarwin.context.any")
   mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun?

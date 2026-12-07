@@ -83,14 +83,18 @@ extension GuestRadixFormat {
     switch self {
     case .sv48x4:
       // V, U and A are fixed in every leaf the builder publishes; D may be
-      // either state after hardware or software dirty accounting.
+      // either state after hardware or software dirty accounting. PBMT PMA
+      // and PBMT IO are valid memory classes; both nonstandard/reserved PBMT
+      // values fail closed, and IO never carries execute.
       guard descriptor & 0x51 == 0x51 else { return nil }
+      let pbmt = descriptor >> 61 & 3
+      guard pbmt == 0 || pbmt == 2 else { return nil }
       let physical = (descriptor >> 10) << 12
       guard physical & ~physicalMask == 0 else { return nil }
       var permissions: NestedPermissions = []
       if descriptor & (1 << 1) != 0 { permissions.insert(.read) }
       if descriptor & (1 << 2) != 0 { permissions.insert(.write) }
-      if descriptor & (1 << 3) != 0 { permissions.insert(.execute) }
+      if descriptor & (1 << 3) != 0, pbmt == 0 { permissions.insert(.execute) }
       return (physical, permissions)
     case .npt:
       guard descriptor & 1 != 0 else { return nil }
@@ -101,10 +105,15 @@ extension GuestRadixFormat {
       return (physical, permissions)
     case .ept:
       let rights = descriptor & 7
-      // The builder publishes only write-back leaves. EPT has no present bit:
-      // a leaf with no rights is not a translation, however many metadata or
-      // memory-type bits are nonzero.
-      guard rights != 0, descriptor & (7 << 3) == 6 << 3 else { return nil }
+      // EPT bits [5:3] are the architectural memory type. This builder uses
+      // WB for RAM, WC for write-combining memory and UC for device MMIO;
+      // reserved types fail closed, and non-WB memory never carries execute.
+      // EPT has no present bit: a leaf with no rights is not a translation,
+      // however many metadata or memory-type bits are nonzero.
+      let memoryType = descriptor >> 3 & 7
+      guard rights != 0, memoryType == 0 || memoryType == 1 || memoryType == 6,
+        memoryType == 6 || rights & 4 == 0
+      else { return nil }
       let physical = descriptor & physicalMask & ~UInt64(0xfff)
       var permissions: NestedPermissions = []
       if rights & 1 != 0 { permissions.insert(.read) }

@@ -66,6 +66,23 @@ public struct KMetalCommandQueueDescription: Equatable {
   public let workInterval: UInt64
 }
 
+/// A snapshot of the queue admission policy owned by one adapter driver
+/// (Tarwin.md section 22.8 rule 2). The capacities bound live realtime and
+/// low-latency presentation queue generations, not submissions; tightening a
+/// capacity therefore never fabricates drain of work the device still owns.
+/// `epoch` is the trusted power or thermal authority generation. Replacing it
+/// retires every constrained queue admitted under the older generation even if
+/// the numeric epoch is later reused.
+public struct KMetalQueueAdmissionDescription: Equatable {
+  public let adapter: UInt64
+  public let epoch: UInt64
+  public let thermalOpen: Bool
+  public let realtimeCapacity: UInt32
+  public let realtimeActive: UInt32
+  public let lowLatencyPresentationCapacity: UInt32
+  public let lowLatencyPresentationActive: UInt32
+}
+
 /// Caller-owned storage of one command queue.
 public struct KMetalCommandQueueSlot {
   internal var generation: UInt64 = 0
@@ -81,6 +98,13 @@ public struct KMetalCommandQueueSlot {
   internal var operations: UInt64 = 0
   internal var priority = KMetalQueuePriority.default
   internal var workInterval: UInt64 = 0
+  /// The table's admission generation under which a constrained queue was
+  /// admitted. Zero means the queue is not realtime or low-latency admission
+  /// controlled; equality of the table's monotonically replaced generation is
+  /// the continuing authority proof.
+  internal var admissionGeneration: UInt64 = 0
+  internal var realtimeAdmission = false
+  internal var lowLatencyPresentationAdmission = false
   /// Submitted units of work or family execution references that still need
   /// this queue's bytes, ordering state or completion ownership. GPU drain
   /// cannot honestly complete while this is nonzero.
@@ -134,6 +158,14 @@ public protocol KMetalCommandQueueDrainEvidence: ~Copyable {
 /// creation. Priority and engine have no setter: replacement is a new queue
 /// generation after drain.
 ///
+/// The table is owned by one adapter and carries the driver composition's
+/// trusted admission epoch, thermal openness and separate live capacities for
+/// realtime and low-latency presentation queues. Those constrained classes
+/// consume capacity at creation, test thermal and epoch authority again on
+/// every use, and return capacity only when ordered teardown releases the
+/// generation. Ordinary queues neither consume constrained capacity nor stop
+/// when thermal admission closes.
+///
 /// Closing a queue ends admission at once but not device ownership. The
 /// table then walks the fixed teardown order of section 22.8 rule 7 through
 /// family evidence. GPU drain cannot complete while `uses` is nonzero;
@@ -154,9 +186,31 @@ public struct KMetalCommandQueueTable: ~Copyable {
   /// Queue generations whose memory or ordering state is not released,
   /// including closed queues still draining.
   public private(set) var count = 0
+  private let admissionAdapter: UInt64
+  public private(set) var admissionEpoch: UInt64
+  public private(set) var admissionThermalOpen: Bool
+  public private(set) var realtimeAdmissionCapacity: UInt32
+  public private(set) var lowLatencyPresentationAdmissionCapacity: UInt32
+  private var admissionGeneration: UInt64 = 1
+  private var realtimeAdmissions: UInt32 = 0
+  private var lowLatencyPresentationAdmissions: UInt32 = 0
 
-  public init?(slots: UnsafeMutableBufferPointer<KMetalCommandQueueSlot>) {
-    guard !slots.isEmpty, slots.count <= 1 << 20 else { return nil }
+  /// Initialize one adapter-scoped table in caller-owned fixed storage.
+  /// `admissionEpoch` is the current nonzero generation of the trusted power
+  /// or thermal authority. Realtime and low-latency presentation queues are
+  /// admitted only while thermal admission is open and the corresponding live
+  /// queue count is below its capacity. Ordinary queues do not consume either
+  /// constrained capacity, but every queue is still bound to this one adapter.
+  public init?(
+    slots: UnsafeMutableBufferPointer<KMetalCommandQueueSlot>,
+    adapter: UInt64,
+    admissionEpoch: UInt64,
+    realtimeCapacity: UInt32,
+    lowLatencyPresentationCapacity: UInt32,
+    thermalOpen: Bool = true
+  ) {
+    guard !slots.isEmpty, slots.count <= 1 << 20, adapter != 0, admissionEpoch != 0
+    else { return nil }
     for index in slots.indices where slots[index].live || slots[index].generation != 0 {
       return nil
     }
@@ -165,7 +219,69 @@ public struct KMetalCommandQueueTable: ~Copyable {
       slots[index].nextFree = index + 1 == slots.count ? -1 : Int32(index + 1)
     }
     self.slots = slots
+    admissionAdapter = adapter
+    self.admissionEpoch = admissionEpoch
+    admissionThermalOpen = thermalOpen
+    realtimeAdmissionCapacity = realtimeCapacity
+    lowLatencyPresentationAdmissionCapacity = lowLatencyPresentationCapacity
     freeHead = 0
+  }
+
+  /// Replace the trusted admission facts without scanning or moving any
+  /// queue. A lower capacity is continuing admission policy: no further use
+  /// begins while live generations exceed it, but the update never claims that
+  /// device work already admitted has drained. A different epoch advances the
+  /// internal admission generation, so queues admitted under the old authority
+  /// cannot begin new constrained work even if the same epoch number is later
+  /// supplied again. Closing thermal admission blocks new constrained work at
+  /// once; reopening the same authority generation permits the still-live
+  /// queues that survived the closure.
+  public mutating func updateAdmission(
+    epoch: UInt64,
+    thermalOpen: Bool,
+    realtimeCapacity: UInt32,
+    lowLatencyPresentationCapacity: UInt32
+  ) -> Bool {
+    guard epoch != 0 else { return false }
+    if epoch != admissionEpoch {
+      admissionEpoch = epoch
+      admissionGeneration = admissionGeneration == .max ? 1 : admissionGeneration + 1
+    }
+    admissionThermalOpen = thermalOpen
+    realtimeAdmissionCapacity = realtimeCapacity
+    lowLatencyPresentationAdmissionCapacity = lowLatencyPresentationCapacity
+    return true
+  }
+
+  /// The table's exact current admission policy and live constrained queue
+  /// accounting. This is driver evidence, not a client-supplied hint.
+  public var admission: KMetalQueueAdmissionDescription {
+    KMetalQueueAdmissionDescription(
+      adapter: admissionAdapter,
+      epoch: admissionEpoch,
+      thermalOpen: admissionThermalOpen,
+      realtimeCapacity: realtimeAdmissionCapacity,
+      realtimeActive: realtimeAdmissions,
+      lowLatencyPresentationCapacity: lowLatencyPresentationAdmissionCapacity,
+      lowLatencyPresentationActive: lowLatencyPresentationAdmissions)
+  }
+
+  /// Continuing admission evidence of one constrained queue. Capacity is a
+  /// current driver policy fact here, not only a creation-time check: when a
+  /// tightening makes the live class exceed its capacity, no further use of
+  /// that class begins until enough generations really drain. Uses already in
+  /// flight are device ownership and still finish through `endUse`; blocking
+  /// a new use never rewrites their completion evidence.
+  private func admitsConstrainedUse(_ index: Int) -> Bool {
+    guard admissionThermalOpen, slots[index].admissionGeneration == admissionGeneration
+    else { return false }
+    if slots[index].realtimeAdmission, realtimeAdmissions > realtimeAdmissionCapacity {
+      return false
+    }
+    if slots[index].lowLatencyPresentationAdmission,
+      lowLatencyPresentationAdmissions > lowLatencyPresentationAdmissionCapacity
+    { return false }
+    return true
   }
 
   private func held(_ raw: UInt64) -> Int? {
@@ -207,7 +323,10 @@ public struct KMetalCommandQueueTable: ~Copyable {
   /// scheduling entitlement; it is needed only for `.realtime` priority and
   /// is never inferred from a GPU operation bit. `workInterval` is zero when
   /// no work interval applies, otherwise its nonzero trusted identity. nil
-  /// publishes nothing and consumes no slot.
+  /// publishes nothing and consumes no slot. Realtime and low-latency
+  /// presentation creation additionally consumes the table's live admission
+  /// capacity while thermal admission is open; that capacity is returned only
+  /// by the ordered drain and generation release, never by client close alone.
   public mutating func create(
     context: borrowing KMetalContext,
     engine: UInt64,
@@ -216,11 +335,24 @@ public struct KMetalCommandQueueTable: ~Copyable {
     realtimeAuthority: Bool,
     workInterval: UInt64 = 0
   ) -> KMetalCommandQueue? {
-    guard context.acceptsWork, engine != 0,
+    let realtimeAdmission = priority == .realtime
+    let lowLatencyPresentationAdmission =
+      operations & KMetalOperation.lowLatencyPresent != 0
+    guard context.acceptsWork, engine != 0, context.adapter == admissionAdapter,
       Self.validOperations(operations), context.permits(operations),
       priority != .realtime || realtimeAuthority,
       freeHead >= 0
     else { return nil }
+    if realtimeAdmission || lowLatencyPresentationAdmission {
+      guard admissionThermalOpen else { return nil }
+      if realtimeAdmission {
+        guard realtimeAdmissions < realtimeAdmissionCapacity else { return nil }
+      }
+      if lowLatencyPresentationAdmission {
+        guard lowLatencyPresentationAdmissions < lowLatencyPresentationAdmissionCapacity
+        else { return nil }
+      }
+    }
     let index = Int(freeHead)
     guard slots[index].generation < Self.maximumGeneration else { return nil }
     freeHead = slots[index].nextFree
@@ -235,6 +367,15 @@ public struct KMetalCommandQueueTable: ~Copyable {
     slots[index].operations = operations
     slots[index].priority = priority
     slots[index].workInterval = workInterval
+    slots[index].realtimeAdmission = realtimeAdmission
+    slots[index].lowLatencyPresentationAdmission = lowLatencyPresentationAdmission
+    if realtimeAdmission || lowLatencyPresentationAdmission {
+      slots[index].admissionGeneration = admissionGeneration
+      if realtimeAdmission { realtimeAdmissions += 1 }
+      if lowLatencyPresentationAdmission { lowLatencyPresentationAdmissions += 1 }
+    } else {
+      slots[index].admissionGeneration = 0
+    }
     slots[index].uses = 0
     count += 1
     return KMetalCommandQueue(
@@ -243,11 +384,16 @@ public struct KMetalCommandQueueTable: ~Copyable {
 
   /// Resolve a queue for new work in exactly its owning live context. A
   /// copied reference cannot cross process, adapter, context or epoch, and a
-  /// closed queue resolves to nothing even while its memory drains.
+  /// closed queue resolves to nothing even while its memory drains. A
+  /// constrained queue also resolves to nothing while thermal admission is
+  /// closed or its admission authority generation is stale.
   public func resolve(
     _ queue: KMetalCommandQueue, context: borrowing KMetalContext
   ) -> KMetalCommandQueueDescription? {
     guard let index = open(queue.raw, context: context) else { return nil }
+    if slots[index].realtimeAdmission || slots[index].lowLatencyPresentationAdmission {
+      guard admitsConstrainedUse(index) else { return nil }
+    }
     return description(index)
   }
 
@@ -255,7 +401,9 @@ public struct KMetalCommandQueueTable: ~Copyable {
   /// completion still needs this queue. The operation class must be admitted
   /// on the queue and in the context. For a realtime queue the caller passes
   /// the driver's current realtime authority query again; creation evidence
-  /// is not continuing admission after a job ceiling tightens.
+  /// is not continuing admission after a job ceiling tightens. A constrained
+  /// queue also needs open thermal admission and the same admission authority
+  /// generation under which it was created.
   public mutating func beginUse(
     _ queue: KMetalCommandQueue, context: borrowing KMetalContext,
     operation: UInt64, realtimeAuthority: Bool
@@ -283,6 +431,9 @@ public struct KMetalCommandQueueTable: ~Copyable {
       slots[index].priority != .realtime || realtimeAuthority,
       slots[index].uses != .max
     else { return false }
+    if slots[index].realtimeAdmission || slots[index].lowLatencyPresentationAdmission {
+      guard admitsConstrainedUse(index) else { return false }
+    }
     slots[index].uses += 1
     return true
   }
@@ -316,6 +467,10 @@ public struct KMetalCommandQueueTable: ~Copyable {
 
   private mutating func release(index: Int) {
     let generation = slots[index].generation
+    if slots[index].realtimeAdmission { realtimeAdmissions -= 1 }
+    if slots[index].lowLatencyPresentationAdmission {
+      lowLatencyPresentationAdmissions -= 1
+    }
     slots[index] = KMetalCommandQueueSlot()
     slots[index].generation = generation
     count -= 1

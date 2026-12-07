@@ -38,7 +38,25 @@ enum TarwinSchedulerPlacementEnergy {
         """#)
 
         DocText(#"""
-        Scheduler and power packaging keep their model types separate so neither layer acquires a forbidden dependency. Composition must therefore translate representation, never evidence. `copySchedulerCPUEnergyAccountingModel` is that edge in the hosted scheduler composition: it copies exact per-CPU frequency/power rows from the validated scheduler model into caller-pinned `CPUEnergyModelSet` storage, preserves empty unmodelled CPUs and validates the finished power model before it can charge a process. Undersized or malformed output refuses the whole copy. This boot-time linear copy is the point at which firmware evidence enters the power package; dispatch and frequency boundaries only perform the model's exact per-CPU lookup.
+        Scheduler and power packaging keep their model types separate so neither layer acquires a forbidden dependency. The native kernel scheduler can now charge directly through `SchedulerEnergyAccountingMachine`; the separate power-package copy remains the hosted compatibility edge where the older object owner still expects `CPUEnergyModelSet`. Composition must translate representation, never evidence. `copySchedulerCPUEnergyAccountingModel` copies exact per-CPU frequency/power rows from the validated scheduler model into caller-pinned `CPUEnergyModelSet` storage, preserves empty unmodelled CPUs and validates the finished power model before it can charge a process. Undersized or malformed output refuses the whole copy. `HostedKernelCPUEnergyModelCopy` is the hosted boot-owned form of that edge: it sizes, pins and publishes the point, range and model-record storage as one lifetime object suitable for `HostedKernelSchedulerOwner.energyModels`. This boot-time linear copy is the point at which firmware evidence enters the power package; dispatch and frequency boundaries only perform the model's exact per-CPU lookup.
+        """#)
+
+        DocText("Dispatch-time energy ledger").docHeading(1).tocID("dispatch-time-energy-ledger")
+
+        DocText(#"""
+        `SchedulerEnergyRunBook` is the scheduler-native fixed-memory ledger for the dispatch path. Each CPU owns one cache-line-sized boundary slot, while process accounts own atomic accumulation cells. A switch, exact accepted frequency write or explicit scheduler-tick settlement closes only the calling CPU's open interval, so no global ledger lock enters preemption-off execution. Intervals before the first boundary, during scheduler handoff, in idle and in kernel threads are machine time rather than process energy.
+        """#)
+
+        DocText(#"""
+        `SchedulerEnergyAccountingMachine` joins that book to the scheduler machine hooks. Donation identity is preserved because account lookup uses the charged subject after the inner machine applies its donation ownership rule. Accepted frequency evidence is the exact control point forwarded by the kernel frequency composition; a frequency absent from the validated model is accumulated as unmodelled runtime, never estimated from a neighbor. Generationed account opening and retirement prevent a recycled process slot from receiving the prior generation's energy, while femtojoule remainders preserve exact fractions across samples until enough evidence forms a whole microjoule.
+        """#)
+
+        DocText(#"""
+        `SchedulerEnergyAccountOwner` is the serialized object-owner counterpart outside the dispatch path. It opens generationed accounts over fixed process slots, drains completed run-book intervals, keeps exact CPU femtojoule fractions across samples and closes an account only after the run book proves no CPU can still bind that generation. Battery-usage scans and pages follow an intrusive live-account list, so reporting cost is proportional to live rows rather than process-table capacity or recycled history. Their instant forms also project intervals still open on CPUs at one scheduler-Monotonic instant. The run book keeps an intrusive inverse list of only the CPUs bound to each account, so this projection does not scan machine CPU capacity; it is read-only evidence and never commits the interval a second time. A reversed cursor or contradictory inverse link yields the row with committed usage and explicit unavailable evidence rather than dropping the process or publishing a partial projection as complete.
+        """#)
+
+        DocText(#"""
+        GPU, display and radio energy enter the same owner only as trusted per-context cumulative driver counters. Binding records a baseline without charging it, monotonically increasing sequence and cumulative values add exactly their difference, a terminal report is folded once before unbinding, and a lost counter increments explicit loss evidence instead of making the process look zero-energy. A live driver binding or CPU run prevents account close, while generationed counter and account tokens make recycled slots reject stale reports.
         """#)
 
         DocText("Energy-aware wake ranking").docHeading(1).tocID("energy-aware-wake-ranking")
@@ -71,6 +89,10 @@ enum TarwinSchedulerPlacementEnergy {
 
         DocText(#"""
         Firmware table sharing has an explicit ownership rule. The coordination output is position-correlated, so overlap is valid only when two CPUs name exactly the same range and exactly equal capacity evidence, making every normalized output byte identical. That is genuine sharing of one immutable firmware table and needs no duplicate copy. Every partial overlap, or a shared range attached to different capacity evidence, is refused rather than letting the second CPU overwrite the first CPU's normalization and then comparing whichever table happened to be written last.
+        """#)
+
+        DocText(#"""
+        `KernelSchedulerEnergyBinding` is the kernel-port half of dispatch accounting. It uses exactly the `SystemClocks` object passed to `KernelScheduler.compose` for Monotonic boundary conversion and delegates account lookup plus current-frequency evidence to the platform's object and hardware hooks. `makeKernelSchedulerEnergyMachine` joins that binding, the firmware composition's validated `cpuEnergyAccounting` model and a caller-pinned `SchedulerEnergyRunBook` around the architecture's inner machine for one CPU. Its result is the type a composed platform installs as `Platform.Machine`; keeping the inner machine type distinct prevents an already composed scheduler machine from being wrapped a second time and proves the result satisfies `KernelScheduler.compose` exactly.
         """#)
 
         DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")

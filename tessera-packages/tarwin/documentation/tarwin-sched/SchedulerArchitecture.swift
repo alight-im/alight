@@ -21,6 +21,16 @@ enum TarwinSchedulerArchitecture {
         `tarwin-sched/ports` joins the portable register-state contracts to the real architecture rules. SVE and SME on aarch64 and AMX on x64 are saved, restored, enabled and released through pinned kernel storage. The kernel floating-point bracket is composed on every target through a machine adapter that validates the per-CPU lane depth and forwards the scheduler-selected nesting frame without disturbing the machine's thread frames, accounting, idle or tracing. The scheduler owns only state truth and ordering; the port owns access-control state, register-copy ordering and machine-dependent geometry. `tarwin-sched/hosted` is the macOS user-mode machine composition used for development evidence; it is not a native target port and must never be read as hardware acceptance.
         """#)
 
+        DocText("Exact process energy and frequency evidence").docHeading(1).tocID("exact-process-energy")
+
+        DocText(#"""
+        Section 26.5 process accounting is not a sampled estimate. A target pins one fixed run book whose account cells use atomic pending operations, generationed open and retire transitions and exact femtojoule carry. The scheduler's dispatch machine closes the outgoing subject at the same serialized boundary that closes CPU-time accounting, closes every accepted frequency boundary before opening the next frequency interval and charges no process for the machine-frame transition itself. Only certified firmware operating points produce energy: a frequency absent from a CPU's validated model is accounted as unmodelled time, never interpolated. Battery publication is cursor-paged so reading the live machine does not scan retired history in one unbounded operation; rows at one scheduler-Monotonic instant additionally project intervals still open on CPUs through inverse account-to-CPU links, without committing them or scanning machine CPU capacity. Device-driver energy counters join the same process report under the serialized owner.
+        """#)
+
+        DocText(#"""
+        The frequency hook carries the accepted write frequency because that control point is the evidence. Re-reading a coordinated-cluster actuator after several queued writes cannot reconstruct which intervals ran at which certified point. The kernel composition drains every pending accepted boundary under the scheduler lock in control order before it evaluates queue state, so energy intervals, WorkInterval decay and utilization observation never silently attribute a run to the final frequency alone.
+        """#)
+
         DocText("Ownership boundaries").docHeading(1).tocID("ownership-boundaries")
 
         DocText(#"""

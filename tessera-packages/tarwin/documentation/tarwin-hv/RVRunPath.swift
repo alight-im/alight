@@ -21,11 +21,17 @@ enum TarwinRVRunPath {
         DocText("Kernel-owned architectural state").docHeading(1).tocID("kernel-owned")
 
         DocText(#"""
+        G-stage translation identity is kernel-owned before entry. On a VMID machine the run path takes the virtual machine's machine-wide lease from `RVVmidAllocator` on the hart that is about to enter, performs the allocator's owed HFENCE.GVMA first and only then publishes the hgatp VMID field. Migration within one live generation keeps the same context; a generation transition revalidates the lease instead of trusting the numeric value stored in a sleeping control image. The no-allocator overload is not a compatibility shortcut on such a machine: it fails closed before entry because the kernel cannot prove which translation context hardware would use.
+        """#)
+
+        DocText(#"""
         The virtual timer remains explicit architectural state even when hardware accepts `htimedelta` and `stimecmp` directly. The run path exports both before entry, imports both after the trap and evaluates the Sstc unsigned comparison as a level. Trapped `time` and `stimecmp` CSR operations are consumed with their complete CSRRW/CSRRS/CSRRC and immediate-form write masks. Read-only violations do not partially update state.
         """#)
 
         DocText(#"""
         IMSIC state is likewise kernel-owned. `siselect` and `sireg` form the guest interrupt-file indirect window; `stopei` has the AIA's atomic read-and-claim behavior; `stopi` is read-only evidence of the selected top identity. Before entry the file's external-interrupt line and the timer line are merged into VSEIP and VSTIP while unrelated `hvip` bits are preserved.
+
+        Register set 5 carries that same file when a vCPU is stopped. The image is the configured last identity, delivery and threshold controls, and every pending and enabled bitmap bank up to the architectural maximum rather than a queue of historic messages. Restore validates configuration, control widths, reserved identity zero and every unimplemented bitmap bit before changing the file, so a malformed migration image cannot become a half-restored interrupt controller. Because the width is backing-defined, the system-call layer is not an x64-only local-APIC transport: the same selector carries rv64 IMSIC state where an rv64 backing offers it.
         """#)
 
         DocText("Completion discipline").docHeading(1).tocID("completion")

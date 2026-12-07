@@ -19,6 +19,28 @@ private final class Replay {
   var failEntry = false
   var vpidInvalidations: [VMXVpidInvalidationKind] = []
   var failVpidInvalidation = false
+  /// Byte-addressed pinned machine memory for APICv backing pages and
+  /// posted-interrupt descriptors. This is deliberately separate from
+  /// `memory`, which is guest physical memory.
+  var machine: [UInt64: UInt8] = [:]
+  /// Host backing page the machine's EPT composition uses for the guest's
+  /// architectural APIC page. Nil means no APIC-access mapping exists.
+  var apicAccessBacking: UInt64? = nil
+
+  func readMachine(physical: UInt64, width: Int) -> UInt64? {
+    var value: UInt64 = 0
+    for index in 0..<width {
+      value |= UInt64(machine[physical + UInt64(index)] ?? 0) << UInt64(8 * index)
+    }
+    return value
+  }
+
+  func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool {
+    for index in 0..<width {
+      machine[physical + UInt64(index)] = UInt8(truncatingIfNeeded: value >> UInt64(8 * index))
+    }
+    return true
+  }
 
   func stop(_ reason: UInt64, qualification: UInt64 = 0, length: UInt64 = 2) {
     fields[0x4402] = reason
@@ -59,10 +81,41 @@ private struct Processor: VMXProcessor {
   }
   func timestamp() -> UInt64 { replay.tsc }
   func readGuest(physical: UInt64, width: Int) -> UInt64? {
+    if let apicBacking = replay.apicAccessBacking,
+      physical >= X64LocalApicRegisters.defaultBase,
+      physical + UInt64(width) <= X64LocalApicRegisters.defaultBase + 4096
+    {
+      return replay.readMachine(
+        physical: apicBacking + physical - X64LocalApicRegisters.defaultBase, width: width)
+    }
     guard physical + UInt64(width) <= UInt64(replay.memory.count) else { return nil }
     var value: UInt64 = 0
     for i in 0..<width { value |= UInt64(replay.memory[Int(physical) + i]) << UInt64(8 * i) }
     return value
+  }
+  func readMachine(physical: UInt64, width: Int) -> UInt64? {
+    replay.readMachine(physical: physical, width: width)
+  }
+  func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool {
+    replay.writeMachine(physical: physical, width: width, value: value)
+  }
+  mutating func claimPostedInterrupts(physical: UInt64) -> VectorSet? {
+    var vectors = VectorSet()
+    for word in 0..<4 {
+      guard let value = replay.readMachine(physical: physical + UInt64(word * 8), width: 8),
+        replay.writeMachine(physical: physical + UInt64(word * 8), width: 8, value: 0)
+      else { return nil }
+      switch word {
+      case 0: vectors.a = value
+      case 1: vectors.b = value
+      case 2: vectors.c = value
+      default: vectors.d = value
+      }
+    }
+    guard replay.readMachine(physical: physical + 32, width: 1) != nil,
+      replay.writeMachine(physical: physical + 32, width: 1, value: 0)
+    else { return nil }
+    return vectors
   }
   func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer? { nil }
   func isDevice(physical: UInt64, width: UInt64) -> Bool { physical >= 0xd000_0000 }
@@ -84,8 +137,13 @@ private final class Guest {
   var effects: [VMXGuestEffect] = []
   let storage: UnsafeMutablePointer<UInt64>
   let bitmaps: UnsafeMutableRawPointer
+  let apicvPages: [UInt64]
+  let apicvDescriptors: [UInt64]
 
-  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil, vpid: Bool = false) throws {
+  init(
+    cpuCount: Int = 1, hostTscHz: UInt64? = nil, vpid: Bool = false, apicv: Bool = false,
+    exceptions: UInt32 = 0
+  ) throws {
     processor = Processor(replay: replay)
     let all: UInt64 = 0xffff_ffff_0000_0000
     let controls = try #require(
@@ -96,17 +154,25 @@ private final class Guest {
     bus = try #require(
       X64ApicBus(
         identifiers: (0..<cpuCount).map { UInt32($0) }, running: (0..<cpuCount).map { $0 == 0 }))
+    apicvPages = apicv ? (0..<cpuCount).map { 0x1_0000 + UInt64($0) * 0x1000 } : []
+    apicvDescriptors = apicv ? (0..<cpuCount).map { 0x1_f000 + UInt64($0) * 0x40 } : []
     storage = .allocate(capacity: 40 * cpuCount)
     storage.initialize(repeating: 0, count: 40 * cpuCount)
     bitmaps = .allocate(byteCount: 4096 * cpuCount, alignment: 4096)
     for index in 0..<cpuCount {
       let system = storage + 40 * index + 16
       X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: system, count: 24))
+      let backing = apicv
+        ? X64ApicvConfiguration(
+          virtualApicPage: apicvPages[index],
+          postedInterruptDescriptor: apicvDescriptors[index], apicAccessPage: 0x1_e000,
+          notificationVector: 0xe0)
+        : nil
       let configuration = VMXGuestConfiguration(
         index: index, cpuCount: cpuCount, physicalBits: 40,
         cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18, eptPointer: 0x8000 | 0x1e,
         msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
-        hostTscHz: hostTscHz, vpid: vpid)
+        hostTscHz: hostTscHz, vpid: vpid, apicv: backing, exceptions: exceptions)
       var cpu = try #require(
         VMXGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -123,7 +189,18 @@ private final class Guest {
   func registers(_ cpu: Int = 0) -> UnsafeMutablePointer<UInt64> { storage + 40 * cpu }
 
   func run(_ cpu: Int = 0, slice: UInt64 = 1_000_000) -> VMXRunOutcome {
-    cpus[cpu].run(&processor, bus: &bus, slice: slice) { self.effects.append($0) }
+    if apicvPages.isEmpty {
+      return cpus[cpu].run(&processor, bus: &bus, slice: slice) { self.effects.append($0) }
+    }
+    return apicvPages.withUnsafeBufferPointer { pages in
+      apicvDescriptors.withUnsafeBufferPointer { descriptors in
+        let backing = X64ApicvBackingMap(
+          pages: pages, descriptors: descriptors, apicAccessPage: 0x1_e000)
+        return cpus[cpu].run(
+          &processor, bus: &bus, slice: slice, apicvBacking: backing
+        ) { self.effects.append($0) }
+      }
+    }
   }
   func exit(_ cpu: Int = 0) throws -> ExitRecord {
     guard case .exit(let record) = run(cpu) else {
@@ -142,6 +219,153 @@ private final class Guest {
     }
   }
   func halt() { replay.script.append { replay, _ in replay.stop(12, length: 1) } }
+}
+
+
+@Test func vmxInterceptedExceptionsReachTheMonitorWithExactEvidence() throws {
+  let guest = try Guest(exceptions: 1 << 1 | 1 << 3 | 1 << 14)
+  let asked: UInt64 = 1 << 1 | 1 << 3 | 1 << 14
+  let installed = try #require(guest.replay.fields[0x4004])
+  #expect(installed & asked == asked && installed >> 18 & 1 == 1)
+
+  // A hardware #DB is the debug exit, carries no error code and no target
+  // register. Type 3 is the VMX hardware-exception encoding.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 3 << 8 | 1
+    replay.stop(0)
+  }
+  let debug = try guest.exit()
+  #expect(debug.reason == .debug && debug.address == 1 && debug.data == 0)
+  #expect(debug.registerIndex == 0)
+
+  // INT3 is software-exception evidence (type 6) and reaches the same
+  // machine-independent debug kind rather than a vendor-specific shape.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 6 << 8 | 3
+    replay.stop(0)
+  }
+  let breakpoint = try guest.exit()
+  #expect(breakpoint.reason == .debug && breakpoint.address == 3 && breakpoint.data == 0)
+
+  // #PF carries its error word and the faulting linear address, matching
+  // the SVM run path's monitor-visible evidence.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 1 << 11 | 3 << 8 | 14
+    replay.fields[0x4406] = 6
+    replay.fields[0x640a] = 0xffff_8000_1234_5000
+    replay.stop(0)
+  }
+  let pageFault = try guest.exit()
+  #expect(pageFault.reason == .exception && pageFault.address == 14)
+  #expect(pageFault.data == 0xffff_8000_1234_5000 && pageFault.registerIndex == 0)
+
+  // A host NMI in the same VM-exit reason remains run control rather than
+  // a guest exception, even though bit two is outside the monitor's mask.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 2 << 8 | 2
+    replay.stop(0)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("a host NMI did not remain run control")
+    return
+  }
+
+  // Even with every monitor bit present, #MC is host evidence rather than
+  // monitor-visible guest state. The VMCS bitmap owns its interception.
+  let checked = try Guest(exceptions: .max)
+  checked.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 3 << 8 | 18
+    replay.stop(0)
+  }
+  guard case .preempted = checked.run() else {
+    Issue.record("a machine check became monitor-visible guest evidence")
+    return
+  }
+}
+
+
+@Test func vmxEveryArchitecturalExceptionVectorClassifiesByOneContract() throws {
+  // The fixed x64 exception population, excluding the NMI slot and #MC,
+  // which are host run control above. Hardware-exception type three is
+  // valid for this whole population; whether the vector carries an error
+  // word follows the architecture.
+  for vector: UInt64 in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21] {
+    let guest = try Guest(exceptions: UInt32(1) << UInt32(vector))
+    let carriesError = vector == 8 || (10...14).contains(vector) || vector == 17 || vector == 21
+    guest.replay.script.append { replay, _ in
+      let type: UInt64 = vector == 3 || vector == 4 ? 6 : 3
+      replay.fields[0x4404] = 1 << 31 | (carriesError ? 1 << 11 : 0) | type << 8 | vector
+      replay.fields[0x4406] = 0x40 + vector
+      replay.fields[0x640a] = 0x5000 + vector
+      replay.stop(0)
+    }
+    let record = try guest.exit()
+    let debug = vector == 1 || vector == 3
+    let expected: GuestExit = debug ? .debug : .exception
+    #expect(record.reason == expected && record.address == vector)
+    #expect(record.data == (vector == 14 ? 0x5000 + vector : (carriesError ? 0x40 + vector : 0)))
+    #expect(record.registerIndex == 0)
+  }
+
+  // A monitor bit cannot make a reserved or compositionally impossible
+  // exception number valid hardware evidence.
+  for vector: UInt64 in [2, 15, 20, 22, 31] {
+    let guest = try Guest(exceptions: UInt32(1) << UInt32(vector))
+    guest.replay.script.append { replay, _ in
+      replay.fields[0x4404] = 1 << 31 | 3 << 8 | vector
+      replay.stop(0)
+    }
+    if vector == 2 {
+      guard case .failed = guest.run() else {
+        Issue.record("an NMI-numbered hardware exception was accepted")
+        return
+      }
+    } else {
+      guard case .failed = guest.run() else {
+        Issue.record("a reserved exception vector was accepted")
+        return
+      }
+    }
+  }
+}
+
+@Test func vmxUnexpectedOrMalformedExceptionExitsFailClosed() throws {
+  let guest = try Guest(exceptions: 1 << 1)
+
+  // The monitor did not intercept #GP. If hardware reports it anyway the
+  // VMCS evidence is inconsistent and the vCPU is quarantined, never given
+  // to the monitor as a valid interception.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x4404] = 1 << 31 | 3 << 8 | 13
+    replay.stop(0)
+  }
+  guard case .failed = guest.run() else {
+    Issue.record("an unintercepted exception exit was not failed closed")
+    return
+  }
+
+  // Reserved interruption information, an impossible type/vector pair and
+  // wrong error-code evidence are all malformed rather than approximate.
+  for exceptions: UInt32 in [1 << 1, 1 << 3, 1 << 14] {
+    for information: UInt64 in [
+      1 << 31 | 1 << 12 | 3 << 8 | 1,
+      1 << 31 | 6 << 8 | 1,
+      1 << 31 | 3 << 8 | 3,
+      1 << 31 | 1 << 11 | 3 << 8 | 1,
+      1 << 31 | 3 << 8 | 14,
+    ] {
+      guard exceptions & UInt32(1) << UInt32(information & 0xff) != 0 else { continue }
+      let malformed = try Guest(exceptions: exceptions)
+      malformed.replay.script.append { replay, _ in
+        replay.fields[0x4404] = information
+        replay.stop(0)
+      }
+      guard case .failed = malformed.run() else {
+        Issue.record("malformed exception evidence was not failed closed")
+        return
+      }
+    }
+  }
 }
 
 @Test func vmxGuestSeesTheHypervisorLeavesAndNoVirtualizationExtensions() throws {
@@ -898,4 +1122,136 @@ private func longModeGuest() throws -> Guest {
   }
   #expect(pool.generation == generation + 1)
   #expect(retried.flushedWrap)
+}
+
+@Test func vmxApicvProgramsBackingAndSynchronizesHardwareDelivery() throws {
+  let guest = try Guest(apicv: true)
+  let page = try #require(guest.apicvPages.first)
+  // VMCS installation wires the complete composition rather than exposing
+  // unrelated partial acceleration bits.
+  #expect(guest.replay.fields[0x4002]! & (1 << 21) != 0)
+  let apicvSecondary = UInt64(1 | 1 << 4 | 1 << 8 | 1 << 9)
+  #expect(guest.replay.fields[0x401e]! & apicvSecondary == apicvSecondary)
+  #expect(guest.replay.fields[0x4000]! & (1 << 7) != 0)
+  #expect(guest.replay.fields[0x2012] == page)
+  #expect(guest.replay.fields[0x2014] == 0x1_e000)
+  #expect(guest.replay.fields[0x2016] == guest.apicvDescriptors[0])
+  #expect(guest.replay.fields[0x0002] == 0xe0)
+
+  // A software-pending edge is published into the virtual-APIC page. During
+  // the scripted entry hardware consumes it (clearing IRR) and marks it in
+  // service; the exit boundary must move the software model exactly once.
+  _ = guest.bus.access(cpu: 0) { $0.writePage(offset: 0xf0, value: 0x1ff) }
+  #expect(guest.bus.access(cpu: 0) { $0.accept(vector: 0x24, levelTriggered: false) })
+  guest.replay.script.append { replay, _ in
+    _ = replay.writeMachine(physical: page + 0x210, width: 4, value: 0)
+    _ = replay.writeMachine(physical: page + 0x110, width: 4, value: 1 << 4)
+    replay.stop(1)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the APICv synchronization run did not finish on a host interrupt")
+    return
+  }
+  let apic = guest.bus.apics[0]
+  #expect(apic.pending.a & (UInt64(1) << 0x24) == 0)
+  #expect(apic.inService.a & (UInt64(1) << 0x24) != 0)
+}
+
+@Test func vmxApicvClaimsPostedDescriptorBeforeEntry() throws {
+  let guest = try Guest(cpuCount: 1, apicv: true)
+  _ = guest.bus.access(cpu: 0) { $0.writePage(offset: 0xf0, value: 0x1ff) }
+  let page = try #require(guest.apicvPages.first)
+  let descriptor = try #require(guest.apicvDescriptors.first)
+  // Vector 0x52 is bit 18 of the descriptor's second 64-bit vector word.
+  _ = guest.replay.writeMachine(physical: descriptor + 8, width: 8, value: UInt64(1) << 18)
+  _ = guest.replay.writeMachine(physical: descriptor + 32, width: 1, value: 1)
+  guest.replay.script.append { replay, _ in replay.stop(1) }
+  guard case .preempted = guest.run() else {
+    Issue.record("the posted-interrupt synchronization run did not finish")
+    return
+  }
+  #expect(guest.bus.apics[0].pending.b & (UInt64(1) << 18) != 0)
+  let descriptorVector = guest.replay.readMachine(physical: descriptor + 8, width: 8) ?? 1
+  let notification = guest.replay.readMachine(physical: descriptor + 32, width: 1) ?? 1
+  #expect(descriptorVector == 0 && notification == 0)
+  // The claimed edge was published into the architectural IRR word hardware
+  // evaluates during entry.
+  let publishedRequest = guest.replay.readMachine(physical: page + 0x220, width: 4) ?? 0
+  #expect(publishedRequest & (UInt64(1) << 18) != 0)
+}
+
+@Test func vmxApicvCompletedInterruptCommandSendsExactlyOnce() throws {
+  let guest = try Guest(cpuCount: 2, apicv: true)
+  _ = guest.bus.access(cpu: 1) { $0.writePage(offset: 0xf0, value: 0x1ff) }
+  let page = try #require(guest.apicvPages.first)
+  let start = guest.cpus[0].pc
+  guest.replay.script.append { replay, _ in
+    // Hardware committed both halves before reporting the low-half write:
+    // physical destination CPU 1, fixed vector 0x55.
+    _ = replay.writeMachine(physical: page + 0x310, width: 4, value: 1 << 24)
+    _ = replay.writeMachine(physical: page + 0x300, width: 4, value: 0x55)
+    replay.stop(56, qualification: 0x300, length: 2)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the completed APIC write did not resume to the slice end")
+    return
+  }
+  #expect(guest.effects.contains(.ipi(.interrupt(cpu: 1))))
+  #expect(guest.effects.count == 1)
+  // APIC-write exits are trap-like: the writing instruction was already
+  // complete, so applying its side effect must not step it again.
+  #expect(guest.cpus[0].pc == start)
+}
+
+@Test func vmxApicvEndOfInterruptIsTrapLikeAndSynchronizesService() throws {
+  let guest = try Guest(cpuCount: 1, apicv: true)
+  _ = guest.bus.access(cpu: 0) { $0.writePage(offset: 0xf0, value: 0x1ff) }
+  #expect(guest.bus.access(cpu: 0) { $0.accept(vector: 0x40, levelTriggered: false) })
+  var backedService = VectorSet()
+  backedService.change(0x40, true)
+  let movedIntoService = guest.bus.access(cpu: 0) {
+    $0.synchronizeBackedDelivery(requested: VectorSet(), inService: backedService)
+  }
+  #expect(movedIntoService)
+  let page = try #require(guest.apicvPages.first)
+  let start = guest.cpus[0].pc
+  guest.replay.script.append { replay, _ in
+    // Vector 0x40 is bit 0 of the third strided ISR word. Virtualized EOI
+    // cleared it in backing before the trap-like exit.
+    _ = replay.writeMachine(physical: page + 0x120, width: 4, value: 0)
+    replay.stop(45, qualification: 0x40, length: 1)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the virtualized EOI did not resume to the slice end")
+    return
+  }
+  #expect(guest.bus.apics[0].inService.b & 1 == 0)
+  #expect(guest.cpus[0].pc == start)
+}
+
+@Test func vmxApicAccessExitEmulatesTheUnacceleratedRead() throws {
+  let guest = try Guest(cpuCount: 2, apicv: true)
+  guest.replay.apicAccessBacking = 0x1_e000
+  // Flat 32-bit protected mode on CPU 1, with MOV EAX, [APIC ID] at its PC.
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.replay.memory[0x1000] = 0x8b
+  guest.replay.memory[0x1001] = 0x05
+  let apicIdentifierAddress = UInt32(0xfee0_0020)
+  for i in 0..<4 {
+    guest.replay.memory[0x1002 + i] = UInt8(apicIdentifierAddress >> UInt32(8 * i) & 0xff)
+  }
+  guest.replay.script.append { replay, _ in
+    replay.stop(44, qualification: 0x20, length: 6)
+  }
+  guard case .preempted = guest.run(1) else {
+    Issue.record("the APIC-access read did not resume to the slice end")
+    return
+  }
+  #expect(guest.registers(1)[0] == 1 << 24)
+  #expect(guest.cpus[1].pc == 0x1006)
 }

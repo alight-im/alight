@@ -16,6 +16,9 @@ private final class Replay {
   var entries: [UInt64] = []
   /// TLB_CONTROL exactly as VMRUN consumed it.
   var tlbControls: [UInt8] = []
+  /// The exact TSC_RATIO argument the entry path was told to install before
+  /// every VMRUN. Zero records the no-facility case rather than a ratio.
+  var tscRatios: [UInt64] = []
   var failEntry = false
 
   init() {
@@ -51,8 +54,11 @@ private final class Replay {
 
 private struct Processor: SVMProcessor {
   let replay: Replay
-  mutating func enter(spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState) -> Bool {
+  mutating func enter(
+    spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState, tscRatio: UInt64
+  ) -> Bool {
     guard !replay.failEntry else { return false }
+    replay.tscRatios.append(tscRatio)
     replay.entries.append(replay.read(VMCB.eventInjection))
     replay.tlbControls.append(replay.read(VMCB.tlbControl, as: UInt8.self))
     replay.write(VMCB.eventInjection, UInt64(0))
@@ -99,7 +105,7 @@ private final class Guest {
   let backingStorage: UnsafeMutablePointer<UInt64>
   let backingMap: X64AvicBackingMap
 
-  init(cpuCount: Int = 1, dynamicASID: Bool = false) throws {
+  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil, tscScaling: Bool = true, dynamicASID: Bool = false) throws {
     processor = Processor(replay: replay)
     bus = try #require(
       X64ApicBus(
@@ -118,7 +124,8 @@ private final class Guest {
     backingMap = try #require(
       X64AvicBackingMap(
         storage: UnsafeBufferPointer(start: backingStorage, count: cpuCount)))
-    let features: UInt32 = SVMControls.requiredFeatures | 1 << 4 | 1 << 5 | 1 << 10
+    var features: UInt32 = SVMControls.requiredFeatures | 1 << 5 | 1 << 10
+    if tscScaling { features |= 1 << 4 }
     for index in 0..<cpuCount {
       let base = UInt64(0x1000 * UInt64(6 * index + 1))
       let controls = try #require(
@@ -137,7 +144,7 @@ private final class Guest {
         asid: dynamicASID ? 0 : UInt32(index + 1),
         tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
         avicBacking: base + 0x3000, avicLogical: base + 0x4000, avicPhysical: base + 0x5000,
-        dynamicASID: dynamicASID)
+        hostTscHz: hostTscHz, dynamicASID: dynamicASID)
       var cpu = try #require(
         SVMGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -419,6 +426,100 @@ private final class Guest {
   let record = try guest.exit()
   #expect(record.reason == .systemRegister && record.write && record.address == 0xc001_0115)
   #expect(record.data == 0xdead)
+}
+
+@Test func svmTscScalingProgramsRatioForReadsWritesAndDeadlines() throws {
+  // host:guest 2:1 is the exact 8.32 fixed-point ratio 0.5. Even an
+  // unscaled vCPU programs identity on ratio-capable hardware so no ratio
+  // left behind by a prior vCPU on the physical CPU can leak into it.
+  let identity = try Guest()
+  _ = identity.run()
+  #expect(identity.replay.tscRatios.first == UInt64(1) << 32)
+
+  // Hardware without TSC_RATIO has no MSR write to make. Zero is the
+  // protocol's exact evidence of that, not an identity ratio.
+  let incapable = try Guest(tscScaling: false)
+  _ = incapable.run()
+  #expect(incapable.replay.tscRatios.first == 0)
+
+  let guest = try Guest(hostTscHz: 4_000_000_000)
+  guest.replay.script.append { replay, r in
+    r[1] = 0x10
+    replay.stop(SVMExitCode.msr, info1: 0, step: 2)
+  }
+  guest.replay.script.append { replay, _ in replay.stop(SVMExitCode.shutdown) }
+  #expect(try guest.exit().reason == .shutdown)
+  #expect(guest.replay.tscRatios.first == UInt64(1) << 31)
+  #expect(guest.registers()[0] == 500_050)
+  #expect(guest.registers()[3] == 0)
+
+  // WRMSR TSC chooses the VMCB additive offset against scaled host time,
+  // so the next read continues from the exact guest value the write made.
+  guest.wrmsr(0x10, 2_000_000)
+  guest.replay.script.append { replay, r in
+    r[1] = 0x10
+    replay.stop(SVMExitCode.msr, info1: 0, step: 2)
+  }
+  guest.replay.script.append { replay, _ in replay.stop(SVMExitCode.shutdown) }
+  #expect(try guest.exit().reason == .shutdown)
+  #expect(guest.replay.read(VMCB.tscOffset, as: UInt64.self) == 1_499_850)
+  #expect(guest.registers()[0] == 2_000_050)
+
+  // A TSC deadline in guest time is inverted through the same ratio into
+  // host time: twice the host frequency means twice the host ticks for the
+  // same guest distance.
+  let programmed = guest.bus.access(cpu: 0) { apic in
+    apic.writeBase(X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11)
+      && apic.writeMsr(0x80f, value: 0x1ff) == .done
+      && apic.writeMsr(0x832, value: 0xec | 2 << 17) == .done
+  }
+  #expect(programmed)
+  guest.bus.access(cpu: 0) { $0.writeTscDeadline(2_100_000) }
+  #expect(guest.cpus[0].timerDeadline(bus: guest.bus, atHost: 1_000_000) == 1_200_300)
+}
+
+@Test func svmRejectsAScaledTscTheProcessorCannotScale() throws {
+  let base: UInt64 = 0x1000
+  let features = (SVMControls.requiredFeatures | 1 << 5 | 1 << 10) & ~UInt32(1 << 4)
+  let controls = try #require(
+    SVMControls(
+      svm: true, vmCR: 0, asidCount: 16, features: features, physicalBits: 48,
+      hostSavePA: base, vmcbPA: base + 0x1000, nestedRoot: base + 0x2000,
+      ioMapPA: base + 0x10000, msrMapPA: base + 0x20000))
+  let storage = UnsafeMutablePointer<UInt64>.allocate(capacity: 40)
+  let maps = UnsafeMutableRawPointer.allocate(byteCount: 6 * 4096, alignment: 4096)
+  defer {
+    storage.deallocate()
+    maps.deallocate()
+  }
+  storage.initialize(repeating: 0, count: 40)
+  X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: storage + 16, count: 24))
+  let configuration = SVMGuestConfiguration(
+    index: 0, cpuCount: 1, physicalBits: 40, cr4Allowed: 0, asid: 1,
+    tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
+    avicBacking: base + 0x3000, avicLogical: base + 0x4000, avicPhysical: base + 0x5000,
+    hostTscHz: 4_000_000_000)
+  #expect(
+    SVMGuestCpu(
+      controls: controls, configuration: configuration, apicIdentifier: 0,
+      vmcb: maps, registers: storage, system: storage + 16,
+      ioMap: maps + 4096, msrMap: maps + 4 * 4096) == nil)
+}
+
+@Test func svmExtendedStateCapturesAndRestoresScaledGuestTsc() throws {
+  let guest = try Guest(hostTscHz: 4_000_000_000)
+  var words = [UInt64](repeating: 0, count: X64ExtendedRegisters.wordCount)
+  let captured = words.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(bus: guest.bus, into: $0, atHost: 2_000_000)
+  }
+  #expect(captured)
+  #expect(words[X64ExtendedRegisters.tsc] == 1_000_000)
+
+  words[X64ExtendedRegisters.tsc] = 3_000_000
+  words.withUnsafeBufferPointer {
+    guest.cpus[0].loadExtended(bus: &guest.bus, from: $0, host: 2_000_000)
+  }
+  #expect(guest.replay.read(VMCB.tscOffset, as: UInt64.self) == 2_000_000)
 }
 
 @Test func svmHypercallExitsAndParavirtualKicks() throws {

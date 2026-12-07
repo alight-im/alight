@@ -37,6 +37,16 @@ enum GpuQueuesGuide {
         Accepted work keeps private ownership after the shared rings stop being evidence. `KMetalUserQueueDevice` links accepted commands as they are consumed, so reset or quarantine drain walks only outstanding work in consumption order and never scans the fixed completion table. `takeActiveCommandForDrain` moves one accepted command exactly once into a generation-tagged drain lease; the lane owner then makes the exact timeline failure or other terminal transition and drains every family reference before `finishDrain` recycles the record. `takeRetainedCompletionForDrain` copies the oldest retained receipt into caller memory before the same lease transfer. Neither operation publishes through a corrupted ring or raises an interrupt, neither is accepted while the lane is live, and an unfinished lease keeps `transportDrained` false. Positive drain of a quarantined lane is therefore exact private ownership evidence; corrupt shared positions are never reinterpreted as proof that memory is reusable.
         """#)
 
+        DocText("Admission control and thermal limits").docHeading(1).tocID("admission-thermal")
+
+        DocText(#"""
+        Realtime priority and the low-latency presentation class are constrained queue admissions, not merely labels on a ring. `KMetalCommandQueueTable` is adapter-scoped and owns the driver's current trusted admission epoch, thermal state and separate live capacities for the two classes. Creation consumes capacity only after the authenticated context, operation entitlement and, for realtime priority, current scheduler authority all validate. Closing the client reference does not return that capacity: the admission belongs to the queue generation while device consumption, CPU access and mappings drain, and is returned exactly at generation release. A tight capacity is therefore backpressure for a new queue; a capacity tightened below the live count also blocks further uses until enough generations really drain. Neither rule rewrites work already admitted to the device — it remains owned and completes or fails exactly once.
+        """#)
+
+        DocText(#"""
+        Thermal enforcement is continuing rather than creation-time. While the authority reports thermal closure, a constrained queue cannot be created and cannot begin another use even if it was admitted earlier; ordinary queues are unaffected because they hold no realtime or low-latency guarantee. Reopening the same authority generation permits the surviving queues again. Replacing the authority epoch is stronger: the table advances an internal admission generation, so old constrained admissions stay retired even if a numeric epoch is later reused, while a replacement queue can be admitted under the new authority after the old generation drains.
+        """#)
+
         DocText("Mediated queues").docHeading(1).tocID("mediated-queues")
 
         DocText(#"""

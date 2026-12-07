@@ -1,6 +1,6 @@
 import TarwinMM
 
-public enum ExtentPhase { case empty, mapped, detached, invalidated, quarantinedMapped }
+public enum ExtentPhase: Equatable, Sendable { case empty, mapped, detached, invalidated, quarantinedMapped }
 
 /// Progress of one asynchronous backing-extent retirement.
 public enum GuestExtentRetireProgress: Equatable, Sendable {

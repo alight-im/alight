@@ -727,13 +727,14 @@ final class KernelSchedulerTests: XCTestCase {
       if case .removed = scheduler.remove(2) { checks.append(true) } else { checks.append(false) }
       checks.append(!scheduler.wake(2))
       checks.append(scheduler.serviceTime(2) == nil)
+      checks.append(scheduler.resident(of: 2) == nil)
       // A thread with no record is refused, not created.
       checks.append(!scheduler.create(thread: UInt64(world.threadLimit) + 1, qos: SchedClass.normal))
       result.withLock { $0 = checks }
       world.done.signal()
     }
     XCTAssertTrue(world.finish())
-    XCTAssertEqual(result.withLock { $0 }, [true, true, true, true, true, true])
+    XCTAssertEqual(result.withLock { $0 }, [true, true, true, true, true, true, true])
   }
 
   /// Section 12.4: applying an interval that is about to miss raises its

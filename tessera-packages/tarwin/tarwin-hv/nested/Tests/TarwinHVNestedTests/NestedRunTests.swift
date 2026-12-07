@@ -745,4 +745,128 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(error.slot, NestedRegisterLayout.counterScale)
     XCTAssertEqual(error.reason, .unadmittedFeature)
   }
+
+  func testAarch64HighHalfControlFetchesInnerInstructionsThroughTTBR1Bank() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+
+    let lowRoot: UInt64 = 0x10000
+    let highRoot: UInt64 = 0x20000
+    let highLevel2: UInt64 = 0x24000
+    let highLevel3: UInt64 = 0x28000
+    let instructionIntermediate: UInt64 = 0x40000
+    let lowVA: UInt64 = 0x2000
+    let highVA = (UInt64.max << 37) | lowVA
+    let leaf = instructionIntermediate | 3 | UInt64(1) << 6 | UInt64(1) << 10
+    _ = memory.store64(highRoot, highLevel2 | 3)
+    _ = memory.store64(highLevel2, highLevel3 | 3)
+    _ = memory.store64(highLevel3, leaf)
+    memory.writeInstruction(instructionIntermediate + lowVA, .hypercall(3))
+
+    let configuration = ArmStageOneConfiguration(virtualBits: 37, granuleShift: 14)
+    let packed = NestedStageOneDescription.arm(
+      configuration: configuration, rootIntermediateAddress: lowRoot).packedConfiguration
+    _ = memory.store64(
+      0x1000, controlWord(architecture: .aarch64) | NestedRegisterLayout.stage1HighHalf)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.programCounter * 8, highVA)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.counterScale * 8, 1 << 32)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.translationMode * 8, 1)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1Configuration * 8, packed)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1Root * 8, lowRoot)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1HighHalfConfiguration * 8, packed)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1HighHalfRoot * 8, highRoot)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(
+      result, .exit(.hypercall(3)),
+      "the inner fetch must use the high-half table rather than the empty low root")
+    XCTAssertEqual(
+      memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), highVA + 16)
+  }
+
+  func testAarch64HighHalfRequiresStageOneAndRejectsStrayDisabledState() {
+    for strayRoot in [false, true] {
+      var (memory, stage2) = makeIdentityMachine()
+      memory.writeInstruction(0, .enterGuest)
+      _ = memory.store64(
+        0x1000,
+        controlWord(architecture: .aarch64)
+          | (strayRoot ? 0 : NestedRegisterLayout.stage1HighHalf))
+      _ = memory.store64(0x1000 + NestedRegisterLayout.counterScale * 8, 1 << 32)
+      if strayRoot {
+        _ = memory.store64(
+          0x1000 + NestedRegisterLayout.stage1HighHalfRoot * 8, 0x20000)
+      }
+
+      var state = TVISAGuestState()
+      var hardware = TestHardware()
+      let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x1000)
+      let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+      guard case .controlFailure(.control(let error)) = result else {
+        XCTFail("expected malformed high-half control, got \(result)")
+        return
+      }
+      if strayRoot {
+        XCTAssertEqual(error.slot, NestedRegisterLayout.stage1HighHalfRoot)
+        XCTAssertEqual(error.reason, .reservedBits)
+      } else {
+        XCTAssertEqual(error.slot, NestedRegisterLayout.translationMode)
+        XCTAssertEqual(error.reason, .badTranslationMode)
+      }
+    }
+  }
+
+  func testHighHalfBitIsReservedOnX64() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    writeControl(memory, pc: 0x4000)
+    _ = memory.store64(
+      0x1000, memory.readWord(0x1000) | NestedRegisterLayout.stage1HighHalf)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected reserved x64 high-half control, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.formatControl)
+    XCTAssertEqual(error.reason, .reservedBits)
+  }
+
+
+
+  func testAarch64HighHalfRejectsAMalformedHighRootBeforeEntry() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    let configuration = ArmStageOneConfiguration(virtualBits: 37, granuleShift: 14)
+    let packed = NestedStageOneDescription.arm(
+      configuration: configuration, rootIntermediateAddress: 0x10000).packedConfiguration
+    _ = memory.store64(
+      0x1000, controlWord(architecture: .aarch64) | NestedRegisterLayout.stage1HighHalf)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.counterScale * 8, 1 << 32)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.translationMode * 8, 1)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1Configuration * 8, packed)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1Root * 8, 0x10000)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1HighHalfConfiguration * 8, packed)
+    _ = memory.store64(0x1000 + NestedRegisterLayout.stage1HighHalfRoot * 8, 0x20001)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected malformed high root control, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.stage1HighHalfRoot)
+    XCTAssertEqual(error.reason, .badStageOneRoot)
+  }
+
+
 }

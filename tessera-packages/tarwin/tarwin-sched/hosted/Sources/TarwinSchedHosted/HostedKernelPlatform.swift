@@ -454,6 +454,9 @@ public protocol HostedKernelSchedulerOwner {
   static func energyRunBook(on cpu: Int) -> EnergyRunBook?
   /// The machine-wide validated CPU energy model, pinned for the kernel's
   /// lifetime. Nil together with a nil run book means no energy adapter.
+  /// `HostedKernelCPUEnergyModelCopy` is the owned hosted publication object
+  /// for a model derived from scheduler firmware evidence; an owner that uses
+  /// another boot allocator must provide the same stable-storage lifetime.
   static func energyModels() -> UnsafePointer<CPUEnergyModelSet>?
   /// The open process-energy account of a scheduling subject. Nil means a
   /// kernel thread or other execution charged to no process.
@@ -852,6 +855,18 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   }
 
   public static func spinHint() { hostedSpinPause() }
+
+  /// Consume the hosted hypervisor's exact preemption evidence while the
+  /// scheduler waits on another virtual CPU. Only a positive `.preempted`
+  /// answer yields; a missing steal facility, a CPU without an enabled record,
+  /// unknown evidence or a refused directed hint all remain the ordinary
+  /// architectural pause, so bare-metal behavior is unchanged.
+  public static func spinWait(on cpu: Int, spins: UInt32) {
+    if machine.isPreempted(cpu: cpu) == true, machine.yieldToHypervisor(toward: cpu) {
+      return
+    }
+    hostedSpinPause()
+  }
 
   public static func waitForInterrupt() { machine.waitForInterrupt() }
 

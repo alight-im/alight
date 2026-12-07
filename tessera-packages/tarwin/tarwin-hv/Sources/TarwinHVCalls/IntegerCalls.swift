@@ -20,6 +20,12 @@ public protocol RegisterCallContext {
   /// offer a set here and then perform it there, nor refuse there a set it
   /// offered here.
   func offersRegisterSet(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool
+  /// The exact word count of an offered architecture-specific context set
+  /// (sets four through six), or nil when this backing does not offer it.
+  /// The default is the x64 layout. rv64 interrupt files use the same set
+  /// selector with the IMSIC state width; the backing's answer must agree
+  /// with `offersRegisterSet` and its transfer implementation.
+  func registerSetWordCount(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Int?
   /// Hold the same lock as run's begin/finish transitions for the entire body.
   mutating func withStateLocked(
     _ cpu: UnsafePointer<ObjectHeader>, _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError
@@ -60,6 +66,14 @@ public protocol RegisterCallContext {
 }
 
 extension RegisterCallContext {
+  public func registerSetWordCount(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Int? {
+    switch set {
+    case GuestRegisterSet.extended: return X64ExtendedRegisters.wordCount
+    case GuestRegisterSet.interruptController: return X64ApicState.wordCount
+    case GuestRegisterSet.vector: return X64VectorState.wordCount
+    default: return nil
+    }
+  }
   public mutating func withProgramStateLocked(
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
@@ -139,9 +153,9 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     case GuestRegisterSet.program: n = GuestRegisterSet.programWordCount
     case GuestRegisterSet.completion: n = GuestRegisterSet.completionWordCount
     case GuestRegisterSet.system: n = X64SystemRegisters.wordCount
-    case GuestRegisterSet.extended: n = X64ExtendedRegisters.wordCount
-    case GuestRegisterSet.interruptController: n = X64ApicState.wordCount
-    case GuestRegisterSet.vector: n = X64VectorState.wordCount
+    case GuestRegisterSet.extended, GuestRegisterSet.interruptController, GuestRegisterSet.vector:
+      guard let count = context.registerSetWordCount(cpu, set: set) else { return error(10) }
+      n = count
     default: return error(10)
     }
     guard context.offersRegisterSet(cpu, set: set) else { return error(10) }

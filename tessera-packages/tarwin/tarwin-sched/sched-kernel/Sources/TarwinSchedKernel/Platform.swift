@@ -1,11 +1,15 @@
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinTime
 
 /// What the scheduler keeps in each thread. The thread's owner embeds one in
 /// the thread and never writes it; everything in it is read and written
 /// under the scheduler lock.
 public struct KernelSchedulerThread {
-  /// The processor whose run queue holds the thread.
+  /// The processor whose run queue holds the thread, or -1 before the
+  /// scheduler has admitted the thread to one. The owner embeds this record
+  /// in the thread object before admission, so processor zero cannot double
+  /// as the not-yet-resident state.
   public internal(set) var resident: Int
   /// The timer that ends the thread's sleep, while it sleeps to a deadline,
   /// the deadline it was armed for, and the processor whose timer queue holds
@@ -24,7 +28,7 @@ public struct KernelSchedulerThread {
 
   @_semantics("tarwin.context.any")
   public init() {
-    resident = 0
+    resident = -1
     sleepTimer = nil
     sleepDeadline = .max
     sleepCPU = 0
@@ -161,6 +165,17 @@ public protocol KernelSchedulerPlatform {
   /// The processor's pause in a spin loop. Called in any interrupt state.
   @_semantics("tarwin.context.any")
   static func spinHint()
+
+  /// One bounded waiting step while this processor waits for `cpu` to leave
+  /// a scheduler-owned machine state. `spins` is the number of architectural
+  /// fallback pauses already spent in this wait. A paravirtual composition
+  /// uses positive host evidence here: when the holder virtual CPU is
+  /// preempted it yields toward that CPU instead of burning the runner-up
+  /// time section 23.7 makes visible. The default is the ordinary
+  /// architectural pause; the hook remains bounded, allocation-free and
+  /// non-sleeping in every composition.
+  @_semantics("tarwin.context.any")
+  static func spinWait(on cpu: Int, spins: UInt32)
 
   /// Prepare architecture-private idle wake evidence before the scheduler
   /// decides whether this processor has work. This hook exists for mechanisms
@@ -336,6 +351,22 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>)
 
+  /// The open process-energy account of the donation-owning scheduling
+  /// subject `thread`, or nil for a kernel thread and for a composition with
+  /// no process-energy accounts. Called on the accounting CPU under the
+  /// scheduler lock from `SchedulerEnergyAccountingMachine`; the lookup must
+  /// be constant-time object evidence, never a scan.
+  @_semantics("tarwin.context.any")
+  static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount?
+
+  /// The frequency one CPU is using for process-energy attribution. The
+  /// exact accepted-write hook is authoritative at a boundary; this hook
+  /// supplies the initial or externally observed current frequency when a
+  /// run opens. A frequency absent from the certified model is unmodelled
+  /// evidence; zero is valid only while no process account is bound.
+  @_semantics("tarwin.context.any")
+  static func energyFrequencyHz(on cpu: Int) -> UInt64
+
   /// Have this processor take `KernelScheduler.interruptThreadWork` as soon
   /// as it can be interrupted: a class changed in its run queue at a point
   /// where the caller could not switch threads (section 12.2 rule 3).
@@ -408,6 +439,21 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>) {}
+
+  /// The default platform has no process-energy object graph. Compositions
+  /// that install the energy machine must override both hooks together.
+  @_semantics("tarwin.context.any")
+  public static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func energyFrequencyHz(on cpu: Int) -> UInt64 { 0 }
+
+  /// Bare metal and machines without positive paravirtual ownership evidence
+  /// keep the architectural fallback. A composition must not treat absent or
+  /// unknown host evidence as proof that the holder is running; it merely
+  /// gives no basis for a directed yield.
+  @_semantics("tarwin.context.any")
+  public static func spinWait(on cpu: Int, spins: UInt32) { spinHint() }
 
   /// The reschedule interrupt, sent to this processor itself.
   @_semantics("tarwin.context.any")

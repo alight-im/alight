@@ -32,6 +32,19 @@ struct RegisterFixture: RegisterCallContext {
   /// fixture stages a write in; nil models a backing without the sets.
   var context: UnsafeMutablePointer<UInt64>?
   var apic: X64LocalApicRegisters?
+  /// rv64 interrupt-file backing for register set 5; mutually exclusive
+  /// with the x64 local APIC fixture in any one test.
+  var interruptFile: GuestInterruptFile?
+  /// aarch64 vGIC backing for register set 5, per vCPU zero. Mutually
+  /// exclusive with the other interrupt-controller fixtures.
+  var gic: VGicv3?
+  /// rv64 context storage: 16 words of extended state then 34 of vector
+  /// state; nil models a backing without the rv64 sets.
+  var rvContext: UnsafeMutablePointer<UInt64>?
+  /// Machine facts the rv64 validation is run against.
+  var rvPhysicalBits: UInt8 = 40
+  var rvSTimecmp = true
+  var rvPmm = false
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -55,9 +68,31 @@ struct RegisterFixture: RegisterCallContext {
     case GuestRegisterSet.integer: return true
     case GuestRegisterSet.program, GuestRegisterSet.completion: return program != nil
     case GuestRegisterSet.system: return system != nil
-    case GuestRegisterSet.extended, GuestRegisterSet.vector: return context != nil
-    case GuestRegisterSet.interruptController: return context != nil && apic != nil
+    case GuestRegisterSet.extended, GuestRegisterSet.vector:
+      return context != nil || rvContext != nil
+    case GuestRegisterSet.interruptController:
+      return interruptFile != nil || gic != nil || (context != nil && apic != nil)
     default: return false
+    }
+  }
+  func registerSetWordCount(_ object: UnsafePointer<ObjectHeader>, set: UInt64) -> Int? {
+    precondition(object == cpu)
+    if set == GuestRegisterSet.interruptController, interruptFile != nil {
+      return RVInterruptFileState.wordCount
+    }
+    if set == GuestRegisterSet.interruptController, gic != nil {
+      return ArmGicv3CpuState.wordCount
+    }
+    switch set {
+    case GuestRegisterSet.extended:
+      if rvContext != nil { return RVExtendedRegisters.wordCount }
+      return context == nil ? nil : X64ExtendedRegisters.wordCount
+    case GuestRegisterSet.interruptController:
+      return context == nil || apic == nil ? nil : X64ApicState.wordCount
+    case GuestRegisterSet.vector:
+      if rvContext != nil { return RVVectorState.wordCount }
+      return context == nil ? nil : X64VectorState.wordCount
+    default: return nil
     }
   }
   mutating func withStateLocked(
@@ -106,10 +141,67 @@ struct RegisterFixture: RegisterCallContext {
     _ object: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Int
   ) -> HvError {
     precondition(object == cpu)
-    guard let context else { return .featureUnavailable }
     event(.lock)
     defer { event(.unlock) }
     guard !state.running, !completion.owed else { return .busy }
+    if gic != nil, set == GuestRegisterSet.interruptController {
+      guard pin == ArmGicv3CpuState.wordCount else { return .invalid }
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: ArmGicv3CpuState.wordCount) {
+          storage in
+          for index in storage.indices { storage[index] = memory[index] }
+          guard let image = ArmGicv3CpuState(UnsafeBufferPointer(storage)),
+            gic?.restoreCpuInterruptState(0, state: image) == true
+          else { return .invalid }
+          return .ok
+        }
+      }
+      guard let image = gic?.captureCpuInterruptState(0) else { return .featureUnavailable }
+      event(.write)
+      for index in 0..<pin { memory[index] = image.words[index] }
+      return .ok
+    }
+    if interruptFile != nil, set == GuestRegisterSet.interruptController {
+      guard pin == RVInterruptFileState.wordCount else { return .invalid }
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: RVInterruptFileState.wordCount) {
+          storage in
+          for index in storage.indices { storage[index] = memory[index] }
+          guard let image = RVInterruptFileState(UnsafeBufferPointer(storage)),
+            interruptFile?.restore(image) == true
+          else { return .invalid }
+          return .ok
+        }
+      }
+      guard let image = interruptFile?.capture() else { return .featureUnavailable }
+      event(.write)
+      for index in 0..<pin { memory[index] = image.words[index] }
+      return .ok
+    }
+    if let rvContext, set == GuestRegisterSet.extended || set == GuestRegisterSet.vector {
+      let base = set == GuestRegisterSet.extended ? 0 : RVExtendedRegisters.wordCount
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: pin) { staging in
+          for index in 0..<pin { staging[index] = memory[index] }
+          let words = UnsafeBufferPointer(staging)
+          let accepted =
+            set == GuestRegisterSet.extended
+            ? RVExtendedRegisters.valid(
+              words, physicalBits: rvPhysicalBits, stimecmp: rvSTimecmp, pmm: rvPmm)
+            : RVVectorState.valid(words)
+          guard accepted else { return .invalid }
+          for index in 0..<pin { rvContext[base + index] = staging[index] }
+          return .ok
+        }
+      }
+      event(.write)
+      for index in 0..<pin { memory[index] = rvContext[base + index] }
+      return .ok
+    }
+    guard let context else { return .featureUnavailable }
     let staging = UnsafeMutableBufferPointer(start: context + 536, count: pin)
     if write {
       event(.read)

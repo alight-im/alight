@@ -2,6 +2,18 @@ import Testing
 
 @testable import TarwinHV
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func radixClockNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
 @Test func radixTablesCountMissingLevelsAndPreserveWholeExtents() {
   for format: GuestRadixFormat in [.sv48x4, .npt, .ept] {
     let rootFrames = format == .sv48x4 ? 4 : 1
@@ -79,6 +91,147 @@ import Testing
       for rights: UInt64 in [0, 2, 4, 6, 8] {
         let refused = !t.install(ipa: 1 << 20, bytes: 4096, pinnedPA: 0x20000, permissions: rights)
         #expect(refused)
+      }
+    }
+  }
+}
+
+@Test func radixTablesChangeOnePinnedPageWithoutDisturbingNeighbors() {
+  for format: GuestRadixFormat in [.sv48x4, .npt, .ept] {
+    let rootFrames = format == .sv48x4 ? 4 : 1
+    var pages = Array(repeating: UInt64(0), count: (rootFrames + 4) * 512)
+    pages.withUnsafeMutableBufferPointer { storage in
+      guard var table = GuestRadixTables(
+        format: format, arena: storage, physicalBase: 0x4000_0000)
+      else {
+        Issue.record("init")
+        return
+      }
+      let extentStart: UInt64 = 1 << 22
+      let pinnedBase: UInt64 = 0x20000
+      let installed = table.install(
+        ipa: extentStart, bytes: 8192, pinnedPA: pinnedBase, permissions: 3)
+      #expect(installed)
+      let secondPage = extentStart + 4096
+      guard let firstBefore = table.leaf(extentStart), let secondBefore = table.leaf(secondPage)
+      else {
+        Issue.record("installed leaves missing")
+        return
+      }
+      var invalidations: [(ipa: UInt64, bytes: UInt64)] = []
+      let trapped = table.changePinnedPagePermissions(
+        extentStart: extentStart, ipa: secondPage, pinnedExtentBase: pinnedBase, permissions: 1,
+        invalidate: { ipa, bytes in
+          invalidations.append((ipa, bytes))
+          return true
+        })
+      #expect(trapped)
+      #expect(invalidations.count == 2)
+      #expect(invalidations.allSatisfy { $0.ipa == secondPage && $0.bytes == 4096 })
+      guard let secondTrapped = table.leaf(secondPage) else {
+        Issue.record("changed leaf missing")
+        return
+      }
+      #expect(table.leaf(extentStart) == firstBefore)
+      #expect(secondTrapped != secondBefore)
+
+      let wrongBackingAccepted = table.changePinnedPagePermissions(
+        extentStart: extentStart, ipa: secondPage, pinnedExtentBase: pinnedBase + 4096,
+        permissions: 3,
+        invalidate: { _, _ in true })
+      #expect(!wrongBackingAccepted)
+      #expect(table.leaf(secondPage) == secondTrapped)
+      #expect(invalidations.count == 2)
+
+      let untrapped = table.changePinnedPagePermissions(
+        extentStart: extentStart, ipa: secondPage, pinnedExtentBase: pinnedBase, permissions: 3,
+        invalidate: { ipa, bytes in
+          invalidations.append((ipa, bytes))
+          return true
+        })
+      #expect(untrapped)
+      #expect(table.leaf(secondPage) == secondBefore)
+      #expect(invalidations.count == 4)
+    }
+  }
+}
+
+@Test func radixPinnedPagePermissionCostDoesNotGrowWithHistory() {
+  var pages = Array(repeating: UInt64(0), count: 6 * 512)
+  pages.withUnsafeMutableBufferPointer { storage in
+    guard var table = GuestRadixTables(format: .ept, arena: storage, physicalBase: 0x4000_0000)
+    else {
+      Issue.record("init")
+      return
+    }
+    let extentStart: UInt64 = 1 << 22
+    let installed = table.install(ipa: extentStart, bytes: 4096, pinnedPA: 0x20000, permissions: 3)
+    #expect(installed)
+    let batch = 400
+    var times: [UInt64] = []
+    var failures = 0
+    for round in 0..<10 {
+      let start = radixClockNanoseconds()
+      for iteration in 0..<batch {
+        let changed = table.changePinnedPagePermissions(
+          extentStart: extentStart, ipa: extentStart, pinnedExtentBase: 0x20000,
+          permissions: (iteration & 1) == 0 ? 1 : 3,
+          invalidate: { _, _ in true })
+        if !changed { failures += 1 }
+      }
+      times.append(radixClockNanoseconds() - start)
+    }
+    print("radix pinned-page permission batch times (ns per \(batch)): \(times)")
+    #expect(failures == 0)
+    let early = times[..<5].sorted()[2]
+    let late = times[5...].sorted()[2]
+    #expect(late <= max(early * 2, 1_000_000))
+  }
+}
+
+@Test func radixDeviceLeavesUseArchitecturalMMIOAttributesAndStayNonExecutable() {
+  for format: GuestRadixFormat in [.sv48x4, .npt, .ept] {
+    let rootFrames = format == .sv48x4 ? 4 : 1
+    var pages = Array(repeating: UInt64(0), count: (rootFrames + 4) * 512)
+    pages.withUnsafeMutableBufferPointer { storage in
+      guard var table = GuestRadixTables(
+        format: format, arena: storage, physicalBase: 0x4000_0000, svpbmt: true)
+      else {
+        Issue.record("init")
+        return
+      }
+      let ipa: UInt64 = 1 << 22
+      let executeOnlyRefused = !table.installDevice(
+        ipa: ipa, bytes: 4096, devicePA: 0x20000, permissions: 5)
+      let executableWritableRefused = !table.installDevice(
+        ipa: ipa, bytes: 4096, devicePA: 0x20000, permissions: 7)
+      let deviceInstalled = table.installDevice(
+        ipa: ipa, bytes: 4096, devicePA: 0x20000, permissions: 3)
+      #expect(executeOnlyRefused)
+      #expect(executableWritableRefused)
+      #expect(deviceInstalled)
+      guard let leaf = table.leaf(ipa) else {
+        Issue.record("device leaf missing")
+        return
+      }
+      switch format {
+      case .sv48x4: #expect(leaf >> 61 & 3 == 2)
+      case .npt: #expect(leaf & 0x18 == 0x18)
+      case .ept: #expect(leaf >> 3 & 7 == 0)
+      }
+      let view = table.makeNestedStageTwoView()
+      if case .translated(let host, let permissions) = view.translate(
+        intermediateAddress: ipa + 0x40, operation: .write)
+      {
+        #expect(host == 0x20040)
+        #expect(permissions.contains(.read))
+        #expect(permissions.contains(.write))
+        #expect(!permissions.contains(.execute))
+      } else {
+        Issue.record("device write did not translate")
+      }
+      if case .permission = view.translate(intermediateAddress: ipa, operation: .execute) {} else {
+        Issue.record("device execute was not refused")
       }
     }
   }

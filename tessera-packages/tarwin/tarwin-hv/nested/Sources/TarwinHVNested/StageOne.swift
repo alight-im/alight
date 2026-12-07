@@ -175,3 +175,78 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     }
   }
 }
+
+/// The two translation-table banks of an AArch64 stage-one regime. TTBR0
+/// translates the low canonical half and TTBR1 the high canonical half; an
+/// address in the hole between them faults before either table is read. The
+/// two banks have independent widths, feature evidence and roots exactly as
+/// the architecture's TCR/TTBR pair does.
+public struct ArmStageOneBank: Equatable, Sendable {
+  public let lowConfiguration: ArmStageOneConfiguration
+  public let lowRootIntermediateAddress: UInt64
+  public let highConfiguration: ArmStageOneConfiguration
+  public let highRootIntermediateAddress: UInt64
+
+  public init?(
+    lowConfiguration: ArmStageOneConfiguration,
+    lowRootIntermediateAddress: UInt64,
+    highConfiguration: ArmStageOneConfiguration,
+    highRootIntermediateAddress: UInt64
+  ) {
+    guard lowConfiguration.valid, highConfiguration.valid,
+      NestedStageOneDescription.hasValidRoot(
+        mode: 1, packedConfiguration: NestedStageOneDescription.arm(
+          configuration: lowConfiguration,
+          rootIntermediateAddress: lowRootIntermediateAddress).packedConfiguration,
+        rootIntermediateAddress: lowRootIntermediateAddress),
+      NestedStageOneDescription.hasValidRoot(
+        mode: 1, packedConfiguration: NestedStageOneDescription.arm(
+          configuration: highConfiguration,
+          rootIntermediateAddress: highRootIntermediateAddress).packedConfiguration,
+        rootIntermediateAddress: highRootIntermediateAddress)
+    else { return nil }
+    self.lowConfiguration = lowConfiguration
+    self.lowRootIntermediateAddress = lowRootIntermediateAddress
+    self.highConfiguration = highConfiguration
+    self.highRootIntermediateAddress = highRootIntermediateAddress
+  }
+
+  public init?(low: NestedStageOneDescription, high: NestedStageOneDescription) {
+    guard case .arm(let lowConfiguration, let lowRoot) = low,
+      case .arm(let highConfiguration, let highRoot) = high
+    else { return nil }
+    self.init(
+      lowConfiguration: lowConfiguration, lowRootIntermediateAddress: lowRoot,
+      highConfiguration: highConfiguration, highRootIntermediateAddress: highRoot)
+  }
+
+  /// Translate through the canonical half that owns `virtualAddress`. The
+  /// canonical test is part of bank selection, so an address in neither
+  /// half is a stage-one non-canonical fault rather than a missing low or
+  /// high table entry. When a half owns the address its walker performs the
+  /// complete radix-table walk, including hierarchical permissions and
+  /// access-state updates.
+  public func translate<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
+    virtualAddress: UInt64,
+    operation: NestedMemoryOperation,
+    privilege: NestedPrivilege,
+    stage2: S,
+    memory: M
+  ) -> NestedTranslation {
+    let lowWalker = ArmStageOneWalker(configuration: lowConfiguration)
+    if lowWalker.canonical(virtualAddress, region: .low) {
+      return lowWalker.translate(
+        virtualAddress: virtualAddress, rootIntermediateAddress: lowRootIntermediateAddress,
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory,
+        region: .low)
+    }
+    let highWalker = ArmStageOneWalker(configuration: highConfiguration)
+    if highWalker.canonical(virtualAddress, region: .high) {
+      return highWalker.translate(
+        virtualAddress: virtualAddress, rootIntermediateAddress: highRootIntermediateAddress,
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory,
+        region: .high)
+    }
+    return .fault(.nonCanonical(virtualAddress))
+  }
+}

@@ -47,6 +47,22 @@ public struct DirtyPages {
     return extent.trapWrites(false, detach: detach, invalidate: invalidate, install: install)
   }
 
+  /// Consume one classified write fault through a sparse multi-page address
+  /// space. The bitmap is marked before the architecture transition, preserving
+  /// conservative dirty evidence if hardware later refuses. `change` is the
+  /// exact page translation transition documented by
+  /// `GuestAddressSpace.retryWriteForPage`.
+  public func retryWrite(
+    ipa: UInt64, space: inout GuestAddressSpace,
+    load: (UInt64) -> UInt64, store: (UInt64, UInt64) -> Void,
+    change: (UInt64, UInt64, UInt64, UInt64) -> Bool
+  ) -> GuestAddressSpaceWriteRetryOutcome {
+    space.retryWriteForPage(
+      at: ipa,
+      mark: { page in self.mark(page, 1, load, store) },
+      change: change)
+  }
+
   public func collectWord(
     _ index: UInt64, _ load: (UInt64) -> UInt64,
     _ rearmAndWait: (UInt64, UInt64) -> Bool, _ store: (UInt64, UInt64) -> Void,

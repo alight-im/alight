@@ -124,11 +124,11 @@ public struct KernelEnergyPlacementClasses: @unchecked Sendable {
 
     self.cpuCount = cpuCount
     self.classCount = classCount
-    unsafe self.classOfCPU = unsafe UnsafeBufferPointer(classOfCPU)
-    unsafe self.members = unsafe UnsafeBufferPointer(members)
-    unsafe self.memberOffsets = unsafe UnsafeBufferPointer(memberOffsets)
-    unsafe self.memberCounts = unsafe UnsafeBufferPointer(memberCounts)
-    unsafe self.representativeOfClass = unsafe UnsafeBufferPointer(representativeOfClass)
+    unsafe self.classOfCPU = UnsafeBufferPointer(classOfCPU)
+    unsafe self.members = UnsafeBufferPointer(members)
+    unsafe self.memberOffsets = UnsafeBufferPointer(memberOffsets)
+    unsafe self.memberCounts = UnsafeBufferPointer(memberCounts)
+    unsafe self.representativeOfClass = UnsafeBufferPointer(representativeOfClass)
   }
 
   /// The nonzero exact energy-placement class of one kernel CPU, or nil for
@@ -293,12 +293,12 @@ public struct KernelEnergyBootComposition: @unchecked Sendable {
       else { return nil }
       unsafe schedulerCPUStorage[cpu] = classified
     }
-    guard placementClasses.matchesSchedulerCPUs(
-      unsafe UnsafeBufferPointer(schedulerCPUStorage))
+    guard unsafe placementClasses.matchesSchedulerCPUs(
+      UnsafeBufferPointer(schedulerCPUStorage))
     else { return nil }
 
     self.tables = tables
     self.placementClasses = placementClasses
-    unsafe self.schedulerCPUBuffer = unsafe UnsafeBufferPointer(schedulerCPUStorage)
+    unsafe self.schedulerCPUBuffer = UnsafeBufferPointer(schedulerCPUStorage)
   }
 }

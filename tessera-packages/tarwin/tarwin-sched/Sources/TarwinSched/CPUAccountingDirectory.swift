@@ -184,4 +184,55 @@ public struct FixedCPUAccountingBinding: SchedulerCPUAccountingBinding, ~Copyabl
     unsafe slots[index].open = false
     return true
   }
+
+  /// Paravirtual form of `begin`, shared with the fixed scheduler binding so
+  /// lookup, duplicate-open validation and clock ownership cannot diverge.
+  /// `monotonic` is the serialized scheduler boundary instant used by the
+  /// steal-time charge cursor, not a raw architectural counter. Nil means the
+  /// thread is not bound or already has an open run; the time package's own
+  /// outcome distinguishes charge-cursor refusal from process-clock refusal.
+  // Invariant: as `begin`; the charge machine is serialized by the same
+  // scheduler lock as this directory, and its post-boundary cursor is the
+  // only counter sample given to the pinned process clock.
+  @_semantics("tarwin.context.any")
+  mutating func beginParavirtual(
+    thread: UInt64, cpu: Int, at monotonic: UInt64,
+    chargeMachine: inout ParavirtualCPUChargeMachine, barrier: () -> Void
+  ) -> ParavirtualCPUThreadBegin? {
+    guard let index = slotIndex(for: thread), unsafe !slots[index].open,
+      let threadClock = unsafe slots[index].threadClock,
+      let processClock = unsafe slots[index].processClock
+    else { return nil }
+    let outcome = unsafe chargeMachine.beginThreadAccounting(
+      process: &processClock.pointee, thread: &threadClock.pointee,
+      cpu: cpu, at: monotonic, barrier: barrier)
+    if case .begun(_, let run) = outcome {
+      unsafe slots[index].open = true
+      _ = run
+    }
+    return outcome
+  }
+
+  /// Paravirtual form of `end`. A charge refusal or process-clock refusal
+  /// leaves `open` set because no process run was closed; that is deliberate
+  /// terminal accounting evidence, not a token leak that a later unrelated
+  /// boundary may silently reuse. Only `.ended` closes the directory's open
+  /// half after `ProcessCPUTime.end` has accepted the exact run token.
+  // Invariant: as `end`; `run.cpu` selects the charge lane whose serialized
+  // thread-occupancy interval this boundary closes.
+  @_semantics("tarwin.context.any")
+  mutating func endParavirtual(
+    _ run: CPUTimeRun, at monotonic: UInt64,
+    chargeMachine: inout ParavirtualCPUChargeMachine, barrier: () -> Void
+  ) -> ParavirtualCPUThreadEnd? {
+    guard let index = slotIndex(for: run.thread), unsafe slots[index].open,
+      let threadClock = unsafe slots[index].threadClock,
+      let processClock = unsafe slots[index].processClock
+    else { return nil }
+    let outcome = unsafe chargeMachine.endThreadAccounting(
+      process: &processClock.pointee, thread: &threadClock.pointee,
+      run: run, at: monotonic, barrier: barrier)
+    if case .ended = outcome { unsafe slots[index].open = false }
+    return outcome
+  }
 }

@@ -13,8 +13,8 @@
 ///
 /// Vector memory moves (the SSE legacy encodings and their VEX forms of
 /// MOVUPS/UPD/SS/SD, MOVDQA/DQU, MOVD/MOVQ and the low/high half moves) are
-/// single memory effects of width 4, 8, 16 or 32 bytes whose target is an
-/// XMM/YMM register, reported as `register` values of
+/// single memory effects of width 4, 8, 16, 32 or 64 bytes whose target is
+/// an XMM/YMM/ZMM register, reported as `register` values of
 /// `x64MMIOVectorRegisterBase + index`. A vector access never carries its
 /// data in the exit record's scalar data word: the exact bytes flow through
 /// the vCPU's vector-state register set (the standard-format XSAVE image,
@@ -22,11 +22,17 @@
 /// the bytes there; for a load it merges the device data there itself with
 /// `completeVectorLoad`'s exact lane semantics and the kernel only steps past
 /// the instruction, the same division of labour as a string port transfer.
-/// EVEX encodings, MMX forms and the duplicating/shuffling loads are refused:
-/// they are no plain move of one memory effect into one register lane image.
+/// `X64VectorState.vectorLaneByteRange` names where each lane lives in that
+/// standard-format image.
+/// Unmasked EVEX whole-image encodings are accepted in the same contract.
+/// Masked EVEX forms are still refused: their inactive elements make the
+/// architectural memory effects sparse, and one contiguous exit record cannot
+/// represent that without reading or writing device bytes hardware never
+/// touched. MMX forms and the duplicating/shuffling loads are likewise no
+/// plain move of one contiguous memory effect into one register lane image.
 public let x64MMIONoTargetRegister = UInt64.max
 
-/// `register` values at or above this base name XMM/YMM vector registers
+/// `register` values at or above this base name XMM/YMM/ZMM vector registers
 /// rather than GPRs: GPRs end at 15, so the two namespaces cannot collide.
 public let x64MMIOVectorRegisterBase = UInt64(16)
 
@@ -49,11 +55,12 @@ public struct X64MMIOAccess {
   private let immediate: UInt64?
   private let originalRegister: UInt64
   /// Vector writeback shape: 0 none (scalar), 1 whole lanes zero-padded to
-  /// the XMM width (or the full vector length for a VEX encoding), 2 only the
+  /// the XMM width (or the full maximum vector length for a VEX/EVEX
+  /// encoding), 2 only the
   /// low lane, 3 only the high lane (the half moves). Value 4 is impossible.
   private let vectorShape: UInt8
-  /// True for a VEX encoding, whose load zeroes every lane to the vector
-  /// length rather than only the XMM lanes.
+  /// True for a VEX or EVEX encoding, whose load zeroes every lane to the
+  /// machine's maximum vector length rather than only the XMM lanes.
   private let vexEncoding: Bool
 
   /// Decode one EPT/NPT data violation. `qualification` is the VMX exit
@@ -109,12 +116,22 @@ public struct X64MMIOAccess {
     var vex = false
     var vexL = false
     var vexW = false
-    /// The VEX prefix-class field: 0 none, 1 is 0x66, 2 is 0xf3, 3 is 0xf2.
+    /// The VEX/EVEX prefix-class field: 0 none, 1 is 0x66, 2 is 0xf3,
+    /// 3 is 0xf2.
     var vexPP: UInt8 = 0
     var vexRext = false
-    /// The opcode byte of a VEX encoding, which names its instruction in the
-    /// implied 0x0f map directly rather than after a 0x0f escape byte.
+    /// The opcode byte of a VEX or EVEX encoding, which names its instruction
+    /// in the implied 0x0f map directly rather than after a 0x0f escape byte.
     var vexExtended: UInt8? = nil
+    var evex = false
+    /// EVEX.L'L: 0 is 128 bits, 1 is 256 and 2 is 512. Value 3 is reserved
+    /// for every whole-image move represented here.
+    var evexLL: UInt8 = 0
+    /// True when the inverted EVEX.R or EVEX.R' prefix bit names an active
+    /// high register-number bit. EVEX.R supplies bit three of the vector
+    /// index and EVEX.R' bit four.
+    var evexRext = false
+    var evexRPrimeExt = false
     var opcode: UInt8 = 0
     var haveOpcode = false
 
@@ -146,7 +163,7 @@ public struct X64MMIOAccess {
         rexPresent = true
         rexW = byte & 8 != 0
         rexR = byte & 4 != 0
-      case 0xc5 where longMode && !vex:
+      case 0xc5 where longMode && !vex && !evex:
         // Two-byte VEX: implied 0x0f map, then the opcode byte itself.
         guard let payload = nextByte() else { return nil }
         // Every vector move represented here has no source operand: the
@@ -163,7 +180,7 @@ public struct X64MMIOAccess {
         vexExtended = next
         opcode = 0x0f
         haveOpcode = true
-      case 0xc4 where longMode && !vex:
+      case 0xc4 where longMode && !vex && !evex:
         // Three-byte VEX. Only the 0x0f map holds plain vector moves.
         guard let first = nextByte(), let second = nextByte() else { return nil }
         guard first & 0x1f == 1, second >> 3 & 0xf == 0xf else { return nil }
@@ -177,10 +194,30 @@ public struct X64MMIOAccess {
         vexExtended = next
         opcode = 0x0f
         haveOpcode = true
-      case 0x62 where longMode:
-        // EVEX. Its masking, fault suppression and 512-bit forms are no
-        // plain move of one memory effect into one lane image; refuse.
-        return nil
+      case 0x62 where longMode && !vex && !evex:
+        // EVEX in the 0x0f map. Plain whole-image moves reserve the vvvv
+        // field, have no broadcast bit and use no opmask. Masked forms are
+        // deliberately not collapsed into one contiguous memory exit: their
+        // inactive elements are not accessed by hardware, while service as
+        // one range would read or write exactly those device bytes.
+        guard let p0 = nextByte(), let p1 = nextByte(), let p2 = nextByte() else { return nil }
+        guard p0 & 0x0c == 0, p0 & 3 == 1,
+          p1 & 4 != 0, p1 >> 3 & 0xf == 0xf,
+          p2 & 0x97 == 0
+        else { return nil }
+        evex = true
+        vex = false
+        rexPresent = false
+        vexW = p1 & 0x80 != 0
+        evexLL = (p2 >> 5) & 3
+        guard evexLL != 3 else { return nil }
+        vexPP = p1 & 3
+        evexRext = p0 & 0x80 == 0
+        evexRPrimeExt = p0 & 0x10 == 0
+        guard let next = nextByte() else { return nil }
+        vexExtended = next
+        opcode = 0x0f
+        haveOpcode = true
       default:
         opcode = byte
         haveOpcode = true
@@ -213,9 +250,10 @@ public struct X64MMIOAccess {
 
     // The prefix class of a vector opcode: for a VEX encoding its pp field,
     // for a legacy encoding the last group-1 byte, zero when there is none.
-    let class66 = vex ? vexPP == 1 : mandatory == 0x66
-    let classF3 = vex ? vexPP == 2 : mandatory == 0xf3
-    let classF2 = vex ? vexPP == 3 : mandatory == 0xf2
+    let prefixed = vex || evex
+    let class66 = prefixed ? vexPP == 1 : mandatory == 0x66
+    let classF3 = prefixed ? vexPP == 2 : mandatory == 0xf3
+    let classF2 = prefixed ? vexPP == 3 : mandatory == 0xf2
     let classNone = !class66 && !classF3 && !classF2
 
     /// Classify one vector move into width, direction and lane shape. Half
@@ -316,7 +354,7 @@ public struct X64MMIOAccess {
       }
       switch extended {
       case 0xb6, 0xbe, 0xb7, 0xbf:
-        guard readFault, !vex else { return nil }
+        guard readFault, !vex, !evex else { return nil }
         accessWidth = extended == 0xb6 || extended == 0xbe ? 1 : 2
         outputWidth = operandWidth
         signExtend = extended == 0xbe || extended == 0xbf
@@ -325,29 +363,41 @@ public struct X64MMIOAccess {
         // forms, which zero the rest of the lanes they write exactly like a
         // short whole-image move. Scalar widths are fixed; VEX.L selects the
         // image width of the 16/32-byte forms and is reserved for a scalar.
-        guard readFault != writeFault else { return nil }
+        guard extended == 0x10 ? readFault : writeFault else { return nil }
         if class66 || classNone {
-          guard !vexL || vex else { return nil }
-          vectorMove(vex && vexL ? 32 : 16, shape: 1)
+          if evex {
+            vectorMove(UInt64(16) << UInt64(evexLL), shape: 1)
+          } else {
+            guard !vexL || vex else { return nil }
+            vectorMove(vex && vexL ? 32 : 16, shape: 1)
+          }
         } else {
-          guard !vexL else { return nil }
+          // EVEX scalar MOVSS/MOVSD has a merge-source operand form rather
+          // than the legacy/VEX zeroed-image memory form; refuse it here.
+          guard !evex, !vexL else { return nil }
           vectorMove(classF3 ? 4 : 8, shape: 1)
         }
       case 0x6f, 0x7f:
         // MOVDQA/MOVDQU. The unprefixed opcode is the MMX form, outside the
         // vector-register state this representation covers.
-        guard readFault != writeFault, class66 || classF3, !classF2 else { return nil }
-        vectorMove(vex && vexL ? 32 : 16, shape: 1)
+        guard extended == 0x6f ? readFault : writeFault,
+          class66 || classF3 || (evex && classF2)
+        else { return nil }
+        if evex {
+          vectorMove(UInt64(16) << UInt64(evexLL), shape: 1)
+        } else {
+          vectorMove(vex && vexL ? 32 : 16, shape: 1)
+        }
       case 0x6e:
         // MOVD/MOVQ xmm, m32/m64: a load only with the 0x66 class.
-        guard readFault, class66 else { return nil }
+        guard readFault, class66, !evex else { return nil }
         vectorMove((vex ? vexW : rexW) ? 8 : 4, shape: 1)
       case 0x7e:
         // With the 0x66 class this is the MOVD/MOVQ store m32/m64, xmm; with
         // 0xf3 it is the MOVQ xmm, m64 load. The two directions share one
         // opcode byte, so the qualification decides which is coherent.
         if class66 {
-          guard writeFault else { return nil }
+          guard writeFault, !evex else { return nil }
           vectorMove((vex ? vexW : rexW) ? 8 : 4, shape: 1)
         } else {
           guard readFault, classF3 else { return nil }
@@ -355,7 +405,7 @@ public struct X64MMIOAccess {
         }
       case 0xd6:
         // MOVQ m64, xmm, the dedicated quadword store.
-        guard writeFault, class66 else { return nil }
+        guard writeFault, class66, !evex else { return nil }
         vectorMove(8, shape: 1)
       case 0x12, 0x16:
         // MOVLPS/MOVLPD and MOVHPS/MOVHPD loads: eight bytes into the low or
@@ -363,12 +413,12 @@ public struct X64MMIOAccess {
         // merge a source register and are already refused by the vvvv check;
         // the F2/F3 class bytes are the duplicating loads, which are no lane
         // image of the memory bytes and stay refused here too.
-        guard readFault, !vex, classNone || class66 else { return nil }
+        guard readFault, !vex, !evex, classNone || class66 else { return nil }
         vectorMove(8, shape: extended == 0x12 ? 2 : 3)
       case 0x13, 0x17:
         // The half stores are a plain eight-byte memory effect; VEX encodes
         // them without a merge, so they are accepted in either encoding.
-        guard writeFault, classNone || class66, !vexL else { return nil }
+        guard writeFault, classNone || class66, !vexL, !evex else { return nil }
         vectorMove(8, shape: extended == 0x13 ? 2 : 3)
       default:
         return nil
@@ -387,10 +437,12 @@ public struct X64MMIOAccess {
       } else if usesRegister {
         if vector {
           // The vector register number extends with REX.R in a legacy
-          // encoding and with the inverted VEX.R in a VEX one. EVEX's
-          // xmm16...31 are unreachable here because EVEX is refused.
-          let high = vex ? vexRext : (rexPresent && rexR)
+          // encoding, with inverted VEX.R in a VEX one, and with EVEX.R
+          // plus EVEX.R' in an EVEX one, reaching all thirty-two vector
+          // registers.
+          let high = evex ? evexRext : (vex ? vexRext : (rexPresent && rexR))
           target = x64MMIOVectorRegisterBase + digit + (high ? 8 : 0)
+            + (evex && evexRPrimeExt ? 16 : 0)
         } else {
           let decoded = operandRegister(digit, byteWidth: byteRegisterOperand)
           target = decoded.0
@@ -418,7 +470,8 @@ public struct X64MMIOAccess {
     let instructionLength = reportedLength ?? UInt64(byteOffset)
     guard byteOffset == Int(instructionLength) else { return nil }
     width = accessWidth
-    guard width == 1 || width == 2 || width == 4 || width == 8 || width == 16 || width == 32,
+    guard width == 1 || width == 2 || width == 4 || width == 8 || width == 16 || width == 32
+      || width == 64,
       guestPhysicalAddress <= UInt64.max - (width - 1),
       registered(guestPhysicalAddress, width)
     else { return nil }
@@ -433,7 +486,7 @@ public struct X64MMIOAccess {
     self.byteLane = byteLane
     self.immediate = immediate
     self.vectorShape = vectorShape
-    vexEncoding = vex
+    vexEncoding = vex || evex
     // A vector target is no GPR index; nothing scalar is ever read for it.
     originalRegister = vector ? 0 : (target.map(readGPR) ?? 0)
   }

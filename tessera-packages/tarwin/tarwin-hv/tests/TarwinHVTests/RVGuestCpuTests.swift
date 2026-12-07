@@ -11,6 +11,7 @@ private struct TestRVProcessor: RVProcessor {
   var text: [UInt64: UInt16] = [:]
   var devices: [UInt64] = []
   var resolveResult = false
+  var vmidInvalidations = 0
 
   mutating func read(_ field: UInt32) -> UInt64 { fields[field] ?? 0 }
 
@@ -33,6 +34,32 @@ private struct TestRVProcessor: RVProcessor {
   }
 
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool { resolveResult }
+
+  mutating func invalidateVMIDTranslations() {
+    vmidInvalidations += 1
+  }
+
+  mutating func captureSystem(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    for index in 0...9 { words[index] = fields[UInt32(0x1000 + index)] ?? 0 }
+    words[RVExtendedRegisters.timeDelta] = fields[RVHypervisorField.timeDelta] ?? 0
+    return true
+  }
+
+  mutating func loadSystem(from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    for index in 0...9 { fields[UInt32(0x1000 + index)] = words[index] }
+    fields[RVHypervisorField.timeDelta] = words[RVExtendedRegisters.timeDelta]
+    return true
+  }
+
+  mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    for index in words.indices { words[index] = fields[UInt32(0x2000 + index)] ?? 0 }
+    return true
+  }
+
+  mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    for index in words.indices { fields[UInt32(0x2000 + index)] = words[index] }
+    return true
+  }
 }
 
 private func csrInstruction(_ csr: UInt64, kind: UInt64, rd: UInt64, source: UInt64) -> UInt32 {
@@ -46,7 +73,7 @@ private func put32(_ instruction: UInt32, at pc: UInt64, into processor: inout T
   processor.text[pc + 2] = UInt16(truncatingIfNeeded: instruction >> 16)
 }
 
-private func fixture() -> (
+private func fixture(vmid: Bool = false) -> (
   cpu: RVGuestCpu, processor: TestRVProcessor, file: GuestInterruptFile,
   registers: UnsafeMutablePointer<UInt64>
 ) {
@@ -54,7 +81,7 @@ private func fixture() -> (
   registers.initialize(repeating: 0, count: RVGuestCpu.registerWords)
   let configuration = RVGuestConfiguration(
     index: 0, cpuCount: 2, physicalBits: 48, timeHz: 1_000_000_000,
-    timeDelta: 0, clockOrigin: 0)
+    timeDelta: 0, clockOrigin: 0, vmid: vmid)
   let cpu = RVGuestCpu(configuration: configuration, registers: registers)!
   let processor = TestRVProcessor()
   let file = GuestInterruptFile(lastID: 2047)!
@@ -325,4 +352,132 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
     Issue.record("processor entry failure must quarantine the vCPU")
   }
   #expect(cpu.failed)
+}
+
+@Test func rvVmidRunLeasesMachineContextAndPreservesItAcrossMigration() throws {
+  let machine = try #require(RVVmidMachine(cpus: 2, vmidBits: 4, leases: 1))
+  var (cpu, processor, file, registers) = fixture(vmid: true)
+  defer { registers.deallocate() }
+  processor.result = .hostInterrupt
+  processor.trapEntries = 3
+
+  let first = cpu.run(
+    &processor, interruptFile: &file, slice: 100,
+    vmidLease: machine.leases[0], allocator: machine.allocator.pointee, cpu: 0, pause: {}
+  ) { _ in }
+  guard case .preempted = first else {
+    Issue.record("the first VMID run did not enter and reach a host interrupt")
+    return
+  }
+  let vmid = processor.fields[RVHypervisorField.vmid] ?? 0
+  #expect(vmid != 0)
+  #expect(processor.vmidInvalidations == 0)
+
+  _ = cpu.run(
+    &processor, interruptFile: &file, slice: 100,
+    vmidLease: machine.leases[0], allocator: machine.allocator.pointee, cpu: 1, pause: {}
+  ) { _ in }
+  #expect(processor.fields[RVHypervisorField.vmid] == vmid)
+  #expect(machine.leases[0].assigned()?.vmid == UInt16(truncatingIfNeeded: vmid))
+  #expect(processor.entries == 2)
+  #expect(processor.vmidInvalidations == 0)
+}
+
+@Test func rvVmidMachineRefusesEntryWithoutAllocatorAndFlushesGenerationWrap() throws {
+  var (unprepared, unpreparedProcessor, unpreparedFile, unpreparedRegisters) = fixture(vmid: true)
+  defer { unpreparedRegisters.deallocate() }
+  let refused = unprepared.run(
+    &unpreparedProcessor, interruptFile: &unpreparedFile, slice: 100
+  ) { _ in }
+  guard case .failed = refused else {
+    Issue.record("a VMID machine entered without generation evidence")
+    return
+  }
+  #expect(unpreparedProcessor.entries == 0 && unprepared.failed)
+
+  let machine = try #require(RVVmidMachine(cpus: 1, vmidBits: 4, leases: 16))
+  _ = machine.assign(0, on: 0)
+  for lease in 1..<15 { _ = machine.assign(lease, on: 0) }
+  _ = machine.assign(0, on: 0)
+
+  var (cpu, processor, file, registers) = fixture(vmid: true)
+  defer { registers.deallocate() }
+  processor.result = .hostInterrupt
+  let outcome = cpu.run(
+    &processor, interruptFile: &file, slice: 100,
+    vmidLease: machine.leases[15], allocator: machine.allocator.pointee, cpu: 0, pause: {}
+  ) { _ in }
+  guard case .preempted = outcome else {
+    Issue.record("the generation-wrap VMID run did not enter")
+    return
+  }
+  #expect(machine.allocator.pointee.currentGeneration() == 2)
+  #expect(processor.vmidInvalidations == 1)
+  #expect((processor.fields[RVHypervisorField.vmid] ?? 0) != 0)
+  #expect(processor.entries == 1)
+
+  _ = cpu.run(
+    &processor, interruptFile: &file, slice: 100,
+    vmidLease: machine.leases[15], allocator: machine.allocator.pointee, cpu: 0, pause: {}
+  ) { _ in }
+  #expect(processor.vmidInvalidations == 1)
+}
+
+@Test func rvStoppedExtendedAndVectorContextsRoundTripTransactionally() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  var image = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  image.withUnsafeMutableBufferPointer { RVExtendedRegisters.reset(into: $0) }
+  typealias R = RVExtendedRegisters
+  image[R.ie] = 1 << 1 | 1 << 5
+  image[R.tvec] = 0x8000
+  image[R.scratch] = 0x1234
+  image[R.cause] = 1 << 63 | 9
+  image[R.tval] = 0x6000
+  image[R.atp] = 8 << 60
+  image[R.timecmp] = 0x4000
+  image[R.counteren] = 7
+  image[R.envcfg] = 1
+  image[R.activity] = R.halted
+  image[R.clockOrigin] = 99
+  image[R.stealTime] = 0x1000 | 1
+  image[R.timeDelta] = 0x777
+
+  #expect(image.withUnsafeBufferPointer { cpu.loadExtended(&processor, from: $0) })
+  #expect((processor.fields[0x1000 + UInt32(R.scratch)] ?? 0) == 0x1234)
+  #expect((processor.fields[RVHypervisorField.timeDelta] ?? 0) == 0x777)
+
+  var captured = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  #expect(captured.withUnsafeMutableBufferPointer { cpu.captureExtended(&processor, into: $0) })
+  #expect(captured[R.ie] == image[R.ie] && captured[R.atp] == image[R.atp])
+  #expect(captured[R.timecmp] == image[R.timecmp] && captured[R.timeDelta] == image[R.timeDelta])
+  #expect(captured[R.activity] == R.halted && captured[R.clockOrigin] == 99)
+  #expect(captured[R.stealTime] == (0x1000 | 1))
+  #expect(cpu.validExtended(captured.withUnsafeBufferPointer { $0 }))
+
+  var malformed = image
+  malformed[R.stealTime] = 0x1042 | 1
+  let before = captured
+  #expect(!malformed.withUnsafeBufferPointer { cpu.loadExtended(&processor, from: $0) })
+  var after = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  _ = after.withUnsafeMutableBufferPointer { cpu.captureExtended(&processor, into: $0) }
+  #expect(after == before)
+
+  var vector = [UInt64](repeating: 0, count: RVVectorState.wordCount)
+  vector[3] = 0xfeed
+  vector[RVVectorState.fcsr] = 2 << 5 | 3
+  #expect(vector.withUnsafeBufferPointer { cpu.loadVector(&processor, from: $0) })
+  var vectorOut = [UInt64](repeating: 0, count: RVVectorState.wordCount)
+  #expect(vectorOut.withUnsafeMutableBufferPointer { cpu.captureVector(&processor, into: $0) })
+  #expect(vectorOut == vector)
+
+  // Entry preserves the extended status fields instead of collapsing all of
+  // vsstatus into set one's SPP bit.
+  let extendedStatus = (UInt64(2) << 32) | (UInt64(1) << 1) | (UInt64(3) << 13)
+    | (UInt64(1) << 63)
+  processor.fields[RVHypervisorField.vsstatus] = extendedStatus
+  processor.result = .hostInterrupt
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect((processor.fields[RVHypervisorField.vsstatus] ?? 0) == (extendedStatus | UInt64(1) << 8))
+  #expect(cpu.pstate == (extendedStatus | 1 << 8) & UInt64(1 << 8))
 }

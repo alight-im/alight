@@ -75,6 +75,26 @@ private struct ReplayArmProcessor: ArmProcessor {
   mutating func invalidateVMIDTranslations() {
     vmidInvalidations += 1
   }
+
+  mutating func captureSystem(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    for index in 0...22 { words[index] = fields[UInt32(0x1000 + index)] ?? 0 }
+    return true
+  }
+
+  mutating func loadSystem(from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    for index in 0...22 { fields[UInt32(0x1000 + index)] = words[index] }
+    return true
+  }
+
+  mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    for index in words.indices { words[index] = fields[UInt32(0x2000 + index)] ?? 0 }
+    return true
+  }
+
+  mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    for index in words.indices { fields[UInt32(0x2000 + index)] = words[index] }
+    return true
+  }
 }
 
 private func oneCpuGic() -> VGicv3 {
@@ -429,4 +449,65 @@ private func armMachine(
     #expect((fixture.processor.fields[ArmEL2Field.vmid] ?? 0) != 0)
     #expect(fixture.processor.entries == 1)
   }
+}
+
+@Test func armStoppedExtendedAndVectorContextsRoundTripTransactionally() {
+  let fixture = ArmFixture(traps: [])
+  var image = [UInt64](repeating: 0, count: ArmExtendedRegisters.wordCount)
+  image.withUnsafeMutableBufferPointer { ArmExtendedRegisters.reset(into: $0) }
+  typealias R = ArmExtendedRegisters
+  // 48-bit input addresses on both sides, 4K/16K granules and the fixture's
+  // 40-bit intermediate physical size.
+  image[R.tcr] = 16 | 16 << 16 | 2 << 30 | 2 << 32
+  image[R.sctlr] = 0x30d0_0800
+  image[R.mair] = 0x44ff_0400
+  image[R.vbar] = 0x8000
+  image[R.cntpCtl] = 3
+  image[R.cntpCval] = 0x1234_5678
+  image[R.cntvCtl] = 1
+  image[R.cntvCval] = 0x4000
+  image[R.cntvoff] = 0x2000
+  image[R.par] = 7
+  image[R.spEL0] = 0x9000
+  image[R.activity] = R.halted
+  image[R.clockOrigin] = 77
+
+  let installed = image.withUnsafeBufferPointer {
+    fixture.cpu.loadExtended(&fixture.processor, from: $0)
+  }
+  #expect(installed)
+  #expect((fixture.processor.fields[0x1000 + UInt32(R.tcr)] ?? 0) == image[R.tcr])
+
+  var captured = [UInt64](repeating: 0, count: ArmExtendedRegisters.wordCount)
+  let complete = captured.withUnsafeMutableBufferPointer {
+    fixture.cpu.captureExtended(&fixture.processor, into: $0, atCounter: 0x100)
+  }
+  #expect(complete)
+  #expect(captured[R.sctlr] == image[R.sctlr] && captured[R.spEL0] == image[R.spEL0])
+  #expect(captured[R.cntvCval] == image[R.cntvCval] && captured[R.cntvoff] == image[R.cntvoff])
+  #expect(captured[R.activity] == image[R.activity] && captured[R.clockOrigin] == 77)
+  #expect(fixture.cpu.validExtended(captured.withUnsafeBufferPointer { $0 }))
+
+  var moved = image
+  moved[R.stealTime] = 1
+  let before = captured
+  let refused = moved.withUnsafeBufferPointer {
+    fixture.cpu.loadExtended(&fixture.processor, from: $0)
+  }
+  #expect(!refused)
+  var after = [UInt64](repeating: 0, count: ArmExtendedRegisters.wordCount)
+  _ = after.withUnsafeMutableBufferPointer {
+    fixture.cpu.captureExtended(&fixture.processor, into: $0, atCounter: 0x100)
+  }
+  #expect(after == before)
+
+  var vector = [UInt64](repeating: 0, count: ArmVectorState.wordCount)
+  vector[1] = 0xfeed
+  vector[ArmVectorState.fpcr] = 1 << 24
+  #expect(vector.withUnsafeBufferPointer { fixture.cpu.loadVector(&fixture.processor, from: $0) })
+  var vectorOut = [UInt64](repeating: 0, count: ArmVectorState.wordCount)
+  #expect(vectorOut.withUnsafeMutableBufferPointer {
+    fixture.cpu.captureVector(&fixture.processor, into: $0)
+  })
+  #expect(vectorOut == vector)
 }

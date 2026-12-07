@@ -46,6 +46,16 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
   }
 }
 
+/// Which half of an AArch64 stage-one virtual-address space a walk uses.
+/// The table indices are the low significant address bits in both halves;
+/// only the canonical sign extension differs. A TTBR0-style low-half walk
+/// requires the bits above the configured width to be zero, while a
+/// TTBR1-style high-half walk requires them to be one.
+public enum ArmStageOneTranslationRegion: Equatable, Sendable {
+  case low
+  case high
+}
+
 /// A VMSAv8-64 stage-one walker for the 4 KiB and 16 KiB granules. It uses
 /// architecturally numbered levels: level 0 is the highest table and level 3
 /// holds page descriptors. The walk implements table, block and page
@@ -57,10 +67,9 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
 /// position. Memory type, shareability, contiguous hints, tags and granule
 /// protection do not alter the address or permission result reported here.
 ///
-/// This low-half walker is the nested contract's canonical form: addresses
-/// above the configured virtual width are translation faults. A port that
-/// exposes a high-half TTBR1 window supplies the same walker after applying
-/// the architecture's high-half canonical rule.
+/// One walker implements either half of the architectural address space.
+/// The default low half is TTBR0's form; passing `.high` applies TTBR1's
+/// all-ones canonical rule to the same radix-table walk.
 public struct ArmStageOneWalker: Sendable {
   public let configuration: ArmStageOneConfiguration
 
@@ -159,13 +168,29 @@ public struct ArmStageOneWalker: Sendable {
     }
   }
 
+  /// Whether `virtualAddress` is canonical in `region` for this walker's
+  /// configured virtual width. TTBR0's low half has zero sign-extension bits
+  /// and TTBR1's high half has them all set; addresses between the two forms
+  /// belong to neither table.
+  public func canonical(
+    _ virtualAddress: UInt64,
+    region: ArmStageOneTranslationRegion = .low
+  ) -> Bool {
+    let high = virtualAddress >> UInt64(configuration.virtualBits)
+    switch region {
+    case .low: return high == 0
+    case .high: return high == UInt64.max >> UInt64(configuration.virtualBits)
+    }
+  }
+
   public func translate<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
     virtualAddress: UInt64,
     rootIntermediateAddress: UInt64,
     operation: NestedMemoryOperation,
     privilege: NestedPrivilege,
     stage2: S,
-    memory: M
+    memory: M,
+    region: ArmStageOneTranslationRegion = .low
   ) -> NestedTranslation {
     guard configuration.valid else { return .fault(.unsupported) }
     guard nestedAligned(rootIntermediateAddress, to: granule) else {
@@ -174,9 +199,15 @@ public struct ArmStageOneWalker: Sendable {
     guard rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0 else {
       return .fault(.stage1Reserved(rootIntermediateAddress))
     }
-    guard virtualAddress >> UInt64(configuration.virtualBits) == 0 else {
+    guard canonical(virtualAddress, region: region) else {
       return .fault(.nonCanonical(virtualAddress))
     }
+    // Canonical sign-extension bits are not table-index bits. TTBR1's ones
+    // would otherwise occupy the unused upper positions of the first-level
+    // index even though only the configured significant width selects tables.
+    // Faults below still report the architectural `virtualAddress`; this value
+    // is solely the walk's significant input bits.
+    let significantAddress = virtualAddress & ((UInt64(1) << UInt64(configuration.virtualBits)) - 1)
 
     var entries = InlineArray<4, UInt64>(repeating: 0)
     var entryHosts = InlineArray<4, UInt64>(repeating: 0)
@@ -192,7 +223,7 @@ public struct ArmStageOneWalker: Sendable {
 
     while level <= 3 {
       let shift = lowBit(level: level)
-      let index = (virtualAddress >> shift) & ((UInt64(1) << stride) - 1)
+      let index = (significantAddress >> shift) & ((UInt64(1) << stride) - 1)
       let entryIPA = table + index * 8
       switch nestedLoadTableWord(intermediateAddress: entryIPA, stage2: stage2, memory: memory) {
       case .failure(let fault): return .fault(fault)

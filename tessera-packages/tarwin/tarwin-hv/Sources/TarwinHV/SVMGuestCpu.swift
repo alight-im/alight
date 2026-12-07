@@ -44,7 +44,16 @@ public protocol SVMProcessor {
   /// register order: RBX, RCX, RDX, RSI, RDI, RBP, R8...R15. RAX, RSP, RIP
   /// and RFLAGS move through the VMCB. False for VMEXIT_INVALID, which is
   /// terminal for the vCPU.
-  mutating func enter(spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState) -> Bool
+  ///
+  /// `tscRatio` is the exact 8.32 fixed-point TSC_RATIO value the entry
+  /// machinery installs before VMRUN, or zero when this processor has no
+  /// TSC-ratio facility and no write exists. The write is part of the same
+  /// non-preemptible entry sequence as VMRUN: a separate protocol call would
+  /// let the scheduler migrate another vCPU's ratio in between. Implementations
+  /// that virtualize the instruction boundary must apply the same ordering.
+  mutating func enter(
+    spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState, tscRatio: UInt64
+  ) -> Bool
   func cpuid(_ leaf: UInt32, _ subleaf: UInt32) -> X64CpuidResult
   func timestamp() -> UInt64
   /// A little-endian load of 1, 2, 4 or 8 bytes of guest memory that does
@@ -74,9 +83,12 @@ public struct SVMGuestConfiguration: Sendable {
   /// This vCPU's address-space identifier within its generation, assigned
   /// by the machine's pool.
   public var asid: UInt32
-  /// The TSC's frequency, and the guest TSC value at which the machine's
-  /// paravirtual clock reads zero. Guest TSC is host TSC plus `tscOffset`.
+  /// The guest TSC's frequency, and the guest TSC value at which the
+  /// machine's paravirtual clock reads zero. `hostTscHz` is the host TSC's
+  /// frequency; nil means the two are identical. Guest TSC is scaled host
+  /// TSC plus `tscOffset`.
   public var tscHz: UInt64
+  public var hostTscHz: UInt64?
   public var tscOffset: UInt64
   public var clockOrigin: UInt64
   /// Nanoseconds since 1970 at the clock's zero, for the wall-clock record.
@@ -98,7 +110,7 @@ public struct SVMGuestConfiguration: Sendable {
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, asid: UInt32,
     tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
     avicBacking: UInt64 = 0, avicLogical: UInt64 = 0, avicPhysical: UInt64 = 0,
-    features: X64GuestFeatures = .all, dynamicASID: Bool = false
+    hostTscHz: UInt64? = nil, features: X64GuestFeatures = .all, dynamicASID: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -106,6 +118,7 @@ public struct SVMGuestConfiguration: Sendable {
     self.cr4Allowed = cr4Allowed
     self.asid = asid
     self.tscHz = tscHz
+    self.hostTscHz = hostTscHz
     self.tscOffset = tscOffset
     self.clockOrigin = clockOrigin
     self.wallClock = wallClock
@@ -190,6 +203,11 @@ public struct SVMGuestCpu {
   /// the interrupt shadow finds none.
   private var blockingReset = false
   private var clockOrigin: UInt64
+  /// The host-to-guest TSC ratio, nil where the frequencies are identical
+  /// and the processor's scaling facility is not needed. Its own offset is
+  /// always zero; `tscOffset` below is the architectural additive offset in
+  /// the VMCB.
+  private let tscScaling: X64TscScaling?
   /// The dynamic ASID lease travelling with this vCPU. These are software
   /// freshness facts, never guest state. Zero means no dynamic lease has been
   /// made; the owner distinguishes identical numeric/generation leases made by
@@ -210,10 +228,20 @@ public struct SVMGuestCpu {
     system: UnsafeMutablePointer<UInt64>, ioMap: UnsafeMutableRawPointer,
     msrMap: UnsafeMutableRawPointer
   ) {
+    let hostTscHz = configuration.hostTscHz ?? configuration.tscHz
     guard configuration.index >= 0, configuration.index < configuration.cpuCount,
-      configuration.tscHz != 0,
+      configuration.tscHz != 0, hostTscHz != 0,
       !configuration.dynamicASID || configuration.asid == 0
     else { return nil }
+    if hostTscHz != configuration.tscHz {
+      guard controls.tscScaling,
+        let scaling = X64TscScaling(
+          hostHz: hostTscHz, guestHz: configuration.tscHz, encoding: .svm)
+      else { return nil }
+      tscScaling = scaling
+    } else {
+      tscScaling = nil
+    }
     self.controls = controls
     self.configuration = configuration
     self.vmcb = vmcb
@@ -397,10 +425,12 @@ public struct SVMGuestCpu {
 
   /// Set 4 read: fill `words` (24) with the extended state. The vCPU is
   /// not running and the caller holds its thread; the debug registers
-  /// DR0-DR3 travel with the thread's context. False while the last exit
-  /// is still owed its completion.
+  /// DR0-DR3 travel with the thread's context. `host` is the host timestamp
+  /// counter sampled once by the caller for the capture, so the TSC word is
+  /// the guest value at that instant rather than a fabricated constant.
+  /// False while the last exit is still owed its completion.
   public mutating func captureExtended(
-    bus: X64ApicBus, into words: UnsafeMutableBufferPointer<UInt64>
+    bus: X64ApicBus, into words: UnsafeMutableBufferPointer<UInt64>, atHost host: UInt64
   ) -> Bool {
     typealias R = X64ExtendedRegisters
     precondition(words.count == R.wordCount)
@@ -418,7 +448,7 @@ public struct SVMGuestCpu {
     words[R.xcr0] = volatile.xcr0
     words[R.cr2] = qword(VMCB.cr2)
     words[R.dr7] = qword(VMCB.dr7) & 0xffff_ffff
-    words[R.tsc] = 0
+    words[R.tsc] = guestTsc(host)
     let waiting = bus.waitingForStartup[configuration.index]
     var activity: UInt64 = waiting ? R.awaitingStartup : 0
     if !waiting, halted || resumeHalted { activity |= R.halted }
@@ -456,7 +486,7 @@ public struct SVMGuestCpu {
     volatile.xcr0 = words[R.xcr0]
     put(VMCB.cr2, words[R.cr2])
     put(VMCB.dr7, words[R.dr7])
-    tscOffset = words[R.tsc] &- host
+    tscOffset = words[R.tsc] &- scaledHostTsc(host)
     put(VMCB.tscOffset, tscOffset)
     // The APIC timer counts from the next run.
     timerStarted = false
@@ -519,7 +549,24 @@ public struct SVMGuestCpu {
 
   // MARK: Time
 
-  private func guestTsc(_ host: UInt64) -> UInt64 { host &+ tscOffset }
+  /// Host TSC scaled into the guest's time base before the architectural
+  /// additive offset. With no scaling facility this is exactly the host TSC.
+  private func scaledHostTsc(_ host: UInt64) -> UInt64 {
+    guard let tscScaling else { return host }
+    return tscScaling.guestTsc(atHost: host)
+  }
+
+  private func guestTsc(_ host: UInt64) -> UInt64 { scaledHostTsc(host) &+ tscOffset }
+
+  /// The TSC_RATIO value the low-level entry path installs immediately
+  /// before VMRUN. Zero means the processor has no ratio facility. An
+  /// unscaled vCPU on ratio-capable hardware still programs identity because
+  /// the register is per-physical-CPU state and may otherwise carry the
+  /// ratio of a vCPU that ran there before it.
+  private var entryTscRatio: UInt64 {
+    if let tscScaling { return tscScaling.ratio }
+    return controls.tscScaling ? UInt64(1) << 32 : 0
+  }
 
   private mutating func advanceTimer(_ now: UInt64, _ bus: inout X64ApicBus) {
     if !timerStarted {
@@ -534,11 +581,16 @@ public struct SVMGuestCpu {
 
   /// The host TSC value at which this vCPU's APIC timer next fires, nil
   /// when it is not counting. A blocked vCPU's thread sleeps until then.
-  public func timerDeadline(bus: X64ApicBus) -> UInt64? {
+  /// `now` is the host timestamp counter at the caller; TSC-deadline
+  /// conversion through a scaling ratio is exact relative to that point.
+  public func timerDeadline(bus: X64ApicBus, atHost now: UInt64) -> UInt64? {
     let timer = bus.apics[configuration.index].timer
     guard !timer.masked else { return nil }
     if timer.mode == .tscDeadline {
-      return timer.deadlineArmed ? timer.tscDeadline &- tscOffset : nil
+      guard timer.deadlineArmed else { return nil }
+      let scaledDeadline = timer.tscDeadline &- tscOffset
+      guard let tscScaling else { return scaledDeadline }
+      return tscScaling.hostDeadline(forGuest: scaledDeadline, now: now)
     }
     guard timer.currentCount != 0 else { return nil }
     return lastTimer &+ (UInt64(timer.currentCount) * timer.divisor) << Self.busShift
@@ -688,7 +740,7 @@ public struct SVMGuestCpu {
     let cpu = configuration.index
     switch index {
     case 0x10:
-      tscOffset = value &- p.timestamp()
+      tscOffset = value &- scaledHostTsc(p.timestamp())
       put(VMCB.tscOffset, tscOffset)
       return true
     case X64LocalApicRegisters.baseMsr: return bus.access(cpu: cpu) { $0.writeBase(value) }
@@ -1241,7 +1293,7 @@ public struct SVMGuestCpu {
       advanceTimer(now, &bus)
       deliver(&bus)
       put(VMCB.rax, registers[0])
-      guard p.enter(spills: registers + 1, state: &volatile) else {
+      guard p.enter(spills: registers + 1, state: &volatile, tscRatio: entryTscRatio) else {
         failed = true
         return .failed
       }

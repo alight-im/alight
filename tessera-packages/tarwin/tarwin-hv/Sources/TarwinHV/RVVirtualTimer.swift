@@ -57,6 +57,16 @@ public struct RVVirtualTimer: Sendable {
     return commit(next, at: hostTime, signal: signal)
   }
 
+  /// Restore already validated state beneath a stopped-vCPU context
+  /// transfer. The asserted output is rederived by the next serialized
+  /// update so restoration cannot duplicate or lose an edge against the
+  /// independently restored interrupt-file state.
+  public mutating func restore(timeDelta: UInt64, compare: UInt64) {
+    self.timeDelta = timeDelta
+    self.compare = compare
+    asserted = false
+  }
+
   @discardableResult
   public mutating func writeTimeDelta(
     _ value: UInt64, at hostTime: UInt64, signal: (Bool) -> Bool

@@ -215,4 +215,91 @@ public enum X64VectorState {
     }
     return true
   }
+
+  /// Byte range of one architectural eight-byte vector lane in the
+  /// standard-format XSAVE image. `components` is XCR0; the three offsets
+  /// are CPUID leaf 0xD's offsets for the AVX upper-YMM, ZMM_Hi256 and
+  /// Hi16_ZMM components respectively. The result is nil when the lane does
+  /// not exist in the offered state or when the component evidence cannot
+  /// name a naturally aligned fixed-size component inside the image.
+  ///
+  /// The split is architectural rather than a contiguous register array:
+  /// lanes zero and one of ZMM0...15 are the legacy XMM state, lanes two
+  /// and three are the upper-YMM component, lanes four through seven are
+  /// ZMM_Hi256, and every lane of ZMM16...31 is in Hi16_ZMM. VMMs use this
+  /// to move exact vector-load bytes without reimplementing XSAVE layout.
+  public static func vectorLaneByteRange(
+    register: UInt64, lane: UInt64, components: UInt64,
+    upperYmmOffset: Int, zmmHi256Offset: Int, hi16ZmmOffset: Int
+  ) -> Range<Int>? {
+    guard register < 32, lane < 8 else { return nil }
+
+    func componentBase(_ offset: Int, _ bytes: Int) -> Int? {
+      // Dynamic standard-format components begin after the fixed 512-byte
+      // legacy region and 64-byte header. Their CPUID offsets are naturally
+      // aligned to the component size class Tarwin uses; in practice every
+      // architectural xsave component here is 64-byte aligned.
+      guard offset >= 576, offset & 63 == 0, offset <= byteCount - bytes else { return nil }
+      return offset
+    }
+
+    func range(_ base: Int, _ byte: UInt64) -> Range<Int> {
+      let start = base + Int(byte)
+      return start..<(start + 8)
+    }
+
+    // Validate every enabled dynamic component this routine can place before
+    // trusting any one of them. Offsets arrive from CPUID rather than from
+    // the image itself; overlapping component evidence would otherwise make
+    // independent lane writes corrupt each other.
+    let upperYmm: Int?
+    if components & 4 != 0 {
+      guard let base = componentBase(upperYmmOffset, 256) else { return nil }
+      upperYmm = base
+    } else {
+      upperYmm = nil
+    }
+    let zmmHi256: Int?
+    if components & 0x40 != 0 {
+      guard let base = componentBase(zmmHi256Offset, 512) else { return nil }
+      zmmHi256 = base
+    } else {
+      zmmHi256 = nil
+    }
+    let hi16Zmm: Int?
+    if components & 0x80 != 0 {
+      guard let base = componentBase(hi16ZmmOffset, 1024) else { return nil }
+      hi16Zmm = base
+    } else {
+      hi16Zmm = nil
+    }
+    func disjoint(_ first: Int, _ firstBytes: Int, _ second: Int, _ secondBytes: Int) -> Bool {
+      first + firstBytes <= second || second + secondBytes <= first
+    }
+    if let upperYmm, let zmmHi256 {
+      guard disjoint(upperYmm, 256, zmmHi256, 512) else { return nil }
+    }
+    if let upperYmm, let hi16Zmm {
+      guard disjoint(upperYmm, 256, hi16Zmm, 1024) else { return nil }
+    }
+    if let zmmHi256, let hi16Zmm {
+      guard disjoint(zmmHi256, 512, hi16Zmm, 1024) else { return nil }
+    }
+
+    if register < 16 {
+      if lane < 2 {
+        guard components & 2 != 0 else { return nil }
+        return range(160 + Int(register) * 16, lane * 8)
+      }
+      if lane < 4 {
+        guard let base = upperYmm else { return nil }
+        return range(base + Int(register) * 16, (lane - 2) * 8)
+      }
+      guard let base = zmmHi256 else { return nil }
+      return range(base + Int(register) * 32, (lane - 4) * 8)
+    }
+
+    guard let base = hi16Zmm else { return nil }
+    return range(base + Int(register - 16) * 64, lane * 8)
+  }
 }

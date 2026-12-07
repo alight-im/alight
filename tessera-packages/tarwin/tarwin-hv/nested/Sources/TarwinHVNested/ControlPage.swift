@@ -22,6 +22,9 @@
 /// - 47...50: exit cause, qualification, address and instruction register
 /// - 51: x64 user protection-key register PKRU; zero and reserved on the
 ///   other architectures
+/// - 52...53: aarch64 high-half (TTBR1) packed stage-one configuration and
+///   root intermediate physical address; zero and reserved when bit 13 of the
+///   control word is clear or the architecture is not aarch64
 ///
 /// The exit fields are output state written before control returns to either
 /// consumer. Cause zero means no exit is recorded; every architectural exit
@@ -30,9 +33,11 @@
 /// current interrupt mask, bit 9 enables port I/O instructions, bit 10 asks
 /// for a maintenance exit when the last list interrupt ends, bit 11 is the
 /// inner privilege (zero user, one supervisor), bit 12 exposes nested
-/// virtualization to the inner guest, and bits 16...23 hold the outer
-/// architecture's `NestedArchitecture` value plus one. Every other bit is
-/// reserved zero. A list register is interrupt number in bits 0...31 and
+/// virtualization to the inner guest, bit 13 admits the aarch64 high-half
+/// translation bank in slots 52...53 (reserved zero on x64 and rv64), and
+/// bits 16...23 hold the outer architecture's `NestedArchitecture` value
+/// plus one. Every other bit is reserved zero. A list register is interrupt
+/// number in bits 0...31 and
 /// state in bits 32...33 (0 empty, 1 pending, 2 active); every other bit is
 /// reserved zero and interrupt number 1,023 (the spurious value) is invalid.
 public enum NestedRegisterLayout {
@@ -55,7 +60,9 @@ public enum NestedRegisterLayout {
   public static let exitAddress: UInt64 = 49
   public static let exitInstructionRegister: UInt64 = 50
   public static let x64ProtectionKey: UInt64 = 51
-  public static let usedSlots: UInt64 = 52
+  public static let stage1HighHalfConfiguration: UInt64 = 52
+  public static let stage1HighHalfRoot: UInt64 = 53
+  public static let usedSlots: UInt64 = 54
 
   public static let versionMask: UInt64 = 0xff
   public static let version: UInt64 = 1
@@ -64,10 +71,11 @@ public enum NestedRegisterLayout {
   public static let maintenance: UInt64 = 1 << 10
   public static let supervisor: UInt64 = 1 << 11
   public static let nestedExposed: UInt64 = 1 << 12
+  public static let stage1HighHalf: UInt64 = 1 << 13
   public static let architectureShift: UInt64 = 16
   public static let architectureMask: UInt64 = 0xff << architectureShift
   public static let validControlBits: UInt64 = versionMask | interruptsMasked | portIO
-    | maintenance | supervisor | nestedExposed | architectureMask
+    | maintenance | supervisor | nestedExposed | stage1HighHalf | architectureMask
 }
 
 public struct NestedControlError: Error, Equatable, Sendable {
@@ -112,6 +120,12 @@ public struct NestedControlState: Equatable, Sendable {
   /// general register: an inner guest changes it only when its hypervisor
   /// handles the architectural system-register exit and writes this page.
   public var x64ProtectionKey: UInt64 = 0
+  /// Whether slots 52...53 describe the aarch64 high-half stage-one bank.
+  /// The packed words are zero whenever this is false; validation never lets
+  /// reserved high-half state ride along inertly.
+  public var stage1HighHalfEnabled = false
+  public var stage1HighHalfConfiguration: UInt64 = 0
+  public var stage1HighHalfRoot: UInt64 = 0
   public var state: TVISAGuestState
 
   public init(
@@ -143,6 +157,7 @@ public struct NestedControlState: Equatable, Sendable {
     if state.maintenanceRequested { value |= NestedRegisterLayout.maintenance }
     if privilege == .supervisor { value |= NestedRegisterLayout.supervisor }
     if nestedExposed { value |= NestedRegisterLayout.nestedExposed }
+    if stage1HighHalfEnabled { value |= NestedRegisterLayout.stage1HighHalf }
     return value
   }
 
@@ -196,6 +211,10 @@ public struct NestedControlState: Equatable, Sendable {
     case 49: return exitAddress
     case 50: return exitInstructionRegister
     case NestedRegisterLayout.x64ProtectionKey: return x64ProtectionKey
+    case NestedRegisterLayout.stage1HighHalfConfiguration:
+      return stage1HighHalfEnabled ? stage1HighHalfConfiguration : 0
+    case NestedRegisterLayout.stage1HighHalfRoot:
+      return stage1HighHalfEnabled ? stage1HighHalfRoot : 0
     default:
       return nil
     }
@@ -217,7 +236,7 @@ public struct NestedControlState: Equatable, Sendable {
     case .failure(let fault): return .failure(.memory(fault))
     case .success(let host): hostBase = host
     }
-    var words = InlineArray<52, UInt64>(repeating: 0)
+    var words = InlineArray<54, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)
       guard !overflow else { return .failure(.memory(.memoryMissing(hostBase))) }
@@ -233,7 +252,7 @@ public struct NestedControlState: Equatable, Sendable {
   }
 
   public static func decode(
-    words: InlineArray<52, UInt64>, expectedArchitecture: NestedArchitecture
+    words: InlineArray<54, UInt64>, expectedArchitecture: NestedArchitecture
   ) -> Result<NestedControlState, NestedControlError> {
     func error(_ slot: UInt64, _ reason: NestedControlError.Reason) -> NestedControlError {
       NestedControlError(slot: slot, value: words[Int(slot)], reason: reason)
@@ -290,6 +309,44 @@ public struct NestedControlState: Equatable, Sendable {
         return .failure(error(NestedRegisterLayout.stage1Configuration, .badStageOneConfiguration))
       }
     }
+
+    let highHalfEnabled = control & NestedRegisterLayout.stage1HighHalf != 0
+    let highHalfConfiguration = words[Int(NestedRegisterLayout.stage1HighHalfConfiguration)]
+    let highHalfRoot = words[Int(NestedRegisterLayout.stage1HighHalfRoot)]
+    if highHalfEnabled {
+      // Bit 13 has no x64 or rv64 meaning. Direct translation likewise has no
+      // stage-one bank to extend, so both shapes are malformed rather than a
+      // silently ignored TTBR1 image.
+      guard expectedArchitecture == .aarch64 else {
+        return .failure(error(NestedRegisterLayout.formatControl, .reservedBits))
+      }
+      guard mode == 1 else {
+        return .failure(error(NestedRegisterLayout.translationMode, .badTranslationMode))
+      }
+      guard NestedStageOneDescription.hasValidRoot(
+        mode: 1, packedConfiguration: highHalfConfiguration,
+        rootIntermediateAddress: highHalfRoot)
+      else {
+        return .failure(error(NestedRegisterLayout.stage1HighHalfRoot, .badStageOneRoot))
+      }
+      guard NestedStageOneDescription(
+        mode: 1, packedConfiguration: highHalfConfiguration,
+        rootIntermediateAddress: highHalfRoot) != nil
+      else {
+        return .failure(error(
+          NestedRegisterLayout.stage1HighHalfConfiguration, .badStageOneConfiguration))
+      }
+    } else {
+      // Once assigned, these slots are reserved-zero when the feature bit is
+      // clear. Refusing stray state keeps a later accidental feature write
+      // from activating an old, unvalidated TTBR1 image.
+      guard highHalfConfiguration == 0 else {
+        return .failure(error(NestedRegisterLayout.stage1HighHalfConfiguration, .reservedBits))
+      }
+      guard highHalfRoot == 0 else {
+        return .failure(error(NestedRegisterLayout.stage1HighHalfRoot, .reservedBits))
+      }
+    }
     var state = TVISAGuestState()
     for index in 0..<4 {
       let slot = NestedRegisterLayout.firstListRegister + UInt64(index)
@@ -337,6 +394,9 @@ public struct NestedControlState: Equatable, Sendable {
       }
     }
     controlState.x64ProtectionKey = protectionKey
+    controlState.stage1HighHalfEnabled = highHalfEnabled
+    controlState.stage1HighHalfConfiguration = highHalfEnabled ? highHalfConfiguration : 0
+    controlState.stage1HighHalfRoot = highHalfEnabled ? highHalfRoot : 0
     return .success(controlState)
   }
 
@@ -355,9 +415,9 @@ public struct NestedControlState: Equatable, Sendable {
     case .failure(let fault): return fault
     case .success(let host): hostBase = host
     }
-    var hosts = InlineArray<52, UInt64>(repeating: 0)
-    var values = InlineArray<52, UInt64>(repeating: 0)
-    var oldValues = InlineArray<52, UInt64>(repeating: 0)
+    var hosts = InlineArray<54, UInt64>(repeating: 0)
+    var values = InlineArray<54, UInt64>(repeating: 0)
+    var oldValues = InlineArray<54, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       guard let value = encoded(slot: UInt64(slot)) else { return .invalidState }
       let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)

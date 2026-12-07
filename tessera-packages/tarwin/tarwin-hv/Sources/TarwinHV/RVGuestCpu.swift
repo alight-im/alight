@@ -27,6 +27,10 @@ public enum RVHypervisorField {
   /// and VSEIP; the run path writes only VSTIP and VSEIP and preserves the
   /// rest of the word exactly.
   public static let interruptPending: UInt32 = 11
+  /// The VMID portion of hgatp installed for the next entry. The G-stage
+  /// root and mode portions remain machine composition; this field is the
+  /// exact translation-context identity leased through `RVVmidAllocator`.
+  public static let vmid: UInt32 = 12
 
   public static let vstip: UInt64 = 1 << 6
   public static let vseip: UInt64 = 1 << 10
@@ -73,6 +77,29 @@ public protocol RVProcessor {
   /// A G-stage violation on mapped memory the kernel can satisfy itself (a
   /// write-tracked page). True when the access may simply be retried.
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool
+  /// Drop every G-stage translation cache line on this hart that could
+  /// survive VMID reuse, with the architecture-required HFENCE.GVMA and
+  /// barrier ordering complete before returning. This operation has no
+  /// failure result: a machine whose HS port cannot perform it must not
+  /// configure VMIDs, because kcore's allocator consumes the flush obligation
+  /// when it is reported and a false failure cannot be rolled back safely.
+  mutating func invalidateVMIDTranslations()
+
+  /// Capture the stopped vCPU's virtual-supervisor architectural slots zero
+  /// through nine plus htimedelta slot fourteen of
+  /// `RVExtendedRegisters`. Activity, accounting and guest-registered
+  /// steal-time slots are software migration metadata owned by the caller.
+  /// False is consistency failure, never a partial architectural image.
+  mutating func captureSystem(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  /// Install the same previously validated architectural slots atomically.
+  /// False means hardware/context inconsistency; malformed input was already
+  /// refused before this boundary.
+  mutating func loadSystem(from words: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Capture or install the complete thirty-four-word floating-point image
+  /// of register set six. Lazy FP state is internal to the implementation;
+  /// the stopped image is always the architectural register contents.
+  mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool
 }
 
 /// Immutable machine facts of one rv64 virtual CPU.
@@ -93,10 +120,16 @@ public struct RVGuestConfiguration: Sendable {
   public var clockOrigin: UInt64
   /// The instruction-set groups the machine was created with.
   public var features: RVGuestFeatures
+  /// True when G-stage translations are tagged with VMIDs. Entry is then
+  /// possible only through the allocator-taking `run` overload; the older
+  /// overload fails closed rather than inventing a machine-wide translation
+  /// context or reusing one without generation evidence.
+  public var vmid: Bool
 
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, timeHz: UInt64,
-    timeDelta: UInt64, clockOrigin: UInt64, features: RVGuestFeatures = .all
+    timeDelta: UInt64, clockOrigin: UInt64, features: RVGuestFeatures = .all,
+    vmid: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -105,6 +138,7 @@ public struct RVGuestConfiguration: Sendable {
     self.timeDelta = timeDelta
     self.clockOrigin = clockOrigin
     self.features = features
+    self.vmid = vmid
   }
 }
 
@@ -203,6 +237,12 @@ public struct RVGuestCpu {
   private var stealTimeRecord: UInt64?
   private var kicked = false
   private var halted = false
+  /// Halt state installed by a stopped-context restore and consumed by the
+  /// next admitted run exactly as halt state reached on this machine is.
+  private var resumeHalted = false
+  /// The migration-carrying scheduling-time origin, initially the machine
+  /// configuration's origin.
+  private var clockOrigin: UInt64
 
   public init?(
     configuration: RVGuestConfiguration,
@@ -215,6 +255,7 @@ public struct RVGuestCpu {
     else { return nil }
     self.configuration = configuration
     self.registers = registers
+    clockOrigin = configuration.clockOrigin
     timer = RVVirtualTimer(timeDelta: configuration.timeDelta, compare: 0)
   }
 
@@ -234,7 +275,7 @@ public struct RVGuestCpu {
   }
 
   private func nanoseconds(sinceOrigin time: UInt64) -> UInt64 {
-    let product = (time &- configuration.clockOrigin).multipliedFullWidth(by: 1_000_000_000)
+    let product = (time &- clockOrigin).multipliedFullWidth(by: 1_000_000_000)
     guard product.high < configuration.timeHz else { return .max }
     return configuration.timeHz.dividingFullWidth(product).quotient
   }
@@ -246,6 +287,88 @@ public struct RVGuestCpu {
   /// validated architecturally by the hypercall decoder.
   private mutating func setStealTimeRecord(_ address: UInt64?) {
     stealTimeRecord = address
+  }
+
+  // MARK: Stopped context transfer (register sets 4 and 6)
+
+  /// True when `words` is an extended image this vCPU can install. Sstc is
+  /// mandatory in Tarwin's rv64 guest profile; pointer masking remains
+  /// machine evidence and is not currently exposed through the feature word.
+  public func validExtended(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+    RVExtendedRegisters.valid(
+      words, physicalBits: configuration.physicalBits, stimecmp: true, pmm: false)
+  }
+
+  /// Capture register set four. The processor supplies the architectural
+  /// CSR slots; this policy supplies the exact kernel-owned timer, activity,
+  /// accounting and guest-registered STA facts, so no implementation can
+  /// invent a second version of them.
+  public mutating func captureExtended<P: RVProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    typealias R = RVExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed, p.captureSystem(into: words) else { return false }
+    words[R.timecmp] = timer.compare
+    words[R.timeDelta] = timer.timeDelta
+    words[R.activity] = halted || resumeHalted ? R.halted : 0
+    words[R.clockOrigin] = clockOrigin
+    words[12] = 0
+    words[R.stealTime] = stealTimeRecord.map { $0 | 1 } ?? 0
+    words[15] = 0
+    return true
+  }
+
+  /// Install a validated extended image atomically. Validation is repeated
+  /// here because direct kernel callers share the syscall contract: false
+  /// changes neither processor nor software state.
+  @discardableResult
+  public mutating func loadExtended<P: RVProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    typealias R = RVExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed, validExtended(words), p.loadSystem(from: words)
+    else { return false }
+    timer.restore(timeDelta: words[R.timeDelta], compare: words[R.timecmp])
+    timerLine = false
+    halted = false
+    resumeHalted = words[R.activity] & R.halted != 0
+    kicked = false
+    clockOrigin = words[R.clockOrigin]
+    stealTimeRecord = words[R.stealTime] & 1 != 0 ? words[R.stealTime] & ~1 : nil
+    completion.redirected()
+    access = nil
+    systemRegisterTarget = nil
+    return true
+  }
+
+  /// Capture register set six, the floating-point state.
+  public mutating func captureVector<P: RVProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    precondition(words.count == RVVectorState.wordCount)
+    return !completion.owed && !failed && p.captureVector(into: words)
+  }
+
+  /// Install a validated floating-point image atomically at the processor
+  /// boundary.
+  @discardableResult
+  public mutating func loadVector<P: RVProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    precondition(words.count == RVVectorState.wordCount)
+    guard !completion.owed, !failed, RVVectorState.valid(words) else { return false }
+    return p.loadVector(from: words)
+  }
+
+  /// Resume the stolen-time account from the guest record the restored state
+  /// names, after the machine has pinned that record.
+  public mutating func resumeSteal<P: RVProcessor>(_ p: inout P) {
+    guard let address = stealTimeRecord,
+      let record = p.guestRecord(physical: address, length: StealTimeAccount.recordSize)
+    else { return }
+    steal.resume(from: record.load(fromByteOffset: 8, as: UInt64.self))
   }
 
   // MARK: Timer and interrupt publication
@@ -544,7 +667,39 @@ public struct RVGuestCpu {
   /// hart, or `slice` machine-time ticks have passed. The caller armed the
   /// run (`VirtualCpuState.begin`) and passes this vCPU's serialized IMSIC
   /// guest interrupt file.
+  ///
+  /// On a VMID machine this no-allocator form cannot prove which translation
+  /// context hardware will install, so it fails closed before entry.
   public mutating func run<P: RVProcessor>(
+    _ p: inout P, interruptFile file: inout GuestInterruptFile, slice: UInt64,
+    effect: (RVGuestEffect) -> Void
+  ) -> RVRunOutcome {
+    guard !configuration.vmid else {
+      failed = true
+      return .failed
+    }
+    return runAssigned(&p, interruptFile: &file, slice: slice, effect: effect)
+  }
+
+  /// Run after leasing the machine-wide VMID on the hart executing this call.
+  /// `lease` belongs to the whole virtual machine, not this vCPU: migration
+  /// within a live allocator generation intentionally preserves the
+  /// identifier. When the allocator reports a new-generation local obligation,
+  /// the processor invalidation completes before the VMID field is written
+  /// and before any entry.
+  public mutating func run<P: RVProcessor>(
+    _ p: inout P, interruptFile file: inout GuestInterruptFile, slice: UInt64,
+    vmidLease: borrowing RVVmidLease, allocator: borrowing RVVmidAllocator,
+    cpu: Int, pause: () -> Void,
+    effect: (RVGuestEffect) -> Void
+  ) -> RVRunOutcome {
+    let assignment = allocator.assign(vmidLease, cpu: cpu, pause: pause)
+    if assignment.flushLocal { p.invalidateVMIDTranslations() }
+    p.write(RVHypervisorField.vmid, UInt64(assignment.vmid))
+    return runAssigned(&p, interruptFile: &file, slice: slice, effect: effect)
+  }
+
+  private mutating func runAssigned<P: RVProcessor>(
     _ p: inout P, interruptFile file: inout GuestInterruptFile, slice: UInt64,
     effect: (RVGuestEffect) -> Void
   ) -> RVRunOutcome {
@@ -567,8 +722,9 @@ public struct RVGuestCpu {
     access = nil
     systemRegisterTarget = nil
     publishSteal(&p)
-    if halted {
+    if halted || resumeHalted {
       halted = false
+      resumeHalted = false
       kicked = false
     }
 
@@ -582,7 +738,14 @@ public struct RVGuestCpu {
       serviceTimer(&p, at: now)
       publishInterruptLines(&p, file: file)
       p.write(RVHypervisorField.sepc, pc)
-      p.write(RVHypervisorField.vsstatus, pstate)
+      // Set one carries only sstatus.SPP. The rest of vsstatus is extended
+      // architectural state owned by the processor context; overwriting it
+      // with the small program-state word would destroy FS/VS, interrupt
+      // enables and every other migrated field before entry.
+      let stoppedStatus = p.read(RVHypervisorField.vsstatus)
+      p.write(
+        RVHypervisorField.vsstatus,
+        stoppedStatus & ~UInt64(1 << 8) | pstate & UInt64(1 << 8))
       switch p.enter(registers: registers) {
       case .trap:
         break
@@ -596,7 +759,9 @@ public struct RVGuestCpu {
         return .failed
       }
       pc = p.read(RVHypervisorField.sepc)
-      pstate = p.read(RVHypervisorField.vsstatus)
+      // Keep set one's narrow contract. The full architectural status stays
+      // in the processor context and is visible through register set four.
+      pstate = p.read(RVHypervisorField.vsstatus) & UInt64(1 << 8)
       importTimer(&p, at: p.machineTime())
       let cause = p.read(RVHypervisorField.cause)
       let step = handle(cause: cause, &p, file: &file, effect: effect)

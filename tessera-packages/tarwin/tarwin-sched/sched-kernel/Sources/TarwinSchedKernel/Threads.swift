@@ -393,6 +393,10 @@ extension KernelScheduler {
     if let owner = unsafe propagation.pointee.end(waiter: thread) {
       waitsChanged(from: owner, here: cpu)
     }
+    // The queue accepted removal. Even while the owning object and its
+    // embedded record remain alive during the off-processor wait, scheduler
+    // residency must no longer name a queue the thread has left.
+    unsafe record.pointee.resident = -1
     let own = unsafe processor(cpu).pointee.onProcessor == thread
     notify(from, from: cpu)
     settle(cpu)
@@ -408,12 +412,14 @@ extension KernelScheduler {
   // are as this file's header states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
   func waitUntilOffProcessor(_ thread: UInt64, _ cpu: Int) {
+    var spins = UInt32(0)
     while true {
       let mask = lock()
       let on = unsafe processor(cpu).pointee.onProcessor == thread
       leave(mask)
       if !on { return }
-      Platform.spinHint()
+      Platform.spinWait(on: cpu, spins: spins)
+      spins = spins == .max ? .max : spins + 1
     }
   }
 
@@ -552,7 +558,9 @@ extension KernelScheduler {
     return unsafe heart(resident).pointee.serviceTime(thread, now: monotonic())
   }
 
-  /// The processor whose run queue holds a thread.
+  /// The processor whose run queue holds a thread, nil before admission or
+  /// after the owner record itself is gone. Residency is scheduler-queue
+  /// truth, not merely the presence of the embedded owner record.
   // Invariant: The storage, the processor indices and the thread's record
   // are as this file's header states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
@@ -560,7 +568,9 @@ extension KernelScheduler {
     let mask = enter()
     defer { leave(mask) }
     guard let record = unsafe Platform.record(of: thread) else { return nil }
-    return unsafe record.pointee.resident
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount else { return nil }
+    return resident
   }
 
   /// Take a processor out of placement, or put it back. Threads already in

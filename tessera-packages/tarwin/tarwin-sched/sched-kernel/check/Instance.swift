@@ -206,11 +206,11 @@ public func checkEnergyBootCompositionInstance(
     if let representative = composition.placementClasses.representative(ofClass: classID) {
       seen &+= UInt64(representative)
     }
-    if let slice = composition.placementClasses.members(ofClass: classID) {
-      seen &+= UInt64(unsafe slice.count)
+    if let slice = unsafe composition.placementClasses.members(ofClass: classID) {
+      seen &+= UInt64(slice.count)
     }
   }
-  if composition.placementClasses.matchesSchedulerCPUs(unsafe composition.schedulerCPUs) {
+  if unsafe composition.placementClasses.matchesSchedulerCPUs(composition.schedulerCPUs) {
     seen &+= 1
   }
   if let classified = composition.placementClasses.schedulerCPU(
@@ -226,6 +226,88 @@ public func checkEnergyBootCompositionInstance(
   {
     seen &+= UInt64(evaluation.machineCapacityPpb)
   }
+  return seen
+}
+
+// Instantiate the kernel-port energy machine factory over the check platform.
+// This is where a real kernel proves the generic composition can be compiled
+// freestanding with no hidden allocation: the clock, account run book memory,
+// model storage and inner machine boundary are all caller pinned.
+// Invariant: The caller passes clock, model and run-book storage under the
+// contracts of `SystemClocks`, `SchedulerCPUEnergyAccountingModel` and
+// `SchedulerEnergyRunBook`; the function only forwards those pinned storage
+// facts and never takes ownership.
+public func checkKernelEnergyMachineInstance(
+  _ clocks: UnsafePointer<SystemClocks>,
+  _ energyMemory: UnsafeMutableRawPointer, _ energyBytes: Int,
+  _ accountCount: Int, _ cpuCount: Int,
+  _ energyPoints: UnsafePointer<SchedulerCPUEnergyPoint>, _ pointCount: Int,
+  _ energyRanges: UnsafePointer<SchedulerCPUEnergyRange>
+) -> UInt64 {
+  let pointBuffer = unsafe UnsafeBufferPointer(start: energyPoints, count: pointCount)
+  let rangeBuffer = unsafe UnsafeBufferPointer(start: energyRanges, count: cpuCount)
+  guard let model = unsafe SchedulerCPUEnergyAccountingModel(
+    points: pointBuffer, ranges: rangeBuffer),
+    let needed = SchedulerEnergyRunBook.byteCount(
+      accountCount: accountCount, cpuCount: cpuCount),
+    energyBytes >= needed,
+    let runs = unsafe SchedulerEnergyRunBook(
+      id: 1,
+      memory: UnsafeMutableRawBufferPointer(start: energyMemory, count: needed),
+      accountCount: accountCount, cpuCount: cpuCount)
+  else { return 0 }
+
+  var machine = unsafe makeKernelSchedulerEnergyMachine(
+    platform: CheckPlatform.self, machine: CheckMachine(), cpu: 0,
+    clocks: clocks, runs: runs, model: model)
+  machine.beginCPUAccounting(executing: 1, charging: 1)
+  machine.frequencyWriteAccepted(cpu: 0, hz: 1)
+  machine.settleEnergy()
+  machine.endCPUAccounting(executing: 1, charging: 1)
+  return machine.energyAccountingFailed ? 0 : 1
+}
+
+// Instantiate scheduler-lock-serialized battery-owner sampling in the same
+// freestanding profile. A real composition gives the scheduler and owner the
+// same run book; this compile witness keeps construction independent because
+// the functions are never linked or run, while still proving the generic
+// portal, owner mutation and lock-held page closure need no heap allocation.
+// Invariant: all memory and pinned tables follow `KernelScheduler.compose`,
+// `SchedulerEnergyRunBook` and `SchedulerEnergyAccountOwner`; the function is
+// compile evidence only and does not run.
+public func checkKernelEnergyOwnerPortalInstance(
+  _ schedulerMemory: UnsafeMutableRawPointer, _ schedulerBytes: Int,
+  _ cpus: UnsafePointer<KernelSchedulerCPU>, _ cpuCount: Int,
+  _ clocks: UnsafePointer<SystemClocks>,
+  _ energyMemory: UnsafeMutableRawPointer, _ energyBytes: Int,
+  _ ownerAccounts: UnsafeMutablePointer<SchedulerEnergyOwnerAccountSlot>, _ accountCount: Int
+) -> UInt64 {
+  guard let scheduler = unsafe KernelScheduler<CheckPlatform>.compose(
+    in: UnsafeMutableRawBufferPointer(start: schedulerMemory, count: schedulerBytes),
+    cpus: UnsafeBufferPointer(start: cpus, count: cpuCount), clocks: clocks,
+    threadsPerCPU: 4, timerSlots: 2, now: 0, machine: { _ in CheckMachine() }),
+    let needed = SchedulerEnergyRunBook.byteCount(accountCount: accountCount, cpuCount: cpuCount),
+    energyBytes >= needed,
+    let runs = unsafe SchedulerEnergyRunBook(
+      id: 7, memory: UnsafeMutableRawBufferPointer(start: energyMemory, count: needed),
+      accountCount: accountCount, cpuCount: cpuCount)
+  else { return 0 }
+  let accounts = unsafe UnsafeMutableBufferPointer(start: ownerAccounts, count: accountCount)
+  let counters = unsafe UnsafeMutableBufferPointer<SchedulerEnergyCounterSlot>(start: nil, count: 0)
+  guard var owner = unsafe SchedulerEnergyAccountOwner(
+    id: 7, accounts: accounts, counters: counters, runs: runs),
+    let account = owner.openProcess(at: 0)
+  else { return 0 }
+  var seen = UInt64(owner.activeAccountCount)
+  if let sample = scheduler.sampleEnergyAccount(account, from: &owner) {
+    seen &+= sample.usage.runtimeNs &+ (sample.unavailable ? 1 : 0)
+  }
+  if let end = scheduler.energyAccountPage(from: &owner, after: 0, limit: 1, yield: { report in
+    seen &+= UInt64(report.processSlot) &+ report.usage.runtimeNs
+  }) {
+    seen &+= end
+  }
+  if let final = owner.close(account) { seen &+= final.runtimeNs }
   return seen
 }
 
@@ -269,10 +351,10 @@ public func checkSchedulerInstance(
   seen += UInt64(scheduler.resident(of: 1) ?? 0)
   if scheduler.setOnline(0, true) { seen += 1 }
   var scan: UInt64 = 0
-  withUnsafeMutablePointer(to: &scan) { start in
+  unsafe withUnsafeMutablePointer(to: &scan) { start in
     let threads = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
     if scheduler.setOnline(0, false),
-      let evacuation = scheduler.evacuateOffline(0, threads: threads)
+      let evacuation = unsafe scheduler.evacuateOffline(0, threads: threads)
     {
       seen += UInt64(evacuation.migratedThreads)
       seen += UInt64(evacuation.migratedTimers)
@@ -282,7 +364,7 @@ public func checkSchedulerInstance(
   if scheduler.setThermalHeadroom(0, true) { seen += 1 }
   if scheduler.balance(cluster: 0) { seen += 1 }
   var member: UInt64 = 0
-  withUnsafeMutablePointer(to: &member) { start in
+  unsafe withUnsafeMutablePointer(to: &member) { start in
     let members = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
     if var interval = unsafe WorkInterval(owner: 1, referenceCapacity: 1, members: members) {
       if interval.join(1, by: 1) { seen += 1 }

@@ -1,6 +1,11 @@
-// §23 normal RAM, 4 KiB leaves, no large pages, A/D logging or MMIO leaves.
-// Guest rights are read (1) with write (2), execute (4) or both.
-// RV64 Sv48x4, AMD NPT (NXE active), and Intel EPT (WB, four-level walk).
+import TarwinHVNested
+
+// §23 normal RAM and §23.5 non-executable device MMIO, 4 KiB leaves, no
+// large pages or A/D logging. Guest rights are read (1) with write (2),
+// execute (4) or both for RAM; device apertures never carry execute. RV64
+// Sv48x4 uses PBMT=IO when Svpbmt evidence was supplied and otherwise the
+// aperture's physical memory attributes; AMD NPT uses the nested PAT UC
+// encoding; Intel EPT uses its architectural UC memory type.
 public enum GuestRadixFormat {
   case sv48x4, npt, ept
 
@@ -10,15 +15,36 @@ public enum GuestRadixFormat {
   func branch(_ pa: UInt64) -> UInt64 {
     self == .sv48x4 ? (pa >> 2) | 1 : pa | 7
   }
-  fileprivate func leaf(_ pa: UInt64, _ rights: UInt64) -> UInt64 {
+  fileprivate func leaf(_ pa: UInt64, _ rights: UInt64, device: Bool, svpbmt: Bool) -> UInt64 {
     switch self {
     case .sv48x4:
-      // G-stage accesses are checked as U-mode. Set A/D in software.
-      return (pa >> 2) | 0x51 | (rights << 1) | (rights & 2 != 0 ? 0x80 : 0)
+      // G-stage accesses are checked as U-mode. Set A/D in software. Where
+      // Svpbmt exists, device MMIO selects its IO override; without the
+      // extension bits 62:61 are reserved and the physical aperture's PMA is
+      // the architectural memory type.
+      let pbmt: UInt64 = device && svpbmt ? 2 << 61 : 0
+      return (pa >> 2) | 0x51 | (rights << 1) | (rights & 2 != 0 ? 0x80 : 0) | pbmt
     case .npt:
-      return pa | 5 | (rights & 2) | (rights & 4 != 0 ? 0 : (1 << 63))
+      // NPT carries the same 4 KiB PAT-index bits as ordinary x64 paging.
+      // Index three is the reset architectural UC entry; device MMIO uses it.
+      let cache: UInt64 = device ? 0x18 : 0
+      return pa | 5 | (rights & 2) | (rights & 4 != 0 ? 0 : (1 << 63)) | cache
     case .ept:
-      return pa | rights | (6 << 3)
+      // EPT bits [5:3] are the memory type directly: UC zero for MMIO, WB
+      // six for guest RAM.
+      return pa | rights | (device ? 0 : 6 << 3)
+    }
+  }
+
+  /// Whether one published leaf is in the device-memory class. Without
+  /// Svpbmt, an Sv48x4 device aperture relies on its physical memory
+  /// attributes and is intentionally indistinguishable at the leaf; write
+  /// tracking is a RAM operation and never depends on distinguishing it.
+  func isDeviceLeaf(_ descriptor: UInt64, svpbmt: Bool) -> Bool {
+    switch self {
+    case .sv48x4: return svpbmt && descriptor >> 61 & 3 == 2
+    case .npt: return descriptor & 0x18 == 0x18
+    case .ept: return descriptor & (7 << 3) == 0
     }
   }
 }
@@ -26,6 +52,8 @@ public enum GuestRadixFormat {
 public struct GuestRadixTables: ~Copyable {
   public let format: GuestRadixFormat
   public let rootPA: UInt64
+  /// Machine evidence for Svpbmt on rv64. It is ignored by x64 formats.
+  public let svpbmt: Bool
   private let words: UnsafeMutableBufferPointer<UInt64>
   private let capacity: Int
   private var next: Int
@@ -35,7 +63,7 @@ public struct GuestRadixTables: ~Copyable {
   // Root and all initially empty lower tables are zeroed before publication.
   @unsafe public init?(
     format: GuestRadixFormat, arena: UnsafeMutableBufferPointer<UInt64>,
-    physicalBase: UInt64
+    physicalBase: UInt64, svpbmt: Bool = false
   ) {
     let frames = arena.count / 512
     guard arena.baseAddress != nil, arena.count % 512 == 0,
@@ -45,6 +73,7 @@ public struct GuestRadixTables: ~Copyable {
     else { return nil }
     self.format = format
     rootPA = physicalBase
+    self.svpbmt = svpbmt
     capacity = frames
     next = format.rootFrames
     words = arena
@@ -73,11 +102,23 @@ public struct GuestRadixTables: ~Copyable {
 
   // Hold the VM writer lock and stop all walkers. Install is all-or-nothing;
   // preflight counts each missing prefix once in ascending page order.
+  /// Install one contiguous pinned RAM extent. The pin owner supplies the
+  /// physical base; callers cannot choose host memory through the hypervisor
+  /// interface itself. Rights use Tarwin's read/write/execute bit shape, with
+  /// read/write/execute admitted because stage two is not the guest W^X policy.
   public mutating func install(ipa: UInt64, bytes: UInt64, pinnedPA: UInt64, permissions: UInt64)
     -> Bool
   {
+    installImpl(ipa: ipa, bytes: bytes, pinnedPA: pinnedPA, permissions: permissions, device: false)
+  }
+
+  private mutating func installImpl(
+    ipa: UInt64, bytes: UInt64, pinnedPA: UInt64, permissions: UInt64,
+    device: Bool
+  ) -> Bool {
     guard valid(ipa, bytes, format.ipaLimit), valid(pinnedPA, bytes, 1 << 48),
       permissions == 1 || permissions == 3 || permissions == 5 || permissions == 7,
+      !device || permissions == 1 || permissions == 3,
       pinnedPA + bytes <= rootPA || pinnedPA >= rootPA + UInt64(capacity * 4096)
     else { return false }
     let end = ipa + bytes
@@ -112,10 +153,25 @@ public struct GuestRadixTables: ~Copyable {
           words[i] = format.branch(rootPA + UInt64(table * 4096))
         }
       }
-      words[slot(g, 3, table)] = format.leaf(pinnedPA + (g - ipa), permissions)
+      words[slot(g, 3, table)] = format.leaf(
+        pinnedPA + (g - ipa), permissions, device: device, svpbmt: svpbmt)
       g += 4096
     }
     return true
+  }
+
+
+  /// Install one assigned-device MMIO aperture. Device execution is refused
+  /// architecturally rather than merely in policy, because no supported
+  /// stage-two format defines MMIO instruction fetch as a normal-RAM-like
+  /// operation. The device physical address must still be the isolated
+  /// aperture supplied by device assignment; these tables cannot prove that
+  /// machine ownership by themselves.
+  public mutating func installDevice(
+    ipa: UInt64, bytes: UInt64, devicePA: UInt64, permissions: UInt64
+  ) -> Bool {
+    guard permissions == 1 || permissions == 3 else { return false }
+    return installImpl(ipa: ipa, bytes: bytes, pinnedPA: devicePA, permissions: permissions, device: true)
   }
 
   /// Read the published leaf for one guest-physical page back through the
@@ -131,6 +187,62 @@ public struct GuestRadixTables: ~Copyable {
     }
     let value = words[slot(ipa, 3, table)]
     return value == 0 ? nil : value
+  }
+
+  private func installedTranslation(_ ipa: UInt64) -> (physical: UInt64, permissions: UInt64)? {
+    guard let descriptor = leaf(ipa),
+      let translated = format.nestedLeafTranslation(descriptor)
+    else { return nil }
+    var permissions: UInt64 = 0
+    if translated.permissions.contains(.read) { permissions |= 1 }
+    if translated.permissions.contains(.write) { permissions |= 2 }
+    if translated.permissions.contains(.execute) { permissions |= 4 }
+    guard permissions == 1 || permissions == 3 || permissions == 5 || permissions == 7
+    else { return nil }
+    return (translated.physicalAddress, permissions)
+  }
+
+  /// Change exactly one page inside a contiguous pinned extent. On these
+  /// formats the extent pin is the pinned physical base, so the difference
+  /// between `ipa` and `extentStart` selects the backing frame. The caller
+  /// serializes the VM lane and stops walkers. The method proves the old leaf
+  /// belongs to that backing before editing, detaches only the selected leaf,
+  /// invalidates before and after installation and attempts to reinstall the
+  /// old permission if a middle step fails. False is fail-closed because
+  /// invalidation or rollback evidence may be incomplete.
+  public mutating func changePinnedPagePermissions(
+    extentStart: UInt64, ipa: UInt64, pinnedExtentBase: UInt64, permissions: UInt64,
+    invalidate: (UInt64, UInt64) -> Bool
+  ) -> Bool {
+    guard ipa & 0xfff == 0, extentStart & 0xfff == 0,
+      ipa >= extentStart,
+      permissions == 1 || permissions == 3 || permissions == 5 || permissions == 7
+    else { return false }
+    let offset = ipa - extentStart
+    guard pinnedExtentBase <= UInt64.max - offset else { return false }
+    let pinnedPA = pinnedExtentBase + offset
+    guard valid(ipa, 4096, format.ipaLimit), valid(pinnedPA, 4096, 1 << 48),
+      let old = installedTranslation(ipa), old.physical == pinnedPA
+    else { return false }
+    guard old.permissions != permissions else { return true }
+    let deviceLeaf = leaf(ipa).map { format.isDeviceLeaf($0, svpbmt: svpbmt) } ?? false
+
+    guard detach(ipa: ipa, bytes: 4096) else { return false }
+    if !invalidate(ipa, 4096) {
+      _ = installImpl(
+        ipa: ipa, bytes: 4096, pinnedPA: pinnedPA, permissions: old.permissions, device: deviceLeaf)
+      _ = invalidate(ipa, 4096)
+      return false
+    }
+    guard installImpl(
+      ipa: ipa, bytes: 4096, pinnedPA: pinnedPA, permissions: permissions, device: deviceLeaf)
+    else {
+      _ = installImpl(
+        ipa: ipa, bytes: 4096, pinnedPA: pinnedPA, permissions: old.permissions, device: deviceLeaf)
+      _ = invalidate(ipa, 4096)
+      return false
+    }
+    return invalidate(ipa, 4096)
   }
 
   // No branch pages are recycled while walkers/TLBs can refer to the root.

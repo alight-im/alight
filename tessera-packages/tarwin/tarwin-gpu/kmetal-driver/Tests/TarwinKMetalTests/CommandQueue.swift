@@ -29,13 +29,20 @@ private func commandQueueTable(
   capacity: Int = 8,
   operations: UInt64 = KMetalOperation.render | KMetalOperation.compute
     | KMetalOperation.lowLatencyPresent,
+  realtimeCapacity: UInt32 = 8,
+  lowLatencyPresentationCapacity: UInt32 = 8,
+  thermalOpen: Bool = true,
   _ body: (
     inout KMetalCommandQueueTable, inout KMetalContext
   ) -> Void
 ) {
   var slots = [KMetalCommandQueueSlot](repeating: KMetalCommandQueueSlot(), count: capacity)
   slots.withUnsafeMutableBufferPointer { slots in
-    guard var table = KMetalCommandQueueTable(slots: slots),
+    guard var table = KMetalCommandQueueTable(
+      slots: slots, adapter: 31, admissionEpoch: 7001,
+      realtimeCapacity: realtimeCapacity,
+      lowLatencyPresentationCapacity: lowLatencyPresentationCapacity,
+      thermalOpen: thermalOpen),
       var context = KMetalContext(
         process: 5, adapter: 31, id: 44, epoch: 7, operations: operations)
     else { return XCTFail("queue table rejected") }
@@ -258,6 +265,221 @@ final class KMetalCommandQueueTests: XCTestCase {
           realtimeAuthority: true))
     }
   }
+
+  func testConstrainedQueuesConsumeAdmissionCapacityUntilDrainRelease() {
+    commandQueueTable(
+      capacity: 3, realtimeCapacity: 1, lowLatencyPresentationCapacity: 1
+    ) { table, context in
+      guard
+        let lowLatency = table.create(
+          context: context, engine: 3, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        let realtime = table.create(
+          context: context, engine: 4, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true)
+      else { return XCTFail() }
+      XCTAssertEqual(table.admission.lowLatencyPresentationActive, 1)
+      XCTAssertEqual(table.admission.realtimeActive, 1)
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 5, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "a second low-latency presentation queue exceeded the live admission capacity")
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 6, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true),
+        "a second realtime queue exceeded the live admission capacity")
+
+      XCTAssertEqual(table.close(lowLatency), .draining)
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 5, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "client close returned admission capacity before device drain and invalidation")
+      var evidence = CompleteQueueDrain()
+      XCTAssertEqual(table.advanceDrain(lowLatency, evidence: &evidence), .released)
+      XCTAssertEqual(table.admission.lowLatencyPresentationActive, 0)
+      XCTAssertNotNil(
+        table.create(
+          context: context, engine: 5, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "ordered generation release did not return the exact admission capacity")
+      XCTAssertEqual(table.admission.realtimeActive, 1, "one class release consumed another class")
+      XCTAssertNotNil(
+        table.resolve(realtime, context: context),
+        "releasing low-latency admission disturbed the independent realtime class")
+    }
+  }
+
+  func testRealtimeLowLatencyQueueConsumesBothAdmissionClassesExactlyOnce() {
+    commandQueueTable(
+      capacity: 2, realtimeCapacity: 1, lowLatencyPresentationCapacity: 1
+    ) { table, context in
+      guard
+        let constrained = table.create(
+          context: context, engine: 3,
+          operations: KMetalOperation.compute | KMetalOperation.lowLatencyPresent,
+          priority: .realtime, realtimeAuthority: true)
+      else { return XCTFail() }
+      XCTAssertEqual(table.admission.realtimeActive, 1)
+      XCTAssertEqual(table.admission.lowLatencyPresentationActive, 1)
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 4, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true),
+        "the shared realtime admission was consumed twice")
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 5, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "the shared low-latency presentation admission was consumed twice")
+      var evidence = CompleteQueueDrain()
+      XCTAssertEqual(table.close(constrained), .draining)
+      XCTAssertEqual(table.advanceDrain(constrained, evidence: &evidence), .released)
+      XCTAssertEqual(table.admission.realtimeActive, 0)
+      XCTAssertEqual(table.admission.lowLatencyPresentationActive, 0)
+    }
+  }
+
+  func testThermalClosureBlocksOnlyConstrainedAdmissionAndContinuingUse() {
+    commandQueueTable(thermalOpen: false) { table, context in
+      XCTAssertNotNil(
+        table.create(
+          context: context, engine: 3, operations: KMetalOperation.render,
+          priority: .default, realtimeAuthority: false),
+        "thermal queue admission closure stopped ordinary work")
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 4, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "a low-latency presentation queue was created while thermally closed")
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 5, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true),
+        "a realtime queue was created while thermally closed")
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7001, thermalOpen: true, realtimeCapacity: 8,
+          lowLatencyPresentationCapacity: 8))
+      guard
+        let ordinary = table.create(
+          context: context, engine: 3, operations: KMetalOperation.render,
+          priority: .default, realtimeAuthority: false),
+        let lowLatency = table.create(
+          context: context, engine: 4, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false)
+      else { return XCTFail() }
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7001, thermalOpen: false, realtimeCapacity: 8,
+          lowLatencyPresentationCapacity: 8))
+      XCTAssertFalse(
+        table.beginUse(
+          lowLatency, context: context, operation: KMetalOperation.lowLatencyPresent,
+          realtimeAuthority: false),
+        "thermal closure did not apply to work begun after queue creation")
+      XCTAssertNil(
+        table.resolve(lowLatency, context: context),
+        "thermal closure still resolved a constrained queue for new work")
+      XCTAssertTrue(
+        table.beginUse(
+          ordinary, context: context, operation: KMetalOperation.render,
+          realtimeAuthority: false),
+        "thermal queue admission closure stopped an unconstrained queue")
+      XCTAssertNotNil(table.resolve(ordinary, context: context))
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7001, thermalOpen: true, realtimeCapacity: 8,
+          lowLatencyPresentationCapacity: 8))
+      XCTAssertTrue(
+        table.beginUse(
+          lowLatency, context: context, operation: KMetalOperation.lowLatencyPresent,
+          realtimeAuthority: false),
+        "reopening the same authority generation did not restore the surviving queue")
+    }
+  }
+
+  func testAdmissionEpochReplacementRetiresConstrainedQueuesEvenIfNumberIsReused() {
+    commandQueueTable { table, context in
+      guard
+        let lowLatency = table.create(
+          context: context, engine: 3, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false)
+      else { return XCTFail() }
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7002, thermalOpen: true, realtimeCapacity: 8,
+          lowLatencyPresentationCapacity: 8))
+      XCTAssertFalse(
+        table.beginUse(
+          lowLatency, context: context, operation: KMetalOperation.lowLatencyPresent,
+          realtimeAuthority: false),
+        "a queue admitted under the old authority epoch still admitted work")
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7001, thermalOpen: true, realtimeCapacity: 8,
+          lowLatencyPresentationCapacity: 8))
+      XCTAssertFalse(
+        table.beginUse(
+          lowLatency, context: context, operation: KMetalOperation.lowLatencyPresent,
+          realtimeAuthority: false),
+        "reusing an old epoch number revived a stale admission")
+      var evidence = CompleteQueueDrain()
+      XCTAssertEqual(table.close(lowLatency), .draining)
+      XCTAssertEqual(table.advanceDrain(lowLatency, evidence: &evidence), .released)
+      XCTAssertNotNil(
+        table.create(
+          context: context, engine: 4, operations: KMetalOperation.lowLatencyPresent,
+          priority: .default, realtimeAuthority: false),
+        "the current authority generation could not admit a replacement queue")
+    }
+  }
+
+  func testCapacityTighteningBlocksNewUsesWithoutFabricatingDrain() {
+    commandQueueTable(realtimeCapacity: 1) { table, context in
+      guard
+        let realtime = table.create(
+          context: context, engine: 3, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true)
+      else { return XCTFail() }
+      XCTAssertTrue(
+        table.beginUse(
+          realtime, context: context, operation: KMetalOperation.compute,
+          realtimeAuthority: true))
+      XCTAssertTrue(
+        table.updateAdmission(
+          epoch: 7001, thermalOpen: true, realtimeCapacity: 0,
+          lowLatencyPresentationCapacity: 8))
+      XCTAssertFalse(
+        table.beginUse(
+          realtime, context: context, operation: KMetalOperation.compute,
+          realtimeAuthority: true),
+        "the tightened admission capacity still admitted another use")
+      XCTAssertNil(
+        table.create(
+          context: context, engine: 4, operations: KMetalOperation.compute,
+          priority: .realtime, realtimeAuthority: true),
+        "the tightened capacity admitted another realtime queue")
+      table.endUse(realtime)
+      var evidence = CompleteQueueDrain()
+      XCTAssertEqual(table.close(realtime), .draining)
+      XCTAssertEqual(table.advanceDrain(realtime, evidence: &evidence), .released)
+      XCTAssertEqual(
+        table.admission.realtimeActive, 0,
+        "blocking new uses rewrote ownership of the use already in flight")
+      guard
+        let wrongAdapter = KMetalContext(
+          process: 5, adapter: 32, id: 44, epoch: 7, operations: KMetalOperation.render)
+      else { return XCTFail() }
+      XCTAssertNil(
+        table.create(
+          context: wrongAdapter, engine: 5, operations: KMetalOperation.render,
+          priority: .default, realtimeAuthority: false),
+        "a queue crossed the table's adapter admission boundary")
+    }
+  }
 }
 
 final class KMetalCommandQueueScaleBenchmarkTests: XCTestCase {
@@ -279,7 +501,8 @@ final class KMetalCommandQueueScaleBenchmarkTests: XCTestCase {
       ) { iteration in
         guard
           let queue = table.create(
-            context: context, engine: 3, operations: KMetalOperation.render,
+            context: context, engine: 3,
+            operations: KMetalOperation.render | KMetalOperation.lowLatencyPresent,
             priority: .default, realtimeAuthority: false),
           table.resolve(queue, context: context) != nil,
           table.beginUse(
@@ -298,7 +521,7 @@ final class KMetalCommandQueueScaleBenchmarkTests: XCTestCase {
             priority: .default, realtimeAuthority: false)
         else { return false }
         others[victim] = replacement
-        return table.count == 510
+        return table.count == 510 && table.admission.lowLatencyPresentationActive == 0
       }
     }
   }

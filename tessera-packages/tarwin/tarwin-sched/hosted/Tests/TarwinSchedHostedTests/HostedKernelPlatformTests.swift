@@ -49,9 +49,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
   let energyRunMemory: UnsafeMutableRawBufferPointer
   let energyRunBook: EnergyRunBook
-  let energyPointStorage: UnsafeMutablePointer<CPUEnergyPoint>
-  let energyRangeStorage: UnsafeMutablePointer<CPUEnergyRange>
-  let energyModelStorage: UnsafeMutablePointer<CPUEnergyModelSet>
+  let energyModelCopy: HostedKernelCPUEnergyModelCopy
   let energyAccountSlots: UnsafeMutableBufferPointer<EnergyAccountSlot>
   let energyCounterSlots: UnsafeMutableBufferPointer<EnergyCounterSlot>
   var energyLedger: EnergyLedger
@@ -238,25 +236,33 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
         accountCount: 2, cpuCount: machine.cpuCount),
       "the fixed energy run book is valid")
 
-    energyPointStorage = UnsafeMutablePointer<CPUEnergyPoint>.allocate(capacity: 2)
-    energyPointStorage[0] = Self.require(
-      CPUEnergyPoint(frequencyHz: 600, powerMicrowatts: 300),
-      "the slow energy point is valid")
-    energyPointStorage[1] = Self.require(
-      CPUEnergyPoint(frequencyHz: 1_200, powerMicrowatts: 600),
-      "the fast energy point is valid")
-    energyRangeStorage = UnsafeMutablePointer<CPUEnergyRange>.allocate(capacity: 2)
-    for cpu in 0..<2 {
-      energyRangeStorage[cpu] = Self.require(
-        CPUEnergyRange(start: 0, count: 2),
-        "one fixed CPU's energy range is valid")
+    let schedulerEnergyPoints = [
+      Self.require(
+        SchedulerCPUEnergyPoint(frequencyHz: 600, powerMicrowatts: 300),
+        "the first CPU's slow scheduler energy point is valid"),
+      Self.require(
+        SchedulerCPUEnergyPoint(frequencyHz: 1_200, powerMicrowatts: 600),
+        "the first CPU's fast scheduler energy point is valid"),
+      Self.require(
+        SchedulerCPUEnergyPoint(frequencyHz: 600, powerMicrowatts: 300),
+        "the second CPU's slow scheduler energy point is valid"),
+      Self.require(
+        SchedulerCPUEnergyPoint(frequencyHz: 1_200, powerMicrowatts: 600),
+        "the second CPU's fast scheduler energy point is valid"),
+    ]
+    let schedulerEnergyRanges = [
+      SchedulerCPUEnergyRange(offset: 0, count: 2),
+      SchedulerCPUEnergyRange(offset: 2, count: 2),
+    ]
+    energyModelCopy = schedulerEnergyPoints.withUnsafeBufferPointer { pointBuffer in
+      schedulerEnergyRanges.withUnsafeBufferPointer { rangeBuffer in
+        guard let schedulerModels = unsafe SchedulerCPUEnergyAccountingModel(
+          points: pointBuffer, ranges: rangeBuffer),
+          let copy = HostedKernelCPUEnergyModelCopy.pinCopy(of: schedulerModels)
+        else { preconditionFailure("the fixed pinned CPU energy model is valid") }
+        return copy
+      }
     }
-    energyModelStorage = UnsafeMutablePointer<CPUEnergyModelSet>.allocate(capacity: 1)
-    guard let energyModels = CPUEnergyModelSet(
-      points: UnsafeBufferPointer(start: energyPointStorage, count: 2),
-      ranges: UnsafeBufferPointer(start: energyRangeStorage, count: 2))
-    else { preconditionFailure("the fixed CPU energy model is valid") }
-    energyModelStorage.initialize(to: energyModels)
 
     energyAccountSlots = UnsafeMutableBufferPointer<EnergyAccountSlot>.allocate(capacity: 2)
     energyAccountSlots.initialize(repeating: EnergyAccountSlot())
@@ -272,12 +278,6 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   deinit {
     energyCounterSlots.deallocate()
     energyAccountSlots.deallocate()
-    energyModelStorage.deinitialize(count: 1)
-    energyModelStorage.deallocate()
-    energyRangeStorage.deinitialize(count: 2)
-    energyRangeStorage.deallocate()
-    energyPointStorage.deinitialize(count: 2)
-    energyPointStorage.deallocate()
     energyRunMemory.deallocate()
     for index in 1..<records.count {
       threadClocks.advanced(by: index).deinitialize(count: 1)
@@ -387,7 +387,7 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   }
 
   static func energyModels() -> UnsafePointer<CPUEnergyModelSet>? {
-    UnsafePointer(fixture.energyModelStorage)
+    fixture.energyModelCopy.models
   }
 
   static func energyAccount(thread: UInt64) -> EnergyAccount? {

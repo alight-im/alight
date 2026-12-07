@@ -251,12 +251,131 @@ public func checkEnergyAccountingModelInstance(
   else { return 0 }
   if let table = unsafe model.frequencyPoints(cpu: 0) {
     seen &+= UInt64(table.count)
-    if let first = unsafe table.baseAddress?.pointee {
-      if let power = unsafe model.powerMicrowatts(cpu: 0, frequencyHz: first.frequencyHz) {
+    if let first = table.baseAddress?.pointee {
+      if let power = model.powerMicrowatts(cpu: 0, frequencyHz: first.frequencyHz) {
         seen &+= UInt64(power)
       }
     }
   }
-  if unsafe model.powerMicrowatts(cpu: builtCPUCount, frequencyHz: 1) == nil { seen &+= 1 }
+  if model.powerMicrowatts(cpu: builtCPUCount, frequencyHz: 1) == nil { seen &+= 1 }
+  return seen
+}
+
+public struct CheckEnergyBinding: SchedulerEnergyDispatchBinding {
+  public var now: UInt64 = 0
+  public var frequency: UInt64 = 0
+  public var account: SchedulerEnergyAccount?
+
+  public init() {}
+
+  public mutating func monotonicNow() -> UInt64 { now }
+  public mutating func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {
+    thread == 1 ? account : nil
+  }
+  public mutating func frequencyHz(cpu: Int) -> UInt64 { frequency }
+}
+
+// Instantiate the fixed-memory dispatch-energy ledger and scheduler machine
+// adapter. The caller supplies aligned raw memory and a pinned validated
+// model; this function performs no allocation and returns evidence only so
+// the compiler cannot eliminate the generic boundary bodies.
+// Invariant: `memory` is valid for `byteCount`, 64-byte aligned, exclusive
+// and pinned for the duration of the composition it represents. `model` is
+// valid for the same duration.
+public func checkEnergyAccountingMachineInstance(
+  memory: UnsafeMutablePointer<UInt64>, wordCount: Int,
+  model: SchedulerCPUEnergyAccountingModel
+) -> UInt64 {
+  guard wordCount <= Int.max / 8 else { return 0 }
+  let memoryBytes = wordCount * 8
+  let raw = unsafe UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(memory), count: memoryBytes)
+  guard let bytes = SchedulerEnergyRunBook.byteCount(accountCount: 2, cpuCount: 1),
+    memoryBytes >= bytes,
+    let book = unsafe SchedulerEnergyRunBook(
+      id: 1, memory: raw, accountCount: 2, cpuCount: 1),
+    let account = book.openAccount(slot: 1, generation: 1)
+  else { return 0 }
+
+  var binding = CheckEnergyBinding()
+  binding.account = account
+  binding.frequency = 1
+  binding.now = 10
+  var machine = SchedulerEnergyAccountingMachine(
+    machine: CheckMachine(), binding: binding, runs: book, model: model, cpu: 0)
+  machine.beginCPUAccounting(executing: 1, charging: 1)
+  machine.binding.now = 20
+  machine.frequencyWriteAccepted(cpu: 0, hz: 1)
+  machine.binding.now = 30
+  machine.endCPUAccounting(executing: 1, charging: 1)
+  guard let delta = book.drainAccount(slot: 1) else { return 0 }
+  return delta.runtimeNs &+ delta.unmodelledNs &+ delta.microjoules &+ delta.femtojoules
+}
+
+// Instantiate the serialized object-owner surface in the same allocation-free
+// profile: generationed process accounts, live-list scanning and paging, and
+// trusted per-context GPU/display/radio counter accounting. This proves the
+// owner does not secretly depend on heap bookkeeping outside the dispatch
+// run book.
+// Invariant: `memory` is valid, aligned, exclusive and pinned as in
+// `SchedulerEnergyRunBook`; `accounts` and `counters` are valid for their
+// counts and zero-state owner storage. The function is compile evidence and
+// is not linked or run.
+public func checkEnergyAccountOwnerInstance(
+  memory: UnsafeMutablePointer<UInt64>, wordCount: Int,
+  accounts: UnsafeMutablePointer<SchedulerEnergyOwnerAccountSlot>, accountCount: Int,
+  counters: UnsafeMutablePointer<SchedulerEnergyCounterSlot>, counterCount: Int
+) -> UInt64 {
+  guard wordCount <= Int.max / 8 else { return 0 }
+  let memoryBytes = wordCount * 8
+  let raw = unsafe UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(memory), count: memoryBytes)
+  guard let bytes = SchedulerEnergyRunBook.byteCount(
+    accountCount: accountCount, cpuCount: 1),
+    memoryBytes >= bytes,
+    let book = unsafe SchedulerEnergyRunBook(
+      id: 2, memory: raw, accountCount: accountCount, cpuCount: 1)
+  else { return 0 }
+  let accountBuffer = unsafe UnsafeMutableBufferPointer(start: accounts, count: accountCount)
+  let counterBuffer = unsafe UnsafeMutableBufferPointer(start: counters, count: counterCount)
+  guard var owner = unsafe SchedulerEnergyAccountOwner(
+    id: 2, accounts: accountBuffer, counters: counterBuffer, runs: book),
+    let account = owner.openProcess(at: 0),
+    let counter = owner.bindCounter(
+      at: 0, for: account, source: .gpu, baseline: 10)
+  else { return 0 }
+
+  var seen = UInt64(owner.activeAccountCount)
+  if owner.report(counter, sequence: 1, cumulativeMicrojoules: 20) { seen &+= 1 }
+  if owner.finish(counter, sequence: 2, cumulativeMicrojoules: 30) { seen &+= 1 }
+  if let usage = owner.sample(account) {
+    seen &+= usage.microjoules &+ usage.runtimeNs &+ usage.unmodelledNs
+  }
+  if let sample = owner.sample(account, at: 30) {
+    seen &+= sample.usage.microjoules &+ (sample.unavailable ? 1 : 0)
+  }
+  var scanned = UInt64(0)
+  let scan = owner.sampleActiveAccounts { report in
+    scanned &+= UInt64(report.processSlot) &+ report.usage.microjoules
+  }
+  seen &+= UInt64(scan.activeAccounts + scan.sampledAccounts) &+ scanned
+  let instantScan = owner.sampleActiveAccounts(at: 30) { report in
+    scanned &+= report.usage.runtimeNs &+ (report.unavailable ? 1 : 0)
+  }
+  seen &+= UInt64(instantScan.unavailableAccounts) &+ scanned
+  var paged = UInt64(0)
+  if let cursor = owner.accounts(after: 0, limit: 1, yield: { report in
+    paged &+= UInt64(report.processSlot) &+ report.usage.microjoules
+  }) {
+    seen &+= cursor &+ paged
+  }
+  if let cursor = owner.accounts(after: 0, limit: 1, at: 30, yield: { report in
+    paged &+= report.usage.runtimeNs &+ (report.unavailable ? 1 : 0)
+  }) {
+    seen &+= cursor &+ paged
+  }
+  if let final = owner.close(account) {
+    seen &+= final.microjoules
+  }
   return seen
 }

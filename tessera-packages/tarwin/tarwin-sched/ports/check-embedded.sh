@@ -84,12 +84,20 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$tool" --module TarwinSchedPorts --sil "$dir/ports.sil" "$@"
     case $target in
         aarch64-*)
-            nice -n 10 "${CLANG:-clang}" --target=aarch64-none-elf -c \
-                "$here/Sources/TarwinSchedPortsAsm/Status.S" -o "$dir/Status.o"
-            for symbol in tarwin_sched_ports_fpsr_read tarwin_sched_ports_fpsr_write; do
-                llvm-nm -g "$dir/Status.o" | grep -q " T $symbol\$" || {
-                    echo "Status.S does not define $symbol" >&2; exit 1; }
-            done ;;
+            clang_target=aarch64-none-elf
+            symbols="tarwin_sched_ports_fpsr_read tarwin_sched_ports_fpsr_write tarwin_sched_ports_paravirtual_read_barrier" ;;
+        x86_64-*)
+            clang_target=x86_64-none-elf
+            symbols="tarwin_sched_ports_paravirtual_read_barrier" ;;
+        riscv64-*)
+            clang_target=riscv64-none-elf
+            symbols="tarwin_sched_ports_paravirtual_read_barrier" ;;
     esac
+    nice -n 10 "${CLANG:-clang}" --target="$clang_target" -c \
+        "$here/Sources/TarwinSchedPortsAsm/Status.S" -o "$dir/Status.o"
+    for symbol in $symbols; do
+        llvm-nm -g "$dir/Status.o" | grep -q " T $symbol\$" || {
+            echo "Status.S does not define $symbol" >&2; exit 1; }
+    done
     echo "Compiled TarwinSchedPorts: $target"
 done

@@ -72,6 +72,59 @@ final class HostedEnergyModelCopyTests: XCTestCase {
     }
   }
 
+  /// The pinned hosted copy is the object an owner can return from
+  /// `energyModels()`: exact points survive, empty firmware evidence remains
+  /// unmodelled, and later mutation of the source backing cannot rewrite the
+  /// already published certified copy.
+  func testPinnedCopyIsExactAndIndependentOfSourceBacking() {
+    let mutablePoints = UnsafeMutableBufferPointer<SchedulerCPUEnergyPoint>.allocate(capacity: 2)
+    mutablePoints.initialize(repeating: SchedulerCPUEnergyPoint(
+      frequencyHz: 600_000_000, powerMicrowatts: 80)!)
+    mutablePoints[1] = SchedulerCPUEnergyPoint(frequencyHz: 1_200_000_000, powerMicrowatts: 220)!
+    let ranges = [SchedulerCPUEnergyRange(offset: 0, count: 2), SchedulerCPUEnergyRange(offset: 2, count: 0)]
+    defer {
+      mutablePoints.deinitialize()
+      mutablePoints.deallocate()
+    }
+
+    ranges.withUnsafeBufferPointer { rangeBuffer in
+      guard let source = unsafe SchedulerCPUEnergyAccountingModel(
+        points: UnsafeBufferPointer(mutablePoints), ranges: rangeBuffer)
+      else { return XCTFail("valid source model refused") }
+      guard let pinned = HostedKernelCPUEnergyModelCopy.pinCopy(of: source)
+      else { return XCTFail("pinned copy refused") }
+      mutablePoints[0] = SchedulerCPUEnergyPoint(frequencyHz: 600_000_000, powerMicrowatts: 999)!
+      XCTAssertEqual(pinned.cpuCount, 2)
+      XCTAssertEqual(pinned.pointCount, 2)
+      XCTAssertEqual(
+        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 600_000_000), 80)
+      XCTAssertEqual(
+        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 1_200_000_000), 220)
+      XCTAssertNil(
+        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 900_000_000))
+      XCTAssertNil(
+        pinned.models.pointee.powerMicrowatts(cpu: 1, frequencyHz: 600_000_000))
+    }
+  }
+
+  /// A machine whose CPUs have no certified operating points is still a
+  /// valid pinned model: every frequency is unmodelled rather than charged at
+  /// an invented neighboring rate.
+  func testPinnedCopyPreservesExplicitlyEmptyFirmwareEvidence() {
+    let ranges = [SchedulerCPUEnergyRange(offset: 0, count: 0)]
+    let points = UnsafeBufferPointer<SchedulerCPUEnergyPoint>(start: nil, count: 0)
+    ranges.withUnsafeBufferPointer { rangeBuffer in
+      guard let source = unsafe SchedulerCPUEnergyAccountingModel(
+        points: points, ranges: rangeBuffer)
+      else { return XCTFail("empty source model refused") }
+      guard let pinned = HostedKernelCPUEnergyModelCopy.pinCopy(of: source)
+      else { return XCTFail("empty pinned copy refused") }
+      XCTAssertEqual(pinned.cpuCount, 1)
+      XCTAssertEqual(pinned.pointCount, 0)
+      XCTAssertNil(pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 1_000_000_000))
+    }
+  }
+
   /// Copying is boot-time work linear in certified operating points. This
   /// benchmark keeps machine width visible without introducing per-dispatch
   /// copying or scanning.

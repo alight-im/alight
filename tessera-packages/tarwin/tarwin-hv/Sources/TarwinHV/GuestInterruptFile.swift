@@ -217,3 +217,100 @@ public struct GuestInterruptFile {
     for index in enabled.indices { enabled[index] = 0 }
   }
 }
+
+/// Register set 5 on rv64: the complete architectural state of one IMSIC
+/// guest interrupt file. The transport is architecture-independent even
+/// though this layout is rv64-specific; the backing knows which interrupt
+/// controller the machine was created with.
+///
+/// Word zero is the configured last identity. It is consistency evidence,
+/// not a resize operation: a restore into a file of another size is not the
+/// same machine state. Word one is EIDELIVERY bit zero, word two
+/// EITHRESHOLD, words three through thirty-four are the thirty-two pending
+/// bitmap banks and words thirty-five through sixty-six the enabled banks.
+/// Banks above the configured file size are zero in a capture and must be
+/// zero in a restore. The fixed maximum keeps transfer cost independent of
+/// how many interrupts are pending.
+public struct RVInterruptFileState: Equatable, Sendable {
+  public static let wordCount = 67
+  public static let lastIdentityWord = 0
+  public static let deliveryWord = 1
+  public static let thresholdWord = 2
+  public static let pendingWordBase = 3
+  public static let enabledWordBase = 35
+
+  public var words: InlineArray<67, UInt64>
+
+  public init() { words = .init(repeating: 0) }
+
+  public init?(_ buffer: UnsafeBufferPointer<UInt64>) {
+    guard buffer.count == Self.wordCount else { return nil }
+    words = .init(repeating: 0)
+    for index in 0..<Self.wordCount { words[index] = buffer[index] }
+  }
+
+  public func copy(into buffer: UnsafeMutableBufferPointer<UInt64>) {
+    precondition(buffer.count == Self.wordCount)
+    for index in 0..<Self.wordCount { buffer[index] = words[index] }
+  }
+
+  public static func == (a: RVInterruptFileState, b: RVInterruptFileState) -> Bool {
+    for index in 0..<wordCount where a.words[index] != b.words[index] { return false }
+    return true
+  }
+}
+
+extension GuestInterruptFile {
+  /// Capture the complete file in the register-set transport shape. The
+  /// result is a snapshot only; no pending edge is claimed and no delivery
+  /// control changes.
+  public func capture() -> RVInterruptFileState {
+    var state = RVInterruptFileState()
+    state.words[RVInterruptFileState.lastIdentityWord] = UInt64(lastID)
+    state.words[RVInterruptFileState.deliveryWord] = delivery ? 1 : 0
+    state.words[RVInterruptFileState.thresholdWord] = UInt64(threshold)
+    for bank in 0..<32 {
+      state.words[RVInterruptFileState.pendingWordBase + bank] =
+        bank < bankCount ? pending[bank] : 0
+      state.words[RVInterruptFileState.enabledWordBase + bank] =
+        bank < bankCount ? enabled[bank] : 0
+    }
+    return state
+  }
+
+  /// Replace the whole file with one `capture` could have produced for a
+  /// file of this size. False leaves every bit unchanged. The prevalidation
+  /// is what makes restoration transactional: malformed bitmap evidence is
+  /// rejected before pending or enabled state is replaced, rather than
+  /// producing a half-migrated interrupt file.
+  public mutating func restore(_ state: RVInterruptFileState) -> Bool {
+    guard state.words[RVInterruptFileState.lastIdentityWord] == UInt64(lastID),
+      state.words[RVInterruptFileState.deliveryWord] <= 1,
+      state.words[RVInterruptFileState.thresholdWord] <= IMSICIndirectRegister.maximumIdentity
+    else { return false }
+
+    for bank in 0..<32 {
+      let pendingBits = state.words[RVInterruptFileState.pendingWordBase + bank]
+      let enabledBits = state.words[RVInterruptFileState.enabledWordBase + bank]
+      let remaining = Int(lastID) + 1 - bank * 64
+      let implemented: UInt64
+      if remaining >= 64 { implemented = UInt64.max }
+      else if remaining > 0 { implemented = (UInt64(1) << UInt64(remaining)) - 1 }
+      else { implemented = 0 }
+      guard pendingBits & ~implemented == 0, enabledBits & ~implemented == 0 else { return false }
+      if bank == 0 {
+        // Identity zero is reserved by the architecture and can never be
+        // pending or enabled in a file produced by the operations above.
+        guard pendingBits & 1 == 0, enabledBits & 1 == 0 else { return false }
+      }
+    }
+
+    delivery = state.words[RVInterruptFileState.deliveryWord] == 1
+    threshold = UInt16(state.words[RVInterruptFileState.thresholdWord])
+    for bank in 0..<32 {
+      pending[bank] = state.words[RVInterruptFileState.pendingWordBase + bank]
+      enabled[bank] = state.words[RVInterruptFileState.enabledWordBase + bank]
+    }
+    return true
+  }
+}

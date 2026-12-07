@@ -12,7 +12,7 @@ enum TarwinNestedVirtualization {
         DocText("The register page is a control contract").docHeading(1).tocID("control-contract")
 
         DocText(#"""
-        The guest-visible control state is a four-KiB register page on machines whose virtual bits fit that page and a sixteen-KiB page where wider control state requires it. Slots zero through fifty-one are architecturally assigned and their reserved bits are validated exactly. A malformed control image never selects a partial inner CPU. Writes are atomic across all slots: the coordinator preflights every slot, publishes the complete accepted image, and rolls back publication if any piece is invalid. This removes the dangerous intermediate state in which a vCPU appears half-entered or half-configured.
+        The guest-visible control state is a four-KiB register page on machines whose virtual bits fit that page and a sixteen-KiB page where wider control state requires it. Slots zero through fifty-three are architecturally assigned and their reserved bits are validated exactly. A malformed control image never selects a partial inner CPU. Writes are atomic across all slots: the coordinator preflights every slot, publishes the complete accepted image, and rolls back publication if any piece is invalid. This removes the dangerous intermediate state in which a vCPU appears half-entered or half-configured.
         """#)
 
         DocText(#"""
@@ -37,6 +37,10 @@ enum TarwinNestedVirtualization {
 
         DocText(#"""
         This evidence-bearing design is what makes nested translation testable without host execution. Portable behavioral tests can use real radix-table bytes and exact architectural encodings, while hardware coordinators can later supply real processor entry and interception. Passing bytes through without modeling those rules would make the TVISA interpreter fast-looking but architecturally meaningless.
+        """#)
+
+        DocText(#"""
+        On aarch64 the stage-one regime is architecturally two banks rather than one table plus an address-size limit. Slots nine and ten are the low TTBR0-style bank. When control bit thirteen is admitted, slots fifty-two and fifty-three carry an independently configured high TTBR1-style bank: its own virtual width, physical width, granule, feature evidence and root. Translation first determines canonical ownership. Bits above the low width must be zero for TTBR0, while the same bits must all be one for TTBR1; the hole between those forms faults before either table is read. Once a half owns an address, the same evidence-bearing radix walker performs table access, hierarchical permission filtering and access-state updates. The high bit has no x64 or rv64 meaning and is malformed in direct translation; when it is clear, both high-half slots are reserved zero so an accidental later write cannot activate stale state.
         """#)
 
         DocText(#"""

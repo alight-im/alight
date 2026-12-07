@@ -75,7 +75,9 @@ private func withRecoveryHarness(
                                 submissions: submissions, commands: commands,
                                 timelineOperations: operations, timelineStates: timelines,
                                 queueStates: queueStates),
-                              var queues = KMetalCommandQueueTable(slots: queueSlots),
+                              var queues = KMetalCommandQueueTable(
+                                slots: queueSlots, adapter: 31, admissionEpoch: 7001,
+                                realtimeCapacity: 8, lowLatencyPresentationCapacity: 8),
                               var buffers = KMetalBufferTable(slots: bufferSlots),
                               var space = KMetalAddressAllocator(
                                 base: 0x5000_0000_0000, bytes: 1 << 22, granuleBytes: 0x1000,

@@ -69,7 +69,9 @@ private func withAcceleratorScheduler(
             var scheduler = KMetalAcceleratorScheduler(
               batches: batches, lanes: lanes, queues: ordering,
               lanesPerBatch: lanesPerBatch, facts: facts),
-            var queues = KMetalCommandQueueTable(slots: queueSlots),
+            var queues = KMetalCommandQueueTable(
+              slots: queueSlots, adapter: 31, admissionEpoch: 7001,
+              realtimeCapacity: 8, lowLatencyPresentationCapacity: 8),
             let context = KMetalContext(
               process: 5, adapter: 31, id: 44, epoch: 7,
               operations: KMetalOperation.compute),

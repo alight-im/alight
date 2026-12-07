@@ -17,6 +17,7 @@ let package = Package(
   products: [.library(name: "TarwinSchedPorts", targets: ["TarwinSchedPorts"])],
   dependencies: [
     .package(path: ".."),
+    .package(path: "../../tarwin-time"),
     .package(path: "../../tarwin-arch-aarch64"),
     .package(path: "../../tarwin-arch-rv64"),
     .package(path: "../../tarwin-arch-x64"),
@@ -30,6 +31,7 @@ let package = Package(
       dependencies: [
         "TarwinSchedPortsAsm",
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
         .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
@@ -40,6 +42,7 @@ let package = Package(
       dependencies: [
         "TarwinSchedPorts",
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
         .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
