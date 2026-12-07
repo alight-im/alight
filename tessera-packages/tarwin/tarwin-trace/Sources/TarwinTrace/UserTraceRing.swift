@@ -84,6 +84,24 @@ public struct UserTraceRingMemory: @unchecked Sendable {
     self.capacity = capacity
   }
 
+  /// Bind a region the kernel already initialized as a canonical ring without
+  /// zeroing or republishing any of its bytes. This is the producer-side form
+  /// LibTessera uses after a Memory object is mapped into the process: the
+  /// object lifecycle owns initialization, while the thread runtime must only
+  /// validate geometry and use the ring. Nil when the header, capacity or
+  /// alignment is not the exact canonical ring being bound.
+  public init?(bindingInitialized region: UnsafeMutableRawBufferPointer, capacity: UInt64) {
+    guard let bytes = UserTraceRingLayout.regionBytes(capacity: capacity),
+      let base = region.baseAddress,
+      UInt64(region.count) >= bytes,
+      UInt(bitPattern: base) & UInt(UserTraceRingLayout.pageBytes - 1) == 0,
+      let view = UserTraceRingView(mapping: region),
+      view.capacity == capacity
+    else { return nil }
+    self.base = base
+    self.capacity = capacity
+  }
+
   /// The consumer's tail as the trace service last published it. Untrusted.
   @inlinable
   public func consumed() -> UInt64 {
@@ -132,6 +150,23 @@ public struct UserTraceThreadRing: ~Copyable {
   /// this initialization succeeds.
   public init?(region: UnsafeMutableRawBufferPointer, capacity: UInt64, thread: UInt64) {
     guard let memory = UserTraceRingMemory(region: region, capacity: capacity),
+      let producer = UserTraceProducer(thread: thread, capacity: capacity)
+    else { return nil }
+    self.memory = memory
+    self.producer = producer
+  }
+
+  /// Bind a ring already initialized by the kernel object lifecycle without
+  /// zeroing it. This is the canonical LibTessera/thread-runtime entry point
+  /// for a process mapping of a ring Memory object: initialization happened
+  /// before the mapping existed, while this value only admits the exact wire
+  /// geometry and performs later writes without a system call.
+  public init?(
+    bindingInitialized region: UnsafeMutableRawBufferPointer,
+    capacity: UInt64, thread: UInt64
+  ) {
+    guard let memory = UserTraceRingMemory(
+      bindingInitialized: region, capacity: capacity),
       let producer = UserTraceProducer(thread: thread, capacity: capacity)
     else { return nil }
     self.memory = memory

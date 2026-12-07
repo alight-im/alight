@@ -1,5 +1,7 @@
-// Modern virtio-net, 12-byte header, independent queue pairs. This path implements
-// completed TX checksums; do not advertise GSO, UFO, mergeable RX or hash reports.
+// Fixed-header virtio-net helpers used by the original independent queue-pair
+// model. This small policy path is deliberately limited to the 12-byte header
+// and completed TX checksums; the PCI device model owns feature negotiation,
+// including extended headers when HASH_REPORT is negotiated.
 public struct NetPolicy {
   public let mtu: UInt64
   public let checksum: Bool

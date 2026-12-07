@@ -152,6 +152,60 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   return published
 }
 
+/// Publish one synchronous debug trap through the canonical machine-control
+/// trap composition and this serial line's fixed output storage.
+///
+/// This is the serial transport's concrete half of `debugMachineTrap`: the
+/// trap supplies machine evidence, the controller owns stopping processor,
+/// breakpoint, step and closeout semantics, and this wrapper owns UART output
+/// failure. If fixed output storage overflows while a stop packet is being
+/// formed, the session is abandoned through `closeout`, the partial packet is
+/// erased and no truncated reply is transmitted. `closeout` must be the
+/// machine-control disconnect closeout (which may defer or fail closed), not
+/// an unconditional board resume that bypasses breakpoint or step state.
+/// `hardwareTrapCause` and `clearHardware` are the architecture backend's
+/// trap classifier and machine-wide withdrawal; a composition that admits
+/// hardware debugging passes the same backend operations to this trap path,
+/// breakpoint insertion and disconnect closeout.
+@discardableResult
+public func machineTrapDebugSerialTransport<Registers: DebugSerialRegisters>(
+  cpu: UInt32,
+  programCounter: UInt64,
+  singleStep: Bool,
+  trapRegisters: (UInt32) -> UInt8,
+  line: PolledSerial16550<Registers>,
+  transport: inout DebugTransport,
+  control: inout DebugMachineControl,
+  board: borrowing DebugStopBoard,
+  breakpoints: inout DebugBreakpointTable,
+  readRegister: (UInt32, UInt64) -> UInt8,
+  writeRegister: (UInt32, UInt64, UInt8) -> Bool,
+  writeMemory: (UInt64, UInt8) -> Bool,
+  restoreOwn: (UInt32, UInt8) -> Void,
+  resumeWait: () -> Bool,
+  closeout: () -> Void,
+  output: inout DebugOutputBuffer,
+  hardwareTrapCause: (UInt32, UInt64) -> DebugStopCause? = { _, _ in nil },
+  clearHardware: () -> Bool = { true }
+) -> DebugMachineTrapOutcome {
+  let outcome = debugMachineTrap(
+    cpu: cpu, programCounter: programCounter, singleStep: singleStep,
+    trapRegisters: trapRegisters,
+    transport: &transport, control: &control,
+    board: board, breakpoints: &breakpoints,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: writeMemory, restoreOwn: restoreOwn,
+    resumeWait: resumeWait, send: { output.write($0) },
+    hardwareTrapCause: hardwareTrapCause, clearHardware: clearHardware)
+  if output.overflowed {
+    transport.disconnect(resumeAll: closeout)
+    output.removeAll()
+    return outcome
+  }
+  drainDebugSerialOutput(line: line, output: &output)
+  return outcome
+}
+
 /// Publish a synchronous all-CPU stop whose reply carries the stopped
 /// thread's expedited frame-pointer, stack-pointer and program-counter
 /// evidence. The register accessors must denote exactly the captured set of

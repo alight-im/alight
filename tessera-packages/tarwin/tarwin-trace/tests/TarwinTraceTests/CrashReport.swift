@@ -6,7 +6,9 @@ private struct CrashFixture: CrashSnapshot {
   var process: UInt64 = 77
   var thread: UInt64 = 88
   var runtimeCode: UInt32 = 12
+  var crashCause: CrashReportCause = .exception
   var faultAddress: UInt64 = 0x1122_3344_5566_7788
+  var retiredMemoryPage: UInt64 = 0
   var signingSource: UInt8 = 2
   var developerMode: UInt8 = 0
   var applicationIdentifierBytes: UInt16 = 4
@@ -54,6 +56,36 @@ func crashReportPreservesTheWholeLibTesseraFaultReason() {
   // must carry its high bits rather than narrowing the exception identity to
   // the small numeric values currently listed for Swift runtime traps.
   #expect(Array(bytes[17..<21]) == [0x12, 0, 0, 0x80])
+}
+
+@Test
+func memoryErrorCrashReportCarriesItsCauseAndRetiredPhysicalPage() {
+  var fixture = CrashFixture()
+  fixture.crashCause = .memoryError
+  fixture.retiredMemoryPage = 0x0000_0004_2000_0000
+  let ordinaryBytes = untruncatedCrashReportBytes(CrashFixture())
+  let memoryErrorBytes = untruncatedCrashReportBytes(fixture)
+  #expect(ordinaryBytes == 106 && memoryErrorBytes == 119)
+
+  var bytes = [UInt8](repeating: 0, count: 119)
+  #expect(captureCrashReport(
+    fixture, capacity: 119, put: { bytes[Int($0)] = $1 }, persist: {}))
+  let validation = validateCrashReport(119, { bytes[Int($0)] })
+  #expect(
+    validation?.length == 119 && validation?.cause == .memoryError
+      && validation?.retiredMemoryPage == 0x0000_0004_2000_0000
+      && validation?.process == 77 && validation?.storedFrameCount == 2)
+
+  // The cause/page relation is input validity, not a rendering convention:
+  // neither an ordinary exception claiming a retired page nor a memory error
+  // without one can become transport evidence.
+  fixture.crashCause = .exception
+  #expect(!captureCrashReport(fixture, capacity: 119, put: { _, _ in }, persist: {}))
+  #expect(untruncatedCrashReportBytes(fixture) == nil)
+  fixture.crashCause = .memoryError
+  fixture.retiredMemoryPage = 0
+  #expect(!captureCrashReport(fixture, capacity: 119, put: { _, _ in }, persist: {}))
+  #expect(untruncatedCrashReportBytes(fixture) == nil)
 }
 
 @Test
@@ -114,6 +146,33 @@ func crashReportValidationRejectsNoncanonicalOrderAndInconsistentFrameCounts() {
 }
 
 @Test
+func crashReportValidationRejectsAnUnknownCauseEvenWithAValidContainerChecksum() {
+  var canonical = [UInt8](repeating: 0, count: 106)
+  #expect(captureCrashReport(
+    CrashFixture(), capacity: 106, put: { canonical[Int($0)] = $1 }, persist: {}))
+
+  var unknown = [UInt8](repeating: 0, count: 106)
+  var rewrite = CrashReportWriter(capacity: 106)
+  let rewriteBegan = rewrite.begin({ unknown[Int($0)] = $1 }, {})
+  #expect(rewriteBegan)
+  let fixed = rewrite.section(
+    1, 40,
+    { index in
+      // Same report, same lengths and a valid fresh CRC; only the cause byte
+      // is outside the version-3 enumeration.
+      index == 7 ? 2 : canonical[17 + Int(index)]
+    }, { unknown[Int($0)] = $1 })
+  let application = rewrite.section(2, 4, { canonical[62 + Int($0)] }, { unknown[Int($0)] = $1 })
+  let team = rewrite.section(3, 3, { canonical[71 + Int($0)] }, { unknown[Int($0)] = $1 })
+  let registers = rewrite.section(4, 2, { canonical[79 + Int($0)] }, { unknown[Int($0)] = $1 })
+  let frames = rewrite.section(5, 20, { canonical[86 + Int($0)] }, { unknown[Int($0)] = $1 })
+  #expect(fixed && application && team && registers && frames)
+  let rewriteCommitted = rewrite.commit({ unknown[Int($0)] = $1 }, {})
+  #expect(rewriteCommitted)
+  #expect(validateCrashReport(106, { unknown[Int($0)] }) == nil)
+}
+
+@Test
 func crashReportValidationDecodesItsWholeCanonicalShapeAndPayloadAccessors() {
   var bytes = [UInt8](repeating: 0, count: 106)
   #expect(captureCrashReport(
@@ -122,6 +181,7 @@ func crashReportValidationDecodesItsWholeCanonicalShapeAndPayloadAccessors() {
   #expect(
     validation != nil && validation?.length == 106 && validation?.process == 77
       && validation?.thread == 88 && validation?.runtimeCode == 12
+      && validation?.cause == .exception && validation?.retiredMemoryPage == 0
       && validation?.faultAddress == 0x1122_3344_5566_7788
       && validation?.signingSource == 2 && validation?.developerMode == false
       && validation?.truncated == false

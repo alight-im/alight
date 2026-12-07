@@ -162,7 +162,7 @@ final class HostedDeepTimerMachineTests: XCTestCase {
       reference: nil, originCounter: originCounter),
       let clock = unsafe DeepTimePageClock(
         freshPage: page, start: start, clockResource: clockResource,
-        powerResource: powerResource, verificationCounter: originCounter)
+        powerResource: powerResource, verificationCounter: { originCounter })
     else { return nil }
     let pointer = UnsafeMutablePointer<DeepTimePageClock>.allocate(capacity: 1)
     pointer.initialize(to: consume clock)
@@ -293,6 +293,8 @@ final class HostedDeepTimerMachineTests: XCTestCase {
     let ready = Atomic<Bool>(false)
     let serviced = Atomic<UInt64>(0)
     let remoteStorage = storage1
+    let remoteUTCKey = try XCTUnwrap(storage1.utcSourceKey)
+    let localUTCKey = try XCTUnwrap(storage0.utcSourceKey)
 
     // CPU 1 lives on its own host thread and serves only its own lane,
     // exactly as the target-CPU half of the rendezvous requires.
@@ -309,12 +311,9 @@ final class HostedDeepTimerMachineTests: XCTestCase {
       while !done.load(ordering: .acquiring) {
         machine.waitForInterrupt()
         guard rig.rendezvous.pointee.requestedRefresh(on: 1) != nil else { continue }
-        let outcome = deepServeClockRefresh(
-          on: 1, clock: rig.clock.pointee, lane: &remoteStorage.lane.pointee,
-          hardware: &hardware, rendezvous: rig.rendezvous.pointee,
-          republishExternal: { lane, clocks, counter in
-            remoteStorage.republishUTC(&lane, clocks, counter)
-          })
+        let outcome = remoteStorage.utcQueue.pointee.serveClockRefresh(
+          on: 1, clock: rig.clock.pointee, into: &remoteStorage.lane.pointee,
+          key: remoteUTCKey, hardware: &hardware, rendezvous: rig.rendezvous.pointee)
         if case .acknowledged(let ticket, _) = outcome {
           serviced.store(ticket, ordering: .releasing)
         }
@@ -337,15 +336,12 @@ final class HostedDeepTimerMachineTests: XCTestCase {
       }
       let targets = [0, 1]
       let result = targets.withUnsafeBufferPointer { targetBuffer in
-        unsafe deepStepUTCAndRefreshMachine(
-          to: 4 * second, clock: &rig.clock.pointee, lane: &storage0.lane.pointee,
-          hardware: &hardware, authorizedBy: clockResource,
+        unsafe storage0.utcQueue.pointee.stepUTCAndRefreshMachine(
+          to: 4 * second, clock: &rig.clock.pointee, into: &storage0.lane.pointee,
+          key: localUTCKey, hardware: &hardware, authorizedBy: clockResource,
           rendezvous: rig.rendezvous.pointee,
           initiatingCpu: 0, targets: targetBuffer,
-          kick: { cpu, _ in machine.sendReschedule(to: cpu) },
-          republishExternal: { lane, clocks, counter in
-            storage0.republishUTC(&lane, clocks, counter)
-          })
+          kick: { cpu, _ in machine.sendReschedule(to: cpu) })
       }
       guard case .pending(let ticket, let local) = result else {
         XCTFail("a two-target rendezvous starts pending, got \(result)")
@@ -876,6 +872,199 @@ final class HostedDeepTimerMachineTests: XCTestCase {
     done.store(true, ordering: .releasing)
     _ = machine.sendReschedule(to: 1)
     owner.join()
+  }
+
+  // MARK: CPU offline on the machine
+
+  /// Produce real secondary-admission evidence with the peer serving its
+  /// rounds from inside the asker's waiting, exactly as it would on its own
+  /// CPU between the asker's bracketed counter reads.
+  private func scriptedSecondaryProof(cpu: Int) -> DeepCounterEpochProof? {
+    guard var sequencer = DeepCounterRoundSequencer() else { return nil }
+    let exchange = CounterExchange()
+    var now = UInt64(4_000_000)
+    var served = UInt64(0)
+    var looks = 0
+    return deepAdmitSecondaryClockCPU(
+      cpu: cpu, frequency: second, exchange: exchange, sequencer: &sequencer,
+      counter: { now },
+      waiting: {
+        looks += 1
+        now &+= 1_000_000
+        if let round = exchange.answer(after: served, counter: { now }, waiting: { false }) {
+          served = round
+        }
+        return looks < 100_000
+      }
+    ).proof
+  }
+
+  /// CPU-offline evacuation is exact machine behavior, not a host-model
+  /// property: the departing CPU's comparator is disarmed on its own CPU,
+  /// exact ownership of every lane-owned timer moves to the survivor in one
+  /// serialized operation, the survivor's real machine comparator is
+  /// programmed from the migrated windows, and each migrated timer fires
+  /// through that comparator at the deadline it was armed with — never
+  /// early, never dropped and never re-armed with recomputed slack.
+  func testCPUOfflineEvacuationFiresMigratedTimersOnTheSurvivingMachineComparator() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
+    let log = InterruptLog()
+    machine.setInterruptHandler { interrupt in log.add(cpu: interrupt.cpu, source: interrupt.source) }
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { page.deallocate() }
+    let clock = try XCTUnwrap(makeClock(page: page))
+
+    let admissionSlots = UnsafeMutableBufferPointer<DeepClockAdmissionSlot>.allocate(capacity: 2)
+    admissionSlots.initialize(repeating: DeepClockAdmissionSlot())
+    defer { admissionSlots.deinitialize(); admissionSlots.deallocate() }
+    guard let admission = unsafe DeepMachineClockAdmission(
+      storage: admissionSlots, frequency: second, bootCPU: 0)
+    else {
+      XCTFail("admission table refused valid fixed storage")
+      return
+    }
+    let admissionPointer = UnsafeMutablePointer<DeepMachineClockAdmission>.allocate(capacity: 1)
+    admissionPointer.initialize(to: consume admission)
+    defer { admissionPointer.deallocate() }
+    let proof1 = try XCTUnwrap(scriptedSecondaryProof(cpu: 1))
+    XCTAssertNil(admissionPointer.pointee.record(cpu: 1, outcome: .admitted(proof1)))
+    XCTAssertEqual(
+      admissionPointer.pointee.refreshParticipation(forCPU: 1), .participating)
+
+    let source = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 2_011, utcIdentity: 301))
+    let destination = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 3_011, utcIdentity: 302))
+
+    // The departing CPU arms its own lane and programs its own machine
+    // comparator, then quiesces: eviction evidence is produced on the CPU
+    // that is going away, exactly as hotplug requires.
+    let quiesceRun: DeepTimerLaneOfflineQuiesceOutcome?? = machine.run(cpu: 1) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      let counter = hardware.readCounter()
+      guard let clocks = clock.pointee.withKernelClocks(counter: counter, { clocks, _ in clocks })
+      else { return nil }
+      guard source.lane.pointee.arm(
+        on: .boot, deadline: 2 * second, clock: clocks, counter: counter,
+        tolerance: .strict, cookie: 31) != nil,
+        source.lane.pointee.arm(
+          on: .monotonic, deadline: 4 * second, clock: clocks, counter: counter,
+          tolerance: .strict, cookie: 32) != nil,
+        source.lane.pointee.arm(
+          on: .boot, deadline: 10 * second, clock: clocks, counter: counter,
+          tolerance: .strict, cookie: 33) != nil
+      else { return nil }
+      guard case .armed(let compare, _, _) = source.lane.pointee.replanComparator(
+        clock: clocks, hardware: &hardware), compare == 2 * second
+      else { return nil }
+      return deepQuiesceTimerLaneForCPUOffline(
+        cpu: 1, admission: admissionPointer.pointee,
+        lane: &source.lane.pointee, hardware: &hardware)
+    }
+    let quiesce = try XCTUnwrap(try XCTUnwrap(quiesceRun))
+    guard case .quiesced(let quiesceProof) = quiesce else {
+      XCTFail("CPU 1 did not quiesce its lane: \(String(describing: quiesce))")
+      return
+    }
+    XCTAssertTrue(quiesceProof.comparatorDisarmed)
+    XCTAssertEqual(quiesceProof.cpu, 1)
+    XCTAssertEqual(source.lane.pointee.timerCount, 3)
+
+    // The survivor performs the whole evacuation in one residence on its own
+    // CPU: migration, comparator repair and withholding are one operation,
+    // and the migrated timers then fire through the real machine comparator.
+    machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 3)
+      defer { entries.deallocate() }
+      let outcome = unsafe deepEvacuateOfflineTimerLane(
+        proof: quiesceProof,
+        source: &source.lane.pointee, destination: &destination.lane.pointee,
+        admission: admissionPointer.pointee, destinationCPU: 0,
+        clock: clock.pointee, destinationHardware: &hardware,
+        output: entries)
+      guard case .complete(let evacuation) = outcome else {
+        XCTFail("evacuation did not complete: \(outcome)")
+        return
+      }
+      XCTAssertEqual(evacuation.moved, 3)
+      XCTAssertTrue(evacuation.sourceComparatorDisarmed)
+      XCTAssertEqual(
+        evacuation.destinationComparator,
+        .armed(counter: 2 * second, changed: true, uncertain: false))
+      XCTAssertEqual(evacuation.withholding, .withheld)
+      XCTAssertEqual(
+        admissionPointer.pointee.refreshParticipation(forCPU: 1), .withheld)
+
+      let movedCookies = (0..<3).map { entries[$0].cookie }.sorted()
+      XCTAssertEqual(movedCookies, [31, 32, 33])
+      for entry in 0..<3 {
+        if entries[entry].cookie == 32 {
+          XCTAssertEqual(entries[entry].domain, .monotonic)
+        } else {
+          XCTAssertEqual(entries[entry].domain, .boot)
+        }
+      }
+      XCTAssertEqual(source.lane.pointee.timerCount, 0)
+      XCTAssertEqual(destination.lane.pointee.timerCount, 3)
+
+      guard let clocks = clock.pointee.withKernelClocks(
+        counter: machine.counter(), { clocks, _ in clocks })
+      else {
+        XCTFail("kernel clock unavailable after evacuation")
+        return
+      }
+
+      machine.advanceCounter(by: 2 * second - 1)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 0,
+        "the migrated comparator cannot fire before the first window closes")
+
+      machine.advanceCounter(by: 1)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 1)
+      var expirations = Array(
+        repeating: DeepTimerExpiration(domain: .boot, expiration: TimerExpiration(
+          cookie: 0, expirations: 0, firedAt: 0, more: false)),
+        count: 4)
+      let first = expirations.withUnsafeMutableBufferPointer { output in
+        unsafe destination.lane.pointee.serviceComparatorInterrupt(
+          clock: clocks, hardware: &hardware, into: output)
+      }
+      XCTAssertEqual(first.drained, 1)
+      XCTAssertEqual(expirations[0].expiration.cookie, 31)
+      XCTAssertEqual(expirations[0].expiration.firedAt, 2 * second)
+      XCTAssertEqual(
+        first.update, .armed(counter: 4 * second, changed: true, uncertain: false),
+        "draining the earliest migrated timer reprograms the next exact window")
+
+      machine.advanceCounter(by: 2 * second)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 2)
+      let secondService = expirations.withUnsafeMutableBufferPointer { output in
+        unsafe destination.lane.pointee.serviceComparatorInterrupt(
+          clock: clocks, hardware: &hardware, into: output)
+      }
+      XCTAssertEqual(secondService.drained, 1)
+      XCTAssertEqual(expirations[0].expiration.cookie, 32)
+      XCTAssertEqual(expirations[0].expiration.firedAt, 4 * second)
+      XCTAssertEqual(
+        secondService.update, .armed(counter: 10 * second, changed: true, uncertain: false))
+
+      machine.advanceCounter(by: 6 * second)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 3)
+      let third = expirations.withUnsafeMutableBufferPointer { output in
+        unsafe destination.lane.pointee.serviceComparatorInterrupt(
+          clock: clocks, hardware: &hardware, into: output)
+      }
+      XCTAssertEqual(third.drained, 1)
+      XCTAssertEqual(expirations[0].expiration.cookie, 33)
+      XCTAssertEqual(expirations[0].expiration.firedAt, 10 * second)
+      XCTAssertEqual(third.update, .idle(cancelled: false, uncertain: false))
+      XCTAssertEqual(log.timerCount(for: 1), 0,
+        "the offlined CPU's comparator never fires after evacuation")
+    }
   }
 
 }

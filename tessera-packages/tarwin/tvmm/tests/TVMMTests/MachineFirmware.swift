@@ -79,6 +79,10 @@ private func machineFixture() -> MachineFirmwareFixture? {
     return
   }
   let root = firmware.root
+  #expect(firmware.ram == fixture.ram)
+  #expect(firmware.machineReservations == [
+    fixture.ecam, fixture.pciMemory, fixture.distributor, fixture.redistributor, fixture.its,
+  ])
   #expect(machineProperty(root, "compatible") == fdtString("tessera,tvmm"))
   #expect(machineCells(machineProperty(root, "interrupt-parent") ?? []) == [1])
 

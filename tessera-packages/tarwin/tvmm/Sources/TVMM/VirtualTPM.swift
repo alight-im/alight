@@ -1,16 +1,27 @@
 // A bounded TPM 2.0 measured-boot device for one VM. The implemented profile
 // is a SHA-256 PCR bank, exact PCR extend/event/reset behavior, one-shot
-// SHA-256 hashing, TPM-controlled entropy, capability discovery, self-test
-// evidence and the ordinary/counter NV commands used by Tarwin's boot chain.
-// Unsupported TPM commands receive the architectural TPM_RC_COMMAND_CODE
-// rather than being approximated. Host entropy and platform/NV authorization
-// values are machine inputs; the device never synthesizes either.
+// SHA-256 hashing, TPM-controlled entropy, monotonic clock evidence,
+// capability discovery, self-test evidence and the ordinary/counter NV
+// commands used by Tarwin's boot chain, including authorized read/write
+// locking and exact reset-boundary NV behavior. Unsupported TPM commands
+// receive the architectural TPM_RC_COMMAND_CODE rather than being
+// approximated. Host entropy, monotonic time and platform/NV authorization
+// values are machine inputs; the device never synthesizes any of them.
 
 public protocol VirtualTPMEntropySource: AnyObject {
   /// Return exactly count fresh bytes, or nil when the VM-scoped entropy
   /// service cannot supply them. Returning fewer bytes would make a partial
   /// TPM2_GetRandom answer look deliberate at this boundary.
   func randomBytes(_ count: Int) -> [UInt8]?
+}
+
+/// The VM-scoped monotonic clock beneath TPM2_ClockRead. Readings are
+/// nanoseconds from an arbitrary host epoch and must never move backwards
+/// for the lifetime of one host clock object. A host that cannot supply this
+/// primitive cannot compose the TPM at all; there is no fallback time inside
+/// the device.
+public protocol VirtualTPMClockSource: AnyObject {
+  func monotonicNanoseconds() -> UInt64
 }
 
 private func tpmBE(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64? {
@@ -50,6 +61,15 @@ public struct VirtualTPMNVIndex {
   public static let writeLocked: UInt32 = 0x0000_0800
   public static let readLocked: UInt32 = 0x1000_0000
   public static let writeAll: UInt32 = 0x0000_1000
+  /// The index may be write-locked until its storage is undefined. Runtime
+  /// undefine remains outside this machine profile, so this is a persistent lock.
+  public static let writeDefine: UInt32 = 0x0000_2000
+  /// The index may be write-locked until the next TPM reset boundary.
+  public static let writeUntilRestart: UInt32 = 0x0000_4000
+  /// The contents and written bit are discarded at the next TPM reset boundary.
+  public static let clearAtRestart: UInt32 = 0x0800_0000
+  /// The index may be read-locked until the next TPM reset boundary.
+  public static let readUntilRestart: UInt32 = 0x8000_0000
   public static let ppWrite: UInt32 = 0x0000_0001
   public static let authWrite: UInt32 = 0x0000_0004
   public static let ppRead: UInt32 = 0x0001_0000
@@ -137,6 +157,26 @@ public struct VirtualTPMNVIndex {
     }
     attributes |= Self.written
   }
+
+  /// Set the read or write lock bit through the index's owned mutation
+  /// surface. Authorization and whether locking is meaningful are decided by
+  /// the TPM command implementation, never by host storage.
+  mutating func lock(write: Bool) {
+    attributes |= write ? Self.writeLocked : Self.readLocked
+  }
+
+  /// The non-volatile effects of the TPM reset that a Startup(CLEAR)
+  /// follows: until-restart locks reopen and clear-at-restart contents
+  /// return to unwritten zeroes. Persistent locks and ordinary contents are
+  /// machine state and remain exactly as they were.
+  mutating func resetForRestart() {
+    if attributes & Self.writeUntilRestart != 0 { attributes &= ~Self.writeLocked }
+    if attributes & Self.readUntilRestart != 0 { attributes &= ~Self.readLocked }
+    if attributes & Self.clearAtRestart != 0 {
+      attributes &= ~Self.written
+      data = [UInt8](repeating: 0, count: data.count)
+    }
+  }
 }
 
 private struct VirtualTPMPasswordSession {
@@ -180,7 +220,16 @@ public struct VirtualTPM {
   private static let rcInsufficient: UInt32 = 0x9a
 
   private let entropy: any VirtualTPMEntropySource
+  private let clock: any VirtualTPMClockSource
   private let platformAuthorization: [UInt8]
+  /// Host monotonic time at the last snapshot/restore or construction anchor,
+  /// plus the guest-visible logical clock value at that anchor. Keeping the
+  /// logical value separate is what lets migration move the host epoch while
+  /// the guest clock still never retreats.
+  private var clockAnchorNanoseconds: UInt64
+  private var clockLogicalMilliseconds: UInt64
+  private var resetCount: UInt32 = 1
+  private var restartCount: UInt32 = 0
   private var pcrs: [[UInt8]]
   private var savedPcrs: [[UInt8]]?
   private var nv: [UInt32: VirtualTPMNVIndex]
@@ -193,12 +242,14 @@ public struct VirtualTPM {
   private var hierarchyProofs: [UInt32: [UInt8]] = [:]
 
   /// `indexes` are the complete persistent NV inventory for this VM image.
+  /// `entropy` and `clock` are VM-scoped machine inputs: entropy supplies all
+  /// randomness and clock supplies the monotonic epoch beneath TPM2_ClockRead.
   /// At most eight indexes keep enumeration and snapshot validation bounded;
   /// duplicate indexes, inconsistent inventory or overlong platform
   /// authorization refuse machine composition.
   public init?(
-    entropy: any VirtualTPMEntropySource, platformAuthorization: [UInt8],
-    indexes: [VirtualTPMNVIndex]
+    entropy: any VirtualTPMEntropySource, clock: any VirtualTPMClockSource,
+    platformAuthorization: [UInt8], indexes: [VirtualTPMNVIndex]
   ) {
     guard platformAuthorization.count <= 64, indexes.count <= 8 else { return nil }
     var map: [UInt32: VirtualTPMNVIndex] = [:]
@@ -207,7 +258,10 @@ public struct VirtualTPM {
       map[index.index] = index
     }
     self.entropy = entropy
+    self.clock = clock
     self.platformAuthorization = platformAuthorization
+    clockAnchorNanoseconds = clock.monotonicNanoseconds()
+    clockLogicalMilliseconds = 0
     nv = map
     pcrs = Self.initialPcrs()
   }
@@ -218,6 +272,19 @@ public struct VirtualTPM {
     // RTM PCRs used by Tarwin and UEFI reset to zero.
     for index in 17...22 { value[index] = [UInt8](repeating: 0xff, count: 32) }
     return value
+  }
+
+  /// The current logical clock in milliseconds. Construction, snapshot and
+  /// migration re-anchor the value; they never reinterpret host epochs as
+  /// guest time. A host-clock contract violation is clamped at the anchor
+  /// rather than allowed to make TPM time retreat.
+  private func clockReading() -> (clock: UInt64, safe: Bool) {
+    let now = clock.monotonicNanoseconds()
+    let backwards = now < clockAnchorNanoseconds
+    let delta = backwards ? 0 : now - clockAnchorNanoseconds
+    let elapsed = delta / 1_000_000
+    let (sum, overflow) = clockLogicalMilliseconds.addingReportingOverflow(elapsed)
+    return (overflow ? UInt64.max : sum, !backwards && !overflow)
   }
 
   private static func success(tag: UInt16, body: [UInt8], sessions: Bool) -> [UInt8] {
@@ -497,6 +564,22 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
+  /// TPM2_ClockRead. The clock is VM-local monotonic milliseconds rather
+  /// than wall time. `safe` is affirmative only while the host clock contract
+  /// is holding and the logical value has not saturated; snapshot and
+  /// migration carry the logical value explicitly instead of trusting either
+  /// host's epoch.
+  private func clockRead(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 10 else { return Self.failure(Self.rcCommandSize) }
+    let reading = clockReading()
+    var body: [UInt8] = []
+    tpmAppendBE(&body, reading.clock, 8)
+    tpmAppendBE(&body, UInt64(resetCount), 4)
+    tpmAppendBE(&body, UInt64(restartCount), 4)
+    body.append(reading.safe ? 1 : 0)
+    return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
   private func capabilityEntry(property: UInt32, value: UInt32) -> [UInt8] {
     var out: [UInt8] = []
     tpmAppendBE(&out, UInt64(property), 4)
@@ -538,9 +621,10 @@ public struct VirtualTPM {
     case 2:  // TPM_CAP_COMMANDS
       let commands: [(UInt32, UInt32)] = [
         (0x134, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
-        (0x13c, 1 << 25), (0x13d, 1 << 25), (0x143, 0), (0x144, 0), (0x145, 0),
-        (0x14e, 2 << 25), (0x169, 1 << 25), (0x17a, 0), (0x17b, 0), (0x17c, 0),
-        (0x17d, 0), (0x17e, 0), (0x182, 1 << 25),
+        (0x138, 0x0040_0000 | (2 << 25)), (0x13c, 1 << 25), (0x13d, 1 << 25),
+        (0x143, 0), (0x144, 0), (0x145, 0), (0x14e, 2 << 25),
+        (0x14f, 0x0040_0000 | (2 << 25)), (0x169, 1 << 25), (0x178, 0), (0x17a, 0),
+        (0x17b, 0), (0x17c, 0), (0x17d, 0), (0x17e, 0), (0x182, 1 << 25),
       ]
       let entries = commands.filter { $0.0 >= property }.map { code, attributes -> [UInt8] in
         var out: [UInt8] = []
@@ -680,6 +764,41 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
+  /// TPM2_NV_WriteLock and TPM2_NV_ReadLock. Locking is deliberately exact
+  /// authorization work rather than a host-side convenience toggle: the
+  /// first handle must independently have write or read authority over the
+  /// index, the index must have defined the matching until-restart or
+  /// defined-write lock behavior, and locking an already locked index is a
+  /// successful no-op. Once locked, ordinary write/read authorization is
+  /// checked by the existing operation paths and refuses the command before
+  /// any byte or counter changes.
+  private mutating func nvLock(_ command: [UInt8], write: Bool) -> [UInt8] {
+    guard command.count >= 18 else { return Self.failure(Self.rcInsufficient) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
+      var index = nvIndex(rawIndex)
+    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end == command.count,
+      nvAuthorized(index, authHandle: authHandle, password: session.password, write: write)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    let lockBit = write ? VirtualTPMNVIndex.writeLocked : VirtualTPMNVIndex.readLocked
+    if index.attributes & lockBit == 0 {
+      let authority = write
+        ? VirtualTPMNVIndex.writeDefine | VirtualTPMNVIndex.writeUntilRestart
+        : VirtualTPMNVIndex.readUntilRestart
+      guard index.attributes & authority != 0 else {
+        return Self.failure(Self.parameterError(Self.rcHandle, 2))
+      }
+      index.lock(write: write)
+      nv[index.index] = index
+    }
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
   /// The state a stopped machine's record holds (§24.4): the PCRs, those a
   /// Shutdown(STATE) saved, the NV indexes' attributes and contents, generated
   /// hierarchy proof secrets and whether the TPM has had its post-reset
@@ -699,6 +818,9 @@ public struct VirtualTPM {
       out.put(UInt64(key), 4)
       out.bytes += hierarchyProofs[key]!
     }
+    out.put(clockReading().clock, 8)
+    out.put(UInt64(resetCount), 4)
+    out.put(UInt64(restartCount), 4)
   }
 
   /// Take a recorded state whole, or leave the TPM as it was: false for a
@@ -735,6 +857,10 @@ public struct VirtualTPM {
       proofs[hierarchy] = (0..<32).map { _ in UInt8(reader.take(1)) }
     }
     guard !reader.failed, proofs.values.allSatisfy({ $0.count == 32 }) else { return false }
+    let recordedClock = reader.take(8)
+    let recordedResetCount = UInt32(reader.take(4))
+    let recordedRestartCount = UInt32(reader.take(4))
+    guard !reader.failed, recordedResetCount != 0 else { return false }
     initialized = wasInitialized
     tested = wasTested
     pcrUpdateCounter = counter
@@ -742,7 +868,23 @@ public struct VirtualTPM {
     savedPcrs = saved
     nv = indexes
     hierarchyProofs = proofs
+    clockAnchorNanoseconds = clock.monotonicNanoseconds()
+    clockLogicalMilliseconds = recordedClock
+    resetCount = recordedResetCount
+    restartCount = recordedRestartCount
     return true
+  }
+
+  /// The machine owner's architectural `_TPM_Init` reset boundary. Reset does
+  /// not itself choose CLEAR or STATE: it makes the TPM uninitialized again so
+  /// only the next TPM2_Startup can select which shutdown state, if any,
+  /// resumes. The monotonic clock continues across reset, while resetCount
+  /// advances and restartCount returns to zero.
+  public mutating func machineReset() {
+    initialized = false
+    tested = false
+    if resetCount != UInt32.max { resetCount += 1 }
+    restartCount = 0
   }
 
   /// Execute one complete TPM command buffer. The result is always one complete
@@ -770,9 +912,15 @@ public struct VirtualTPM {
       }
       if mode == 0 {
         pcrs = Self.initialPcrs()
+        restartCount = 0
+        for (handle, var index) in nv {
+          index.resetForRestart()
+          nv[handle] = index
+        }
       } else {
         guard let saved = savedPcrs else { return Self.failure(Self.rcNVUninitialized) }
         pcrs = saved
+        restartCount &+= 1
       }
       initialized = true
       tested = false
@@ -816,6 +964,9 @@ public struct VirtualTPM {
     case 0x17c:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return testResult(command)
+    case 0x178:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return clockRead(command)
     case 0x17d:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return hashCommand(command)
@@ -825,9 +976,15 @@ public struct VirtualTPM {
     case 0x169:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return nvPublic(command)
+    case 0x138:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvLock(command, write: true)
     case 0x14e:
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return nvRead(command)
+    case 0x14f:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvLock(command, write: false)
     case 0x137:
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return nvWrite(command)

@@ -62,15 +62,51 @@ final class FileMemoryBenchmarkTests: XCTestCase {
     return (map, ask, turnover)
   }
 
+  /// One generation-aware server-version lookup among `mapped` other live
+  /// versions. The measured object already has a pre-overflow version, so
+  /// acquisition must pass it by without scanning the table.
+  private func serverGenerationCost(mapped: Int) -> Double {
+    let rounds = 20_000
+    let host = CallHost(versions: mapped + 96)
+    let table = host.memory
+    var held: [FileMemory] = []
+    for index in 0..<mapped {
+      held.append(
+        table.pointee.acquire(
+          volume: 11, mount: 3, object: UInt64(1000 + index), root: nil, size: 4096,
+          writable: false)!)
+    }
+    for object in 2_000_000..<2_000_032 {
+      let before = table.pointee.acquire(
+        volume: 11, mount: 3, object: UInt64(object), root: nil, size: 4096,
+        writable: false, coherenceEpoch: 0)!
+      _ = table.pointee.release(before.id)
+    }
+    let result = seconds {
+      for round in 0..<rounds {
+        let memory = table.pointee.acquire(
+          volume: 11, mount: 3, object: UInt64(2_000_000 + round % 32), root: nil,
+          size: 4096, writable: false, coherenceEpoch: 1)!
+        _ = table.pointee.release(memory.id)
+      }
+    }
+    for memory in held { _ = table.pointee.release(memory.id) }
+    return result
+  }
+
   func testCostsDoNotGrowWithTheNumberOfMappedFiles() {
     let few = cost(mapped: 16)
     let many = cost(mapped: 65_536)
+    let fewGenerations = serverGenerationCost(mapped: 16)
+    let manyGenerations = serverGenerationCost(mapped: 65_536)
     print(
       "file memory, 16 vs 65536 mapped versions (s per 20000): map+unmap \(few.map) \(many.map), "
-        + "questions \(few.ask) \(many.ask), version turnover \(few.turnover) \(many.turnover)")
+        + "questions \(few.ask) \(many.ask), version turnover \(few.turnover) \(many.turnover), "
+        + "server generation lookup \(fewGenerations) \(manyGenerations)")
     // A scan of the mapped versions would be thousands of times slower.
     XCTAssertLessThan(many.map, few.map * 6 + 0.004)
     XCTAssertLessThan(many.ask, few.ask * 6 + 0.004)
     XCTAssertLessThan(many.turnover, few.turnover * 6 + 0.004)
+    XCTAssertLessThan(manyGenerations, fewGenerations * 6 + 0.004)
   }
 }

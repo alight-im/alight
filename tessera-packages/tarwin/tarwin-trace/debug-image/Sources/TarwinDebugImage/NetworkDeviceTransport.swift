@@ -202,6 +202,63 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
   return published
 }
 
+/// Publish one synchronous debug trap through the canonical machine-control
+/// trap composition, TCP endpoint and polled network device.
+///
+/// The outcome is exactly `debugMachineTrap`'s machine-control answer. Device
+/// transmission failure does not change that machine answer, but it abandons
+/// the debugger stream through the same fail-closed teardown as receive-side
+/// failure; `closeout` must therefore be machine-control closeout rather than
+/// an unconditional resume. `hardwareTrapCause` and `clearHardware` are the
+/// architecture backend operations forwarded unchanged through the network
+/// composition to `debugMachineTrap`.
+@discardableResult
+public func machineTrapDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copyable>(
+  cpu: UInt32,
+  programCounter: UInt64,
+  singleStep: Bool,
+  trapRegisters: (UInt32) -> UInt8,
+  now: UInt64,
+  device: inout Device,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  control: inout DebugMachineControl,
+  board: borrowing DebugStopBoard,
+  breakpoints: inout DebugBreakpointTable,
+  readRegister: (UInt32, UInt64) -> UInt8,
+  writeRegister: (UInt32, UInt64, UInt8) -> Bool,
+  writeMemory: (UInt64, UInt8) -> Bool,
+  restoreOwn: (UInt32, UInt8) -> Void,
+  resumeWait: () -> Bool,
+  closeout: () -> Void,
+  stream: inout DebugOutputBuffer,
+  hardwareTrapCause: (UInt32, UInt64) -> DebugStopCause? = { _, _ in nil },
+  clearHardware: () -> Bool = { true }
+) -> DebugMachineTrapOutcome {
+  var transmissionFailed = false
+  let outcome = machineTrapDebugNetworkTransport(
+    cpu: cpu, programCounter: programCounter, singleStep: singleStep,
+    trapRegisters: trapRegisters,
+    now: now, endpoint: &endpoint,
+    transport: &transport, control: &control,
+    board: board, breakpoints: &breakpoints,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: writeMemory, restoreOwn: restoreOwn,
+    resumeWait: resumeWait, closeout: closeout,
+    stream: &stream,
+    emitFrame: { length, byte in
+      if !device.transmitFrame(length: length, byte: byte) {
+        transmissionFailed = true
+      }
+    },
+    hardwareTrapCause: hardwareTrapCause, clearHardware: clearHardware)
+  if transmissionFailed || device.failed {
+    abandonDebugNetworkDeviceTransport(
+      endpoint: &endpoint, transport: &transport, stream: &stream, resumeAll: closeout)
+  }
+  return outcome
+}
+
 /// Publish the synchronous all-CPU stop through a polled device with the
 /// stopped thread's expedited register evidence in the reply. The accessors
 /// must denote exactly that thread's captured register set.

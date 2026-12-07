@@ -115,9 +115,10 @@ private struct RuntimeFixture {
   let bridge: VirtioPCIBridge
   let function: VirtioPCIFunction
   let cpus: [RuntimeCpu]
+  let tpmWindow: TvmmTpmWindow?
   let runtime: TvmmMachineRuntime
 
-  init(bootCount: Int = 1) throws {
+  init(bootCount: Int = 1, tpm: TvmmTpmWindow? = nil) throws {
     bridge = try #require(VirtioPCIBridge(aperture: pci))
     function = try #require(
       VirtioPCIFunction(
@@ -125,11 +126,12 @@ private struct RuntimeFixture {
         queues: [8], vectors: 1, configLength: 8, backend: deviceBackend))
     try #require(bridge.install(function, slot: slot))
     cpus = (0..<bootCount).map { _ in RuntimeCpu() }
+    tpmWindow = tpm
     let topology = try #require(runtimeTopology(bootCount: bootCount))
     runtime = try #require(
       TvmmMachineRuntime(
         topology: topology, ram: ram, ecam: ecam, pciMemory: pci,
-        executable: [ram], bridge: bridge, bootCpus: cpus))
+        executable: [ram], bridge: bridge, bootCpus: cpus, tpm: tpm))
   }
 
   var ecamBase: UInt64 { ecam.base + UInt64(slot << 15) }
@@ -155,6 +157,20 @@ private func hypercallExit() -> TvmmCpuExit? {
       reason: .hypercall, address: 0, width: 0, write: false,
       data: 0, registerIndex: 0, hypercall: $0)
   }
+}
+
+private func tpmWindowTransact(_ window: TvmmTpmWindow, _ packet: [UInt8]) -> [UInt8] {
+  window.write(offset: 0, width: 1, value: 0x02)
+  window.write(offset: 0x18, width: 1, value: 0x40)
+  for byte in packet { window.write(offset: 0x24, width: 1, value: UInt64(byte)) }
+  window.write(offset: 0x18, width: 1, value: 0x20)
+  var response: [UInt8] = []
+  while window.read(offset: 0x18, width: 1) & 0x10 != 0 {
+    response.append(UInt8(window.read(offset: 0x24, width: 1)))
+  }
+  window.write(offset: 0x18, width: 1, value: 0x40)
+  window.write(offset: 0, width: 1, value: 0x20)
+  return response
 }
 
 @Test func runtimeDecodesEcamAndDeviceBarAndCompletesTheTrappedLoad() throws {
@@ -259,6 +275,32 @@ private func hypercallExit() -> TvmmCpuExit? {
   #expect(fixture.runtime.psci?.cpuIsPoweredOn(3) == false)
 }
 
+@Test func runtimePowerControlStoppedStateRestoresThroughItsArchitectureDeviceNumber() throws {
+  let fixture = try RuntimeFixture()
+  #expect(fixture.runtime.installCpu(index: 3, backend: RuntimeCpu()))
+  let payload = try #require(fixture.runtime.processorPowerControlStoppedState())
+  #expect(payload.device == ArmPsciMachine.snapshotDevice)
+
+  let restoredFixture = try RuntimeFixture()
+  #expect(restoredFixture.runtime.psci?.cpuIsPresent(3) == false)
+  #expect(
+    !restoredFixture.runtime.restoreProcessorPowerControlStoppedState(
+      device: RvSbiMachine.snapshotDevice, state: payload.state))
+  #expect(restoredFixture.runtime.psci?.cpuIsPresent(3) == false)
+  #expect(
+    restoredFixture.runtime.restoreProcessorPowerControlStoppedState(
+      device: payload.device, state: payload.state))
+  #expect(restoredFixture.runtime.psci?.cpuIsPresent(3) == true)
+  #expect(restoredFixture.runtime.psci?.cpuIsPoweredOn(3) == false)
+  #expect(restoredFixture.runtime.processorPowerControlStoppedState()?.state == payload.state)
+
+  let before = restoredFixture.runtime.processorPowerControlStoppedState()?.state
+  #expect(
+    !restoredFixture.runtime.restoreProcessorPowerControlStoppedState(
+      device: payload.device, state: Array(payload.state.dropLast())))
+  #expect(restoredFixture.runtime.processorPowerControlStoppedState()?.state == before)
+}
+
 @Test func runtimePsciUnknownFunctionReturnsNotSupportedInArchitecturalX0() throws {
   let fixture = try RuntimeFixture()
   let cpu = fixture.cpus[0]
@@ -266,6 +308,35 @@ private func hypercallExit() -> TvmmCpuExit? {
   let call = try #require(hypercallExit())
   #expect(fixture.runtime.service(exit: call, cpuIndex: 0) == .resume)
   #expect(cpu.hypercallReturns == [UInt64(bitPattern: -1)])
+}
+
+/// A machine reset is the TPM's architectural `_TPM_Init` boundary too: the
+/// reset completion path resets the machine-owned TPM function, detaches its
+/// transport and permits a fresh Startup instead of continuing the pre-reset
+/// boot evidence.
+@Test func runtimeMachineResetResetsTheTpmWithTheControlPlane() throws {
+  final class Entropy: VirtualTPMEntropySource {
+    func randomBytes(_ count: Int) -> [UInt8]? { [UInt8](repeating: 0, count: count) }
+  }
+  final class Clock: VirtualTPMClockSource {
+    func monotonicNanoseconds() -> UInt64 { 0 }
+  }
+  func startup() -> [UInt8] {
+    [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]
+  }
+  let model = try #require(
+    VirtualTPM(entropy: Entropy(), clock: Clock(), platformAuthorization: [], indexes: []))
+  let window = TvmmTpmWindow(tpm: model)
+  let fixture = try RuntimeFixture(tpm: window)
+  #expect(tpmWindowTransact(window, startup()) == [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0])
+  #expect(tpmWindowTransact(window, startup()) != [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0])
+
+  let cpu = fixture.cpus[0]
+  cpu.registers[0] = 0x8400_0009
+  let call = try #require(hypercallExit())
+  #expect(fixture.runtime.service(exit: call, cpuIndex: 0) == .reset(type: 0, cookie: 0))
+  fixture.runtime.controlPlaneDidReset()
+  #expect(tpmWindowTransact(window, startup()) == [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0])
 }
 
 @Test func runtimePsciShutdownLatchesUntilTheOwnerCompletesMachineReset() throws {
@@ -427,12 +498,15 @@ private func runtimeNanoseconds() -> UInt64 {
   final class NoEntropy: VirtualTPMEntropySource {
     func randomBytes(_ count: Int) -> [UInt8]? { nil }
   }
+  final class Clock: VirtualTPMClockSource {
+    func monotonicNanoseconds() -> UInt64 { 0 }
+  }
   let topology = try #require(runtimeTopology())
   let ram = GuestAperture(base: 0x4000_0000, length: 0x200_0000)
   let ecam = GuestAperture(base: 0x1000_0000, length: 1 << 20)
   let pci = GuestAperture(base: 0xc000_0000, length: 1 << 24)
   let model = try #require(
-    VirtualTPM(entropy: NoEntropy(), platformAuthorization: [], indexes: []))
+    VirtualTPM(entropy: NoEntropy(), clock: Clock(), platformAuthorization: [], indexes: []))
   func runtime(ram: GuestAperture, tpm: Bool, cpu: RuntimeCpu) throws -> TvmmMachineRuntime? {
     TvmmMachineRuntime(
       topology: topology, ram: ram, ecam: ecam, pciMemory: pci, executable: [ram],

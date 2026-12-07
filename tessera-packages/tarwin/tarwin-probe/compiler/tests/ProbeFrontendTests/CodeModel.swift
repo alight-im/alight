@@ -44,10 +44,12 @@ private func judged(
       ]
     ),
     (
-      "riscv64-none-none-eabi", .rv64, #""target-features"="+64bit,+m,-d,-f,-v""#,
+      "riscv64-none-none-eabi", .rv64, #""target-features"="+64bit,+m,-d,-f,-v,+experimental-zicfilp,+experimental-zicfiss""#,
       [
         #""target-features"="+64bit,+m,+d,+f,-v""#, #""target-features"="+64bit,+m,-d,-f,+v""#,
         #""target-features"="+64bit,+m""#,
+        #""target-features"="+64bit,+m,-d,-f,-v,+experimental-zicfilp,-experimental-zicfiss""#,
+        #""target-features"="+64bit,+m,-d,-f,-v,-experimental-zicfilp,+experimental-zicfiss""#,
       ]
     ),
   ]

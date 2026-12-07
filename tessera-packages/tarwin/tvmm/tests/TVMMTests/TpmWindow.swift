@@ -14,13 +14,18 @@ private final class Entropy: VirtualTPMEntropySource {
   }
 }
 
+private final class Clock: VirtualTPMClockSource {
+  func monotonicNanoseconds() -> UInt64 { 1_000_000_000 }
+}
+
 private func be(_ value: UInt64, _ width: Int) -> [UInt8] {
   (0..<width).map { UInt8(truncatingIfNeeded: value >> (8 * (width - 1 - $0))) }
 }
 
 private func window(indexes: [VirtualTPMNVIndex] = []) throws -> TvmmTpmWindow {
   TvmmTpmWindow(
-    tpm: try #require(VirtualTPM(entropy: Entropy(), platformAuthorization: [], indexes: indexes)))
+    tpm: try #require(VirtualTPM(
+      entropy: Entropy(), clock: Clock(), platformAuthorization: [], indexes: indexes)))
 }
 
 /// A whole command through the window as a guest's driver sends it.

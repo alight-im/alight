@@ -10,6 +10,9 @@ public struct FileMemoryRecord {
   var object: UInt64 = 0
   var size: UInt64 = 0
   var root: TrfsSnapshot? = nil
+  /// The server-volume outside-change generation this version belongs to.
+  /// TRFS snapshots and server volumes with no overflow evidence use zero.
+  var coherenceEpoch: UInt64 = 0
   var references = 0
   var current = false
   var writable = false
@@ -44,8 +47,13 @@ public struct FileMemoryVersion {
 /// A version is the contents of one file as one snapshot of its volume has
 /// them, at the size it had. A file-system server's volume (section 20.5)
 /// has no snapshots: a version of one of its files is the file between two
-/// changes the kernel made to it, at the size the server gave. Every mapping of a file made while no file
-/// call changed it shares one version, and so one set of cached pages; the
+/// changes the kernel or an exactly reported server event made to it, at the
+/// size the server gave. A server overflow is not exact evidence: it crosses
+/// the mount's coherence generation, so versions already acquired keep their
+/// snapshot-like meaning for existing mappings but are never shared with a
+/// new one. Every mapping of a file made while no file
+/// call or reported outside change changed it shares one version, and so one
+/// set of cached pages; the
 /// version stays, with its pages, after the last mapping went, until the
 /// file changes or the table needs the record. A file call that changes the
 /// file ends the version for new mappings: they get a new one, with a new
@@ -170,19 +178,25 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
   /// snapshot (nil on a file-system server's volume) and `size` the file's
   /// length in it. The caller holds the
   /// mount, so no file call changes the file between reading those and
-  /// here. `writable` says the mapping may write the file back. Nil when
-  /// every record is mapped.
+  /// here. `writable` says the mapping may write the file back.
+  /// `coherenceEpoch` is the server mount's outside-change generation: an
+  /// overflow means the kernel can no longer know which server object changed,
+  /// so versions made before it are never shared with a mapping made after it.
+  /// TRFS versions pass zero because their snapshot root is exact coherence
+  /// evidence. Nil when every record is mapped.
   @_semantics("tarwin.context.any")
   public func acquire(
     volume: UInt64, mount: UInt64, object: UInt64, root: TrfsSnapshot?, size: UInt64,
-    writable: Bool
+    writable: Bool, coherenceEpoch: UInt64 = 0
   ) -> FileMemory? {
     gate.lock()
     defer { gate.unlock() }
     let bucket = bucket(volume, object)
     var at = index[bucket]
     while at != -1 {
-      if records[at].current, names(at, volume, mount, object) {
+      if records[at].current, records[at].coherenceEpoch == coherenceEpoch,
+        names(at, volume, mount, object)
+      {
         if records[at].references == 0 { rouse(at) }
         records[at].references += 1
         if writable, !records[at].writable {
@@ -216,6 +230,7 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
     records[slot].object = object
     records[slot].size = size
     records[slot].root = root
+    records[slot].coherenceEpoch = coherenceEpoch
     records[slot].references = 1
     records[slot].current = true
     records[slot].writable = writable
@@ -248,8 +263,14 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
     return true
   }
 
-  /// A file call changed file `object`: the version that was its contents
-  /// is no longer what a new mapping gets. The caller holds the mount.
+  /// A file call or an exact server notification changed file `object`:
+  /// every version that was its contents is no longer what a new mapping
+  /// gets. More than one such current version can exist after a server
+  /// overflow generation boundary, so the whole hash bucket is examined;
+  /// that bucket chain is the same indexed collision chain the other file
+  /// questions already walk, never the table or its history. The caller
+  /// holds the mount for a kernel-mediated change, or is delivering the
+  /// server event under that mount's lock.
   @_semantics("tarwin.context.any")
   public func changed(volume: UInt64, mount: UInt64, object: UInt64) {
     guard live.load(ordering: .acquiring) != 0 else { return }
@@ -257,6 +278,7 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
     defer { gate.unlock() }
     var at = index[bucket(volume, object)]
     while at != -1 {
+      let next = records[at].chain
       if records[at].current, names(at, volume, mount, object) {
         if records[at].references == 0 {
           rouse(at)
@@ -264,9 +286,8 @@ public struct KernelFileMemory: ~Copyable, @unchecked Sendable {
         } else {
           records[at].current = false
         }
-        return
       }
-      at = records[at].chain
+      at = next
     }
   }
 

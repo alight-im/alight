@@ -17,6 +17,40 @@ public struct DeepLaneClockRefresh: Equatable, Sendable {
   }
 }
 
+/// Evidence that one epoch-proven CPU was readmitted to future machine clock
+/// refreshes only after its lane and comparator were repaired against the
+/// current clock. `previouslyParticipating` distinguishes the ordinary
+/// return-from-withholding transition from a repeated catch-up refresh; both
+/// are valid, but they are not the same machine event.
+public struct DeepClockCPURefreshAdmission: Equatable, Sendable {
+  public let refresh: DeepLaneClockRefresh
+  public let previouslyParticipating: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(refresh: DeepLaneClockRefresh, previouslyParticipating: Bool) {
+    self.refresh = refresh
+    self.previouslyParticipating = previouslyParticipating
+  }
+}
+
+/// Outcome of returning one epoch-proven CPU to machine clock-refresh
+/// participation. Refusals happen before the participation bit changes; the
+/// lane refresh may still have run when admission evidence itself is later
+/// found inconsistent only under broken serialization, so the exact precheck
+/// outcomes are kept separate from snapshot failure.
+public enum DeepClockCPURefreshAdmissionOutcome: Equatable, Sendable {
+  /// The lane refresh ran first and the CPU is now a participant in future
+  /// machine clock-refresh captures.
+  case admitted(DeepClockCPURefreshAdmission)
+  /// The CPU identity lies outside the machine admission table.
+  case cpuOutOfRange
+  /// The CPU has no proof of membership in this counter epoch.
+  case unproven
+  /// The time-page owner could not supply the kernel clock snapshot needed
+  /// to repair the lane. Participation remains unchanged.
+  case snapshotUnavailable
+}
+
 /// An awake-clock transition (UTC step, slew or leap smear) applied to the
 /// time page and then propagated into one CPU lane.
 public enum DeepClockLaneTransition: Equatable, Sendable {
@@ -48,6 +82,10 @@ public enum DeepMachineClockTransition: Equatable, Sendable {
   /// The initiating CPU has no proof of membership in the clock epoch it is
   /// trying to republish. Nothing was published or requested.
   case initiatingCPUUnproven
+  /// The initiating CPU is epoch-proven but currently withheld from clock
+  /// refresh participation, so it cannot supply the local lane repair this
+  /// composition returns as evidence. Nothing was published or requested.
+  case initiatingCPUUnavailable
   /// Another clock refresh has not completed or been abandoned.
   case busy
   /// The page accepted the transition but its writer snapshot could not be
@@ -84,6 +122,11 @@ public enum DeepMachineClockSuspend: Equatable, Sendable {
   /// The initiating CPU has no proof of membership in the clock epoch whose
   /// suspend is being published. Nothing was published or requested.
   case initiatingCPUUnproven
+  /// The initiating CPU is epoch-proven but currently withheld from clock
+  /// refresh participation, so it cannot perform the local comparator disarm
+  /// whose evidence is part of machine suspend. Nothing was published or
+  /// requested.
+  case initiatingCPUUnavailable
   /// Another clock refresh has not completed or been abandoned.
   case busy
   /// The rendezvous ticket space is exhausted before a generation exists.
@@ -200,6 +243,62 @@ public func deepRefreshLaneAfterClockPublication<Hardware: DeepDeadlineTimerHard
     let update = lane.replanComparator(clock: clocks, hardware: &hardware)
     return DeepLaneClockRefresh(publicationsCurrent: publications && external, comparator: update)
   }
+}
+
+/// Return one epoch-proven CPU to future machine clock-refresh participation
+/// after withholding. The ordering is the architectural rule and is therefore
+/// owned here rather than written as a CPU-online comment: first repair this
+/// CPU's lane publications and architectural comparator from the current
+/// clock, and only then allow later machine transitions to capture the CPU.
+/// A transition already captured while the CPU was participating is unaffected
+/// by withholding and is not part of this catch-up evidence.
+///
+/// Execute on the CPU that owns `lane` and `hardware`, under the CPU-online
+/// serialization that also excludes machine clock-transition coordination.
+/// The `cpu` argument is admission-table identity; execution placement remains
+/// the caller's evidence exactly as in initial clock admission. A false
+/// `publicationsCurrent` inside `.admitted` is explicit lane evidence, not a
+/// failure of participation: the lane is fail-closed and future transitions
+/// can still repair it. Nil kernel-clock evidence instead leaves the
+/// participation bit unchanged.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepAdmitRefreshedClockCPU<Hardware: DeepDeadlineTimerHardware>(
+  cpu: Int, into table: borrowing DeepMachineClockAdmission,
+  clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepClockCPURefreshAdmissionOutcome {
+  switch table.refreshParticipation(forCPU: cpu) {
+  case .outOfRange: return .cpuOutOfRange
+  case .unproven: return .unproven
+  case .withheld, .participating: break
+  }
+  guard let refresh = deepRefreshLaneAfterClockPublication(
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
+  else { return .snapshotUnavailable }
+  guard let mutation = table.admitRefreshParticipant(cpu: cpu) else { return .unproven }
+  return .admitted(DeepClockCPURefreshAdmission(
+    refresh: refresh, previouslyParticipating: mutation.previouslyParticipating))
+}
+
+/// Interrupt-safe form of `deepAdmitRefreshedClockCPU`. The caller's exact
+/// mask token is restored only after the lane refresh, external republication,
+/// comparator program and participation mutation have completed, including on
+/// every refusal path. This is the same-CPU exclusion half; CPU-online
+/// serialization remains the cross-CPU half.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepAdmitRefreshedClockCPUInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  cpu: Int, into table: borrowing DeepMachineClockAdmission,
+  clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockCPURefreshAdmissionOutcome {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepAdmitRefreshedClockCPU(
+    cpu: cpu, into: table, clock: clock, lane: &lane, hardware: &hardware,
+    republishExternal: republishExternal)
 }
 
 @available(macOS 15, *)
@@ -951,6 +1050,7 @@ private func deepMachineClockTransitionFromEpochStart(
   switch result {
   case .admissionMailboxMismatch: return .admissionMailboxMismatch
   case .initiatingCPUUnproven: return .initiatingCPUUnproven
+  case .initiatingCPUUnavailable: return .initiatingCPUUnavailable
   case .started(let start):
     switch start {
     case .rejected: return .rejected
@@ -969,13 +1069,15 @@ private func deepMachineClockTransitionFromEpochStart(
   }
 }
 
-/// Apply an awake clock transition to exactly the CPUs admitted into the
-/// current machine clock epoch. The admission table, not a parallel caller
-/// list, is the target evidence: unmeasured, refused and foreign-epoch CPUs
-/// cannot be asked to repair a lane against a clock they do not share. The
-/// initiating CPU must itself be admitted because its lane evidence is part
-/// of the result. Admission/mailbox mismatch and an unproven initiator are
-/// pre-publication outcomes and mutate neither the clock nor a mailbox.
+/// Apply an awake clock transition to exactly the admitted CPUs currently
+/// participating in the current machine clock epoch. The admission table, not
+/// a parallel caller list, is the target evidence: unmeasured, refused and
+/// foreign-epoch CPUs cannot be asked to repair a lane against a clock they do
+/// not share, while withheld CPUs cannot execute that repair until their
+/// catch-up readmission. The initiating CPU must itself be a participating
+/// admitted CPU because its lane evidence is part of the result.
+/// Admission/mailbox mismatch, an unproven initiator and a withheld initiator
+/// are pre-publication outcomes and mutate neither the clock nor a mailbox.
 ///
 /// The local refresh and remote delivery ordering are the ordinary
 /// publication-first rendezvous contract; this composition adds only the
@@ -1072,12 +1174,13 @@ private func deepMachineClockTransitionFromEpochStart(
     initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
 }
 
-/// Publish one sleep resume to exactly the CPUs admitted into the machine
-/// clock epoch. Resuming is the end of that counter epoch as hardware
-/// evidence, but membership in the pre-sleep machine is still the exact set
-/// of CPUs whose comparator state must be discarded and repaired before the
-/// machine may call the transition complete. Admission/mailbox mismatch and
-/// an unproven initiator are pre-publication outcomes.
+/// Publish one sleep resume to exactly the admitted CPUs currently
+/// participating in machine clock refresh. Resuming is the end of that
+/// counter epoch as hardware evidence, but membership in the pre-sleep
+/// machine is still the exact membership evidence from which participation
+/// is selected; withheld offline CPUs have no comparator program to discard
+/// and rejoin only through catch-up refresh. Admission/mailbox mismatch, an
+/// unproven initiator and a withheld initiator are pre-publication outcomes.
 @available(macOS 15, *)
 @_semantics("tarwin.context.any")
 @unsafe public func deepResumeClockAndRefreshMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
@@ -1114,9 +1217,12 @@ private func deepMachineClockTransitionFromEpochStart(
 }
 
 /// Publish committed system sleep and disarm exactly the comparators of the
-/// CPUs admitted into the machine clock epoch. This is the irreversible
-/// rendezvous form: a refused delivery leaves the one exact generation active
-/// and retriable rather than inventing a second suspend publication.
+/// admitted CPUs currently participating in machine clock refresh. Withheld
+/// offline CPUs are already outside timer-comparator execution and rejoin
+/// after resume only through the catch-up lane repair. This is the
+/// irreversible rendezvous form: a refused delivery leaves the one exact
+/// generation active and retriable rather than inventing a second suspend
+/// publication.
 @available(macOS 15, *)
 @_semantics("tarwin.context.any")
 @unsafe public func deepSuspendClockAndDisarmMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
@@ -1141,6 +1247,7 @@ private func deepMachineClockTransitionFromEpochStart(
   switch start {
   case .admissionMailboxMismatch: return .admissionMailboxMismatch
   case .initiatingCPUUnproven: return .initiatingCPUUnproven
+  case .initiatingCPUUnavailable: return .initiatingCPUUnavailable
   case .started(let inner):
     switch inner {
     case .rejected: return .rejected

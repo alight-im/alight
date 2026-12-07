@@ -23,10 +23,34 @@ private final class TestSampleRing {
     producer = PerformanceSampleRingProducer(memory: memory)
   }
 
+  func publishDetailed(
+    cpu: UInt64 = 0, length: UInt64, bytes: [UInt8]
+  ) -> PerformanceSampleRingWrite {
+    producer.publishRecordDetailed(cpu: cpu, length: length) { bytes[Int($0)] }
+  }
+
   func publish(
     cpu: UInt64 = 0, length: UInt64, bytes: [UInt8]
   ) -> PerformanceSampleRingWriteResult {
-    producer.publishRecord(cpu: cpu, length: length) { bytes[Int($0)] }
+    publishDetailed(cpu: cpu, length: length, bytes: bytes).result
+  }
+
+  func publishSessionSampleDetailed(
+    _ session: borrowing PerformanceSession,
+    scratch: UnsafeMutableRawBufferPointer,
+    monotonicNanos: UInt64,
+    target: UInt64,
+    firstFrame: UInt64
+  ) -> PerformanceSampleRingWrite {
+    producer.publishSessionSampleDetailed(
+      session, caller: 7, monotonicNanos: monotonicNanos, target: target,
+      targetInScope: { scope, sessionTarget, sampleTarget in
+        scope == .thread && sessionTarget == sampleTarget
+      }, backend: .framePointer,
+      capabilities: PerformanceSamplingCapabilities(framePointer: true),
+      firstFrame: firstFrame,
+      frameStep: { $0 == firstFrame ? (0, 0xAA00 + $0) : nil },
+      shadowPC: { _ in nil }, scratch: scratch, cpu: 0)
   }
 
   func publishSessionSample(
@@ -36,15 +60,9 @@ private final class TestSampleRing {
     target: UInt64,
     firstFrame: UInt64
   ) -> PerformanceSampleRingWriteResult {
-    producer.publishSessionSample(
-      session, caller: 7, monotonicNanos: monotonicNanos, target: target,
-      targetInScope: { scope, sessionTarget, sampleTarget in
-        scope == .thread && sessionTarget == sampleTarget
-      }, backend: .framePointer,
-      capabilities: PerformanceSamplingCapabilities(framePointer: true),
-      firstFrame: firstFrame,
-      frameStep: { $0 == firstFrame ? (0, 0xAA00 + $0) : nil },
-      shadowPC: { _ in nil }, scratch: scratch, cpu: 0)
+    publishSessionSampleDetailed(
+      session, scratch: scratch, monotonicNanos: monotonicNanos, target: target,
+      firstFrame: firstFrame).result
   }
 
   func producedBytes() -> UInt64 { producer.producedBytes }
@@ -227,6 +245,67 @@ private func drainSnapshot(
   #expect(drained.result == .progress)
   let parsed = try #require(parsePerformanceSample(UInt64(drained.bytes.count)) { drained.bytes[Int($0)] })
   #expect(parsed.monotonicNanos == 3 && parsed.target == 40 && parsed.frameCount == 1)
+}
+
+@Test func sampleRingWaitingPublicationIsExplicitAndExactlyOnce() throws {
+  let box = try #require(TestSampleRing(capacity: 4096))
+  let view = try #require(PerformanceSampleRingView(mapping: box.storage.buffer))
+  let sample = try #require(sampleBytes(time: 100, target: 44, frames: [0x1000]))
+  var damaged = sample.bytes
+  damaged[2] = 1
+
+  #expect(!view.waiting)
+  let first = box.publishDetailed(length: sample.length, bytes: sample.bytes)
+  #expect(first.result == .stored && !first.wakeReader && !view.waiting)
+
+  view.announceWaiting()
+  #expect(view.waiting)
+  let invalid = box.publishDetailed(length: sample.length, bytes: damaged)
+  #expect(invalid.result == .invalid && !invalid.wakeReader && view.waiting)
+
+  let waking = box.publishDetailed(length: sample.length, bytes: sample.bytes)
+  #expect(waking.result == .stored && waking.wakeReader && !view.waiting)
+  let second = box.publishDetailed(length: sample.length, bytes: sample.bytes)
+  #expect(second.result == .stored && !second.wakeReader && !view.waiting)
+  #expect(view.lost == 0)
+
+  guard let service = PerformanceSampleServiceRing(mapping: box.storage.buffer) else {
+    Issue.record("canonical sample ring rejected")
+    return
+  }
+  service.announceWaiting()
+  #expect(service.waiting && view.waiting)
+  let throughService = box.publishDetailed(length: sample.length, bytes: sample.bytes)
+  #expect(throughService.result == .stored && throughService.wakeReader)
+  #expect(!service.waiting && !view.waiting)
+}
+
+@Test func sessionSampleAdmissionFailureNeverConsumesTheWaitingReader() throws {
+  let box = try #require(TestSampleRing(capacity: 4096))
+  guard
+    var session = createPerformanceSession(
+      TarwinCall.performanceSessionCreate, .thread, 40, 7, 7, false)
+  else {
+    Issue.record("creation")
+    return
+  }
+  let scratch = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: Int(PerformanceSampleLayout.recordBytes), alignment: 16)
+  defer { scratch.deallocate() }
+  let view = try #require(PerformanceSampleRingView(mapping: box.storage.buffer))
+  view.announceWaiting()
+
+  let inactive = box.publishSessionSampleDetailed(
+    session, scratch: scratch, monotonicNanos: 1, target: 40, firstFrame: 0x100)
+  #expect(inactive.result == .noSample && !inactive.wakeReader && view.waiting)
+  #expect(session.start(caller: 7) { $0 + 1 })
+  let outside = box.publishSessionSampleDetailed(
+    session, scratch: scratch, monotonicNanos: 2, target: 41, firstFrame: 0x100)
+  #expect(outside.result == .noSample && !outside.wakeReader && view.waiting)
+
+  let stored = box.publishSessionSampleDetailed(
+    session, scratch: scratch, monotonicNanos: 3, target: 40, firstFrame: 0x100)
+  #expect(stored.result == .stored && stored.wakeReader && !view.waiting)
 }
 
 @Test func sampleRingStorageAndHeadersAreStrictlyCanonical() throws {

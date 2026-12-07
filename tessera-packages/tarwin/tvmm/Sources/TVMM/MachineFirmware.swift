@@ -3,7 +3,7 @@
 // nodes describe one coherent guest physical machine before the tree is
 // flattened and pinned for a direct kernel boot.
 
-private func machineFirmwareHex(_ value: UInt64) -> String {
+func machineFirmwareHex(_ value: UInt64) -> String {
   String(value, radix: 16, uppercase: false)
 }
 
@@ -88,6 +88,13 @@ private func armCpuFirmwareNode(
 /// caller-selected architectural SPI base and identity ITS MSI map.
 public struct ArmMachineFirmware {
   public let root: FdtNode
+  /// The RAM aperture the tree describes. Direct-boot placement uses this
+  /// rather than trusting a second, possibly divergent caller input.
+  public let ram: GuestAperture
+  /// The machine's MMIO apertures: ECAM, PCI memory, vGIC distributor,
+  /// vGIC redistributors and ITS. They are typed reservations in the Tarwin
+  /// physical-memory map even though they are outside RAM.
+  public let machineReservations: [GuestAperture]
 
   public init?(
     ram: GuestAperture,
@@ -181,6 +188,8 @@ public struct ArmMachineFirmware {
           ]))
     }
 
+    self.ram = ram
+    machineReservations = mmio
     root = FdtNode(
       name: "",
       properties: [

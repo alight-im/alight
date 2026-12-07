@@ -451,3 +451,39 @@ public func calibrateCounter<Memory: FirmwareTableMemory & ~Copyable, Bus: Platf
   }
   return calibrateCounter(report: report, timers: timers, policy: policy, bus: &bus)
 }
+
+/// The complete x64 boot frequency composition of section 17.1: decode the
+/// current CPU's CPUID frequency evidence by the architectural leaf-presence
+/// rules, find the machine's second reference in ACPI firmware tables and
+/// corroborate or measure the time-stamp counter through the platform timer
+/// bus.
+///
+/// This is the package boundary an x64 kernel composition uses so the three
+/// halves cannot drift apart. CPUID decoding decides what the processor
+/// states; ACPI discovery decides what reference firmware states; calibration
+/// decides whether those statements are evidence of the counter. In
+/// particular, a nominal base-frequency report is never promoted to an exact
+/// frequency: with no usable reference it remains `noFrequency`, and with one
+/// the counter is measured and then checked against the nominal tolerance.
+/// A nonzero `acpiRootPointer` whose tables are unreadable or malformed fails
+/// closed rather than silently reducing the machine to CPUID-only evidence.
+///
+/// Execute on the boot CPU before publishing the clock, with migration
+/// excluded if the result will be attributed to that CPU. CPUID evidence is
+/// per-execution-CPU input; cross-CPU synchronization remains the separate
+/// counter-exchange and machine-epoch admission proof.
+@_semantics("tarwin.context.any")
+public func calibrateX64Counter<Memory: FirmwareTableMemory & ~Copyable, Bus: PlatformTimerBus>(
+  cpuid: (UInt32) -> X64CpuidLeaf,
+  acpiRootPointer: UInt64,
+  memory: inout Memory,
+  policy: CalibrationPolicy = CalibrationPolicy(),
+  bus: inout Bus
+) -> Result<PlatformCalibration, CalibrationFailure> {
+  calibrateCounter(
+    report: x64CounterFrequencyReport(cpuid: cpuid),
+    acpiRootPointer: acpiRootPointer,
+    memory: &memory,
+    policy: policy,
+    bus: &bus)
+}

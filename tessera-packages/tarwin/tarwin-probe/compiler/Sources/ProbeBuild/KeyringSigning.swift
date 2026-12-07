@@ -26,7 +26,7 @@ public func buildAndSignProbeWithKeyring(
   hardening: UInt64,
   keyring: borrowing KernelKeyring, classicalKey: UInt64, postQuantumKey: UInt64,
   random: UnsafeRawBufferPointer, work: UnsafeMutableBufferPointer<Int32>,
-  swiftc: String? = nil
+  swiftc: String? = nil, backend: String? = nil
 ) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
   guard ProbeDeviceSignatureLayout.bytes == UInt64(deviceSignatureByteCount),
     random.count == 32, work.count >= mldsa65SeedSigningWorkCount,
@@ -53,6 +53,6 @@ public func buildAndSignProbeWithKeyring(
           random: random, into: signature, work: work)
       },
       ed25519PublicKey: edKey, mldsa65PublicKey: mlKey,
-      verificationWork: work, swiftc: swiftc)
+      verificationWork: work, swiftc: swiftc, backend: backend)
   }
 }

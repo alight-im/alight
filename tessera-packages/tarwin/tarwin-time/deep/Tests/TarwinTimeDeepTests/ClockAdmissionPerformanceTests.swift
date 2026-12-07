@@ -86,6 +86,51 @@ final class DeepClockAdmissionPerformanceTests: XCTestCase {
     }
   }
 
+  /// Refresh participation lookup is direct-indexed and participant target
+  /// selection remains the single documented machine-wide pass at 4,096 CPUs.
+  /// Withholding half the machine must not turn selection into a membership
+  /// scan followed by another participation scan: the output is produced in
+  /// one pass over the fixed table and contains exactly the participating
+  /// half.
+  func testRefreshParticipationBenchmarkAtPhysicalLimit() throws {
+    let cpuCount = 4_096
+    var slots = Array(repeating: DeepClockAdmissionSlot(), count: cpuCount)
+    try slots.withUnsafeMutableBufferPointer { storage in
+      let box = try XCTUnwrap(AdmissionTableBox(storage: storage, bootCPU: 0))
+      for cpu in 1..<cpuCount {
+        guard let proof = admitBenchmarkProof(cpu: cpu) else {
+          return XCTFail("scripted admission must succeed")
+        }
+        XCTAssertNil(box.table.record(cpu: cpu, outcome: .admitted(proof)))
+      }
+      for cpu in stride(from: 1, to: cpuCount, by: 2) {
+        XCTAssertEqual(box.table.withholdRefreshParticipant(cpu: cpu), .withheld)
+      }
+
+      var output = Array(repeating: -1, count: cpuCount)
+      measure {
+        var observed = 0
+        // Repeated direct lookups across the machine would expose any hidden
+        // scan in participation evidence immediately at this scale.
+        for _ in 0..<16_384 {
+          for cpu in [0, 1, 2_048, 4_095] {
+            if box.table.refreshParticipation(forCPU: cpu) == .participating {
+              observed &+= 1
+            }
+          }
+        }
+        XCTAssertGreaterThan(observed, 0)
+
+        let selection = output.withUnsafeMutableBufferPointer {
+          box.table.refreshParticipantCPUs(into: $0)
+        }
+        XCTAssertEqual(selection.written, cpuCount / 2)
+        XCTAssertEqual(selection.participants, cpuCount / 2)
+        XCTAssertEqual(output[selection.written - 1], cpuCount - 2)
+      }
+    }
+  }
+
   /// A complete machine clock-refresh generation at 4,096 CPUs is exactly
   /// one linear capture/delivery pass over the admitted membership. The
   /// synchronous kick acknowledges each target immediately, so each measured

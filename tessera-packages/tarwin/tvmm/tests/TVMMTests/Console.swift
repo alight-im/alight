@@ -85,6 +85,7 @@ private final class Port: QueueTestRAM, ConsoleHost {
   host.bytes.replaceSubrange(1040..<1044, with: [72, 105, 13, 10])
   #expect(put(4096, 2, 0) && put(4100, 2, 1))
   #expect(host.waits == [0, 1] && !host.line && host.writes.isEmpty)
+  #expect(device.function.stoppedState() == nil)
   // The TX head is still uncompleted and driver-owned. Even though the driver
   // may overwrite it, the retry must be the output the device first copied.
   host.bytes.replaceSubrange(1040..<1044, with: [120, 121, 122, 123])
@@ -102,6 +103,7 @@ private final class Port: QueueTestRAM, ConsoleHost {
   #expect(host.bytes[1024..<1028] == [65, 66, 0, 0] && host.output == [72, 105, 13, 10])
   #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 2)
   #expect(host.load16Acquire(386) == 1 && vword(host.bytes, 392, 4) == 0)
+  #expect(device.function.stoppedState() != nil)
   // New RX head is readable, not writable. Reject without consuming host input.
   host.input = [67]
   host.put(12, 0, 2)

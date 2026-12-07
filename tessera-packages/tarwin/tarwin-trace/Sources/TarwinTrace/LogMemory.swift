@@ -9,6 +9,9 @@ import Synchronization
 //   64    u64 producer head: records published since the ring was created
 //   128   u64 consumer tail: records the service has taken
 //   192   u64 entries lost (ring full, or the log was busy)
+//   256   u64 waiting: the logger service stores 1 before it sleeps; the
+//         kernel clears it when it publishes an entry so the composition
+//         can wake the service
 //   4096  capacity records of `KernelLogWireLayout.recordBytes` bytes
 //
 // The rules are those of the trace rings (`KernelTraceRingLayout`): head and
@@ -22,6 +25,7 @@ public enum KernelLogRingLayout {
   public static let headOffset: UInt64 = 64
   public static let tailOffset: UInt64 = 128
   public static let lostOffset: UInt64 = 192
+  public static let waitingOffset: UInt64 = 256
   public static let recordsOffset: UInt64 = 4096
 
   /// §32 ring geometry.
@@ -99,6 +103,21 @@ public struct KernelLogRingView: @unchecked Sendable {
   public var lost: UInt64 {
     ringWord(base, KernelLogRingLayout.lostOffset).pointee.load(ordering: .relaxed)
   }
+
+  /// Say that the logger service is about to sleep. The service performs this
+  /// store before one final empty scan; a publication after it clears the
+  /// word and makes exactly one kernel-side wake indication.
+  public func announceWaiting() {
+    ringWord(base, KernelLogRingLayout.waitingOffset).pointee.store(
+      1, ordering: .sequentiallyConsistent)
+  }
+
+  /// Whether the service's waiting indication remains published. This is
+  /// scheduling state only, never part of log ordering or evidence validity.
+  public var waiting: Bool {
+    ringWord(base, KernelLogRingLayout.waitingOffset).pointee.load(
+      ordering: .sequentiallyConsistent) != 0
+  }
 }
 
 /// The logger service's composed end of the mapped canonical kernel log
@@ -128,6 +147,21 @@ public struct KernelLogServiceRing: ~Copyable {
     drain.step(
       head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: sink,
       releaseTail: { view.releaseTail($0) })
+  }
+}
+
+/// The complete scheduling-relevant result of one kernel log write.
+/// `wakeReader` is true only when a stored entry consumed the logger's
+/// waiting indication. The kernel composition turns that bit into its one
+/// logger-reader wake; filtering, loss accounting and entry order are
+/// unaffected.
+public struct KernelLogWrite: Equatable, Sendable {
+  public let result: KernelLogWriteResult
+  public let wakeReader: Bool
+
+  public init(_ result: KernelLogWriteResult, wakeReader: Bool = false) {
+    self.result = result
+    self.wakeReader = wakeReader
   }
 }
 
@@ -234,6 +268,7 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     ringWord(ring, KernelLogRingLayout.headOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(ring, KernelLogRingLayout.tailOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(ring, KernelLogRingLayout.lostOffset).initialize(to: Atomic<UInt64>(0))
+    ringWord(ring, KernelLogRingLayout.waitingOffset).initialize(to: Atomic<UInt64>(0))
     let state = base.bindMemory(to: KernelLogState.self, capacity: 1)
     state.initialize(to: KernelLogState(producer: producer, filter: filter))
     self.state = state
@@ -318,6 +353,18 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     return write(category, level, cpu: cpu, at: at, length: length, byte: byte)
   }
 
+  /// Log `length` message bytes and report whether this publication consumed
+  /// the logger service's waiting indication. Filtered and unwritten entries
+  /// never consume it; exactly one stored entry of a burst does.
+  @inlinable @inline(__always)
+  public borrowing func logDetailed(
+    _ category: KernelCategory, _ level: KernelLogLevel, cpu: UInt64, at: () -> UInt64,
+    length: UInt64, byte: (UInt64) -> UInt8
+  ) -> KernelLogWrite {
+    if !records(category, level) { return KernelLogWrite(.filtered) }
+    return writeDetailed(category, level, cpu: cpu, at: at, length: length, byte: byte)
+  }
+
   /// Log a message held in the kernel image.
   @inlinable @inline(__always)
   public borrowing func log(
@@ -327,6 +374,19 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     if !records(category, level) { return .filtered }
     let text = message.utf8Start
     return write(
+      category, level, cpu: cpu, at: at, length: UInt64(message.utf8CodeUnitCount),
+      byte: { text[Int($0)] })
+  }
+
+  /// Log a kernel-image message with its reader-wake fact.
+  @inlinable @inline(__always)
+  public borrowing func logDetailed(
+    _ category: KernelCategory, _ level: KernelLogLevel, cpu: UInt64, at: () -> UInt64,
+    _ message: StaticString
+  ) -> KernelLogWrite {
+    if !records(category, level) { return KernelLogWrite(.filtered) }
+    let text = message.utf8Start
+    return writeDetailed(
       category, level, cpu: cpu, at: at, length: UInt64(message.utf8CodeUnitCount),
       byte: { text[Int($0)] })
   }
@@ -347,14 +407,23 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
     _ category: KernelCategory, _ level: KernelLogLevel, cpu: UInt64, at: () -> UInt64,
     length: UInt64, byte: (UInt64) -> UInt8
   ) -> KernelLogWriteResult {
+    writeDetailed(category, level, cpu: cpu, at: at, length: length, byte: byte).result
+  }
+
+  @usableFromInline
+  borrowing func writeDetailed(
+    _ category: KernelCategory, _ level: KernelLogLevel, cpu: UInt64, at: () -> UInt64,
+    length: UInt64, byte: (UInt64) -> UInt8
+  ) -> KernelLogWrite {
     guard cpu < 4096, acquire(cpu: cpu) else {
       countLost()
-      return .busy
+      return KernelLogWrite(.busy)
     }
     let ring = ring
     let capacity = capacity
     let unattended = state.pointee.unattended
     let produced = state.pointee.producer.produced
+    var wakeReader = false
     let stored = state.pointee.producer.recordBytes(
       category, level, filter: state.pointee.filter, monotonic: at, length: length,
       readByte: { byte(UInt64($0)) },
@@ -381,14 +450,17 @@ public struct KernelLog: ~Copyable, @unchecked Sendable {
       },
       publish: {
         ringWord(ring, KernelLogRingLayout.headOffset).pointee.store($0, ordering: .releasing)
+        let waiting = ringWord(ring, KernelLogRingLayout.waitingOffset)
+        wakeReader = waiting.pointee.load(ordering: .sequentiallyConsistent) != 0
+          && waiting.pointee.exchange(0, ordering: .sequentiallyConsistent) != 0
       })
     release()
     switch stored {
-    case .stored: return .stored
-    case .filtered: return .filtered
+    case .stored: return KernelLogWrite(.stored, wakeReader: wakeReader)
+    case .filtered: return KernelLogWrite(.filtered)
     case .full:
       countLost()
-      return .full
+      return KernelLogWrite(.full)
     }
   }
 

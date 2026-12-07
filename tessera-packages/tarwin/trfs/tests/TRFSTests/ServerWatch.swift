@@ -21,6 +21,8 @@ private final class WatchServer {
   var mode = Mode.events
   var seen: [TRFS.FsRecord] = []
   var xattrs: [UInt64: [[UInt8]: [UInt8]]] = [:]
+  var links: [UInt64: [UInt8]] = [:]
+  var nextNode: UInt64 = 100
   /// The node a lookup answers, including zero when a test makes the server
   /// answer a malformed node number. Nil is an ordinary missing name.
   var lookupNode: UInt64?
@@ -90,8 +92,9 @@ private final class WatchServer {
     case .sync:
       return reply(request, status: .ok, produced: 0)
     case .getAttributes:
+      let type: FsNodeType = links[request.node] == nil ? .directory : .symlink
       guard let entry = TarwinFsWire.FsEntry(
-        id: request.node, size: 0, type: .directory, name: [])
+        id: request.node, size: 0, type: type, name: [])
       else { return false }
       let bytes = entry.bytes()
       guard write(bytes, for: request, link: link) else { return false }
@@ -104,6 +107,27 @@ private final class WatchServer {
       for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: id >> (index * 8)) }
       guard write(bytes, for: request, link: link) else { return false }
       return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .symbolicLink:
+      guard let input = inputBytes(for: request, link: link),
+        let separator = input.firstIndex(of: 0), separator != input.startIndex,
+        separator + 1 < input.endIndex
+      else { return reply(request, status: .invalid, produced: 0) }
+      let id = nextNode
+      nextNode += 1
+      links[id] = Array(input[(separator + 1)...])
+      var bytes = [UInt8](repeating: 0, count: 8)
+      for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: id >> (index * 8)) }
+      guard write(bytes, for: request, link: link) else { return false }
+      return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .readLink:
+      guard let target = links[request.node] else {
+        return reply(request, status: .invalid, produced: 0)
+      }
+      guard target.count <= Int(request.outputBytes) else {
+        return reply(request, status: .noSpace, produced: 0)
+      }
+      guard write(target, for: request, link: link) else { return false }
+      return reply(request, status: .ok, produced: UInt32(target.count))
     case .getXattr:
       guard let input = inputBytes(for: request, link: link), !input.isEmpty,
         !input.contains(0)
@@ -400,6 +424,128 @@ final class ServerWatchTests: XCTestCase {
       XCTAssertEqual(volume.sync(volume.root), .unmounted)
       XCTAssertTrue(volume.lost)
       XCTAssertEqual(volume.sync(volume.root), .unmounted)
+    }
+  }
+
+  /// The kernel mount speaks Appendix A.5's symlink operations: creation is
+  /// one exact `name 0 target` request, the private input stage is scrubbed,
+  /// and reading returns the link's own exact bytes without resolving them.
+  func testServerSymlinkRoundTripThroughKernelMount() throws {
+    try withServerVolume { volume, server, link in
+      let nameBytes = Array("ticket-link".utf8)
+      let targetBytes = Array("../documents/ticket".utf8)
+      let made: Result<UInt64, ServerVolumeError> = nameBytes.withUnsafeBytes { name in
+        targetBytes.withUnsafeBytes { target in
+          volume.createSymlink(in: volume.root, name: name, target: target)
+        }
+      }
+      let id: UInt64
+      switch made {
+      case .failure(let error): XCTFail("symbolicLink failed: \(error)"); return
+      case .success(let node): id = node
+      }
+      let record = server.seen.last
+      XCTAssertEqual(record?.op, .symbolicLink)
+      XCTAssertEqual(record?.node, volume.root)
+      XCTAssertEqual(record?.inputBytes, UInt32(nameBytes.count + 1 + targetBytes.count))
+      for index in 0..<(nameBytes.count + 1 + targetBytes.count) {
+        XCTAssertEqual(link.input[index], 0, "creation input left at \(index)")
+      }
+      XCTAssertEqual(server.links[id], targetBytes)
+
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 1)
+      defer { output.deallocate() }
+      switch volume.readLink(id, into: output) {
+      case .failure(let error): XCTFail("readLink failed: \(error)")
+      case .success(let count):
+        XCTAssertEqual(count, targetBytes.count)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), targetBytes)
+      }
+      XCTAssertEqual(server.seen.last?.op, .readLink)
+
+      let short = UnsafeMutableRawBufferPointer.allocate(byteCount: targetBytes.count - 1, alignment: 1)
+      defer { short.deallocate() }
+      guard case .failure(.status(.noSpace)) = volume.readLink(id, into: short) else {
+        XCTFail("a short target buffer did not answer noSpace")
+        return
+      }
+    }
+  }
+
+  /// The namespace surface applies the same capability and target rules as
+  /// TRFS before the server is asked: Create mints the link node, Read reads
+  /// its contents, and invalid or unauthorized input publishes nothing.
+  func testServerSymlinkNamespaceRules() throws {
+    try withServerVolume { volume, server, _ in
+      let root = volume.rootNode(rights: TrfsRights.namespaceMask)!
+      let nameBytes = Array("lane".utf8)
+      let targetBytes = Array("inside/copy".utf8)
+      let made: Result<TrfsNodeCapability, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        targetBytes.withUnsafeBytes { target in
+          volume.createSymlink(
+            directory: root, name: name, target: target, rights: TrfsRights.namespaceMask)
+        }
+      }
+      let linkNode: TrfsNodeCapability
+      switch made {
+      case .failure(let error): XCTFail("namespace createSymlink failed: \(error)"); return
+      case .success(let node): linkNode = node
+      }
+
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 1)
+      defer { output.deallocate() }
+      switch volume.readLink(node: linkNode) {
+      case .failure(let error): XCTFail("namespace readLink failed: \(error)")
+      case .success(let bytes): XCTAssertEqual(bytes, targetBytes)
+      }
+
+      let requestsBefore = server.seen.count
+      let unreadable = TrfsNodeCapability(
+        volume: linkNode.volume, mount: linkNode.mount, object: linkNode.object,
+        rights: linkNode.rights & ~TrfsRights.read)
+      switch volume.readLinkBytes(node: unreadable, into: output) {
+      case .failure(.accessDenied): break
+      case .failure(let error): XCTFail("unreadable link: \(error)")
+      case .success(let count): XCTFail("unreadable link returned \(count)")
+      }
+      let badTarget = Array("/absolute".utf8)
+      let bad: Result<TrfsNodeCapability, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        badTarget.withUnsafeBytes { target in
+          volume.createSymlink(
+            directory: root, name: name, target: target, rights: TrfsRights.namespaceMask)
+        }
+      }
+      guard case .failure(.invalidArgument) = bad else {
+        XCTFail("absolute target was admitted: \(bad)")
+        return
+      }
+      let noCreate = TrfsNodeCapability(
+        volume: root.volume, mount: root.mount, object: root.object,
+        rights: root.rights & ~TrfsRights.create)
+      let denied: Result<TrfsNodeCapability, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        targetBytes.withUnsafeBytes { target in
+          volume.createSymlink(
+            directory: noCreate, name: name, target: target, rights: TrfsRights.namespaceMask)
+        }
+      }
+      guard case .failure(.accessDenied) = denied else {
+        XCTFail("a createless directory minted a link: \(denied)")
+        return
+      }
+      XCTAssertEqual(server.seen.count, requestsBefore, "refusals publish no request")
+
+      server.lookupNode = 50
+      let collision: Result<TrfsNodeCapability, TrfsNamespaceError> = nameBytes.withUnsafeBytes { name in
+        targetBytes.withUnsafeBytes { target in
+          volume.createSymlink(
+            directory: root, name: name, target: target, rights: TrfsRights.namespaceMask)
+        }
+      }
+      guard case .failure(.alreadyExists) = collision else {
+        XCTFail("an occupied name did not refuse creation: \(collision)")
+        return
+      }
+      XCTAssertNotEqual(server.seen.last?.op, .symbolicLink)
     }
   }
 

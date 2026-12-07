@@ -23,6 +23,22 @@ private struct ArchitectureTestFrame: ProbeTrapFrameRepair {
   }
 }
 
+/// Architecture trap frames are bounded views of pinned interrupted state,
+/// not copyable values. This fixture has the same ownership shape and proves
+/// the probe repair contract admits that shape rather than forcing an
+/// architecture port to copy live exception state merely to satisfy the
+/// protocol.
+private struct NonCopyableArchitectureTestFrame: ~Copyable, ProbeTrapFrameRepair {
+  var programCounter: UInt64 = 0
+  var argument: UInt64 = 0
+
+  mutating func applyProbeTrapRecovery(_ recovery: ProbeTrapResume) -> Bool {
+    programCounter = recovery.programCounter
+    argument = recovery.argument
+    return true
+  }
+}
+
 @Test func trapResumeTransportRejectsStructurallyInvalidPairs() {
   #expect(ProbeTrapResume(programCounter: 0, argument: 8) == nil)
   #expect(ProbeTrapResume(programCounter: 0x1000, argument: 0) == nil)
@@ -30,6 +46,14 @@ private struct ArchitectureTestFrame: ProbeTrapFrameRepair {
   let recovery = ProbeTrapResume(programCounter: 0x1000, argument: 0x2000)
   #expect(recovery?.programCounter == 0x1000)
   #expect(recovery?.argument == 0x2000)
+}
+
+@Test func trapRecoveryApplicationAdmitsNoncopyableArchitectureFrameViews() throws {
+  let recovery = try #require(ProbeTrapResume(programCounter: 0x5000, argument: 0x9000))
+  var frame = NonCopyableArchitectureTestFrame()
+  #expect(applyProbeTrapRecovery(recovery, to: &frame) == .recovered)
+  #expect(frame.programCounter == 0x5000)
+  #expect(frame.argument == 0x9000)
 }
 
 @Test func trapRecoveryApplicationPreservesTheThreeOutcomeDistinctions() throws {

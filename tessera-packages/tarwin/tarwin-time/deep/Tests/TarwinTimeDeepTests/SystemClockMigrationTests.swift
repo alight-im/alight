@@ -1,0 +1,223 @@
+import TarwinTime
+import TarwinTimeDeep
+import XCTest
+
+private final class SystemClockMigrationLaneBox {
+  var lane: DeepTimerLane
+
+  init?(
+    monotonicStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    bootStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    centerStorage: UnsafeMutableBufferPointer<DeepDeadlineSlot>,
+    identities: DeepTimerLaneIdentities
+  ) {
+    guard let bound = unsafe DeepTimerLane(
+      monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+      centerStorage: centerStorage, identities: identities, wakesSystem: true)
+    else { return nil }
+    lane = consume bound
+  }
+}
+
+private func withSystemClockMigrationLanes<Result>(
+  centerCapacity: Int = 8,
+  _ body: (inout DeepTimerLane, inout DeepTimerLane) throws -> Result
+) throws -> Result {
+  var sourceMonotonic = Array(repeating: TimerSlot(), count: 1)
+  var sourceBoot = Array(repeating: TimerSlot(), count: 1)
+  var sourceCenter = Array(repeating: DeepDeadlineSlot(), count: centerCapacity)
+  var destinationMonotonic = Array(repeating: TimerSlot(), count: 1)
+  var destinationBoot = Array(repeating: TimerSlot(), count: 1)
+  var destinationCenter = Array(repeating: DeepDeadlineSlot(), count: centerCapacity)
+  return try sourceMonotonic.withUnsafeMutableBufferPointer { sourceMonotonicStorage in
+    try sourceBoot.withUnsafeMutableBufferPointer { sourceBootStorage in
+      try sourceCenter.withUnsafeMutableBufferPointer { sourceCenterStorage in
+        try destinationMonotonic.withUnsafeMutableBufferPointer { destinationMonotonicStorage in
+          try destinationBoot.withUnsafeMutableBufferPointer { destinationBootStorage in
+            try destinationCenter.withUnsafeMutableBufferPointer { destinationCenterStorage in
+              let sourceIdentities = try XCTUnwrap(DeepTimerLaneIdentities(
+                monotonicQueue: 11, bootQueue: 22, center: 33))
+              let destinationIdentities = try XCTUnwrap(DeepTimerLaneIdentities(
+                monotonicQueue: 44, bootQueue: 55, center: 66))
+              let sourceBox = try XCTUnwrap(SystemClockMigrationLaneBox(
+                monotonicStorage: sourceMonotonicStorage,
+                bootStorage: sourceBootStorage,
+                centerStorage: sourceCenterStorage,
+                identities: sourceIdentities))
+              let destinationBox = try XCTUnwrap(SystemClockMigrationLaneBox(
+                monotonicStorage: destinationMonotonicStorage,
+                bootStorage: destinationBootStorage,
+                centerStorage: destinationCenterStorage,
+                identities: destinationIdentities))
+              return try body(&sourceBox.lane, &destinationBox.lane)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+final class DeepSystemClockMigrationTests: XCTestCase {
+  /// Foreign-CPU system-clock migration moves exact Monotonic ownership,
+  /// republishes both centers and returns both owner kick decisions. The
+  /// source's existing earlier program makes its remaining later deadline
+  /// harmless; the empty destination needs the migrated window.
+  func testRemoteMigrationCarriesSourceAndDestinationKickEvidence() throws {
+    var sourceSlots = Array(repeating: TimerSlot(), count: 4)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 4)
+    try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        try withSystemClockMigrationLanes { sourceLane, destinationLane in
+          let sourceBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: sourceStorage, identity: 501, domain: .monotonic))
+          let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: destinationStorage, identity: 502, domain: .monotonic))
+          let sourceKey = try XCTUnwrap(sourceLane.registerDeadlineSource(
+            token: 501, domain: .monotonic))
+          let destinationKey = try XCTUnwrap(destinationLane.registerDeadlineSource(
+            token: 502, domain: .monotonic))
+          let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+          let now = try XCTUnwrap(clock.read(counter: 0))
+          let first = try XCTUnwrap(sourceBox.queue.arm(
+            deadline: 200, at: now, tolerance: .interactive, slack: 10, cookie: 21))
+          _ = try XCTUnwrap(sourceBox.queue.arm(
+            deadline: 300, at: now, tolerance: .strict, cookie: 22))
+          var hardware = OfflineHardware()
+          let publication = deepSystemClockQueuePublication(
+            queue: sourceBox.queue, domain: .monotonic, clock: clock, counter: 0)
+          _ = sourceLane.publishDeadlineSourceAndReplan(
+            sourceKey, publication: publication, clock: clock, hardware: &hardware)
+          XCTAssertEqual(hardware.programmed, 210)
+          let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+          defer { entries.deallocate() }
+          let plan = DeepSystemClockMigrationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey)
+
+          let migrated = unsafe plan.migrateAndRemoteNeed(
+            sourceQueue: &sourceBox.queue,
+            destinationQueue: &destinationBox.queue,
+            sourceLane: &sourceLane,
+            destinationLane: &destinationLane,
+            clock: clock, counter: 0, output: entries)
+
+          XCTAssertEqual(
+            migrated.batch,
+            DeepTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+          XCTAssertEqual(
+            migrated.sourceNeed,
+            DeepRemoteComparatorNeed(action: .none, uncertain: false))
+          XCTAssertEqual(
+            migrated.destinationNeed,
+            DeepRemoteComparatorNeed(action: .program(counter: 210), uncertain: false))
+          XCTAssertEqual(entries[0].source.timer, first)
+          XCTAssertEqual(sourceBox.queue.count, 1)
+          XCTAssertEqual(destinationBox.queue.count, 1)
+        }
+      }
+    }
+  }
+
+  /// A registration-domain or queue-clock mismatch fails before destructive
+  /// export rather than reinterpreting a Monotonic deadline as Boot time.
+  func testMigrationValidationFailureIsNondestructive() throws {
+    var sourceSlots = Array(repeating: TimerSlot(), count: 1)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 1)
+    try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        try withSystemClockMigrationLanes { sourceLane, destinationLane in
+          let sourceBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: sourceStorage, identity: 511, domain: .boot))
+          let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: destinationStorage, identity: 512, domain: .monotonic))
+          let sourceKey = try XCTUnwrap(sourceLane.registerDeadlineSource(
+            token: 511, domain: .monotonic))
+          let destinationKey = try XCTUnwrap(destinationLane.registerDeadlineSource(
+            token: 512, domain: .monotonic))
+          let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+          let now = try XCTUnwrap(clock.read(counter: 0))
+          XCTAssertNotNil(sourceBox.queue.arm(
+            deadline: 200, at: now, tolerance: .strict, cookie: 31))
+          let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+          defer { entries.deallocate() }
+          let plan = DeepSystemClockMigrationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey)
+
+          let migrated = unsafe plan.migrateAndRemoteNeed(
+            sourceQueue: &sourceBox.queue,
+            destinationQueue: &destinationBox.queue,
+            sourceLane: &sourceLane,
+            destinationLane: &destinationLane,
+            clock: clock, counter: 0, output: entries)
+
+          XCTAssertEqual(
+            migrated.batch,
+            DeepTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+          XCTAssertNil(migrated.sourceNeed)
+          XCTAssertNil(migrated.destinationNeed)
+          XCTAssertEqual(sourceBox.queue.count, 1)
+          XCTAssertEqual(destinationBox.queue.count, 0)
+        }
+      }
+    }
+  }
+
+  /// Foreign-CPU migration of a full system-clock queue is bulk heap motion
+  /// plus two fixed-center evidence samples. Each measured round moves 1,024
+  /// exact timers in both directions, proving the evidence path does not
+  /// scan unrelated lane or queue capacity.
+  func testSystemClockRemoteMigrationBenchmark() throws {
+    var sourceSlots = Array(repeating: TimerSlot(), count: 1_024)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 1_024)
+    try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        try withSystemClockMigrationLanes { sourceLane, destinationLane in
+          let sourceBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: sourceStorage, identity: 521, domain: .monotonic))
+          let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: destinationStorage, identity: 522, domain: .monotonic))
+          let sourceKey = try XCTUnwrap(sourceLane.registerDeadlineSource(
+            token: 521, domain: .monotonic))
+          let destinationKey = try XCTUnwrap(destinationLane.registerDeadlineSource(
+            token: 522, domain: .monotonic))
+          let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+          let now = try XCTUnwrap(clock.read(counter: 0))
+          for index in 0..<1_024 {
+            XCTAssertNotNil(sourceBox.queue.arm(
+              deadline: 10_000 + UInt64(index) * 7,
+              at: now, tolerance: .strict, cookie: UInt64(index + 1)))
+          }
+          let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(
+            capacity: 1_024)
+          defer { entries.deallocate() }
+          let forwardPlan = DeepSystemClockMigrationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey)
+          let backwardPlan = DeepSystemClockMigrationPlan(
+            domain: .monotonic, sourceKey: destinationKey, destinationKey: sourceKey)
+          withUnsafeMutablePointer(to: &sourceLane) { sourceLanePointer in
+            withUnsafeMutablePointer(to: &destinationLane) { destinationLanePointer in
+              measure {
+                let forward = unsafe forwardPlan.migrateAndRemoteNeed(
+                  sourceQueue: &sourceBox.queue,
+                  destinationQueue: &destinationBox.queue,
+                  sourceLane: &sourceLanePointer.pointee,
+                  destinationLane: &destinationLanePointer.pointee,
+                  clock: clock, counter: 0, output: entries)
+                let backward = unsafe backwardPlan.migrateAndRemoteNeed(
+                  sourceQueue: &destinationBox.queue,
+                  destinationQueue: &sourceBox.queue,
+                  sourceLane: &destinationLanePointer.pointee,
+                  destinationLane: &sourceLanePointer.pointee,
+                  clock: clock, counter: 0, output: entries)
+                XCTAssertEqual(forward.batch.moved, 1_024)
+                XCTAssertEqual(backward.batch.moved, 1_024)
+              }
+            }
+          }
+          XCTAssertEqual(sourceBox.queue.count, 1_024)
+          XCTAssertEqual(destinationBox.queue.count, 0)
+        }
+      }
+    }
+  }
+}

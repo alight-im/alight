@@ -21,7 +21,7 @@ import TarwinReadOnlyFS
 /// the volume itself dies. Whole-volume synchronization uses the protocol's
 /// SYNCFS operation when the server implements it and answers unsupported
 /// truthfully otherwise.
-public final class FuseVolume: WritableVolume {
+public final class FuseVolume: WritableVolume, FsWatchOverflowSource {
   public private(set) var broken = false
   public var wrote = false
   public let root: UInt64 = 1
@@ -40,20 +40,33 @@ public final class FuseVolume: WritableVolume {
   }
 
   private let client: FuseClient
+  private let notificationSource: FuseNotificationPolling?
   private var sessionEnded = false
   private var nodes: [UInt64: Node] = [:]
   private var idsByServerNode: [UInt64: UInt64] = [:]
   private var idsByPath: [NodePath: UInt64] = [:]
   private var nextNodeId: UInt64 = 2
   private var directoryCache: [UInt64: [FsEntry]] = [:]
+  /// Coalesced server-originated namespace or attribute invalidations not
+  /// yet reported through the A.5 watch overflow service.
+  private var externalWatchOverflow = false
 
   /// Initialize protocol 7.34 before exposing the volume. Initialization is
   /// the session's only byte-order discovery point; after it every request is
   /// little-endian Tarwin native order. `wantedFuseFlags` is the composition's
   /// exact INIT capability offer; pass `FuseWire.mapAlignmentFlag` when a
   /// validated DAX window exists, and leave it zero for the ordinary fallback.
-  public init(client: FuseClient, wantedFuseFlags: UInt32 = 0) throws {
+  /// `notificationSource` is already ring-serviced virtio notification
+  /// evidence on this volume's serialized execution context. The volume polls
+  /// it before reusing directory or exact-name lineage cache; terminal loss is
+  /// volume damage because a silently missed invalidation cannot be repaired.
+  public init(
+    client: FuseClient,
+    wantedFuseFlags: UInt32 = 0,
+    notificationSource: FuseNotificationPolling? = nil
+  ) throws {
     self.client = client
+    self.notificationSource = notificationSource
     try client.initialize(wantedFlags: wantedFuseFlags)
     nodes[root] = Node(server: 1, paths: [], attributes: nil)
     idsByServerNode[1] = root
@@ -88,7 +101,29 @@ public final class FuseVolume: WritableVolume {
     sessionEnded = true
     fail()
   }
-  public func trim() {}
+  /// Cheaply consume already serviced coherence evidence before a writable
+  /// server operation. Notification terminality is sticky through `broken`;
+  /// trim is nonthrowing because the operation itself reports the failure.
+  public func trim() { try? consumeNotifications() }
+
+  /// This volume can report outside change only when composition negotiates
+  /// and services the virtio notification queue. Without that queue there is
+  /// no truthful signal at all, so the A.5 watch service remains unsupported
+  /// rather than polling host state and inventing freshness guarantees.
+  public var canWatchOverflow: Bool { notificationSource != nil && !broken }
+
+  /// Take exactly one coalesced outside-change overflow batch. Polling here
+  /// is part of the same serialized volume context as request processing:
+  /// invalidations first update exact client-side cache evidence, while the
+  /// fact that they happened remains latched for the watch service even when
+  /// an ordinary operation consumed them before the long poll was driven.
+  public func takeWatchOverflow() -> Bool {
+    guard canWatchOverflow else { return false }
+    try? consumeNotifications()
+    guard !broken, externalWatchOverflow else { return false }
+    externalWatchOverflow = false
+    return true
+  }
 
   /// Internal proof that a lookup-like answer named a host object kind the
   /// A.5 namespace cannot represent. Keeping this distinct from a remote
@@ -194,20 +229,104 @@ public final class FuseVolume: WritableVolume {
     return id
   }
 
-  private func invalidateTree() {
-    // Mutating requests are serialized. Directory listings are therefore the
-    // only cache affected by create/remove/rename/link; attributes are
-    // refreshed when read rather than trusted across mutations.
-    directoryCache.removeAll(keepingCapacity: true)
+  /// Record a completed server mutation. `wrote` is the writable-server
+  /// boundary's partial-publication evidence and is therefore needed even
+  /// for operations, such as xattrs and backing allocation, that cannot
+  /// change any directory entry.
+  private func markMutation() {
+    wrote = true
   }
 
-  private func appendDirtyIfWriting() {
-    wrote = true
-    // Directory entries carry file sizes as well as names. Any mutation that
-    // may have changed a file therefore invalidates listing evidence too;
-    // this conservative edge is exact for writes whose size effect depends
-    // on the server's current EOF.
-    invalidateTree()
+  /// Invalidate exactly the directory listings whose entries can change.
+  /// Clearing every cached directory made one create or write cost more as
+  /// unrelated directories were enumerated; the cache is indexed by the
+  /// volume-local parent id, so namespace mutations invalidate only their
+  /// source and destination directories.
+  private func invalidateDirectories(_ parents: [UInt64]) {
+    for parent in parents { directoryCache.removeValue(forKey: parent) }
+  }
+
+  /// Drop cached listings that publish `object` without marking a local
+  /// mutation. Outside invalidation is not evidence that the current server
+  /// request partly wrote the medium, so it must not participate in the
+  /// writable-handler failure fencing that `wrote` controls.
+  private func dropListings(of object: UInt64) {
+    guard let paths = nodes[object]?.paths else { return }
+    for path in paths { directoryCache.removeValue(forKey: path.parent) }
+  }
+
+  /// Invalidate every listing known to publish `object`. Hard links are one
+  /// object under several parent directories, and a write or resize can
+  /// change the size carried by each of those entries. Unrelated directory
+  /// caches remain valid because object ids, kinds and names do not change.
+  private func invalidateListings(of object: UInt64) {
+    dropListings(of: object)
+    markMutation()
+  }
+
+  /// Remove exact client-side namespace cache for a server notification.
+  /// The server node numbers in notifications are protocol identities, so
+  /// translation goes through the retained server-node map rather than ever
+  /// trusting them as volume-local capabilities. Removing a path mapping is
+  /// conservative even for INVAL_ENTRY: if the entry still exists a later
+  /// lookup establishes it again, while a stale exact-name mutation preflight
+  /// would describe the wrong object after outside replacement.
+  private func invalidateExternalEntry(parentServer: UInt64, name: [UInt8]) {
+    // The notification is volume evidence even when its parent server node
+    // has never been looked up: there is no exact local cache to drop then,
+    // but a recursive watch still has to rescan rather than miss the change.
+    externalWatchOverflow = true
+    guard let parent = idsByServerNode[parentServer] else { return }
+    let path = NodePath(parent: parent, name: name)
+    if let victim = idsByPath.removeValue(forKey: path) {
+      nodes[victim]?.paths.removeAll { $0 == path }
+    }
+    directoryCache.removeValue(forKey: parent)
+  }
+
+  /// Apply every available device-originated coherence notification. Queue
+  /// failure is terminal because continuing with an unknown missed batch
+  /// would make exact-name lineage unreliable. Exact entry deletion and
+  /// invalidation drop only the evidence they name; mandatory, post-7.34 or
+  /// unknown forms are damage rather than invented cache policy.
+  private func consumeNotifications() throws {
+    guard let source = notificationSource else { return }
+    guard let events = source.pollNotifications() else {
+      fail()
+      throw FsFailure(.io)
+    }
+    for event in events {
+      switch event {
+      case .invalidateEntry(let parent, let name, _):
+        invalidateExternalEntry(parentServer: parent, name: name)
+      case .delete(let parent, _, let name):
+        invalidateExternalEntry(parentServer: parent, name: name)
+      case .invalidateInode(let server, _, _):
+        if let id = idsByServerNode[server] {
+          nodes[id]?.attributes = nil
+          // A cached directory entry carries the object's size. INVAL_INODE
+          // does not prove whether the host changed data or attributes, so
+          // retaining a size-bearing listing would publish potentially stale
+          // facts while the scalar attributes path was correctly refreshed.
+          dropListings(of: id)
+        }
+        externalWatchOverflow = true
+      case .poll, .store:
+        // Poll readiness is not namespace evidence. STORE is an optional
+        // page-cache population hint; this volume does not cache file bytes,
+        // so future reads already reacquire the server's bytes.
+        continue
+      case .retrieve, .resend, .incrementEpoch, .prune, .unknown:
+        // RETRIEVE and RESEND are protocol obligations, not passive cache
+        // hints. Epoch, prune and unknown codes belong to FUSE minors after
+        // this volume's exact 7.34 negotiation or to a future unknown
+        // contract; accepting them as harmless would invent semantics. The
+        // volume has no dirty writeback cache or restartable session state
+        // with which to answer mandatory forms truthfully, so they are damage.
+        fail()
+        throw FsFailure(.io)
+      }
+    }
   }
 
   /// Drop exact duplicate or transient lookup references. FORGET is one-way
@@ -231,6 +350,7 @@ public final class FuseVolume: WritableVolume {
   }
 
   private func lookupEntry(parent: UInt64, name: [UInt8]) throws -> (id: UInt64, entry: FuseEntry) {
+    try consumeNotifications()
     try validName(name)
     var parentNode = try node(parent)
     if parentNode.attributes == nil {
@@ -258,6 +378,7 @@ public final class FuseVolume: WritableVolume {
   }
 
   private func directoryEntries(parent: UInt64) throws -> [FsEntry] {
+    try consumeNotifications()
     if let cached = directoryCache[parent] { return cached }
     let local = try node(parent)
     let attributes = try client.attributes(local.server)
@@ -323,7 +444,7 @@ public final class FuseVolume: WritableVolume {
       guard count != 0 else { return [] }
       let opened = try openedFile(id, write: false)
       defer { releaseOrBreak(node: opened.node.server, handle: opened.handle) }
-      let maximum = client.session?.maximumWrite ?? 64 * 1024
+      let maximum = client.session?.maximumIOBytes ?? 64 * 1024
       if count <= maximum {
         let bytes = try client.read(node: opened.node.server, handle: opened.handle, offset: offset, count: count)
         guard bytes.count <= count else {
@@ -385,7 +506,7 @@ public final class FuseVolume: WritableVolume {
         guard attributes.size <= UInt64.max - UInt64(bytes.count) else { throw FsFailure(.noSpace) }
         at = attributes.size
       }
-      let maximum = client.session?.maximumWrite ?? 64 * 1024
+      let maximum = client.session?.maximumIOBytes ?? 64 * 1024
       if offset == UInt64.max, bytes.count > maximum {
         // An append is one A.5 mutation. Composing it across several FUSE
         // WRITEs would interleave another writer between them on a shared
@@ -406,7 +527,7 @@ public final class FuseVolume: WritableVolume {
           fail()
           throw FsFailure(.io)
         }
-        if done != 0 { appendDirtyIfWriting() }
+        if done != 0 { invalidateListings(of: id) }
         guard done == bytes.count else {
           // The bytes already changed on the server, so this is not a clean
           // operation failure. Make the session terminal rather than letting
@@ -430,7 +551,7 @@ public final class FuseVolume: WritableVolume {
         written += done
         if done < piece.count { break }
       }
-      if written != 0 { appendDirtyIfWriting() }
+      if written != 0 { invalidateListings(of: id) }
       return written
     } catch { throw failure(error) }
   }
@@ -440,22 +561,22 @@ public final class FuseVolume: WritableVolume {
       let local = try node(id)
       let attributes = try client.resize(local.server, to: size)
       nodes[id]?.attributes = attributes
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateListings(of: id)
     } catch { throw failure(error) }
   }
 
   public func create(parent: UInt64, name: [UInt8], directory: Bool) throws -> UInt64 {
     do {
       try validName(name)
+      try consumeNotifications()
       let local = try node(parent)
       let attributes = try client.attributes(local.server)
       guard attributes.isDirectory else { throw FsFailure(.notDirectory) }
       if directory {
         let made = try client.makeDirectory(parent: local.server, name: name)
         let id = try register(serverNode: made.node, attributes: made.attributes, parent: parent, name: name)
-        invalidateTree()
-        appendDirtyIfWriting()
+        invalidateDirectories([parent])
+        markMutation()
         return id
       }
       let made = try client.create(
@@ -464,8 +585,8 @@ public final class FuseVolume: WritableVolume {
       defer { releaseOrBreak(node: made.entry.node, handle: made.handle) }
       let id = try register(
         serverNode: made.entry.node, attributes: made.entry.attributes, parent: parent, name: name)
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateDirectories([parent])
+      markMutation()
       return id
     } catch { throw failure(error) }
   }
@@ -486,6 +607,7 @@ public final class FuseVolume: WritableVolume {
   }
 
   private func mutationSubject(parent: UInt64, name: [UInt8]) throws -> MutationSubject {
+    try consumeNotifications()
     try validName(name)
     let parentNode = try node(parent)
     guard (try client.attributes(parentNode.server)).isDirectory else {
@@ -519,8 +641,8 @@ public final class FuseVolume: WritableVolume {
         nodes[id]?.paths.removeAll { $0 == path }
         idsByPath.removeValue(forKey: path)
       }
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateDirectories([parent])
+      markMutation()
     } catch { throw failure(error) }
   }
 
@@ -595,8 +717,8 @@ public final class FuseVolume: WritableVolume {
         newName: newName, flags: flags)
       let displaced = displacedBefore
       if let displaced, let found, displaced == found {
-        invalidateTree()
-        appendDirtyIfWriting()
+        invalidateDirectories([parent, destination])
+        markMutation()
         return
       }
       if mode == .exchange, let displaced, displaced != found {
@@ -623,8 +745,8 @@ public final class FuseVolume: WritableVolume {
         if !(mode == .exchange && displaced != nil && displaced != found) { idsByPath.removeValue(forKey: oldPath) }
         idsByPath[newPath] = found
       }
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateDirectories([parent, destination])
+      markMutation()
     } catch FuseClientError.remote(22) {
       // Names, flags and type shape were validated before the wire. As with
       // the host-folder server, EINVAL at this point is the backing
@@ -660,6 +782,7 @@ public final class FuseVolume: WritableVolume {
   public func link(_ source: UInt64, into parent: UInt64, name: [UInt8]) throws {
     do {
       try validName(name)
+      try consumeNotifications()
       let linked = try node(source)
       let target = try node(parent)
       // A.5 hard links name regular files only. Enforcing that before the
@@ -670,8 +793,8 @@ public final class FuseVolume: WritableVolume {
       guard (try client.attributes(target.server)).isDirectory else { throw FsFailure(.notDirectory) }
       let made = try client.hardLink(linked.server, into: target.server, name: name)
       _ = try register(serverNode: made.node, attributes: made.attributes, parent: parent, name: name)
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateDirectories([parent])
+      markMutation()
     } catch { throw failure(error) }
   }
 
@@ -679,12 +802,13 @@ public final class FuseVolume: WritableVolume {
     do {
       try validName(name)
       guard !target.isEmpty, target.count <= 4096, !target.contains(0) else { throw FsFailure(.invalid) }
+      try consumeNotifications()
       let directory = try node(parent)
       guard (try client.attributes(directory.server)).isDirectory else { throw FsFailure(.notDirectory) }
       let made = try client.makeLink(parent: directory.server, name: name, target: target)
       let id = try register(serverNode: made.node, attributes: made.attributes, parent: parent, name: name)
-      invalidateTree()
-      appendDirtyIfWriting()
+      invalidateDirectories([parent])
+      markMutation()
       return id
     } catch { throw failure(error) }
   }
@@ -705,7 +829,7 @@ public final class FuseVolume: WritableVolume {
   public func setXattr(_ id: UInt64, name: [UInt8], value: [UInt8]) throws {
     do {
       try client.setXattr(node: try node(id).server, name: name, value: value)
-      appendDirtyIfWriting()
+      markMutation()
     } catch { throw failure(error) }
   }
 
@@ -732,7 +856,7 @@ public final class FuseVolume: WritableVolume {
   public func removeXattr(_ id: UInt64, name: [UInt8]) throws {
     do {
       try client.removeXattr(node: try node(id).server, name: name)
-      appendDirtyIfWriting()
+      markMutation()
     } catch { throw failure(error) }
   }
 
@@ -755,7 +879,7 @@ public final class FuseVolume: WritableVolume {
       if options & 2 != 0 { mode |= FuseWire.fallocateZeroRange }
       try client.allocate(
         node: opened.node.server, handle: opened.handle, mode: mode, offset: offset, length: length)
-      appendDirtyIfWriting()
+      markMutation()
     } catch { throw failure(error) }
   }
 

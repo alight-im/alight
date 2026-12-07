@@ -351,3 +351,35 @@ public func x64CounterFrequencyReport(
   let base = UInt64(baseMHz & 0xffff)
   return base != 0 ? .nominal(base * 1_000_000) : .none
 }
+
+/// Read and decode the x64 CPUID frequency evidence on the current CPU.
+/// This composition owns the leaf-presence rules the individual decoder
+/// deliberately leaves to a port: leaves 1, 15H and 16H exist only when the
+/// maximum basic leaf covers them, and hypervisor timing leaf 4000_0010H is
+/// read only when CPUID leaf 1 reports a hypervisor and the hypervisor's own
+/// maximum leaf covers it. Unsupported leaves are exactly the zero inputs of
+/// the decoder rather than accidental reads of architecturally meaningless
+/// CPUID state.
+///
+/// Execute with migration excluded if the frequency will be attributed to a
+/// particular CPU. CPUID is a read-only architectural instruction, but its
+/// results are per-CPU evidence; boot calibration and cross-CPU rendezvous
+/// remain separate operations.
+@_semantics("tarwin.context.any")
+public func x64CounterFrequencyReport(cpuid: (UInt32) -> X64CpuidLeaf) -> CounterFrequencyReport {
+  let maximumBasic = cpuid(0).eax
+  var ratio = (denominator: UInt32(0), numerator: UInt32(0), crystalHz: UInt32(0))
+  if maximumBasic >= 0x15 {
+    let leaf = cpuid(0x15)
+    ratio = (denominator: leaf.eax, numerator: leaf.ebx, crystalHz: leaf.ecx)
+  }
+  var hypervisorKHz = UInt32(0)
+  if maximumBasic >= 1, cpuid(1).ecx & (1 << 31) != 0,
+    cpuid(0x4000_0000).eax >= 0x4000_0010
+  {
+    hypervisorKHz = cpuid(0x4000_0010).eax
+  }
+  let baseMHz = maximumBasic >= 0x16 ? cpuid(0x16).eax : 0
+  return x64CounterFrequencyReport(
+    ratio: ratio, hypervisorKHz: hypervisorKHz, baseMHz: baseMHz)
+}

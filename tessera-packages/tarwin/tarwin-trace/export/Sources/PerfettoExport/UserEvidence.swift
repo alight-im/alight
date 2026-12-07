@@ -10,7 +10,7 @@ import TarwinTrace
 // its own association state, because writable user memory cannot
 // authenticate itself.
 
-private struct UserEventPacket {
+struct UserEventPacket {
   let packet: [UInt8]
   let counterKey: PerfettoCounterKey?
   let counterDeclaration: PerfettoTrackDeclaration?
@@ -32,24 +32,33 @@ public struct PerfettoUserTraceRing: ~Copyable {
   public private(set) var declared = false
   private var lastTime: UInt64 = 0
   private var loss = PerfettoLossExportState()
+  /// Numeric service-association annotations repeated on every event of this
+  /// track. They describe service-owned identity (for example a thread KOID),
+  /// never bytes read from writable user ring memory.
+  private let annotations: [(String, UInt64)]
 
   public var consumed: UInt64 { ring.drain.consumed }
   public var dropped: UInt64 { ring.view.dropped }
 
   /// Take `mapping` as one user trace ring and allocate its thread track
-  /// from the service's one allocator. `label` comes from the service's
-  /// association state, never from the ring. Nil when the mapping is not
-  /// canonical or the allocator cannot declare the track.
+  /// from the service's one allocator. `label` and `annotations` come from
+  /// the service's association state, never from the ring. The annotations
+  /// are repeated on every exported record of this thread track so consumers
+  /// can join events back to the service identity even when the display label
+  /// is localized or augmented. Nil when the mapping is not canonical or the
+  /// allocator cannot declare the track.
   public init?(
     mapping: UnsafeMutableRawBufferPointer,
     allocator: inout PerfettoTrackAllocator,
-    label: String
+    label: String,
+    annotations: [(String, UInt64)] = []
   ) {
     guard let ring = UserTraceServiceRing(mapping: mapping),
       let declaration = allocator.declareTrack(label)
     else { return nil }
     self.ring = ring
     self.declaration = declaration
+    self.annotations = annotations
   }
 
   /// The packet of one validated user record for `threadTrack`, or nil when
@@ -57,9 +66,10 @@ public struct PerfettoUserTraceRing: ~Copyable {
   /// name, or a counter the allocator cannot intern. A counter carries its
   /// interning key and unaccepted descriptor with it so output acceptance,
   /// not interning or construction, retires the descriptor.
-  private static func packet(
+  static func packet(
     _ record: borrowing UserTraceRecord, threadTrack: UInt64,
-    allocator: inout PerfettoTrackAllocator
+    allocator: inout PerfettoTrackAllocator,
+    annotations: [(String, UInt64)] = []
   ) -> UserEventPacket? {
     let header = record.header
     var categoryBytes: [UInt8] = []
@@ -110,7 +120,8 @@ public struct PerfettoUserTraceRing: ~Copyable {
       packet: perfettoEvent(
         track, header.monotonicNanos, type, category, name, header.value,
         flow: flow, terminateFlow: terminate,
-        argsHex: argBytes.isEmpty ? nil : hexEncoded(argBytes)),
+        argsHex: argBytes.isEmpty ? nil : hexEncoded(argBytes),
+        annotations: annotations),
       counterKey: counterKey,
       counterDeclaration: counterDeclaration)
   }
@@ -133,13 +144,14 @@ public struct PerfettoUserTraceRing: ~Copyable {
     let declarationPacket = declaration.packet
     let threadTrack = declaration.uuid
     let previousTime = lastTime
+    let annotations = self.annotations
     let ringResult = ring.step { _, record in
       guard record.header.monotonicNanos >= previousTime else {
         malformed = true
         return false
       }
       guard let event = Self.packet(
-        record, threadTrack: threadTrack, allocator: &allocator)
+        record, threadTrack: threadTrack, allocator: &allocator, annotations: annotations)
       else {
         malformed = true
         return false

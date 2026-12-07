@@ -194,3 +194,138 @@ public struct FsRequestServer<H: FsRequestHandler>: ~Copyable {
     }
   }
 }
+
+/// A volume-side source of outside-change evidence for the A.5 long-poll
+/// `watch` operation (decision ST-078). The source is not expected to
+/// manufacture exact events: host and network change notification often
+/// proves only that ordering or content may have changed. `take` therefore
+/// reports one coalesced overflow batch, exactly once, and the server turns
+/// that batch into the wire's overflow record so every kernel Watch rescans.
+///
+/// Implementations must never drop a batch without returning true for it.
+/// Coalescing several batches into one true answer is correct because the
+/// answer is already a whole-volume rescan; answering true when nothing
+/// changed is conservative but wastes work. `canWatchOverflow` is false only
+/// when the backing filesystem has no outside-change signal at all, in which
+/// case the service is unsupported rather than silently incomplete.
+public protocol FsWatchOverflowSource: AnyObject {
+  var canWatchOverflow: Bool { get }
+  func takeWatchOverflow() -> Bool
+}
+
+/// The writable A.5 ring loop with the volume-wide long-poll watch service.
+/// Ordinary requests go through `handler` exactly as in `FsRequestServer`.
+/// A well-formed `watch` request either answers one overflow record
+/// immediately or remains parked while later ordinary requests are served;
+/// the kernel never has more than one such request outstanding. The parked
+/// request is completed only by outside-change evidence, never by a timeout
+/// that would falsely imply the server knows nothing changed.
+public struct FsWatchableRequestServer<H: FsRequestHandler>: ~Copyable {
+  public private(set) var handler: H
+  private let watch: (any FsWatchOverflowSource)?
+  private let epoch: UInt64
+  private var requests: RingEndpoint, replies: RingEndpoint, pending: FsReply?, last: UInt64 = 0,
+    stopped = false
+  /// The one parked long-poll request. Its output share remains granted by
+  /// the kernel until this exact reply; it must be dedicated watch storage
+  /// disjoint from the operation stages, as the kernel mount enforces.
+  private var parkedWatch: (id: UInt64, output: UInt64, outputBytes: UInt32)?
+
+  public init?(
+    handler: H, watch: (any FsWatchOverflowSource)?, epoch: UInt64,
+    requests: consuming RingEndpoint, replies: consuming RingEndpoint
+  ) {
+    guard epoch != 0 else { return nil }
+    self.handler = handler
+    self.watch = watch
+    self.epoch = epoch
+    self.requests = requests
+    self.replies = replies
+  }
+
+  private mutating func answer(_ id: UInt64, _ status: FsStatus, produced: UInt32 = 0) {
+    guard let reply = FsReply(epoch: epoch, id: id, status: status, produced: produced) else {
+      stopped = true
+      return
+    }
+    pending = reply
+  }
+
+  /// Encode one whole-volume overflow into the parked or immediate watch
+  /// share. Failure of the store is answered as denied rather than stopping
+  /// the server: kernel ownership of the share is the failure being reported.
+  private mutating func completeWatch<S: ReadOnlyShares & ~Copyable>(
+    id: UInt64, output: UInt64, outputBytes: UInt32, shares: inout S
+  ) {
+    var record = [UInt8](repeating: 0, count: 24)
+    let size = record.withUnsafeMutableBufferPointer { FsWatchEvent.encodeOverflow(into: $0) }
+    guard size == 24 else {
+      stopped = true
+      return
+    }
+    let stored = shares.store(request: id, share: output, capacity: outputBytes, bytes: record)
+    answer(id, stored ? .ok : .denied, produced: stored ? 24 : 0)
+  }
+
+  public mutating func step<S: ReadOnlyShares & ~Copyable>(
+    shares: inout S, signalSpace: () -> Void, signalReply: () -> Void
+  ) -> ReadOnlyStep {
+    guard !stopped else { return .stopped }
+    if pending == nil, let parked = parkedWatch, watch?.takeWatchOverflow() == true {
+      parkedWatch = nil
+      completeWatch(id: parked.id, output: parked.output, outputBytes: parked.outputBytes, shares: &shares)
+      guard !stopped else { return .stopped }
+    }
+    if pending == nil {
+      var wire = RingRecord()
+      switch requests.pop(into: &wire) {
+      case .wait: return .waitRequest
+      case .transferred(let wake): if wake { signalSpace() }
+      default:
+        stopped = true
+        return .stopped
+      }
+      guard let r = FsRecord(record: wire), r.id > last else {
+        stopped = true
+        return .stopped
+      }
+      last = r.id
+      if r.op == .watch {
+        if r.input != 0 || r.inputBytes != 0 || r.output == 0 || r.offset != 0 {
+          answer(r.id, .invalid)
+          guard !stopped else { return .stopped }
+        } else if r.outputBytes < 24 || parkedWatch != nil {
+          answer(r.id, .unsupported)
+        } else if let source = watch, source.canWatchOverflow {
+          if source.takeWatchOverflow() {
+            completeWatch(id: r.id, output: r.output, outputBytes: r.outputBytes, shares: &shares)
+            guard !stopped else { return .stopped }
+          } else {
+            parkedWatch = (id: r.id, output: r.output, outputBytes: r.outputBytes)
+            return .waitRequest
+          }
+        } else {
+          answer(r.id, .unsupported)
+        }
+      } else {
+        let (status, n) = handler.handle(r, shares: &shares)
+        answer(r.id, status, produced: n)
+        guard !stopped else { return .stopped }
+      }
+    }
+    guard let reply = pending else {
+      stopped = true
+      return .stopped
+    }
+    switch replies.push(reply.record()) {
+    case .wait: return .waitReply
+    case .transferred(let wake):
+      pending = nil
+      if wake { signalReply() }
+      return .replied
+    default:
+      stopped = true
+      return .stopped
+    }
+  }
+}

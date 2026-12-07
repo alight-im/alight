@@ -1,6 +1,6 @@
 // Virtio 1.3 §2.7: little-endian split descriptor table snapshotted from a single VM.
 // The caller pins each returned span in that VM's memory objects before submitting I/O.
-public struct GuestAperture: Sendable {
+public struct GuestAperture: Sendable, Equatable {
   public let base: UInt64
   public let length: UInt64
   /// A window inside the aperture that is not part of it: guest RAM that

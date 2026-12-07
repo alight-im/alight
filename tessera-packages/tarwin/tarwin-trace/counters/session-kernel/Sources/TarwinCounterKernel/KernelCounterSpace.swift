@@ -21,6 +21,26 @@ public protocol CounterCallMachine: CallMachine {
   func reapCountersElsewhere()
 }
 
+/// The outcome of resolving and serializing one PMU overflow sample.
+///
+/// `owner` is the creating owner recorded in the live session object when
+/// the token resolves; it is zero when no live sampling session owned the
+/// token. `write.wakeReader` says the stored sample consumed the sample
+/// ring's reader-sleeping indication. The interrupt composition uses token
+/// and owner only for wake routing; they never become user-visible sample
+/// evidence by themselves.
+public struct KernelCounterSampleWrite: Equatable, Sendable {
+  public let token: UInt64
+  public let owner: UInt64
+  public let write: PerformanceSampleRingWrite
+
+  public init(token: UInt64, owner: UInt64, write: PerformanceSampleRingWrite) {
+    self.token = token
+    self.owner = owner
+    self.write = write
+  }
+}
+
 /// The space's record for one PerformanceSession object.
 @safe
 public struct PerformanceSessionRecord: ~Copyable {
@@ -342,6 +362,43 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
   // `scratch` pinned kernel memory at least one maximum sample record; the
   // frame and shadow iterators are architecture-validated and bounded.
   @_semantics("tarwin.context.any")
+  public func performanceOverflowSampleDetailed(
+    token: UInt64, cpu: UInt64, monotonicNanos: UInt64, target: UInt64,
+    precise: PreciseSample?, interruptedPC: UInt64,
+    framePointer: Bool, shadowStack: Bool, firstFrame: UInt64,
+    targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
+    frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
+    shadowPC: (UInt64) -> UInt64?,
+    scratch: UnsafeMutableRawBufferPointer
+  ) -> KernelCounterSampleWrite {
+    guard let source = performanceSampleSource(
+      precise, interruptedPC: interruptedPC, framePointer: framePointer,
+      shadowStack: shadowStack)
+    else {
+      return KernelCounterSampleWrite(
+        token: token, owner: 0, write: PerformanceSampleRingWrite(.invalid))
+    }
+    let sampled = withSamplingSession(token: token) { session, producer in
+      (
+        owner: session.owner,
+        write: unsafe producer.publishSessionSampleDetailed(
+          session, caller: session.owner, monotonicNanos: monotonicNanos, target: target,
+          targetInScope: targetInScope, backend: source.backend,
+          capabilities: source.capabilities, sampledPC: source.sampledPC,
+          firstFrame: firstFrame, frameStep: frameStep, shadowPC: shadowPC,
+          scratch: scratch, cpu: cpu)
+      )
+    }
+    guard let sampled else {
+      return KernelCounterSampleWrite(
+        token: token, owner: 0, write: PerformanceSampleRingWrite(.noSample))
+    }
+    return KernelCounterSampleWrite(token: token, owner: sampled.owner, write: sampled.write)
+  }
+
+  /// Serialize one overflow sample and discard only its session/wake routing
+  /// facts. Architecture compositions that can wake sample-ring readers use
+  /// `performanceOverflowSampleDetailed`.
   public func performanceOverflowSample(
     token: UInt64, cpu: UInt64, monotonicNanos: UInt64, target: UInt64,
     precise: PreciseSample?, interruptedPC: UInt64,
@@ -351,18 +408,12 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
     shadowPC: (UInt64) -> UInt64?,
     scratch: UnsafeMutableRawBufferPointer
   ) -> PerformanceSampleRingWriteResult {
-    guard let source = performanceSampleSource(
-      precise, interruptedPC: interruptedPC, framePointer: framePointer,
-      shadowStack: shadowStack)
-    else { return .invalid }
-    return withSamplingSession(token: token) { session, producer in
-      unsafe producer.publishSessionSample(
-        session, caller: session.owner, monotonicNanos: monotonicNanos, target: target,
-        targetInScope: targetInScope, backend: source.backend,
-        capabilities: source.capabilities, sampledPC: source.sampledPC,
-        firstFrame: firstFrame, frameStep: frameStep, shadowPC: shadowPC,
-        scratch: scratch, cpu: cpu)
-    } ?? .noSample
+    performanceOverflowSampleDetailed(
+      token: token, cpu: cpu, monotonicNanos: monotonicNanos, target: target,
+      precise: precise, interruptedPC: interruptedPC,
+      framePointer: framePointer, shadowStack: shadowStack, firstFrame: firstFrame,
+      targetInScope: targetInScope, frameStep: frameStep, shadowPC: shadowPC,
+      scratch: scratch).write.result
   }
 
   /// Run `body` on the session of `header`, which the caller holds a

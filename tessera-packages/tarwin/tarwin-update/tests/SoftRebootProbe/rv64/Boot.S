@@ -59,7 +59,8 @@ _start:
     sd t1, 24(t0)
     /* The environment configuration the entered kernel inherited; bits
      * 33...32 (PMM), 3 (SSE) and 2 (LPE) must be clear after the reserved
-     * trampoline, as must sstatus.SUM in the sample above. */
+     * trampoline, as must sstatus.SUM in the sample above.  The same sample
+     * must carry FS and VS Dirty, tarboot's eager vector boot contract. */
     csrr t1, senvcfg
     sd t1, 32(t0)
     /* The hypervisor controls the entered kernel inherited.  These are
@@ -226,6 +227,8 @@ function probe_enter_trampoline
     sd t0, 120(a4)
     li t1, 0x40000
     csrs sstatus, t1                /* SUM */
+    li t1, 0x6600
+    csrc sstatus, t1                /* FS/VS off: positive lazy-state residue */
     li t1, 0x300000000
     csrs senvcfg, t1                /* PMM = 11 where implemented */
     li t1, 0x2007010e0             /* VSXL=2 with trap/access/SPV residue */

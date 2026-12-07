@@ -26,6 +26,7 @@ private final class PerfettoKernelEvidenceTraceRing {
   var lost: UInt64 { ring.lost }
   var track: UInt64 { ring.declaration.uuid }
 
+  func announceWaiting() { ring.announceWaiting() }
   func step(sink: ([UInt8]) -> Bool) -> DrainResult { ring.step(sink: sink) }
 }
 
@@ -107,6 +108,16 @@ public struct PerfettoKernelEvidence: ~Copyable {
   public var logLost: UInt64 { log.lost }
   /// Records every CPU trace ring counted lost before the service took them.
   public var traceLost: UInt64 { traces.reduce(0) { $0 + $1.lost } }
+
+  /// Publish the sleeping indication of the kernel log and every CPU trace
+  /// ring. Call this only after a drain reached `.empty`; the caller must then
+  /// perform one final drain before sleeping. Writable per-thread user rings
+  /// cannot participate because their producers make no kernel call, while
+  /// kernel-produced rings use this shared indication to avoid polling.
+  public func announceWaiting() {
+    log.announceWaiting()
+    for trace in traces { trace.announceWaiting() }
+  }
 
   /// Export at most one record from the next fair source. `.progress` means
   /// one ring accepted one complete event packet; `.empty` means every ring

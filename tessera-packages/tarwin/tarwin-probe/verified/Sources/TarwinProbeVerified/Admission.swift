@@ -59,22 +59,21 @@ public enum ProbeWireAdmission: Equatable, Sendable {
   }
 }
 
-/// Admit one immutable resident attach wire. Authentication is deliberately
-/// before ELF interpretation: unauthenticated bytes are never even structure.
-/// On success the layout and manifest were parsed from the same `wire` image
-/// half whose BLAKE3 build identifier is returned. On failure no probe pin,
-/// page-protection change or hook publication has been attempted here.
+/// Authenticate one detached image/signature pair and inspect exactly the
+/// immutable image bytes that were authenticated. This is the attach-wire
+/// operation without requiring callers to concatenate the two halves first;
+/// kernel attach already carries them as adjacent copied ranges and uses this
+/// form directly. The same ordering rule applies: unauthenticated bytes are
+/// never interpreted as ELF or manifest structure.
 @safe
-public func admitVerifiedProbeAttachWire<Trust: ProbeVerificationTrust>(
-  _ wire: UnsafeRawBufferPointer,
+public func admitVerifiedProbeImage<Trust: ProbeVerificationTrust>(
+  image: UnsafeRawBufferPointer,
+  signature: UnsafeRawBufferPointer,
   verifier: borrowing ProbeSignatureVerifier<Trust>,
   architecture: ProbeArchitecture,
   hardening: UInt64,
   train: ProbeTrainVersion
 ) -> ProbeWireAdmission {
-  guard let parts = splitProbeAttachWire(wire) else { return .malformedWire }
-  let image = unsafe parts.image
-  let signature = unsafe parts.signature
   let standing = unsafe verifier.verify(image: image, signature: signature)
   let identifier: ProbeBuildIdentifier
   switch standing {
@@ -99,6 +98,25 @@ public func admitVerifiedProbeAttachWire<Trust: ProbeVerificationTrust>(
   case .malformedImage: return .malformedImage
   case .malformedManifest: return .malformedManifest
   }
+}
+
+/// Admit one immutable resident attach wire. Authentication is deliberately
+/// before ELF interpretation: unauthenticated bytes are never even structure.
+/// On success the layout and manifest were parsed from the same `wire` image
+/// half whose BLAKE3 build identifier is returned. On failure no probe pin,
+/// page-protection change or hook publication has been attempted here.
+@safe
+public func admitVerifiedProbeAttachWire<Trust: ProbeVerificationTrust>(
+  _ wire: UnsafeRawBufferPointer,
+  verifier: borrowing ProbeSignatureVerifier<Trust>,
+  architecture: ProbeArchitecture,
+  hardening: UInt64,
+  train: ProbeTrainVersion
+) -> ProbeWireAdmission {
+  guard let parts = splitProbeAttachWire(wire) else { return .malformedWire }
+  return admitVerifiedProbeImage(
+    image: unsafe parts.image, signature: unsafe parts.signature, verifier: verifier,
+    architecture: architecture, hardening: hardening, train: train)
 }
 
 /// The attachment-local facts signed into an admitted image. The hook family,

@@ -311,6 +311,22 @@ final class TpmEntropy: VirtualTPMEntropySource {
   }
 }
 
+/// The TPM's monotonic time source: the host kernel's `CLOCK_MONOTONIC`.
+/// A failure of that primitive is a machine-composition invariant violation,
+/// never something the guest may observe as invented or resetting TPM time.
+final class TpmClock: VirtualTPMClockSource {
+  func monotonicNanoseconds() -> UInt64 {
+    var time = timespec()
+    precondition(clock_gettime(CLOCK_MONOTONIC, &time) == 0, "CLOCK_MONOTONIC is unavailable")
+    precondition(time.tv_sec >= 0, "CLOCK_MONOTONIC is negative")
+    let seconds = UInt64(time.tv_sec)
+    let (secondsInNanoseconds, overflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+    let (nanoseconds, additionOverflow) = secondsInNanoseconds.addingReportingOverflow(UInt64(time.tv_nsec))
+    precondition(!overflow && !additionOverflow, "CLOCK_MONOTONIC is outside the TPM time representation")
+    return nanoseconds
+  }
+}
+
 final class EntropySource: DeviceHost, EntropyHost, @unchecked Sendable {
   var device: VirtioRNG?
   /// The thread that waits for the host's source to be seeded, if one

@@ -54,6 +54,20 @@ enum ExceptionDeliveryLifecycleGuide {
 
         DocText(#"""
         `captureAndDeliverException` joins the frame-pointer capture owner to routing. The ISA comes from the admitted thread contract, not from the host machine or a caller preference. Capture uses the memory owner's fault-safe exact word reads, preserves malformed or truncated-chain evidence, and builds the exception message with the interrupted program counter as element zero of the backtrace. Invalid capture evidence neither offers lanes nor manufactures a crash claim; the returned terminator says exactly why no routable message existed.
+
+        The deferred-evidence overload is the architecture composition seam. It proves process liveness, token generation and running state before invoking the machine projection closure, so a late or bogus token causes neither trap-frame projection nor user-frame reads. Only after that ownership proof does the closure receive the admitted ISA and exact thread pointer and produce capture evidence from pinned storage, letting machine composition reject a frame that belongs to another execution generation before it is copied.
+        """#)
+
+        DocText("Canonical register evidence").docHeading(1).tocID("canonical-register-evidence")
+
+        DocText(#"""
+        Section 11.4's “registers” are not whichever words one architecture happens to leave in a trap allocation. `ExceptionRegisterSnapshotShape` fixes one exact user-exception register layout for each ISA: aarch64 carries x0 through x30, SP, ELR, SPSR, ESR, TPIDR, floating-point control/status, user GCS and permission-overlay state; x64 carries the integer registers, RIP, flags, selector/control fault words, user CET state, XFD error and FS base; rv64 carries x1 through x31, exception control words, floating-point CSR and user shadow-stack state. Vector and SIMD register bodies remain context-switch machine state and are not duplicated into every diagnostic message.
+        """#)
+
+        DocText(#"""
+        Shape validation is deliberately structural. Corrupted contents are themselves crash evidence, but a wrong word count cannot be interpreted as this thread's ISA at all. Capture therefore rejects that input before its first fault-safe frame read. Because the snapshot is the authority for the interrupted program counter and starting frame pointer, capture also refuses independently decoded trap scalars that disagree with it rather than routing mixed machine state. Direct lifecycle delivery rejects a wrong-shaped payload before any exception lane is offered. `ExceptionRegisterSnapshot` copies a validated payload into fixed inline storage for a channel sender or crash-report writer that must retain evidence after borrowed trap storage is reused. `ExceptionRegisterSnapshotWire` provides the canonical little-endian version-one byte form, validating reserved bytes, ISA and exact record length before constructing owned state.
+
+        Page-fault exceptions keep the memory owner's exact terminal meaning. `LifecyclePageFaultExceptionProjection` maps no mapping to an unmapped-page fault, access denial to a permission fault and tag failure to the tag-check runtime fault without resampling memory. A guard hit becomes the stack-overflow runtime fault only when the guarded mapping base is the faulting generation's immutable user-stack base; a guard around any other mapping remains an ordinary unmapped access. Backing failure is preserved as distinct terminal memory evidence rather than being misreported as either user failure, and a stale token is invalid before classification.
         """#)
 
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")

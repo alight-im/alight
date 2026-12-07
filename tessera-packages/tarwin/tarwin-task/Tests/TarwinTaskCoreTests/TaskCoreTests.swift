@@ -14,7 +14,9 @@ private func shadowConfig(
 }
 
 private func identity() -> ProcessIdentity {
-  ProcessIdentity(application: 7, process: 8, team: 9, signingSource: .tessera, developerMode: false)
+  ProcessIdentity(
+    application: 7, process: 8, team: 9, signingSource: .tessera, developerMode: false,
+    isMain: false)
 }
 
 private func launchContract(
@@ -24,12 +26,38 @@ private func launchContract(
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   return ProcessLaunchContract(
     isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(isa, hardwarePresent: shadowHardwarePresent),
     syscallRange: range,
     bootstrapChannel: channel, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64, requiredIsaFeatures: features)!
+}
+
+private func taggingLaunchContract(
+  isa: TaskISA,
+  mode: MemoryTaggingMode,
+  machinePresent: Bool,
+  subject: ProcessMemoryTaggingSubject,
+  signingSource: CodeSigningSource = .tessera,
+  developerMode: Bool = false,
+  entitlements: UInt64 = 0,
+  entitlementCeiling: UInt64 = 0
+) -> ProcessLaunchContract? {
+  let identity = ProcessIdentity(
+    application: 7, process: 8, team: 9, signingSource: signingSource,
+    developerMode: developerMode, isMain: false)
+  return ProcessLaunchContract(
+    isa: isa, identity: identity, entitlements: entitlements,
+    entitlementCeiling: entitlementCeiling,
+    keys: keys(), memoryTagging: mode,
+    machineMemoryTaggingPresent: machinePresent, memoryTaggingSubject: subject,
+    vscale: 0, shadowStackConfiguration: shadowConfig(isa),
+    syscallRange: SyscallRange(lowerBound: 1, upperBound: 200)!,
+    bootstrapChannel: 55, startupHandles: 0,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64)
 }
 
 private func entryImage(_ isa: TaskISA) -> [UInt8] {
@@ -54,6 +82,131 @@ private func entryImage(_ isa: TaskISA) -> [UInt8] {
   return bytes
 }
 
+private func startupAuthorityBytes() -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: StartupMessageContract.headerByteCount + 16)
+  func put32(_ value: UInt32, at offset: Int) {
+    bytes[offset] = UInt8(truncatingIfNeeded: value)
+    bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+    bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+  }
+  func put64(_ value: UInt64, at offset: Int) {
+    put32(UInt32(truncatingIfNeeded: value), at: offset)
+    put32(UInt32(truncatingIfNeeded: value >> 32), at: offset + 4)
+  }
+  put32(StartupMessageContract.magic, at: 0)
+  put32(StartupMessageContract.version, at: 4)
+  put32(2, at: 8)
+  put64(7, at: 16)
+  put64(8, at: 24)
+  put64(22, at: 32)
+  put32(9, at: 48)
+  put32(0, at: 52)
+  put32(10, at: 56)
+  put32(1, at: 60)
+  return bytes
+}
+
+private func withStartupAuthorityEvidence<T>(
+  bytes: [UInt8], _ body: (StartupMessageEvidence?) -> T
+) -> T {
+  let handles: [UInt64] = [101, 102]
+  return bytes.withUnsafeBytes { raw in
+    handles.withUnsafeBufferPointer { handleBuffer in
+      body(StartupMessageEvidence(bytes: raw, handles: handleBuffer))
+    }
+  }
+}
+
+private func withStartupAuthorityEvidence<T>(_ body: (StartupMessageEvidence?) -> T) -> T {
+  withStartupAuthorityEvidence(bytes: startupAuthorityBytes(), body)
+}
+
+extension ProcessLaunchValidation {
+  static func validateMainThread(
+    contract: ProcessLaunchContract,
+    executableRX: UnsafeRawBufferPointer,
+    executableBase: UInt64,
+    entryOffset: Int,
+    entryAddress: UInt64,
+    mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32
+  ) -> Bool {
+    guard startupMessagePresent, handlesInMessage == contract.startupHandles else {
+      return validateMainThread(
+        contract: contract, job: 22, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: nil)
+    }
+    return withStartupAuthorityEvidence { evidence in
+      validateMainThread(
+        contract: contract, job: 22, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: evidence)
+    }
+  }
+
+  static func aarch64Frame(
+    contract: ProcessLaunchContract,
+    executableRX: UnsafeRawBufferPointer,
+    executableBase: UInt64,
+    entryOffset: Int,
+    entryAddress: UInt64,
+    mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32,
+    processKeysInstalled: Bool,
+    guardedControlStack: Bool
+  ) -> AArch64FirstEntryFrame? {
+    guard startupMessagePresent, handlesInMessage == contract.startupHandles else {
+      return aarch64Frame(
+        contract: contract, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: nil, job: 22,
+        processKeysInstalled: processKeysInstalled, guardedControlStack: guardedControlStack)
+    }
+    return withStartupAuthorityEvidence { evidence in
+      aarch64Frame(
+        contract: contract, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: evidence, job: 22,
+        processKeysInstalled: processKeysInstalled, guardedControlStack: guardedControlStack)
+    }
+  }
+
+  static func x64Frame(
+    contract: ProcessLaunchContract,
+    executableRX: UnsafeRawBufferPointer,
+    executableBase: UInt64,
+    entryOffset: Int,
+    entryAddress: UInt64,
+    mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32,
+    ibtActive: Bool,
+    shadowStackActive: Bool
+  ) -> X64FirstEntryFrame? {
+    guard startupMessagePresent, handlesInMessage == contract.startupHandles else {
+      return x64Frame(
+        contract: contract, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: nil, job: 22,
+        ibtActive: ibtActive, shadowStackActive: shadowStackActive)
+    }
+    return withStartupAuthorityEvidence { evidence in
+      x64Frame(
+        contract: contract, executableRX: executableRX, executableBase: executableBase,
+        entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable, startupMessage: evidence, job: 22,
+        ibtActive: ibtActive, shadowStackActive: shadowStackActive)
+    }
+  }
+}
+
 private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000, argument: UInt64 = 55) -> ThreadCreateContract {
   let page = isa.pageSize
   let base = page * 16
@@ -62,7 +215,7 @@ private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000, argument:
   let sp = isa == .x64 ? top - 8 : top
   let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
   return ThreadCreateContract(
-    isa: isa, entry: entry, argument: argument, stackPointer: sp, tcb: page * 4,
+    isa: isa, entry: entry, argument: argument, stackPointer: sp, tcb: top,
     userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
     shadowGuardAbove: true, userShadowStackPrivate: true,
@@ -187,11 +340,114 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0, entitlementCeiling: 0,
-    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 0,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
+}
+
+@Test func launchMemoryTaggingIsMachineAndSubjectEvidence() {
+  for subject in [ProcessMemoryTaggingSubject.application, .system, .driver, .development] {
+    #expect(MemoryTaggingMode.required(
+      isa: .aarch64, machineMemoryTaggingPresent: false, subject: subject) == .disabled)
+    #expect(MemoryTaggingMode.required(
+      isa: .x64, machineMemoryTaggingPresent: true, subject: subject) == .disabled)
+    #expect(MemoryTaggingMode.required(
+      isa: .rv64, machineMemoryTaggingPresent: true, subject: subject) == .disabled)
+  }
+  #expect(MemoryTaggingMode.required(
+    isa: .aarch64, machineMemoryTaggingPresent: true, subject: .application) == .asymmetric)
+  for subject in [ProcessMemoryTaggingSubject.system, .driver, .development] {
+    #expect(MemoryTaggingMode.required(
+      isa: .aarch64, machineMemoryTaggingPresent: true, subject: subject) == .synchronous)
+  }
+}
+
+@Test func launchRejectsMemoryTaggingModeWithoutExactEvidence() {
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .asymmetric, machinePresent: true, subject: .application) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .system) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .driver) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .development,
+    signingSource: .developer, developerMode: true) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .disabled, machinePresent: false, subject: .system) != nil)
+
+  // The caller cannot choose a weaker or stronger mode than the machine and
+  // launch subject prove. In particular, an MTE machine never makes tagging
+  // optional, and non-aarch64 machine evidence cannot invent the feature.
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .disabled, machinePresent: true, subject: .application) == nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .application) == nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .asymmetric, machinePresent: true, subject: .driver) == nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .asymmetric, machinePresent: false, subject: .application) == nil)
+  #expect(taggingLaunchContract(
+    isa: .x64, mode: .synchronous, machinePresent: true, subject: .driver) == nil)
+  #expect(taggingLaunchContract(
+    isa: .rv64, mode: .asymmetric, machinePresent: true, subject: .application) == nil)
+
+  // Development evidence is a developer-certificate signing fact, not merely
+  // the machine's developer mode: a release system process remains a system
+  // process in developer mode, while a developer-signed development build is both
+  // required to be in developer mode and classified exactly as development.
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .development,
+    signingSource: .developer, developerMode: true) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .system,
+    developerMode: true) != nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .development,
+    signingSource: .developer) == nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .development) == nil)
+  #expect(taggingLaunchContract(
+    isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .system,
+    signingSource: .developer, developerMode: true) == nil)
+}
+
+@Test func memoryTaggingModeIsImmutableRestoreState() {
+  let launch = taggingLaunchContract(
+    isa: .aarch64, mode: .asymmetric, machinePresent: true, subject: .application)!
+  let thread = threadContract(.aarch64)
+  let runtime = ThreadRuntimeState(
+    isa: .aarch64, tcb: thread.tcb, availableUnits: [])!
+  let restore = MachineContextRestoreContract(
+    process: launch, thread: thread, runtime: runtime)
+  #expect(restore?.accessControl.memoryTagging == .asymmetric)
+  #expect(restore?.processInstall(after: nil) == .installProcessState)
+
+  // Reusing the process identity with another copy of immutable tagging state
+  // is corruption evidence, not a benign same-process thread switch.
+  if let restore {
+    let divergent = ProcessAccessControlState(contract: taggingLaunchContract(
+      isa: .aarch64, mode: .synchronous, machinePresent: true, subject: .driver)!)
+    #expect(restore.processInstall(after: divergent) == nil)
+  }
+}
+
+@Test func memoryTaggingAdmissionValidationAtScale() {
+  measureKernelOperations {
+    var admitted = 0
+    for index in 0..<4096 {
+      let application = index & 1 == 0
+      let contract = taggingLaunchContract(
+        isa: .aarch64,
+        mode: application ? .asymmetric : .synchronous,
+        machinePresent: true,
+        subject: application ? .application : .driver)
+      if contract != nil { admitted += 1 }
+    }
+    #expect(admitted == 4096)
+  }
 }
 
 @Test func firstEntryShadowActivationIsBoundToProcessConfiguration() {
@@ -242,18 +498,62 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(x64Inactive == nil)
 }
 
+@Test func frameConstructionConsumesTheExactStartupMessageEvidence() {
+  let contract = launchContract(.x64)
+  let image = entryImage(.x64)
+  let thread = threadContract(.x64)
+  let valid = withStartupAuthorityEvidence { evidence in
+    image.withUnsafeBytes {
+      ProcessLaunchValidation.x64Frame(
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
+        entryOffset: 16, entryAddress: 0x20_0000,
+        mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
+        startupMessage: evidence, job: 22,
+        ibtActive: true, shadowStackActive: true)
+    }
+  }
+  #expect(valid != nil)
+  let wrongJob = withStartupAuthorityEvidence { evidence in
+    image.withUnsafeBytes {
+      ProcessLaunchValidation.x64Frame(
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
+        entryOffset: 16, entryAddress: 0x20_0000,
+        mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
+        startupMessage: evidence, job: 23,
+        ibtActive: true, shadowStackActive: true)
+    }
+  }
+  #expect(wrongJob == nil)
+
+  var forgedBytes = startupAuthorityBytes()
+  forgedBytes[0] ^= 1
+  let forged = withStartupAuthorityEvidence(bytes: forgedBytes) { evidence in
+    image.withUnsafeBytes {
+      ProcessLaunchValidation.x64Frame(
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
+        entryOffset: 16, entryAddress: 0x20_0000,
+        mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
+        startupMessage: evidence, job: 22,
+        ibtActive: true, shadowStackActive: true)
+    }
+  }
+  #expect(forged == nil)
+}
+
 @Test func launchRequiresLaunchResourceAndFreshKernelObjects() {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 0, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 0, handleTable: 62,
@@ -263,7 +563,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let zeroKeys = ProcessKeySet(ia: zero, ib: zero, da: zero, db: zero, ga: zero)
   #expect(ProcessLaunchContract(
     isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: zeroKeys, memoryTagging: .disabled, vscale: 0,
+    keys: zeroKeys, memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
@@ -272,7 +573,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let copiedKeys = ProcessKeySet(ia: copied, ib: copied, da: copied, db: copied, ga: copied)
   #expect(ProcessLaunchContract(
     isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: copiedKeys, memoryTagging: .disabled, vscale: 0,
+    keys: copiedKeys, memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
@@ -369,14 +671,57 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   let empty = ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 0,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64)!
-  #expect(ProcessLaunchValidation.validateStartupAuthority(
+  // An ordinary Launcher-created process is not a system process merely
+  // because its Startup message is absent. Absence is valid only for the
+  // early system-process shape: every entitlement, system tagging evidence,
+  // zero handles and no phantom handle count.
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
     contract: empty, channelInHandleTable: 55,
     startupMessagePresent: false, handlesInMessage: 0))
+
+  let system = taggingLaunchContract(
+    isa: .x64, mode: .disabled, machinePresent: false, subject: .system,
+    entitlements: .max, entitlementCeiling: .max)!
+  #expect(ProcessLaunchValidation.validateStartupAuthority(
+    contract: system, channelInHandleTable: system.bootstrapChannel,
+    startupMessagePresent: false, handlesInMessage: 0))
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: system, channelInHandleTable: system.bootstrapChannel,
+    startupMessagePresent: false, handlesInMessage: 1))
+
+  let fullyEntitledApplication = taggingLaunchContract(
+    isa: .x64, mode: .disabled, machinePresent: false, subject: .application,
+    entitlements: .max, entitlementCeiling: .max)!
+  #expect(!ProcessLaunchValidation.validateStartupAuthority(
+    contract: fullyEntitledApplication,
+    channelInHandleTable: fullyEntitledApplication.bootstrapChannel,
+    startupMessagePresent: false, handlesInMessage: 0))
+}
+
+@Test func startupAuthorityValidationAtScale() {
+  let ordinary = launchContract(.x64)
+  let system = taggingLaunchContract(
+    isa: .x64, mode: .disabled, machinePresent: false, subject: .system,
+    entitlements: .max, entitlementCeiling: .max)!
+  measureKernelOperations {
+    var accepted = 0
+    for index in 0..<4096 {
+      let earlySystem = index & 1 == 0
+      let valid = ProcessLaunchValidation.validateStartupAuthority(
+        contract: earlySystem ? system : ordinary,
+        channelInHandleTable: earlySystem ? system.bootstrapChannel : ordinary.bootstrapChannel,
+        startupMessagePresent: !earlySystem,
+        handlesInMessage: earlySystem ? 0 : ordinary.startupHandles)
+      if valid { accepted += 1 }
+    }
+    #expect(accepted == 4096)
+  }
 }
 
 @Test func threadCreateEnforcesStacksGuardsAlignmentAndSuspendedStart() {
@@ -1183,6 +1528,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     let terminalThreadAllowed = table.canCreateThread(in: 3, existingThreadsInProcess: 0)
     let terminalHandleAllowed = table.canInstallHandle(in: 3, existingHandlesInProcess: 0)
     let terminalRealtimeReserved = table.reserveRealtime(in: 3, request: 1)
+    let terminalHandleDuplicated = table.duplicateHandle(to: 3)
     let liveJobCreated = table.createJob(parent: 4, id: 6, policy: policy())
     let liveProcessAdded = table.addProcess(to: 4, initialFootprint: 1)
     let liveThreadAllowed = table.canCreateThread(in: 4, existingThreadsInProcess: 0)
@@ -1191,7 +1537,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(rootCreated && childCreated && grandchildCreated && siblingCreated)
     #expect(first == .changed && firstSweep == [2, 3] && repeated == .unchanged && latent == .latent)
     #expect(condemned == [2, 3] && terminalChild && terminalGrandchild && !terminalSibling && claimant == 2)
-    #expect(!terminalJobCreated && !terminalProcessAdded && !terminalThreadAllowed && !terminalHandleAllowed && !terminalRealtimeReserved)
+    #expect(!terminalJobCreated && !terminalProcessAdded && !terminalThreadAllowed && !terminalHandleAllowed && !terminalRealtimeReserved && !terminalHandleDuplicated)
     #expect(liveJobCreated && liveProcessAdded && liveThreadAllowed && liveHandleAllowed)
   }
 }
@@ -1603,9 +1949,10 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
       isa: isa,
       identity: ProcessIdentity(
         application: 7, process: process, team: 9,
-        signingSource: .tessera, developerMode: false),
+        signingSource: .tessera, developerMode: false, isMain: false),
       entitlements: 0x33, entitlementCeiling: 0xff,
-      keys: keys(), memoryTagging: .disabled, vscale: 0,
+      keys: keys(), memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
       shadowStackConfiguration: shadowConfig(isa),
       syscallRange: range ?? SyscallRange(lowerBound: 1, upperBound: 200)!,
       bootstrapChannel: 55, startupHandles: 2,
@@ -1615,7 +1962,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
   let process = contract(process: 108, isa: .aarch64)
   let thread = threadContract(.aarch64)
-  var runtime = ThreadRuntimeState(isa: .aarch64, tcb: thread.tcb)!
+  var runtime = ThreadRuntimeState(
+    isa: .aarch64, tcb: thread.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
   #expect(runtime.firstUse(.sve) == .trapOnceAndEnable)
   let restore = MachineContextRestoreContract(process: process, thread: thread, runtime: runtime)
   #expect(restore != nil)
@@ -1634,7 +1982,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(restore?.processInstall(after: nil) == .installProcessState)
 
   let secondThread = threadContract(.aarch64, entry: 0x21_0000, argument: 77)
-  let secondRuntime = ThreadRuntimeState(isa: .aarch64, tcb: secondThread.tcb)!
+  let secondRuntime = ThreadRuntimeState(
+    isa: .aarch64, tcb: secondThread.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
   let sameProcess = MachineContextRestoreContract(
     process: process, thread: secondThread, runtime: secondRuntime)
   #expect(sameProcess?.processInstall(after: restore?.accessControl) == .retainProcessState)
@@ -1652,12 +2001,14 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
   let x64Process = contract(process: 110, isa: .x64)
   #expect(MachineContextRestoreContract(process: x64Process, thread: thread, runtime: runtime) == nil)
-  let wrongRuntime = ThreadRuntimeState(isa: .aarch64, tcb: thread.tcb + 64)!
+  let wrongRuntime = ThreadRuntimeState(
+    isa: .aarch64, tcb: thread.tcb + 64, availableUnits: .architecturallyPossible(for: .aarch64))!
   #expect(MachineContextRestoreContract(process: process, thread: thread, runtime: wrongRuntime) == nil)
 }
 
 @Test func lazyExtendedVectorStateIsPerThreadWhileBaseStateIsEager() {
-  var thread = ThreadRuntimeState(isa: .aarch64, tcb: 0x4000)!
+  var thread = ThreadRuntimeState(
+    isa: .aarch64, tcb: 0x4000, availableUnits: .architecturallyPossible(for: .aarch64))!
   #expect(thread.threadPointerValue() == 0x4000)
   #expect(thread.saveMaskForSwitch().baseFloatingPointAndVector)
   #expect(!thread.saveMaskForSwitch().sve)
@@ -1670,10 +2021,24 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(sveMask)
   #expect(unsupportedAMX == .unsupported)
 
-  var x64 = ThreadRuntimeState(isa: .x64, tcb: 0x4000)!
+  var x64 = ThreadRuntimeState(
+    isa: .x64, tcb: 0x4000, availableUnits: .architecturallyPossible(for: .x64))!
   let firstAMX = x64.firstUse(.amx)
   let unsupportedSVE = x64.firstUse(.sve)
   #expect(firstAMX == .trapOnceAndEnableXFD)
   #expect(unsupportedSVE == .unsupported)
   #expect(x64.saveMaskForSwitch().baseFloatingPointAndVector)
+}
+
+@Test func extendedVectorUnitsRequireMachineEvidenceAndArchitecturalPossibility() {
+  var withoutSVE = ThreadRuntimeState(isa: .aarch64, tcb: 0x4000, availableUnits: [.sme])!
+  #expect(withoutSVE.firstUse(.sve) == .unsupported)
+  #expect(!withoutSVE.saveMaskForSwitch().sve)
+  #expect(withoutSVE.firstUse(.sme) == .trapOnceAndEnable)
+
+  #expect(ThreadRuntimeState(isa: .aarch64, tcb: 0x4000, availableUnits: [.amx]) == nil)
+  #expect(ThreadRuntimeState(isa: .x64, tcb: 0x4000, availableUnits: [.sve]) == nil)
+  #expect(ThreadRuntimeState(isa: .rv64, tcb: 0x4000, availableUnits: [.amx]) == nil)
+  #expect(ThreadRuntimeState(
+    isa: .aarch64, tcb: 0x4000, availableUnits: ExtendedVectorUnits(rawValue: 1 << 7)) == nil)
 }

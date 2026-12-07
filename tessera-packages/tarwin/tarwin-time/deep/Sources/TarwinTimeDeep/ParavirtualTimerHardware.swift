@@ -158,14 +158,19 @@ public struct DeepParavirtualX64TimerHardware<
     /// Construct the complete x64 paravirtual comparator boundary over the
     /// architectural TSC-deadline hardware. The caller's unsafe invariant is
     /// the port invariant above plus CPU-local ownership of the TSC-deadline
-    /// comparator. CPUID admission, TSC-deadline admission, machine-stable
-    /// paravirtual feature detection and registration ordering all remain
-    /// preconditions established by platform composition.
+    /// comparator. `capability` is the exact per-CPU architectural admission
+    /// token; machine-stable paravirtual feature detection and registration
+    /// ordering remain preconditions established by platform composition.
     @_semantics("tarwin.context.any")
-    @unsafe public init?(clockLane: X64ParavirtualClockLane, hypervisor: ParavirtualHypervisor) {
+    @unsafe public init?(
+      clockLane: X64ParavirtualClockLane, hypervisor: ParavirtualHypervisor,
+      capability: X64TscDeadlineCapabilityProof
+    ) {
+      guard capability.cpu == clockLane.cpu else { return nil }
       let port = unsafe DeepX64ParavirtualPort(
         clockLane: clockLane, hypervisor: hypervisor)
-      self.init(port: port, architectural: DeepX64TscDeadlineHardware())
+      self.init(
+        port: port, architectural: DeepX64TscDeadlineHardware(capability: capability))
     }
   }
 #endif

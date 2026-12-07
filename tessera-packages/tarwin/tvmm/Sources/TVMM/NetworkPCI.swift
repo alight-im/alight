@@ -39,17 +39,26 @@ public struct VirtioNetProfile {
   public let checksum: Bool
   public let tso4: Bool
   public let tso6: Bool
-  /// Toward the guest (VM-057): frames whose transport checksum the guest
-  /// trusts or finishes, TCP packets larger than a segment, and a packet
-  /// spread over several receive buffers. ECN is its own bit: a marked
+  /// Toward the guest (VM-057/DV-135): frames whose transport checksum the
+  /// guest trusts or finishes, TCP or UDP packets larger than a segment,
+  /// and a packet spread over several receive buffers. ECN is its own TCP
+  /// bit: a marked
   /// packet is delivered whole only when the driver took it, and otherwise
   /// becomes ordinary segments whose headers keep the marks.
   public let receiveChecksum: Bool
   public let receiveTso4: Bool
   public let receiveTso6: Bool
   public let receiveEcn: Bool
+  /// UDP segmentation toward the guest, split by IP family exactly as
+  /// virtio 1.3 GUEST_USO4/GUEST_USO6 are. UDP_L4 is one wire GSO type, so
+  /// the device proves the family from frame bytes before publishing it.
+  public let receiveUso4: Bool
+  public let receiveUso6: Bool
   public let mergeable: Bool
   public let linkUp: Bool
+  /// From the guest: UDP segmentation descriptions the link accepts. One
+  /// HOST_USO bit covers both IP families, as virtio specifies.
+  public let hostUso: Bool
   /// From the guest: TCP segmentation descriptions whose ECN bit the link
   /// can honor rather than rejecting as an unknown offload type.
   public let hostEcn: Bool
@@ -58,6 +67,11 @@ public struct VirtioNetProfile {
   /// publishes the key, indirection-table and hash-type capabilities in the
   /// fixed virtio-net configuration layout.
   public let rss: Bool
+  /// Whether the device publishes per-packet Toeplitz hash evidence in the
+  /// extended virtio-net header. With RSS the RSS command's key and hash
+  /// types are the report configuration; without RSS the driver supplies
+  /// them through VIRTIO_NET_CTRL_MQ_HASH_CONFIG.
+  public let hashReport: Bool
   /// The hash types the device can calculate. tvmm implements the untunneled
   /// IPv4/IPv6, TCP and UDP forms and deliberately does not offer the
   /// extension-header-specific forms whose home-address and type-2 routing
@@ -71,17 +85,22 @@ public struct VirtioNetProfile {
   public init(
     mac: [UInt8], mtu: UInt64, pairs: Int, checksum: Bool, tso4: Bool, tso6: Bool,
     receiveChecksum: Bool = false, receiveTso4: Bool = false, receiveTso6: Bool = false,
-    receiveEcn: Bool = false, mergeable: Bool = false, linkUp: Bool = true,
-    hostEcn: Bool = false, rss: Bool = false,
+    receiveEcn: Bool = false, receiveUso4: Bool = false, receiveUso6: Bool = false,
+    mergeable: Bool = false, linkUp: Bool = true, hostUso: Bool = false,
+    hostEcn: Bool = false, rss: Bool = false, hashReport: Bool = false,
     rssHashTypes: UInt32 = VirtioNetProfile.supportedRssHashTypes
   ) {
     self.rss = rss
+    self.hashReport = hashReport
     self.rssHashTypes = rssHashTypes
     self.receiveChecksum = receiveChecksum
     self.receiveTso4 = receiveTso4
     self.receiveTso6 = receiveTso6
     self.receiveEcn = receiveEcn
+    self.receiveUso4 = receiveUso4
+    self.receiveUso6 = receiveUso6
     self.mergeable = mergeable
+    self.hostUso = hostUso
     self.hostEcn = hostEcn
     self.mac = mac
     self.mtu = mtu
@@ -257,6 +276,35 @@ struct NetSteering {
   mutating func clear() { pairs = [UInt8](repeating: 0, count: NetSteering.slots) }
 }
 
+/// Accepted hash-calculation parameters for HASH_REPORT without RSS. The
+/// initial virtio state is represented by absence of this value: every hash
+/// type is disabled and the report field is NONE. A nonzero enabled mask
+/// requires a key, because a zero-length Toeplitz key would silently turn
+/// every classified flow into the same all-zero-key hash rather than being
+/// the driver's explicit configuration.
+struct NetHashParameters: Equatable {
+  var hashTypes: UInt32
+  var key: [UInt8]
+  var keyBits: [UInt8]
+  var hashTable: [UInt32]
+
+  init?(hashTypes: UInt32, key: [UInt8]) {
+    guard hashTypes & ~NetRssState.supportedHashTypes == 0,
+      key.count <= NetRssState.keyByteLimit,
+      hashTypes == 0 || !key.isEmpty
+    else { return nil }
+    self.hashTypes = hashTypes
+    self.key = key
+    keyBits = NetRssState.keyBits(key)
+    hashTable = NetToeplitz.byteTable(keyBits)
+  }
+
+  /// The calculated hash of one frame, nil when no enabled type applies.
+  func hash(for frame: [UInt8]) -> NetRssHash? {
+    NetToeplitz.classify(frame, enabled: hashTypes, keyBits: keyBits, hashTable: hashTable)
+  }
+}
+
 /// One accepted configurable-RSS steering state. Queue numbers are the
 /// zero-based receive pairs encoded by virtio's `rss_rq_id` (bits 1...16 of
 /// the receive virtqueue index). `keyBits` is the key expanded once to 320
@@ -298,6 +346,7 @@ struct NetRssState: Equatable {
   ) {
     guard hashTypes & ~Self.supportedHashTypes == 0,
       key.count <= Self.keyByteLimit,
+      hashTypes == 0 || !key.isEmpty,
       !indirection.isEmpty, indirection.count & (indirection.count - 1) == 0,
       indirection.count <= Self.indirectionLimit,
       unclassifiedPair >= 0, unclassifiedPair < pairLimit,
@@ -326,9 +375,8 @@ struct NetRssState: Equatable {
 }
 
 /// The calculated hash and the virtio hash-report type of one frame, before
-/// queue indirection. The report values make the classifier explicit and are
-/// the same values a future HASH_REPORT feature writes into the extended
-/// virtio-net header.
+/// queue indirection. The report values are virtio's HASH_REPORT type
+/// numbers written into the extended virtio-net header.
 struct NetRssHash: Equatable {
   var value: UInt32
   var report: UInt16
@@ -427,12 +475,17 @@ enum NetToeplitz {
       guard network + 20 <= frame.count, frame[network] >> 4 == 4 else { return nil }
       let header = Int(frame[network] & 15) * 4
       guard header >= 20, network + header <= frame.count else { return nil }
+      let totalLength = Int(word(frame, network + 2) ?? 0)
+      // Ethernet padding is outside the IPv4 packet. Transport ports after
+      // the total-length boundary are padding bytes, not a TCP/UDP tuple.
+      guard totalLength >= header, network + totalLength <= frame.count else { return nil }
+      let packetEnd = network + totalLength
       let source = Array(frame[(network + 12)..<(network + 16)])
       let destination = Array(frame[(network + 16)..<(network + 20)])
       let transport = network + header
       let protocolNumber = frame[network + 9]
       let fragment = word(frame, network + 6) ?? 0xffff
-      if fragment & 0x3fff == 0, frame.count >= transport + 4 {
+      if fragment & 0x3fff == 0, packetEnd >= transport + 4 {
         if protocolNumber == 6, enabled & 2 != 0 {
           return hashed(
             source + destination + Array(frame[transport..<(transport + 4)]),
@@ -450,6 +503,11 @@ enum NetToeplitz {
 
     guard ethertype == 0x86dd, network + 40 <= frame.count, frame[network] >> 4 == 6
     else { return nil }
+    let payloadLength = Int(word(frame, network + 4) ?? 0)
+    // The IPv6 payload-length boundary is authoritative for extension and
+    // transport headers; bytes behind it are Ethernet padding.
+    guard network + 40 + payloadLength <= frame.count else { return nil }
+    let packetEnd = network + 40 + payloadLength
     let source = Array(frame[(network + 8)..<(network + 24)])
     let destination = Array(frame[(network + 24)..<(network + 40)])
     var next = frame[network + 6]
@@ -459,18 +517,18 @@ enum NetToeplitz {
       || next == 135 || next == 139 || next == 140
     {
       if next == 44 { transportKnown = false; break }
-      guard transport + 2 <= frame.count else { transportKnown = false; break }
+      guard transport + 2 <= packetEnd else { transportKnown = false; break }
       let following = frame[transport]
       let encoded = frame[transport + 1]
       let length = next == 51 ? (Int(encoded) + 2) * 4 : (Int(encoded) + 1) * 8
-      guard length >= 8, transport + length <= frame.count else {
+      guard length >= 8, transport + length <= packetEnd else {
         transportKnown = false
         break
       }
       next = following
       transport += length
     }
-    if transportKnown, frame.count >= transport + 4 {
+    if transportKnown, packetEnd >= transport + 4 {
       if next == 6, enabled & 0x10 != 0 {
         return hashed(
           source + destination + Array(frame[transport..<(transport + 4)]),
@@ -500,9 +558,11 @@ enum NetToeplitz {
 /// A profile with `rss` also carries configurable receive-side scaling: the
 /// last accepted MQ or RSS control command chooses automatic or Toeplitz
 /// steering, RSS state is exact machine state, and a selected RSS queue that
-/// is reset drops rather than silently reclassifying the packet. UDP
-/// fragmentation offload and hash-report header publication remain outside
-/// tvmm's profile.
+/// is reset drops rather than silently reclassifying the packet. A profile
+/// with `hashReport` extends the negotiated virtio header to twenty bytes,
+/// configures hashes either through RSS or HASH_CONFIG as virtio assigns
+/// them, and publishes exact values or REPORT_NONE. UDP fragmentation
+/// offload remains outside tvmm's profile.
 public struct VirtioNet {
   public let function: VirtioPCIFunction
   public let pairCount: Int
@@ -517,6 +577,7 @@ public struct VirtioNet {
   static let guestAnnounceFeature = 21
   static let multiqueueFeature = 22
   static let stationAddressFeature = 23
+  static let hashReportFeature = 57
   static let rssFeature = 60
   static let receiveChecksumFeature = 1
   static let receiveTso4Feature = 7
@@ -530,9 +591,13 @@ public struct VirtioNet {
       (!profile.tso4 || profile.checksum), (!profile.tso6 || profile.checksum),
       (!profile.receiveTso4 || profile.receiveChecksum),
       (!profile.receiveTso6 || profile.receiveChecksum),
+      (!profile.receiveUso4 || profile.receiveChecksum),
+      (!profile.receiveUso6 || profile.receiveChecksum),
       (!profile.receiveEcn || profile.receiveTso4 || profile.receiveTso6),
+      (!profile.hostUso || profile.checksum),
       (!profile.hostEcn || profile.tso4 || profile.tso6),
-      (!profile.rss || profile.rssHashTypes & ~NetRssState.supportedHashTypes == 0)
+      (!(profile.rss || profile.hashReport)
+        || profile.rssHashTypes & ~NetRssState.supportedHashTypes == 0)
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
@@ -543,19 +608,23 @@ public struct VirtioNet {
     if profile.checksum { features |= 1 << 0 }
     if profile.tso4 { features |= 1 << 11 }
     if profile.tso6 { features |= 1 << 12 }
+    if profile.hostUso { features |= 1 << Self.hostUsoFeature }
     if profile.hostEcn { features |= 1 << Self.hostEcnFeature }
     if profile.pairs > 1 { features |= 1 << Self.multiqueueFeature }
     if profile.rss { features |= 1 << Self.rssFeature }
+    if profile.hashReport { features |= 1 << Self.hashReportFeature }
     if profile.receiveChecksum { features |= 1 << Self.receiveChecksumFeature }
     if profile.receiveTso4 { features |= 1 << Self.receiveTso4Feature }
     if profile.receiveTso6 { features |= 1 << Self.receiveTso6Feature }
     if profile.receiveEcn { features |= 1 << Self.receiveEcnFeature }
+    if profile.receiveUso4 { features |= 1 << Self.receiveUso4Feature }
+    if profile.receiveUso6 { features |= 1 << Self.receiveUso6Feature }
     if profile.mergeable { features |= 1 << Self.mergeableFeature }
     guard
       let function = VirtioPCIFunction(
         device: 1, classCode: 0x020000, features: features,
         queues: Array(repeating: queueSize, count: queueCount), vectors: vectors,
-        configLength: profile.rss ? 24 : 12, backend: backend)
+        configLength: profile.rss || profile.hashReport ? 24 : 12, backend: backend)
     else { return nil }
     self.backend = backend
     self.function = function
@@ -574,6 +643,15 @@ public struct VirtioNet {
   /// Whether the device configuration presently asks the guest to announce
   /// itself on the network. This bit is exact machine state across snapshots.
   public var guestAnnouncementPending: Bool { backend.announcePending }
+
+  /// Validate a requested feature set against virtio-net's dependency rules
+  /// before FEATURES_OK can commit it. This deliberately exposes the same
+  /// decision the PCI transport uses: segmentation, checksum, ECN, receive
+  /// mode and control-queue feature combinations are exact negotiation
+  /// behavior, not a post-hoc packet-path surprise.
+  public func validateFeatures(_ requested: UInt64) -> Bool {
+    backend.validateFeatures(requested)
+  }
 
   /// Ask the guest to emit gratuitous network announcements, normally after
   /// its link or host migration moved the machine. The request is committed
@@ -612,6 +690,16 @@ public struct VirtioNet {
   static let receiveTso6Feature = 8
   static let receiveEcnFeature = 9
   static let hostEcnFeature = 13
+  static let receiveUso4Feature = 54
+  static let receiveUso6Feature = 55
+  static let hostUsoFeature = 56
+
+  /// The negotiated modern header length. HASH_REPORT extends the one
+  /// virtio-net header layout used in both directions; the extra fields are
+  /// written only for receive packets and ignored on transmit.
+  static func headerBytes(acceptedFeatures: UInt64) -> Int {
+    feature(acceptedFeatures, hashReportFeature) ? 20 : 12
+  }
 
   private static func gather(_ segments: [Segment], _ host: any NetHost) -> [UInt8]? {
     var total = 0
@@ -684,7 +772,8 @@ public struct VirtioNet {
     acceptedFeatures: UInt64, packetOverride: NetTxPacket? = nil,
     snapshot: ((NetTxPacket) -> Void)? = nil, sent: ([UInt8]) -> Void
   ) -> QueueTransfer {
-    guard let total = checked(segments, writable: false), total >= 12 + 14 else {
+    let headerBytes = Self.headerBytes(acceptedFeatures: acceptedFeatures)
+    guard let total = checked(segments, writable: false), total >= UInt64(headerBytes + 14) else {
       return .invalid
     }
     return host.withPinnedPayload(segments) {
@@ -706,7 +795,7 @@ public struct VirtioNet {
         let segmentSize = vword(command, 4, 2)
         let checksumStart = vword(command, 6, 2)
         let checksumOffset = vword(command, 8, 2)
-        var decodedFrame = Array(command[12...])
+        var decodedFrame = Array(command[headerBytes...])
         guard gso != 0 || validFrameSize(decodedFrame.count, profile) else { return .invalid }
 
         let needsChecksumFields = wantsChecksum || gso != 0
@@ -716,15 +805,20 @@ public struct VirtioNet {
 
         if gso != 0 {
           let ecn = gso & 0x80 != 0
-          switch gso & 0x7f {
+          let base = gso & 0x7f
+          switch base {
           case 1:
             guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
           case 4:
             guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
+          case 5:
+            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, Self.hostUsoFeature),
+              !ecn
+            else { return .invalid }
           default:
             return .invalid
           }
-          if ecn, !feature(acceptedFeatures, Self.hostEcnFeature) { return .invalid }
+          if base != 5 && ecn, !feature(acceptedFeatures, Self.hostEcnFeature) { return .invalid }
         }
         if gso != 0 {
           guard headerLength != 0, segmentSize != 0,
@@ -764,8 +858,9 @@ public struct VirtioNet {
   /// What a receive chain can hold, nil for one nothing may be written
   /// to: with mergeable buffers a chain holds at least the header, without
   /// them at least the header and the smallest frame.
-  fileprivate static func capacity(_ segments: [Segment], merged: Bool) -> Int? {
-    guard let capacity = checked(segments, writable: true), capacity >= (merged ? 12 : 12 + 14)
+  fileprivate static func capacity(_ segments: [Segment], merged: Bool, headerBytes: Int) -> Int? {
+    guard let capacity = checked(segments, writable: true),
+      capacity >= UInt64(headerBytes + (merged ? 0 : 14))
     else { return nil }
     return Int(capacity)
   }
@@ -849,6 +944,9 @@ private final class NetBackend: VirtioPCIBackend {
   /// VIRTIO_NET_S_ANNOUNCE in the status byte: the device asks the guest
   /// for gratuitous network announcements until the driver's control ACK.
   var announcePending = false
+  /// HASH_CONFIG state used when RSS is not negotiated. Nil is virtio's
+  /// initial state exactly: all hash types disabled and every report NONE.
+  var hashParameters: NetHashParameters?
   /// A frame taken from the link whose receive queue had no buffer for it
   /// yet. Frames behind it wait in the link, so order holds across queues
   /// and nothing is lost to a slow queue.
@@ -878,17 +976,19 @@ private final class NetBackend: VirtioPCIBackend {
   }
 
   var configuration: [UInt8] {
-    var bytes = [UInt8](repeating: 0, count: profile.rss ? 24 : 12)
+    var bytes = [UInt8](repeating: 0, count: profile.rss || profile.hashReport ? 24 : 12)
     for index in 0..<6 { bytes[index] = mac[index] }
     bytes[6] = (profile.linkUp ? 1 : 0) | (announcePending ? 2 : 0)
     Self.put(&bytes, 8, UInt64(profile.pairs), 2)
     Self.put(&bytes, 10, profile.mtu, 2)
-    if profile.rss {
+    if profile.rss || profile.hashReport {
       // Virtio's fixed layout leaves bytes 12...15 for duplex and speed;
       // neither exists in tvmm's exact link model. Byte 16 is speed duplex's
-      // reserved byte in that layout. RSS capabilities begin at byte 17.
+      // reserved byte in that layout. Hash capabilities begin at byte 17;
+      // the indirection-table capability exists only with RSS and remains
+      // zero for a hash-report-only device.
       bytes[17] = UInt8(NetRssState.keyByteLimit)
-      Self.put(&bytes, 18, UInt64(NetRssState.indirectionLimit), 2)
+      if profile.rss { Self.put(&bytes, 18, UInt64(NetRssState.indirectionLimit), 2) }
       Self.put(&bytes, 20, UInt64(profile.rssHashTypes), 4)
     }
     return bytes
@@ -923,6 +1023,7 @@ private final class NetBackend: VirtioPCIBackend {
     steering.clear()
     steeringUsesRss = false
     rss = nil
+    hashParameters = nil
     held = nil
     spill = []
     announcePending = false
@@ -939,8 +1040,11 @@ private final class NetBackend: VirtioPCIBackend {
     if has(VirtioNet.receiveTso4Feature) || has(VirtioNet.receiveTso6Feature) {
       guard has(VirtioNet.receiveChecksumFeature) else { return false }
     }
-    if has(11) || has(12) {
+    if has(11) || has(12) || has(VirtioNet.hostUsoFeature) {
       guard has(0) else { return false }
+    }
+    if has(VirtioNet.receiveUso4Feature) || has(VirtioNet.receiveUso6Feature) {
+      guard has(VirtioNet.receiveChecksumFeature) else { return false }
     }
     if has(VirtioNet.receiveEcnFeature),
       !has(VirtioNet.receiveTso4Feature), !has(VirtioNet.receiveTso6Feature)
@@ -1093,6 +1197,33 @@ private final class NetBackend: VirtioPCIBackend {
       rss = accepted
       steeringUsesRss = true
       return true
+    case (4, 2):
+      // HASH_CONFIG is the hash-report parameter command of a device that
+      // does not use RSS. virtio gives the RSS command this role when RSS
+      // is negotiated, so accepting both parameter spaces would make the
+      // last-command-wins rule ambiguous here.
+      guard accepted(VirtioNet.hashReportFeature), !accepted(VirtioNet.rssFeature),
+        data.count >= 13
+      else { return false }
+      let hashTypes = UInt32(word(data, 0, 4))
+      guard hashTypes & ~profile.rssHashTypes == 0,
+        data[4..<12].allSatisfy({ $0 == 0 })
+      else { return false }
+      let keyLength = Int(data[12])
+      guard keyLength <= NetRssState.keyByteLimit, data.count == 13 + keyLength else {
+        return false
+      }
+      let key = keyLength == 0 ? [] : Array(data[13..<(13 + keyLength)])
+      if hashTypes == 0, key.isEmpty {
+        hashParameters = nil
+      } else {
+        guard let parameters = NetHashParameters(hashTypes: hashTypes, key: key) else {
+          return false
+        }
+        hashParameters = parameters
+      }
+      steeringUsesRss = false
+      return true
     default:
       return false
     }
@@ -1155,17 +1286,26 @@ private final class NetBackend: VirtioPCIBackend {
 
   private var guestChecksum: Bool { accepted(VirtioNet.receiveChecksumFeature) }
   /// A driver may take large packets only with the checksum left to it.
-  /// The offer covers either TCP family the driver negotiated; the packet
-  /// itself is checked below before it is given whole.
+  /// The offer covers any TCP or UDP family the driver negotiated; the
+  /// packet itself is checked below before it is given whole.
   private var guestLarge: Bool {
     guestChecksum
-      && (accepted(VirtioNet.receiveTso4Feature) || accepted(VirtioNet.receiveTso6Feature))
+      && (accepted(VirtioNet.receiveTso4Feature) || accepted(VirtioNet.receiveTso6Feature)
+        || accepted(VirtioNet.receiveUso4Feature) || accepted(VirtioNet.receiveUso6Feature))
   }
 
   private func guestTakesWhole(_ packet: NetRxPacket) -> Bool {
-    guard guestChecksum, packet.large, let version = NetSegmenter.version(packet) else {
-      return false
+    guard guestChecksum, packet.large, let version = NetSegmenter.version(packet),
+      let transport = NetSegmenter.transportProtocol(packet)
+    else { return false }
+    if transport == 17 {
+      // UDP_L4 is family-neutral in the virtio header but GUEST_USO4 and
+      // GUEST_USO6 are not. Admission therefore uses the parsed frame's
+      // family, never the fact that a link called the packet UDP.
+      return version == 6
+        ? accepted(VirtioNet.receiveUso6Feature) : accepted(VirtioNet.receiveUso4Feature)
     }
+    guard transport == 6 else { return false }
     let family = version == 6
       ? accepted(VirtioNet.receiveTso6Feature) : accepted(VirtioNet.receiveTso4Feature)
     return family
@@ -1234,13 +1374,29 @@ private final class NetBackend: VirtioPCIBackend {
     case broken
   }
 
+  /// The hash evidence the negotiated receive header carries for one frame.
+  /// virtio gives the RSS configuration precedence whenever RSS itself was
+  /// negotiated; otherwise HASH_CONFIG supplies the automatic-steering
+  /// parameters. In both cases nil is the wire's REPORT_NONE state.
+  private func calculatedHash(for frame: [UInt8]) -> NetRssHash? {
+    guard accepted(VirtioNet.hashReportFeature) else { return nil }
+    if accepted(VirtioNet.rssFeature) {
+      guard let rss else { return nil }
+      return NetToeplitz.classify(
+        frame, enabled: rss.hashTypes, keyBits: rss.keyBits, hashTable: rss.hashTable)
+    }
+    return hashParameters?.hash(for: frame)
+  }
+
   /// Give one packet to a receive queue: into the next chain, or with
   /// mergeable buffers across as many as it needs, all taken together.
   private func deliver(_ packet: NetRxPacket, queue: Int, layout: SplitQueueLayout) -> Delivery {
     guard var pump = pumps[queue] else { return .broken }
     defer { pumps[queue] = pump }
     let merged = accepted(VirtioNet.mergeableFeature)
-    let need = 12 + packet.frame.count
+    let extendedHeader = accepted(VirtioNet.hashReportFeature)
+    let headerBytes = VirtioNet.headerBytes(acceptedFeatures: acceptedFeatures)
+    let need = headerBytes + packet.frame.count
     var chains: [(head: UInt64, segments: [Segment], capacity: Int)] = []
     var capacity = 0
     while capacity < need {
@@ -1257,7 +1413,7 @@ private final class NetBackend: VirtioPCIBackend {
         // received something, a large packet goes as frames.
         return chains.isEmpty || !packet.large ? .full : .divide
       case .chain(let head, let segments):
-        guard let room = VirtioNet.capacity(segments, merged: merged) else {
+        guard let room = VirtioNet.capacity(segments, merged: merged, headerBytes: headerBytes) else {
           pump.broken = true
           return .broken
         }
@@ -1265,7 +1421,9 @@ private final class NetBackend: VirtioPCIBackend {
         capacity += room
       }
     }
-    var bytes = NetSegmenter.header(packet, buffers: chains.count)
+    var bytes = NetSegmenter.header(
+      packet, buffers: chains.count, extended: extendedHeader,
+      hash: extendedHeader ? calculatedHash(for: packet.frame) : nil)
     bytes.append(contentsOf: packet.frame)
     var done = 0
     var used: [(head: UInt64, used: UInt64)] = []
@@ -1372,7 +1530,7 @@ private final class NetBackend: VirtioPCIBackend {
   // frames or the steering table: the frames are lost as on any link, and a
   // flow is steered again by the next frame the guest sends on it.
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    guard retainedPackets.isEmpty, stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues((0...controlQueue).map { pumps[$0] }, master: master))
     out.put(UInt64(activePairs), 2)
@@ -1388,12 +1546,12 @@ private final class NetBackend: VirtioPCIBackend {
     out.put(UInt64(filter.vlans.count), 2)
     for identifier in filter.vlans.sorted() { out.put(UInt64(identifier), 2) }
     out.put(announcePending)
-    // RSS state is an extension present only while configurable steering
-    // selected by the driver's last command. Its absence is byte-for-byte
-    // the pre-RSS stopped form, keeping older automatic-mode snapshots
-    // loadable without version negotiation.
-    if steeringUsesRss, let rss {
-      out.put(true)
+    // Hash state is an extension. Form 1 is the original active-RSS record
+    // and remains byte-for-byte stable; form 2 carries the retained RSS
+    // parameters independently of the last steering command and the
+    // HASH_CONFIG parameters of a hash-report-only device. No extension at
+    // all remains the pre-RSS automatic form with every hash type disabled.
+    func putRss(_ rss: NetRssState) {
       out.put(UInt64(rss.hashTypes), 4)
       out.put(UInt64(rss.key.count), 1)
       for byte in rss.key { out.put(UInt64(byte), 1) }
@@ -1401,6 +1559,25 @@ private final class NetBackend: VirtioPCIBackend {
       out.put(UInt64(rss.indirection.count), 2)
       for pair in rss.indirection { out.put(UInt64(pair), 2) }
       out.put(UInt64(rss.maxTransmitPairs), 2)
+    }
+    // Retained-but-inactive RSS parameters are observable only through
+    // HASH_REPORT: a later RSS command replaces them wholesale, so dropping
+    // them without that feature preserves the older automatic record exactly.
+    let retainedRssObservable = accepted(VirtioNet.hashReportFeature)
+    if steeringUsesRss, let rss, hashParameters == nil {
+      out.put(true)
+      putRss(rss)
+    } else if (retainedRssObservable && rss != nil) || hashParameters != nil {
+      out.put(UInt64(2), 1)
+      out.put(steeringUsesRss)
+      out.put(rss != nil)
+      if let rss { putRss(rss) }
+      out.put(hashParameters != nil)
+      if let hashParameters {
+        out.put(UInt64(hashParameters.hashTypes), 4)
+        out.put(UInt64(hashParameters.key.count), 1)
+        for byte in hashParameters.key { out.put(UInt64(byte), 1) }
+      }
     }
     return out.bytes
   }
@@ -1446,10 +1623,12 @@ private final class NetBackend: VirtioPCIBackend {
       hashTypes: UInt32, key: [UInt8], unclassifiedPair: Int, indirection: [UInt16],
       maxTransmitPairs: Int
     )?
-    if !input.finished {
-      // One nonzero marker introduces the RSS extension. No marker at all
-      // remains the older automatic-steering stopped form.
-      guard input.flag() else { return false }
+    var hashValues: (hashTypes: UInt32, key: [UInt8])?
+    var steeringWanted = false
+    func takeRss() -> (
+      hashTypes: UInt32, key: [UInt8], unclassifiedPair: Int, indirection: [UInt16],
+      maxTransmitPairs: Int
+    ) {
       let hashTypes = UInt32(input.take(4))
       let keyLength = Int(input.take(1))
       var key: [UInt8] = []
@@ -1459,7 +1638,28 @@ private final class NetBackend: VirtioPCIBackend {
       var indirection: [UInt16] = []
       for _ in 0..<tableLength { indirection.append(UInt16(input.take(2))) }
       let maxTransmitPairs = Int(input.take(2))
-      rssValues = (hashTypes, key, unclassifiedPair, indirection, maxTransmitPairs)
+      return (hashTypes, key, unclassifiedPair, indirection, maxTransmitPairs)
+    }
+    if !input.finished {
+      // Marker 1 is the original active-RSS extension. Marker 2 carries
+      // steering mode, retained RSS state and HASH_CONFIG state separately.
+      let marker = input.take(1)
+      if marker == 1 {
+        steeringWanted = true
+        rssValues = takeRss()
+      } else if marker == 2 {
+        steeringWanted = input.flag()
+        if input.flag() { rssValues = takeRss() }
+        if input.flag() {
+          let hashTypes = UInt32(input.take(4))
+          let keyLength = Int(input.take(1))
+          var key: [UInt8] = []
+          for _ in 0..<keyLength { key.append(UInt8(input.take(1))) }
+          hashValues = (hashTypes, key)
+        }
+      } else {
+        return false
+      }
     }
     guard input.finished, (1...profile.pairs).contains(pairs), station[0] & 1 == 0 else {
       return false
@@ -1499,12 +1699,30 @@ private final class NetBackend: VirtioPCIBackend {
       }
       restoredRss = rssState
     }
+    var restoredHash: NetHashParameters?
+    if let values = hashValues {
+      guard accepted(VirtioNet.hashReportFeature), !accepted(VirtioNet.rssFeature),
+        values.hashTypes & ~profile.rssHashTypes == 0,
+        let parameters = NetHashParameters(hashTypes: values.hashTypes, key: values.key)
+      else {
+        _ = reset()
+        return false
+      }
+      restoredHash = parameters
+    }
+    // A record cannot select configurable steering without carrying the RSS
+    // state that defines it; retaining RSS in automatic mode is valid.
+    guard !steeringWanted || restoredRss != nil else {
+      _ = reset()
+      return false
+    }
     activePairs = pairs
     mac = station
     filter = restored
     announcePending = pending
     rss = restoredRss
-    steeringUsesRss = restoredRss != nil
+    hashParameters = restoredHash
+    steeringUsesRss = steeringWanted
     return setBusMaster(state.master)
   }
 }

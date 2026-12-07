@@ -201,6 +201,12 @@ public final class HostMachineControl: Sendable {
     var balloon: MemoryBalloon?
     var addCpu: (() -> Bool)?
     var announceNetwork: (() -> Bool)?
+    var dirtySample: DirtySample?
+    var migrationCapture: MigrationCapture?
+    var migrationPrecopyActive = false
+    var migrationDirtyTracking = false
+    var migrationDirtyLogConsumed = false
+    var snapshotActive = false
   }
   private let attached = Mutex(Attached())
 
@@ -209,16 +215,29 @@ public final class HostMachineControl: Sendable {
   typealias Snapshot = (UInt64, UInt64, Bool, any TvmmSnapshotVolume, () -> Bool) -> Result<
     TvmmSnapshotManifest, TvmmSnapshotError
   >
+  /// Sample the hypervisor's destructive dirty log in bounded chunks. The
+  /// merge callback receives the memory-relative first page and chunk words.
+  typealias DirtySample = (((UInt64, [UInt64]) -> Bool) -> Bool)
+  /// Run terminal migration capture with the machine held stopped. The
+  /// arguments are the confidential connection, the caller's cumulative
+  /// precopy controller, destination memory durability evidence and
+  /// cancellation. The controller is mutated while destructive backend dirty
+  /// evidence is consumed so even a failed capture retains it for retry.
+  typealias MigrationCapture = (
+    MigrationNetworkSourceConnection, inout MigrationPrecopyController, Bool, () -> Bool
+  ) -> Bool
 
   func attach(
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
     addCpu: @escaping () -> Bool, announceNetwork: (() -> Bool)?,
+    dirtySample: @escaping DirtySample, migrationCapture: @escaping MigrationCapture,
     snapshot: @escaping Snapshot
   ) {
     attached.withLock {
       $0 = Attached(
         machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
-        addCpu: addCpu, announceNetwork: announceNetwork)
+        addCpu: addCpu, announceNetwork: announceNetwork, dirtySample: dirtySample,
+        migrationCapture: migrationCapture)
     }
   }
 
@@ -258,6 +277,129 @@ public final class HostMachineControl: Sendable {
     return lane.serialized { balloon.device?.setTargetPages(UInt32(bytes >> 12)) ?? false }
   }
 
+  /// A convergence controller for this running machine's exact memory shape.
+  /// Nil when no machine is running or the shape cannot be represented. The
+  /// caller keeps the controller across retries: it is the cumulative dirty
+  /// generation owner, not a per-attempt temporary.
+  public func migrationPrecopyController(
+    policy: MigrationPrecopyPolicy
+  ) -> MigrationPrecopyController? {
+    guard let ram = attached.withLock({ $0.ram }) else { return nil }
+    return MigrationPrecopyController(pageCount: ram.aperture.size >> 12, policy: policy)
+  }
+
+  /// Drive live memory precopy over an already admitted confidential network
+  /// connection. This machine adapter supplies the exact destructive
+  /// hypervisor dirty-log sampler and one-page guest-memory reader. Before
+  /// the first initial-image attempt it consumes and discards one backend
+  /// generation solely to activate/align logging; copying every page makes
+  /// that generation redundant, while every later write remains cumulative.
+  /// The method never stops vCPUs, drains devices, migrates storage or commits
+  /// ownership: its success is only permission to enter terminal stop-and-copy
+  /// with the controller outcome's dirty pages. Call from a thread that runs
+  /// none of the machine's vCPUs; memory reads and dirty-log ioctls are safe
+  /// concurrently with guest execution. Nil means no machine is running or
+  /// the controller belongs to another memory shape.
+  public func driveMigrationPrecopy(
+    over connection: MigrationNetworkSourceConnection,
+    controller: inout MigrationPrecopyController,
+    cancellation: @escaping () -> Bool = { false }
+  ) -> Result<MigrationPrecopyOutcome, MigrationPrecopyFailure>? {
+    let held = attached.withLock { state -> (GuestRam?, DirtySample?, Bool) in
+      guard !state.migrationPrecopyActive, !state.snapshotActive else { return (nil, nil, false) }
+      state.migrationPrecopyActive = true
+      return (state.ram, state.dirtySample, true)
+    }
+    guard held.2 else { return nil }
+    defer {
+      attached.withLock { $0.migrationPrecopyActive = false }
+    }
+    guard let ram = held.0, let dirtySample = held.1 else { return nil }
+    let pageCount = ram.aperture.size >> 12
+    guard controller.cumulative.pageCount == pageCount,
+      var discarded = MigrationDirtyBitmap(pageCount: pageCount)
+    else { return nil }
+    // Dirty logging is a single destructive backend stream. Until the
+    // control plane explicitly ends this migration attempt, snapshots cannot
+    // consume it too: either consumer would clear pages the other still needs.
+    attached.withLock { $0.migrationDirtyTracking = true }
+    return connection.drivePrecopy(
+      controller: &controller,
+      sampleDirty: { merge in dirtySample(merge) },
+      read: { page in ram.image(offset: page << 12, count: 4096) },
+      cancellation: cancellation,
+      beforeInitialCopy: {
+        // Even a failed destructive sample may already have consumed chunks.
+        // Conservatively invalidate older incremental chains before starting;
+        // the next successful full snapshot becomes the new baseline because
+        // it contains every byte of memory anyway.
+        attached.withLock { $0.migrationDirtyLogConsumed = true }
+        return dirtySample { firstPage, words in
+          discarded.merge(firstPage: firstPage, words: words)
+        }
+      })
+  }
+
+  /// Run terminal stop-and-copy for an admitted live migration. The machine
+  /// is held with every vCPU out of the guest and settled while the final
+  /// destructive dirty-log generation, VMM-written pages, stopped vCPU
+  /// records and required device records are emitted through `connection`.
+  /// `controller` must be the cumulative dirty-generation owner used for
+  /// precopy. This method merges the final generation sampled after the stop
+  /// directly into it and never discards or reinterprets earlier evidence,
+  /// even when a later backend sample or emission fails. A successful capture
+  /// is terminal for this source machine: its guest never runs again, which
+  /// is the local fencing evidence a later commit passes as `sourceFenced`.
+  /// A failed or cancelled capture resumes the guest with migration positions
+  /// still exact, so the attempt
+  /// may be retried or aborted by the control plane. False means no machine
+  /// is running, another memory/dirty-log operation is active, the bitmap is
+  /// foreign to the machine shape, machine stop or backend evidence failed,
+  /// or the transfer did not finish. Storage transfer, commit, abort and
+  /// durability policy remain control-plane operations around this method.
+  @discardableResult public func stopAndCaptureMigration(
+    over connection: MigrationNetworkSourceConnection,
+    controller: inout MigrationPrecopyController,
+    destinationMemoryDurable: Bool,
+    cancellation: @escaping () -> Bool = { false }
+  ) -> Bool {
+    let held = attached.withLock { state -> (MigrationCapture?, Bool) in
+      guard !state.migrationPrecopyActive, !state.snapshotActive else { return (nil, false) }
+      state.migrationPrecopyActive = true
+      return (state.migrationCapture, true)
+    }
+    guard held.1 else { return false }
+    defer {
+      attached.withLock { $0.migrationPrecopyActive = false }
+    }
+    guard let capture = held.0 else { return false }
+    // Once terminal sampling may have consumed either the hypervisor log or
+    // the device-write bitmap, earlier incremental snapshots are no longer a
+    // complete dirty chain. A successful full snapshot re-establishes one.
+    attached.withLock {
+      $0.migrationDirtyTracking = true
+      $0.migrationDirtyLogConsumed = true
+    }
+    return capture(connection, &controller, destinationMemoryDurable, cancellation)
+  }
+
+  /// End dirty-log ownership for a migration attempt the control plane has
+  /// aborted. This does not undo destination state and must be called only
+  /// after the attempt can no longer be retried or committed. Until then every
+  /// snapshot is refused, because snapshot dirty sampling would destructively
+  /// clear writes the migration generation still needs. Ending ownership marks
+  /// pre-existing incremental snapshot chains invalid; a later successful full
+  /// snapshot is the new baseline. False means no migration attempt owns the
+  /// log or a migration operation is still in progress.
+  @discardableResult public func endMigrationDirtyTracking() -> Bool {
+    attached.withLock { state in
+      guard state.migrationDirtyTracking, !state.migrationPrecopyActive else { return false }
+      state.migrationDirtyTracking = false
+      state.migrationDirtyLogConsumed = true
+      return true
+    }
+  }
+
   /// Where the machine's memory stands; nil when no machine is running.
   public var memory: HostMachineMemory? {
     let held = attached.withLock { ($0.lane, $0.balloon, $0.ram) }
@@ -288,6 +430,15 @@ public final class HostMachineControl: Sendable {
   /// What each disk the guest can write holds at that instant is part of
   /// the snapshot.
   ///
+  /// Migration precopy and snapshots share the hypervisor's destructive dirty
+  /// log, so one never runs inside the other. While a migration attempt owns
+  /// that log every snapshot answers `.mismatch`: even a full snapshot would
+  /// clear writes the migration generation still needs. After the control
+  /// plane aborts the attempt with `endMigrationDirtyTracking`, an incremental
+  /// chain from before it is invalid and answers `.mismatch`; the next
+  /// successful full snapshot becomes the new baseline because it contains
+  /// every byte of memory anyway.
+  ///
   /// `cancellation` is consulted at bounded memory, state and file boundaries
   /// until the manifest rename commits the snapshot. It may be the answer of
   /// a thread-safe cancellation token owned by the caller. `.cancelled` means
@@ -297,8 +448,25 @@ public final class HostMachineControl: Sendable {
     identifier: UInt64, parent: UInt64 = 0, stopping: Bool = false,
     to volume: any TvmmSnapshotVolume, cancellation: () -> Bool = { false }
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
-    guard let take = attached.withLock({ $0.snapshot }) else { return .failure(.machine) }
-    return take(identifier, parent, stopping, volume, cancellation)
+    let held = attached.withLock { state -> (Snapshot?, Int) in
+      guard !state.migrationPrecopyActive, !state.snapshotActive else { return (nil, 1) }
+      guard !state.migrationDirtyTracking,
+        !(parent != 0 && state.migrationDirtyLogConsumed)
+      else { return (nil, 2) }
+      state.snapshotActive = true
+      return (state.snapshot, 0)
+    }
+    defer {
+      if held.1 == 0 { attached.withLock { $0.snapshotActive = false } }
+    }
+    guard held.1 != 1 else { return .failure(.machine) }
+    guard held.1 != 2 else { return .failure(.mismatch) }
+    guard let take = held.0 else { return .failure(.machine) }
+    let taken = take(identifier, parent, stopping, volume, cancellation)
+    if parent == 0, case .success = taken {
+      attached.withLock { $0.migrationDirtyLogConsumed = false }
+    }
+    return taken
   }
   func detach() { attached.withLock { $0 = Attached() } }
 
@@ -936,14 +1104,18 @@ enum HostMachine {
           profile: VirtioNetProfile(
             mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
             tso4: true, tso6: hostTso6, receiveChecksum: receivesOffloads,
-            receiveTso4: receivesOffloads, receiveTso6: receivesOffloads, mergeable: true,
-            // Configurable RSS is device-local steering state: every host
-            // link can carry packets selected by it, so the reference machine
-            // offers it on both NAT and TAP attachments.
-            rss: true,
+            receiveTso4: receivesOffloads, receiveTso6: receivesOffloads,
+            receiveUso4: receivesOffloads, receiveUso6: receivesOffloads, mergeable: true,
+            hostUso: true,
             // The TAP path segments ECN-marked large sends byte-exactly;
             // NAT cannot carry the IPv6 family or prove ECN propagation.
-            hostEcn: hostTso6),
+            hostEcn: hostTso6,
+            // Configurable RSS and hash reporting are device-local steering
+            // and packet-evidence state: every host link can carry packets
+            // selected or annotated by them, so the reference machine offers
+            // both on NAT and TAP attachments. Because RSS is present, its
+            // control command is also the hash parameter surface.
+            rss: true, hashReport: true),
           host: made)
       else { return .failure(.network) }
       made.device = device
@@ -1018,9 +1190,11 @@ enum HostMachine {
     else { return .failure(.host) }
 
     // The machine's TPM (§24.2 Firmware, VM-061): its random numbers are the
-    // host's, and it has no NV indexes. Nothing reaches it but through the
-    // runtime and the snapshot paths, all on the lane.
-    guard let model = VirtualTPM(entropy: TpmEntropy(), platformAuthorization: [], indexes: [])
+    // host's, its monotonic clock is CLOCK_MONOTONIC, and it has no NV
+    // indexes. Nothing reaches it but through the runtime and the snapshot
+    // paths, all on the lane.
+    guard let model = VirtualTPM(
+      entropy: TpmEntropy(), clock: TpmClock(), platformAuthorization: [], indexes: [])
     else { return .failure(.host) }
     let tpm = TvmmTpmWindow(tpm: model)
 
@@ -1209,9 +1383,111 @@ enum HostMachine {
           return true
         }
       }
+      // The live-migration dirty sampler is a machine adapter over the same
+      // destructive hypervisor log snapshots use. Chunks are translated to
+      // memory-relative pages here, including unaligned chunk starts and the
+      // discontinuity of RAM extents around the device window.
+      let dirtySample: HostMachineControl.DirtySample = { merge in
+        var before: UInt64 = 0
+        var merged = true
+        for part in ramAperture.extents {
+          let start = before
+          let sampled = hypervisor.dirtyLog(
+            machine: machineHandle, guestAddress: part.base, length: part.length,
+            pageSize: 4096
+          ) { address, words in
+            if merged {
+              let firstPage = (start + (address - part.base)) >> 12
+              merged = merge(firstPage, Array(words))
+            }
+          }
+          guard case .success = sampled, merged else { return false }
+          before += part.length
+        }
+        // Device-model writes are not hypervisor guest writes. They are
+        // machine-lane state, so drain them after the destructive backend
+        // sample in the same generation. The first call starts tracking;
+        // before the initial image those older bytes are already covered by
+        // the complete copy, and every later device write is cumulative.
+        if merged, let written = lane.serialized({ ram.takeWritten() }) {
+          merged = merge(0, written)
+        }
+        return merged
+      }
+      // Terminal migration capture uses the same stopped-machine boundary as
+      // a snapshot, but its memory emission is the migration transfer's final
+      // dirty round and its stopped CPU/device records are the migration
+      // state stream. Dirty evidence is merged directly into the caller's
+      // controller as each destructive backend chunk is consumed: a capture
+      // failure can be retried without losing pages the hypervisor no longer
+      // reports. Success is terminal for this source machine, so the guest
+      // cannot run ahead of the ownership transfer it just captured.
+      let migrationCapture: HostMachineControl.MigrationCapture = {
+        connection, controller, destinationMemoryDurable, cancellation in
+        let pageCount = ramAperture.size >> 12
+        guard controller.cumulative.pageCount == pageCount, controller.initialCopyComplete
+        else { return false }
+        var states = [[UInt8]?](repeating: nil, count: limit)
+        let result = hold.machine.withStoppedCpus(
+          perCpu: { cpu in
+            states[cpu.index] = cpu.stoppedState()
+            return states[cpu.index] != nil
+          },
+          endAfter: { (captured: Bool) in captured }
+        ) {
+          let cpus = added.present
+          guard let shape = shapeOf(cpus: cpus), shape.pageCount == pageCount else { return false }
+
+          // The guest is stopped here. Sample the hypervisor's final
+          // destructive generation before reading memory, then add writes made
+          // by the device models themselves. Every successfully consumed chunk
+          // remains in the caller's controller even when a later chunk fails.
+          var sampling = true
+          var before: UInt64 = 0
+          for part in ramAperture.extents {
+            let start = before
+            let sampled = hypervisor.dirtyLog(
+              machine: machineHandle, guestAddress: part.base, length: part.length,
+              pageSize: 4096
+            ) { address, words in
+              if sampling {
+                let firstPage = (start + (address - part.base)) >> 12
+                sampling = controller.mergeDestructiveDirty(
+                  firstPage: firstPage, words: Array(words))
+              }
+            }
+            guard case .success = sampled, sampling else { return false }
+            before += part.length
+          }
+          guard let written = ram.takeWritten(),
+            controller.mergeDestructiveDirty(firstPage: 0, words: written)
+          else { return false }
+
+          return connection.stopAndCaptureBlocking(
+            cpusExited: true,
+            dmaDrained: true,
+            inputsFrozen: true,
+            dirtyWords: controller.cumulative.words,
+            irqTimerSaved: true,
+            destinationMemoryDurable: destinationMemoryDurable,
+            readMemory: { page in
+              let bytes = ram.image(offset: page << 12, count: 4096)
+              return bytes.count == 4096 ? bytes : nil
+            },
+            cpuState: { $0 < cpus ? states[$0] : nil },
+            deviceState: { slot in
+              if slot == TvmmTpmWindow.snapshotDevice { return tpm.stoppedState() }
+              if slot == TvmmX64Events.snapshotDevice { return events.stoppedState() }
+              return functions.first { $0.slot == slot }?.function.stoppedState()
+            },
+            cancellation: cancellation)
+        }
+        return result ?? false
+      }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
-        announceNetwork: announceNetwork
+        announceNetwork: announceNetwork, dirtySample: dirtySample,
+        migrationCapture: migrationCapture
       ) { identifier, parent, stopping, volume, cancellation in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: limit)
@@ -1239,9 +1515,14 @@ enum HostMachine {
           // hypervisor's log) and by the device models (the VMM's own).
           // Both are read, and start anew, at every snapshot.
           // A page's bit is at its place in the memory: each part of RAM
-          // follows the one before it, on a word boundary of the bits.
-          var dirty = [UInt64](repeating: 0, count: Int((shape.pageCount + 63) / 64))
+          // follows the one before it. Hypervisor chunks are not promised to
+          // begin on a 64-page memory boundary, so they use the same exact
+          // unaligned bitmap merge as migration rather than word arithmetic.
+          guard var bitmap = MigrationDirtyBitmap(pageCount: shape.pageCount) else {
+            return .failure(.machine)
+          }
           var logged: Result<Void, TvmmHypervisorError> = .success(())
+          var merging = true
           var before: UInt64 = 0
           for part in ramAperture.extents {
             let start = before
@@ -1250,9 +1531,10 @@ enum HostMachine {
                 machine: machineHandle, guestAddress: part.base, length: part.length,
                 pageSize: 4096
               ) { address, words in
-                let first = Int((start + address - part.base) >> 18)
-                for (index, word) in words.enumerated() where first + index < dirty.count {
-                  dirty[first + index] |= word
+                if merging {
+                  merging = bitmap.merge(
+                    firstPage: (start + address - part.base) >> 12,
+                    words: Array(words))
                 }
               }
             }
@@ -1260,11 +1542,13 @@ enum HostMachine {
           }
           let written = ram.takeWritten()
           last = 0
-          guard case .success = logged else { return .failure(.machine) }
+          guard case .success = logged, merging else { return .failure(.machine) }
           if parent != 0 {
-            guard let written else { return .failure(.machine) }
-            for index in dirty.indices { dirty[index] |= written[index] }
+            guard let written, bitmap.merge(firstPage: 0, words: written) else {
+              return .failure(.machine)
+            }
           }
+          let dirty = bitmap.words
           let source = TvmmSnapshotSource(
             readMemory: { page, pages in
               ram.image(offset: UInt64(page) << 12, count: Int(pages) << 12)

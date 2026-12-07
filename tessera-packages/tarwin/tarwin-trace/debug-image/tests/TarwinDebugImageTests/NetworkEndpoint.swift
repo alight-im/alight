@@ -931,6 +931,86 @@ private final class NetworkDeviceTransportState {
   }
 }
 
+/// Heap owner of a one-processor network trap machine. The transport
+/// closures capture this copyable owner while the noncopyable board and table
+/// remain pinned implementation state, matching the kernel-image boundary.
+private final class NetworkTrapMachine {
+  let boardRegion: UnsafeMutableRawPointer
+  let tableRegion: UnsafeMutableRawPointer
+  let board: DebugStopBoard
+  var table: DebugBreakpointTable
+  var control = DebugMachineControl(architecture: .x64, cpus: 1, stopper: 0)!
+  var closeouts = 0
+
+  init() {
+    let registerBytes = UInt32(DebugTargetArchitecture.x64.registerBytes)
+    let boardBytes = DebugStopBoard.regionBytes(cpus: 1, registerBytes: registerBytes)!
+    boardRegion = .allocate(byteCount: Int(boardBytes), alignment: 8)
+    board = DebugStopBoard(
+      region: boardRegion, bytes: boardBytes, cpus: 1, registerBytes: registerBytes)!
+    let tableBytes = DebugBreakpointTable.regionBytes(breakpoints: 2)!
+    tableRegion = .allocate(byteCount: Int(tableBytes), alignment: 8)
+    table = DebugBreakpointTable(
+      region: tableRegion, bytes: tableBytes, breakpoints: 2, architecture: .x64)!
+  }
+
+  deinit {
+    boardRegion.deallocate()
+    tableRegion.deallocate()
+  }
+
+  func readRegister(cpu: UInt32, offset: UInt64) -> UInt8 {
+    guard cpu == 0, let narrow = UInt32(exactly: offset) else { return 0 }
+    return board.registerByte(cpu: 0, offset: narrow) ?? 0
+  }
+
+  func writeRegister(cpu: UInt32, offset: UInt64, byte: UInt8) -> Bool {
+    guard cpu == 0, let narrow = UInt32(exactly: offset) else { return false }
+    return board.setRegisterByte(cpu: 0, offset: narrow, byte)
+  }
+
+  func stopForConnection() -> Bool {
+    control.stopForConnection(
+      board: board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+  }
+
+  func continueMachine() -> Bool {
+    control.continueMachine(board: board, restoreOwn: { _, _ in }, wait: { true })
+  }
+
+  func closeout() {
+    closeouts += 1
+    _ = control.resumeAfterDisconnect(
+      board: board, breakpoints: &table,
+      restoreOwn: { _, _ in }, wait: { true }, writeMemory: { _, _ in true })
+  }
+}
+
+private func pollVirtioTrapDevice(
+  _ device: inout PolledVirtioNet<VirtioNetModel>,
+  _ state: NetworkDeviceTransportState,
+  _ machine: NetworkTrapMachine,
+  _ receiveBuffer: UnsafeMutableRawBufferPointer,
+  now: UInt64 = 0
+) -> DebugNetworkDevicePollResult {
+  pollDebugNetworkDeviceTransport(
+    now: now, device: &device, receiveBuffer: receiveBuffer,
+    endpoint: &state.endpoint, transport: &state.transport,
+    stream: &state.stream, scratch: &state.scratch,
+    verifiedDebug: true, exclusiveTransport: true,
+    stopAll: { machine.stopForConnection() },
+    resumeAll: { machine.closeout() },
+    registerBytes: DebugTargetArchitecture.x64.registerBytes,
+    getRegisterByte: { machine.readRegister(cpu: 0, offset: $0) },
+    setRegisterByte: { machine.writeRegister(cpu: 0, offset: $0, byte: $1) },
+    readMemory: { _ in 0 }, writeMemory: { _, _ in true },
+    continueAll: { machine.continueMachine() },
+    stepAll: { false },
+    targetArchitecture: .x64,
+    threadCount: 1,
+    registerSpan: { DebugTargetArchitecture.x64.registerSpan($0) })
+}
+
 private func pollVirtioDebugDevice(
   _ device: inout PolledVirtioNet<VirtioNetModel>,
   _ state: NetworkDeviceTransportState,
@@ -1054,6 +1134,89 @@ func virtioNetDeviceCarriesTheTcpDebugSessionEndToEnd() {
   }
   let stopPayload = endpointPayload(model.transmitted[model.transmitted.count - 1], stop)
   #expect(String(decoding: stopPayload, as: UTF8.self) == "$S02#b5")
+  #expect(model.invalidChains == 0)
+}
+
+@Test
+func virtioNetDevicePublishesMachineTrapWithMachineControlEvidence() {
+  let rig = DumpRig(
+    workPages: PolledVirtioNetLayout.requiredPages, memoryBytes: 4096, diskBytes: 512)
+  let model = VirtioNetModel(rig: rig, bus: .mmio)
+  model.macBytes = [0x02, 0, 0, 0, 0, 1]
+  let limits = PolledLimits(
+    commandMicroseconds: 100, resetMicroseconds: 1000, spins: 0, pollMicroseconds: 10)
+  guard var device = PolledVirtioNet(
+    access: model, transport: model.transport, work: rig.work, limits: limits)
+  else {
+    Issue.record("virtio-net device did not start")
+    return
+  }
+  let state = NetworkDeviceTransportState(mac: device.mac)
+  let machine = NetworkTrapMachine()
+  var frameBytes = [UInt8](repeating: 0, count: Int(device.maximumFrameBytes))
+
+  model.ingest(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioTrapDevice(&device, state, machine, buffer)
+  }
+  model.ingest(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioTrapDevice(&device, state, machine, buffer)
+  }
+  let connected = state.transport.connected
+  #expect(connected)
+
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("c")))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioTrapDevice(&device, state, machine, buffer)
+  }
+  #expect(state.transport.stop.running)
+  guard let continuation = parseEndpointFrame(model.transmitted[model.transmitted.count - 1]) else {
+    Issue.record("virtio-net trap-test continue acknowledgement did not parse")
+    return
+  }
+  let continuationEnd = continuation.tcp.sequence
+    &+ UInt32(truncatingIfNeeded: continuation.tcp.payloadBytes)
+
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1006, acknowledgement: continuationEnd, flags: DebugTCPFlag.ack))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioTrapDevice(&device, state, machine, buffer)
+  }
+
+  let stopped = machine.stopForConnection()
+  #expect(stopped)
+  let transmittedBeforeTrap = model.transmitted.count
+  let watched = UInt64(0xffff_8000_0000_6000)
+  let outcome = machineTrapDebugNetworkDeviceTransport(
+    cpu: 0, programCounter: 0, singleStep: false,
+    trapRegisters: { _ in 0 },
+    now: 0, device: &device,
+    endpoint: &state.endpoint, transport: &state.transport,
+    control: &machine.control, board: machine.board, breakpoints: &machine.table,
+    readRegister: { cpu, offset in machine.readRegister(cpu: cpu, offset: offset) },
+    writeRegister: { cpu, offset, byte in
+      machine.writeRegister(cpu: cpu, offset: offset, byte: byte)
+    },
+    writeMemory: { _, _ in true }, restoreOwn: { _, _ in },
+    resumeWait: { true }, closeout: { machine.closeout() },
+    stream: &state.stream,
+    hardwareTrapCause: { _, _ in .accessWatchpoint(watched) })
+  #expect(outcome == .reported)
+  #expect(model.transmitted.count > transmittedBeforeTrap)
+  guard let stop = parseEndpointFrame(model.transmitted[model.transmitted.count - 1]) else {
+    Issue.record("virtio-net machine-trap stop reply did not parse")
+    return
+  }
+  let payload = endpointPayload(model.transmitted[model.transmitted.count - 1], stop)
+  let reply = String(decoding: payload, as: UTF8.self)
+  #expect(reply.contains("T05"))
+  #expect(reply.contains("awatch:" + String(watched, radix: 16) + ";"))
+  #expect(reply.contains("thread:1;"))
   #expect(model.invalidChains == 0)
 }
 

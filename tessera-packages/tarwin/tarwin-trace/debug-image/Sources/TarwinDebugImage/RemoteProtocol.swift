@@ -13,7 +13,7 @@ public enum DebugPacketResult {
   case startedNoAcknowledge
 }
 
-public enum DebugBreakpointType: UInt8, Sendable {
+public enum DebugBreakpointType: UInt8, Equatable, Sendable {
   case software = 0
   case hardware = 1
   case writeWatchpoint = 2

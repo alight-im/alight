@@ -29,8 +29,12 @@ private final class BenchmarkSampleRing {
     producer = PerformanceSampleRingProducer(memory: memory)
   }
 
+  func publishDetailed(length: UInt64, bytes: [UInt8]) -> PerformanceSampleRingWrite {
+    producer.publishRecordDetailed(cpu: 0, length: length) { bytes[Int($0)] }
+  }
+
   func publish(length: UInt64, bytes: [UInt8]) -> PerformanceSampleRingWriteResult {
-    producer.publishRecord(cpu: 0, length: length) { bytes[Int($0)] }
+    publishDetailed(length: length, bytes: bytes).result
   }
 }
 
@@ -94,5 +98,43 @@ private func benchmarkSample(time: UInt64) -> (bytes: [UInt8], length: UInt64)? 
   // The two cases execute the same bounded publish/copy/validate/release
   // operations. The allowance distinguishes a capacity or history scan from
   // noise on the shared machine.
+  #expect(large <= small * 8 + 20_000)
+}
+
+/// Wake publication adds two fixed shared-word operations after the same
+/// bounded record write. It must stay flat across capacity and publication
+/// history rather than scan the ring or the service population.
+@Test func performanceSampleWaitingPublicationCostDoesNotGrowWithScale() throws {
+  func cost(capacity: UInt64, history: Int) throws -> Double {
+    let box = try #require(BenchmarkSampleRing(capacity: capacity))
+    guard var service = PerformanceSampleServiceRing(mapping: box.storage.buffer),
+      let sample = benchmarkSample(time: 1)
+    else {
+      Issue.record("benchmark sample ring did not initialize")
+      return .infinity
+    }
+    for _ in 0..<history {
+      #expect(box.publish(length: sample.length, bytes: sample.bytes) == .stored)
+      #expect(service.step(sink: { _, _ in true }) == .progress)
+    }
+
+    let batch = 256
+    var best = UInt64.max
+    for _ in 0..<4 {
+      let start = sampleRingBenchmarkNanoseconds()
+      for _ in 0..<batch {
+        service.announceWaiting()
+        let write = box.publishDetailed(length: sample.length, bytes: sample.bytes)
+        #expect(write.result == .stored && write.wakeReader)
+        #expect(service.step(sink: { _, _ in true }) == .progress)
+      }
+      best = min(best, sampleRingBenchmarkNanoseconds() - start)
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let small = try cost(capacity: 4096, history: 0)
+  let large = try cost(capacity: 65_536, history: 20_000)
+  print("performance sample waiting publication: small \(small) ns; large after history \(large) ns")
   #expect(large <= small * 8 + 20_000)
 }

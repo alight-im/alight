@@ -48,13 +48,24 @@ public struct MachineContextRestoreContract: Equatable, Sendable {
   public let threadPointer: UInt64
   public let saveMask: ThreadStateSaveMask
 
+  /// Compose dispatch evidence for one target CPU. `cpuIsaFeatures` is machine
+  /// evidence of the target CPU's user-ISA feature set, not a scheduler hint:
+  /// every bit required by the process's images must be present. The zero
+  /// default is correct for a featureless process and fails closed for one
+  /// whose launch contract carries required features. Initial runtime state
+  /// must still agree with the creation contract; once the runtime owner has
+  /// replaced the thread pointer through the validated TLS edge, the current
+  /// runtime value is authoritative and need not equal immutable creation
+  /// geometry.
   public init?(
     process: ProcessLaunchContract,
     thread: ThreadCreateContract,
-    runtime: ThreadRuntimeState
+    runtime: ThreadRuntimeState,
+    cpuIsaFeatures: UInt64 = 0
   ) {
     guard process.isa == thread.isa, runtime.isa == thread.isa,
-      runtime.threadPointerValue() == thread.tcb
+      process.requiredIsaFeatures & ~cpuIsaFeatures == 0,
+      runtime.threadPointerWasReplaced || runtime.threadPointerValue() == thread.tcb
     else { return nil }
     accessControl = ProcessAccessControlState(contract: process)
     userShadowStack = thread.userShadowStack

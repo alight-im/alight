@@ -14,10 +14,12 @@ enum ThreadExecutionRegistryGuide {
 
         DocText(#"""
         Admission stores the already validated `ThreadCreateContract` and `ThreadRuntimeState` in fixed caller-pinned backing. Admission itself proves the two contracts describe the same instruction-set architecture and thread-control-block address. A mismatch is refused before the thread identifier enters the registry, so there is no later dispatch path on which lazy vector state and creation geometry can belong to different machine contexts.
+
+        Extended-vector capability is machine evidence, not an ISA synonym. `ThreadRuntimeState` is constructed with the exact `ExtendedVectorUnits` mask admitted by the processor or placement owner for the CPUs available to the process. The lifecycle fixes the main thread's mask as process placement evidence and refuses a later member carrying a different mask, because capability is not a per-thread preference. Unknown bits and cross-ISA evidence fail construction closed, while an architecturally optional but absent unit answers unsupported at first use and never enters the lazy save mask. Ordinary floating-point/vector state remains eager at every switch; SVE and SME on aarch64 or AMX on x64 become lazy per-thread state only after the supported first-use trap enables them.
         """#)
 
         DocText(#"""
-        Starting a thread is not a bit flip. `start` first composes the process launch contract, creation geometry and runtime state into `MachineContextRestoreContract`. An ISA mismatch, wrong process state or inconsistent thread pointer leaves the thread suspended. Only after the complete restore evidence exists does the registry change the thread from suspended to running and return that evidence to the scheduler or first-entry composer.
+        Starting a thread is not a bit flip. `start` first composes the process launch contract, creation geometry, runtime state and target-CPU ISA-feature evidence into `MachineContextRestoreContract`. An ISA mismatch, wrong process state, deficient CPU feature proof or inconsistent initial thread pointer leaves the thread suspended. Only after the complete restore evidence exists does the registry change the thread from suspended to running and return that evidence to the scheduler or first-entry composer. Migration restore uses the same target-CPU proof for every later dispatch.
         """#)
 
         DocText(#"""
@@ -41,6 +43,10 @@ enum ThreadExecutionRegistryGuide {
         """#)
 
         DocText(#"""
+        `ThreadInformation` is the semantic projection of one exact generationed snapshot. The thread identifier, state, QoS, exit code and CPU time come from that snapshot; the process identifier comes from the immutable launch contract of the owning `ProcessExecutionLifecycle`, never from a second object-owner input that could disagree. `ThreadInformationWire` then serializes that already consistent semantic value as the canonical 48-byte little-endian version-one record, zeroing and validating the reserved word. Unknown state values, unknown QoS classes, short input and nonzero reserved bytes are malformed input, while an undersized output is left unchanged because even a correct prefix is not a complete object-information answer.
+        """#)
+
+        DocText(#"""
         QoS is exact execution-generation state. Admission carries the class selected at creation, including the main thread's class at process construction, and refuses a value outside LibTessera's zero-through-five classes. `setRequestedQoS` is only the mutation edge: job ceilings, realtime entitlement and thermal lowering remain the responsibility of the job, object and scheduler-policy owners that call it. A thread already stopping cannot receive a new execution policy because kill authority has already ended its future scheduling domain; an ended generation can never accept one.
         """#)
 
@@ -53,7 +59,9 @@ enum ThreadExecutionRegistryGuide {
         """#)
 
         DocText(#"""
-        Blocking state is also causal evidence. A thread that the registry believes is blocked cannot simultaneously take a synchronous fault-first-use trap or make a voluntary `Thread.exit` call, so those edges are refused until wake evidence makes it runnable. Kill authority remains valid for a blocked thread: the architecture or scheduler still owes the ordinary safe-point completion, but user-visible information continues to report blocked while that completion is pending. A process-death claim does not close the execution-truth domain early: a condemned thread can still wake or consume CPU while reaching its safe point. The exact thread-end edge is the boundary after which blocked state, QoS and CPU mutation become impossible, even while machine resources await teardown.
+        Blocking state is also causal evidence. A thread that the registry believes is blocked cannot simultaneously take a synchronous fault-first-use trap or make a voluntary `Thread.exit` call, so those edges are refused until wake evidence makes it runnable. Kill authority remains valid for a blocked thread: the architecture or scheduler still owes the ordinary safe-point completion, but user-visible information continues to report blocked while that completion is pending. A process-death claim does not close the execution-truth domain early: a condemned thread can still wake or consume CPU while reaching its safe point. The exact thread-end edge is the boundary after which blocked state, QoS, thread-pointer replacement and CPU mutation become impossible, even while machine resources await teardown.
+
+        The runtime thread pointer follows the same exact-generation rule. `replaceThreadPointer` is the execution half of LibTessera `Thread.setTlsBase`: it accepts only a running unblocked generation, a nonzero aligned replacement outside that thread's own stack and guard, and the memory owner's proof of the whole replacement control-block extent. The mutation is atomic, so malformed geometry, missing ownership evidence or a race into stopping leaves the prior value intact. Snapshots and later restore contracts report the current runtime value, while a suspended generation that has never run remains tied to its initial creation proof.
         """#)
 
         DocText("Scale and fixed storage").docHeading(1).tocID("scale-and-fixed-storage")
@@ -64,6 +72,8 @@ enum ThreadExecutionRegistryGuide {
 
         DocText(#"""
         `drainEnded` presents at most a bounded number of distinct ended slots to the caller-owned teardown closure. A refusal is rotated behind the rest of the FIFO, so a temporarily unready resource cannot starve independent teardown; within one serialized pass no slot is retried a second time. The rotation is fairness for level-state teardown, not reordering of any user-visible event stream.
+
+        `drainEndedResources` is the exact production teardown form when user-memory ownership matters. Kernel execution resources and user stack/TLS resources commit as separate atomic classes recorded in the slot, so retrying after a refusal cannot repeat the class that already committed. The exact end cause then decides whether the user edge is required: voluntary exit and never-published creation rollback are reclaimable per thread, while kill, kill-before-start, exception-directed termination and process condemnation retain user memory until process address-space teardown. The freeze-aware lifecycle composition removes freeze registration as part of the kernel-resource edge, never as a user-memory operation.
         """#)
 
         DocText(#"""

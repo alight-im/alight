@@ -2,10 +2,20 @@
 // guest opens ends here and continues on a host socket.
 
 struct NatStreamKey: Hashable {
-  var guest: UInt32
+  /// Both stations in the engine's key space: a whole IPv6 address, or
+  /// `Nat6Address(v4:)` of an IPv4 one. `v6` says which; the two never
+  /// compare equal across families because the flag is part of the key.
+  var guest: Nat6Address
   var guestPort: UInt16
-  var remote: UInt32
+  var remote: Nat6Address
   var remotePort: UInt16
+  var v6 = false
+
+  /// The bytes of one frame of this connection down to the end of the
+  /// transport header: Ethernet, the network header, twenty of TCP.
+  var frameOverhead: Int { v6 ? 14 + 40 + 20 : 14 + 20 + 20 }
+  /// Where the transport header starts in such a frame.
+  var transportStart: Int { v6 ? 14 + 40 : 14 + 20 }
 }
 
 /// Sequence numbers compare around the circle.
@@ -121,11 +131,19 @@ extension TvmmNat {
     message.natPut32(0)
     message += options
     message += payload
+    if key.v6 {
+      let whole =
+        partial
+        ? unsealed6(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
+        : sealed6(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
+      return packet6(proto: 6, source: key.remote, destination: key.guest, payload: whole[...])
+    }
     let whole =
       partial
-      ? unsealed(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
-      : sealed(message, proto: 6, source: key.remote, destination: key.guest, checksumAt: 16)
-    return packet(proto: 6, source: key.remote, destination: key.guest, payload: whole[...])
+      ? unsealed(message, proto: 6, source: key.remote.low32, destination: key.guest.low32, checksumAt: 16)
+      : sealed(message, proto: 6, source: key.remote.low32, destination: key.guest.low32, checksumAt: 16)
+    return packet(
+      proto: 6, source: key.remote.low32, destination: key.guest.low32, payload: whole[...])
   }
 
   /// Refuse a segment that belongs to no connection.
@@ -134,8 +152,14 @@ extension TvmmNat {
   ) {
     // Nothing is answered in the guest's own name: a reset is sent from
     // the far end of the refused connection, and the guest is no far end
-    // of its own link.
-    guard flags & Self.rst == 0, key.remote != configuration.guest else { return }
+    // of its own link. For IPv6 the guest has no single address, so the
+    // whole on-link prefix is no far end either.
+    if key.v6 {
+      guard key.remote.high != configuration.ipv6.prefixHigh else { return }
+    } else {
+      guard key.remote != Nat6Address(v4: configuration.guest) else { return }
+    }
+    guard flags & Self.rst == 0 else { return }
     if flags & Self.ack != 0 {
       queue(segmentFrame(key: key, sequence: acknowledgment, acknowledgment: 0, flags: Self.rst, window: 0))
     } else {
@@ -193,14 +217,27 @@ extension TvmmNat {
 
   // MARK: Segments from the guest
 
+  /// A TCP segment of the IPv4 link, with the guest's one address as its
+  /// only valid source.
   func stream(source: UInt32, destination: UInt32, _ message: ArraySlice<UInt8>) {
+    guard source == configuration.guest else { return }
+    stream(
+      source: Nat6Address(v4: source), destination: Nat6Address(v4: destination), v6: false,
+      message)
+  }
+
+  /// A TCP segment of either family, its source already validated as a
+  /// station of the link by the family-specific entry. The connection
+  /// state machine is one; the family decides how the connection reaches
+  /// its far end and what its frames look like.
+  func stream(source: Nat6Address, destination: Nat6Address, v6: Bool, _ message: ArraySlice<UInt8>) {
     let base = message.startIndex
-    guard message.count >= 20, source == configuration.guest else { return }
+    guard message.count >= 20 else { return }
     let headerLength = Int(message[base + 12] >> 4) * 4
     guard headerLength >= 20, headerLength <= message.count else { return }
     let key = NatStreamKey(
       guest: source, guestPort: natWord16(message, 0), remote: destination,
-      remotePort: natWord16(message, 2))
+      remotePort: natWord16(message, 2), v6: v6)
     let sequence = natWord32(message, 4)
     let acknowledgment = natWord32(message, 8)
     let flags = message[base + 13]
@@ -242,10 +279,27 @@ extension TvmmNat {
       }
       at += Int(message[at + 1])
     }
-    segmentBytes = min(max(segmentBytes, 64), configuration.mtu - 40)
-    guard streams.count < configuration.streamLimit, let address = route(destination, port: key.remotePort),
-      let socket = sockets.connect(address: address, port: key.remotePort)
-    else {
+    // IPv6 heads the transport with forty bytes where IPv4 uses twenty.
+    segmentBytes = min(max(segmentBytes, 64), configuration.mtu - (v6 ? 60 : 40))
+    guard streams.count < configuration.streamLimit else {
+      refuse(key, sequence: sequence, acknowledgment: 0, flags: flags, length: 1)
+      return
+    }
+    let opened: UInt64?
+    if v6 {
+      guard let address = route6(destination, port: key.remotePort) else {
+        refuse(key, sequence: sequence, acknowledgment: 0, flags: flags, length: 1)
+        return
+      }
+      opened = sockets.connect6(address: address, port: key.remotePort)
+    } else {
+      guard let address = route(destination.low32, port: key.remotePort) else {
+        refuse(key, sequence: sequence, acknowledgment: 0, flags: flags, length: 1)
+        return
+      }
+      opened = sockets.connect(address: address, port: key.remotePort)
+    }
+    guard let socket = opened else {
       refuse(key, sequence: sequence, acknowledgment: 0, flags: flags, length: 1)
       return
     }
@@ -413,10 +467,11 @@ extension TvmmNat {
     case .connecting: return nil
     case .answering:
       guard !stream.answered else { return nil }
+      let overhead = stream.key.frameOverhead
       var options: [UInt8] = [2, 4]
-      options.natPut16(UInt16(configuration.mtu - 40))
+      options.natPut16(UInt16(configuration.mtu - (stream.key.v6 ? 60 : 40)))
       if stream.scaled { options += [1, 3, 3, UInt8(stream.shift)] }
-      guard 54 + options.count <= offer.frameBytes else { return nil }
+      guard overhead + options.count <= offer.frameBytes else { return nil }
       stream.answered = true
       stream.sendNext = stream.initial &+ 1
       stream.sendHighest = stream.sendNext
@@ -429,13 +484,17 @@ extension TvmmNat {
           flags: Self.syn | Self.ack, window: UInt16(stream.told), options: options))
     case .open:
       // Without room for the headers nothing of this connection fits.
-      guard offer.frameBytes >= 54 else { return nil }
+      let overhead = stream.key.frameOverhead
+      guard offer.frameBytes >= overhead else { return nil }
       let offset = stream.sent
-      var most = min(stream.segmentBytes, offer.frameBytes - 54)
+      var most = min(stream.segmentBytes, offer.frameBytes - overhead)
       // A reader that takes large packets and whole segments takes many
       // segments as one packet, which it divides itself if it must.
       if offer.checksum, most == stream.segmentBytes {
-        most = max(most, min(offer.largeBytes, NetSegmenter.untaggedLargeLimit4) - 54)
+        // The largest packet the family carries: IPv4's total length and
+        // IPv6's payload length are both sixteen-bit fields.
+        let largeLimit = stream.key.v6 ? 14 + 40 + 65_535 : NetSegmenter.untaggedLargeLimit4
+        most = max(most, min(offer.largeBytes, largeLimit) - overhead)
       }
       let count = min(
         stream.outgoing.count - offset, max(0, stream.guestWindow - offset), most)
@@ -463,14 +522,16 @@ extension TvmmNat {
         key: stream.key, sequence: sequence, acknowledgment: stream.next, flags: flags,
         window: windowField, payload: payload, partial: offer.checksum)
       guard offer.checksum else { return NetRxPacket(frame: frame) }
+      let transportStart = stream.key.transportStart
       guard count > stream.segmentBytes else {
-        return NetRxPacket(frame: frame, checksumStart: 34, checksumOffset: 16)
+        return NetRxPacket(frame: frame, checksumStart: UInt16(transportStart), checksumOffset: 16)
       }
-      // Each segment the packet stands for has an identification of its own.
-      identification &+= UInt16((count - 1) / stream.segmentBytes)
+      // Each segment the packet stands for has an identification of its
+      // own: IPv4's identification field, which IPv6 does not have.
+      if !stream.key.v6 { identification &+= UInt16((count - 1) / stream.segmentBytes) }
       return NetRxPacket(
-        frame: frame, checksumStart: 34, checksumOffset: 16, headerLength: 54,
-        segmentSize: UInt16(stream.segmentBytes))
+        frame: frame, checksumStart: UInt16(transportStart), checksumOffset: 16,
+        headerLength: UInt16(overhead), segmentSize: UInt16(stream.segmentBytes))
     }
   }
 

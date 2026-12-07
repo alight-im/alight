@@ -294,6 +294,76 @@ final class NatSockets: TvmmNatSockets, @unchecked Sendable {
     guard count >= 0 else { return nil }
     return (UInt32(bigEndian: name.sin_addr.s_addr), UInt16(bigEndian: name.sin_port), bytes)
   }
+
+  // MARK: IPv6 (Nat6.swift)
+
+  /// An IPv6 socket address. The sixteen address bytes go in whole
+  /// because Glibc's `in6_addr` union is not reachably typed in Swift.
+  private func address6(_ address: Nat6Address, _ port: UInt16) -> sockaddr_in6 {
+    var name = sockaddr_in6()
+    name.sin6_family = sa_family_t(AF_INET6)
+    name.sin6_port = port.bigEndian
+    withUnsafeMutableBytes(of: &name.sin6_addr) { target in
+      target.copyBytes(from: address.bytes)
+    }
+    return name
+  }
+
+  func connect6(address: Nat6Address, port: UInt16) -> UInt64? {
+    let descriptor = socket(AF_INET6, Int32(SOCK_STREAM.rawValue), 0)
+    guard descriptor >= 0, let number = adopt(descriptor) else { return nil }
+    var on: Int32 = 1
+    setsockopt(descriptor, Int32(IPPROTO_TCP), TCP_NODELAY, &on, 4)
+    var name = self.address6(address, port)
+    let result = withUnsafePointer(to: &name) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Glibc.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+      }
+    }
+    if result != 0, errno != EINPROGRESS, errno != EINTR {
+      refused.insert(number)
+    }
+    return number
+  }
+
+  func open6(_ kind: TvmmNatDatagramKind) -> UInt64? {
+    let descriptor = socket(
+      AF_INET6, Int32(SOCK_DGRAM.rawValue), kind == .udp ? 0 : Int32(IPPROTO_ICMPV6))
+    guard descriptor >= 0 else { return nil }
+    return adopt(descriptor)
+  }
+
+  func send6(_ socket: UInt64, to address: Nat6Address, port: UInt16, _ bytes: [UInt8]) -> Bool {
+    guard let descriptor = descriptors[socket] else { return false }
+    var name = self.address6(address, port)
+    let sent = withUnsafePointer(to: &name) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        sendto(
+          descriptor, bytes, bytes.count, Int32(MSG_NOSIGNAL | MSG_DONTWAIT), $0,
+          socklen_t(MemoryLayout<sockaddr_in6>.size))
+      }
+    }
+    return sent == bytes.count
+  }
+
+  func receiveDatagram6(_ socket: UInt64) -> (address: Nat6Address, port: UInt16, bytes: [UInt8])? {
+    guard let descriptor = descriptors[socket] else { return nil }
+    var name = sockaddr_in6()
+    var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+    var count = 0
+    let bytes = [UInt8](unsafeUninitializedCapacity: 1 << 16) { buffer, initialized in
+      count = withUnsafeMutablePointer(to: &name) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          recvfrom(descriptor, buffer.baseAddress, buffer.count, Int32(MSG_DONTWAIT), $0, &length)
+        }
+      }
+      initialized = max(count, 0)
+    }
+    guard count >= 0 else { return nil }
+    let addressBytes = withUnsafeBytes(of: name.sin6_addr) { Array($0) }
+    guard let address = Nat6Address(addressBytes[...]) else { return nil }
+    return (address, UInt16(bigEndian: name.sin6_port), bytes)
+  }
 }
 
 /// A virtio-net device's link into the NAT engine.

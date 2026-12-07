@@ -124,7 +124,8 @@ blob_stores:
     ret
 blob_stores_end:
 
-/* Call the function the context's first word names, return its second. */
+/* Call the function the trace record's first word names (lane 1), return
+ * its second (lane 2); lane zero is the record's word count. */
 .balign 16
 .globl blob_calls
 .globl blob_calls_end
@@ -132,9 +133,9 @@ blob_calls:
     stp x29, x30, [sp, #-32]!
     str x19, [sp, #16]
     mov x19, x0
-    ldr x9, [x0]
+    ldr x9, [x0, #8]
     blr x9
-    ldr x0, [x19, #8]
+    ldr x0, [x19, #16]
     ldr x19, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
@@ -147,7 +148,7 @@ blob_calls_then_traps:
     stp x29, x30, [sp, #-32]!
     str x19, [sp, #16]
     mov x19, x0
-    ldr x9, [x0]
+    ldr x9, [x0, #8]
     blr x9
     udf #0
 blob_calls_then_traps_end:

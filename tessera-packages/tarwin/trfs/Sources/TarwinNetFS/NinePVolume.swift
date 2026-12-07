@@ -29,13 +29,16 @@ import TarwinReadOnlyFS
 ///
 /// When the server negotiates 9P2000.L the volume uses its native getattr,
 /// readdir, setattr, mkdir/lcreate, rename/renameat, fsync, statfs, link,
-/// symlink/readlink and xattr operations. Hard links therefore share one
-/// A.5 node identity through the server qid, symbolic-link targets stay
-/// opaque bytes the volume never resolves, and an extended attribute is
-/// published only when its exact byte count arrived before the clunk.
-/// 9P2000.L has no remove-xattr operation, so removal stays unsupported
-/// rather than emulated by rewriting sibling attributes. Base 9P2000
-/// remains a truthful fallback: base has no statfs, volume-wide fsync,
+/// symlink/readlink and xattr operations. Append writes open their
+/// short-lived operation fid with Linux `O_APPEND`, so the one 9P write the
+/// volume issues is positioned by the server rather than by a length the
+/// client read first. Hard links therefore share one A.5 node identity
+/// through the server qid, symbolic-link targets stay opaque bytes the
+/// volume never resolves, and an extended attribute is published only when
+/// its exact byte count arrived before the clunk. 9P2000.L has no
+/// remove-xattr operation, so removal stays unsupported rather than
+/// emulated by rewriting sibling attributes. Base 9P2000 remains a
+/// truthful fallback: base has no statfs, volume-wide fsync, atomic append,
 /// link, symlink or xattr transaction, so those requests stay unsupported
 /// there. A base same-directory rename is issued as `wstat(name)`, the
 /// only atomic name-change primitive base 9P has; cross-directory and
@@ -79,6 +82,11 @@ public final class NinePVolume: WritableVolume {
   private var nextFid: UInt32 = 2
   private var nextNodeId: UInt64 = 2
   private var directoryCache: [UInt64: [FsEntry]] = [:]
+  /// Fids retained as the canonical unopened representation of published
+  /// volume-local objects. Keeping the set indexed makes fid selection
+  /// independent of the number of live objects; scanning `nodes` for every
+  /// allocation made enumeration quadratic as directory history grew.
+  private var retainedFids: Set<UInt32> = [1]
   private var activeFids: Set<UInt32> = []
   private var dirtyFiles: Set<UInt64> = []
   private var dirtyDirectories: Set<UInt64> = []
@@ -151,12 +159,11 @@ public final class NinePVolume: WritableVolume {
   }
 
   private func allocateFid() throws -> UInt32 {
-    let used = Set(nodes.values.map(\.fid)).union(activeFids)
     for _ in 0..<(UInt32.max - 2) {
       let fid = nextFid
       nextFid = nextFid &+ 1
       if nextFid == NineP.noFid || nextFid == 0 { nextFid = 2 }
-      if !used.contains(fid) { return fid }
+      if !retainedFids.contains(fid), !activeFids.contains(fid) { return fid }
     }
     throw FsFailure(.noSpace)
   }
@@ -196,6 +203,7 @@ public final class NinePVolume: WritableVolume {
       return id
     }
     nodes[id] = Node(fid: fid, paths: [path], qid: qid)
+    retainedFids.insert(fid)
     return id
   }
 
@@ -226,14 +234,17 @@ public final class NinePVolume: WritableVolume {
     if nodes[id]?.paths.contains(replacement) == false { nodes[id]?.paths.append(replacement) }
   }
 
-  private func cloneForOpen(_ id: UInt64, mode: UInt8) throws -> (UInt32, NinePOpened) {
+  private func cloneForOpen(_ id: UInt64, mode: UInt8, append: Bool = false) throws -> (
+    UInt32, NinePOpened
+  ) {
     let source = try node(id)
     let fid = try allocateFid()
     do {
       _ = try client.walk(fid: source.fid, newfid: fid, components: [])
       let opened: NinePOpened
       if client.dialect == .linux {
-        opened = try client.lopen(fid, flags: UInt32(mode))
+        opened = try client.lopen(
+          fid, flags: UInt32(mode) | (append ? NinePL.openAppend : 0))
       } else {
         opened = try client.open(fid, mode: mode)
       }
@@ -447,19 +458,35 @@ public final class NinePVolume: WritableVolume {
     }
   }
 
+  /// Writes bytes at an explicit position or at A.5's server-atomic append
+  /// sentinel. 9P2000.L append uses the operation fid's Linux `O_APPEND`
+  /// mode and at most one wire write, so no client-read EOF is the position
+  /// authority and no append prefix can be followed by a second interleavable
+  /// transaction. Base 9P2000 has no transaction with that meaning, so a
+  /// non-empty append answers unsupported rather than racing a stat-then-
+  /// write emulation.
   public func write(_ id: UInt64, offset writeOffset: UInt64, bytes: [UInt8]) throws -> Int {
     try convert {
+      let append = writeOffset == .max
       let (length, type, _) = try directoryTarget(id, name: node(id).name)
       guard type == .file else { throw FsFailure(.invalid) }
-      guard writeOffset == .max || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
+      guard append || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
       else { throw FsFailure(.invalid) }
-      let at = writeOffset == .max ? length : writeOffset
-      let (fid, opened) = try cloneForOpen(id, mode: NineP.oWrite)
+      if append, !bytes.isEmpty, client.dialect != .linux {
+        // Base 9P has neither an append open mode nor an append write
+        // transaction. Reading a length first and writing there is a race
+        // with every other writer, so it is not the server-atomic append
+        // A.5 names. A zero-length append is already the final state.
+        throw FsFailure(.unsupported)
+      }
+      if bytes.isEmpty { return 0 }
+      let at = append ? length : writeOffset
+      let (fid, opened) = try cloneForOpen(id, mode: NineP.oWrite, append: append)
       defer { try? client.clunk(fid) }
       let room = max(1, client.maximumMessageBytes - 23)
       let maximum = max(1, min(room, opened.ioUnit == 0 ? Int.max : Int(opened.ioUnit)))
-      if writeOffset == .max, bytes.count > maximum {
-        // A.5 append is one atomic server mutation. Base 9P has no writev
+      if append, bytes.count > maximum {
+        // A.5 append is one atomic server mutation. 9P has no writev
         // transaction, so splitting this input would publish an append
         // prefix. Refuse before the first byte instead.
         throw FsFailure(.noSpace)
@@ -469,11 +496,11 @@ public final class NinePVolume: WritableVolume {
         let count = min(maximum, bytes.count - done)
         let piece = Array(bytes[done..<(done + count)])
         let written = try client.write(
-          fid: fid, offset: writeOffset == .max ? at : at + UInt64(done), bytes: piece)
+          fid: fid, offset: append ? at : at + UInt64(done), bytes: piece)
         guard written != 0 else { throw FsFailure(.io) }
         done += written
         if written < piece.count { break }
-        if writeOffset == .max { break }
+        if append { break }
       }
       wrote = wrote || done != 0
       if done != 0 {

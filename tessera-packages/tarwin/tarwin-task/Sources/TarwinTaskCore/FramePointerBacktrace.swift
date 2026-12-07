@@ -159,8 +159,11 @@ public struct ExceptionCaptureResult {
 public enum ExceptionCapture {
   /// Capture the frame chain and build the section 11.4 exception message
   /// when the evidence is minimally routable. The architecture supplies its
-  /// ISA, the interrupted PC and the frame pointer from its trap frame; the
-  /// memory owner supplies the fault-safe process word read. The backtrace
+  /// ISA, a canonical register snapshot and the independently decoded
+  /// interrupted PC and frame pointer used by trap dispatch. The snapshot is
+  /// authoritative: wrong shape or a scalar disagreement is malformed trap
+  /// evidence and is refused before user frame memory is read. The memory
+  /// owner supplies the fault-safe process word read. The backtrace
   /// storage must be pinned for the whole routing walk because a successful
   /// returned message borrows the exact prefix this capture wrote. Frame
   /// record layout is architectural and is never inferred from the compiling
@@ -175,6 +178,24 @@ public enum ExceptionCapture {
     backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
     readWord: (UInt64) -> UInt64?
   ) -> ExceptionCaptureResult {
+    // Register evidence is architectural input, not user memory. Reject a
+    // wrong-shape snapshot before performing even one fault-safe frame read:
+    // a count that cannot be this ISA's canonical exception state would make
+    // the register payload ambiguous to every downstream handler.
+    guard ExceptionRegisterSnapshotShape.validate(isa: isa, words: registers),
+      ExceptionRegisterSnapshotShape.interruptedPC(isa: isa, words: registers) == interruptedPC,
+      ExceptionRegisterSnapshotShape.framePointer(isa: isa, words: registers) == framePointer
+    else {
+      // The independent scalar inputs exist only for trap owners that already
+      // decoded them for dispatch. Once a canonical register snapshot exists
+      // they are redundant evidence, not a second authority: a disagreement
+      // means one of the two was copied or transcribed incorrectly, so no
+      // exception may route with mixed machine state.
+      return ExceptionCaptureResult(
+        backtraceCapture: FrameBacktraceCapture(
+          frameCount: 0, termination: .captureNotAttempted),
+        message: nil)
+    }
     let capture = FramePointerBacktrace.capture(
       isa: isa, interruptedPC: interruptedPC, framePointer: framePointer,
       into: backtraceStorage, readWord: readWord)

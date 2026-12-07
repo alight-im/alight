@@ -26,6 +26,49 @@ class Object:
 objects = {1: Object(DIRECTORY)}
 handles = {}
 references = {}
+# Live DAX window extents, sorted and disjoint. They are protocol ownership
+# state, not CPU access: this independent server proves the wire contract and
+# exact lifetime without sharing the Swift client's implementation or
+# pretending to expose host memory. The window size is a fixed property of
+# this server composition; setup replacement and removal edit extents
+# atomically, including splitting an extent whose middle is replaced or
+# removed.
+DAX_WINDOW_SIZE = 2 * 1024 * 1024
+DAX_EXTENT_LIMIT = 256
+dax_extents = []
+dax_enabled = False
+
+def dax_piece(old, start, end):
+    return {
+        'start': start,
+        'end': end,
+        'node': old['node'],
+        'file_offset': old['file_offset'] + (start - old['start']),
+        'writable': old['writable'],
+    }
+
+def dax_edited(extents, start, length, inserted):
+    end = start + length
+    result = []
+    for old in extents:
+        if old['end'] <= start or old['start'] >= end:
+            result.append(dict(old))
+            continue
+        if old['start'] < start:
+            result.append(dax_piece(old, old['start'], start))
+        if old['end'] > end:
+            result.append(dax_piece(old, end, old['end']))
+    if inserted is not None:
+        result.append(inserted)
+    result.sort(key=lambda extent: extent['start'])
+    return result if len(result) <= DAX_EXTENT_LIMIT else None
+
+def dax_edit(start, length, inserted):
+    result = dax_edited(dax_extents, start, length, inserted)
+    if result is None:
+        return False
+    dax_extents[:] = result
+    return True
 next_node = 2
 next_handle = 1
 
@@ -90,12 +133,20 @@ def set_child(parent, name, node):
     else:
         objects[parent].children[name] = node
 
-def init_reply():
+def init_reply(wanted_flags):
+    # FUSE_MAP_ALIGNMENT is bit 26. This in-memory server implements the
+    # virtio-fs DAX operation accounting at a 4 KiB unit when the guest
+    # offers the bit; without negotiation the operations answer ENOTSUP.
+    # max_pages below is authoritative only when FUSE_MAX_PAGES (bit 22) is
+    # negotiated in init_out.flags. It is a server choice, not something the
+    # client has to offer first.
+    flags = (wanted_flags & (1 << 26)) | (1 << 22)
+    alignment = 12 if flags else 0
     out = bytearray()
-    out += U32(7) + U32(34) + U32(0) + U32(0)
+    out += U32(7) + U32(34) + U32(0) + U32(flags)
     out += bytes((64, 0, 48, 0))
     out += U32(128 * 1024) + U32(1)
-    out += bytes((8, 0, 0, 0))
+    out += bytes((8, 0, alignment, 0))
     out += bytes(32)
     assert len(out) == 64
     return bytes(out)
@@ -111,7 +162,7 @@ def read_exact(count):
     return data if len(data) == count else None
 
 def serve(frame):
-    global next_handle
+    global next_handle, dax_enabled
     if len(frame) < 40 or ru32(frame, 0) != len(frame):
         return None
     opcode = ru32(frame, 4)
@@ -161,7 +212,9 @@ def serve(frame):
             if len(payload) != 16 or ru32(payload, 0) != 7 or ru32(payload, 4) < 34:
                 errno = 22
             else:
-                answer = init_reply()
+                wanted = ru32(payload, 12)
+                dax_enabled = (wanted & (1 << 26)) != 0
+                answer = init_reply(wanted)
         elif opcode == 3:  # GETATTR
             obj = objects.get(node)
             if len(payload) != 16 or obj is None:
@@ -394,22 +447,128 @@ def serve(frame):
                 errno = 61 if obj is not None else 22
             else:
                 del obj.xattrs[name]
-        elif opcode == 43:  # FALLOCATE; the in-memory server accepts exact modes.
-            if len(payload) != 32 or ru64(payload, 0) not in handles:
+        elif opcode == 43:  # FALLOCATE
+            if len(payload) != 32:
                 errno = 22
             else:
-                mode = ru32(payload, 24)
-                if mode & ~0x13 or mode & 1 == 0:
-                    errno = 95
+                held = handles.get(ru64(payload, 0))
+                obj = objects.get(node)
+                if held is None or held[1] or held[0] != node or obj is None or obj.kind != FILE:
+                    errno = 9 if held is None else 22
+                elif held[2] & 3 == 0:
+                    errno = 9
+                else:
+                    offset = ru64(payload, 8)
+                    length = ru64(payload, 16)
+                    mode = ru32(payload, 24)
+                    # KEEP_SIZE alone is preallocation, with PUNCH_HOLE or
+                    # ZERO_RANGE it is the corresponding mutation. Backing
+                    # reservation is invisible in memory, but the visible
+                    # zeroing contract is exact and never changes EOF.
+                    if mode not in (1, 3, 17) or length == 0 or offset + length > (1 << 64):
+                        errno = 95 if mode not in (1, 3, 17) else 22
+                    elif mode != 1:
+                        end = min(len(obj.data), int(offset + length))
+                        start = int(offset)
+                        if start < end:
+                            obj.data[start:end] = bytes(end - start)
         elif opcode == 50:  # SYNCFS
             if len(payload) != 8:
                 errno = 22
+        elif opcode == 48:  # SETUPMAPPING
+            if not dax_enabled:
+                errno = 95
+            elif len(payload) != 40:
+                errno = 22
+            else:
+                handle = ru64(payload, 0)
+                file_offset = ru64(payload, 8)
+                length = ru64(payload, 16)
+                flags = ru64(payload, 24)
+                window_offset = ru64(payload, 32)
+                held = handles.get(handle)
+                obj = objects.get(node)
+                unit = 4096
+                if held is None or held[1] or held[0] != node or obj is None or obj.kind != FILE:
+                    errno = 9 if held is None else 22
+                elif (length == 0 or flags == 0 or flags & ~3
+                      or file_offset + length > (1 << 64) or window_offset + length > (1 << 64)):
+                    errno = 22
+                elif file_offset % unit or length % unit or window_offset % unit:
+                    errno = 22
+                elif window_offset > DAX_WINDOW_SIZE or length > DAX_WINDOW_SIZE - window_offset:
+                    errno = 22
+                elif file_offset + length > len(obj.data):
+                    errno = 22
+                elif (flags & 1 and held[2] & 3 == 0) or (flags & 2 and held[2] & 3 == 1):
+                    errno = 13
+                else:
+                    inserted = {
+                        'start': window_offset,
+                        'end': window_offset + length,
+                        'node': node,
+                        'file_offset': file_offset,
+                        'writable': (flags & 1) != 0,
+                    }
+                    # Setup is replacement, not merely insertion: overlap is
+                    # cut out of the previous extent set atomically, splitting
+                    # survivors where the new range covers their middle.
+                    if not dax_edit(window_offset, length, inserted):
+                        errno = 12
+        elif opcode == 49:  # REMOVEMAPPING
+            if not dax_enabled:
+                errno = 95
+            elif len(payload) < 4:
+                errno = 22
+            else:
+                entries = ru32(payload, 0)
+                if entries == 0 or entries > 256 or len(payload) != 4 + entries * 16:
+                    errno = 22
+                else:
+                    ranges = []
+                    malformed = False
+                    for index in range(entries):
+                        at = 4 + index * 16
+                        start = ru64(payload, at)
+                        length = ru64(payload, at + 8)
+                        if (length == 0 or start % 4096 or length % 4096
+                                or start > DAX_WINDOW_SIZE or length > DAX_WINDOW_SIZE - start):
+                            malformed = True
+                            break
+                        ranges.append((start, length))
+                    ordered = sorted(ranges)
+                    for index in range(1, len(ordered)):
+                        if ordered[index][0] < ordered[index - 1][0] + ordered[index - 1][1]:
+                            malformed = True
+                            break
+                    if malformed:
+                        errno = 22
+                    else:
+                        # Removal names window ranges, not exact prior mapping
+                        # capabilities or even the file node. Removing a
+                        # subrange splits the live extent; removing unmapped
+                        # bytes is a successful no-op. The batch is validated
+                        # before the first edit, so overlap cannot make the
+                        # result depend on entry order.
+                        trial = [dict(extent) for extent in dax_extents]
+                        exhausted = False
+                        for start, length in ordered:
+                            edited = dax_edited(trial, start, length, None)
+                            if edited is None:
+                                exhausted = True
+                                break
+                            trial = edited
+                        if exhausted:
+                            errno = 12
+                        else:
+                            dax_extents[:] = trial
         elif opcode == 38:  # DESTROY
             if payload:
                 errno = 22
             else:
                 references.clear()
                 handles.clear()
+                dax_extents.clear()
         else:
             errno = 38
     except (ValueError, IndexError, struct.error, KeyError):

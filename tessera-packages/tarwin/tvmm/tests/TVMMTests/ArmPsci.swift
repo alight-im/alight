@@ -293,6 +293,84 @@ private func psciNoAction(
   #expect(node.properties[1].value == fdtString("hvc"))
 }
 
+@Test func psciStoppedStateCarriesPresencePowerAndTerminalTransitionExactly() throws {
+  var machine = try #require(psciMachine())
+  let published2 = machine.publishCpu(2)
+  let published3 = machine.publishCpu(3)
+  #expect(published2)
+  #expect(published3)
+  let started = machine.call(
+    function: 0xc400_0003, cpu: 0, argument1: 0x100, argument2: 0x4000_1000,
+    argument3: 0x33,
+    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
+  #expect(started == .return(0))
+  let expectedEvent = ArmPsciSystemEvent.systemReset2(type: 0x8000_0007, cookie: 0x1234_5678)
+  let terminal = machine.call(
+    function: 0xc400_0012, cpu: 0, argument1: 0x8000_0007, argument2: 0x1234_5678,
+    argument3: 0,
+    startCpu: { _, _, _ in true }, stopCpu: { _ in true }, acceptSystem: { _, _ in true })
+  #expect(terminal == .terminal(expectedEvent, erroneousResumeValue: psciError(6)))
+
+  let state = machine.stoppedState()
+  var restored = try #require(psciMachine())
+  let restoredState = restored.restoreStoppedState(state)
+  #expect(restoredState)
+  #expect(restored.present == machine.present)
+  #expect(restored.poweredOn == machine.poweredOn)
+  #expect(restored.terminalEvent == expectedEvent)
+  // The bytes are canonical: the restored machine produces the same record,
+  // not merely an equivalent interpretation of it.
+  #expect(restored.stoppedState() == state)
+
+  for mutation in [
+    Array(state.dropLast()),
+    state + [0],
+    { var copy = state; copy[0] = 2; return copy }(),
+    { var copy = state; copy[5] = 9; return copy }(),
+    { var copy = state; copy[18] &= 0xfe; return copy }(),
+  ] {
+    var refused = try #require(psciMachine())
+    let before = refused.stoppedState()
+    let refusedRestore = refused.restoreStoppedState(mutation)
+    #expect(!refusedRestore)
+    #expect(refused.stoppedState() == before)
+  }
+}
+
+@Test func psciStoppedStateRoundTripCostDoesNotGrowWithHistory() throws {
+  let host = try #require(MachineCpuGeometry(sockets: 2, coresPerSocket: 256, threadsPerCore: 1))
+  let topology = try #require(
+    MachineCpuTopology(
+      architecture: .aarch64, hostCount: 512, hostGeometry: host,
+      hostCommonFeatures: 0xff, geometry: host, bootCount: 1, selectedFeatures: 0xff))
+  var machine = try #require(
+    ArmPsciMachine(
+      topology: topology, executable: [GuestAperture(base: 0x4000_0000, length: 4096)]))
+  let publishedLimit = machine.publishCpu(511)
+  #expect(publishedLimit)
+  let state = machine.stoppedState()
+
+  var times: [UInt64] = []
+  var checksum = 0
+  let batch = 100
+  var start = psciNanoseconds()
+  for iteration in 0..<1_000 {
+    var copy = machine
+    if copy.restoreStoppedState(state), copy.stoppedState() == state { checksum += 1 }
+    if (iteration + 1) % batch == 0 {
+      let end = psciNanoseconds()
+      times.append(end - start)
+      start = end
+    }
+  }
+  #expect(checksum == 1_000)
+  print("psci stopped-state round-trip batch times (ns per \(batch)): \(times)")
+  let half = times.count / 2
+  let early = times[..<half].min() ?? .max
+  let late = times[half...].min() ?? .max
+  #expect(late <= max(early * 2, 2_000_000))
+}
+
 private func psciNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)

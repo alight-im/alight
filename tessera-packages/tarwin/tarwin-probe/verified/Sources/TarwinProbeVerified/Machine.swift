@@ -89,6 +89,31 @@ public struct VerifiedProbeMachine<
     }
   }
 
+  /// Authenticate and inspect the kernel-copied bytes as one admission. The
+  /// returned layout/manifest are therefore the exact facts accepted by the
+  /// fixed-workspace hybrid verifier, not a second parse made after a bare
+  /// standing bit. Trust, signer, image-revocation, train and signature
+  /// failures deliberately collapse to `.unsigned` at the system-call edge;
+  /// canonical structure failures remain `.malformed` so attach reports the
+  /// caller's bad object rather than a security denial.
+  public func probeImageAdmission(
+    image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion
+  ) -> ProbeImageAdmission {
+    switch admitVerifiedProbeImage(
+      image: image, signature: signature, verifier: unsafe verifier.pointee,
+      architecture: architecture, hardening: hardening, train: train)
+    {
+    case .admitted(let admitted):
+      return .authentic(layout: admitted.layout, manifest: admitted.manifest)
+    case .busy: return .busy
+    case .malformedWire, .malformedImage, .malformedManifest: return .malformed
+    case .foreignDevice, .signerRevoked, .imageRevoked, .signatureInvalid,
+      .trainUnavailable, .trainMismatch:
+      return .unsigned
+    }
+  }
+
   public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
     let protection = unsafe backing.pointee.verifiedProbeStackProtection()
     guard installProbeHelperVector(

@@ -60,6 +60,23 @@ final class ServerFileMemoryTests: XCTestCase {
     server.nodes[id]!.bytes = bytes
     return (server, id)
   }
+  private func event(mask: UInt16, object: UInt64, node: UInt64, name: [UInt8] = []) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 280)
+    let produced = bytes.withUnsafeMutableBufferPointer { output in
+      name.withUnsafeBufferPointer { name in
+        FsWatchEvent.encode(into: output, mask: mask, node: node, object: object, cookie: 0, name: name)
+      }
+    }
+    guard let produced else { return [] }
+    return Array(bytes[..<produced])
+  }
+  private func pump(_ c: inout Caller, _ root: UInt64) {
+    XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [root, c.address(8192), 128]).error, 0)
+  }
+  private func armWatch(_ c: inout Caller, _ root: UInt64) {
+    XCTAssertEqual(c.call(TarwinCall.nodeWatch, [root, UInt64(TrfsWatchMask.modified)]).status, 0)
+    pump(&c, root)
+  }
 
   func testAMappingShowsTheServersFileAndItsTailIsZero() {
     let host = CallHost(userBytes: 1 << 17)
@@ -192,6 +209,93 @@ final class ServerFileMemoryTests: XCTestCase {
     XCTAssertNotNil(mapper.read(mapping, page: 0), "a cached page stays")
     XCTAssertNil(mapper.map(c.header(of: handle)))
     mapper.unmap(mapping)
+  }
+
+  /// An exact server-originated modification is memory-coherence evidence,
+  /// not only a Watch event: a new mapping gets a new version while the
+  /// mapping that already exists keeps the contents it was made of.
+  func testExactOutsideModificationEndsTheVersionForNewMappings() {
+    let host = CallHost(userBytes: 1 << 17)
+    let oldBytes = pattern(21, 5000)
+    let (server, id) = served(host, "image", oldBytes)
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let root = c.serverRoot()
+    let handle = open(&c, root, "image")
+    armWatch(&c, root)
+    let old = mapper.map(c.header(of: handle))!
+    XCTAssertEqual(mapper.read(old, page: 0), Array(oldBytes[0..<4096]))
+
+    var newBytes = oldBytes
+    newBytes[0] ^= 0xff
+    server.nodes[id]!.bytes = newBytes
+    server.eventPayloads.append(event(mask: FsWatchEventMask.modified, object: id, node: id))
+    pump(&c, root)
+
+    let new = mapper.map(c.header(of: handle))!
+    XCTAssertNotEqual(new.id, old.id)
+    XCTAssertEqual(mapper.read(new, page: 0), Array(newBytes[0..<4096]))
+    XCTAssertEqual(mapper.read(old, page: 0), Array(oldBytes[0..<4096]))
+    mapper.unmap(old)
+    mapper.unmap(new)
+  }
+
+  /// A namespace-only server event does not discard byte coherence: there is
+  /// no evidence that the file or its size changed.
+  func testOutsideNamespaceEventKeepsTheUnchangedFileVersion() {
+    let host = CallHost(userBytes: 1 << 17)
+    let (server, _) = served(host, "image", pattern(22, 5000))
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let root = c.serverRoot()
+    let handle = open(&c, root, "image")
+    armWatch(&c, root)
+    let old = mapper.map(c.header(of: handle))!
+    XCTAssertNotNil(mapper.read(old, page: 0))
+
+    server.eventPayloads.append(
+      event(mask: FsWatchEventMask.created, object: 1, node: 99, name: Array("outside".utf8)))
+    pump(&c, root)
+
+    let again = mapper.map(c.header(of: handle))!
+    XCTAssertEqual(again.id, old.id)
+    mapper.unmap(old)
+    mapper.unmap(again)
+  }
+
+  /// Overflow means the server no longer knows which object changed. The
+  /// mount crosses a constant-time memory-coherence generation rather than
+  /// scanning the memory table or continuing to share potentially stale
+  /// versions with new mappings.
+  func testOutsideOverflowStartsANewMemoryCoherenceGeneration() {
+    let host = CallHost(userBytes: 1 << 17)
+    let oldBytes = pattern(23, 5000)
+    let (server, id) = served(host, "image", oldBytes)
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let root = c.serverRoot()
+    let handle = open(&c, root, "image")
+    armWatch(&c, root)
+    let old = mapper.map(c.header(of: handle))!
+    XCTAssertNotNil(mapper.read(old, page: 0))
+    XCTAssertEqual(host.served?.volume.memoryEpoch, 0)
+
+    var newBytes = oldBytes
+    newBytes[1] ^= 0xff
+    server.nodes[id]!.bytes = newBytes
+    var overflow = [UInt8](repeating: 0, count: 24)
+    XCTAssertEqual(
+      overflow.withUnsafeMutableBufferPointer { FsWatchEvent.encodeOverflow(into: $0) }, 24)
+    server.eventPayloads.append(overflow)
+    pump(&c, root)
+
+    XCTAssertEqual(host.served?.volume.memoryEpoch, 1)
+    let new = mapper.map(c.header(of: handle))!
+    XCTAssertNotEqual(new.id, old.id)
+    XCTAssertEqual(mapper.read(new, page: 0), Array(newBytes[0..<4096]))
+    XCTAssertEqual(mapper.read(old, page: 0), Array(oldBytes[0..<4096]))
+    mapper.unmap(old)
+    mapper.unmap(new)
   }
 
   /// A fault costs one server read of one page whatever the file's size, the

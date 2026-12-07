@@ -91,6 +91,25 @@ public func deepRemoteComparatorNeed(
   return DeepRemoteComparatorNeed(action: .none, uncertain: uncertain)
 }
 
+/// The result of a foreign-CPU lane-owned migration batch. Both comparator
+/// needs are sampled only after exact timer movement and both lane-center
+/// republications have completed. Nil means no timer moved, so neither lane's
+/// comparator evidence changed in this operation.
+public struct DeepTimerLaneMigrationRemote: Equatable, Sendable {
+  public let batch: DeepTimerMigrationBatch
+  public let sourceNeed, destinationNeed: DeepRemoteComparatorNeed?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    batch: DeepTimerMigrationBatch,
+    sourceNeed: DeepRemoteComparatorNeed?, destinationNeed: DeepRemoteComparatorNeed?
+  ) {
+    self.batch = batch
+    self.sourceNeed = sourceNeed
+    self.destinationNeed = destinationNeed
+  }
+}
+
 /// The outcome of one mutation plus the remote-kick evidence serialized with
 /// it. `need` is nil exactly when the mutation itself was refused before lane
 /// state changed; a successful mutation is always accompanied by evidence
@@ -223,6 +242,42 @@ extension DeepTimerLane {
   ) -> DeepTimerRemoteResult<Bool> {
     let changed = unregisterDeadlineSource(key)
     return remoteMutation(changed, accepted: changed, clock: clock, counter: counter)
+  }
+
+  /// Move up to `output.count` lane-owned timers from `source` into this
+  /// lane on a CPU other than either lane owner, republish both lane centers
+  /// and return independent comparator evidence for both owners. The exact
+  /// ownership movement is `migrateTimers`; this composite closes the
+  /// ordering hole around it. Dropping the joint lane serialization before
+  /// sampling either need could make that evidence describe a later mutation,
+  /// while sampling only one side could omit the source's newly later or the
+  /// destination's newly earlier deadline. Neither architectural comparator
+  /// is written here: only a lane's owning CPU programs its hardware after
+  /// receiving the kick evidence.
+  ///
+  /// A false `batch.refused` with nonzero `batch.remaining` is the bounded
+  /// continuation case. When movement occurred before a later refusal, both
+  /// needs still describe the real post-movement state. No movement means no
+  /// lane center changed and both needs are nil, whether the cause is an
+  /// empty source, an incompatible/full destination, identical lanes or an
+  /// unreadable clock.
+  // Invariant: as `migrateTimers`; the caller holds serialization joining
+  // both distinct lanes and the output is writable below `output.count`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndRemoteNeed(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerLaneMigrationRemote {
+    let batch = unsafe migrateTimers(
+      from: &source, clock: clock, counter: counter, into: output)
+    guard batch.moved != 0 else {
+      return DeepTimerLaneMigrationRemote(
+        batch: batch, sourceNeed: nil, destinationNeed: nil)
+    }
+    return DeepTimerLaneMigrationRemote(
+      batch: batch,
+      sourceNeed: deepRemoteComparatorNeed(clock: clock, lane: source, counter: counter),
+      destinationNeed: deepRemoteComparatorNeed(clock: clock, lane: self, counter: counter))
   }
 }
 

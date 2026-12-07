@@ -279,7 +279,15 @@ public struct VirtioInput {
     }
   }
 
-  static func statusTransfer(segments: [Segment], host: any InputHost) -> QueueTransfer {
+  /// Validate and execute one statusq chain. `commandOverride` is the exact
+  /// byte string retained behind a previous definite host-backpressure answer;
+  /// when it is absent `snapshot` receives the first validated gather so the
+  /// queue backend can retain those bytes rather than reinterpret driver-owned
+  /// memory on retry. The callback is synchronous with validation.
+  static func statusTransfer(
+    segments: [Segment], host: any InputHost,
+    commandOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
+  ) -> QueueTransfer {
     var size: UInt64 = 0
     for span in segments {
       guard !span.writable, span.length <= DeviceIoLimit.bytes - size,
@@ -289,7 +297,14 @@ public struct VirtioInput {
     }
     guard size >= 8, size % 8 == 0 else { return .invalid }
     return host.withPinnedPayload(segments) {
-      guard let command = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
+      let command: [UInt8]
+      if let commandOverride {
+        guard UInt64(commandOverride.count) == size else { return .invalid }
+        command = commandOverride
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
+        command = gathered
+      }
       var events: [VirtioInputEvent] = []
       var offset = 0
       while offset + 8 <= command.count {
@@ -299,6 +314,7 @@ public struct VirtioInput {
         offset += 8
       }
       guard events.count == command.count / 8 else { return .invalid }
+      if commandOverride == nil { snapshot?(command) }
       guard host.acceptStatus(events) else { return .waitForHost }
       return .complete(0)
     }
@@ -310,6 +326,8 @@ private final class InputBackend: VirtioPCIBackend {
   var configuration: VirtioInputConfiguration
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The exact status-command bytes retained behind host backpressure.
+  var retainedStatus: [UInt8]?
   var master = false
   var ram: GuestAperture { host.ram }
 
@@ -326,6 +344,7 @@ private final class InputBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
+    retainedStatus = nil
     configuration.reset()
     return true
   }
@@ -344,10 +363,18 @@ private final class InputBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: {
-        queue == 0
-          ? VirtioInput.eventTransfer(segments: $0, host: host)
-          : VirtioInput.statusTransfer(segments: $0, host: host)
+      attempt: { segments in
+        if queue == 0 { return VirtioInput.eventTransfer(segments: segments, host: host) }
+        var gathered: [UInt8]?
+        let transfer = VirtioInput.statusTransfer(
+          segments: segments, host: host, commandOverride: retainedStatus,
+          snapshot: { gathered = $0 })
+        if transfer == .waitForHost {
+          if retainedStatus == nil { retainedStatus = gathered }
+        } else {
+          retainedStatus = nil
+        }
+        return transfer
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump
@@ -370,7 +397,10 @@ private final class InputBackend: VirtioPCIBackend {
   // What a guest can observe of the device: where its queues stand, the
   // configuration selectors, and the input its host holds for it.
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    // A retained status command is pre-completion driver input. Until the
+    // stopped-state format carries retained chains and their exact bytes, a
+    // record without it would silently drop or reinterpret the command.
+    guard retainedStatus == nil, stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
     out.put(UInt64(configuration.selectors.select), 1)

@@ -31,7 +31,8 @@ public func probeCompilerTarget(_ architecture: ProbeArchitecture) -> String {
 /// target's control-flow hardening is emitted, not asserted: landing pads at
 /// every function entry, exactly as the kernel image's own compile (the
 /// kernel the probe runs in is mapped with indirect-branch tracking on), and
-/// on aarch64 a signed and authenticated return address in every function
+/// backward-edge protection in the full control-flow mode on x64 and rv64
+/// plus a signed and authenticated return address in every aarch64 function
 /// that calls — the instructions are architecturally compatible hints where
 /// the hardware or the kernel's key setup is absent, and active protection
 /// where it is present. No switch may become a jump table — its dispatch
@@ -52,18 +53,19 @@ public func probeCodeModelArguments(_ architecture: ProbeArchitecture) -> [Strin
   case .x64:
     return [
       "-Xcc", "-mno-red-zone", "-Xcc", "-mno-sse", "-Xcc", "-mno-mmx",
-      "-Xcc", "-fcf-protection=branch",
+      "-Xcc", "-fcf-protection=full",
       "-Xllvm", "-min-jump-table-entries=2147483647", "-Xllvm", "-trap-unreachable",
     ]
   // The embedded RV64 target has no F, D or V extension to begin with.
-  // Zicfilp landing pads at every function entry; the RISC-V back end's own
-  // jump-table option joins the suppression because a function optimized for
-  // size ignores the minimum-entry count alone.
+  // Zicfilp landing pads at every function entry. Jump-table suppression is
+  // LLVM's target-independent minimum-entry switch plus the zero maximum size
+  // needed because a function optimized for size ignores the minimum-entry
+  // count alone; LLVM has no RISC-V-specific spelling of that first switch.
   case .rv64:
     return [
-      "-Xcc", "-fcf-protection=branch", "-Xcc", "-march=rv64imac_zicfilp1p0",
+      "-Xcc", "-fcf-protection=full", "-Xcc", "-march=rv64imac_zicfilp1p0_zicfiss1p0_zicsr2p0_zimop1p0",
       "-Xcc", "-mabi=lp64", "-Xcc", "-menable-experimental-extensions",
-      "-Xllvm", "-riscv-min-jump-table-entries=2147483647",
+      "-Xllvm", "-min-jump-table-entries=2147483647",
       "-Xllvm", "-max-jump-table-size=0", "-Xllvm", "-trap-unreachable",
     ]
   }
@@ -88,4 +90,53 @@ public func probeCompilerArguments(
     output == .module ? "-emit-ir" : output == .assembly ? "-emit-assembly" : "-c", kit, source,
     "-o", destination,
   ]
+}
+
+/// Arguments for the LLVM compiler when it compiles the exact verified IR
+/// module at `module` into the relocatable object at `destination`. These are
+/// the back-end halves of `probeCodeModelArguments`: target features already
+/// travel in the module's function attributes, while code-generation switches
+/// such as jump-table suppression, unreachable traps, branch protection and
+/// function sections have to be given to the backend invocation itself.
+///
+/// The compile service uses this operation rather than invoking `swiftc` on
+/// the source a second time. `-O0` alone is not exactness evidence: clang's
+/// zero-optimization pipeline still runs mandatory IR passes such as the
+/// always-inliner, which can erase calls and duplicate control flow present
+/// in the verified module. `-Xclang -disable-llvm-passes` is therefore part
+/// of the production boundary. It makes clang's input-language pipeline empty
+/// while leaving instruction selection, register allocation and every target
+/// code-generation pass in place. Jump-table suppression uses the
+/// target-independent
+/// LLVM option spellings on all three architectures; in particular there is
+/// no implemented `riscv-min-jump-table-entries` backend option, so giving
+/// clang that spelling would make every RISC-V exact-module lowering fail
+/// before code generation.
+public func probeLLVMBackendArguments(
+  architecture: ProbeArchitecture, module: String, to destination: String
+) -> [String] {
+  let model: [String]
+  switch architecture {
+  case .aarch64:
+    model = [
+      "-mgeneral-regs-only", "-mbranch-protection=bti+pac-ret",
+      "-mllvm", "-min-jump-table-entries=2147483647", "-mllvm", "-trap-unreachable",
+    ]
+  case .x64:
+    model = [
+      "-mno-red-zone", "-mno-sse", "-mno-mmx", "-fcf-protection=full",
+      "-mllvm", "-min-jump-table-entries=2147483647", "-mllvm", "-trap-unreachable",
+    ]
+  case .rv64:
+    model = [
+      "-fcf-protection=full", "-march=rv64imac_zicfilp1p0_zicfiss1p0_zicsr2p0_zimop1p0", "-mabi=lp64",
+      "-menable-experimental-extensions",
+      "-mllvm", "-min-jump-table-entries=2147483647",
+      "-mllvm", "-max-jump-table-size=0", "-mllvm", "-trap-unreachable",
+    ]
+  }
+  return [
+    "-x", "ir", "-c", module, "-target", probeCompilerTarget(architecture),
+    "-ffunction-sections", "-O0", "-Xclang", "-disable-llvm-passes",
+  ] + model + ["-o", destination]
 }

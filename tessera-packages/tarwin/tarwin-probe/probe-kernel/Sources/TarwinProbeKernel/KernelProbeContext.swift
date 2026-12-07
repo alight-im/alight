@@ -67,23 +67,30 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
     var made: UnsafePointer<ObjectHeader>? = nil
     work: do {
       guard unsafe inner.readBytes(from: address, into: copied) else { break work }
-      // The signature is decided over the kernel's copy before a byte of
-      // it is believed.
-      switch unsafe machine.probeImageStanding(image: bytes, signature: signature) {
-      case .authentic: break
-      case .refused:
+      // Authentication and canonical inspection are one machine admission
+      // operation over the kernel's copy. In particular the layout below is
+      // the same parse the verifier inspected after signature validation;
+      // attach never combines a positive standing bit with a second,
+      // unauthenticated parse of attacker-controlled bytes.
+      let layout: ProbeImageLayout
+      let manifest: ProbeManifest
+      switch unsafe machine.probeImageAdmission(
+        image: bytes, signature: signature, architecture: policy.architecture,
+        hardening: policy.hardening, train: policy.train)
+      {
+      case .authentic(let admittedLayout, let admittedManifest):
+        layout = admittedLayout
+        manifest = admittedManifest
+      case .unsigned:
         refusal = .accessDenied
+        break work
+      case .malformed:
         break work
       case .busy:
         refusal = .busy
         break work
       }
       guard
-        let layout = parseProbeELFImage(
-          length: UInt64(length), architecture: policy.architecture, read: read),
-        let manifest = parseProbeManifest(
-          layout.manifestLength, { read(layout.manifestOffset + $0) },
-          architecture: policy.architecture, hardening: policy.hardening, train: policy.train),
         manifest.mapCount == UInt64(mapCount),
         let header = unsafe space.pointee.makeHeader(slot, ownerJob: calls.process.pointee.job)
       else { break work }
@@ -235,30 +242,24 @@ extension KernelProbeContext: ProbeAttachContext {
   }
 }
 
-/// Resolve a handle of the caller to an object of `kind` carrying `need`
-/// and run `body` on its pinned header. The type is checked before the
-/// rights (Tarwin §9.3.2).
+/// Resolve one publication of a caller handle to an object of `kind`
+/// carrying `need` and run `body` on that same pinned object. Type and
+/// rights are one atomic handle-table resolution: two independent lookups
+/// could otherwise observe different publications when another thread
+/// closes and reuses the table cell, and even a same-kind replacement is not
+/// the object whose type was first proved. `withTypedObject` preserves the
+/// required §9.3.2 type-before-rights refusal ordering inside that one
+/// resolution.
 // Invariant: The header handed to `body` is the pinned one.
 private func resolve<M: ProbeCallMachine, R>(
   _ calls: inout KernelCallContext<M>, _ name: UInt64, kind: UInt32, need: UInt64,
   _ body: (UnsafePointer<ObjectHeader>) -> R
 ) -> Resolved<R> {
-  switch unsafe calls.withObject(named: name, need: 0, { unsafe $0.pointee.kind == kind }) {
-  case .invalidHandle: return .refused(.invalidHandle)
-  case .wrongType, .accessDenied, .value(false): return .refused(.wrongType)
-  case .value(true): break
-  }
-  let found: ObjectLookup<R?> = unsafe calls.withObject(named: name, need: need) {
-    unsafe $0.pointee.kind == kind ? body($0) : nil
-  }
-  switch found {
+  switch unsafe calls.withTypedObject(named: name, kind: kind, need: need, body) {
   case .invalidHandle: return .refused(.invalidHandle)
   case .wrongType: return .refused(.wrongType)
   case .accessDenied: return .refused(.accessDenied)
-  case .value(let value):
-    // The name was closed and reused for another type between the looks.
-    guard let value else { return .refused(.wrongType) }
-    return .value(value)
+  case .value(let value): return .value(value)
   }
 }
 

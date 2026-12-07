@@ -100,6 +100,11 @@ struct IRModule {
   var functions: [IRFunction] = []
   var functionIndex: [String: Int] = [:]
   var attributeGroups: [Int: IRAttributeGroup] = [:]
+  /// Control-flow module flags exactly as the printed module's canonical
+  /// `!llvm.module.flags` definitions state them.
+  var controlFlowBranch = false
+  var controlFlowReturn = false
+  var controlFlowBranchLabelScheme: String?
 
   func resolved(_ type: IRType) -> IRType {
     var current = type

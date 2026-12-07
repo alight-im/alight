@@ -147,7 +147,7 @@ private final class ConsoleBackend: VirtioPCIBackend {
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    guard retainedOutput.isEmpty, stoppedMasterMatches(master, function: function) else { return nil }
     return encodeQueues(pumps, master: master)
   }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {

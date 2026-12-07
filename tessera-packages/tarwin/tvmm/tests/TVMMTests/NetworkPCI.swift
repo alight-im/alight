@@ -87,11 +87,11 @@ final class NetPort: QueueTestRAM, NetHost {
 
 func netProfile(
   pairs: Int = 1, checksum: Bool = true, tso4: Bool = true, tso6: Bool = true,
-  rss: Bool = false
+  rss: Bool = false, hashReport: Bool = false
 ) -> VirtioNetProfile {
   VirtioNetProfile(
     mac: [2, 0, 0x54, 0x45, 0x53, 1], mtu: 1500, pairs: pairs, checksum: checksum,
-    tso4: tso4, tso6: tso6, rss: rss)
+    tso4: tso4, tso6: tso6, rss: rss, hashReport: hashReport)
 }
 
 private func writeNetBytes(_ host: NetPort, _ at: Int, _ bytes: [UInt8]) {
@@ -186,6 +186,44 @@ private func netHeader(
   #expect(host.packets[1].gsoType == 0x81)
 }
 
+@Test func virtioNetTransmitPassesUdpSegmentationExactlyAndRejectsTcpEcnOnIt() throws {
+  let host = NetPort()
+  var command = netHeader(
+    gso: 5, headerLength: 42, segmentSize: 1200, checksumStart: 34, checksumOffset: 6)
+  command.append(contentsOf: Array(repeating: 0xa5, count: 100))
+  writeNetBytes(host, 1024, command)
+  let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
+  let checksum: UInt64 = 1
+  let uso: UInt64 = 1 << 56
+
+  // UDP segmentation is authorized by HOST_USO plus CSUM alone. The
+  // device does not invent a family split for transmit because virtio
+  // specifies one host bit covering both IPv4 and IPv6.
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: checksum)
+      == .invalid)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(), acceptedFeatures: checksum | uso)
+      == .complete(0))
+  try #require(host.packets.count == 1)
+  let packet = host.packets[0]
+  #expect(packet.gsoType == 5)
+  #expect(packet.headerLength == 42 && packet.segmentSize == 1200)
+  #expect(packet.checksumStart == 34 && packet.checksumOffset == 6)
+  #expect(packet.frame.allSatisfy { $0 == 0xa5 })
+
+  // The high GSO bit is TCP ECN, not a UDP variant. UDP_L4 carrying it is
+  // invalid even when HOST_ECN was negotiated.
+  command[1] = 0x85
+  writeNetBytes(host, 1024, command)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(),
+      acceptedFeatures: checksum | uso | (1 << 13)) == .invalid)
+}
+
 @Test func virtioNetNegotiationRejectsFeatureSetsMissingTheirDependencies() throws {
   let host = NetPort()
   let profile = VirtioNetProfile(
@@ -193,6 +231,12 @@ private func netHeader(
     tso4: true, tso6: true, receiveChecksum: true, receiveTso4: true,
     receiveTso6: true, receiveEcn: true, hostEcn: true)
   let device = try #require(VirtioNet(queueSize: 4, vectors: 8, profile: profile, host: host))
+  // USO follows virtio's split dependency shape: transmit HOST_USO depends
+  // on host checksum offload; receive GUEST_USO4/6 depends on GUEST_CSUM.
+  #expect(!device.validateFeatures(1 << 56))
+  #expect(device.validateFeatures(1 | (1 << 56)))
+  #expect(!device.validateFeatures(1 << 54) && !device.validateFeatures(1 << 55))
+  #expect(device.validateFeatures(2 | (1 << 54)) && device.validateFeatures(2 | (1 << 55)))
   let base: UInt64 = 0xc000_0000
   let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
   try #require(bridge.install(device.function, slot: 0))

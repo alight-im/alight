@@ -6,8 +6,9 @@
  * PL011 and semihosting are the harness's reporting path.
  */
 .arch armv8.5-a
-/* MTE encodings are conditional at execution time. */
+/* MTE and SME encodings are conditional at execution time. */
 .arch_extension memtag
+.arch_extension sme2
 
 .section .text.boot,"ax"
 .globl _start
@@ -106,7 +107,171 @@ _start:
     str x10, [x9, #408]
     mrs x10, cpacr_el1
     str x10, [x9, #416]
-    /* Hardware-debug state at the same first instruction.  Count fields are
+    /* Scalable-vector control at the same first instruction.  Unimplemented
+     * optional registers stay zero padding.  SVCR is read before this image
+     * can publish a mode of its own; ZCR/SMCR are host vector-length and
+     * streaming-control residue, while the normalized SME2 evidence says
+     * whether EZT0 is part of Tarwin's exact profile on this machine. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #32, #4          /* SVE */
+    cbz x10, 20f
+    mrs x11, s3_4_c1_c2_0           /* ZCR_EL2 */
+    str x11, [x9, #1056]
+20: mrs x10, id_aa64pfr1_el1
+    ubfx x10, x10, #24, #4          /* SME */
+    cmp x10, #2
+    cset x11, hs                    /* FEAT_SME2 and later */
+    str x11, [x9, #1072]
+    cbz x10, 21f
+    mrs x11, svcr
+    str x11, [x9, #1048]
+    mrs x11, s3_4_c1_c2_6           /* SMCR_EL2 */
+    str x11, [x9, #1064]
+21: /* Hypervisor translation and auxiliary trap control at the same first
+     * instruction.  HCR_EL2 is sampled above; these are the dormant machine
+     * composition the master VM enable does not erase. */
+    mrs x10, vtcr_el2
+    str x10, [x9, #1080]
+    mrs x10, vttbr_el2
+    str x10, [x9, #1088]
+    mrs x10, hstr_el2
+    str x10, [x9, #1096]
+    mrs x10, hacr_el2
+    str x10, [x9, #1104]
+    mrs x10, cntvoff_el2
+    str x10, [x9, #1160]
+    /* Host stage-one translation composition at the same first instruction.
+     * The old kernel necessarily ran with nonzero MAIR/TCR/TTBR0 state, so a
+     * zero entry sample is positive evidence that the trampoline removed the
+     * dormant tuple rather than observing reset state.  TTBR1_EL2 is read by
+     * its architectural VHE encoding for the same toolchain reason as the
+     * trampoline's write. */
+    mrs x10, ttbr0_el2
+    str x10, [x9, #1168]
+    mrs x10, s3_4_c2_c0_1           /* TTBR1_EL2 */
+    str x10, [x9, #1176]
+    mrs x10, tcr_el2
+    str x10, [x9, #1184]
+    mrs x10, mair_el2
+    str x10, [x9, #1192]
+    /* Optional extended translation composition at the same first
+     * instruction.  Each register is read only when its own MMFR3 feature is
+     * enumerated; absent mechanisms leave the zero padding already in the
+     * evidence page. */
+    mrs x10, id_aa64mmfr3_el1
+    and x11, x10, #0xf              /* TCR2 */
+    cmp x11, #1
+    b.ne 23f
+    mrs x11, s3_4_c2_c0_3           /* TCR2_EL2 */
+    str x11, [x9, #1200]
+23: ubfx x11, x10, #8, #4           /* S1PIE */
+    cmp x11, #1
+    b.ne 24f
+    mrs x11, s3_4_c10_c2_3          /* PIR_EL2 */
+    str x11, [x9, #1208]
+    mrs x11, s3_4_c10_c2_2          /* PIRE0_EL2 */
+    str x11, [x9, #1216]
+24: ubfx x11, x10, #16, #4          /* S1POE */
+    cmp x11, #1
+    b.ne 25f
+    mrs x11, s3_4_c10_c2_4          /* POR_EL2 */
+    str x11, [x9, #1224]
+    mrs x11, s3_3_c10_c2_4          /* POR_EL0 */
+    str x11, [x9, #1232]
+25: /* Statistical-profiling composition at the same first instruction.  The
+     * samples are conditional on PMSVer because the register encodings do not
+     * exist at all without FEAT_SPE. */
+    mrs x10, id_aa64dfr0_el1
+    ubfx x11, x10, #32, #4
+    cbz x11, 26f
+    mrs x11, s3_4_c9_c9_0           /* PMSCR_EL2 */
+    str x11, [x9, #1240]
+    mrs x11, s3_0_c9_c9_2           /* PMSICR_EL1 */
+    str x11, [x9, #1248]
+    mrs x11, s3_0_c9_c9_3           /* PMSIRR_EL1 */
+    str x11, [x9, #1256]
+    mrs x11, s3_0_c9_c9_4           /* PMSFCR_EL1 */
+    str x11, [x9, #1264]
+    mrs x11, s3_0_c9_c9_5           /* PMSEVFR_EL1 */
+    str x11, [x9, #1272]
+    mrs x11, s3_0_c9_c9_6           /* PMSLATFR_EL1 */
+    str x11, [x9, #1280]
+    mrs x10, s3_0_c9_c9_7           /* PMSIDR_EL1 */
+    tbz x10, #26, 27f               /* EFT */
+    mrs x11, s3_0_c9_c9_1           /* PMSNEVFR_EL1 */
+    str x11, [x9, #1288]
+27: tbz x10, #7, 28f                /* FDS */
+    mrs x11, s3_0_c9_c10_4          /* PMSDSFR_EL1 */
+    str x11, [x9, #1296]
+28: mrs x11, s3_0_c9_c10_0          /* PMBLIMITR_EL1 */
+    str x11, [x9, #1304]
+    mrs x11, s3_0_c9_c10_1          /* PMBPTR_EL1 */
+    str x11, [x9, #1312]
+    mrs x11, s3_0_c9_c10_3          /* PMBSR_EL1 */
+    str x11, [x9, #1320]
+26: /* Branch-record control at the same first instruction.  BRBE absence
+     * leaves zero padding; the normalized evidence word is one whenever any
+     * architectural BRBE train is enumerated. */
+    mrs x10, id_aa64dfr0_el1
+    ubfx x11, x10, #52, #4          /* BRBE */
+    cbz x11, 29f
+    mov x11, #1
+    str x11, [x9, #1360]
+    mrs x11, s2_4_c9_c0_0           /* BRBCR_EL2 */
+    str x11, [x9, #1328]
+    mrs x11, s2_5_c9_c0_0           /* BRBCR_EL12 */
+    str x11, [x9, #1336]
+    mrs x11, s2_1_c9_c0_1           /* BRBFCR_EL1 */
+    str x11, [x9, #1344]
+    mrs x11, s2_1_c9_c0_2           /* BRBTS_EL1 */
+    str x11, [x9, #1352]
+29: /* Trace-buffer ownership at the same first instruction.  TRBMPAM is
+     * feature-dependent even inside TRBE and remains zero padding where
+     * TRBIDR.MPAM is zero. */
+    mrs x10, id_aa64dfr0_el1
+    ubfx x11, x10, #44, #4          /* TraceBuffer */
+    cbz x11, 91f
+    mov x11, #1
+    str x11, [x9, #1424]
+    mrs x11, s3_0_c9_c11_0          /* TRBLIMITR_EL1 */
+    str x11, [x9, #1368]
+    mrs x11, s3_0_c9_c11_1          /* TRBPTR_EL1 */
+    str x11, [x9, #1376]
+    mrs x11, s3_0_c9_c11_2          /* TRBBASER_EL1 */
+    str x11, [x9, #1384]
+    mrs x11, s3_0_c9_c11_3          /* TRBSR_EL1 */
+    str x11, [x9, #1392]
+    mrs x11, s3_0_c9_c11_4          /* TRBMAR_EL1 */
+    str x11, [x9, #1400]
+    mrs x11, s3_0_c9_c11_6          /* TRBTRG_EL1 */
+    str x11, [x9, #1408]
+    mrs x11, s3_0_c9_c11_7          /* TRBIDR_EL1 */
+    ubfx x11, x11, #12, #4          /* MPAM */
+    cbz x11, 91f
+    mrs x11, s3_0_c9_c11_5          /* TRBMPAM_EL1 */
+    str x11, [x9, #1416]
+91: /* Active PMUv3 state at the same first instruction.  The normalized
+     * evidence word is one exactly for the architected versions whose base
+     * register contract the probe writes; absent or implementation-defined
+     * mechanisms leave zero padding. */
+    mrs x10, id_aa64dfr0_el1
+    ubfx x10, x10, #8, #4           /* PMUVer */
+    mov x11, #0x3f2                 /* versions 1 and 4 through 9 */
+    lsr x11, x11, x10
+    and x11, x11, #1
+    str x11, [x9, #1152]
+    cbz x11, 22f
+    mrs x10, pmcr_el0
+    str x10, [x9, #1112]
+    mrs x10, pmcntenset_el0
+    str x10, [x9, #1120]
+    mrs x10, pmintenset_el1
+    str x10, [x9, #1128]
+    mrs x10, pmovsclr_el0
+    str x10, [x9, #1136]
+    mrs x10, pmuserenr_el0
+    str x10, [x9, #1144]
+22: /* Hardware-debug state at the same first instruction.  Count fields are
      * meaningful only when the Armv8 debug architecture exists; otherwise
      * they stay zero and the handoff is rejected rather than treated as a
      * two-slot machine.  Unimplemented slots remain zero padding. */
@@ -820,6 +985,72 @@ function probe_enter_trampoline
     msr sctlr_el2, x15
     isb
 1:  msr ssbs, #0
+    /* Positive hypervisor-control residue: a nonzero stage-two input/control
+     * word, root/VMID and baseline trap controls.  HCR_EL2.VM is clear in
+     * the few instructions before the trampoline, so these words cannot run
+     * a guest here; their nonzero entry samples prove dormant machine
+     * composition was removed rather than never present. */
+    mov x14, #0x5151
+    msr vtcr_el2, x14
+    movk x14, #1, lsl #48
+    msr vttbr_el2, x14
+    mov x14, #0xfff
+    msr hstr_el2, x14
+    mov x14, #0x51
+    msr hacr_el2, x14
+    mov x14, #0x1234
+    msr cntvoff_el2, x14
+    /* Positive active-PMU residue where the architected mechanism exists:
+     * master counting enabled, user access open, every counter and overflow
+     * interrupt enabled and sticky overflow state pending.  Event values and
+     * filters are deliberately absent because they are inert once these
+     * enables are closed. */
+    mrs x15, id_aa64dfr0_el1
+    ubfx x15, x15, #8, #4           /* PMUVer */
+    mov x14, #0x3f2                 /* versions 1 and 4 through 9 */
+    lsr x14, x14, x15
+    tbz x14, #0, 2f
+    mov x14, #1
+    msr pmcr_el0, x14
+    mov x14, #0xf
+    msr pmuserenr_el0, x14
+    mov x14, #-1
+    msr pmcntenset_el0, x14
+    msr pmintenset_el1, x14
+    msr pmovsset_el0, x14
+    isb
+2:  /* Positive scalable-vector residue.  Open the access controls only on
+     * this quiesced lane long enough to install it: streaming mode and ZA are
+     * both active, both vector lengths are nonzero, FA64 is open, and an SME2
+     * machine is also missing the EZT0 control Tarwin's documented profile
+     * requires.  The few remaining instructions are scalar control transfers;
+     * no streaming vector memory access is made.  The copied trampoline must
+     * leave streaming mode, restore the minimum lengths and republish the
+     * exact FA64/EZT0 polarity before entry. */
+    mrs x15, cptr_el2
+    orr x15, x15, #(3 << 16)        /* ZEN */
+    orr x15, x15, #(3 << 24)        /* SMEN */
+    msr cptr_el2, x15
+    isb
+    mrs x15, id_aa64pfr0_el1
+    ubfx x15, x15, #32, #4          /* SVE */
+    cbz x15, 2f
+    mrs x14, s3_4_c1_c2_0           /* ZCR_EL2 */
+    orr x14, x14, #3                /* nonzero LEN residue */
+    msr s3_4_c1_c2_0, x14           /* ZCR_EL2 */
+2:  mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #24, #4          /* SME */
+    cbz x15, 4f
+    mov x14, #3                     /* SM and ZA active */
+    msr svcr, x14
+    mrs x14, s3_4_c1_c2_6           /* SMCR_EL2 */
+    orr x14, x14, #3                /* nonzero LEN residue */
+    orr x14, x14, #(1 << 31)        /* FA64 residue */
+    cmp x15, #2
+    b.lo 3f
+    bic x14, x14, #(1 << 30)        /* EZT0 wrongly missing on SME2 */
+3:  msr s3_4_c1_c2_6, x14           /* SMCR_EL2 */
+4:  isb
     /* Poison the host and vector trap regime with valid non-baseline state.
      * The hypervisor-control optional bits below route or virtualize only
      * lower-exception-level activity, none of which runs in the few
@@ -838,7 +1069,98 @@ function probe_enter_trampoline
     msr cptr_el2, x15
     msr cpacr_el1, x15
     isb
-    /* Positive exception-vector residue.  The table page is aligned enough
+    /* Positive optional translation-policy residue.  These tables are inert
+     * because the probe never enables permission indirection or overlays in
+     * TCR2, so poisoning them cannot redirect the few instructions before
+     * the jump.  TCR2 itself is deliberately left zero here: any nonzero
+     * enable bit would rewrite live translation behavior, and breaking that
+     * translation before calling the trampoline would erase the probe's
+     * positive proof that the trampoline is what turns the MMU off.  Thus
+     * TCR2 is proven neutral at entry but the optional-register positive
+     * signal comes from the inert permission tables it gates. */
+    mrs x14, id_aa64mmfr3_el1
+    ubfx x15, x14, #8, #4           /* S1PIE */
+    cmp x15, #1
+    b.ne 33f
+    mov x15, #0x7777
+    msr s3_4_c10_c2_3, x15          /* PIR_EL2 */
+    msr s3_4_c10_c2_2, x15          /* PIRE0_EL2 */
+33: ubfx x15, x14, #16, #4          /* S1POE */
+    cmp x15, #1
+    b.ne 34f
+    mov x15, #0x7777
+    msr s3_4_c10_c2_4, x15          /* POR_EL2 */
+    msr s3_3_c10_c2_4, x15          /* POR_EL0 */
+34: isb
+    /* Positive statistical-profiling residue.  The interval and count are
+     * armed before the host enable bits, so no sample can be due in the few
+     * instructions before the trampoline; the buffer enable bit is left
+     * clear, so the profiling engine cannot write memory.  This still gives
+     * the trampoline nonzero host-enable, interval/filter and buffer
+     * composition to erase while keeping the proof architectural rather
+     * than depending on a model-specific sampling interval. */
+    mrs x14, id_aa64dfr0_el1
+    ubfx x15, x14, #32, #4          /* PMSVer */
+    cbz x15, 35f
+    mov x15, #0xff00
+    movk x15, #0xffff, lsl #16
+    msr s3_0_c9_c9_3, x15           /* PMSIRR_EL1 */
+    msr s3_0_c9_c9_2, x15           /* PMSICR_EL1 */
+    mov x15, #7                     /* base load/store/branch filter bits */
+    msr s3_0_c9_c9_4, x15           /* PMSFCR_EL1 */
+    msr s3_0_c9_c9_5, x15           /* PMSEVFR_EL1 */
+    msr s3_0_c9_c9_6, x15           /* PMSLATFR_EL1 */
+    mrs x14, s3_0_c9_c9_7           /* PMSIDR_EL1 */
+    tbz x14, #26, 36f               /* EFT */
+    msr s3_0_c9_c9_1, x15           /* PMSNEVFR_EL1 */
+36: tbz x14, #7, 37f                /* FDS */
+    msr s3_0_c9_c10_4, x15          /* PMSDSFR_EL1 */
+37: mov x15, #0x1000                /* nonzero limit composition, E clear */
+    msr s3_0_c9_c10_0, x15          /* PMBLIMITR_EL1 */
+    mov x15, #0x2000
+    msr s3_0_c9_c10_1, x15          /* PMBPTR_EL1 */
+    mov x15, #3                     /* E0HSPE and E2SPE */
+    msr s3_4_c9_c9_0, x15           /* PMSCR_EL2 */
+    isb
+35: /* Positive branch-record residue.  Host recording is architecturally
+     * enabled for the few branches into the trampoline, so BRB IALL has real
+     * records to invalidate on a machine with FEAT_BRBE; BRBFCR is nonzero
+     * but deliberately unpaused.  TS uses the valid virtual-time encoding
+     * while the control is live. */
+    mrs x14, id_aa64dfr0_el1
+    ubfx x15, x14, #52, #4          /* BRBE */
+    cbz x15, 38f
+    mov x15, #0x3b                  /* E0/ExBRE, CC, MPRED, virtual TS */
+    msr s2_4_c9_c0_0, x15           /* BRBCR_EL2 */
+    msr s2_5_c9_c0_0, x15           /* BRBCR_EL12 */
+    mov x15, #0x7f0000             /* EnI plus all branch filters, PAUSED clear */
+    msr s2_1_c9_c0_1, x15           /* BRBFCR_EL1 */
+    mov x15, #0x5151
+    msr s2_1_c9_c0_2, x15           /* BRBTS_EL1 */
+    isb
+38: /* Positive trace-buffer residue.  E remains clear, so this cannot make the
+     * trace engine write memory, but the pointer ring, attributes and trigger
+     * are architecturally nonzero when the entered kernel samples them. TRBSR
+     * sticky events are write-zero-clear hardware state and are not
+     * synthetically armed here. */
+    mrs x14, id_aa64dfr0_el1
+    ubfx x15, x14, #44, #4          /* TraceBuffer */
+    cbz x15, 92f
+    mov x15, #0x501e                /* aligned LIMIT, fill/ignore modes, E=0 */
+    msr s3_0_c9_c11_0, x15          /* TRBLIMITR_EL1 */
+    mov x15, #0x6000
+    msr s3_0_c9_c11_1, x15          /* TRBPTR_EL1 */
+    msr s3_0_c9_c11_2, x15          /* TRBBASER_EL1 */
+    mov x15, #0x6ff                 /* non-secure, outer-shareable memory */
+    msr s3_0_c9_c11_4, x15          /* TRBMAR_EL1 */
+    mov x15, #1
+    msr s3_0_c9_c11_6, x15          /* TRBTRG_EL1 */
+    mrs x15, s3_0_c9_c11_7          /* TRBIDR_EL1 */
+    ubfx x15, x15, #12, #4          /* MPAM */
+    cbz x15, 92f
+    mov x15, #0x111
+    msr s3_0_c9_c11_5, x15          /* TRBMPAM_EL1 */
+92: /* Positive exception-vector residue.  The table page is aligned enough
      * for VBAR_EL2 and is never used as a vector because no exception is
      * expected in the jump; the entered kernel's zero sample proves the
      * trampoline removed control over that failure edge rather than finding

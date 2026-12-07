@@ -173,4 +173,45 @@ final class CounterInterruptTests: XCTestCase {
     XCTAssertEqual(report.full, 1)
     XCTAssertEqual(report.lost, 1)
   }
+
+  func testStoredOverflowWakesTheWaitingSampleReaderOnceWithTokenAndOwner() {
+    let host = Host()
+    var client = Client(host)
+    let thread = client.thread()
+    let selection = CounterSelection(event: .instructions, period: 4096)!
+    host.run(thread: thread.koid, process: client.koid, on: 0)
+    let created = client.create(scope: 1 | sampling, target: thread.name)
+    XCTAssertEqual(created.status, 0)
+    XCTAssertEqual(client.start(created.first, selection), 0)
+    guard let view = PerformanceSampleRingView(mapping: host.sampleRingRegions[0]) else {
+      return XCTFail("the sampling session created a canonical ring")
+    }
+    view.announceWaiting()
+
+    let scratch = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Int(PerformanceSampleLayout.recordBytes), alignment: 64)
+    defer { scratch.deallocate() }
+    var wakes: [(token: UInt64, owner: UInt64)] = []
+    host.units[0].overflowPending = 1
+    let report = performanceCounterOverflow(
+      machine: host.machine(), space: UnsafePointer(host.counters), cpu: 0,
+      monotonicNanos: 99, target: thread.koid,
+      interruptedPC: 0x5000, framePointer: true, shadowStack: false, firstFrame: 0,
+      targetInScope: threadMembership,
+      frameStep: { _ in nil }, shadowPC: { _ in nil },
+      wakeReader: { token, owner in wakes.append((token, owner)) },
+      scratch: scratch)
+    XCTAssertEqual(report.stored, 1)
+    XCTAssertEqual(report.readerWakes, 1)
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertEqual(wakes.first?.owner, client.koid)
+    XCTAssertNotEqual(wakes.first?.token ?? 0, 0)
+    XCTAssertFalse(view.waiting)
+
+    host.units[0].overflowPending = 1
+    let second = overflow(host, target: thread.koid, monotonic: 100)
+    XCTAssertEqual(second.stored, 1)
+    XCTAssertEqual(second.readerWakes, 0)
+    XCTAssertEqual(wakes.count, 1)
+  }
 }

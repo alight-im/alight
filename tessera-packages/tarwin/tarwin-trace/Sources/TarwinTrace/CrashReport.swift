@@ -7,7 +7,16 @@ public enum CrashReportLayout {
   public static let header: UInt64 = 12
   public static let maxBytes: UInt64 = 262_144
   public static let committed: UInt8 = 0xc3
-  public static let version: UInt8 = 2
+  public static let version: UInt8 = 3
+}
+
+/// Architecture-neutral cause class of a user crash report. Ordinary
+/// synchronous exceptions use `.exception`; an uncorrectable memory error
+/// that ends user mappings uses `.memoryError` and carries the retired
+/// physical page in the report's memory-error section.
+public enum CrashReportCause: UInt8, Equatable, Sendable {
+  case exception = 0
+  case memoryError = 1
 }
 
 /// The validated shape of one committed crash report.
@@ -33,8 +42,15 @@ public struct CrashReportValidation: Equatable, Sendable {
   public let thread: UInt64
   /// The complete 32-bit LibTessera crash reason/runtime code.
   public let runtimeCode: UInt32
+  /// Architecture-neutral cause class of the crash.
+  public let cause: CrashReportCause
   /// Faulting address reported by the exception path.
   public let faultAddress: UInt64
+  /// Physical base of the page retired for a `.memoryError` crash, or zero
+  /// for every other cause. The canonical format rejects the contradictory
+  /// combinations rather than letting a zero page masquerade as memory-error
+  /// evidence or a nonzero page attach to an ordinary exception.
+  public let retiredMemoryPage: UInt64
   /// Signing-source byte of the crashed image, as defined by LibTessera.
   public let signingSource: UInt8
   /// Whether the process was running in developer mode.
@@ -197,7 +213,15 @@ public protocol CrashSnapshot {
   var process: UInt64 { get }
   var thread: UInt64 { get }
   var runtimeCode: UInt32 { get }
+  /// Cause class of the crash. Ordinary exception paths use `.exception`;
+  /// the §18.5 uncorrectable user-memory-error path uses `.memoryError`.
+  var crashCause: CrashReportCause { get }
   var faultAddress: UInt64 { get }
+  /// Physical base of the retired page when `crashCause` is `.memoryError`.
+  /// It must be zero for `.exception` and nonzero for `.memoryError`; the
+  /// capture input is invalid otherwise because either shape would lose the
+  /// cause/page relationship §18.5 requires.
+  var retiredMemoryPage: UInt64 { get }
   var signingSource: UInt8 { get }
   var developerMode: UInt8 { get }
   var applicationIdentifierBytes: UInt16 { get }
@@ -211,27 +235,25 @@ public protocol CrashSnapshot {
 }
 
 // Header payload: the 32-bit LibTessera fault reason/runtime code, signing
-// source, developer mode, truncation flag, process, thread, fault address and
-// the two identity lengths. Every integer is little endian. TLVs: 1 header,
-// 2 application identifier, 3 team, 4 register bytes, 5 frame count plus stored
-// PCs. The fixed header is 40 bytes.
+// source, developer mode, truncation flag, crash-cause class, process, thread,
+// fault address and the two identity lengths. Every integer is little endian.
+// TLVs: 1 header, 2 application identifier, 3 team, 4 register bytes, 5 frame
+// count plus stored PCs and, only for a memory-error crash, 6 retired physical
+// page. The fixed header remains 40 bytes so existing section offsets are not
+// cause-dependent.
 public func captureCrashReport(
   _ snapshot: some CrashSnapshot, capacity: UInt64,
   put: (UInt64, UInt8) -> Void, persist: () -> Void
 ) -> Bool {
   let limit = min(capacity, CrashReportLayout.maxBytes)
-  let application = UInt64(snapshot.applicationIdentifierBytes)
-  let team = UInt64(snapshot.developerTeamBytes)
-  let registers = UInt64(snapshot.registerBytes)
-  let frames = UInt64(snapshot.frameCount)
-  if snapshot.process == 0 || snapshot.thread == 0 || snapshot.developerMode > 1
-    || application == 0 || application > 128
-    || team > 128 || registers == 0 || registers > 4096 || frames > 256
-  {
-    return false
-  }
+  guard let facts = crashSnapshotFacts(snapshot) else { return false }
+  let application = facts.application
+  let team = facts.team
+  let registers = facts.registers
+  let frames = facts.frames
+  let memoryErrorBytes: UInt64 = snapshot.crashCause == .memoryError ? 5 + 8 : 0
   let fixed = CrashReportLayout.header + 5 + 40 + 5 + application + 5 + team + 5 + registers
-    + 5 + 4
+    + 5 + 4 + memoryErrorBytes
   if fixed > limit { return false }
   let storedFrames = min(frames, (limit - fixed) / 8)
   let truncated = storedFrames != frames
@@ -246,7 +268,7 @@ public func captureCrashReport(
       if i == 4 { return snapshot.signingSource }
       if i == 5 { return snapshot.developerMode }
       if i == 6 { return truncated ? 1 : 0 }
-      if i < 8 { return 0 }
+      if i == 7 { return snapshot.crashCause.rawValue }
       if i < 16 { return littleEndian(snapshot.process, i - 8, 8) }
       if i < 24 { return littleEndian(snapshot.thread, i - 16, 8) }
       if i < 32 { return littleEndian(snapshot.faultAddress, i - 24, 8) }
@@ -272,6 +294,12 @@ public func captureCrashReport(
       let at = i - 4
       return littleEndian(UInt64(snapshot.frame(UInt16(at / 8))), at % 8, 8)
     }, put)
+  {
+    return false
+  }
+  if snapshot.crashCause == .memoryError,
+    !writer.section(
+      6, 8, { littleEndian(snapshot.retiredMemoryPage, $0, 8) }, put)
   {
     return false
   }
@@ -332,11 +360,10 @@ public func validateCrashReport(
   let fixed = i + 5
   let developerMode = get(fixed + 5)
   let truncated = get(fixed + 6)
-  if developerMode > 1 || truncated > 1 || get(fixed + 7) != 0
-    || crashInteger(get, fixed + 36, 4) != 0
-  {
-    return nil
-  }
+  guard let cause = CrashReportCause(rawValue: get(fixed + 7)),
+    developerMode <= 1, truncated <= 1,
+    crashInteger(get, fixed + 36, 4) == 0
+  else { return nil }
   let process = crashInteger(get, fixed + 8, 8)
   let thread = crashInteger(get, fixed + 16, 8)
   let application = crashInteger(get, fixed + 32, 2)
@@ -374,11 +401,22 @@ public func validateCrashReport(
     return nil
   }
   i += 5 + frameLength
+  var retiredMemoryPage: UInt64 = 0
+  if cause == .memoryError {
+    guard let memoryErrorLength = crashTLVLength(length, i, get),
+      get(i) == 6 && memoryErrorLength == 8
+    else { return nil }
+    retiredMemoryPage = crashInteger(get, i + 5, 8)
+    guard retiredMemoryPage != 0 else { return nil }
+    i += 5 + memoryErrorLength
+  }
   guard i == length else { return nil }
   return CrashReportValidation(
     length: length, process: process, thread: thread,
     runtimeCode: UInt32(truncatingIfNeeded: crashInteger(get, fixed, 4)),
-    faultAddress: crashInteger(get, fixed + 24, 8), signingSource: get(fixed + 4),
+    cause: cause,
+    faultAddress: crashInteger(get, fixed + 24, 8), retiredMemoryPage: retiredMemoryPage,
+    signingSource: get(fixed + 4),
     developerMode: developerMode == 1, truncated: truncated == 1,
     applicationOffset: applicationOffset, applicationBytes: applicationLength,
     teamOffset: teamOffset, teamBytes: teamLength,

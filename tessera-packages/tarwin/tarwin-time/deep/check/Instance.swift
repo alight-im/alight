@@ -25,6 +25,98 @@ struct DeepCheckParavirtualPort: DeepParavirtualX64Port {
   func memoryBarrier() {}
 }
 
+struct DeepCheckFirmwareMemory: FirmwareTableMemory {
+  mutating func byte(at physical: UInt64) -> UInt8? { nil }
+}
+
+struct DeepCheckPlatformBus: PlatformTimerBus {
+  mutating func readCounter() -> UInt64? { deepCheckCounter() }
+  mutating func port32(_ port: UInt64) -> UInt32? { nil }
+  mutating func register32(_ physical: UInt64) -> UInt32? { nil }
+  mutating func setRegister32(_ physical: UInt64, _ value: UInt32) -> Bool { false }
+  mutating func relax() {}
+}
+
+struct DeepCheckCalibrationHardware: CalibrationHardware {
+  mutating func readCounter() -> UInt64? { deepCheckCounter() }
+  mutating func readReference() -> UInt64? { nil }
+  mutating func wait(nanoseconds: UInt64) {}
+}
+
+func deepCheckX64FrequencyLeaf(_ leaf: UInt32) -> X64CpuidLeaf {
+  switch leaf {
+  case 0: return (0x16, 0, 0, 0)
+  case 0x15: return (1, 125, 8_000_000, 0)
+  default: return (0, 0, 0, 0)
+  }
+}
+
+/// Instantiate the complete x64 CPUID/ACPI clock-start composition with
+/// heap allocation disabled. The zero ACPI root is deliberate: execution
+/// takes the exact-report path, while the compiler instantiates the same
+/// generic calibration, firmware-memory, platform-bus and clock-start code a
+/// kernel uses with real firmware.
+public func checkX64ClockStartInstance() -> UInt64 {
+  var memory = DeepCheckFirmwareMemory()
+  var bus = DeepCheckPlatformBus()
+  guard case .success(let start) = deepX64ClockStart(
+    cpu: 0, currentCPU: { 0 },
+    cpuid: deepCheckX64FrequencyLeaf, acpiRootPointer: 0,
+    memory: &memory, bus: &bus)
+  else { return 0 }
+  return start.frequency == 1_000_000_000 && start.evidence == .reported && start.cpu == 0 ? 1 : 0
+}
+
+/// Instantiate the aarch64 zero-offset/calibration/epoch composition with
+/// heap allocation disabled. The privileged register operations are pure
+/// closures here; the compile proves the evidence ordering and generic
+/// calibration handoff allocate nothing.
+public func checkAarch64ClockStartInstance() -> UInt64 {
+  var hardware = DeepCheckCalibrationHardware()
+  switch deepAarch64ClockStart(
+    cpu: 0, currentCPU: { 0 },
+    readFrequency: { 1_000_000_000 }, readOffset: { 0 },
+    writeZeroOffset: { true }, reference: nil, hardware: &hardware)
+  {
+  case .success(let start):
+    return start.virtualCounter.cpu == 0 && start.evidence == .reported ? 1 : 0
+  case .failure:
+    return 0
+  }
+}
+
+/// Instantiate the rv64 flattened-device-tree/calibration/epoch composition
+/// with heap allocation disabled. A zero tree exercises architectural absence
+/// at run time while the compiler still instantiates the complete structural
+/// reader, calibration handoff and clock-start code for a real tree.
+public func checkRv64ClockStartInstance() -> UInt64 {
+  var memory = DeepCheckFirmwareMemory()
+  var hardware = DeepCheckCalibrationHardware()
+  switch deepRv64ClockStart(
+    cpu: 0, currentCPU: { 0 },
+    deviceTree: 0, memory: &memory, reference: nil, hardware: &hardware)
+  {
+  case .failure(.calibration(.noFrequency)): return 1
+  case .failure, .success: return 0
+  }
+}
+
+func deepCheckX64TscDeadlineCapability() -> X64TscDeadlineCapabilityProof? {
+  guard case .success(let proof) = proveX64TscDeadlineCapability(
+    cpu: 0, currentCPU: { 0 },
+    cpuid: { leaf in
+      switch leaf {
+      case 1: return (0, 0, (1 << 21) | (1 << 24), 0)
+      case 0x8000_0000: return (0x8000_0007, 0, 0, 0)
+      case 0x8000_0007: return (0, 0, 0, 1 << 8)
+      default: return (0, 0, 0, 0)
+      }
+    },
+    readAPICBase: { UInt64((1 << 10) | (1 << 11)) })
+  else { return nil }
+  return proof
+}
+
 // Instantiate the guest-side paravirtual registration/discovery compositions
 // with heap allocation disabled. The architecture hypercall/MSR operations are
 // represented by pure closures here; the compile proves the package-boundary
@@ -57,9 +149,11 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
       adapter.cancelDeadline()
     }
     #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
-      if var concrete = unsafe DeepParavirtualX64TimerHardware<
-        DeepX64ParavirtualPort, DeepX64TscDeadlineHardware
-      >(clockLane: lane, hypervisor: hypervisor) {
+      if let capability = deepCheckX64TscDeadlineCapability(),
+        var concrete = unsafe DeepParavirtualX64TimerHardware<
+          DeepX64ParavirtualPort, DeepX64TscDeadlineHardware
+        >(clockLane: lane, hypervisor: hypervisor, capability: capability)
+      {
         seen &+= concrete.readCounter() & 1
         if concrete.programDeadline(5_300) { seen += 256 }
         concrete.cancelDeadline()
@@ -207,6 +301,21 @@ public func checkParavirtualClockStartInstance() -> UInt64 {
     case .noClockEvidence, .scaleUnreadable, .machineUnstable:
       seen += 16
     }
+
+    var admissionSlot = DeepClockAdmissionSlot()
+    unsafe withUnsafeMutablePointer(to: &admissionSlot) { pointer in
+      let storage = unsafe UnsafeMutableBufferPointer(start: pointer, count: 1)
+      if let table = unsafe DeepMachineClockAdmission(
+        storage: storage, frequency: ParavirtualSyntheticClock.frequency, bootCPU: 0)
+      {
+        let joined = deepParavirtualAdmitSecondary(
+          into: table, lane: lane, hypervisor: hypervisor,
+          counter: { 1_250 }, barrier: {})
+        if case .admitted = joined.outcome, joined.recording == .alreadyAdmitted {
+          seen += 32
+        }
+      }
+    }
   }
   return seen
 }
@@ -254,9 +363,9 @@ public func checkParavirtualCPUChargeInstance(
   // compile proves ownership, closure capture and no-allocation code shape,
   // while tests supply real registered records and multi-lane behavior.
   var accountingLane = CPUTimeLane()
-  withUnsafeMutablePointer(to: &accountingLane) { lanePointer in
+  unsafe withUnsafeMutablePointer(to: &accountingLane) { lanePointer in
     let processLanes = unsafe UnsafeMutableBufferPointer(start: lanePointer, count: 1)
-    if var process = ProcessCPUTime(
+    if var process = unsafe ProcessCPUTime(
       id: 90, frequency: ParavirtualCPUChargeLane.frequency, lanes: processLanes),
       var thread = ThreadCPUTime(id: 91, process: 90)
     {
@@ -330,10 +439,12 @@ public func checkDeepTimekeepingInstance(
       virtual.cancelDeadline()
     }
   #elseif arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
-    var tsc = DeepX64TscDeadlineHardware()
-    seen &+= tsc.readCounter() & 1
-    if tsc.programDeadline(max(seen, 1)) { seen += 256 }
-    tsc.cancelDeadline()
+    if let capability = deepCheckX64TscDeadlineCapability() {
+      var tsc = DeepX64TscDeadlineHardware(capability: capability)
+      seen &+= tsc.readCounter() & 1
+      if tsc.programDeadline(max(seen, 1)) { seen += 256 }
+      tsc.cancelDeadline()
+    }
   #elseif arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
     var probeCompare = UInt64(0)
     if case .success(let capability) = proveRvSstcCapability(
@@ -422,6 +533,12 @@ public func checkDeepTimerLaneInterruptInstance(
       hardware: &hardware, tolerance: .strict, cookie: 8,
       mask: mask, restore: restore)
     if utc.mutation != nil { seen += 8 }
+    var laneCookies = 0
+    lane.forEachActiveCookie { _, _ in laneCookies += 1 }
+    if laneCookies == 1 { seen += 1_024 }
+    var utcCookies = 0
+    queue.forEachActiveCookie { _ in utcCookies += 1 }
+    if utcCookies == 1 { seen += 2_048 }
     if let timer = utc.mutation {
       let cancelled = queue.cancelAndReplanInterrupts(
         into: &lane, key: key, timer, clock: clock, counter: 0,
@@ -457,6 +574,131 @@ public func checkDeepTimerLaneInterruptInstance(
     clock: clock, hardware: &hardware, mask: mask, restore: restore)
   _ = lane.refreshPublicationsInterrupts(clock: clock, counter: 0, mask: mask, restore: restore)
   _ = lane.disarmComparatorInterrupts(hardware: &hardware, mask: mask, restore: restore)
+  return seen
+}
+
+// Instantiate the typed UTC clock-transition composition with heap allocation
+// disabled. `memory` begins with one 16 KiB-aligned time page, followed by
+// `slotCount` Monotonic timer slots, `slotCount` Boot timer slots,
+// `slotCount` center slots and `slotCount` UTC timer slots, followed by one
+// clock-admission slot, one refresh mailbox state, one mailbox reference and
+// one Int each of coordinator scratch and explicit target input. The compile
+// proves the typed projection closure, lane/machine awake transitions, resume
+// compositions and interrupt-safe passes allocate nothing.
+// Invariant: `memory` is 16 KiB-aligned pinned backing for those regions,
+// exclusively held for the clock, lane, queue, admission table and rendezvous
+// this instance represents.
+public func checkUTCClockTransitionInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int
+) -> UInt64 {
+  guard slotCount >= 2, ((unsafe UInt(bitPattern: memory)) & 16_383) == 0 else { return 0 }
+  let page = unsafe UnsafeMutableRawBufferPointer(start: memory, count: 16_384)
+  let timerStride = MemoryLayout<TimerSlot>.stride
+  let centerStride = MemoryLayout<DeepDeadlineSlot>.stride
+  var cursor = unsafe memory + 16_384
+  let monotonicSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let bootSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let centerSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + centerStride * slotCount
+  let utcSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let admissionStride = MemoryLayout<DeepClockAdmissionSlot>.stride
+  let stateStride = MemoryLayout<DeepClockRefreshCpuState>.stride
+  let referenceStride = MemoryLayout<DeepClockRefreshCpuReference>.stride
+  let intStride = MemoryLayout<Int>.stride
+  let admissionSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepClockAdmissionSlot.self, capacity: 1), count: 1)
+  unsafe cursor = unsafe cursor + admissionStride
+  let stateBase = unsafe cursor.bindMemory(to: DeepClockRefreshCpuState.self, capacity: 1)
+  let states = unsafe UnsafeMutableBufferPointer(start: stateBase, count: 1)
+  unsafe cursor = unsafe cursor + stateStride
+  let referenceBase = unsafe cursor.bindMemory(
+    to: DeepClockRefreshCpuReference.self, capacity: 1)
+  let references = unsafe UnsafeMutableBufferPointer(start: referenceBase, count: 1)
+  unsafe cursor = unsafe cursor + referenceStride
+  let scratchBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
+  let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: 1)
+  unsafe cursor = unsafe cursor + intStride
+  let targetBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
+  let targets = unsafe UnsafeMutableBufferPointer(start: targetBase, count: 1)
+  for index in 0..<slotCount {
+    unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe bootSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe centerSlots.initializeElement(at: index, to: DeepDeadlineSlot())
+    unsafe utcSlots.initializeElement(at: index, to: TimerSlot())
+  }
+  unsafe admissionSlots.initializeElement(at: 0, to: DeepClockAdmissionSlot())
+  unsafe states.initializeElement(at: 0, to: DeepClockRefreshCpuState())
+  unsafe references.initializeElement(
+    at: 0, to: DeepClockRefreshCpuReference(UnsafePointer(stateBase)))
+  unsafe scratch.initializeElement(at: 0, to: 0)
+  unsafe targets.initializeElement(at: 0, to: 0)
+  guard let start = DeepClockStart(
+      calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
+      reference: nil, originCounter: 0),
+    var clock = unsafe DeepTimePageClock(
+      freshPage: page, start: start, clockResource: 7, powerResource: 9,
+      verificationCounter: { 0 }),
+    let identities = DeepTimerLaneIdentities(monotonicQueue: 101, bootQueue: 102, center: 103),
+    var lane = unsafe DeepTimerLane(
+      monotonicStorage: monotonicSlots, bootStorage: bootSlots,
+      centerStorage: centerSlots, identities: identities, wakesSystem: true),
+    var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 104, wakesSystem: true),
+    let key = lane.registerDeadlineSource(token: 5, domain: .boot),
+    let admission = unsafe DeepMachineClockAdmission(
+      storage: admissionSlots, frequency: 1_000_000_000, bootCPU: 0),
+    let rendezvous = DeepClockRefreshRendezvous(
+      cpus: UnsafeBufferPointer(start: references.baseAddress, count: references.count),
+      targetScratch: scratch)
+  else { return 0 }
+
+  var hardware = DeepCheckHardware()
+  var seen = UInt64(1)
+  let stepped = queue.stepUTCAndRefreshLaneInterrupts(
+    to: 10_000, clock: &clock, into: &lane, key: key,
+    hardware: &hardware, authorizedBy: 7,
+    mask: { 91 }, restore: { _ in })
+  if case .applied = stepped { seen &+= 2 }
+  if case .suspended = deepSuspendClockAndLane(
+    clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9)
+  {
+    seen &+= 4
+  }
+  let resumed = queue.resumeClockAndRefreshLaneInterrupts(
+    sleptNS: 10, clock: &clock, into: &lane, key: key,
+    hardware: &hardware, authorizedBy: 9,
+    mask: { 92 }, restore: { _ in })
+  if case .resumed = resumed { seen &+= 8 }
+  let explicitMachineStep = unsafe queue.stepUTCAndRefreshMachineInterrupts(
+    to: 10_010, clock: &clock, into: &lane, key: key,
+    hardware: &hardware, authorizedBy: 7, rendezvous: rendezvous,
+    initiatingCpu: 0,
+    targets: UnsafeBufferPointer(start: targets.baseAddress, count: targets.count),
+    kick: { _, _ in true }, mask: { 93 }, restore: { _ in })
+  if case .complete = explicitMachineStep { seen &+= 16 }
+  let epochMachineStep = unsafe queue.stepUTCAndRefreshMachineEpochInterrupts(
+    to: 10_020, clock: &clock, into: &lane, key: key,
+    hardware: &hardware, authorizedBy: 7,
+    admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+    kick: { _, _ in true }, mask: { 94 }, restore: { _ in })
+  if case .complete = epochMachineStep { seen &+= 32 }
+  if case .suspended = deepSuspendClockAndLane(
+    clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9)
+  {
+    seen &+= 64
+  }
+  let machineResume = unsafe queue.resumeClockAndRefreshMachineEpochInterrupts(
+    sleptNS: 10, clock: &clock, into: &lane, key: key,
+    hardware: &hardware, authorizedBy: 9,
+    admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+    kick: { _, _ in true }, mask: { 95 }, restore: { _ in })
+  if case .complete = machineResume { seen &+= 128 }
   return seen
 }
 
@@ -619,6 +861,9 @@ public func checkClockAdmissionInstance(
   else { return 0 }
   let bootProof = deepBootClockCPUProof(cpu: 0, frequency: 1_000_000_000)
   if bootProof.evidence == .clockDefinition { seen &+= 2 }
+  if table.record(cpu: 1, outcome: .admitted(bootProof)) == .proofCPUMismatch {
+    seen &+= 4_096
+  }
   let exchange = CounterExchange()
   // The compile-time instance never runs the rendezvous; a zero-frequency
   // outcome exercises the outcome mapping without needing a peer.
@@ -633,16 +878,352 @@ public func checkClockAdmissionInstance(
   if table.record(cpu: 1, outcome: .noAnswer) == nil { seen &+= 128 }
   var selection = DeepClockAdmissionSelection(written: 0, admitted: 0)
   var output = -1
-  withUnsafeMutablePointer(to: &output) { pointer in
+  unsafe withUnsafeMutablePointer(to: &output) { pointer in
     // One-element output exercises exact selection evidence without heap
     // traffic: the boot CPU fills it and the complete admitted count agrees.
     let buffer = unsafe UnsafeMutableBufferPointer(start: pointer, count: 1)
-    selection = table.admittedCPUs(into: buffer)
+    selection = unsafe table.admittedCPUs(into: buffer)
   }
   if selection.written == 1 && selection.admitted == 1 && !selection.truncated && output == 0 {
     seen &+= 1_024
   }
+  if table.refreshParticipation(forCPU: 0) == .participating { seen &+= 2_048 }
+  if table.withholdRefreshParticipant(cpu: 0) == .withheld,
+    table.refreshParticipation(forCPU: 0) == .withheld,
+    table.proof(forCPU: 0)?.evidence == .clockDefinition
+  {
+    seen &+= 4_096
+  }
+  var participantSelection = DeepClockRefreshParticipantSelection(written: 1, participants: 1)
+  unsafe withUnsafeMutablePointer(to: &output) { pointer in
+    let buffer = unsafe UnsafeMutableBufferPointer(start: pointer, count: 1)
+    participantSelection = unsafe table.refreshParticipantCPUs(into: buffer)
+  }
+  if participantSelection.written == 0 && participantSelection.participants == 0 {
+    seen &+= 8_192
+  }
   if sequencer.allocate() == 1 { seen &+= 256 }
   if sequencer.allocate() == 3 { seen &+= 512 }
+  return seen
+}
+
+/// Instantiate machine-clock binding with heap allocation disabled. The
+/// caller's memory is one 16 KiB-aligned time page followed by `slotCount`
+/// admission slots; this object never runs here, so the compile rather than
+/// a host allocation is what proves the fixed-storage composition.
+// Invariant: `memory` is pinned backing large enough for that page and slot
+// region, exclusively held for the machine epoch this instance represents.
+public func checkMachineClockInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int
+) -> UInt64 {
+  guard slotCount > 0, ((unsafe UInt(bitPattern: memory)) & 16_383) == 0 else { return 0 }
+  let page = unsafe UnsafeMutableRawBufferPointer(start: memory, count: 16_384)
+  let slotBase = unsafe (memory + 16_384).bindMemory(
+    to: DeepClockAdmissionSlot.self, capacity: slotCount)
+  let slots = unsafe UnsafeMutableBufferPointer(start: slotBase, count: slotCount)
+  for index in slots.indices {
+    unsafe slots.initializeElement(at: index, to: DeepClockAdmissionSlot())
+  }
+  guard let clockStart = DeepClockStart(
+    calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
+    reference: nil, originCounter: 0)
+  else { return 0 }
+  let start = DeepX64ClockStart(clock: clockStart, cpu: 0)
+  guard let machine = unsafe DeepMachineClock(
+    freshPage: page, x64Start: start, admissionStorage: slots,
+    bootCPU: 0, clockResource: 7, powerResource: 9,
+    verificationCounter: { 0 })
+  else { return 0 }
+  var seen = UInt64(1)
+  if machine.admission.proof(forCPU: 0)?.evidence == .clockDefinition { seen &+= 2 }
+  if machine.time.read(counter: { 0 }) != nil { seen &+= 4 }
+  return seen
+}
+
+// Instantiate the two-phase CPU-offline evacuation composition with heap
+// allocation disabled. `memory` carries, in order, `slotCount` source
+// Monotonic slots, source Boot slots, destination Monotonic slots,
+// destination Boot slots, source center slots, destination center slots, two
+// admission slots and `slotCount` migration entries. The compile-time
+// instance does not run the machine operation; it proves the generic proof,
+// preflight, migration, external-closure, comparator and participation
+// composition allocates nothing.
+// Invariant: `memory` is pinned backing for those regions, exclusively held
+// for the lanes, admission table and migration output this instance
+// represents; `pageClock` is a pinned valid deep time-page clock.
+public func checkCPUOfflineInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int,
+  pageClock: borrowing DeepTimePageClock
+) -> UInt64 {
+  let timerStride = MemoryLayout<TimerSlot>.stride
+  let centerStride = MemoryLayout<DeepDeadlineSlot>.stride
+  let admissionStride = MemoryLayout<DeepClockAdmissionSlot>.stride
+  let entryStride = MemoryLayout<DeepTimerMigrationEntry>.stride
+  let sourceMonotonicBase = unsafe memory.bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let sourceMonotonic = unsafe UnsafeMutableBufferPointer(start: sourceMonotonicBase, count: slotCount)
+  let sourceBootBase = unsafe (memory + timerStride * slotCount)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let sourceBoot = unsafe UnsafeMutableBufferPointer(start: sourceBootBase, count: slotCount)
+  let destinationMonotonicBase = unsafe (memory + timerStride * slotCount * 2)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let destinationMonotonic = unsafe UnsafeMutableBufferPointer(
+    start: destinationMonotonicBase, count: slotCount)
+  let destinationBootBase = unsafe (memory + timerStride * slotCount * 3)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let destinationBoot = unsafe UnsafeMutableBufferPointer(start: destinationBootBase, count: slotCount)
+  let sourceCenterBase = unsafe (memory + timerStride * slotCount * 4)
+    .bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount)
+  let sourceCenter = unsafe UnsafeMutableBufferPointer(start: sourceCenterBase, count: slotCount)
+  let destinationCenterBase = unsafe (
+    memory + timerStride * slotCount * 4 + centerStride * slotCount
+  ).bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount)
+  let destinationCenter = unsafe UnsafeMutableBufferPointer(
+    start: destinationCenterBase, count: slotCount)
+  let admissionBase = unsafe (
+    memory + timerStride * slotCount * 4 + centerStride * slotCount * 2
+  ).bindMemory(to: DeepClockAdmissionSlot.self, capacity: 2)
+  let admissionSlots = unsafe UnsafeMutableBufferPointer(start: admissionBase, count: 2)
+  let entryBase = unsafe (
+    memory + timerStride * slotCount * 4 + centerStride * slotCount * 2 + admissionStride * 2
+  ).bindMemory(to: DeepTimerMigrationEntry.self, capacity: slotCount)
+  let entries = unsafe UnsafeMutableBufferPointer(start: entryBase, count: slotCount)
+
+  for index in sourceMonotonic.indices {
+    unsafe sourceMonotonic.initializeElement(at: index, to: TimerSlot())
+    unsafe sourceBoot.initializeElement(at: index, to: TimerSlot())
+    unsafe destinationMonotonic.initializeElement(at: index, to: TimerSlot())
+    unsafe destinationBoot.initializeElement(at: index, to: TimerSlot())
+    unsafe sourceCenter.initializeElement(at: index, to: DeepDeadlineSlot())
+    unsafe destinationCenter.initializeElement(at: index, to: DeepDeadlineSlot())
+  }
+  for index in admissionSlots.indices {
+    unsafe admissionSlots.initializeElement(at: index, to: DeepClockAdmissionSlot())
+  }
+  guard slotCount >= 2,
+    let sourceIdentities = DeepTimerLaneIdentities(monotonicQueue: 11, bootQueue: 22, center: 33),
+    let destinationIdentities = DeepTimerLaneIdentities(monotonicQueue: 44, bootQueue: 55, center: 66),
+    var source = unsafe DeepTimerLane(
+      monotonicStorage: sourceMonotonic, bootStorage: sourceBoot,
+      centerStorage: sourceCenter, identities: sourceIdentities, wakesSystem: true),
+    var destination = unsafe DeepTimerLane(
+      monotonicStorage: destinationMonotonic, bootStorage: destinationBoot,
+      centerStorage: destinationCenter, identities: destinationIdentities,
+      wakesSystem: true),
+    let admission = unsafe DeepMachineClockAdmission(
+      storage: admissionSlots, frequency: 1_000_000_000, bootCPU: 0)
+  else { return 0 }
+
+  var seen = UInt64(1)
+  var sourceHardware = DeepCheckHardware()
+  var destinationHardware = DeepCheckHardware()
+  let quiesce = deepQuiesceTimerLaneForCPUOffline(
+    cpu: 0, admission: admission, lane: &source, hardware: &sourceHardware)
+  guard case .quiesced(let proof) = quiesce else { return 0 }
+  if proof.cpu == 0 && proof.identities == sourceIdentities { seen &+= 2 }
+  // The destination has deliberately not been admitted in this compile-time
+  // instance. The call still instantiates the complete generic operation;
+  // execution would stop at exact destination evidence before mutation.
+  let outcome = unsafe deepEvacuateOfflineTimerLaneInterrupts(
+    proof: proof, source: &source, destination: &destination,
+    admission: admission, destinationCPU: 1,
+    clock: pageClock,
+    destinationHardware: &destinationHardware,
+    output: entries,
+    mask: { 91 },
+    restore: { _ in })
+  if outcome == .destinationCPUUnproven { seen &+= 4 }
+  if destination.canAcceptAllTimersForCPUOffline(from: source) { seen &+= 8 }
+  return seen
+}
+
+// Instantiate the typed external-owner CPU-offline adapters with heap
+// allocation disabled. `memory` carries lane storage, deadline-center slots,
+// independent ThreadCpu, ProcessCpu and Monotonic queue storage, and both
+// migration evidence buffers. The operation is small but real: it registers
+// lane sources, arms one timer in every external queue, preflights and
+// evacuates complete ownership without allocator traffic.
+// Invariant: `memory` is pinned backing for those regions, exclusively held
+// for the duration of the instance and large enough for `slotCount` entries
+// in every region; `slotCount` must be at least two.
+public func checkCPUOfflineExternalAdapterInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int
+) -> UInt64 {
+  guard slotCount >= 2 else { return 0 }
+  let timerStride = MemoryLayout<TimerSlot>.stride
+  let centerStride = MemoryLayout<DeepDeadlineSlot>.stride
+  let laneEntryStride = MemoryLayout<DeepTimerMigrationEntry>.stride
+  let cpuEntryStride = MemoryLayout<DeepCPUTimerMigrationEntry>.stride
+  var cursor = unsafe memory
+
+  let sourceMonotonic = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let sourceBoot = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let destinationMonotonic = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let destinationBoot = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let sourceCenter = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + centerStride * slotCount
+  let destinationCenter = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + centerStride * slotCount
+  let threadSourceSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let threadDestinationSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let processSourceSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let processDestinationSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let systemSourceSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let systemDestinationSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let laneEntries = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepTimerMigrationEntry.self, capacity: slotCount),
+    count: slotCount)
+  unsafe cursor = unsafe cursor + laneEntryStride * slotCount
+  let cpuEntries = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepCPUTimerMigrationEntry.self, capacity: slotCount),
+    count: slotCount)
+  unsafe cursor = unsafe cursor + cpuEntryStride * slotCount
+
+  for index in 0..<slotCount {
+    unsafe sourceMonotonic.initializeElement(at: index, to: TimerSlot())
+    unsafe sourceBoot.initializeElement(at: index, to: TimerSlot())
+    unsafe destinationMonotonic.initializeElement(at: index, to: TimerSlot())
+    unsafe destinationBoot.initializeElement(at: index, to: TimerSlot())
+    unsafe sourceCenter.initializeElement(at: index, to: DeepDeadlineSlot())
+    unsafe destinationCenter.initializeElement(at: index, to: DeepDeadlineSlot())
+    unsafe threadSourceSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe threadDestinationSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe processSourceSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe processDestinationSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe systemSourceSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe systemDestinationSlots.initializeElement(at: index, to: TimerSlot())
+  }
+
+  guard let sourceIdentities = DeepTimerLaneIdentities(
+    monotonicQueue: 211, bootQueue: 222, center: 233),
+    let destinationIdentities = DeepTimerLaneIdentities(
+      monotonicQueue: 244, bootQueue: 255, center: 266),
+    var sourceLane = unsafe DeepTimerLane(
+      monotonicStorage: sourceMonotonic, bootStorage: sourceBoot,
+      centerStorage: sourceCenter, identities: sourceIdentities, wakesSystem: true),
+    var destinationLane = unsafe DeepTimerLane(
+      monotonicStorage: destinationMonotonic, bootStorage: destinationBoot,
+      centerStorage: destinationCenter, identities: destinationIdentities,
+      wakesSystem: true),
+    var threadSource = unsafe DeepThreadCPUTimerQueue(
+      storage: threadSourceSlots, identity: 301, thread: 601),
+    var threadDestination = unsafe DeepThreadCPUTimerQueue(
+      storage: threadDestinationSlots, identity: 302, thread: 601),
+    var processSource = unsafe DeepProcessCPUTimerQueue(
+      storage: processSourceSlots, identity: 303, process: 701),
+    var processDestination = unsafe DeepProcessCPUTimerQueue(
+      storage: processDestinationSlots, identity: 304, process: 701),
+    var systemSource = unsafe OneShotTimers(
+      storage: systemSourceSlots, identity: 305, domain: .monotonic,
+      wakesSystem: true),
+    var systemDestination = unsafe OneShotTimers(
+      storage: systemDestinationSlots, identity: 306, domain: .monotonic,
+      wakesSystem: true),
+    let clocks = SystemClocks(frequency: 1_000_000_000, counter: 0),
+    let now = clocks.read(counter: 0)
+  else { return 0 }
+
+  guard let threadSourceKey = sourceLane.registerDeadlineSource(token: 401, domain: .monotonic),
+    let threadDestinationKey = destinationLane.registerDeadlineSource(
+      token: 402, domain: .monotonic),
+    let processSourceKey = sourceLane.registerDeadlineSource(token: 403, domain: .monotonic),
+    let processDestinationKey = destinationLane.registerDeadlineSource(
+      token: 404, domain: .monotonic),
+    let systemSourceKey = sourceLane.registerDeadlineSource(token: 405, domain: .monotonic),
+    let systemDestinationKey = destinationLane.registerDeadlineSource(
+      token: 406, domain: .monotonic),
+    threadSource.arm(
+      deadline: 100, consumedCPUTime: 0, at: now,
+      tolerance: .strict, cookie: 901) != nil,
+    processSource.arm(
+      deadline: 100,
+      sample: ProcessCPUAccountingSample(nanoseconds: 0, activeConsumers: 1),
+      at: now, tolerance: .strict, cookie: 902) != nil,
+    systemSource.arm(
+      deadline: 100, at: now, tolerance: .strict, cookie: 903) != nil
+  else { return 0 }
+
+  var seen = UInt64(1)
+  let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
+    sourceKey: threadSourceKey, destinationKey: threadDestinationKey)
+  if unsafe threadPlan.preflight(
+    sourceQueue: threadSource, destinationQueue: threadDestination,
+    sourceLane: sourceLane, destinationLane: destinationLane,
+    output: cpuEntries) == .ready
+  {
+    seen &+= 2
+  }
+  if unsafe threadPlan.evacuate(
+    sourceQueue: &threadSource, destinationQueue: &threadDestination,
+    sourceLane: &sourceLane, destinationLane: &destinationLane,
+    clock: clocks, counter: 0, consumedCPUTime: 20,
+    output: cpuEntries).complete
+  {
+    seen &+= 4
+  }
+
+  let processPlan = DeepProcessCPUOfflineEvacuationPlan(
+    sourceKey: processSourceKey, destinationKey: processDestinationKey)
+  if unsafe processPlan.preflight(
+    sourceQueue: processSource, destinationQueue: processDestination,
+    sourceLane: sourceLane, destinationLane: destinationLane,
+    output: cpuEntries) == .ready
+  {
+    seen &+= 8
+  }
+  if unsafe processPlan.evacuate(
+    sourceQueue: &processSource, destinationQueue: &processDestination,
+    sourceLane: &sourceLane, destinationLane: &destinationLane,
+    clock: clocks, counter: 0,
+    sample: ProcessCPUAccountingSample(nanoseconds: 20, activeConsumers: 1),
+    output: cpuEntries).complete
+  {
+    seen &+= 16
+  }
+
+  let systemPlan = DeepSystemClockOfflineEvacuationPlan(
+    domain: .monotonic, sourceKey: systemSourceKey, destinationKey: systemDestinationKey)
+  if unsafe systemPlan.preflight(
+    sourceQueue: systemSource, destinationQueue: systemDestination,
+    sourceLane: sourceLane, destinationLane: destinationLane,
+    output: laneEntries) == .ready
+  {
+    seen &+= 32
+  }
+  if unsafe systemPlan.evacuate(
+    sourceQueue: &systemSource, destinationQueue: &systemDestination,
+    sourceLane: &sourceLane, destinationLane: &destinationLane,
+    clock: clocks, counter: 0,
+    output: laneEntries).complete
+  {
+    seen &+= 64
+  }
+  if threadSource.count == 0 && threadDestination.count == 1
+    && processSource.count == 0 && processDestination.count == 1
+    && systemSource.count == 0 && systemDestination.count == 1
+  {
+    seen &+= 128
+  }
   return seen
 }

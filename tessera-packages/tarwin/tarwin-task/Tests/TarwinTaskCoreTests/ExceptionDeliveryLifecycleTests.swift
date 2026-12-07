@@ -19,9 +19,11 @@ private func exceptionLaunch() -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: .aarch64,
     identity: ProcessIdentity(
-      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false),
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: false),
     entitlements: 0, entitlementCeiling: 0, keys: exceptionKeys(),
-    memoryTagging: .disabled, vscale: 0,
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: ProcessShadowStackConfiguration(
       isa: .aarch64, hardwareShadowStackPresent: true)!,
     syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
@@ -38,7 +40,7 @@ private func exceptionThread(id: UInt64) -> ThreadCreateContract {
   let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
   return ThreadCreateContract(
     isa: isa, entry: 0x1100, argument: 0, stackPointer: top,
-    tcb: 0x40_0000 + id * 0x1000,
+    tcb: top + page,
     userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
     shadowGuardAbove: true, userShadowStackPrivate: true,
@@ -47,7 +49,11 @@ private func exceptionThread(id: UInt64) -> ThreadCreateContract {
 }
 
 private func exceptionRuntime(id: UInt64) -> ThreadRuntimeState {
-  ThreadRuntimeState(isa: .aarch64, tcb: 0x40_0000 + id * 0x1000)!
+  let page = TaskISA.aarch64.pageSize
+  let control = page * (32 + id * 16) + page * 8 + page
+  return ThreadRuntimeState(
+    isa: .aarch64, tcb: control,
+    availableUnits: .architecturallyPossible(for: .aarch64))!
 }
 
 private func exceptionResources(job: UInt64 = 2) -> ProcessResourceSummary {
@@ -70,20 +76,27 @@ private func withExceptionLifecycle<T>(
   _ body: (inout ProcessExecutionLifecycle) throws -> T
 ) throws -> T {
   var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: capacity)
-  return try storage.withUnsafeMutableBufferPointer { buffer in
-    guard var lifecycle = ProcessExecutionLifecycle(
-      threadStorage: buffer,
-      launch: exceptionLaunch(),
-      job: 2,
-      isMain: false,
-      startTime: 0,
-      initialResidentBytes: 0,
-      initialMappedBytes: 0,
-      mainThreadID: 1,
-      mainThreadContract: exceptionThread(id: 1),
-      mainThreadRuntime: exceptionRuntime(id: 1))
+  var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+  return try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+    var jobs = JobTable(storage: jobBuffer)
+    guard jobs.createRoot(id: 1, policy: exceptionPolicy()),
+      jobs.createJob(parent: 1, id: 2, policy: exceptionPolicy())
     else { throw ExceptionDeliveryTestFailure.construction }
-    return try body(&lifecycle)
+    return try storage.withUnsafeMutableBufferPointer { buffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: buffer,
+        launch: exceptionLaunch(),
+        job: 2,
+        jobs: jobs,
+        startTime: 0,
+        initialResidentBytes: 0,
+        initialMappedBytes: 0,
+        mainThreadID: 1,
+        mainThreadContract: exceptionThread(id: 1),
+        mainThreadRuntime: exceptionRuntime(id: 1))
+      else { throw ExceptionDeliveryTestFailure.construction }
+      return try body(&lifecycle)
+    }
   }
 }
 
@@ -116,8 +129,11 @@ private func withExceptionMessage<T>(
   backtrace: [UInt64] = [0x100, 0x200],
   _ body: (ExceptionMessage) throws -> T
 ) rethrows -> T? {
-  var registers = [UInt64](repeating: 0, count: 31)
+  var registers = [UInt64](
+    repeating: 0,
+    count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
   registers[0] = 0xaaaa
+  registers[32] = backtrace[0]
   return try registers.withUnsafeBufferPointer { registerBuffer -> T? in
     try backtrace.withUnsafeBufferPointer { backtraceBuffer -> T? in
       guard let message = ExceptionMessage(
@@ -159,6 +175,91 @@ private func withExceptionMessage<T>(
       #expect(delivered == [10, 20, 30])
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .running)
       #expect(lifecycle.isTerminated == false)
+    }
+  }
+}
+
+@Test func exceptionRoutingRejectsWrongISAShapeBeforeOfferingAnyLane() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
+
+      let malformedRegisters: [UInt64] = [1]
+      var delivered: [UInt64] = []
+      let outcome = malformedRegisters.withUnsafeBufferPointer { registers -> ProcessExceptionDeliveryOutcome? in
+        [UInt64](repeating: 0x100, count: 1).withUnsafeBufferPointer { backtrace -> ProcessExceptionDeliveryOutcome? in
+          guard let message = ExceptionMessage(
+            kind: .tagCheck,
+            faultingAddress: 0xdead_beef,
+            registers: registers,
+            backtrace: backtrace)
+          else { return nil }
+          return lifecycle.deliverException(
+            message,
+            faulting: lifecycle.mainThread,
+            jobs: &jobs,
+            systemCrashHandler: nil,
+            resources: exceptionResources(),
+            deliver: { channel, _ in
+              delivered.append(channel)
+              return .resumeThread
+            },
+            recordCrashReport: { _ in true })
+        }
+      }
+
+      #expect(outcome == .invalidExceptionEvidence)
+      #expect(delivered.isEmpty)
+      #expect(lifecycle.isTerminated == false)
+    }
+  }
+}
+
+@Test func deferredCaptureEvidenceRunsOnlyAfterExecutionOwnershipValidation() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      var captureCalls = 0
+      let bogus = try #require(ThreadExecutionToken(id: 999, generation: 1))
+      let invalid = lifecycle.captureAndDeliverException(
+        faulting: bogus,
+        jobs: &jobs,
+        systemCrashHandler: nil,
+        resources: exceptionResources(),
+        deliver: { _, _ in .resumeThread },
+        recordCrashReport: { _ in true },
+        captureEvidence: { _, _ in
+          captureCalls += 1
+          return nil
+        })
+      #expect(invalid.outcome == .invalidToken)
+      #expect(invalid.backtraceCapture.termination == .captureNotAttempted)
+      #expect(captureCalls == 0)
+
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      var delivered: [UInt64] = []
+      let malformed = lifecycle.captureAndDeliverException(
+        faulting: lifecycle.mainThread,
+        jobs: &jobs,
+        systemCrashHandler: nil,
+        resources: exceptionResources(),
+        deliver: { channel, _ in
+          delivered.append(channel)
+          return .resumeThread
+        },
+        recordCrashReport: { _ in true },
+        captureEvidence: { isa, threadPointer in
+          captureCalls += 1
+          #expect(isa == .aarch64)
+          #expect(threadPointer == exceptionThread(id: 1).tcb)
+          return nil
+        })
+      #expect(malformed.outcome == .invalidExceptionEvidence)
+      #expect(malformed.backtraceCapture.termination == .captureNotAttempted)
+      #expect(captureCalls == 1)
+      #expect(delivered.isEmpty)
     }
   }
 }
@@ -503,8 +604,10 @@ private func withExceptionMessage<T>(
         framePointer: 0,
         framePointer + 8: returnAddress,
       ]
-      var registers = [UInt64](repeating: 0, count: 31)
+      var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
       registers[0] = 77
+      registers[29] = framePointer
+      registers[32] = 0x1100
       var backtraceStorage = [UInt64](repeating: 0, count: 8)
       var deliveredBacktrace: [UInt64] = []
 
@@ -545,7 +648,9 @@ private func withExceptionMessage<T>(
     try withExceptionJobs { jobs in
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
       #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
-      let registers = [UInt64](repeating: 0, count: 31)
+      var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+      registers[29] = 0x8004
+      registers[32] = 0x1200
       var backtraceStorage = [UInt64](repeating: 0, count: 4)
       var deliveredBacktrace: [UInt64] = []
       let result = registers.withUnsafeBufferPointer { registerBuffer in
@@ -587,7 +692,7 @@ private func withExceptionMessage<T>(
   try withExceptionLifecycle { lifecycle in
     try withExceptionJobs { jobs in
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
-      let registers = [UInt64](repeating: 0, count: 31)
+      let registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
       var backtraceStorage = [UInt64](repeating: 0, count: 4)
       var deliveries = 0
       var reports = 0

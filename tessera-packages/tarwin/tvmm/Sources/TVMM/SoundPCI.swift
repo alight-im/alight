@@ -451,7 +451,8 @@ private final class SoundBackend: VirtioPCIBackend {
   // are the whole device model state; once a control transition committed,
   // snapshotting only tvmm's half would detach it from the host service's half.
   private var streamsAreIdle: Bool {
-    streams.allSatisfy {
+    guard retainedInputs.isEmpty else { return false }
+    return streams.allSatisfy {
       $0.state == .idle && $0.period == 0 && $0.buffer == 0 && $0.frame == 0 && $0.pending == 0
     }
   }

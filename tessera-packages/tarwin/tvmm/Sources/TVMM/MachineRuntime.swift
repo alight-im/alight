@@ -294,10 +294,10 @@ public final class TvmmMachineRuntime {
   /// publication half; because the backing object is an input, no partial
   /// backing state can be published when visibility admission fails.
   public func installCpu(index: Int, backend: any TvmmCpuBackend) -> Bool {
-    // rv64 has its SBI power-control plane but not yet a firmware-visible
-    // hot-plug publication path in tvmm, and an x64 machine without the
-    // event registers has none. Installing backing there would make a vCPU
-    // runnable without the firmware visibility the operation promises.
+    // An x64 machine without the event registers has no firmware-visible
+    // hot-plug path. Installing backing there would make a vCPU runnable
+    // without the firmware visibility the operation promises. aarch64 and
+    // rv64 publish through their PSCI/SBI control planes below.
     guard index >= topology.bootCount, index >= 0, index < cpus.count, cpus[index] == nil
     else { return false }
     for existing in cpus {
@@ -310,18 +310,62 @@ public final class TvmmMachineRuntime {
       cpus[index] = backend
       return true
     }
-    guard topology.architecture == .aarch64 else { return false }
 
-    guard var control = psci, control.terminalEvent == nil,
-      !control.cpuIsPresent(index)
+    if topology.architecture == .aarch64 {
+      guard var control = psci, control.terminalEvent == nil,
+        !control.cpuIsPresent(index)
+      else { return false }
+      cpus[index] = backend
+      guard control.publishCpu(index) else {
+        cpus[index] = nil
+        return false
+      }
+      psci = control
+      return true
+    }
+
+    guard topology.architecture == .rv64, var control = rvSbi,
+      control.terminalEvent == nil, !control.hartIsPresent(index)
     else { return false }
     cpus[index] = backend
-    guard control.publishCpu(index) else {
+    guard control.publishHart(index) else {
       cpus[index] = nil
       return false
     }
-    psci = control
+    rvSbi = control
     return true
+  }
+
+  /// The processor power-control plane's canonical snapshot payload, paired
+  /// with the device number the state stream must name. x64 has no such
+  /// in-runtime control-plane payload: its architectural hot-plug evidence
+  /// belongs to `TvmmX64Events`, whose state is serialized separately.
+  public func processorPowerControlStoppedState() -> (device: Int, state: [UInt8])? {
+    if let psci { return (ArmPsciMachine.snapshotDevice, psci.stoppedState()) }
+    if let rvSbi { return (RvSbiMachine.snapshotDevice, rvSbi.stoppedState()) }
+    return nil
+  }
+
+  /// Install the processor power-control payload of this machine's own
+  /// architecture. The device number is checked before decode so an aarch64
+  /// record can never be reinterpreted as rv64 or vice versa. False changes
+  /// no runtime control-plane state.
+  public func restoreProcessorPowerControlStoppedState(device: Int, state: [UInt8]) -> Bool {
+    if topology.architecture == .aarch64 {
+      guard device == ArmPsciMachine.snapshotDevice, var control = psci,
+        control.restoreStoppedState(state)
+      else { return false }
+      psci = control
+      return true
+    }
+    if topology.architecture == .rv64 {
+      guard device == RvSbiMachine.snapshotDevice, var control = rvSbi,
+        control.restoreStoppedState(state)
+      else { return false }
+      rvSbi = control
+      return true
+    }
+    return false
   }
 
   /// Program boot vCPU 0 with one already installed direct-boot entry. The
@@ -357,11 +401,13 @@ public final class TvmmMachineRuntime {
       entry: install.kernelEntry, state: install.entryState, system: install.system)
   }
 
-  /// Reset only the CPU power control plane after the machine owner has
-  /// completed the architectural reset of devices and memory. Until that call
-  /// a terminal transition remains latched, so an early re-entry cannot
-  /// continue the pre-reset machine by mistake.
+  /// Reset the machine-owned firmware device and CPU power control plane after
+  /// the machine owner has completed the architectural reset of memory and
+  /// host-backed devices. Until that call a terminal transition remains
+  /// latched, so an early re-entry cannot continue the pre-reset machine by
+  /// mistake.
   public func controlPlaneDidReset() {
+    tpm?.machineReset()
     psci?.machineDidReset()
     rvSbi?.machineDidReset()
   }

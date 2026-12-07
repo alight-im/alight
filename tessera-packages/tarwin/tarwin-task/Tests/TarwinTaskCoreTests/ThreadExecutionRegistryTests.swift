@@ -15,9 +15,11 @@ private func registryProcess(_ isa: TaskISA) -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: isa,
     identity: ProcessIdentity(
-      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false),
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: false),
     entitlements: 0, entitlementCeiling: 0, keys: registryKeys(),
-    memoryTagging: .disabled, vscale: 0,
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: ProcessShadowStackConfiguration(
       isa: isa, hardwareShadowStackPresent: true)!,
     syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
@@ -25,18 +27,30 @@ private func registryProcess(_ isa: TaskISA) -> ProcessLaunchContract {
     addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14)!
 }
 
-private func registryThread(
-  _ isa: TaskISA, tcb: UInt64 = 0x40_0000, stackOrdinal: UInt64 = 0
-) -> ThreadCreateContract {
+private func registryThreadGeometry(
+  _ isa: TaskISA, stackOrdinal: UInt64
+) -> (base: UInt64, bytes: UInt64, top: UInt64, tcb: UInt64) {
   let page = isa.pageSize
   let base = page * (32 + stackOrdinal * 16)
-  let stackBytes = page * 8
-  let top = base + stackBytes
-  let sp = isa == .x64 ? top - 8 : top
-  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
+  let bytes = page * 8
+  let top = base + bytes
+  // Keep the default control block just beyond the stack it belongs to. A
+  // fixed process-wide address range eventually overlaps these per-ordinal
+  // scale geometries, especially with x64/rv64's smaller pages, which would
+  // make the test input invalid before it can exercise registry behavior.
+  return (base, bytes, top, top + page)
+}
+
+private func registryThread(
+  _ isa: TaskISA, tcb: UInt64? = nil, stackOrdinal: UInt64 = 0
+) -> ThreadCreateContract {
+  let page = isa.pageSize
+  let geometry = registryThreadGeometry(isa, stackOrdinal: stackOrdinal)
+  let sp = isa == .x64 ? geometry.top - 8 : geometry.top
+  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: geometry.bytes, isa: isa)!
   return ThreadCreateContract(
-    isa: isa, entry: 0x1100, argument: 0, stackPointer: sp, tcb: tcb,
-    userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
+    isa: isa, entry: 0x1100, argument: 0, stackPointer: sp, tcb: tcb ?? geometry.tcb,
+    userStackBase: geometry.base, userStackBytes: geometry.bytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
     shadowGuardAbove: true, userShadowStackPrivate: true,
     kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
@@ -57,9 +71,9 @@ private func admit(
   _ registry: inout ProcessThreadRegistry, id: UInt64, isa: TaskISA = .aarch64,
   tcb: UInt64? = nil
 ) -> ThreadExecutionToken {
-  let threadControlBlock = tcb ?? (0x40_0000 + id * 0x1000)
-  let contract = registryThread(isa, tcb: threadControlBlock, stackOrdinal: id)
-  let runtime = ThreadRuntimeState(isa: isa, tcb: threadControlBlock)!
+  let contract = registryThread(isa, tcb: tcb, stackOrdinal: id)
+  let runtime = ThreadRuntimeState(
+    isa: isa, tcb: contract.tcb, availableUnits: .architecturallyPossible(for: isa))!
   guard case .admitted(let token) = registry.admit(id: id, contract: contract, runtime: runtime)
   else {
     Issue.record("thread admission failed")
@@ -73,10 +87,12 @@ private func admit(
     let process = registryProcess(.aarch64)
     let wrongISAProcess = registryProcess(.x64)
     let contract = registryThread(.aarch64, tcb: 0x40_0000)
-    let mismatchedRuntime = ThreadRuntimeState(isa: .aarch64, tcb: 0x40_1000)!
+    let mismatchedRuntime = ThreadRuntimeState(
+      isa: .aarch64, tcb: 0x40_1000, availableUnits: .architecturallyPossible(for: .aarch64))!
     #expect(registry.admit(id: 7, contract: contract, runtime: mismatchedRuntime) == .inconsistentMachineState)
 
-    let runtime = ThreadRuntimeState(isa: .aarch64, tcb: 0x40_0000)!
+    let runtime = ThreadRuntimeState(
+      isa: .aarch64, tcb: 0x40_0000, availableUnits: .architecturallyPossible(for: .aarch64))!
     guard case .admitted(let token) = registry.admit(id: 7, contract: contract, runtime: runtime)
     else {
       Issue.record("valid admission refused")
@@ -91,7 +107,7 @@ private func admit(
       Issue.record("valid start refused")
       return
     }
-    #expect(restore.threadPointer == 0x40_0000)
+    #expect(restore.threadPointer == contract.tcb)
     #expect(restore.processInstall(after: nil) == .installProcessState)
     #expect(registry.start(token, process: process) == .badState)
     #expect(registry.activeCount == 1)
@@ -238,7 +254,8 @@ private func admit(
   withThreadRegistry(capacity: 1) { registry in
     let process = registryProcess(.aarch64)
     let contract = registryThread(.aarch64, tcb: 0x40_0000)
-    let runtime = ThreadRuntimeState(isa: .aarch64, tcb: 0x40_0000)!
+    let runtime = ThreadRuntimeState(
+      isa: .aarch64, tcb: 0x40_0000, availableUnits: .architecturallyPossible(for: .aarch64))!
     #expect(registry.admit(id: 8, contract: contract, runtime: runtime, qos: 6) == .invalidQoS)
     #expect(registry.activeCount == 0)
 
@@ -327,9 +344,9 @@ private func admit(
       tokens.reserveCapacity(threads)
       var failures = 0
       for rawID in 1...UInt64(threads) {
-        let threadControlBlock = 0x40_0000 + rawID * 0x1000
-        let contract = registryThread(.aarch64, tcb: threadControlBlock, stackOrdinal: rawID)
-        let runtime = ThreadRuntimeState(isa: .aarch64, tcb: threadControlBlock)!
+        let contract = registryThread(.aarch64, stackOrdinal: rawID)
+        let runtime = ThreadRuntimeState(
+          isa: .aarch64, tcb: contract.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
         guard case .admitted(let token) = registry.admit(
           id: rawID, contract: contract, runtime: runtime, qos: UInt8(rawID % 6)),
           case .started = registry.start(token, process: process),
@@ -402,9 +419,9 @@ private func admit(
     measureKernelOperations {
       var failures = 0
       for id in 1...UInt64(threads) {
-        let threadControlBlock = 0x40_0000 + id * 0x1000
-        let contract = registryThread(.aarch64, tcb: threadControlBlock, stackOrdinal: id)
-        let runtime = ThreadRuntimeState(isa: .aarch64, tcb: threadControlBlock)!
+        let contract = registryThread(.aarch64, stackOrdinal: id)
+        let runtime = ThreadRuntimeState(
+          isa: .aarch64, tcb: contract.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
         if case .admitted = registry.admit(id: id, contract: contract, runtime: runtime) {
         } else {
           failures += 1
@@ -414,8 +431,9 @@ private func admit(
       #expect(registry.activeCount == threads)
       #expect(registry.occupiedCount == threads)
 
-      let overflowContract = registryThread(.aarch64, tcb: 0x80_0000, stackOrdinal: UInt64(threads + 1))
-      let overflowRuntime = ThreadRuntimeState(isa: .aarch64, tcb: 0x80_0000)!
+      let overflowContract = registryThread(.aarch64, stackOrdinal: UInt64(threads + 1))
+      let overflowRuntime = ThreadRuntimeState(
+        isa: .aarch64, tcb: overflowContract.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
       #expect(registry.admit(
         id: UInt64(threads + 1), contract: overflowContract, runtime: overflowRuntime
       ) == .capacityExhausted)
@@ -442,5 +460,19 @@ private func admit(
       // reusable with fresh generations, which is the scale behavior being
       // measured rather than repeated one-shot allocation.
     }
+  }
+}
+
+@Test func userStackGuardIdentityUsesExactGenerationAndImmutableGeometry() {
+  withThreadRegistry(capacity: 1) { registry in
+    let id: UInt64 = 3
+    let token = admit(&registry, id: id)
+    let geometry = registryThreadGeometry(.aarch64, stackOrdinal: id)
+    let foreign = registryThreadGeometry(.aarch64, stackOrdinal: id + 1)
+    #expect(registry.isUserStackMappingBase(of: token, mappingBase: geometry.base) == true)
+    #expect(registry.isUserStackMappingBase(of: token, mappingBase: foreign.base) == false)
+
+    let stale = ThreadExecutionToken(id: token.id, generation: token.generation + 1)!
+    #expect(registry.isUserStackMappingBase(of: stale, mappingBase: geometry.base) == nil)
   }
 }

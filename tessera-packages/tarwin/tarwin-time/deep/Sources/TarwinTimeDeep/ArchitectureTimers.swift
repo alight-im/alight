@@ -173,15 +173,23 @@ extension DeepCompareTimerHardware {
   @_semantics("tarwin.context.any")
   private func deepX64TscDisarm()
 
-  /// The local-APIC TSC-deadline comparator of one x64 CPU. CPUID admission
-  /// and the invariant-TSC calibration happen before a lane is given this
-  /// hardware; the veneer itself implements TS-062's exact symbol contract.
+  /// The local-APIC TSC-deadline comparator of one x64 CPU. Construction
+  /// carries exact per-CPU evidence that CPUID advertises x2APIC,
+  /// TSC-deadline and invariant-TSC support and that the live APIC-base
+  /// state has x2APIC mode active; the veneer itself implements TS-062's
+  /// exact symbol contract. Frequency calibration and cross-CPU counter
+  /// synchronization remain separate epoch evidence.
   public struct DeepX64TscDeadlineHardware: DeepCompareTimerHardware {
+    /// Per-CPU architectural evidence on which use of the comparator rests.
+    public let capability: X64TscDeadlineCapabilityProof
+
     @_semantics("tarwin.context.any")
     public var compareRule: DeepArchitecturalCompareRule { .nonzeroWord }
 
     @_semantics("tarwin.context.any")
-    public init() {}
+    public init(capability: X64TscDeadlineCapabilityProof) {
+      self.capability = capability
+    }
 
     @_semantics("tarwin.context.any")
     public mutating func readArchitecturalCounter() -> UInt64 { deepX64TscTicks() }

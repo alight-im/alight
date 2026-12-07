@@ -96,6 +96,8 @@ private struct DirectBootFixture {
     hart: UInt64 = 0,
     template: BootInfo? = nil,
     entryTables: GuestAperture? = nil,
+    eventLog: GuestAperture? = nil,
+    eventLogBytes: [UInt8] = [],
     firmware: TvmmBootFirmwareTables = .deviceTree
   ) -> TvmmDeviceTreeBootImage {
     TvmmDeviceTreeBootImage(
@@ -110,6 +112,7 @@ private struct DirectBootFixture {
       bootSetBytes: bootSetBytes,
       handoff: handoff,
       entryTables: entryTables,
+      eventLog: eventLog, eventLogBytes: eventLogBytes,
       template: template ?? directBootTemplate(),
       hart: hart,
       firmware: firmware)
@@ -213,6 +216,43 @@ private func installError(_ result: TvmmDirectBootInstallResult) -> TvmmDirectBo
     return
   }
   #expect(install.entryState == .rv64(a0: 7, a1: fixture.handoff.base))
+}
+
+@Test func directBootEventLogIsMachineOwnedMeasuredBootEvidence() {
+  let fixture = DirectBootFixture()
+  let log = GuestAperture(base: 0x190000, length: 4096)
+  let logBytes: [UInt8] = [0x54, 0x43, 0x47, 0, 1, 2, 3]
+  let memory = DirectBootMemory()
+  let result = TvmmDirectBootInstaller.install(
+    fixture.image(eventLog: log, eventLogBytes: logBytes), writer: memory)
+  guard case .installed(let install) = result else {
+    Issue.record("valid event-log direct-boot image was refused")
+    return
+  }
+  #expect(install.handoff.info.logAddress == log.base)
+  #expect(install.handoff.info.logSize == UInt64(logBytes.count))
+  #expect(memory.slice(log.base, count: logBytes.count) == logBytes)
+  #expect(memory.bytes[log.base + 4095] == 0)
+  #expect(
+    install.handoff.regions.contains {
+      $0.base == log.base && $0.length == log.length && $0.kind == 1
+    })
+
+  let missingMemory = DirectBootMemory()
+  #expect(
+    installError(TvmmDirectBootInstaller.install(
+      fixture.image(eventLogBytes: logBytes), writer: missingMemory)) == .invalidEventLog)
+  #expect(missingMemory.operations == 0)
+
+  var conflicting = directBootTemplate()
+  conflicting.logAddress = 0x195000
+  conflicting.logSize = 4
+  let conflictMemory = DirectBootMemory()
+  #expect(
+    installError(TvmmDirectBootInstaller.install(
+      fixture.image(template: conflicting, eventLog: log, eventLogBytes: logBytes),
+      writer: conflictMemory)) == .invalidEventLog)
+  #expect(conflictMemory.operations == 0)
 }
 
 /// Translate `address` the way a long-mode processor would, reading the

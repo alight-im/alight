@@ -210,4 +210,30 @@ final class JobTablePerformanceTests: XCTestCase {
       XCTAssertEqual(table.pendingDeadJobCount, 0)
     }
   }
+
+  /// CPU admission and settlement are proportional to the authority chain
+  /// they validate. Spare fixed-table capacity and unrelated job population
+  /// must not participate in the measurement.
+  func testCPUAdmissionSettlementBenchmarkAtScale() {
+    withTable(1_500) { table in
+      XCTAssertTrue(table.createRoot(id: 1, policy: benchmarkPolicy()))
+      for id in 2...UInt64(1_024) {
+        XCTAssertTrue(table.createJob(parent: id - 1, id: id, policy: benchmarkPolicy()))
+      }
+      var now: UInt64 = 0
+      var failed = false
+      measureKernelOperations {
+        now += 1
+        switch table.admitCPU(in: 1_024, runtime: 1, now: now) {
+        case .admitted(let admission):
+          if table.settleCPU(admission, consumed: 1) != .settled {
+            failed = true
+          }
+        default:
+          failed = true
+        }
+      }
+      XCTAssertFalse(failed)
+    }
+  }
 }

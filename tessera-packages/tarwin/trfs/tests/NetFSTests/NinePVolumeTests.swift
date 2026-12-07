@@ -103,9 +103,14 @@ final class NinePVolumeTests: XCTestCase {
     let file = try volume.create(parent: directory, name: Array("file".utf8), directory: false)
 
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("hello".utf8)), 5)
-    XCTAssertEqual(try volume.write(file, offset: .max, bytes: Array(" world".utf8)), 6)
-    XCTAssertEqual(try volume.read(file, offset: 0, count: 64), Array("hello world".utf8))
-    XCTAssertEqual(try volume.attributes(file).size, 11)
+    // Base 9P has no append-open or append-write transaction. A length read
+    // followed by a positioned write would race another writer, so the
+    // volume tells the truth instead of emulating A.5's atomic append.
+    XCTAssertThrowsError(try volume.write(file, offset: .max, bytes: Array(" world".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 64), Array("hello".utf8))
+    XCTAssertEqual(try volume.attributes(file).size, 5)
 
     let first = try XCTUnwrap(try volume.entry(parent: directory, index: 0))
     XCTAssertEqual(first.name, Array("file".utf8))
@@ -181,7 +186,7 @@ final class NinePVolumeTests: XCTestCase {
   /// A small negotiated message size forces the volume to respect both the
   /// frame overhead and the server iounit. Data beyond one message still has
   /// correct positional semantics because callers can issue successive A.5
-  /// writes; append, which may not be split, refuses beyond one transaction.
+  /// writes; base 9P append has no truthful wire operation at any size.
   func testSmallMessageBoundAndScaleDirectory() throws {
     let (volume, transport) = try volume(maximumMessageBytes: 128)
     let directory = try volume.create(parent: volume.root, name: Array("many".utf8), directory: true)
@@ -199,13 +204,32 @@ final class NinePVolumeTests: XCTestCase {
     let input = [UInt8](repeating: 0xa5, count: 300)
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: input), input.count)
     XCTAssertEqual(try volume.read(file, offset: 0, count: input.count), input)
-    // Append has stronger semantics: because base 9P cannot atomically write
-    // more than one maximum message in one transaction, too-large append is
-    // refused before any prefix is published.
+    // Base 9P cannot append atomically even when the bytes fit one frame:
+    // the client cannot atomically learn the end and write there.
+    XCTAssertThrowsError(try volume.write(file, offset: .max, bytes: input)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertEqual(try volume.attributes(file).size, UInt64(input.count))
+  }
+
+  /// 9P2000.L append uses the server-side open mode, not a client-read EOF:
+  /// the wire peer itself sees the append authority and applies the write at
+  /// the live end. Input too large for one 9P transaction is refused before
+  /// a prefix because several positioned transactions would not be one
+  /// server-atomic A.5 append.
+  func testLinuxAppendUsesOpenAppendAndRefusesSplitInput() throws {
+    let (volume, transport) = try volume(maximumMessageBytes: 128, linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("log".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("start".utf8)), 5)
+    XCTAssertEqual(try volume.write(file, offset: .max, bytes: Array("+end".utf8)), 4)
+    XCTAssertTrue(transport.appendOpenSeen)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 32), Array("start+end".utf8))
+
+    let input = [UInt8](repeating: 0x5a, count: 300)
     XCTAssertThrowsError(try volume.write(file, offset: .max, bytes: input)) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .noSpace)
     }
-    XCTAssertEqual(try volume.attributes(file).size, UInt64(input.count))
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 320), Array("start+end".utf8))
   }
 
   /// Exercises the negotiated 9P2000.L dialect end to end through wire-level
@@ -213,14 +237,16 @@ final class NinePVolumeTests: XCTestCase {
   /// lcreate/lopen write data, setattr resizes, renameat crosses directories,
   /// statfs answers capacity and fsync completes the A.5 sync request.
   func testLinuxDialectOperationsAndStatistics() throws {
-    let (volume, _) = try volume(linux: true)
+    let (volume, transport) = try volume(linux: true)
     let source = try volume.create(parent: volume.root, name: Array("source".utf8), directory: true)
     let destination = try volume.create(parent: volume.root, name: Array("destination".utf8), directory: true)
     let file = try volume.create(parent: source, name: Array("file".utf8), directory: false)
 
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("linux".utf8)), 5)
-    XCTAssertEqual(try volume.read(file, offset: 0, count: 20), Array("linux".utf8))
-    XCTAssertEqual(try volume.attributes(file).size, 5)
+    XCTAssertEqual(try volume.write(file, offset: .max, bytes: Array("!".utf8)), 1)
+    XCTAssertTrue(transport.appendOpenSeen)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 20), Array("linux!".utf8))
+    XCTAssertEqual(try volume.attributes(file).size, 6)
     XCTAssertEqual(try volume.entry(parent: source, index: 0)?.id, file)
 
     try volume.resize(file, to: 3)

@@ -15,9 +15,11 @@ private func freezeTestLaunch() -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: .aarch64,
     identity: ProcessIdentity(
-      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false),
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: false),
     entitlements: 0, entitlementCeiling: 0, keys: freezeTestKeys(),
-    memoryTagging: .disabled, vscale: 0,
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: ProcessShadowStackConfiguration(
       isa: .aarch64, hardwareShadowStackPresent: true)!,
     syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
@@ -31,7 +33,11 @@ private func freezeTestThread(id: UInt64, tcb: UInt64? = nil) -> ThreadCreateCon
   let stackBytes = page * 8
   let top = base + stackBytes
   let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: .aarch64)!
-  let threadControl = tcb ?? (0x40_0000 + id * 0x1000)
+  // Keep the default control allocation adjacent to this thread's own
+  // stack. A fixed process-wide range intersects the high scale ordinals'
+  // guarded stacks, making the input invalid before freeze behavior is under
+  // test.
+  let threadControl = tcb ?? (top + page)
   return ThreadCreateContract(
     isa: .aarch64, entry: 0x1100, argument: 0, stackPointer: top, tcb: threadControl,
     userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
@@ -42,7 +48,12 @@ private func freezeTestThread(id: UInt64, tcb: UInt64? = nil) -> ThreadCreateCon
 }
 
 private func freezeTestRuntime(id: UInt64, tcb: UInt64? = nil) -> ThreadRuntimeState {
-  ThreadRuntimeState(isa: .aarch64, tcb: tcb ?? (0x40_0000 + id * 0x1000))!
+  let page = TaskISA.aarch64.pageSize
+  let base = page * (32 + id * 16)
+  let defaultControl = base + page * 8 + page
+  return ThreadRuntimeState(
+    isa: .aarch64, tcb: tcb ?? defaultControl,
+    availableUnits: .architecturallyPossible(for: .aarch64))!
 }
 
 private func freezeTestResources() -> ProcessResourceSummary {
@@ -72,11 +83,17 @@ private func withFreezeComposition<T>(
   return try threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
     try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
       try freezeStorage.withUnsafeMutableBufferPointer { freezeBuffer in
+        var jobs = JobTable(storage: jobBuffer)
+        var freeze = JobFreezeController(storage: freezeBuffer)
+        let rootCreated = jobs.createRoot(id: 1, policy: freezeTestPolicy(maxThreads: maximumThreads))
+        let childCreated = jobs.createJob(parent: 1, id: 2, policy: freezeTestPolicy(maxThreads: maximumThreads))
+        #expect(rootCreated)
+        #expect(childCreated)
         guard var lifecycle = ProcessExecutionLifecycle(
           threadStorage: threadBuffer,
           launch: freezeTestLaunch(),
           job: 2,
-          isMain: false,
+          jobs: jobs,
           startTime: 0,
           initialResidentBytes: 0,
           initialMappedBytes: 0,
@@ -84,12 +101,6 @@ private func withFreezeComposition<T>(
           mainThreadContract: freezeTestThread(id: 1),
           mainThreadRuntime: freezeTestRuntime(id: 1))
         else { throw FreezeCompositionTestFailure.construction }
-        var jobs = JobTable(storage: jobBuffer)
-        var freeze = JobFreezeController(storage: freezeBuffer)
-        let rootCreated = jobs.createRoot(id: 1, policy: freezeTestPolicy(maxThreads: maximumThreads))
-        let childCreated = jobs.createJob(parent: 1, id: 2, policy: freezeTestPolicy(maxThreads: maximumThreads))
-        #expect(rootCreated)
-        #expect(childCreated)
         return try body(&lifecycle, &jobs, &freeze)
       }
     }
@@ -122,7 +133,8 @@ private func startFreezeTestThread(
     let secondLocation = freeze.location(of: 2)
     #expect(secondLocation == .outsideKernel)
 
-    let mismatched = ThreadRuntimeState(isa: .aarch64, tcb: 0x90_0000)!
+    let mismatched = ThreadRuntimeState(
+      isa: .aarch64, tcb: 0x90_0000, availableUnits: .architecturallyPossible(for: .aarch64))!
     let mismatchOutcome = lifecycle.admitThreadWithFreeze(
       id: 3, contract: freezeTestThread(id: 3), runtime: mismatched,
       jobs: &jobs, freeze: &freeze)
@@ -131,6 +143,32 @@ private func startFreezeTestThread(
     let liveCount = lifecycle.liveThreadCount
     #expect(!thirdRegistered)
     #expect(liveCount == 2)
+  }
+}
+
+@Test func freezeAdmissionRollsBackWhenInheritedQoSCeilingRefuses() throws {
+  try withFreezeComposition(
+    threadCapacity: 3, freezeCapacity: 3, maximumThreads: 3
+  ) { lifecycle, jobs, freeze in
+    let mainThreadRegistered = lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs)
+    #expect(mainThreadRegistered)
+    let lowered = JobPolicy(
+      memoryLimit: .max, jetsamBand: 0, qosCeiling: 1,
+      cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
+      ioCeiling: .max, maximumProcesses: 64,
+      maximumThreadsPerProcess: 3, maximumHandlesPerProcess: 1_024,
+      entitlementCeiling: .max, killOnClose: false)!
+    #expect(jobs.tightenPolicy(of: 1, to: lowered) == .tightened)
+    let admission = lifecycle.admitThreadWithFreeze(
+      id: 2, contract: freezeTestThread(id: 2), runtime: freezeTestRuntime(id: 2),
+      jobs: &jobs, freeze: &freeze)
+    #expect(admission == .qosCeilingExceeded)
+    let secondRegistered = freeze.containsThread(2)
+    let liveCount = lifecycle.liveThreadCount
+    let activeCount = lifecycle.activeThreadCount
+    #expect(!secondRegistered)
+    #expect(liveCount == 1)
+    #expect(activeCount == 1)
   }
 }
 
@@ -150,6 +188,38 @@ private func startFreezeTestThread(
     #expect(liveCount == 1)
     #expect(activeCount == 1)
     #expect(!secondRegistered)
+  }
+}
+
+@Test func freezeAdmissionRequiresInitialUserMemoryOwnershipBeforeEitherMembership() throws {
+  try withFreezeComposition(
+    threadCapacity: 2, freezeCapacity: 2, maximumThreads: 2
+  ) { lifecycle, jobs, freeze in
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(lifecycle.admitThreadWithFreezeAndMemoryOwnership(
+      id: 2, contract: freezeTestThread(id: 2), runtime: freezeTestRuntime(id: 2),
+      jobs: &jobs, freeze: &freeze,
+      memoryOwnsGuardedUserStack: { _, _, _ in false },
+      memoryOwnsWritableControlBlock: { _ in true }
+    ) == .unownedMemory)
+    let unownedSecondRegistered = freeze.containsThread(2)
+    let unownedActiveCount = lifecycle.activeThreadCount
+    #expect(!unownedSecondRegistered)
+    #expect(unownedActiveCount == 1)
+
+    guard case .admitted = lifecycle.admitThreadWithFreezeAndMemoryOwnership(
+      id: 2, contract: freezeTestThread(id: 2), runtime: freezeTestRuntime(id: 2),
+      jobs: &jobs, freeze: &freeze,
+      memoryOwnsGuardedUserStack: { _, _, _ in true },
+      memoryOwnsWritableControlBlock: { _ in true }
+    ) else {
+      Issue.record("proved freeze-aware admission refused")
+      return
+    }
+    let provedSecondRegistered = freeze.containsThread(2)
+    let provedActiveCount = lifecycle.activeThreadCount
+    #expect(provedSecondRegistered)
+    #expect(provedActiveCount == 2)
   }
 }
 
@@ -233,9 +303,26 @@ private func startFreezeTestThread(
     let thaw = freeze.thaw(2, in: &jobs) { _ in true }
     #expect(thaw == .complete(released: 0))
 
-    let drain = lifecycle.drainEndedThreadsWithFreeze(maximum: 1, freeze: &freeze) { _ in true }
+    var kernelReleases = 0
+    var userReleases = 0
+    let drain = lifecycle.drainEndedThreadResourcesWithFreeze(
+      maximum: 1,
+      freeze: &freeze,
+      releaseKernelResources: { _ in
+        kernelReleases += 1
+        return true
+      },
+      releaseUserResources: { _ in
+        userReleases += 1
+        return true
+      })
     let stillRegistered = freeze.containsThread(1)
     #expect(drain.retired == 1)
+    #expect(drain.kernelResourceCommits == 1)
+    #expect(drain.userResourceCommits == 0)
+    #expect(drain.retainedUserResources == 1)
+    #expect(kernelReleases == 1)
+    #expect(userReleases == 0)
     #expect(!stillRegistered)
   }
 }

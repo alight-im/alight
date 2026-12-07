@@ -97,6 +97,21 @@ probe_machine_ready:
 6:  test $0x80000000, %ecx        /* CPUID.7.0:ECX bit 31: PKS */
     jz 7f
     or $0x1000000, %rax           /* PKS */
+    /* Dormant supervisor-key policy is positive residue where the register
+     * exists.  Its master PKS bit is already armed above; IA32_PKRS itself
+     * accepts every per-key access/disable pair independently of whether the
+     * few scalar instructions before the jump use keyed memory. */
+    test $0x80000000, %ecx          /* CPUID.7.0:ECX bit 31: PKS */
+    jz 71f
+    mov %eax, %r13d                 /* keep the CR4 controls being assembled */
+    mov %ecx, %r12d                 /* keep the leaf-7 feature word */
+    mov $0x55555555, %eax           /* alternate access-disable/write-disable pairs */
+    xor %edx, %edx
+    mov $0x6e1, %ecx                /* IA32_PKRS */
+    wrmsr
+    mov %r13d, %eax
+    mov %r12d, %ecx
+71:
 7:  test $1, %ebx                 /* CPUID.7.0:EBX bit 0: FSGSBASE */
     jz 8f
     or $0x10000, %rax             /* FSGSBASE */
@@ -336,6 +351,132 @@ _start:
     shl $32, %rdx
     or %rdx, %rax
     mov %rax, probe_evidence_words + 432(%rip)
+    /* Compatibility SYSCALL and SYSENTER evidence is vendor-exact rather
+     * than one unconditional bank.  CSTAR is execution control only in the
+     * AMD compatibility-SYSCALL composition; SYSENTER reaches long-mode
+     * user execution only in Intel's composition.  Words for the surface
+     * absent from the executing vendor stay zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x68747541, %ebx           /* "Auth" */
+    jne .Lprobe_user_entry_try_intel
+    cmp $0x69746e65, %edx           /* "enti" */
+    jne .Lprobe_user_entry_sampled
+    cmp $0x444d4163, %ecx           /* "cAMD" */
+    jne .Lprobe_user_entry_sampled
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lprobe_user_entry_sampled
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* extended SYSCALL/SYSRET */
+    jz .Lprobe_user_entry_sampled
+    mov $0xc0000083, %ecx           /* IA32_CSTAR */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 424(%rip)
+    jmp .Lprobe_user_entry_sampled
+.Lprobe_user_entry_try_intel:
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lprobe_user_entry_sampled
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lprobe_user_entry_sampled
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lprobe_user_entry_sampled
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* SEP */
+    jz .Lprobe_user_entry_sampled
+    mov $0x174, %ecx                /* IA32_SYSENTER_CS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 488(%rip)
+    mov $0x175, %ecx                /* IA32_SYSENTER_ESP */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 496(%rip)
+    mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 504(%rip)
+.Lprobe_user_entry_sampled:
+    /* IA32_TSC_ADJUST is machine-visible time-base residue.  Where the
+     * mechanism is absent the evidence page's zero padding is the exact
+     * absent-feature representation. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_tsc_adjust_sampled
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $2, %ebx                   /* TSC_ADJUST */
+    jz .Lprobe_tsc_adjust_sampled
+    mov $0x3b, %ecx                 /* IA32_TSC_ADJUST */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 512(%rip)
+.Lprobe_tsc_adjust_sampled:
+    /* IA32_TSC_AUX is processor-identity composition returned through
+     * RDTSCP or RDPID.  Absence of both consumers has the same zero-padding
+     * representation. */
+    xor %r12d, %r12d
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_tsc_aux_extended
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %ecx            /* RDPID */
+    jz .Lprobe_tsc_aux_extended
+    mov $1, %r12d
+.Lprobe_tsc_aux_extended:
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lprobe_tsc_aux_test
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x8000000, %edx           /* RDTSCP */
+    jz .Lprobe_tsc_aux_test
+    mov $1, %r12d
+.Lprobe_tsc_aux_test:
+    test %r12d, %r12d
+    jz .Lprobe_tsc_aux_sampled
+    mov $0xc0000103, %ecx           /* IA32_TSC_AUX */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 520(%rip)
+.Lprobe_tsc_aux_sampled:
+    /* IA32_PAT at the same first instruction.  The evidence word is separate
+     * from the sample because zero is both the absent-feature padding and a
+     * possible malformed register value; CPUID leaf 1 is architectural on
+     * every x64 processor. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000, %edx             /* PAT */
+    jz .Lprobe_pat_sampled
+    mov $1, %eax
+    mov %rax, probe_evidence_words + 528(%rip)
+    mov $0x277, %ecx                /* IA32_PAT */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 536(%rip)
+.Lprobe_pat_sampled:
     mov %cr0, %rax
     mov %rax, probe_evidence_words + 8(%rip)
     mov %cr3, %rax
@@ -360,6 +501,20 @@ _start:
     xor %ecx, %ecx
     cpuid
     mov %ecx, %r12d
+    /* IA32_PKRS at the same first instruction, zero-padded where supervisor
+     * protection keys do not exist. Dormant nonzero pairs would become live
+     * policy when this kernel enabled PKS, so they are entry evidence rather
+     * than mere register contents. Sample before the conditional MSR banks:
+     * FRED's subleaf absence must not erase evidence of PKS ownership. */
+    test $0x80000000, %r12d           /* PKS */
+    jz .Lprobe_pkrs_sampled
+    mov $0x6e1, %ecx                  /* IA32_PKRS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 480(%rip)
+.Lprobe_pkrs_sampled:
+    mov %r12d, %ecx
     test $0x100080, %ecx            /* CET_IBT or CET_SS */
     jz .Lprobe_common_cet_sampled
     mov $0x6a0, %ecx                /* IA32_U_CET */
@@ -536,6 +691,62 @@ _start:
     or $32, %r8d
 .Lprobe_speculation_sample:
     mov %r8, probe_evidence_words + 448(%rip)
+    /* XCR0 is the component mask under which the first XSAVE composition of
+     * this kernel would run.  OSXSAVE itself is entry evidence already
+     * recorded in the CR4 sample, so the measurement may open it only long
+     * enough for the architecturally controlled read and must close it again
+     * before any composition could mistake measurement for entry state. */
+    mov %cr4, %rax
+    bts $18, %rax
+    mov %rax, %cr4
+    xor %ecx, %ecx
+    xgetbv
+    mov %eax, %r9d
+    mov %cr4, %rax
+    btr $18, %rax
+    mov %rax, %cr4
+    mov %r9d, %eax
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 456(%rip)
+    /* IA32_XSS independently selects supervisor XSAVE components.  It is
+     * observable only where XSAVES exists; otherwise the zero padding is the
+     * fixed-width evidence of a feature whose residue cannot architecturally
+     * exist.  CPUID is safe here for the same reason as the XCR0 measurement:
+     * every inherited general register has already been recorded. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_xss_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $8, %eax                   /* XSAVES/XRSTORS */
+    jz .Lprobe_xss_done
+    mov $0xda0, %ecx                /* IA32_XSS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 464(%rip)
+.Lprobe_xss_done:
+    /* IA32_XFD is the stopped thread's lazy-component control.  It has the
+     * same absent-feature zero-padding rule as XSS and is sampled before the
+     * entered kernel publishes its first per-thread vector policy. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_xfd_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10, %eax                /* XFD */
+    jz .Lprobe_xfd_done
+    mov $0x1c4, %ecx                /* IA32_XFD */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 472(%rip)
+.Lprobe_xfd_done:
     mov %r8d, %eax
     and $13, %eax                   /* a persistent control exists */
     jz .Lprobe_speculation_done
@@ -832,6 +1043,220 @@ function probe_enter_trampoline
     mov $8, %eax
     mov $0xc0000081, %ecx           /* IA32_STAR */
     wrmsr
+    /* Poison exactly the vendor's executable compatibility/user-entry
+     * surface: CSTAR in AMD's compatibility-SYSCALL composition, or the
+     * complete Intel SYSENTER selector, stack and target file.  Neither
+     * entry runs in the few instructions before the jump; the entered zero
+     * sample proves the copy removed control rather than inheriting a
+     * machine that happened to be reset. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x68747541, %ebx           /* "Auth" */
+    jne .Lprobe_user_entry_try_intel_poison
+    cmp $0x69746e65, %edx           /* "enti" */
+    jne .Lprobe_user_entry_poison_done
+    cmp $0x444d4163, %ecx           /* "cAMD" */
+    jne .Lprobe_user_entry_poison_done
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lprobe_user_entry_poison_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* extended SYSCALL/SYSRET */
+    jz .Lprobe_user_entry_poison_done
+    mov $0x1000, %eax
+    xor %edx, %edx
+    mov $0xc0000083, %ecx           /* IA32_CSTAR */
+    wrmsr
+    jmp .Lprobe_user_entry_poison_done
+.Lprobe_user_entry_try_intel_poison:
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lprobe_user_entry_poison_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lprobe_user_entry_poison_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lprobe_user_entry_poison_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* SEP */
+    jz .Lprobe_user_entry_poison_done
+    mov $8, %eax
+    xor %edx, %edx
+    mov $0x174, %ecx                /* IA32_SYSENTER_CS */
+    wrmsr
+    mov $0x1000, %eax
+    mov $0x175, %ecx                /* IA32_SYSENTER_ESP */
+    wrmsr
+    mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
+    wrmsr
+.Lprobe_user_entry_poison_done:
+    /* Positive time-base residue where the machine implements TSC_ADJUST.
+     * No timestamp instruction runs before the jump; the entered zero sample
+     * proves the copy removed the replaced kernel's offset. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_tsc_adjust_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $2, %ebx                   /* TSC_ADJUST */
+    jz .Lprobe_tsc_adjust_poison_done
+    mov $0x1000, %eax
+    xor %edx, %edx
+    mov $0x3b, %ecx                 /* IA32_TSC_ADJUST */
+    wrmsr
+.Lprobe_tsc_adjust_poison_done:
+    /* Positive processor-identity residue where RDTSCP or RDPID exists.
+     * Neither instruction runs before the jump; the entered zero sample
+     * proves the copy removed the replaced kernel's auxiliary value. */
+    xor %r12d, %r12d
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_tsc_aux_poison_extended
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %ecx            /* RDPID */
+    jz .Lprobe_tsc_aux_poison_extended
+    mov $1, %r12d
+.Lprobe_tsc_aux_poison_extended:
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lprobe_tsc_aux_poison_test
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x8000000, %edx           /* RDTSCP */
+    jz .Lprobe_tsc_aux_poison_test
+    mov $1, %r12d
+.Lprobe_tsc_aux_poison_test:
+    test %r12d, %r12d
+    jz .Lprobe_tsc_aux_poison_done
+    mov $0x1000, %eax
+    xor %edx, %edx
+    mov $0xc0000103, %ecx           /* IA32_TSC_AUX */
+    wrmsr
+.Lprobe_tsc_aux_poison_done:
+    /* Positive vector-state-control residue.  Tarwin's admitted machine has
+     * XSAVE and AVX, so opening the architectural control long enough to
+     * remove AVX from XCR0 is safe in these few scalar instructions.  Then
+     * arm CR0.EM/TS while OSXSAVE remains open.  The copied trampoline must
+     * restore the boot vector baseline before its own XSETBV; the entered kernel's
+     * exact evidence is proof of that restoration rather than reset state. */
+    mov %cr4, %rax
+    bts $9, %rax                    /* OSFXSR */
+    bts $10, %rax                   /* OSXMMEXCPT */
+    bts $18, %rax                   /* OSXSAVE */
+    mov %rax, %cr4
+    mov $3, %eax                    /* x87 and SSE, but not AVX */
+    xor %edx, %edx
+    xor %ecx, %ecx
+    xsetbv
+    /* Positive supervisor-extended-state residue where the machine has both
+     * XSAVES and supervisor shadow stacks: component 12 is CET_S in
+     * IA32_XSS.  On a machine without either feature the residue cannot be
+     * installed architecturally, so the zero sample is absence rather than a
+     * skipped positive case; host predicate tests cover the nonzero refusal. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_xss_poison_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $8, %eax                   /* XSAVES/XRSTORS */
+    jz .Lprobe_xss_poison_done
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_xss_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80, %ecx                /* CET_SS */
+    jz .Lprobe_xss_poison_done
+    mov $0x1000, %eax               /* XSAVE component 12: CET supervisor state */
+    xor %edx, %edx
+    mov $0xda0, %ecx                /* IA32_XSS */
+    wrmsr
+.Lprobe_xss_poison_done:
+    /* Positive lazy-component residue where XFD exists: bit 18 is the
+     * XTILEDATA first-use fault of the stopped thread.  The trampoline must
+     * return the control to the reset handoff rather than carrying that
+     * thread policy across kernels. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_xfd_poison_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10, %eax                /* XFD */
+    jz .Lprobe_xfd_poison_done
+    mov $0x40000, %eax              /* XSAVE component 18: XTILEDATA */
+    xor %edx, %edx
+    mov $0x1c4, %ecx                /* IA32_XFD */
+    wrmsr
+.Lprobe_xfd_poison_done:
+    /* Refresh dormant supervisor-key residue immediately before the jump as
+     * well. The startup-time poison above proves nothing if a later control
+     * path rewrote the register; this machine-enumerated write makes the
+     * entered zero sample direct evidence of the copied trampoline's reset. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_pkrs_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000000, %ecx            /* PKS */
+    jz .Lprobe_pkrs_poison_done
+    mov $0x55555555, %eax
+    xor %edx, %edx
+    mov $0x6e1, %ecx                  /* IA32_PKRS */
+    wrmsr
+.Lprobe_pkrs_poison_done:
+    /* Positive memory-type and cache-control residue.  Write-combining is a
+     * legal type in every PAT entry and differs from the architectural reset
+     * table in every entry, while the few instructions before the jump perform
+     * no data memory write whose caching behaviour matters.  The copied
+     * trampoline must restore the exact reset PAT rather than merely close a
+     * master enable.  CR0.CD/NW are then both armed: they are independent
+     * memory controls of the old kernel, and the conditional writeback-
+     * invalidate in the copied trampoline is part of the handoff being
+     * exercised rather than a performance shortcut around dirty cache state. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000, %edx             /* PAT */
+    jz .Lprobe_pat_poison_done
+    mov $0x01010101, %eax           /* every entry WC rather than the reset table */
+    mov %eax, %edx
+    mov $0x277, %ecx                /* IA32_PAT */
+    wrmsr
+.Lprobe_pat_poison_done:
+    mov %cr0, %rax
+    bts $30, %rax                   /* CD */
+    bts $29, %rax                   /* NW */
+    mov %rax, %cr0
+    /* CPUID and WRMSR consume rcx and rdx; restore the two architectural
+     * inputs those registers carry before the remaining residue setup. */
+    mov %r10, %rdx
+    mov %r11, %rcx
+    /* OSXSAVE deliberately remains open here: the copied trampoline must
+     * use it for its own XCR0 reset and then close it again for the entry
+     * baseline rather than merely finding the control closed. */
+    mov %cr0, %rax
+    bts $2, %rax                    /* EM */
+    bts $3, %rax                    /* TS */
+    mov %rax, %cr0
   mov %r8, %rdi
     mov %r9, %rsi
     mov %r10, %rdx
@@ -856,11 +1281,32 @@ function probe_enter_trampoline
      * proves the copied page removed control of that failure edge rather
      * than observing a reset table. */
     lidt probe_gdtr(%rip)
-    /* Leave user timestamp-counter access open as positive residue.  The
-     * trampoline owns the inverted control: its entered evidence must have
-     * CR4.TSD set, fail closed, before the next kernel publishes a grant. */
+    /* Leave user timestamp-counter and performance-counter access open as
+     * positive residue, and enable Key Locker or user-interrupt instruction
+     * state where the machine enumerates it.  The trampoline owns every
+     * polarity here: TSD must become set fail closed, while PCE, KL and
+     * UINTR must be gone rather than carried as the entered kernel's first
+     * user/instruction composition. */
     mov %cr4, %rax
-    btr $2, %rax
+    btr $2, %rax                    /* TSD clear: user RDTSC open */
+    bts $8, %rax                    /* PCE set: user RDPMC open */
+    mov %rax, %r12
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lpoison_cr4_write
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800000, %ecx            /* CPUID.7.0:ECX bit 23: Key Locker */
+    jz .Lpoison_uintr
+    bts $19, %r12                   /* KL */
+.Lpoison_uintr:
+    test $0x20, %edx                /* CPUID.7.0:EDX bit 5: user interrupts */
+    jz .Lpoison_cr4_write
+    bts $25, %r12                   /* UINTR */
+.Lpoison_cr4_write:
+    mov %r12, %rax
     mov %rax, %cr4
     stac
     movabs $0x5151515151515151, %rax
@@ -894,7 +1340,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 456
+probe_evidence_words: .zero 544
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

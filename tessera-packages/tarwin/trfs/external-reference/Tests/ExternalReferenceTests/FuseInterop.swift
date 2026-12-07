@@ -68,6 +68,25 @@ final class FuseProcessTransport: FuseMessageTransport {
   }
 }
 
+private final class InteropCpuMappings {
+  var events: [String] = []
+  var nextToken: UInt64 = 1
+
+  var boundary: VirtioFSDaxCpuBoundary {
+    VirtioFSDaxCpuBoundary(
+      map: { [self] offset, length, writable in
+        let token = nextToken
+        nextToken += 1
+        events.append("map:\(token):\(offset):\(length):\(writable ? "write" : "read")")
+        return token
+      },
+      unmap: { [self] token in
+        events.append("unmap:\(token)")
+        return true
+      })
+  }
+}
+
 /// Wire-interoperability evidence for the virtio-fs/FUSE client: the Swift
 /// volume speaking real FUSE 7.34 frames to `tools/fuse_ref.py`, a
 /// dependency-free second implementation of the server side sharing no code
@@ -130,6 +149,19 @@ final class FuseInteropTests: XCTestCase {
     }
     XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("badlink".utf8)))
 
+    // FALLOCATE's backing-reservation mode is invisible in memory, but
+    // hole punching and zero range have exact visible byte behavior while
+    // KEEP_SIZE forbids EOF movement. The independent server must implement
+    // those semantics rather than merely acknowledging the opcode.
+    let allocated = try mounted.create(parent: mounted.root, name: Array("allocated".utf8), directory: false)
+    XCTAssertEqual(try mounted.write(allocated, offset: 0, bytes: Array("abcdef".utf8)), 6)
+    try mounted.allocate(allocated, at: 1, length: 3, options: 1)
+    XCTAssertEqual(try mounted.read(allocated, offset: 0, count: 6), [97, 0, 0, 0, 101, 102])
+    try mounted.allocate(allocated, at: 4, length: 2, options: 2)
+    XCTAssertEqual(try mounted.read(allocated, offset: 0, count: 6), [97, 0, 0, 0, 0, 0])
+    try mounted.allocate(allocated, at: 0, length: 128 * 1024, options: 0)
+    XCTAssertEqual(try mounted.attributes(allocated).size, 6)
+
     let other = try mounted.create(parent: mounted.root, name: Array("other".utf8), directory: false)
     XCTAssertEqual(try mounted.write(other, offset: 0, bytes: [2]), 1)
     try mounted.rename(
@@ -170,5 +202,41 @@ final class FuseInteropTests: XCTestCase {
       XCTAssertEqual(try mounted.lookup(parent: mounted.root, name: Array("file".utf8)), file)
     }
     XCTAssertTrue(try mounted.read(file, offset: 0, count: 1).isEmpty)
+  }
+
+  /// DAX setup/removal crosses the same independent wire implementation:
+  /// INIT negotiates MAP_ALIGNMENT, SETUPMAPPING carries the exact aligned
+  /// file/window range and authorizing handle, CPU unmapping precedes
+  /// REMOVEMAPPING, and successful removal releases exactly that handle.
+  func testDaxMappingLifecycleAgainstIndependentServer() throws {
+    let transport = try FuseProcessTransport(python: python(), script: script)
+    let client = FuseClient(transport: transport)
+    let mounted = try FuseVolume(client: client, wantedFuseFlags: FuseWire.mapAlignmentFlag)
+    let session = try XCTUnwrap(client.session)
+    XCTAssertEqual(session.mapAlignment, 12)
+
+    let recorder = InteropCpuMappings()
+    let window = try XCTUnwrap(VirtioFSDaxWindow(length: 2 * 4096, session: session, cpu: recorder.boundary))
+    let file = try mounted.create(parent: mounted.root, name: Array("dax".utf8), directory: false)
+    XCTAssertEqual(try mounted.write(file, offset: 0, bytes: [UInt8](repeating: 90, count: 8192)), 8192)
+
+    let mapping = try mounted.setupDaxMapping(
+      file, window: window, fileOffset: 0, length: 4096, access: .readWrite)
+    XCTAssertEqual(mapping.length, 4096)
+    XCTAssertEqual(recorder.events.count, 1)
+    XCTAssertTrue(recorder.events[0].hasSuffix(":write"))
+
+    try window.remove(mapping, client: client)
+    XCTAssertEqual(recorder.events.count, 2)
+    XCTAssertTrue(recorder.events[1].hasPrefix("unmap:"))
+
+    // The removed window extent is reusable. The independent server treats
+    // SETUPMAPPING overlap as atomic replacement and REMOVEMAPPING as a
+    // window-range edit, so successful reuse crosses the real operation
+    // shape rather than a client-only allocator fiction.
+    let again = try mounted.setupDaxMapping(
+      file, window: window, fileOffset: 4096, length: 4096, access: .read)
+    XCTAssertEqual(again.windowOffset, mapping.windowOffset)
+    try window.remove(again, client: client)
   }
 }

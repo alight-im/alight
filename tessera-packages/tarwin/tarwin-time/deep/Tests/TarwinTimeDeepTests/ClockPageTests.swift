@@ -14,7 +14,7 @@ final class DeepClockPageTests: XCTestCase {
   ) -> DeepTimePageClock? {
     DeepTimePageClock(
       freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
-      verificationCounter: 0)
+      verificationCounter: { 0 })
   }
 
   func testInitialPublicationIsReadableWithoutALock() throws {

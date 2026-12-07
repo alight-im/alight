@@ -46,17 +46,17 @@ func confidentialEndpointKeys(epoch: UInt64 = 117) throws -> MigrationProvisione
 }
 
 func makeConfidentialEndpoints(
-  keys: MigrationProvisionedKeys, epoch: UInt64 = 117
+  keys: MigrationProvisionedKeys, epoch: UInt64 = 117, memoryBytes: UInt64 = 4 * 4096
 ) throws -> (
   source: MigrationConfidentialSourceEndpoint,
   destination: MigrationConfidentialDestinationEndpoint
 ) {
   let sourceTransfer = try #require(
     MigrationSourceTransfer(
-      epoch: epoch, memoryBytes: 4 * 4096, pageShift: 12, cpuCount: 2, requiredDevices: 0b10))
+      epoch: epoch, memoryBytes: memoryBytes, pageShift: 12, cpuCount: 2, requiredDevices: 0b10))
   let destinationTransfer = try #require(
     MigrationDestinationTransfer(
-      epoch: epoch, memoryBytes: 4 * 4096, pageShift: 12, cpuCount: 2, requiredDevices: 0b10))
+      epoch: epoch, memoryBytes: memoryBytes, pageShift: 12, cpuCount: 2, requiredDevices: 0b10))
   return try (
     #require(MigrationConfidentialSourceEndpoint(transfer: sourceTransfer, keys: keys)),
     #require(MigrationConfidentialDestinationEndpoint(transfer: destinationTransfer, keys: keys))

@@ -21,7 +21,7 @@ import Testing
   #expect(canonical.length == UInt64(image.count))
   #expect(canonical.layout.executableBytes == UInt64(verifiedX64Text.count))
   #expect(canonical.manifest.hook == .audit)
-  #expect(canonical.manifest.hookIdentifier == 5)
+  #expect(canonical.manifest.hookIdentifier == ProbeCanonicalHookSet.kernelWide.audit)
   #expect(canonical.manifest.mapCount == 2)
 }
 

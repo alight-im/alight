@@ -336,10 +336,51 @@ final class DeepCPUTimerQueueTests: XCTestCase {
     }
   }
 
+  func testThreadRemoteMigrationCarriesSourceAndDestinationKickEvidence() throws {
+    try withThreadMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 200, consumedCPUTime: 0, at: now,
+          tolerance: .interactive, slack: 10, cookie: 1))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 300, consumedCPUTime: 0, at: now, tolerance: .strict, cookie: 2))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+      _ = sourceQueue.publishAccountingAndReplan(
+        into: &sourceLane, key: sourceKey, consumedCPUTime: 0, at: now,
+        clock: clock, hardware: &hardwareReference)
+      XCTAssertEqual(hardware.programmed, 210)
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        consumedCPUTime: 0, at: now, clock: clock, counter: 0, output: entries)
+
+      XCTAssertEqual(
+        migrated.batch, DeepCPUTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(
+        migrated.sourceNeed,
+        DeepRemoteComparatorNeed(action: .none, uncertain: false))
+      XCTAssertEqual(
+        migrated.destinationNeed,
+        DeepRemoteComparatorNeed(action: .program(counter: 210), uncertain: false))
+      XCTAssertEqual(entries[0].cookie, 1)
+      XCTAssertEqual(sourceQueue.count, 1)
+      XCTAssertEqual(destinationQueue.count, 1)
+    }
+  }
+
   func testMigrationRejectsAWrongLaneDomainBeforeAnyExport() throws {
     try withThreadMigrationComposition {
       sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
-      let now = SystemTime(monotonic: 0, boot: 0, utc: nil)
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
       _ = try XCTUnwrap(
         sourceQueue.arm(
           deadline: 200, consumedCPUTime: 0, at: now, tolerance: .strict, cookie: 1))
@@ -347,12 +388,15 @@ final class DeepCPUTimerQueueTests: XCTestCase {
       let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
       defer { entries.deallocate() }
 
-      let batch = destinationQueue.migrateTimersAndPublish(
+      let batch = destinationQueue.migrateTimersAndRemoteNeed(
         from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
         into: &destinationLane, key: wrong,
-        consumedCPUTime: 0, at: now, output: entries)
+        consumedCPUTime: 0, at: now, clock: clock, counter: 0, output: entries)
 
-      XCTAssertEqual(batch, DeepCPUTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+      XCTAssertEqual(
+        batch.batch, DeepCPUTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+      XCTAssertNil(batch.sourceNeed)
+      XCTAssertNil(batch.destinationNeed)
       XCTAssertEqual(sourceQueue.count, 1)
       XCTAssertEqual(destinationQueue.count, 0)
     }
@@ -379,6 +423,146 @@ final class DeepCPUTimerQueueTests: XCTestCase {
 
       XCTAssertNotNil(result.mutation)
       XCTAssertEqual(hardware.events, ["mask", "read", "program:201", "restore:77"])
+    }
+  }
+
+  func testThreadRemoteMutationCarriesExactKickEvidence() throws {
+    try withLaneAndThreadQueue { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+
+      let armed = queue.armAndRemoteNeed(
+        into: &lane, key: source, deadline: 301, consumedCPUTime: 100,
+        at: now, clock: clock, counter: 0, tolerance: .strict, cookie: 9)
+      let timer = try XCTUnwrap(armed.mutation)
+      let armNeed = try XCTUnwrap(armed.need)
+      XCTAssertEqual(
+        armNeed, DeepRemoteComparatorNeed(action: .program(counter: 201), uncertain: false))
+      XCTAssertTrue(armNeed.requiresKick)
+
+      var hardware = CPUTimerQueueHardware()
+      XCTAssertEqual(
+        lane.replanComparator(clock: clock, hardware: &hardware),
+        .armed(counter: 201, changed: true, uncertain: false))
+
+      let rearmed = queue.rearmAndRemoteNeed(
+        into: &lane, key: source, timer, deadline: 201, consumedCPUTime: 100,
+        at: now, clock: clock, counter: 0, tolerance: .strict)
+      XCTAssertTrue(rearmed.mutation)
+      XCTAssertEqual(
+        rearmed.need,
+        DeepRemoteComparatorNeed(
+          action: .reprogramEarlier(counter: 101, programmed: 201), uncertain: false))
+
+      let cancelled = queue.cancelAndRemoteNeed(
+        into: &lane, key: source, timer, consumedCPUTime: 100,
+        at: now, clock: clock, counter: 0)
+      XCTAssertTrue(cancelled.mutation)
+      XCTAssertEqual(
+        cancelled.need, DeepRemoteComparatorNeed(action: .none, uncertain: false))
+      XCTAssertEqual(queue.count, 0)
+    }
+  }
+
+  func testThreadRemoteMutationRejectsAWrongLaneDomainBeforeMutation() throws {
+    try withLaneAndThreadQueue { lane, queue, source in
+      _ = source
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let wrong = try XCTUnwrap(lane.registerDeadlineSource(token: 999, domain: .boot))
+
+      let result = queue.armAndRemoteNeed(
+        into: &lane, key: wrong, deadline: 301, consumedCPUTime: 100,
+        at: now, clock: clock, counter: 0, tolerance: .strict, cookie: 9)
+
+      XCTAssertNil(result.mutation)
+      XCTAssertNil(result.need)
+      XCTAssertEqual(queue.count, 0)
+      XCTAssertNil(lane.nextDeadline(at: now))
+    }
+  }
+
+  func testProcessRemoteMutationUsesTheCoherentConsumerSample() throws {
+    try withLaneAndProcessQueue { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 1_000))
+      let running = ProcessCPUAccountingSample(nanoseconds: 700, activeConsumers: 4)
+
+      let armed = queue.armAndRemoteNeed(
+        into: &lane, key: source, deadline: 901, sample: running,
+        at: now, clock: clock, counter: 1_000, tolerance: .strict, cookie: 7)
+
+      XCTAssertNotNil(armed.mutation)
+      XCTAssertEqual(
+        armed.need,
+        DeepRemoteComparatorNeed(action: .program(counter: 1_051), uncertain: false))
+      XCTAssertEqual(
+        lane.nextDeadline(at: now),
+        DeepNextDeadline(
+          source: source, domain: .monotonic, windowEnd: 1_051, boot: 1_051, due: false))
+    }
+  }
+
+  func testProcessRemoteCancellationPublishesMissingEvidenceAsUncertainty() throws {
+    try withLaneAndProcessQueue { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 1_000))
+      let running = ProcessCPUAccountingSample(nanoseconds: 700, activeConsumers: 4)
+      let first = try XCTUnwrap(
+        queue.arm(
+          deadline: 901, sample: running, at: now, tolerance: .strict, cookie: 1))
+      _ = try XCTUnwrap(
+        queue.arm(
+          deadline: 1_200, sample: running, at: now, tolerance: .strict, cookie: 2))
+
+      let cancelled = queue.cancelAndRemoteNeed(
+        into: &lane, key: source, first, sample: nil,
+        at: now, clock: clock, counter: 1_000)
+
+      XCTAssertTrue(cancelled.mutation)
+      let need = try XCTUnwrap(cancelled.need)
+      XCTAssertTrue(need.uncertain)
+      XCTAssertTrue(need.requiresKick)
+      XCTAssertTrue(lane.hasUnavailableDeadlineEvidence)
+      XCTAssertEqual(queue.count, 1)
+    }
+  }
+
+  /// Foreign-CPU arm/cancel is a timer hot path. With the queue otherwise
+  /// full, each round must cost only the one heap mutation, root publication
+  /// and center/comparator-belief inspection — never a scan of the timers
+  /// behind the queue.
+  func testFullThreadCPUQueueRemoteMutationBenchmark() throws {
+    try withLaneAndThreadQueue(capacity: 1_024) { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      for i in 0..<1_023 {
+        XCTAssertNotNil(
+          queue.arm(
+            deadline: 500 + UInt64(i) * 3, consumedCPUTime: 100,
+            at: now, tolerance: .strict, cookie: UInt64(i + 1)))
+      }
+      var observed = UInt64(0)
+      withUnsafeMutablePointer(to: &queue) { queuePointer in
+        withUnsafeMutablePointer(to: &lane) { lanePointer in
+          measure {
+            for _ in 0..<128 {
+              let armed = queuePointer.pointee.armAndRemoteNeed(
+                into: &lanePointer.pointee, key: source, deadline: 10_000,
+                consumedCPUTime: 100, at: now, clock: clock, counter: 0,
+                tolerance: .strict, cookie: 9_999)
+              guard let key = armed.mutation, let need = armed.need else { continue }
+              observed &+= need.requiresKick ? 1 : 0
+              let cancelled = queuePointer.pointee.cancelAndRemoteNeed(
+                into: &lanePointer.pointee, key: source, key,
+                consumedCPUTime: 100, at: now, clock: clock, counter: 0)
+              observed &+= cancelled.mutation ? 1 : 0
+            }
+          }
+        }
+      }
+      XCTAssertNotEqual(observed, 0)
+      XCTAssertEqual(queue.count, 1_023)
     }
   }
 
@@ -416,6 +600,52 @@ final class DeepCPUTimerQueueTests: XCTestCase {
       }
       XCTAssertNotEqual(observed, 0)
       XCTAssertEqual(queue.count, 1_024)
+    }
+  }
+
+  /// Foreign-CPU migration carries the same bulk ownership cost as local
+  /// migration plus two center publications and root/belief samples. The
+  /// round-trip benchmark proves that evidence remains part of the migrated
+  /// batch rather than becoming a scan over unrelated lane state.
+  func testThreadCPUQueueRemoteMigrationBenchmark() throws {
+    try withThreadMigrationComposition(capacity: 1_024) {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      for i in 0..<1_024 {
+        XCTAssertNotNil(
+          sourceQueue.arm(
+            deadline: 500 + UInt64(i) * 3, consumedCPUTime: 100,
+            at: now, tolerance: .strict, cookie: UInt64(i + 1)))
+      }
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1_024)
+      defer { entries.deallocate() }
+      withUnsafeMutablePointer(to: &sourceLane) { sourceLanePointer in
+        withUnsafeMutablePointer(to: &destinationLane) { destinationLanePointer in
+          withUnsafeMutablePointer(to: &sourceQueue) { sourcePointer in
+            withUnsafeMutablePointer(to: &destinationQueue) { destinationPointer in
+              measure {
+                let forward = unsafe destinationPointer.pointee.migrateTimersAndRemoteNeed(
+                  from: &sourcePointer.pointee,
+                  sourceLane: &sourceLanePointer.pointee, sourceKey: sourceKey,
+                  into: &destinationLanePointer.pointee, key: destinationKey,
+                  consumedCPUTime: 100, at: now, clock: clock, counter: 0,
+                  output: entries)
+                let backward = unsafe sourcePointer.pointee.migrateTimersAndRemoteNeed(
+                  from: &destinationPointer.pointee,
+                  sourceLane: &destinationLanePointer.pointee, sourceKey: destinationKey,
+                  into: &sourceLanePointer.pointee, key: sourceKey,
+                  consumedCPUTime: 100, at: now, clock: clock, counter: 0,
+                  output: entries)
+                XCTAssertEqual(forward.batch.moved, 1_024)
+                XCTAssertEqual(backward.batch.moved, 1_024)
+              }
+            }
+          }
+        }
+      }
+      XCTAssertEqual(sourceQueue.count, 1_024)
+      XCTAssertEqual(destinationQueue.count, 0)
     }
   }
 

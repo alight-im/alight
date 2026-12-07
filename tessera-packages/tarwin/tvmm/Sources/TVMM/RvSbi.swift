@@ -37,6 +37,8 @@ public struct RvSbiMachine {
   /// Implementation-version zero is the first version of this plane; the
   /// number is implementation-specific by the SBI contract.
   public static let implementationVersion: UInt64 = 0
+  /// The device number of this machine control plane in a snapshot.
+  public static let snapshotDevice = 35
 
   private static let extBase: UInt64 = 0x10
   private static let extHsm: UInt64 = 0x4853_4d
@@ -246,5 +248,85 @@ public struct RvSbiMachine {
     default:
       return .return(error: Self.notSupported, value: 0)
     }
+  }
+}
+
+extension RvSbiMachine {
+  /// The complete stopped state of this control plane: firmware-visible
+  /// hot-plug presence, HSM started state and any latched system transition.
+  /// Its size is fixed in hart capacity, independent of ECALL history. The
+  /// immutable topology and executable extents are not record data: they are
+  /// machine construction the receiver already proved, not foreign authority.
+  public func stoppedState() -> [UInt8] {
+    var out = StateWriter()
+    out.put(1, 1)
+    out.put(UInt64(topology.maximumCount), 2)
+    out.put(UInt64(topology.bootCount), 2)
+    switch terminalEvent {
+    case nil:
+      out.put(0, 1)
+      out.put(0, 4)
+      out.put(0, 4)
+    case .shutdown:
+      out.put(1, 1)
+      out.put(0, 4)
+      out.put(0, 4)
+    case .reset(let type, let reason):
+      out.put(2, 1)
+      out.put(UInt64(type), 4)
+      out.put(UInt64(reason), 4)
+    }
+    encodeStateBits(present, into: &out)
+    encodeStateBits(started, into: &out)
+    return out.bytes
+  }
+
+  /// Install a record produced by `stoppedState` into this same immutable
+  /// machine shape. False refuses the record whole, leaving presence, HSM
+  /// state and the terminal transition unchanged. As with every stopped
+  /// state, the receiver must be one that has not run since construction.
+  public mutating func restoreStoppedState(_ bytes: [UInt8]) -> Bool {
+    var input = StateReader(bytes)
+    guard input.take(1) == 1,
+      Int(input.take(2)) == topology.maximumCount,
+      Int(input.take(2)) == topology.bootCount
+    else { return false }
+    let kind = input.take(1)
+    let type = UInt32(truncatingIfNeeded: input.take(4))
+    let reason = UInt32(truncatingIfNeeded: input.take(4))
+    guard let restoredPresent = decodeStateBits(
+      expectedCount: topology.maximumCount, from: &input),
+      let restoredStarted = decodeStateBits(expectedCount: topology.maximumCount, from: &input),
+      input.finished
+    else { return false }
+
+    let event: RvSbiSystemEvent?
+    switch kind {
+    case 0:
+      guard type == 0, reason == 0 else { return false }
+      event = nil
+    case 1:
+      guard type == 0, reason == 0 else { return false }
+      event = .shutdown
+    case 2:
+      // Only operands SRST could have admitted may return; shutdown travels
+      // as its own kind rather than reset type zero.
+      guard type >= 1, type <= 2, reason <= 1 else { return false }
+      event = .reset(type: type, reason: reason)
+    default:
+      return false
+    }
+
+    // Boot harts are permanent machine composition and a started hart must
+    // be firmware-present. Checking both before assignment keeps a malformed
+    // record from manufacturing either visibility or execution ownership.
+    for index in 0..<topology.maximumCount {
+      guard !restoredStarted[index] || restoredPresent[index] else { return false }
+      if index < topology.bootCount { guard restoredPresent[index] else { return false } }
+    }
+    present = restoredPresent
+    started = restoredStarted
+    terminalEvent = event
+    return true
   }
 }

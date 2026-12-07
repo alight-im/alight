@@ -36,6 +36,11 @@ public struct TvmmNatConfiguration: Sendable {
   public var hostLoopback = false
   public var streamLimit = 1024
   public var datagramLimit = 256
+  /// The link's IPv6 half: stateless autoconfiguration,
+  /// neighbour discovery and the family's forwarding. `streamLimit` and
+  /// `datagramLimit` bound the two families together, so a guest cannot
+  /// double its allowance by dual-stacking.
+  public var ipv6 = TvmmNat6Configuration()
 
   public init() {}
 
@@ -48,6 +53,7 @@ public struct TvmmNatConfiguration: Sendable {
       && [gateway, nameServer, guest].allSatisfy {
         $0 & mask == network && $0 != network && $0 != broadcast
       } && streamLimit > 0 && datagramLimit > 0
+      && (!ipv6.enabled || ipv6.valid)
   }
 }
 
@@ -77,6 +83,15 @@ public protocol TvmmNatSockets: AnyObject {
   func open(_ kind: TvmmNatDatagramKind) -> UInt64?
   func send(_ socket: UInt64, to address: UInt32, port: UInt16, _ bytes: [UInt8]) -> Bool
   func receiveDatagram(_ socket: UInt64) -> (address: UInt32, port: UInt16, bytes: [UInt8])?
+  /// Start a TCP connection to an IPv6 destination; nil when the host can
+  /// open no more, or has no IPv6. These are protocol requirements, not
+  /// only extension conveniences: anything less dispatches statically to
+  /// the no-IPv6 default whatever the host implements.
+  func connect6(address: Nat6Address, port: UInt16) -> UInt64?
+  /// A socket for IPv6 datagrams to any destination.
+  func open6(_ kind: TvmmNatDatagramKind) -> UInt64?
+  func send6(_ socket: UInt64, to address: Nat6Address, port: UInt16, _ bytes: [UInt8]) -> Bool
+  func receiveDatagram6(_ socket: UInt64) -> (address: Nat6Address, port: UInt16, bytes: [UInt8])?
   /// The engine has a deadline now and had none: `tick` is to be called
   /// several times a second while `hasDeadline`.
   func deadlineArmed()
@@ -216,8 +231,23 @@ public final class TvmmNat {
   private var datagramOfSocket: [UInt64: DatagramKey] = [:]
   /// Sockets whose guest last asked the resolver as the name server.
   private var named: Set<UInt64> = []
-  private var datagramOrder = NatUseOrder<DatagramKey>()
+  var datagramOrder = NatUseOrder<DatagramKey>()
   static let datagramsPerWake = 32
+
+  // IPv6 (Nat6.swift).
+  var datagrams6: [DatagramKey6: UInt64] = [:]
+  var datagramOfSocket6: [UInt64: DatagramKey6] = [:]
+  var datagramOrder6 = NatUseOrder<DatagramKey6>()
+  /// Fragment identifications of the datagrams the engine itself
+  /// fragments toward the guest.
+  var identification6: UInt16 = 0
+  /// When the next refreshed router advertisement is due; zero before
+  /// the first tick of an active IPv6 link.
+  var nextAdvertisement: UInt64 = 0
+  /// Whether the guest has ever sent an IPv6 frame: the advertisement
+  /// clock is lazy, so a machine whose guest never uses the family never
+  /// pays a tick for it.
+  var ipv6Active = false
 
   public init?(configuration: TvmmNatConfiguration, sockets: any TvmmNatSockets) {
     guard configuration.valid else { return nil }
@@ -225,7 +255,7 @@ public final class TvmmNat {
     self.sockets = sockets
   }
 
-  public var hasDeadline: Bool { !unacknowledged.isEmpty }
+  public var hasDeadline: Bool { !unacknowledged.isEmpty || ipv6Active }
   var deliverable: Bool { framesHead < frames.count || readyHead < ready.count }
 
   /// Forget every flow: the guest's network device was reset.
@@ -241,8 +271,14 @@ public final class TvmmNat {
     datagramOfSocket.removeAll()
     named.removeAll()
     datagramOrder.removeAll()
+    for socket in datagramOfSocket6.keys { sockets.close(socket) }
+    datagrams6.removeAll()
+    datagramOfSocket6.removeAll()
+    datagramOrder6.removeAll()
     frames.removeAll()
     framesHead = 0
+    ipv6Active = false
+    nextAdvertisement = 0
   }
 
   // MARK: To the guest
@@ -310,7 +346,7 @@ public final class TvmmNat {
     if idle, !reading { onDeliverable?() }
   }
 
-  private func ethernet(_ type: UInt16, to destination: [UInt8]? = nil) -> [UInt8] {
+  func ethernet(_ type: UInt16, to destination: [UInt8]? = nil) -> [UInt8] {
     var frame = destination ?? guestMac
     frame += configuration.gatewayMac
     frame.natPut16(type)
@@ -402,6 +438,16 @@ public final class TvmmNat {
 
   /// A frame the guest sent.
   public func transmit(_ sent: NetTxPacket) {
+    // The NAT terminates UDP in host sockets, so it cannot forward one
+    // UDP_L4 superframe as one socket datagram. Expand it into the exact
+    // independent wire datagrams first; each then takes the ordinary IPv4
+    // path with its own length and checksum. A malformed superframe is
+    // link noise after the device accepted ownership, as a bad frame is.
+    if sent.gsoType & 0x7f == 5 {
+      guard let frames = sent.plainFrames() else { return }
+      for frame in frames { transmit(NetTxPacket(frame: frame)) }
+      return
+    }
     let frame = sent.frame
     guard frame.count >= 14, frame[6] & 1 == 0 else { return }
     let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
@@ -412,7 +458,10 @@ public final class TvmmNat {
     case 0x0800:
       guestMac = Array(frame[6..<12])
       internet(frame[14...], segmented: sent.gsoType != 0)
-    default: break  // IPv6 and everything else: the link carries IPv4
+    case 0x86dd:
+      guestMac = Array(frame[6..<12])
+      internet6(frame[14...])
+    default: break  // Other families: the link carries IPv4 and IPv6.
     }
   }
 
@@ -535,8 +584,12 @@ public final class TvmmNat {
       datagramOrder.touch(key)
       return socket
     }
-    if datagramOrder.count >= configuration.datagramLimit, let oldest = datagramOrder.first {
-      closeDatagram(oldest)
+    if datagramOrder.count + datagramOrder6.count >= configuration.datagramLimit {
+      if let oldest = datagramOrder.first {
+        closeDatagram(oldest)
+      } else if let oldest = datagramOrder6.first {
+        closeDatagram6(oldest)
+      }
     }
     guard let socket = sockets.open(key.kind) else { return nil }
     datagrams[key] = socket
@@ -546,7 +599,14 @@ public final class TvmmNat {
     return socket
   }
 
-  private func closeDatagram(_ key: DatagramKey) {
+  /// The number of IPv4 flows in the shared datagram table, for the
+  /// IPv6 half's shared-limit accounting.
+  var datagramOrderCount4: Int { datagramOrder.count }
+  /// The longest-quiet IPv4 flow, for the IPv6 half's shared-limit
+  /// eviction when its own table has nothing to give up.
+  var oldestDatagram4: DatagramKey? { datagramOrder.first }
+
+  func closeDatagram(_ key: DatagramKey) {
     guard let socket = datagrams.removeValue(forKey: key) else { return }
     datagramOfSocket.removeValue(forKey: socket)
     named.remove(socket)
@@ -676,13 +736,17 @@ public final class TvmmNat {
     } else if let key = datagramOfSocket[socket] {
       // A failure is read like a datagram: reading is what clears it.
       if readable || failed { datagramsReady(socket, key) }
+    } else if let key = datagramOfSocket6[socket] {
+      if readable || failed { datagramsReady6(socket, key) }
     }
   }
 
-  /// Time passed. Looks only at streams with something unacknowledged.
+  /// Time passed. Looks at streams with something unacknowledged and at
+  /// the IPv6 link's advertisement clock.
   public func tick() {
-    guard !unacknowledged.isEmpty else { return }
     let now = sockets.now()
+    tick6(now: now)
+    guard !unacknowledged.isEmpty else { return }
     for key in Array(unacknowledged) {
       if let stream = streams[key] { timeout(stream, now: now) }
     }

@@ -37,6 +37,14 @@ public enum HostedTimeFailure: Error, Equatable, Sendable {
 }
 
 extension HostedMachine {
+  /// The machine's second reference in the form the time package's
+  /// calibration and clock-start compositions consume.
+  var referenceTimerDescription: ReferenceTimerDescription? {
+    referenceTimer.flatMap {
+      ReferenceTimerDescription(frequency: $0.frequency, bits: UInt64($0.bits))
+    }
+  }
+
   /// Lets `ticks` of the counter pass on the calling CPU by spinning. On a
   /// machine with a manual counter nothing here moves it; such a machine's
   /// owner passes its own wait to the calibration.
@@ -68,7 +76,6 @@ extension HostedMachine {
   ) -> Result<CalibratedCounter, HostedTimeFailure> {
     guard currentCPU != nil else { return .failure(.notOnCPU) }
     let reported = advertisedCounterFrequency
-    let timer = referenceTimer
     // The wait is counted in counter ticks: at the reported frequency, or,
     // for a machine that reports none, at the one the host gave it. A wait
     // is not evidence.
@@ -77,9 +84,7 @@ extension HostedMachine {
         machine: self, waitFrequency: reported ?? counterFrequency, wait: wait)
       return calibrateCounter(
         report: reported.map { .exact($0) } ?? .none,
-        reference: timer.flatMap {
-          ReferenceTimerDescription(frequency: $0.frequency, bits: UInt64($0.bits))
-        },
+        reference: referenceTimerDescription,
         policy: CalibrationPolicy(minimumNS: policy.minimumNS, tolerancePPM: policy.tolerancePPM),
         hardware: &hardware)
     }

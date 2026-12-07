@@ -97,6 +97,12 @@ extension ProcessExecutionLifecycle {
     guard !isTerminated else { return .processAlreadyTerminated }
     guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
     guard snapshot.phase == .running else { return .invalidFaultingState }
+    // The lifecycle owns the exact ISA of the admitted thread. A register
+    // payload of any other shape cannot be interpreted safely by a handler,
+    // so it is malformed trap evidence rather than an exception to escalate.
+    guard ExceptionRegisterSnapshotShape.validate(isa: snapshot.isa, words: message.registers) else {
+      return .invalidExceptionEvidence
+    }
     guard let threadChannel = threadExceptionChannel(of: token) else {
       return .inconsistentTerminationState
     }
@@ -125,7 +131,8 @@ extension ProcessExecutionLifecycle {
       case .ended(_, let termination):
         return .threadTerminated(channel: channel, processTermination: termination)
       case .invalidToken, .badState, .alreadyStopping, .alreadyEnded,
-        .inconsistentThreadAccounting, .inconsistentRealtimeAccounting:
+        .inconsistentProcessMembership, .inconsistentThreadAccounting,
+        .inconsistentRealtimeAccounting:
         return .inconsistentTerminationState
       }
     case .processTerminated(let recordCrash):
@@ -151,37 +158,37 @@ extension ProcessExecutionLifecycle {
           effects: effects, sweep: sweep,
           crashReportRecorded: crashReportRecorded)
       case .alreadyTerminated, .unauthorized, .invalidCause,
-        .inconsistentRealtimeAccounting:
+        .inconsistentProcessMembership, .inconsistentRealtimeAccounting:
         return .inconsistentTerminationState
       }
     }
   }
 
-  /// Capture and route one synchronous fault in the owning process's exact
-  /// execution context. The ISA is taken from the admitted thread contract,
-  /// never from the host architecture or caller preference. `readWord` must be
-  /// the memory owner's fault-safe exact word read for this process.
+  /// Capture and route one synchronous fault whose machine evidence is
+  /// produced only after execution ownership has been validated. This is the
+  /// composition seam used when canonical registers live in a private
+  /// architecture trap allocation: the lifecycle first proves that the process
+  /// is live, the token names this generation and the thread is running, then
+  /// invokes `captureEvidence` with the admitted thread's ISA and thread
+  /// pointer. The closure must not reenter this lifecycle and must return
+  /// evidence borrowing only
+  /// caller-pinned storage that remains valid for the routing walk.
   ///
-  /// The returned capture terminator is preserved even when the evidence
-  /// cannot form a routable message. Successful routing borrows
-  /// `backtraceStorage` only for the routing walk; the channel implementation
-  /// remains responsible for copying bytes it sends or retains.
+  /// Nil means machine evidence was malformed before capture could begin (for
+  /// example a short or misaligned trap allocation); no lane is offered and
+  /// the capture terminator is `.captureNotAttempted`. A nonnil result keeps
+  /// the capture implementation's own terminator and malformed-message
+  /// outcome exactly.
   @unsafe public mutating func captureAndDeliverException(
     faulting token: ThreadExecutionToken,
-    kind: SynchronousFaultKind,
-    faultingAddress: UInt64,
-    interruptedPC: UInt64,
-    framePointer: UInt64,
-    registers: UnsafeBufferPointer<UInt64>,
-    backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
     jobs: inout JobTable,
     systemCrashHandler: UInt64?,
     resources: ProcessResourceSummary,
-    readWord: (UInt64) -> UInt64?,
     sendCrashReport: (ExceptionMessage) -> Void = { _ in },
     deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult,
     recordCrashReport: (ExceptionMessage) -> Bool,
-    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false },
+    captureEvidence: (TaskISA, UInt64) -> ExceptionCaptureResult?
   ) -> ProcessExceptionCaptureDelivery {
     // Process death is the wider ownership edge and therefore precedes even
     // trap-frame memory reads. A late route must not inspect memory or offer
@@ -204,15 +211,12 @@ extension ProcessExecutionLifecycle {
         backtraceCapture: FrameBacktraceCapture(
           frameCount: 0, termination: .captureNotAttempted))
     }
-    let captured = ExceptionCapture.capture(
-      isa: snapshot.isa,
-      kind: kind,
-      faultingAddress: faultingAddress,
-      interruptedPC: interruptedPC,
-      framePointer: framePointer,
-      registers: registers,
-      backtraceStorage: backtraceStorage,
-      readWord: readWord)
+    guard let captured = captureEvidence(snapshot.isa, snapshot.threadPointer) else {
+      return ProcessExceptionCaptureDelivery(
+        outcome: .invalidExceptionEvidence,
+        backtraceCapture: FrameBacktraceCapture(
+          frameCount: 0, termination: .captureNotAttempted))
+    }
     guard let message = captured.message else {
       return ProcessExceptionCaptureDelivery(
         outcome: .invalidExceptionEvidence,
@@ -231,5 +235,53 @@ extension ProcessExecutionLifecycle {
     return ProcessExceptionCaptureDelivery(
       outcome: outcome,
       backtraceCapture: captured.backtraceCapture)
+  }
+
+  /// Capture and route one synchronous fault in the owning process's exact
+  /// execution context. The ISA is taken from the admitted thread contract,
+  /// never from the host architecture or caller preference. `readWord` must be
+  /// the memory owner's fault-safe exact word read for this process.
+  ///
+  /// The returned capture terminator is preserved even when the evidence
+  /// cannot form a routable message. Successful routing borrows `registers`
+  /// and `backtraceStorage` only for the routing walk; the channel
+  /// implementation remains responsible for copying bytes it sends or retains.
+  @unsafe public mutating func captureAndDeliverException(
+    faulting token: ThreadExecutionToken,
+    kind: SynchronousFaultKind,
+    faultingAddress: UInt64,
+    interruptedPC: UInt64,
+    framePointer: UInt64,
+    registers: UnsafeBufferPointer<UInt64>,
+    backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
+    jobs: inout JobTable,
+    systemCrashHandler: UInt64?,
+    resources: ProcessResourceSummary,
+    readWord: (UInt64) -> UInt64?,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
+    deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult,
+    recordCrashReport: (ExceptionMessage) -> Bool,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> ProcessExceptionCaptureDelivery {
+    return captureAndDeliverException(
+      faulting: token,
+      jobs: &jobs,
+      systemCrashHandler: systemCrashHandler,
+      resources: resources,
+      sendCrashReport: sendCrashReport,
+      deliver: deliver,
+      recordCrashReport: recordCrashReport,
+      alreadyAtSafePoint: alreadyAtSafePoint,
+      captureEvidence: { isa, _ in
+        unsafe ExceptionCapture.capture(
+          isa: isa,
+          kind: kind,
+          faultingAddress: faultingAddress,
+          interruptedPC: interruptedPC,
+          framePointer: framePointer,
+          registers: registers,
+          backtraceStorage: backtraceStorage,
+          readWord: readWord)
+      })
   }
 }

@@ -81,18 +81,28 @@ private func recordScriptedAdmission(
 }
 
 
+private final class EpochTransitionRecorder {
+  var events: [String] = []
+}
+
 private struct EpochTransitionHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64?
+  var recorder: EpochTransitionRecorder?
 
-  mutating func readCounter() -> UInt64 { counter }
+  mutating func readCounter() -> UInt64 {
+    recorder?.events.append("read")
+    return counter
+  }
 
   mutating func programDeadline(_ counter: UInt64) -> Bool {
+    recorder?.events.append("program(\(counter))")
     programmed = counter
     return true
   }
 
   mutating func cancelDeadline() {
+    recorder?.events.append("cancel")
     programmed = nil
   }
 }
@@ -111,7 +121,7 @@ private func withEpochClockAndLane<Result>(
   guard let start,
     var clock = DeepTimePageClock(
       freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
-      verificationCounter: 0)
+      verificationCounter: { 0 })
   else { throw EpochFixtureFailure() }
 
   var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
@@ -129,6 +139,28 @@ private func withEpochClockAndLane<Result>(
         var hardware = EpochTransitionHardware()
         return try body(&clock, &lane, &hardware)
       }
+    }
+  }
+}
+
+/// Bind the same clock and lane with one registered UTC queue. The initial
+/// UTC step gives every test real wall-clock evidence rather than a helper
+/// that secretly treats unavailable UTC as zero.
+private func withEpochUTCComposition<Result>(
+  utcCapacity: Int = 8,
+  _ body: (inout DeepTimePageClock, inout DeepTimerLane, inout DeepUTCTimerQueue,
+    DeepDeadlineKey, inout EpochTransitionHardware) throws -> Result
+) throws -> Result {
+  try withEpochClockAndLane { clock, lane, hardware in
+    guard clock.update(.stepUTC(20_000), counter: 0, authorizedBy: 7)
+    else { throw EpochFixtureFailure() }
+    var utcSlots = Array(repeating: TimerSlot(), count: utcCapacity)
+    return try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+      guard var queue = DeepUTCTimerQueue(
+        storage: utcStorage, identity: 444, wakesSystem: true),
+        let key = lane.registerDeadlineSource(token: 5, domain: .boot)
+      else { throw EpochFixtureFailure() }
+      return try body(&clock, &lane, &queue, key, &hardware)
     }
   }
 }
@@ -173,6 +205,180 @@ final class DeepEpochClockRefreshTests: XCTestCase {
       XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 3, ticket: ticket))
       XCTAssertEqual(rendezvous.completion(), .complete(ticket))
       XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testWithheldAdmittedCPUIsNotTargetedButRemainsEpochMember() throws {
+    try withEpochRendezvous(cpuCount: 4) { admission, rendezvous in
+      try recordScriptedAdmission(cpu: 1, into: admission)
+      try recordScriptedAdmission(cpu: 3, into: admission)
+      let proof = try XCTUnwrap(admission.proof(forCPU: 1))
+      XCTAssertEqual(admission.withholdRefreshParticipant(cpu: 1), .withheld)
+
+      var kicked: [Int] = []
+      let result = rendezvous.beginClockEpochRefreshAfterPublication(
+        admission: admission, initiatingCpu: 0,
+        publish: { true }, refreshLocal: { _ in true },
+        kick: { cpu, _ in
+          kicked.append(cpu)
+          return true
+        })
+      guard case .started(.pending(let ticket)) = result else {
+        return XCTFail("only the participating remote CPU may keep the refresh pending")
+      }
+      XCTAssertEqual(kicked, [3])
+      XCTAssertNil(rendezvous.requestedRefresh(on: 1))
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 3), ticket)
+      // The offline CPU's membership proof survives; it is participation in
+      // future repairs, not epoch membership, that was withdrawn.
+      XCTAssertEqual(admission.proof(forCPU: 1), proof)
+      XCTAssertEqual(admission.refreshParticipation(forCPU: 1), .withheld)
+
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 3, ticket: ticket))
+      XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+    }
+  }
+
+  func testWithheldInitiatorCannotPublishOrRequestATransition() throws {
+    try withEpochRendezvous(cpuCount: 3) { admission, rendezvous in
+      try recordScriptedAdmission(cpu: 1, into: admission)
+      XCTAssertEqual(admission.withholdRefreshParticipant(cpu: 1), .withheld)
+      var published = false
+      let result = rendezvous.beginClockEpochRefreshAfterPublication(
+        admission: admission, initiatingCpu: 1,
+        publish: {
+          published = true
+          return true
+        },
+        refreshLocal: { _ in true },
+        kick: { _, _ in true })
+      XCTAssertEqual(result, .initiatingCPUUnavailable)
+      XCTAssertFalse(published)
+      XCTAssertNil(rendezvous.requestedRefresh(on: 0))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 1))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+
+      let irreversible = rendezvous.beginIrreversibleClockEpochRefreshAfterPublication(
+        admission: admission, initiatingCpu: 1,
+        publish: {
+          published = true
+          return true
+        },
+        refreshLocal: { _ in },
+        kick: { _, _ in true })
+      XCTAssertEqual(irreversible, .initiatingCPUUnavailable)
+      XCTAssertFalse(published)
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testWithholdingDoesNotRewriteAnAlreadyCapturedGeneration() throws {
+    try withEpochRendezvous(cpuCount: 3) { admission, rendezvous in
+      try recordScriptedAdmission(cpu: 1, into: admission)
+      let first = rendezvous.beginClockEpochRefreshAfterPublication(
+        admission: admission, initiatingCpu: 0,
+        publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      guard case .started(.pending(let ticket)) = first else {
+        return XCTFail("the first refresh must be pending on CPU 1")
+      }
+
+      // Withdrawing future participation is prospective only. CPU 1 belonged
+      // to this generation when it was captured, so completion still requires
+      // exactly its acknowledgment rather than silently editing the machine
+      // evidence after publication.
+      XCTAssertEqual(admission.withholdRefreshParticipant(cpu: 1), .withheld)
+      XCTAssertEqual(rendezvous.completion(), .pending(ticket))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 1, ticket: ticket))
+      XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+
+      var kicked: [Int] = []
+      let second = rendezvous.beginClockEpochRefreshAfterPublication(
+        admission: admission, initiatingCpu: 0,
+        publish: { true }, refreshLocal: { _ in true },
+        kick: { cpu, _ in
+          kicked.append(cpu)
+          return true
+        })
+      guard case .started(.complete) = second else {
+        return XCTFail("with only the boot CPU participating the next refresh must complete locally")
+      }
+      XCTAssertEqual(kicked, [])
+    }
+  }
+
+  func testRefreshedCPUReadmissionRepairsLaneBeforeFutureTargeting() throws {
+    try withEpochRendezvous(cpuCount: 3) { admission, rendezvous in
+      try withEpochClockAndLane { clock, lane, hardware in
+        try recordScriptedAdmission(cpu: 1, into: admission)
+        XCTAssertEqual(admission.withholdRefreshParticipant(cpu: 1), .withheld)
+
+        var maskEvents: [String] = []
+        let outcome = deepAdmitRefreshedClockCPUInterrupts(
+          cpu: 1, into: admission, clock: clock, lane: &lane, hardware: &hardware,
+          mask: {
+            maskEvents.append("mask")
+            return 1
+          },
+          restore: { ticket in
+            maskEvents.append("restore:\(ticket)")
+          })
+        guard case .admitted(let evidence) = outcome else {
+          return XCTFail("a proven refreshed CPU must rejoin refresh participation")
+        }
+        XCTAssertFalse(evidence.previouslyParticipating)
+        XCTAssertTrue(evidence.refresh.publicationsCurrent)
+        XCTAssertEqual(maskEvents, ["mask", "restore:1"])
+        XCTAssertEqual(admission.refreshParticipation(forCPU: 1), .participating)
+
+        var kicked: [Int] = []
+        let refresh = rendezvous.beginClockEpochRefreshAfterPublication(
+          admission: admission, initiatingCpu: 0,
+          publish: { true }, refreshLocal: { _ in true },
+          kick: { cpu, _ in
+            kicked.append(cpu)
+            return true
+          })
+        guard case .started(.pending) = refresh else {
+          return XCTFail("the readmitted CPU must once again be a refresh target")
+        }
+        XCTAssertEqual(kicked, [1])
+      }
+    }
+  }
+
+  func testRefreshedCPUReadmissionRefusesUnprovenOrOutOfRangeCPUBeforeMutation() throws {
+    try withEpochRendezvous(cpuCount: 2) { admission, _ in
+      try withEpochClockAndLane { clock, lane, hardware in
+        XCTAssertEqual(
+          deepAdmitRefreshedClockCPU(
+            cpu: 1, into: admission, clock: clock, lane: &lane, hardware: &hardware),
+          .unproven)
+        XCTAssertEqual(
+          deepAdmitRefreshedClockCPU(
+            cpu: 2, into: admission, clock: clock, lane: &lane, hardware: &hardware),
+          .cpuOutOfRange)
+        XCTAssertEqual(admission.refreshParticipation(forCPU: 1), .unproven)
+      }
+    }
+  }
+
+  func testMachineEpochStepRefusesWithheldInitiatorBeforePublication() throws {
+    try withEpochRendezvous(cpuCount: 2) { admission, rendezvous in
+      try withEpochClockAndLane { clock, lane, hardware in
+        XCTAssertEqual(admission.withholdRefreshParticipant(cpu: 0), .withheld)
+        var kicked = false
+        let result = deepStepUTCAndRefreshMachineEpoch(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7,
+          admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+          kick: { _, _ in
+            kicked = true
+            return true
+          })
+        XCTAssertEqual(result, .initiatingCPUUnavailable)
+        XCTAssertFalse(kicked)
+        XCTAssertNil(clock.read(counter: { 0 })?.utc)
+        XCTAssertEqual(rendezvous.completion(), .idle)
+      }
     }
   }
 
@@ -339,6 +545,170 @@ final class DeepEpochClockRefreshTests: XCTestCase {
         XCTAssertFalse(kicked)
         XCTAssertNil(clock.read(counter: { 0 })?.utc)
         XCTAssertNil(rendezvous.requestedRefresh(on: 0))
+      }
+    }
+  }
+
+  /// The typed machine transition is not merely the lane form plus a remote
+  /// ticket: the initiating CPU's UTC projection is republished inside the
+  /// same machine publication before its comparator repair. A deadline 100 ns
+  /// in the future before the step is exactly 50 ns in the future after UTC
+  /// moves halfway toward it.
+  func testTypedUTCMachineEpochStepRepairsInitiatingProjection() throws {
+    try withEpochRendezvous(cpuCount: 2) { admission, rendezvous in
+      try withEpochUTCComposition { clock, lane, queue, key, hardware in
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 501))
+        XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+
+        let result = queue.stepUTCAndRefreshMachineEpoch(
+          to: 20_050, clock: &clock, into: &lane, key: key,
+          hardware: &hardware, authorizedBy: 7,
+          admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+          kick: { _, _ in true })
+        guard case .complete(_, let local) = result else {
+          return XCTFail("the boot-only machine step must complete locally: \(result)")
+        }
+        XCTAssertTrue(local.publicationsCurrent)
+        XCTAssertEqual(
+          local.comparator, .armed(counter: 50, changed: true, uncertain: false))
+        XCTAssertEqual(hardware.programmed, 50)
+        XCTAssertEqual(clock.read(counter: { 0 })?.utc, 20_050)
+      }
+    }
+  }
+
+  /// Explicit-target boot composition uses the same typed projection rather
+  /// than a hand-written republication closure. The malformed list without
+  /// the initiator is refused before publication; the valid list repairs the
+  /// initiating lane exactly as the epoch-owned form does.
+  func testTypedUTCExplicitTargetMachineStepUsesTheSameProjection() throws {
+    try withEpochUTCComposition { clock, lane, queue, key, hardware in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 502))
+      XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+
+      let states = UnsafeMutableBufferPointer<DeepClockRefreshCpuState>.allocate(capacity: 1)
+      states.initializeElement(at: 0, to: DeepClockRefreshCpuState())
+      defer {
+        states.deinitialize()
+        states.deallocate()
+      }
+      let reference = DeepClockRefreshCpuReference(UnsafePointer(states.baseAddress!))
+      var scratch = Array(repeating: 0, count: 1)
+      try [reference].withUnsafeBufferPointer { cpuBuffer in
+        try scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+          guard let rendezvous = DeepClockRefreshRendezvous(
+            cpus: cpuBuffer, targetScratch: scratchBuffer)
+          else { throw EpochFixtureFailure() }
+          var missing = [1]
+          missing.withUnsafeBufferPointer { targetBuffer in
+            XCTAssertEqual(
+              queue.stepUTCAndRefreshMachine(
+                to: 20_025, clock: &clock, into: &lane, key: key,
+                hardware: &hardware, authorizedBy: 7, rendezvous: rendezvous,
+                initiatingCpu: 0, targets: targetBuffer, kick: { _, _ in true }),
+              .invalid)
+          }
+          XCTAssertEqual(clock.read(counter: { 0 })?.utc, 20_000)
+
+          var targets = [0]
+          let result = targets.withUnsafeBufferPointer { targetBuffer in
+            queue.stepUTCAndRefreshMachine(
+              to: 20_025, clock: &clock, into: &lane, key: key,
+              hardware: &hardware, authorizedBy: 7, rendezvous: rendezvous,
+              initiatingCpu: 0, targets: targetBuffer, kick: { _, _ in true })
+          }
+          guard case .complete(_, let local) = result else {
+            return XCTFail("the one-CPU explicit step must complete locally: \(result)")
+          }
+          XCTAssertEqual(
+            local.comparator, .armed(counter: 75, changed: true, uncertain: false))
+          XCTAssertEqual(hardware.programmed, 75)
+        }
+      }
+    }
+  }
+
+  /// Machine initiation has the same interrupt-order contract as the lane
+  /// form: masking precedes the first counter read and restoration follows
+  /// the corrected comparator program.
+  func testTypedUTCMachineEpochInterruptStepRestoresAfterProgramming() throws {
+    try withEpochRendezvous(cpuCount: 2) { admission, rendezvous in
+      try withEpochUTCComposition { clock, lane, queue, key, hardware in
+        let recorder = EpochTransitionRecorder()
+        hardware.recorder = recorder
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 503))
+
+        let result = queue.stepUTCAndRefreshMachineEpochInterrupts(
+          to: 20_050, clock: &clock, into: &lane, key: key,
+          hardware: &hardware, authorizedBy: 7,
+          admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+          kick: { _, _ in true },
+          mask: {
+            recorder.events.append("mask")
+            return 91
+          },
+          restore: { ticket in
+            recorder.events.append("restore(\(ticket))")
+          })
+        guard case .complete = result else {
+          return XCTFail("typed interrupt machine step was rejected: \(result)")
+        }
+        XCTAssertEqual(recorder.events.first, "mask")
+        XCTAssertEqual(recorder.events.last, "restore(91)")
+        XCTAssertTrue(recorder.events.contains("program(50)"))
+      }
+    }
+  }
+
+  /// A machine resume uses the typed UTC projection in the new counter epoch.
+  /// The wall-clock deadline that passed during a 1,000 ns sleep becomes
+  /// fire-now comparator evidence rather than preserving the pre-sleep 100 ns
+  /// program merely because the center registration itself survived.
+  func testTypedUTCMachineEpochResumeRepairsSleepExpiredProjection() throws {
+    try withEpochRendezvous(cpuCount: 2) { admission, rendezvous in
+      try withEpochUTCComposition { clock, lane, queue, key, hardware in
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 504))
+        XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+        _ = try XCTUnwrap(
+          queue.refreshLaneAfterClockPublication(
+            clock: clock, into: &lane, key: key, hardware: &hardware))
+        XCTAssertEqual(hardware.programmed, 100)
+
+        let suspended = deepSuspendClockAndDisarmMachineEpoch(
+          clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9,
+          admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+          kick: { _, _ in true })
+        guard case .complete = suspended else {
+          return XCTFail("boot-only machine suspend must complete: \(suspended)")
+        }
+        hardware.counter = 200
+
+        let result = queue.resumeClockAndRefreshMachineEpoch(
+          sleptNS: 1_000, clock: &clock, into: &lane, key: key,
+          hardware: &hardware, authorizedBy: 9,
+          admission: admission, rendezvous: rendezvous, initiatingCpu: 0,
+          kick: { _, _ in true })
+        guard case .complete(_, let local) = result else {
+          return XCTFail("boot-only machine resume must complete locally: \(result)")
+        }
+        XCTAssertTrue(local.publicationsCurrent)
+        XCTAssertEqual(local.comparator, .fireNow)
       }
     }
   }

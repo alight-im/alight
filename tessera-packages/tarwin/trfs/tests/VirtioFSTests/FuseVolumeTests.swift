@@ -25,6 +25,7 @@ private final class MemoryFuseTransport: FuseMessageTransport {
   var nextHandle: UInt64 = 1
   var allocations: [(mode: UInt32, offset: UInt64, length: UInt64)] = []
   var openFlags: [UInt32] = []
+  var directoryScans = 0
   var corruptNextReply = false
   var loseNextReply = false
   var beforeAppendWrite: (() -> Void)?
@@ -33,7 +34,10 @@ private final class MemoryFuseTransport: FuseMessageTransport {
   var forgetOperations = 0
   var destroys = 0
   var syncs = 0
+  var writeCounts: [Int] = []
   var offerDax = false
+  var usesMaximumPages = true
+  var zeroMaximumPages = false
   var events: [String] = []
   var daxSetups: [(node: UInt64, fileOffset: UInt64, length: UInt64, flags: UInt64, windowOffset: UInt64)] = []
   var daxRemovals: [(node: UInt64, start: UInt64, length: UInt64)] = []
@@ -79,10 +83,12 @@ private final class MemoryFuseTransport: FuseMessageTransport {
   }
 
   private func initReply() -> [UInt8] {
-    var out = u32(7) + u32(34) + u32(0) + u32(offerDax ? FuseWire.mapAlignmentFlag : 0)
+    var flags = usesMaximumPages ? FuseWire.maximumPagesFlag : 0
+    if offerDax { flags |= FuseWire.mapAlignmentFlag }
+    var out = u32(7) + u32(34) + u32(0) + u32(flags)
     out += [64, 0, 48, 0]
     out += u32(128 * 1024) + u32(1)
-    out += [8, 0, 0, 0]
+    out += [zeroMaximumPages ? 0 : 8, 0, 0, 0]
     if offerDax { out[30] = 12 }
     out += [UInt8](repeating: 0, count: 32)
     return out
@@ -250,6 +256,7 @@ private final class MemoryFuseTransport: FuseMessageTransport {
       else { fail(9); break }
       let offset = FuseWire.readU64(payload, 8)
       let count = Int(FuseWire.readU32(payload, 16))
+      writeCounts.append(count)
       guard payload.count == 40 + count else { fail(22); break }
       if held.append { beforeAppendWrite?() }
       if objects[held.node] != nil {
@@ -277,6 +284,7 @@ private final class MemoryFuseTransport: FuseMessageTransport {
       guard payload.count == 40, let held = handles[FuseWire.readU64(payload, 0)], held.directory,
         let object = objects[held.node]
       else { fail(9); break }
+      directoryScans += 1
       var names = object.children.keys.sorted { $0.lexicographicallyPrecedes($1) }
       if FuseWire.readU64(payload, 8) != 0 { names.removeAll() }
       var next: UInt64 = 1
@@ -459,6 +467,17 @@ private final class FuseFrameCaptureTransport: FuseMessageTransport {
   }
 }
 
+
+private final class ScriptedNotifications: FuseNotificationPolling {
+  var events: [FuseNotification] = []
+  var failed = false
+  func pollNotifications() -> [FuseNotification]? {
+    guard !failed else { return nil }
+    defer { events.removeAll() }
+    return events
+  }
+}
+
 private struct HandlerShares: ReadOnlyShares {
   var inputBytes: [UInt8]
   mutating func load(request: UInt64, share: UInt64, length: UInt32) -> [UInt8]? {
@@ -621,6 +640,40 @@ final class FuseVolumeTests: XCTestCase {
     XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.size, 3)
     XCTAssertEqual(try volume.write(file, offset: UInt64.max, bytes: [4]), 1)
     XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.size, 4)
+  }
+
+  func testMaximumPagesCapSplitsLargePositionalWritesAtTheNegotiatedPageLimit() throws {
+    let (transport, volume) = try makeVolume()
+    let file = try volume.create(parent: 1, name: [102], directory: false)
+    let bytes = [UInt8](repeating: 7, count: 8 * 4096 + 17)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: bytes), bytes.count)
+    XCTAssertEqual(transport.writeCounts, [8 * 4096, 17])
+  }
+
+  func testNegotiatedZeroMaximumPagesIsSessionDamage() throws {
+    let transport = MemoryFuseTransport()
+    transport.zeroMaximumPages = true
+    XCTAssertThrowsError(try FuseVolume(client: FuseClient(transport: transport))) {
+      XCTAssertEqual($0 as? FuseClientError, .malformed)
+    }
+  }
+
+  func testMaximumPagesFieldIsIgnoredWhenTheServerDoesNotNegotiateTheFlag() throws {
+    let transport = MemoryFuseTransport()
+    transport.usesMaximumPages = false
+    let volume = try FuseVolume(client: FuseClient(transport: transport))
+    let file = try volume.create(parent: 1, name: [102], directory: false)
+    let bytes = [UInt8](repeating: 7, count: 8 * 4096 + 17)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: bytes), bytes.count)
+    XCTAssertEqual(transport.writeCounts, [bytes.count])
+  }
+
+  func testMaximumPagesCapPreservesAtomicAppendRefusalBeyondOneRequest() throws {
+    let (_, volume) = try makeVolume()
+    let file = try volume.create(parent: 1, name: [102], directory: false)
+    XCTAssertThrowsError(
+      try volume.write(file, offset: UInt64.max, bytes: [UInt8](repeating: 7, count: 8 * 4096 + 1))
+    ) { XCTAssertEqual(($0 as? FsFailure)?.status, .noSpace) }
   }
 
   func testAppendIsAServerAtomicOperationAcrossAnOutsideWrite() throws {
@@ -881,6 +934,50 @@ final class FuseVolumeTests: XCTestCase {
       } catch { XCTFail("scale run failed: \(error)") }
     }
   }
+  /// Directory cache invalidation follows the mutation's exact publication
+  /// scope. A file write must refresh every cached hard-link parent because
+  /// those entries carry its size, while unrelated cached directories must
+  /// not be scanned again as their number grows.
+  func testDirectoryCacheInvalidationTracksOnlyAffectedListings() throws {
+    var refreshCounts: [Int] = []
+    for directoryCount in [8, 32] {
+      let (transport, volume) = try makeVolume()
+      var directories: [UInt64] = []
+      for index in 0..<directoryCount {
+        directories.append(
+          try volume.create(parent: 1, name: [UInt8(index + 1)], directory: true))
+      }
+      let file = try volume.create(parent: directories[0], name: [250], directory: false)
+      try volume.link(file, into: directories[1], name: [251])
+      for directory in directories {
+        _ = try volume.entry(parent: directory, index: 0)
+      }
+      let populated = transport.directoryScans
+      for directory in directories {
+        _ = try volume.entry(parent: directory, index: 0)
+      }
+      XCTAssertEqual(transport.directoryScans, populated)
+
+      try volume.setXattr(file, name: Array("user.cache".utf8), value: [1])
+      try volume.allocate(file, at: 0, length: 1, options: 0)
+      XCTAssertEqual(transport.directoryScans, populated)
+
+      XCTAssertEqual(try volume.write(file, offset: 0, bytes: [1, 2, 3, 4]), 4)
+      let beforeRefresh = transport.directoryScans
+      for directory in directories.dropFirst(2) {
+        _ = try volume.entry(parent: directory, index: 0)
+      }
+      XCTAssertEqual(transport.directoryScans, beforeRefresh)
+      let first = try XCTUnwrap(try volume.entry(parent: directories[0], index: 0))
+      let second = try XCTUnwrap(try volume.entry(parent: directories[1], index: 0))
+      XCTAssertEqual(first.size, 4)
+      XCTAssertEqual(second.size, 4)
+      refreshCounts.append(transport.directoryScans - beforeRefresh)
+    }
+    XCTAssertEqual(refreshCounts.count, 2)
+    XCTAssertEqual(refreshCounts[0], refreshCounts[1])
+  }
+
   func testBrokenVolumeRefusesEveryLaterOperation() throws {
     let (_, volume) = try makeVolume()
     let file = try volume.create(parent: 1, name: [102], directory: false)
@@ -1037,6 +1134,161 @@ final class FuseVolumeTests: XCTestCase {
     session.deviceReset()
     XCTAssertEqual(transport.destroys, 0)
     XCTAssertThrowsError(try session.volume.read(file, offset: 0, count: 1))
+  }
+
+
+  func testServerEntryNotificationDropsExactDirectoryCacheWithoutLosingVolume() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    let file = try volume.create(parent: 1, name: [102], directory: false)
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.name, [102])
+    let scansAfterCreate = transport.directoryScans
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.name, [102])
+    XCTAssertEqual(transport.directoryScans, scansAfterCreate)
+
+    let newServerNode = plant(in: transport, name: [103], kind: .file)
+    XCTAssertNotEqual(newServerNode, 0)
+    notifications.events = [.invalidateEntry(parent: 1, name: [103], expireOnly: false)]
+    let names = try [volume.entry(parent: 1, index: 0), volume.entry(parent: 1, index: 1)].compactMap { $0?.name }
+    XCTAssertEqual(names, [[102], [103]])
+    XCTAssertGreaterThan(transport.directoryScans, scansAfterCreate)
+    XCTAssertEqual(try volume.lookup(parent: 1, name: [102]), file)
+  }
+
+
+  func testExactEntryNotificationDoesNotInvalidateUnrelatedDirectoryCache() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    _ = try volume.create(parent: 1, name: [97], directory: false)
+    let directory = try volume.create(parent: 1, name: [100], directory: true)
+    _ = try volume.create(parent: directory, name: [105], directory: false)
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.name, [97])
+    XCTAssertEqual(try volume.entry(parent: directory, index: 0)?.name, [105])
+    let scans = transport.directoryScans
+
+    notifications.events = [.invalidateEntry(parent: 1, name: [97], expireOnly: false)]
+    _ = try volume.entry(parent: 1, index: 0)
+    XCTAssertGreaterThan(transport.directoryScans, scans)
+    let afterRootRefresh = transport.directoryScans
+    XCTAssertEqual(try volume.entry(parent: directory, index: 0)?.name, [105])
+    XCTAssertEqual(transport.directoryScans, afterRootRefresh)
+  }
+
+
+  func testInodeNotificationDropsSizeBearingDirectoryCacheAndLatchesWatchOverflow() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    let serverNode = plant(in: transport, name: [102], kind: .file, data: [1])
+    let local = try volume.lookup(parent: 1, name: [102])
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.size, 1)
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.id, local)
+    let scans = transport.directoryScans
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.size, 1)
+    XCTAssertEqual(transport.directoryScans, scans)
+
+    transport.objects[serverNode]?.data = [1, 2, 3]
+    notifications.events = [.invalidateInode(node: serverNode, offset: 0, length: 0)]
+    XCTAssertTrue(volume.canWatchOverflow)
+    XCTAssertTrue(volume.takeWatchOverflow())
+    XCTAssertFalse(volume.takeWatchOverflow())
+    XCTAssertEqual(try volume.entry(parent: 1, index: 0)?.size, 3)
+    XCTAssertGreaterThan(transport.directoryScans, scans)
+  }
+
+  func testEntryNotificationLatchesWatchOverflowEvenWhenAnOperationConsumesIt() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    _ = try volume.create(parent: 1, name: [102], directory: false)
+    notifications.events = [.invalidateEntry(parent: 1, name: [102], expireOnly: false)]
+    _ = try volume.entry(parent: 1, index: 0)
+    XCTAssertTrue(volume.takeWatchOverflow())
+    XCTAssertFalse(volume.takeWatchOverflow())
+  }
+
+  /// A notification may describe a directory the client has never looked
+  /// up. There is no exact cache entry to drop in that case, but the change
+  /// is still outside-write evidence beneath the exported volume and must
+  /// reach recursive watches as a rescan rather than disappearing.
+  func testEntryNotificationForUnknownParentStillLatchesWatchOverflow() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    notifications.events = [.invalidateEntry(parent: 999, name: [120], expireOnly: false)]
+    XCTAssertTrue(volume.takeWatchOverflow())
+    XCTAssertFalse(volume.takeWatchOverflow())
+    XCTAssertFalse(volume.broken)
+  }
+
+  /// Create, hard-link and symlink publication all install exact parent/name
+  /// lineage. None may proceed once coherence evidence is terminal: even a
+  /// server-successful creation would leave the client unable to prove which
+  /// outside invalidation it missed while installing that lineage.
+  func testNamespacePublicationFailsClosedWhenNotificationSourceIsTerminal() throws {
+    for operation in 0..<3 {
+      let transport = MemoryFuseTransport()
+      let notifications = ScriptedNotifications()
+      let volume = try FuseVolume(
+        client: FuseClient(transport: transport), notificationSource: notifications)
+      let file = try volume.create(parent: 1, name: [102], directory: false)
+      notifications.failed = true
+      switch operation {
+      case 0:
+        XCTAssertThrowsError(try volume.create(parent: 1, name: [99], directory: false)) {
+          XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+        }
+      case 1:
+        XCTAssertThrowsError(try volume.link(file, into: 1, name: [99])) {
+          XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+        }
+      default:
+        XCTAssertThrowsError(try volume.symbolicLink(parent: 1, name: [99], target: [102])) {
+          XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+        }
+      }
+      XCTAssertNil(transport.objects[1]?.children[[99]])
+      XCTAssertTrue(volume.broken)
+    }
+  }
+
+  func testWatchOverflowRequiresANotificationQueue() throws {
+    let (_, volume) = try makeVolume()
+    XCTAssertFalse(volume.canWatchOverflow)
+    XCTAssertFalse(volume.takeWatchOverflow())
+  }
+
+  func testMandatoryOrFutureNotificationIsNotInventedAsCacheEvidence() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    _ = try volume.create(parent: 1, name: [102], directory: false)
+    notifications.events = [.resend]
+    XCTAssertThrowsError(try volume.entry(parent: 1, index: 0)) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+    }
+    XCTAssertTrue(volume.broken)
+  }
+
+  func testTerminalNotificationSourceFailsClosedBeforeUsingStaleExactLineage() throws {
+    let transport = MemoryFuseTransport()
+    let notifications = ScriptedNotifications()
+    let volume = try FuseVolume(
+      client: FuseClient(transport: transport), notificationSource: notifications)
+    _ = try volume.create(parent: 1, name: [102], directory: false)
+    notifications.failed = true
+    XCTAssertThrowsError(try volume.entry(parent: 1, index: 0)) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+    }
+    XCTAssertTrue(volume.broken)
   }
 
   func testSessionRejectsDaxOfferWithoutWindowOwnership() throws {

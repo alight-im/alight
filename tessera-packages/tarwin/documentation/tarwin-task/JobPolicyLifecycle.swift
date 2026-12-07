@@ -33,6 +33,20 @@ enum JobPolicyLifecycleGuide {
         Normalized zero has different meanings on different axes. A maximum-process count of zero is a real ceiling: the job object may exist, but process admission is always refused. Zero thread or handle width cannot represent a usable process in normalized policy because the public encoding uses zero there to select default width; the core lattice stores only the resolved nonzero width.
         """#)
 
+        DocText("Version-one wire normalization").docHeading(1).tocID("version-one-wire-normalization")
+
+        DocText(#"""
+        `JobPolicyWire` is the canonical boundary decoder for the fixed 64-byte LibTessera policy input. It rejects short input, nonzero reserved space, unknown denial bits and counts or QoS classes outside the representable domain before any job mutation is considered. Its exact layout pairs maximum processes with maximum threads in the first word, maximum handles with a zero reserved word in the second, then memory, CPU share paired with QoS, denial flags and three zero reserved words.
+        """#)
+
+        DocText(#"""
+        Normalization is owner-relative rather than global. A create request resolves zero thread or handle width to the system default lowered to the parent ceiling; `Job.setPolicy` resolves the same zero to the job's current width. Zero memory or CPU share inherits the exact offered policy on both edges, while zero maximum processes remains a strict prohibition. Axes missing from the public record — jetsam band, hard CPU limit and window, I/O ceiling, entitlement ceiling, kill-on-close and realtime ceiling — are inherited unchanged, so a version-one replacement cannot silently loosen internal authority it cannot even name.
+        """#)
+
+        DocText(#"""
+        CPU share is represented in the normalized lattice as a positive relative weight alongside the hard windowed CPU limit. The two mechanisms answer different questions: share orders runnable members of the same scheduling domain, while the limit is execution-accounting authority over a measuring window. A child may lower its share but may not exceed its parent's; because public zero is inheritance, normalized zero is malformed rather than a scheduler weight.
+        """#)
+
         DocText("Denials are additive authority withdrawal").docHeading(1).tocID("denials-are-additive-authority-withdrawal")
 
         DocText(#"""
@@ -51,12 +65,22 @@ enum JobPolicyLifecycleGuide {
 
         DocText(#"""
         Resident bytes include kernel memory owned by objects as well as process footprint, because both consume the same job memory ceiling. The table keeps one combined recursive total for enforcement and reporting plus a kind-specific recursive kernel-memory total for release validation. Process shrink and teardown validate the derived process-footprint kind and therefore subtract only process footprint; an object charge remains resident after its creator dies and is debited only by the object owner's exact destruction edge. A terminal job cannot gain new object memory, but terminal teardown can always release memory it already owns.
+
+        The same distinction governs handles. Closing a handle already owned by a dying process is teardown and remains possible through the close edge, but duplicating a handle creates new object authority and is admission. Terminal standing therefore refuses duplication exactly as it refuses new process, job, thread, realtime or handle-slot admission, even while death publications and resource release are still draining.
         """#)
 
         DocText("Cumulative CPU accounting").docHeading(1).tocID("cumulative-cpu-accounting")
 
         DocText(#"""
-        The windowed CPU accumulator is throttle evidence and rolls when its measuring window ends. It is not the job's user-visible CPU time. `JobTable` therefore keeps a second monotonic per-job total beside the window: every accepted `consumeCPU` charge is applied to the owning job and every ancestor exactly once, remains intact across window rollover and is exposed through `cpuTime(of:)` for the object-information owner. Charging is validated along the whole ancestry before any counter mutates, so an overflow at any level refuses the complete edge rather than publishing a wrapped or partially charged tree.
+        The windowed CPU accumulator is throttle evidence and rolls when its measuring window ends. It is not the job's user-visible CPU time. CPU execution is therefore a two-edge reservation protocol. `admitCPU` validates the whole live ancestry before dispatch and reserves budget in every ancestor without changing either visible CPU time or windowed consumption. Because reservations occupy the remaining ceiling immediately, simultaneous CPUs cannot each admit the same final slice of a job window. `settleCPU` consumes the noncopyable admission at the exact execution boundary, releases the full reservation and records only measured consumption in both the throttle window and monotonic CPU total; `cancelCPUAdmission` releases budget for execution that never began. Refusal before mutation is atomic across the ancestry, so one limit, busy window or overflow cannot publish a partially reserved tree.
+        """#)
+
+        DocText(#"""
+        A reservation carries `validUntil`, the nearest saturated end of an ancestor window. The scheduler must split execution at that instant and admit the next interval separately rather than letting one ticket span a window boundary. If a window's nominal end passes while earlier reservations remain in flight, that window is closing: old tickets may settle exactly into it, but new admissions report `windowBusy` until the outstanding reservations drain. This avoids stretching wall-clock windows indefinitely without misattributing consumption that genuinely began before the boundary. An expired window with no reservations rolls normally at the next admission.
+        """#)
+
+        DocText(#"""
+        Every settled charge is applied to the owning job and every ancestor exactly once, remains intact across window rollover and is exposed through `cpuTime(of:)` for the object-information owner. The unused part of a reservation never inflates either accumulator, and a zero-length settlement is exact for a thread descheduled before it ran. Charging is validated along the whole ancestry before any counter mutates, so an overflow at any level refuses the complete edge rather than publishing a wrapped or partially charged tree. The direct `consumeCPU` edge remains a compatibility composition for callers whose admission and measurement boundary are already the same serialized instant.
         """#)
 
         DocText(#"""

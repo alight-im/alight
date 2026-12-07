@@ -34,6 +34,15 @@ final class TestLog {
       category, level, cpu: cpu, at: at, length: UInt64(bytes.count),
       byte: { bytes[Int($0)] })
   }
+  func writeDetailed(
+    _ category: KernelCategory, _ level: KernelLogLevel, cpu: UInt64, at: () -> UInt64,
+    _ text: String
+  ) -> KernelLogWrite {
+    let bytes = Array(text.utf8)
+    return log.logDetailed(
+      category, level, cpu: cpu, at: at, length: UInt64(bytes.count),
+      byte: { bytes[Int($0)] })
+  }
   func report(_ report: TarwinDiagnosticReport, cpu: UInt64, at: UInt64) -> KernelLogWriteResult {
     log.report(report, cpu: cpu, at: { at })
   }
@@ -431,4 +440,25 @@ private func canonicalLogListWire(_ rules: [KernelLogListEntry]) -> [UInt8]? {
   #expect(seen.allSatisfy { $0 == $0.sorted() && Set($0).count == $0.count })
   #expect(ordered)
   #expect(Int(box.view.lost) == cpus * each - stored.load(ordering: .relaxed))
+}
+
+@Test func kernelLogWaitingPublicationIsExplicitAndExactlyOnce() throws {
+  let box = try #require(TestLog(capacity: 64))
+  #expect(!box.view.waiting)
+  #expect(box.writeDetailed(.boot, .info, cpu: 0, at: { 1 }, "awake").result == .stored)
+
+  box.view.announceWaiting()
+  #expect(box.view.waiting)
+  // A disabled entry is refused before touching the transport or its waiting word.
+  var filter = KernelLogFilter(defaultLevel: nil)
+  filter.set(.boot, minimum: .info)
+  #expect(box.install(filter, cpu: 0))
+  let disabled = box.writeDetailed(.boot, .debug, cpu: 0, at: { 3 }, "disabled")
+  #expect(disabled.result == .filtered && !disabled.wakeReader && box.view.waiting)
+
+  let waking = box.writeDetailed(.boot, .info, cpu: 0, at: { 4 }, "wake")
+  #expect(waking.result == .stored && waking.wakeReader && !box.view.waiting)
+  let second = box.writeDetailed(.boot, .info, cpu: 0, at: { 5 }, "again")
+  #expect(second.result == .stored && !second.wakeReader && !box.view.waiting)
+  #expect(box.view.head() == 3 && box.view.lost == 0)
 }

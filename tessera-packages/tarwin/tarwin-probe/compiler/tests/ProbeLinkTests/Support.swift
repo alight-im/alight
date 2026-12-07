@@ -3,14 +3,16 @@ import ProbeFrontend
 import ProbeLink
 import TarwinProbe
 
-func swiftCompiler() -> String? {
+func compilerOnPath(_ name: String) -> String? {
   guard let path = ProcessInfo.processInfo.environment["PATH"] else { return nil }
   for folder in path.split(separator: ":") {
-    let candidate = "\(folder)/swiftc"
+    let candidate = "\(folder)/\(name)"
     if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
   }
   return nil
 }
+
+func swiftCompiler() -> String? { compilerOnPath("swiftc") }
 
 private func packageFolder(filePath: String = #filePath) -> URL {
   URL(fileURLWithPath: filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -28,19 +30,29 @@ func compileProbeObject(source: String, _ architecture: ProbeArchitecture) -> [U
   else { return nil }
   defer { try? FileManager.default.removeItem(at: folder) }
   let input = folder.appendingPathComponent("probe.swift")
+  let module = folder.appendingPathComponent("probe.ll")
   let output = folder.appendingPathComponent("probe.o")
   guard (try? Data(source.utf8).write(to: input)) != nil else { return nil }
-  let process = Process()
-  process.executableURL = URL(fileURLWithPath: swiftc)
-  process.arguments = probeCompilerArguments(
-    architecture: architecture, output: .object,
+  let compile = Process()
+  compile.executableURL = URL(fileURLWithPath: swiftc)
+  compile.arguments = probeCompilerArguments(
+    architecture: architecture, output: .module,
     kit: packageFolder().appendingPathComponent("kit/ProbeKit.swift").path,
-    source: input.path, to: output.path)
-  process.standardOutput = FileHandle.nullDevice
-  process.standardError = FileHandle.nullDevice
-  guard (try? process.run()) != nil else { return nil }
-  process.waitUntilExit()
-  guard process.terminationStatus == 0, let data = try? Data(contentsOf: output) else {
+    source: input.path, to: module.path)
+  compile.standardOutput = FileHandle.nullDevice
+  compile.standardError = FileHandle.nullDevice
+  guard (try? compile.run()) != nil else { return nil }
+  compile.waitUntilExit()
+  guard compile.terminationStatus == 0, let clang = compilerOnPath("clang") else { return nil }
+  let backend = Process()
+  backend.executableURL = URL(fileURLWithPath: clang)
+  backend.arguments = probeLLVMBackendArguments(
+    architecture: architecture, module: module.path, to: output.path)
+  backend.standardOutput = FileHandle.nullDevice
+  backend.standardError = FileHandle.nullDevice
+  guard (try? backend.run()) != nil else { return nil }
+  backend.waitUntilExit()
+  guard backend.terminationStatus == 0, let data = try? Data(contentsOf: output) else {
     return nil
   }
   return Array(data)
@@ -74,6 +86,10 @@ struct ObjectBuilder {
   var parts: [Part] = []
   var names: [Name] = []
   var machine: UInt16 = 62
+  /// Whether the synthetic object carries the compiler's control-flow
+  /// property note, and which bits that note carries when it does.
+  var emitsControlFlowProperty = true
+  var controlFlowPropertyBits: UInt32?
 
   func build() -> [UInt8] {
     var file = [UInt8](repeating: 0, count: 64)
@@ -86,6 +102,32 @@ struct ObjectBuilder {
       strings.append(contentsOf: Array(text.utf8) + [0])
       return at
     }
+    // Compiler objects carry the control-flow property note beside their
+    // code. Add the architecture's production note automatically so every
+    // hand-written object remains a compiler-shaped input; tests that need a
+    // missing or wrong note build that negative shape explicitly below.
+    var effectiveParts = parts
+    func note(_ propertyType: UInt32, _ bits: UInt32) -> [UInt8] {
+      word(4, 4) + word(16, 4) + word(5, 4) + [0x47, 0x4e, 0x55, 0]
+        + word(UInt64(propertyType), 4) + word(4, 4) + word(UInt64(bits), 4) + word(0, 4)
+    }
+    if emitsControlFlowProperty {
+      switch machine {
+      case 62:
+        effectiveParts.append(
+          Part(
+            name: ".note.gnu.property", bytes: note(0xc000_0002, controlFlowPropertyBits ?? 3),
+            flags: 2, type: 7))
+      case 243:
+        effectiveParts.append(
+          Part(
+            name: ".note.gnu.property", bytes: note(0xc000_0000, controlFlowPropertyBits ?? 3),
+            flags: 2, type: 7))
+      default:
+        break
+      }
+    }
+
     // Section order: null, each part, each part's relocations, symtab, strtab.
     var headers: [[UInt8]] = [[UInt8](repeating: 0, count: 64)]
     func header(
@@ -96,25 +138,25 @@ struct ObjectBuilder {
         + word(size, 8) + word(UInt64(link), 4) + word(UInt64(info), 4) + word(1, 8)
         + word(entry, 8)
     }
-    let relocated = parts.indices.filter { !parts[$0].relocations.isEmpty }
-    let symbolTable = UInt32(1 + parts.count + relocated.count)
-    for part in parts {
+    let relocated = effectiveParts.indices.filter { !effectiveParts[$0].relocations.isEmpty }
+    let symbolTable = UInt32(1 + effectiveParts.count + relocated.count)
+    for part in effectiveParts {
       headers.append(
         header(
           name: intern(part.name), type: part.type, flags: part.flags, offset: UInt64(file.count),
           size: UInt64(part.bytes.count), link: 0, info: 0, entry: 0))
-      if part.type == 1 { file.append(contentsOf: part.bytes) }
+      if part.type != 8 { file.append(contentsOf: part.bytes) }
     }
     for index in relocated {
       let start = UInt64(file.count)
-      for (offset, kind, symbol, addend) in parts[index].relocations {
+      for (offset, kind, symbol, addend) in effectiveParts[index].relocations {
         file.append(contentsOf: word(offset, 8))
         file.append(contentsOf: word(UInt64(symbol + 1) << 32 | UInt64(kind), 8))
         file.append(contentsOf: word(UInt64(bitPattern: addend), 8))
       }
       headers.append(
         header(
-          name: intern(".rela" + parts[index].name), type: 4, flags: 0, offset: start,
+          name: intern(".rela" + effectiveParts[index].name), type: 4, flags: 0, offset: start,
           size: UInt64(file.count) - start, link: symbolTable, info: UInt32(index + 1), entry: 24))
     }
     let symbolsStart = UInt64(file.count)

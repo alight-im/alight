@@ -13,14 +13,23 @@
  * the boot information block.  Control-flow enforcement and its MSR
  * control/pointer file, FRED event shadow-stack state, supervisor access
  * protections and write enforcement, segment-control instructions,
- * hardware-debug slots, the TSC-deadline countdown timer,
- * supervisor pointer masking, process-context identifiers, global
- * translations, system-call and segment-base control, and the descriptor
- * tables belong to the old kernel and are turned off. Branch prediction is
+ * hardware-debug slots, the TSC-deadline countdown timer, timestamp
+ * adjustment and auxiliary identity, supervisor pointer masking,
+ * process-context identifiers, global
+ * translations, user performance-counter access, Key Locker and
+ * user-interrupt instruction state, system-call, vendor-exact
+ * compatibility-entry/SYSENTER and segment-base control, and the descriptor
+ * tables belong to the old kernel and are turned off.
+ * Dormant supervisor protection-key policy and page-attribute-table memory-type
+ * composition are reset as well, as are CR0's cache-disable and
+ * not-write-through controls after a conditional writeback-invalidate.
+ * Branch prediction is
  * instead armed fail-closed with the machine's stationary barriers because
  * user-trained predictor state cannot be zeroed; the replacement
  * root is written without PCID, cache-control or user pointer-mask mode
- * residue, and the new kernel enables its own composition.
+ * residue, XSAVE user/supervisor component selection and lazy-component
+ * fault control are restored to their exact reset handoff, and the new kernel
+ * enables its own composition.
  *
  * The boot implementation hands every x64 kernel a four-level pager even on
  * a machine whose kernel later selects LA57.  CR4.LA57 cannot change while
@@ -113,11 +122,11 @@ tarwin_soft_reboot_trampoline_long:
     mov %edx, %ebp
     /* The system-call and segment-base register file is execution-control
      * residue of the same kind as IDTR.  STAR, LSTAR and SFMASK choose
-     * syscall entry, and the FS,
-     * GS and swapgs bases can still name the replaced kernel's per-CPU memory
-     * after the jump.  Long mode makes these MSRs architectural; zero is the
-     * inert state until the entered kernel publishes its own composition.
-     * ebp already owns the replacement root, so WRMSR's use of edx is safe. */
+     * syscall entry, and the FS, GS and swapgs bases can still name the
+     * replaced kernel's per-CPU memory after the jump.  Long mode makes
+     * these MSRs architectural; zero is the inert state until the entered
+     * kernel publishes its own composition.  ebp already owns the replacement
+     * root, so WRMSR's use of edx is safe. */
     xor %eax, %eax
     xor %edx, %edx
     mov $0xc0000081, %ecx           /* IA32_STAR */
@@ -132,6 +141,81 @@ tarwin_soft_reboot_trampoline_long:
     wrmsr
     mov $0xc0000102, %ecx           /* IA32_KERNEL_GS_BASE */
     wrmsr
+    /* Compatibility SYSCALL and SYSENTER are vendor-distinct control
+     * surfaces rather than one unconditional MSR bank.  On AMD, CSTAR is
+     * the compatibility-mode SYSCALL target and is dormant state that can
+     * become live with such a composition; CPUID.80000001H:EDX bit 11 is
+     * the SYSCALL mechanism's existence test.  On Intel, compatibility-mode
+     * SYSCALL is not implemented and CSTAR is not execution control, while
+     * SYSENTER is a long-mode user-entry mechanism independent of EFER.SCE;
+     * CPUID.1:EDX bit 11 is its SEP existence test.  CPUID may clobber rdx
+     * here because ebp already owns the replacement root; rbx is not
+     * assigned its copied-page role until below.  Evidence for a surface
+     * absent from the executing vendor is zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x68747541, %ebx           /* "Auth" */
+    jne .Luser_entry_try_intel
+    cmp $0x69746e65, %edx           /* "enti" */
+    jne .Luser_entry_reset_done
+    cmp $0x444d4163, %ecx           /* "cAMD" */
+    jne .Luser_entry_reset_done
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Luser_entry_reset_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* extended SYSCALL/SYSRET */
+    jz .Luser_entry_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0000083, %ecx           /* IA32_CSTAR */
+    wrmsr
+    jmp .Luser_entry_reset_done
+.Luser_entry_try_intel:
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Luser_entry_reset_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Luser_entry_reset_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Luser_entry_reset_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800, %edx               /* SEP */
+    jz .Luser_entry_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x174, %ecx                /* IA32_SYSENTER_CS */
+    wrmsr
+    mov $0x175, %ecx                /* IA32_SYSENTER_ESP */
+    wrmsr
+    mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
+    wrmsr
+.Luser_entry_reset_done:
+    /* IA32_PAT is the replaced kernel's memory-type composition.  Its eight
+     * entries decide what the memory-type indices in the entered kernel's
+     * first page tables mean, so the trampoline cannot treat a nonzero table
+     * as inert merely because the replacement root has not yet been written.
+     * CPUID.1:EDX bit 16 is the mechanism's architectural existence test.
+     * The reset table is WB, WT, UC-minus and UC in each half; exact equality
+     * matters because even a rarely used high entry is dormant memory policy
+     * which becomes live when a page uses its index.  MTRRs are deliberately
+     * outside this write: their correct handoff is platform firmware policy,
+     * not the operating-system composition PAT is. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000, %edx             /* PAT */
+    jz .Lpat_reset_done
+    mov $0x00070406, %eax           /* entries 0...3: WB, WT, UC-, UC */
+    mov %eax, %edx                  /* entries 4...7 are the same */
+    mov $0x277, %ecx                /* IA32_PAT */
+    wrmsr
+.Lpat_reset_done:
     /* Branch-prediction control is the replaced kernel's security policy of
      * a different polarity from the enables above.  Zero is not neutral here:
      * branch history trained by user code of the old system survives the jump,
@@ -248,9 +332,10 @@ tarwin_soft_reboot_trampoline_long:
 .Lspeculation_efer_write:
     wrmsr
     mov %cr4, %rax
-    /* FRED (32), LAM_SUP (28), LASS (27), PKS (24), CET (23), PKE (22),
-     * SMAP (21), SMEP (20), PCIDE (17), FSGSBASE (16), SMXE (14), VMXE (13),
-     * UMIP (11) and PGE (7) off.  The protection, pointer-masking,
+    /* FRED (32), LAM_SUP (28), LASS (27), UINTR (25), PKS (24), CET (23),
+     * PKE (22), SMAP (21), SMEP (20), KL (19), PCIDE (17), FSGSBASE (16),
+     * SMXE (14), VMXE (13), UMIP (11), PCE (8) and PGE (7) off.  The
+     * protection, pointer-masking, counter-access, Key Locker, user-interrupt,
      * segment-control and control-flow controls are what section
      * 6.7's protected-data composition has the entered kernel install and
      * prove itself; dropping PGE also flushes global translations,
@@ -274,28 +359,100 @@ tarwin_soft_reboot_trampoline_long:
     btr $32, %rax                   /* FRED */
     btr $28, %rax                   /* LAM_SUP */
     btr $27, %rax                   /* LASS */
+    btr $25, %rax                   /* UINTR */
     btr $24, %rax                   /* PKS */
     btr $23, %rax                   /* CET */
     btr $22, %rax                   /* PKE */
     btr $21, %rax                   /* SMAP */
     btr $20, %rax                   /* SMEP */
+    btr $19, %rax                   /* KL */
     btr $17, %rax                   /* PCIDE */
     btr $16, %rax                   /* FSGSBASE */
     btr $14, %rax                   /* SMXE */
     btr $13, %rax                   /* VMXE */
     btr $11, %rax                   /* UMIP */
+    btr $8, %rax                    /* PCE: close user performance-counter reads */
     btr $7, %rax                    /* PGE */
     bts $2, %rax                    /* TSD: close user timestamp-counter access */
+    bts $9, %rax                    /* OSFXSR: architectural SSE boot baseline */
+    bts $10, %rax                   /* OSXMMEXCPT */
+    bts $18, %rax                   /* OSXSAVE: temporary permission for XSETBV */
     mov %rax, %cr4
     /* CR0.WP is likewise the replaced kernel's enforcement of read-only
-     * kernel memory.  Clear it only after CR4.CET has been cleared: CET
+     * kernel memory.  CR0.CD and CR0.NW are its cache-control state, while
+     * CR0.EM and CR0.TS are its x87/vector availability and lazy-save
+     * controls.  Clear them only after CR4.CET has been cleared: CET
      * architecturally requires WP, so clearing WP first could make the CR0
-     * write fault.  With user execution stopped and interrupts masked, the
-     * few instructions before the entered kernel reinstalls WP perform no
-     * memory write. */
+     * write fault.  If cache disable or not-write-through is set, write back
+     * and invalidate the caches before opening memory again: data the old
+     * kernel last wrote may otherwise remain only in a cache mode the
+     * handoff is ending.  The flush is conditional so the ordinary already-
+     * neutral path does not pay a machine-wide cache invalidation for
+     * residue that was never present.  Clearing TS first also makes the
+     * XSETBV below valid even when the replaced kernel used the lazy-vector
+     * fault.  With user execution stopped and interrupts masked, the few
+     * instructions before the entered kernel reinstalls WP perform no memory
+     * write. */
     mov %cr0, %rax
-    btr $16, %rax
+    test $0x60000000, %rax          /* CD or NW */
+    jz .Lcache_control_flush_done
+    wbinvd
+.Lcache_control_flush_done:
+    btr $30, %rax                   /* CD */
+    btr $29, %rax                   /* NW */
+    btr $16, %rax                   /* WP */
+    btr $3, %rax                    /* TS */
+    btr $2, %rax                    /* EM */
     mov %rax, %cr0
+    /* XCR0 is the component mask every XSAVE/XRESTORE layout depends on.
+     * Reset it to the architectural handoff's x87-only state: the entered
+     * kernel's section 6.7 composition is what opens OSXSAVE and then SSE,
+     * AVX, AVX-512, protection-key, CET-user, AMX or later components after
+     * proving its machine and policy.  OSXSAVE is therefore closed again
+     * after the control write rather than inherited as already-open residue. */
+    mov $1, %eax
+    xor %edx, %edx
+    xor %ecx, %ecx
+    xsetbv
+    /* IA32_XSS is the supervisor half of the same frame-layout control.
+     * Resetting XCR0 does not reset it: CET supervisor state and later
+     * supervisor components selected there still decide what XSAVES and
+     * XRSTORS move once the entered kernel composes vector state.  Where
+     * XSAVES exists (CPUID.0D.1:EAX bit 3), write the mask exactly zero
+     * before closing OSXSAVE.  Zero is always a legal component mask, unlike
+     * a positive poison or model-specific steady state; a machine without
+     * XSAVES has no observable register to clear. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lextended_state_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    mov %eax, %r12d                 /* extended-state mechanism evidence */
+    test $8, %eax                   /* XSAVES/XRSTORS */
+    jz .Lsupervisor_xsave_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xda0, %ecx                /* IA32_XSS */
+    wrmsr
+.Lsupervisor_xsave_done:
+    /* IA32_XFD is the per-thread lazy-component control of the same state
+     * family.  Whatever policy the stopped thread had cannot be the entered
+     * kernel's initial machine state: tarboot's reset handoff has no fault
+     * armed, and the entered kernel publishes the lazy AMX bit itself for
+     * each incoming user thread.  CPUID.0D.1:EAX bit 4 names the control;
+     * zero is again always a legal mask. */
+    test $0x10, %r12d               /* XFD */
+    jz .Lextended_state_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1c4, %ecx                /* IA32_XFD */
+    wrmsr
+.Lextended_state_done:
+    mov %cr4, %rax
+    btr $18, %rax                   /* OSXSAVE: not part of the entry baseline */
+    mov %rax, %cr4
 
     /* Hardware debug state is the replaced kernel's execution-control and
      * address residue.  DR7's enables and conditions are cleared first so no
@@ -335,6 +492,22 @@ tarwin_soft_reboot_trampoline_long:
     xor %ecx, %ecx
     cpuid
     mov %ecx, %r8d                  /* control-leaf feature bits */
+    /* IA32_PKRS is dormant rather than active while CR4.PKS is clear, but
+     * dormant access policy is still the replaced kernel's composition: it
+     * becomes live again when the entered kernel enables supervisor keys.
+     * Where PKS exists, reset every key's access/disable pair before that
+     * composition rather than carrying restrictions or permissions across.
+     * CPUID.7.0:ECX bit 31 is the register's architectural existence test.
+     * This is independent of CET: a machine with protection keys and no CET
+     * has exactly the same dormant-policy residue. */
+    test $0x80000000, %r8d          /* PKS */
+    jz .Lpks_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x6e1, %ecx                /* IA32_PKRS */
+    wrmsr
+.Lpks_reset_done:
+    mov %r8d, %ecx                  /* WRMSR consumed ecx as the MSR selector */
     test $0x100080, %ecx            /* CET_IBT (20) or CET_SS (7) */
     jz 6f
     xor %eax, %eax
@@ -414,6 +587,64 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x6e0, %ecx                /* IA32_TSC_DEADLINE */
     wrmsr
 4:
+    /* IA32_TSC_ADJUST is machine-visible time base residue rather than a
+     * device the step-3 quiesce owns: the value is added to every TSC read
+     * on this logical processor, so the entered kernel would otherwise
+     * inherit the replaced kernel's offset until its own time composition
+     * discovered it.  CPUID.7.0:EBX bit 1 names the MSR; zero is the
+     * architectural reset handoff.  rbx is still free before its copied-page
+     * role below, so CPUID may clobber it here. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Ltsc_adjust_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $2, %ebx                   /* TSC_ADJUST */
+    jz .Ltsc_adjust_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x3b, %ecx                 /* IA32_TSC_ADJUST */
+    wrmsr
+.Ltsc_adjust_done:
+    /* IA32_TSC_AUX is the machine's auxiliary value returned with RDTSCP
+     * or RDPID.  It is not a per-CPU memory base, but it is the same kind of
+     * identity composition: the replaced kernel's numbering or session value
+     * must not answer for the entered kernel before that kernel publishes
+     * its own.  CPUID.7.0:ECX bit 22 names RDPID and CPUID.80000001H:EDX
+     * bit 27 names RDTSCP; either mechanism makes the MSR observable.  Zero
+     * is the architectural reset handoff. */
+    xor %r12d, %r12d                /* nonzero when either consumer exists */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Ltsc_aux_extended
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %ecx            /* RDPID */
+    jz .Ltsc_aux_extended
+    mov $1, %r12d
+.Ltsc_aux_extended:
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Ltsc_aux_test
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x8000000, %edx           /* RDTSCP */
+    jz .Ltsc_aux_test
+    mov $1, %r12d
+.Ltsc_aux_test:
+    test %r12d, %r12d
+    jz .Ltsc_aux_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0000103, %ecx           /* IA32_TSC_AUX */
+    wrmsr
+.Ltsc_aux_done:
 
     /* The copied page itself must also be below 4 GiB.  Its base is rbx
      * through the transition, because ebx is one of the registers

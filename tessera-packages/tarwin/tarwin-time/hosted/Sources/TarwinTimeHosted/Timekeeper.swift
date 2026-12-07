@@ -1,6 +1,7 @@
 import Synchronization
 import TarwinArchHostedMachine
 import TarwinTime
+import TarwinTimeDeep
 
 /// The hosted kernel's clocks (Tarwin.md section 17.1): one calibrated
 /// counter domain, published on a time page the kernel and every process
@@ -15,17 +16,11 @@ public final class HostedTimekeeper: @unchecked Sendable {
   /// The counter's corroborated frequency.
   public let frequency: UInt64
   private let page: UnsafeMutableRawBufferPointer
-  private let reader: TimePageReader
-  private let clocks: Mutex<Published>
+  private let deepClock: UnsafeMutablePointer<DeepTimePageClock>
+  private let clockLock: Mutex<()>
   private let powerResource: UInt64
   private let exchange = CounterExchange()
   private let rounds: Mutex<UInt64>
-
-  /// The writer of the page; the mutex around it is what makes it one
-  /// writer at a time.
-  private struct Published: ~Copyable, @unchecked Sendable {
-    var clocks: PublishedClocks
-  }
 
   /// The bytes of a time page; a host page of any size holds one.
   public static let pageBytes = 16_384
@@ -33,37 +28,48 @@ public final class HostedTimekeeper: @unchecked Sendable {
   /// Boots the clocks on the calling CPU, the machine's boot CPU, before
   /// any other CPU reads them: calibrates the counter (see
   /// `bootCounterFrequency`), starts `Monotonic` and `Boot` at the counter
-  /// read here and publishes the time page. `clockResource` and
-  /// `powerResource` are the words the callers of `update` and `sleep`
+  /// read here and publishes the time page through the deep composition,
+  /// whose verification counter sample is taken only after the first page
+  /// publication. `clockResource` and `powerResource` are the words the
+  /// callers of `update` and `sleep`
   /// prove their resource with; they differ and neither is zero.
   public init(
     boot machine: HostedMachine, policy: HostedCalibrationPolicy = HostedCalibrationPolicy(),
     clockResource: UInt64, powerResource: UInt64, wait: ((UInt64) -> Void)? = nil
   ) throws(HostedTimeFailure) {
-    let frequency = try machine.bootCounterFrequency(
+    let calibrated = try machine.bootCounter(
       policy: policy, wait: wait ?? { machine.spinCounter(for: $0) }
     ).get()
     guard let counter = machine.readCounter() else { throw .notOnCPU }
     let page = UnsafeMutableRawBufferPointer.allocate(
       byteCount: Self.pageBytes, alignment: Self.pageBytes)
-    guard let clock = SystemClocks(frequency: frequency, counter: counter),
-      let published = unsafe PublishedClocks(
-        freshPage: page, clock: clock, clockResource: clockResource, powerResource: powerResource),
-      let reader = TimePageReader(page: UnsafeRawBufferPointer(page))
+    guard let start = DeepPlatformClockStart(
+      calibration: calibrated, reference: machine.referenceTimerDescription,
+      originCounter: counter),
+      let published = unsafe DeepTimePageClock(
+        freshPage: page, platformStart: start,
+        clockResource: clockResource, powerResource: powerResource,
+        verificationCounter: { machine.readCounter() })
     else {
       page.deallocate()
       throw .timePage
     }
+    let clockPointer = UnsafeMutablePointer<DeepTimePageClock>.allocate(capacity: 1)
+    clockPointer.initialize(to: consume published)
     self.machine = machine
-    self.frequency = frequency
+    frequency = calibrated.frequency
     self.page = page
-    self.reader = reader
+    deepClock = clockPointer
+    clockLock = Mutex(())
     self.powerResource = powerResource
-    clocks = Mutex(Published(clocks: published))
     rounds = Mutex(1)
   }
 
-  deinit { page.deallocate() }
+  deinit {
+    deepClock.deinitialize(count: 1)
+    deepClock.deallocate()
+    page.deallocate()
+  }
 
   /// The published page, for mapping read-only into a process and for a
   /// reader on the host.
@@ -74,7 +80,7 @@ public final class HostedTimekeeper: @unchecked Sendable {
 
   /// The clocks now, read from the time page as a process reads them: no
   /// lock is taken. Nil while the system sleeps.
-  public func now() -> SystemTime? { reader.read { self.counter() } }
+  public func now() -> SystemTime? { deepClock.pointee.read(counter: { self.counter() }) }
 
   /// A change to UTC by the time service (`stepUTC`, `slewUTC`, `leap`)
   /// under the `Clock` resource. `afterPublish` runs with the new clocks
@@ -88,8 +94,11 @@ public final class HostedTimekeeper: @unchecked Sendable {
     case .suspend, .resume: return false
     case .stepUTC, .slewUTC, .leap: break
     }
-    return clocks.withLock { held in
-      held.clocks.update(change, counter: counter(), authorizedBy: resource, afterPublish: afterPublish)
+    // `afterPublish` runs synchronously inside the lock and never escapes.
+    nonisolated(unsafe) let publish = afterPublish
+    return clockLock.withLock { _ in
+      deepClock.pointee.update(
+        change, counter: counter(), authorizedBy: resource, afterPublish: publish)
     }
   }
 
@@ -97,9 +106,12 @@ public final class HostedTimekeeper: @unchecked Sendable {
   /// clock lock, for planning against them (`OneShotTimers.nextWake`,
   /// `compareValue`). Nil once the page's sequence is exhausted.
   public func withClocks<Result>(_ body: (SystemClocks, UInt64) -> Result) -> Result? {
-    clocks.withLock { held in
-      guard let snapshot = held.clocks.snapshot else { return nil }
-      return body(snapshot, counter())
+    // The body runs synchronously inside the lock and never escapes it;
+    // the transfer is sound because the lock holder finishes before
+    // `withLock` returns.
+    nonisolated(unsafe) let transferred = body
+    return clockLock.withLock { _ in
+      deepClock.pointee.withKernelClocks(counter: counter(), transferred)
     }
   }
 
@@ -118,8 +130,8 @@ public final class HostedTimekeeper: @unchecked Sendable {
     afterWake: (SystemClocks, UInt64) -> Void = { _, _ in }
   ) -> UInt64? {
     let stoppedAt = counter()
-    let stopped = clocks.withLock { held in
-      held.clocks.update(.suspend, counter: stoppedAt, authorizedBy: resource)
+    let stopped = clockLock.withLock { _ in
+      deepClock.pointee.suspend(counter: stoppedAt, authorizedBy: resource)
     }
     guard stopped else { return nil }
     park()
@@ -128,9 +140,11 @@ public final class HostedTimekeeper: @unchecked Sendable {
     // The resource was checked when the clocks stopped; starting them again
     // is not a second decision.
     let sleptNS = slept.valid && resumedAt >= stoppedAt ? slept.ns : 0
-    let resumed = clocks.withLock { held in
-      held.clocks.update(.resume(sleptNS: sleptNS), counter: resumedAt, authorizedBy: powerResource) {
-        clock, _ in afterWake(clock, sleptNS)
+    // `afterWake` runs synchronously inside the lock and never escapes.
+    nonisolated(unsafe) let wake = afterWake
+    let resumed = clockLock.withLock { _ in
+      deepClock.pointee.resume(counter: resumedAt, sleptNS: sleptNS, authorizedBy: powerResource) {
+        clock, _ in wake(clock, sleptNS)
       }
     }
     return resumed ? sleptNS : nil

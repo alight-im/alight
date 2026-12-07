@@ -160,6 +160,56 @@ public func machineStoppedDebugNetworkTransport(
   return published
 }
 
+/// Publish one synchronous debug trap through the canonical machine-control
+/// trap composition and this network stream, then pump the endpoint's
+/// retransmission/output state.
+///
+/// `closeout` is used only if the endpoint abandons the debugger stream while
+/// output is pumped. It must be the machine-control disconnect closeout rather
+/// than an unconditional board resume, so breakpoint restoration, active-step
+/// deferral and terminal fail-closed state survive transport failure.
+/// `hardwareTrapCause` and `clearHardware` forward the architecture backend's
+/// exact hardware trap evidence and idempotent machine-wide withdrawal to the
+/// canonical trap composition.
+@discardableResult
+public func machineTrapDebugNetworkTransport(
+  cpu: UInt32,
+  programCounter: UInt64,
+  singleStep: Bool,
+  trapRegisters: (UInt32) -> UInt8,
+  now: UInt64,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  control: inout DebugMachineControl,
+  board: borrowing DebugStopBoard,
+  breakpoints: inout DebugBreakpointTable,
+  readRegister: (UInt32, UInt64) -> UInt8,
+  writeRegister: (UInt32, UInt64, UInt8) -> Bool,
+  writeMemory: (UInt64, UInt8) -> Bool,
+  restoreOwn: (UInt32, UInt8) -> Void,
+  resumeWait: () -> Bool,
+  closeout: () -> Void,
+  stream: inout DebugOutputBuffer,
+  emitFrame: (UInt64, (UInt64) -> UInt8) -> Void,
+  hardwareTrapCause: (UInt32, UInt64) -> DebugStopCause? = { _, _ in nil },
+  clearHardware: () -> Bool = { true }
+) -> DebugMachineTrapOutcome {
+  let outcome = debugMachineTrap(
+    cpu: cpu, programCounter: programCounter, singleStep: singleStep,
+    trapRegisters: trapRegisters,
+    transport: &transport, control: &control,
+    board: board, breakpoints: &breakpoints,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: writeMemory, restoreOwn: restoreOwn,
+    resumeWait: resumeWait, send: { stream.write($0) },
+    hardwareTrapCause: hardwareTrapCause, clearHardware: clearHardware)
+  endpoint.poll(
+    now: now, stream: &stream,
+    disconnect: { transport.disconnect(resumeAll: closeout) },
+    emitFrame: emitFrame)
+  return outcome
+}
+
 /// Publish the synchronous all-CPU stop with the stopped thread's captured
 /// expedited register evidence in the protocol reply. The accessors must
 /// denote exactly the captured set of `thread`; otherwise the composition

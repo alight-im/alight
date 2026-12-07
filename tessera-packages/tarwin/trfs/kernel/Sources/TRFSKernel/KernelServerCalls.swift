@@ -37,13 +37,22 @@ extension KernelFileContext {
   /// calls it with the mount it serves, while the server volume holds that
   /// mount's lock, so the wire bytes are copied before the subscription is
   /// re-armed. Direct watches of `object` receive the fact; recursive
-  /// watches rescan because the wire names no parent chain.
-  // Invariant: `files` is the pinned storage the initializer was promised.
+  /// watches rescan because the wire names no parent chain. Exact content
+  /// and attribute changes also end the current file-memory version of
+  /// `object`: attribute evidence carries size, and a new mapping must not
+  /// share pages or an extent that the server has since changed. Existing
+  /// mappings keep the version they were made of, exactly as they do after
+  /// a kernel-mediated write.
+  // Invariant: `files` and `memory` are the pinned storage the initializer
+  // was promised.
   @_semantics("tarwin.context.any")
   public func serverEvent(
     volume: UInt64, mount: UInt64, object: UInt64, event: UInt32, node: UInt64, cookie: UInt16,
     name: UnsafeBufferPointer<UInt8>
   ) {
+    if event & (TrfsWatchMask.modified | TrfsWatchMask.attributesChanged) != 0 {
+      unsafe memory.pointee.changed(volume: volume, mount: mount, object: object)
+    }
     unsafe files.pointee.postServerEvent(
       volume: volume, mount: mount, object: object, event: event, node: node, cookie: cookie,
       name: name, notify: { unsafe notify($0) })

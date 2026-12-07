@@ -46,6 +46,13 @@ public final class TvmmTpmWindow {
     }
   }
 
+  /// The machine owner's `_TPM_Init` boundary. Device reset is deliberately
+  /// explicit rather than a TPM2_Shutdown side effect: only the owner that
+  /// resets the rest of the machine may make Startup possible again.
+  public func machineReset() {
+    fifo.machineReset()
+  }
+
   /// What the boot loader does before the kernel of a direct boot runs:
   /// start the TPM with its PCRs reset and extend each measurement, in
   /// order. False when the TPM refused one; the machine must not run then,

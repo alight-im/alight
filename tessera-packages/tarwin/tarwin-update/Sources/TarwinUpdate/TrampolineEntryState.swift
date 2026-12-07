@@ -196,6 +196,236 @@ public enum SoftRebootTrampolineEntryControl {
     cnthctlEL2 == 0 && cntkctlEL1 == 0
   }
 
+  /// aarch64: whether inherited host stage-one translation composition is
+  /// neutral.
+  ///
+  /// The four samples are the two translation-table base registers, the
+  /// translation-control register and the memory-attribute indirection
+  /// register of the fixed EL2&0 host regime at the entered kernel's first
+  /// instruction. All four must be exactly zero. SCTLR_EL2.M being clear does
+  /// not make these words neutral: the table roots, ASIDs, input-size,
+  /// granule, cacheability, shareability, tagged-pointer, hardware-update and
+  /// memory-attribute policy they encode become live again when the entered
+  /// kernel next enables stage-one translation. That kernel composes the
+  /// complete TCR/MAIR/TTBR tuple from machine-wide evidence before its first
+  /// translation write; no part of the replaced kernel's tuple is therefore
+  /// tarboot-equivalent handoff state. Zero is fail closed while translation
+  /// is off rather than a useful translation configuration. The admitted
+  /// aarch64 profile always has EL2/VHE, so both TTBR registers are
+  /// architectural rather than optional padding. The trampoline writes zero
+  /// only after disabling stage-one translation and re-establishing the exact
+  /// host regime, because rewriting live translation-control state would be
+  /// an architectural break-before-make violation.
+  public static func aarch64HostTranslationControlNeutral(
+    ttbr0EL2: UInt64, ttbr1EL2: UInt64, tcrEL2: UInt64, mairEL2: UInt64
+  ) -> Bool {
+    ttbr0EL2 == 0 && ttbr1EL2 == 0 && tcrEL2 == 0 && mairEL2 == 0
+  }
+
+  /// aarch64: whether inherited optional extended translation composition is
+  /// neutral.
+  ///
+  /// The five samples are TCR2_EL2, the two permission-indirection registers
+  /// and the kernel/user permission-overlay registers at the entered kernel's
+  /// first instruction. A sample is zero padding where the feature that makes
+  /// its register architectural is absent; where the register exists it must
+  /// have been written exactly zero. TCR2's zero value closes permission
+  /// indirection, permission overlays and later extension controls together.
+  /// Zero PIR/PIRE0 and POR values are fail-closed policy rather than a useful
+  /// process or kernel configuration: ordinary memory's index zero cannot be
+  /// unrestricted until the entered kernel deliberately publishes its own
+  /// complete permission composition before enabling the mechanism. POR_EL0
+  /// belongs to this boundary even though it is user-writable: the thread that
+  /// owned it did not survive the kernel replacement, so its overlay policy is
+  /// residue of the old system rather than initial state of the next one.
+  public static func aarch64ExtendedTranslationControlNeutral(
+    tcr2EL2: UInt64, pirEL2: UInt64, pire0EL2: UInt64,
+    porEL2: UInt64, porEL0: UInt64
+  ) -> Bool {
+    tcr2EL2 == 0 && pirEL2 == 0 && pire0EL2 == 0 && porEL2 == 0 && porEL0 == 0
+  }
+
+  /// aarch64: whether inherited Statistical Profiling Extension composition
+  /// is neutral.
+  ///
+  /// The samples are PMSCR_EL2, PMSICR_EL1, PMSIRR_EL1, PMSFCR_EL1, PMSEVFR_EL1,
+  /// PMSLATFR_EL1, PMSNEVFR_EL1, PMSDSFR_EL1, PMBLIMITR_EL1,
+  /// PMBPTR_EL1 and PMBSR_EL1 at the entered kernel's first
+  /// instruction, or zero padding when ID_AA64DFR0_EL1.PMSVer says the
+  /// extension is absent. The control, count, interval, filter and latency
+  /// words and both buffer composition words must be exactly zero. PMSNEVFR
+  /// and PMSDSFR are zero padding where PMSIDR_EL1 does not enumerate their
+  /// extended-event or data-source filtering features. PMBSR is different: it
+  /// contains sticky buffer-management state rather than composition, so the
+  /// sticky event, external-abort, service, collision, data-loss and syndrome
+  /// state must all be clear. The trampoline disables host profiling while
+  /// translation is still on, context-synchronizes that disable, drains
+  /// records with the architectural PSB/DSB sequence, then erases the buffer
+  /// pointer and write status.
+  /// Without that ordering a sampling engine of the replaced kernel could
+  /// continue writing profiling records into memory the handoff has released,
+  /// or leave PMBIRQ service state pending for an interrupt the entered
+  /// kernel has not yet programmed.
+  public static func aarch64StatisticalProfilingNeutral(
+    pmscrEL2: UInt64, pmsicrEL1: UInt64, pmsirrEL1: UInt64,
+    pmsfcrEL1: UInt64, pmsevfrEL1: UInt64, pmslatfrEL1: UInt64,
+    pmsnevfrEL1: UInt64, pmsdsfrEL1: UInt64, pmblimitrEL1: UInt64,
+    pmbptrEL1: UInt64, pmbsrEL1: UInt64
+  ) -> Bool {
+    return pmscrEL2 == 0 && pmsicrEL1 == 0 && pmsirrEL1 == 0 && pmsfcrEL1 == 0
+      && pmsevfrEL1 == 0 && pmslatfrEL1 == 0 && pmsnevfrEL1 == 0 && pmsdsfrEL1 == 0
+      && pmblimitrEL1 == 0 && pmbptrEL1 == 0 && pmbsrEL1 & 0xffff_ffff == 0
+  }
+
+  /// aarch64: whether inherited Embedded Trace Buffer state is neutral.
+  ///
+  /// `trbeEvidence` is nonzero exactly when machine-wide evidence enumerates
+  /// the trace-buffer mechanism. Without it every sample is architectural
+  /// zero padding. With it the limit/enable, write pointer, base,
+  /// memory-attribute and trigger words must be exactly zero, and TRBSR's
+  /// writable architectural state in bits [55:0] must be zero. `trbmpamEL1`
+  /// is zero padding where TRBIDR_EL1.MPAM says the register does not exist;
+  /// otherwise it too is exactly zero. The closed buffer is not enough by
+  /// itself: the pointer ring is the memory identity of the kernel being
+  /// replaced and dormant trigger/attribute composition would become live if
+  /// a partial later trace composition reopened the mechanism. The
+  /// trampoline closes the buffer while translation is live, synchronizes
+  /// that close, drains accepted trace with TSB CSYNC and DSB NSH, and only
+  /// then erases the composition.
+  public static func aarch64TraceBufferNeutral(
+    trblimitrEL1: UInt64, trbptrEL1: UInt64, trbbaserEL1: UInt64,
+    trbsrEL1: UInt64, trbmarEL1: UInt64, trbtrgEL1: UInt64,
+    trbmpamEL1: UInt64, trbeEvidence: UInt64
+  ) -> Bool {
+    guard trbeEvidence != 0 else {
+      return trblimitrEL1 == 0 && trbptrEL1 == 0 && trbbaserEL1 == 0 && trbsrEL1 == 0
+        && trbmarEL1 == 0 && trbtrgEL1 == 0 && trbmpamEL1 == 0
+    }
+    return trblimitrEL1 == 0 && trbptrEL1 == 0 && trbbaserEL1 == 0
+      && trbsrEL1 & ((1 << 56) - 1) == 0 && trbmarEL1 == 0 && trbtrgEL1 == 0
+      && trbmpamEL1 == 0
+  }
+
+  /// aarch64: whether inherited Branch Record Buffer Extension control is
+  /// neutral.
+  ///
+  /// `brbcrEL2` is the host recording control and `brbcrEL12` the dormant
+  /// non-host control in the fixed EL2&0 regime; `brbfcrEL1` is the buffer's
+  /// filter/bank/pause control and `brbtsEL1` its timestamp composition.
+  /// `brbeEvidence` is nonzero exactly when machine-wide evidence enumerates
+  /// FEAT_BRBE. Without the feature all samples are zero padding. With it the
+  /// two BRBCR words and BRBTS must be exactly zero, while BRBFCR must be
+  /// exactly PAUSED (bit 7) with no filter or bank residue. PAUSED is
+  /// deliberately nonzero fail-closed state: a later partial composition
+  /// which enables a privilege in BRBCR before publishing its complete filter
+  /// composition still cannot resume recording. The trampoline additionally
+  /// executes the architectural BRB IALL invalidation behind explicit
+  /// synchronization, so branch source/target/info records of the replaced
+  /// kernel cannot be read back as execution history by the entered kernel.
+  public static func aarch64BranchRecordControlNeutral(
+    brbcrEL2: UInt64, brbcrEL12: UInt64, brbfcrEL1: UInt64, brbtsEL1: UInt64,
+    brbeEvidence: UInt64
+  ) -> Bool {
+    guard brbeEvidence != 0 else {
+      return brbcrEL2 == 0 && brbcrEL12 == 0 && brbfcrEL1 == 0 && brbtsEL1 == 0
+    }
+    return brbcrEL2 == 0 && brbcrEL12 == 0 && brbfcrEL1 == 1 << 7 && brbtsEL1 == 0
+  }
+
+  /// aarch64: whether inherited scalable-vector mode and length control is
+  /// neutral.
+  ///
+  /// `svcr` is the architectural SM/ZA sample at the entered kernel's first
+  /// instruction where SME is implemented, and zero where it is not. It must
+  /// be exactly zero: streaming mode changes the meaning of the vector lane
+  /// and active ZA storage is per-lane matrix composition of the kernel being
+  /// replaced, not part of tarboot's handoff. `zcrEL2` and `smcrEL2` are the
+  /// host vector-length controls where SVE and SME are implemented, and zero
+  /// padding where they are not. Their four-bit LEN fields must be zero, the
+  /// 128-bit minimum on which the entered kernel's ordinary vector baseline
+  /// is composed. Upper implementation-defined bits are outside the contract:
+  /// Tarwin's vector composition preserves them rather than inventing reset
+  /// state.
+  ///
+  /// SMCR's two architectural streaming controls are exact rather than all
+  /// zero. FA64 (bit 31) must be clear because Tarwin's streaming-state image
+  /// has no FFR component. EZT0 (bit 30) must be present exactly when
+  /// `sme2Evidence` is nonzero, which the caller derives from machine-wide
+  /// FEAT_SME2 admission rather than trusting the replaced kernel. A machine
+  /// with no SME2 has no ZT0 state to expose; a machine admitted for SME2
+  /// must not lose that part of its documented vector composition because of
+  /// a soft reboot. The trampoline opens vector access only long enough to
+  /// write this control state on the executing lane, then returns CPTR_EL2
+  /// and CPACR_EL1 to the exact ordinary-floating-point baseline proven by
+  /// `aarch64HostControlNeutral`.
+  public static func aarch64ScalableVectorControlNeutral(
+    svcr: UInt64, zcrEL2: UInt64, smcrEL2: UInt64, sme2Evidence: UInt64
+  ) -> Bool {
+    let lengthMask: UInt64 = 0xf
+    let ezt0: UInt64 = 1 << 30
+    let fa64: UInt64 = 1 << 31
+    guard svcr == 0, zcrEL2 & lengthMask == 0, smcrEL2 & (lengthMask | fa64) == 0
+    else { return false }
+    return (smcrEL2 & ezt0 != 0) == (sme2Evidence != 0)
+  }
+
+  /// aarch64: whether inherited hypervisor translation and auxiliary trap
+  /// control is neutral.
+  ///
+  /// `vtcrEL2` and `vttbrEL2` are the stage-two input/control and root/VMID
+  /// words at the entered kernel's first instruction; `hstrEL2` and
+  /// `hacrEL2` are the hypervisor system-register and auxiliary-control trap
+  /// words and `cntvoffEL2` the virtual-count offset a guest observes. VTCR_EL2
+  /// must be exactly its architectural dormant baseline: bit 31 is the
+  /// register's RES1 bit, while every input-size, granule, cacheability,
+  /// shareability and level control is zero. The other four words must be
+  /// zero. HCR_EL2's exact host baseline is proven
+  /// separately and disables stage-two translation, but that master control
+  /// does not erase the composition which would become live when the entered
+  /// kernel next published a virtual machine. A root, VMID, input-size,
+  /// cacheability, system-register trap, auxiliary-trap or virtual-count-offset
+  /// residue belongs to
+  /// the machine the hypervisor quiesce has ended, not to tarboot's handoff.
+  /// The admitted aarch64 profile always has EL2/VHE, so these registers are
+  /// architectural rather than optional padding. The trampoline invalidates
+  /// the outgoing context's stage-one-and-two guest translations before
+  /// clearing the root, mirroring the rv64 `hgatp` boundary; per-guest EL1
+  /// register banks remain outside the contract because they were machine
+  /// state destroyed by quiesce rather than machine-wide control.
+  public static func aarch64HypervisorControlNeutral(
+    vtcrEL2: UInt64, vttbrEL2: UInt64, hstrEL2: UInt64, hacrEL2: UInt64,
+    cntvoffEL2: UInt64
+  ) -> Bool {
+    vtcrEL2 == 1 << 31 && vttbrEL2 == 0 && hstrEL2 == 0 && hacrEL2 == 0
+      && cntvoffEL2 == 0
+  }
+
+  /// aarch64: whether active performance-monitor counting, overflow and
+  /// user-access state is neutral.
+  ///
+  /// `pmuEvidence` is nonzero when machine evidence names an architected
+  /// PMUv3 train. With no PMU all samples are architectural zero padding.
+  /// Otherwise the PMCR global enable must be clear, every implemented event
+  /// and cycle counter enable clear, every overflow-interrupt enable clear,
+  /// sticky overflow state clear and lower-EL register access closed. PMCR
+  /// bits other than the master enable are composition policy inert while
+  /// counting is closed, and the read-only implemented-counter field is not
+  /// part of this exact shape. Event values and event-type filters are also
+  /// inert once their enables are closed. Sticky overflow state is different:
+  /// it is a pending interrupt cause which would become live again when the
+  /// entered kernel enabled its own watchdog or profiling composition.
+  public static func aarch64PerformanceMonitorNeutral(
+    pmcrEL0: UInt64, counterEnable: UInt64, interruptEnable: UInt64,
+    overflowStatus: UInt64, userEnable: UInt64, pmuEvidence: UInt64
+  ) -> Bool {
+    guard pmuEvidence != 0 else {
+      return pmcrEL0 == 0 && counterEnable == 0 && interruptEnable == 0
+        && overflowStatus == 0 && userEnable == 0
+    }
+    return pmcrEL0 & 1 == 0 && counterEnable == 0 && interruptEnable == 0
+      && overflowStatus == 0 && userEnable == 0
+  }
+
   /// aarch64: whether inherited exception-vector control is neutral.
   ///
   /// `vbarEL2` is the vector base at the first instruction of the entered
@@ -220,7 +450,10 @@ public enum SoftRebootTrampolineEntryControl {
   /// because a composition enables it later than the mandatory controls.
   /// PCIDE (bit 17) and PGE (bit 7) are process-context and global
   /// translation caching state which must not survive the trampoline's root
-  /// switch. LASS (bit 27) is the kernel's linear-address-space separation policy
+  /// switch. PCE (bit 8) is the old kernel's grant of user performance-counter
+  /// reads, KL (bit 19) its Key Locker instruction activation, and UINTR
+  /// (bit 25) its user-interrupt delivery mechanism; none is part of the
+  /// tarboot handoff. LASS (bit 27) is the kernel's linear-address-space separation policy
   /// and is cleared by the upper-half pre-jump helper because the low-half
   /// trampoline could not even fetch its first instruction with it active.
   /// FRED (bit 32) is the replaced kernel's event-delivery mechanism: the
@@ -231,8 +464,22 @@ public enum SoftRebootTrampolineEntryControl {
   /// counter grant.
   /// CR0.WP (bit 16) enforces read-only kernel memory and RFLAGS.AC (bit
   /// 18) is the aperture user-copy primitives open through SMAP and LASS.
-  /// Both are therefore the replaced kernel's access policy even though they
-  /// are not CR4 controls. CR4.SMXE (bit 14) and CR4.VMXE (bit 13), and
+  /// CR0.CD (bit 30) and NW (bit 29) are the replaced kernel's cache-disable
+  /// and not-write-through memory-control state. They are not mode bits of
+  /// long mode: either one changes what the entered kernel's first memory
+  /// accesses mean before its memory-type composition has run, so both must
+  /// be clear exactly as they are in tarboot's handoff. CR0.EM (bit 2) and
+  /// CR0.TS (bit 3) are the replaced kernel's x87/vector
+  /// availability and lazy-save controls: tarboot enters the kernel with
+  /// architectural x87/SSE usable and no inherited task-switch fault, so
+  /// both must be clear. CR4.OSFXSR (bit 9) and OSXMMEXCPT (bit 10) are the
+  /// architectural SSE handoff baseline and must be set. CR4.OSXSAVE (bit 18)
+  /// is not: section 6.7's composition enables XSAVE after entry, so an
+  /// inherited open OSXSAVE would be the replaced kernel's component-control
+  /// composition rather than tarboot-equivalent state.
+  /// These are the replaced kernel's access or execution-control policy even
+  /// though they are not all CR4 controls. CR4.SMXE (bit 14) and CR4.VMXE
+  /// (bit 13), and
   /// EFER.SVME (bit 12), are the replaced kernel's hardware-virtualization
   /// enables, while EFER.SCE (bit 0) is its system-call entry activation;
   /// VMX/SMX operation itself must already have ended during the
@@ -251,11 +498,97 @@ public enum SoftRebootTrampolineEntryControl {
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64, rflags: UInt64
   ) -> Bool {
     let physicalRootMask = UInt64(0x000f_ffff_ffff_f000)
-    return cr0 & (1 << 16) == 0 && cr3 & ~physicalRootMask == 0 && efer & (1 << 12) == 0
+    return cr0 & ((1 << 30) | (1 << 29) | (1 << 16) | (1 << 3) | (1 << 2)) == 0
+      && cr3 & ~physicalRootMask == 0
+      && efer & (1 << 12) == 0
       && rflags & (1 << 18) == 0 && efer & 1 == 0 && cr4 & (1 << 2) != 0
-      && cr4 & ((UInt64(1) << 32) | (1 << 28) | (1 << 27) | (1 << 24) | (1 << 23) | (1 << 22)
-        | (1 << 21) | (1 << 20) | (1 << 17) | (1 << 16) | (1 << 14) | (1 << 13) | (1 << 12)
-        | (1 << 11) | (1 << 7)) == 0
+      && cr4 & ((1 << 9) | (1 << 10)) == ((1 << 9) | (1 << 10))
+      && cr4 & ((UInt64(1) << 32) | (1 << 28) | (1 << 27) | (1 << 25) | (1 << 24) | (1 << 23)
+        | (1 << 22) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 18) | (1 << 17) | (1 << 16)
+        | (1 << 14) | (1 << 13) | (1 << 12) | (1 << 11) | (1 << 8) | (1 << 7)) == 0
+  }
+
+  /// x64: whether inherited XSAVE component control is exactly tarboot's
+  /// baseline.
+  ///
+  /// `xcr0` is the XCR0 sample at the entered kernel's first instruction.
+  /// The architectural reset and tarboot handoff state has only the x87
+  /// component enabled. SSE and AVX are mandatory in the admitted x64
+  /// profile, but section 6.7's own composition is what enables them through
+  /// OSXSAVE/XCR0 after entry; they must not already be the replaced
+  /// kernel's composition. AVX-512, protection-key, MPX, CET user state,
+  /// AMX and any later architectural component are likewise per-system
+  /// composition owned by the entered kernel. XCR0 exists because the
+  /// admitted profile includes XSAVE/AVX; processors without that
+  /// architectural floor never reach the soft-reboot trampoline.
+  public static func x64ExtendedStateControlNeutral(xcr0: UInt64) -> Bool {
+    xcr0 == 1
+  }
+
+  /// x64: whether inherited XSAVE supervisor-component control is neutral.
+  ///
+  /// `xss` is the `IA32_XSS` sample at the entered kernel's first
+  /// instruction where XSAVES is implemented, and zero where the register
+  /// does not exist. It must be exactly zero. XCR0's reset does not make
+  /// this word inert: it independently selects supervisor components such as
+  /// CET supervisor state in every later XSAVE frame layout. Leaving a
+  /// nonzero mask across the jump would let the replaced kernel choose the
+  /// shape of state the entered kernel has not yet composed. The trampoline
+  /// writes zero before closing OSXSAVE; the entered kernel republishes any
+  /// supervisor components only with its own vector/control-flow composition.
+  public static func x64SupervisorExtendedStateControlNeutral(xss: UInt64) -> Bool {
+    xss == 0
+  }
+
+  /// x64: whether inherited lazy extended-component fault control is neutral.
+  ///
+  /// `xfd` is the `IA32_XFD` sample at the entered kernel's first instruction
+  /// where the XFD mechanism is implemented, and zero where it is not. It
+  /// must be exactly zero. The stopped thread's lazy AMX or future-component
+  /// policy is not tarboot's initial machine state, and an armed fault can
+  /// change the behaviour of the entered kernel's first use of an optional
+  /// component before its per-thread vector composition exists. Zero is the
+  /// architectural reset handoff; the entered kernel arms bit 18 itself for
+  /// each ordinary incoming user thread that uses lazy AMX admission.
+  public static func x64ExtendedStateFaultControlNeutral(xfd: UInt64) -> Bool {
+    xfd == 0
+  }
+
+  /// x64: whether inherited supervisor protection-key control is neutral.
+  ///
+  /// `pkrs` is the `IA32_PKRS` sample at the entered kernel's first
+  /// instruction where supervisor protection keys are implemented, and zero
+  /// where they are not. It must be exactly zero. Clearing CR4.PKS makes the
+  /// register inactive; it does not erase the replaced kernel's dormant
+  /// access policy. A nonzero pair would become live again when the entered
+  /// kernel enabled PKS, changing the meaning of supervisor pages before that
+  /// kernel had classified them with its own protected-data composition.
+  /// Zero is both the architectural reset state and fail-closed access
+  /// policy; the entered kernel republishes nonzero restrictions only after
+  /// installing and proving its key ownership.
+  public static func x64ProtectionKeyControlNeutral(pkrs: UInt64) -> Bool {
+    pkrs == 0
+  }
+
+  /// x64: whether inherited page-attribute-table control is exactly the
+  /// architectural handoff.
+  ///
+  /// `pat` is the `IA32_PAT` sample at the entered kernel's first instruction
+  /// where CPUID leaf 1 reports the mechanism, and zero where it does not.
+  /// `patEvidence` is nonzero exactly when machine-wide execution evidence
+  /// reports PAT. PAT is control rather than register contents: its eight
+  /// entries decide which cache attribute every page-table memory-type index
+  /// means. A replaced kernel's entries would therefore reinterpret the
+  /// entered kernel's first page walks and memory accesses before that
+  /// kernel's memory-type composition had run. The exact architectural reset
+  /// table is WB, WT, UC-minus, UC in both halves, or `0x0007040600070406`;
+  /// exact equality matters because changing even a rarely used entry is
+  /// dormant memory-type policy which becomes live when a later page uses its
+  /// index. PAT's ordinary entries are the operating system's composition,
+  /// unlike MTRR state whose correct handoff is platform firmware policy.
+  public static func x64MemoryTypeControlNeutral(pat: UInt64, patEvidence: UInt64) -> Bool {
+    guard patEvidence != 0 else { return pat == 0 }
+    return pat == 0x0007_0406_0007_0406
   }
 
   /// x64: whether inherited CET and FRED control-register file state is
@@ -338,6 +671,31 @@ public enum SoftRebootTrampolineEntryControl {
     star == 0 && lstar == 0 && sfmask == 0
   }
 
+  /// x64: whether inherited compatibility-system-call and SYSENTER control
+  /// is neutral.
+  ///
+  /// `cstar` is AMD's compatibility-mode SYSCALL target. Tarwin does not
+  /// run compatibility-mode user processes, but on that vendor the register
+  /// is still the replaced kernel's dormant entry-control state and is not
+  /// made inert by the absence of such a process. On Intel compatibility-mode
+  /// SYSCALL is not implemented, so the entered-side representation is zero
+  /// padding rather than a read of a word that cannot control execution.
+  /// Conversely the three SYSENTER words are Intel's code selector, stack
+  /// pointer and entry instruction pointer where CPUID reports the SEP
+  /// mechanism; AMD does not accept SYSENTER in long mode, so they are zero
+  /// padding there and on machines without SEP. Clearing EFER.SCE does not
+  /// cover either live surface: SCE governs SYSCALL, while SYSENTER has its
+  /// own independent architectural entry and CSTAR is a separate target
+  /// word. Every represented word must therefore be zero at the entered
+  /// kernel's first instruction. Zero is fail-closed inert state, never an
+  /// entry composition the kernel uses; it writes and validates its own
+  /// complete user-entry state before user execution resumes.
+  public static func x64SystemEntryControlNeutral(
+    cstar: UInt64, sysenterCS: UInt64, sysenterESP: UInt64, sysenterEIP: UInt64
+  ) -> Bool {
+    cstar == 0 && sysenterCS == 0 && sysenterESP == 0 && sysenterEIP == 0
+  }
+
   /// x64: whether inherited branch-prediction control is fail closed.
   ///
   /// Branch-prediction state is unique among the trampoline's ownership
@@ -392,6 +750,33 @@ public enum SoftRebootTrampolineEntryControl {
     deadline == 0
   }
 
+  /// x64: whether the inherited timestamp-counter adjustment is neutral.
+  ///
+  /// `adjust` is the `IA32_TSC_ADJUST` value at the entered kernel's first
+  /// instruction where CPUID leaf 7 reports the mechanism, and zero where it
+  /// does not. The adjustment is added to every timestamp-counter read on the
+  /// logical processor. It is not device state owned by the step-3 quiesce:
+  /// a nonzero residue silently changes the entered kernel's time base before
+  /// its own clock composition can measure or correct it. Zero is the
+  /// architectural reset handoff and the only acceptable value.
+  public static func x64TscAdjustNeutral(adjust: UInt64) -> Bool {
+    adjust == 0
+  }
+
+  /// x64: whether inherited timestamp-counter auxiliary identity is neutral.
+  ///
+  /// `aux` is the `IA32_TSC_AUX` value at the entered kernel's first
+  /// instruction where CPUID reports RDTSCP or RDPID, and zero where neither
+  /// mechanism exists. The word is returned with either instruction and is
+  /// the kernel's processor-identity composition, not reset-independent
+  /// information. The replaced kernel's numbering or session value must not
+  /// answer for the entered kernel before that kernel publishes its own
+  /// per-processor state.
+  /// Zero is the architectural reset handoff and the only acceptable value.
+  public static func x64TscAuxNeutral(aux: UInt64) -> Bool {
+    aux == 0
+  }
+
   /// x64: whether inherited interrupt-descriptor-table control is neutral.
   ///
   /// `idtBase` and `idtLimit` are the architectural IDTR values at the first
@@ -421,8 +806,19 @@ public enum SoftRebootTrampolineEntryControl {
   /// access policy as aarch64 PAN and x64 SMAP; only a user-copy primitive
   /// may open it after the entered kernel installs its own state. All three
   /// controls must therefore be clear at the first entered instruction.
+  ///
+  /// The two `sstatus` vector-state fields are exact boot state rather than
+  /// zero residue: FS and VS must both be Dirty (the mask `0x6600`) at
+  /// entry. That is tarboot's rv64 handoff and the architecture entry's
+  /// eager floating-point/vector contract. An Off, Initial or Clean field is
+  /// either the replaced kernel's lazy-availability policy or unknown initial
+  /// machine state; it is not made equivalent merely because no vector
+  /// instruction has executed since the jump. Other `sstatus` bits remain
+  /// outside this predicate because they are architectural mode or transient
+  /// state owned elsewhere.
   public static func rv64Neutral(senvcfg: UInt64, sstatus: UInt64) -> Bool {
     senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & (1 << 18) == 0
+      && sstatus & 0x6600 == 0x6600
   }
 
   /// rv64: whether inherited trap-vector and interrupt-enable control is

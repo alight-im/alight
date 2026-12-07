@@ -40,6 +40,11 @@ final class TestRings {
   ) -> KernelTraceEmitResult {
     rings.emit(kind, cpu: cpu, at: at, event: event)
   }
+  func emitDetailed(
+    _ kind: TraceKind, cpu: UInt64, at: () -> UInt64, event: () -> KernelEvent
+  ) -> KernelTraceEmit {
+    rings.emitDetailed(kind, cpu: cpu, at: at, event: event)
+  }
 }
 
 /// What the trace service reads from one ring: every published record from
@@ -263,4 +268,25 @@ func drainRecords(_ view: KernelTraceRingView, from tail: inout UInt64) -> [Trac
     storage.buffer[offset] = saved
   }
   #expect(KernelTraceRingView(mapping: storage.buffer) != nil)
+}
+
+@Test func kernelTraceWaitingPublicationIsExplicitAndExactlyOnce() throws {
+  let box = try #require(TestRings(cpus: 1, capacity: 64))
+  #expect(box.enable(.contextSwitch))
+  let view = try #require(box.view(0))
+  let event = KernelEvent.contextSwitch(previousThread: 1, nextThread: 2)
+  #expect(!view.waiting)
+  #expect(box.emitDetailed(.contextSwitch, cpu: 0, at: { 10 }, event: { event }).result == .stored)
+  #expect(!view.waiting)
+
+  view.announceWaiting()
+  #expect(view.waiting)
+  let disabled = box.emitDetailed(.wake, cpu: 0, at: { 11 }, event: { .wakeUp(thread: 2, wakerThread: 1) })
+  #expect(disabled.result == .disabled && !disabled.wakeReader && view.waiting)
+
+  let waking = box.emitDetailed(.contextSwitch, cpu: 0, at: { 12 }, event: { event })
+  #expect(waking.result == .stored && waking.wakeReader && !view.waiting)
+  let second = box.emitDetailed(.contextSwitch, cpu: 0, at: { 13 }, event: { event })
+  #expect(second.result == .stored && !second.wakeReader && !view.waiting)
+  #expect(view.head() == 3 && view.lost == 0)
 }

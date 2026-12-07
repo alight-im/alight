@@ -119,7 +119,7 @@ public struct ModernVirtio {
       status = 0
       return true
     }
-    if value > 255 || (value & status) != status || (value & 0x70) != 0 { return false }
+    if value > 255 || (value & 0x70) != 0 { return false }
     // The driver first acknowledges the device, then the driver, then its features.
     let next = value & 15
     if next != 1 && next != 3 && next != 11 && next != 15 { return false }

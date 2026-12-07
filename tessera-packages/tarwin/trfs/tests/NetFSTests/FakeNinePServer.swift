@@ -37,12 +37,19 @@ final class FakeNinePServerTransport: NinePByteTransport {
   private var output: [UInt8] = []
   private var fids: [UInt32: Node] = [:]
   private var openFids: Set<UInt32> = []
+  /// Open fids whose Linux open flags included `O_APPEND` (9P2000.L's
+  /// wire bit 02000). Writes through them ignore their supplied position,
+  /// exactly as the Linux object the dialect exports.
+  private var appendFids: Set<UInt32> = []
   private var nextPath: UInt64 = 2
   let rootNode = Node(path: 1, name: [], directory: true)
   var failTransport = false
   var linux = false
   private(set) var framesSeen = 0
   private(set) var clunksSeen = 0
+  /// Wire evidence that the client used 9P2000.L's append-open authority
+  /// rather than simulating append with a length read and a positioned write.
+  private(set) var appendOpenSeen = false
   var fidCount: Int { fids.count }
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
@@ -150,6 +157,10 @@ final class FakeNinePServerTransport: NinePByteTransport {
     }
     fids[fid] = node
     openFids.insert(fid)
+    if !mkdir, u32(payload, afterName) & NinePL.openAppend != 0 {
+      appendFids.insert(fid)
+      appendOpenSeen = true
+    }
     return NinePWire.qid(qid(node)) + NinePWire.u32(8192)
   }
 
@@ -287,7 +298,10 @@ final class FakeNinePServerTransport: NinePByteTransport {
       else { throw FakeFailure.badFid }
       let offset64 = u64(payload, 4), count = Int(u32(payload, 12))
       guard payload.count == 16 + count, offset64 <= Int.max else { throw FakeFailure.bad }
-      let offset = Int(offset64)
+      // Linux O_APPEND semantics belong to the opened fid: the wire offset
+      // is not the append-position authority and a raced client length is
+      // never consulted by the server.
+      let offset = appendFids.contains(writeFid) ? node.data.count : Int(offset64)
       if node.data.count < offset + count {
         node.data += [UInt8](repeating: 0, count: offset + count - node.data.count)
       }
@@ -296,7 +310,13 @@ final class FakeNinePServerTransport: NinePByteTransport {
     case .tLOpen:
       guard payload.count == 8, let node = fids[u32(payload, 0)], !openFids.contains(u32(payload, 0))
       else { throw FakeFailure.badFid }
-      openFids.insert(u32(payload, 0))
+      let fid = u32(payload, 0)
+      let flags = u32(payload, 4)
+      openFids.insert(fid)
+      if flags & NinePL.openAppend != 0 {
+        appendFids.insert(fid)
+        appendOpenSeen = true
+      }
       return (.rLOpen, NinePWire.qid(qid(node)) + NinePWire.u32(8192))
     case .tLCreate:
       return (.rLCreate, try createLinux(payload, directory: false, mkdir: false))
@@ -431,6 +451,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       xattrReadFids.removeValue(forKey: fid)
       fids.removeValue(forKey: fid)
       openFids.remove(fid)
+      appendFids.remove(fid)
       return (.rClunk, [])
     case .tRemove:
       guard payload.count == 4, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }
@@ -438,6 +459,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let fid = u32(payload, 0)
       fids.removeValue(forKey: fid)
       openFids.remove(fid)
+      appendFids.remove(fid)
       if !node.children.isEmpty { throw FakeFailure.notEmpty }
       if let parent = node.parent { parent.children.removeValue(forKey: node.name) }
       return (.rRemove, [])

@@ -20,60 +20,132 @@ public struct DeepTimePageClock: ~Copyable {
   /// from the same counter, so this is the resolution of every one of them.
   public let resolution: UInt64
 
-  /// Publish a calibrated clock on a fresh page and verify that the page can
-  /// answer before the composition exposes it. `verificationCounter` is a
-  /// counter sample at or after `start.originCounter`, read on the boot CPU.
-  /// Failure means the page remains the caller's pinned memory but is not a
-  /// time page any composition may map.
+  @_semantics("tarwin.context.any")
+  private static func resolution(for frequency: UInt64) -> UInt64 {
+    let scale: UInt64 = 1_000_000_000
+    return scale / frequency + (scale % frequency == 0 ? 0 : 1)
+  }
+
   // Invariant: passes `freshPage` to `PublishedClocks`, which validates the
   // page before writing. The caller of this `@unsafe` initializer vouches
   // that the page and the resulting clock object are pinned until every
   // process mapping of the page has been destroyed.
   @_semantics("tarwin.context.any")
-  @unsafe public init?(
-    freshPage: UnsafeMutableRawBufferPointer, start: DeepClockStart,
-    clockResource: UInt64, powerResource: UInt64, verificationCounter: UInt64
+  @unsafe private init?(
+    freshPage: UnsafeMutableRawBufferPointer, clocks: SystemClocks,
+    frequency: UInt64, resolution: UInt64,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
   ) {
     guard
       let published = unsafe PublishedClocks(
-        freshPage: freshPage, clock: start.clocks, clockResource: clockResource,
+        freshPage: freshPage, clock: clocks, clockResource: clockResource,
         powerResource: powerResource),
       let reader = unsafe TimePageReader(page: UnsafeRawBufferPointer(freshPage)),
-      reader.read(counter: { verificationCounter }) != nil
+      let verification = verificationCounter(),
+      reader.read(counter: { verification }) != nil
     else { return nil }
     self.published = consume published
     self.reader = reader
     unsafe page = UnsafeRawBufferPointer(freshPage)
-    frequency = start.frequency
-    let scale: UInt64 = 1_000_000_000
-    resolution = scale / start.frequency + (scale % start.frequency == 0 ? 0 : 1)
+    self.frequency = frequency
+    self.resolution = resolution
+  }
+
+  /// Publish a calibrated clock on a fresh page and verify that the page can
+  /// answer before the composition exposes it. `verificationCounter` reads a
+  /// counter sample at or after `start.originCounter` on the boot CPU; nil is
+  /// unreadable or unplaced counter evidence and fails construction. The
+  /// composition invokes it once, only after the first publication write, so
+  /// a conforming counter port cannot produce a sample taken before the page
+  /// became process-readable. Failure means the page remains the caller's
+  /// pinned memory but is not a time page any composition may map.
+  // Invariant: identical to the private publication initializer's; the page
+  // and clock object are pinned until every process mapping is destroyed.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, start: DeepClockStart,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
+  ) {
+    unsafe self.init(
+      freshPage: freshPage, clocks: start.clocks, frequency: start.frequency,
+      resolution: DeepTimePageClock.resolution(for: start.frequency),
+      clockResource: clockResource, powerResource: powerResource,
+      verificationCounter: verificationCounter)
+  }
+
+  /// Publish an aarch64 or rv64 platform-calibrated clock on a fresh page.
+  /// This is the same process-visible publication contract as the x64
+  /// calibrated form; keeping the platform start type here prevents boot
+  /// code from unwrapping the clock and re-pairing its frequency with a
+  /// foreign epoch.
+  // Invariant: identical to the calibrated initializer's; the page and the
+  // clock object are pinned until every process mapping is destroyed.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, platformStart start: DeepPlatformClockStart,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
+  ) {
+    unsafe self.init(
+      freshPage: freshPage, clocks: start.clocks, frequency: start.frequency,
+      resolution: DeepTimePageClock.resolution(for: start.frequency),
+      clockResource: clockResource, powerResource: powerResource,
+      verificationCounter: verificationCounter)
+  }
+
+  /// Publish the rv64 clock whose start carries the CPU/hart identity of its
+  /// architectural epoch evidence. Publication consumes the already paired
+  /// frequency, clock epoch, origin and CPU evidence together rather than
+  /// letting boot code re-pair the clock with a separately asserted hart.
+  // Invariant: identical to the calibrated initializer's; the page and the
+  // clock object are pinned until every process mapping is destroyed.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, rv64Start start: DeepRv64ClockStart,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
+  ) {
+    unsafe self.init(
+      freshPage: freshPage, platformStart: start.clock,
+      clockResource: clockResource, powerResource: powerResource,
+      verificationCounter: verificationCounter)
+  }
+
+  /// Publish the aarch64 clock whose start carried exact zero-offset proof
+  /// for the process-visible virtual counter. The proof remains part of the
+  /// start object returned to the architecture composition; publication
+  /// consumes the already paired frequency, clock epoch and origin together.
+  // Invariant: identical to the calibrated initializer's; the page and the
+  // clock object are pinned until every process mapping is destroyed.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, aarch64Start start: DeepAarch64ClockStart,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
+  ) {
+    unsafe self.init(
+      freshPage: freshPage, platformStart: start.clock,
+      clockResource: clockResource, powerResource: powerResource,
+      verificationCounter: verificationCounter)
   }
 
   /// Publish a paravirtual machine's boot clock on a fresh page. The
   /// synthetic counter domain makes the resolution exact: one tick is one
   /// nanosecond, so no rounding is introduced anywhere in the publication.
-  /// `verificationCounter` is a synthetic counter sample at or after
-  /// `start.originCounter`, read through the boot lane on the boot CPU —
-  /// never a raw architectural word, which is not the clock's domain.
+  /// `verificationCounter` reads a synthetic counter sample at or after
+  /// `start.originCounter` through the boot lane on the boot CPU, with nil
+  /// meaning unavailable lane evidence — never a raw architectural word,
+  /// which is not the clock's domain. As in the calibrated forms, the
+  /// composition invokes it only after publication.
   // Invariant: identical to the calibrated initializer's; the page and the
   // clock object are pinned until every process mapping is destroyed.
   @_semantics("tarwin.context.any")
   @unsafe public init?(
     freshPage: UnsafeMutableRawBufferPointer, paravirtualStart start: DeepParavirtualClockStart,
-    clockResource: UInt64, powerResource: UInt64, verificationCounter: UInt64
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: () -> UInt64?
   ) {
-    guard
-      let published = unsafe PublishedClocks(
-        freshPage: freshPage, clock: start.clocks, clockResource: clockResource,
-        powerResource: powerResource),
-      let reader = unsafe TimePageReader(page: UnsafeRawBufferPointer(freshPage)),
-      reader.read(counter: { verificationCounter }) != nil
-    else { return nil }
-    self.published = consume published
-    self.reader = reader
-    unsafe page = UnsafeRawBufferPointer(freshPage)
-    frequency = start.frequency
-    resolution = start.resolution
+    unsafe self.init(
+      freshPage: freshPage, clocks: start.clocks, frequency: start.frequency,
+      resolution: start.resolution,
+      clockResource: clockResource, powerResource: powerResource,
+      verificationCounter: verificationCounter)
   }
 
   /// Read as a process does, without touching the writer or taking a clock

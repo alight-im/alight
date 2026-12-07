@@ -52,6 +52,16 @@ func module(
       lines.append(String(line))
     }
   }
+  if triple.hasPrefix("x86_64-") {
+    lines.append("!llvm.module.flags = !{!10, !11}")
+    lines.append(#"!10 = !{i32 8, !"cf-protection-branch", i32 1}"#)
+    lines.append(#"!11 = !{i32 8, !"cf-protection-return", i32 1}"#)
+  } else if triple.hasPrefix("riscv64") {
+    lines.append("!llvm.module.flags = !{!10, !11, !12}")
+    lines.append(#"!10 = !{i32 8, !"cf-protection-branch", i32 1}"#)
+    lines.append(#"!11 = !{i32 8, !"cf-protection-return", i32 1}"#)
+    lines.append(#"!12 = !{i32 1, !"cf-branch-label-scheme", !"unlabeled"}"#)
+  }
   lines.append("attributes #0 = { \(attributes) }")
   return Array(lines.joined(separator: "\n").utf8)
 }

@@ -37,6 +37,11 @@ public struct DebugStopBoard: ~Copyable {
   /// Odd while a stop is requested or held.
   private let generation = Atomic<UInt64>(0)
   private let parked = Atomic<UInt32>(0)
+  /// The processor whose successful `stopAll` owns the current stop. This is
+  /// evidence rather than a mutex: the generation's odd bit says whether the
+  /// value may be read, while the owner lets trap and debugger composition
+  /// tell the serving processor from a processor that merely joined the stop.
+  private let owner = Atomic<UInt32>(UInt32.max)
   /// The held processor asked to run one step, plus one; zero when none is.
   private let stepping = Atomic<UInt32>(0)
   private let slots: UnsafeMutableRawPointer
@@ -84,6 +89,19 @@ public struct DebugStopBoard: ~Copyable {
   /// Whether every processor is held.
   public var stopped: Bool { generation.load(ordering: .acquiring) & 1 == 1 }
 
+  /// The processor that owns the current stop, or nil while no stop is in
+  /// force. The answer is composition evidence after a successful `stopAll`
+  /// or after another processor's trap finds the machine already stopped;
+  /// concurrent observers must not use it to interpose in the stop race
+  /// itself. A processor that entered `hold` because another processor's trap
+  /// or connection stopped the machine is not the owner and must not serve
+  /// the debugger merely because it is present on the board.
+  public var stoppingProcessor: UInt32? {
+    guard stopped, parked.load(ordering: .sequentiallyConsistent) == cpus - 1 else { return nil }
+    let cpu = owner.load(ordering: .sequentiallyConsistent)
+    return cpu < cpus ? cpu : nil
+  }
+
   /// Processors now held in `park`.
   public var parkedProcessors: UInt32 { parked.load(ordering: .acquiring) }
 
@@ -112,6 +130,10 @@ public struct DebugStopBoard: ~Copyable {
       ).exchanged
     else { return false }
     let stop = before + 1
+    // Ownership participates in the same total stop order as generation,
+    // state and parked count. This is once per machine stop, not debugger or
+    // trap hot-path work, so there is no reason for a weaker ordering race.
+    owner.store(cpu, ordering: .sequentiallyConsistent)
     stepping.store(0, ordering: .releasing)
     var offset: UInt32 = 0
     while offset < registerBytes {

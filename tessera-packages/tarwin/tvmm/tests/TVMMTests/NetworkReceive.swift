@@ -1,4 +1,5 @@
 import Testing
+import VirtioGuest
 
 @testable import TVMM
 
@@ -24,7 +25,7 @@ private func offloadProfile() -> VirtioNetProfile {
   VirtioNetProfile(
     mac: netStation, mtu: 1500, pairs: 1, checksum: true, tso4: true, tso6: true,
     receiveChecksum: true, receiveTso4: true, receiveTso6: true, receiveEcn: true,
-    mergeable: true)
+    receiveUso4: true, receiveUso6: true, mergeable: true)
 }
 
 private func onesSum(_ bytes: ArraySlice<UInt8>, _ initial: UInt32 = 0) -> UInt16 {
@@ -526,4 +527,184 @@ private func receiveTimerNanoseconds() -> UInt64 {
   let late = try #require(samples.suffix(half).min())
   #expect(late <= max(early * 2, 2_000_000))
   #expect(wholeBest < dividedBest)
+}
+
+private func udpSuperframe(
+  payloadBytes: Int, segmentBytes: Int, ipv6: Bool = false, checksumOffset: UInt16 = 6
+) -> NetRxPacket {
+  var frame = netStation + netPeer + (ipv6 ? [0x86, 0xdd] : [0x08, 0x00])
+  let transport: Int
+  if ipv6 {
+    frame += [0x60, 0, 0, 0, 0, 0, 17, 64]
+    frame += [UInt8](repeating: 0x20, count: 15) + [1]
+    frame += [UInt8](repeating: 0x20, count: 15) + [2]
+    transport = 14 + 40
+  } else {
+    frame += [0x45, 0, 0, 28, 0x12, 0x34, 0, 0, 64, 17, 0, 0]
+    frame += [10, 0, 2, 15, 8, 8, 8, 8]
+    transport = 14 + 20
+  }
+  let initialUdpLength = 8 + segmentBytes
+  frame += [0x30, 0x39, 0, 53, UInt8(initialUdpLength >> 8), UInt8(initialUdpLength & 255), 0, 0]
+  frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
+  return NetRxPacket(
+    frame: frame, checksumStart: UInt16(transport), checksumOffset: checksumOffset,
+    headerLength: UInt16(transport + 8), segmentSize: UInt16(segmentBytes))
+}
+
+private func soundUdp4(_ frame: [UInt8]) -> Bool {
+  guard frame.count >= 42, frame[14] >> 4 == 4, frame[23] == 17 else { return false }
+  let internet = Int(frame[14] & 15) * 4
+  let transport = 14 + internet
+  guard onesSum(frame[14..<(14 + internet)]) == 0xffff,
+    Int(frame[16]) << 8 | Int(frame[17]) == frame.count - 14,
+    Int(frame[transport + 4]) << 8 | Int(frame[transport + 5]) == frame.count - transport,
+    frame[transport + 6] != 0 || frame[transport + 7] != 0
+  else { return false }
+  let length = UInt32(frame.count - transport)
+  let initial = UInt32(half(frame, 26)) + UInt32(half(frame, 28))
+    + UInt32(half(frame, 30)) + UInt32(half(frame, 32)) + 17 + length
+  return onesSum(frame[transport...], initial) == 0xffff
+}
+
+@Test func virtioNetUdpSegmentationWritesIndependentDatagramsWithWholeChecksums() throws {
+  let payload = 5_000
+  let segment = 1_200
+  let packet = udpSuperframe(payloadBytes: payload, segmentBytes: segment)
+  let frames = try #require(packet.plainFrames())
+  #expect(frames.count == 5)
+  var joined: [UInt8] = []
+  for (index, frame) in frames.enumerated() {
+    #expect(frame.count == 42 + (index == 4 ? 200 : segment))
+    #expect(soundUdp4(frame))
+    // UDP segmentation emits complete datagrams, not IP fragments: the
+    // fragment field remains the prototype's and every datagram can be
+    // routed and delivered on its own.
+    #expect(frame[20] & 0x3f == 0 && frame[21] == 0)
+    joined += frame[42...]
+  }
+  #expect(joined == Array(packet.frame[42...]))
+  let identifications = Set(frames.map { Int($0[18]) << 8 | Int($0[19]) })
+  #expect(identifications.count == frames.count)
+
+  // Exactly one segment is not a large packet, a TCP checksum field is not
+  // a UDP checksum field, and ECN does not modify the UDP_L4 GSO type.
+  #expect(udpSuperframe(payloadBytes: segment, segmentBytes: segment).plainFrames() == nil)
+  #expect(
+    udpSuperframe(payloadBytes: payload, segmentBytes: segment, checksumOffset: 16)
+      .plainFrames() == nil)
+  var ecn = NetTxPacket(
+    frame: packet.frame, checksumStart: packet.checksumStart,
+    checksumOffset: packet.checksumOffset, gsoType: 0x85,
+    headerLength: packet.headerLength, segmentSize: packet.segmentSize)
+  #expect(ecn.plainFrames() == nil)
+  ecn.gsoType = 5
+  #expect(ecn.plainFrames()?.count == frames.count)
+}
+
+@Test func virtioNetReceivePublishesUdpOnlyUnderTheMatchingFamilyUsoFeature() throws {
+  let checksumBit: UInt64 = 1 << 1
+  let uso4: UInt64 = 1 << 54
+  let uso6: UInt64 = 1 << 55
+  let mergeBit: UInt64 = 1 << 15
+  let packet4 = udpSuperframe(payloadBytes: 2_700, segmentBytes: 1_000)
+  let packet6 = udpSuperframe(payloadBytes: 2_700, segmentBytes: 1_000, ipv6: true)
+
+  func receive(_ packet: NetRxPacket, features: UInt64) throws -> [UInt8]? {
+    let profile = VirtioNetProfile(
+      mac: netStation, mtu: 1500, pairs: 1, checksum: true, tso4: true, tso6: true,
+      receiveChecksum: true, receiveUso4: true, receiveUso6: true, mergeable: true)
+    let driver = try NetDriver(pairs: 1, profile: profile)
+    try driver.start(features: NetDriver.everything | checksumBit | features | mergeBit)
+    let buffer = driver.allocate(4_096)
+    driver.post(0, [(buffer, 4_096, true)])
+    driver.host.incomingPackets = [packet]
+    driver.kick(0)
+    driver.device.linkReady()
+    guard driver.used(0) == 1 else { return nil }
+    let usedLength = driver.usedLength(0, 0)
+    return Array(driver.host.bytes[Int(buffer)..<(Int(buffer) + usedLength)])
+  }
+
+  func received(_ packet: NetRxPacket, features: UInt64) -> [UInt8]? {
+    try? receive(packet, features: features)
+  }
+
+  let whole4 = try #require(received(packet4, features: uso4))
+  #expect(whole4.count == 12 + packet4.frame.count)
+  #expect(whole4[0] == 1 && whole4[1] == 5)
+  #expect(Int(whole4[2]) | Int(whole4[3]) << 8 == Int(packet4.headerLength))
+  #expect(Int(whole4[4]) | Int(whole4[5]) << 8 == Int(packet4.segmentSize))
+  #expect(Int(whole4[6]) | Int(whole4[7]) << 8 == Int(packet4.checksumStart))
+  #expect(Int(whole4[8]) | Int(whole4[9]) << 8 == Int(packet4.checksumOffset))
+
+  // Same UDP_L4 wire type, opposite family: the split GUEST_USO bits decide
+  // authority from the parsed frame bytes, not from the one GSO number.
+  let segmented4 = try #require(received(packet4, features: uso6))
+  #expect(segmented4.count < 12 + packet4.frame.count)
+  #expect(segmented4[1] == 0)
+  #expect(soundUdp4(Array(segmented4[12...])))
+  #expect(received(packet6, features: uso6)?[1] == 5)
+  #expect(received(packet6, features: uso4)?[1] == 0)
+}
+
+@Test func virtioNetUdpReceiveCompletionMatchesTheIndependentVirtioDriver() throws {
+  let packet = udpSuperframe(payloadBytes: 2_700, segmentBytes: 1_000)
+  let capabilities = NetReceiveSegmentationCapabilities(
+    features: virtioNetGuestChecksumFeature | virtioNetGuestUso4Feature)
+  let result = frameResult(
+    true, 4_096, UInt32(12 + packet.frame.count), 1, 5,
+    checksumOffload: true, receiveSegmentation: capabilities,
+    segmentBytes: packet.segmentSize
+  ) { at in
+    at < packet.frame.count ? packet.frame[at] : nil
+  }
+  guard case .received(let bytes, offloads: let offloads, segmentSize: let segmentSize) = result
+  else {
+    Issue.record("the independent virtio-net driver rejected a valid UDP_L4 completion")
+    return
+  }
+  #expect(bytes == packet.frame.count)
+  #expect(offloads & 4 != 0)
+  #expect(segmentSize == UInt32(packet.segmentSize))
+
+  // The same bytes cannot borrow UDP authority across the family-specific
+  // feature split or across a TCP checksum offset.
+  let wrongFamily = frameResult(
+    true, 4_096, UInt32(12 + packet.frame.count), 1, 5,
+    checksumOffload: true,
+    receiveSegmentation: NetReceiveSegmentationCapabilities(
+      features: virtioNetGuestChecksumFeature | virtioNetGuestUso6Feature),
+    segmentBytes: packet.segmentSize
+  ) { at in at < packet.frame.count ? packet.frame[at] : nil }
+  #expect(wrongFamily == .invalid)
+}
+
+/// UDP segmentation is a pure expansion of the one packet being written: its
+/// cost is the prototype and output bytes, never anything the host sent before.
+@Test func virtioNetUdpSegmentationCostDoesNotGrowWithOutputHistory() throws {
+  let packet = udpSuperframe(payloadBytes: 12_000, segmentBytes: 1_200)
+  var times: [UInt64] = []
+  var visibleBytes = 0
+  var start = receiveTimerNanoseconds()
+  for round in 0..<1_000 {
+    let frames = try #require(packet.plainFrames())
+    // Read the datagrams back so the expansion is observable work rather
+    // than an allocation the optimizer can discard.
+    for frame in frames { visibleBytes += frame.count }
+    if (round + 1) % 100 == 0 {
+      let end = receiveTimerNanoseconds()
+      times.append(end - start)
+      start = end
+    }
+  }
+  let samples = times.dropFirst()
+  let half = samples.count / 2
+  let early = try #require(samples.prefix(half).min())
+  let late = try #require(samples.suffix(half).min())
+  let best = try #require(times.min())
+  print(
+    "virtio-net UDP segmentation, 12000-byte prototypes: \(best / 100) ns per expansion; batches \(times)")
+  #expect(visibleBytes > 1_000 * 12_000)
+  #expect(late <= max(early * 2, 2_000_000))
 }

@@ -342,6 +342,23 @@ final class DeepClockAdmissionTests: XCTestCase {
     }
   }
 
+  /// Membership evidence is CPU-bound at the table boundary. A genuine
+  /// rendezvous proof for one CPU cannot be recorded as membership of
+  /// another, because epoch evidence is execution evidence rather than a
+  /// transferable machine-wide fact.
+  func testProofForAnotherCPUIsNotRecorded() throws {
+    try withMachineTable { table in
+      let machine = ScriptedMachine()
+      var sequencer = try XCTUnwrap(DeepCounterRoundSequencer())
+      let proof = try XCTUnwrap(machine.proof(cpu: 2, sequencer: &sequencer))
+      XCTAssertEqual(table.record(cpu: 3, outcome: .admitted(proof)), .proofCPUMismatch)
+      XCTAssertEqual(table.state(forCPU: 3), 0)
+      XCTAssertNil(table.proof(forCPU: 3))
+      XCTAssertEqual(table.state(forCPU: 2), 0)
+      XCTAssertNil(table.proof(forCPU: 2))
+    }
+  }
+
   func testRoundExhaustionLeavesTheCPUUnmeasured() throws {
     try withMachineTable { table in
       XCTAssertEqual(table.record(cpu: 3, outcome: .roundsExhausted), .unmeasurable)
@@ -397,6 +414,78 @@ final class DeepClockAdmissionTests: XCTestCase {
       XCTAssertEqual(selection.admitted, 2)
       XCTAssertTrue(selection.truncated)
       XCTAssertEqual(output, [0])
+    }
+  }
+
+  // MARK: Refresh participation lifecycle
+
+  func testRefreshParticipationStartsWithExecutionAndWithholdingKeepsMembership() throws {
+    try withMachineTable { table in
+      XCTAssertEqual(table.refreshParticipation(forCPU: 0), .participating)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .unproven)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 8), .outOfRange)
+
+      guard let proof = admitScriptedProof(cpu: 2, frequency: 1_000_000_000, firstRound: 1)
+      else { return XCTFail("scripted admission must succeed") }
+      XCTAssertNil(table.record(cpu: 2, outcome: .admitted(proof)))
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .participating)
+
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: 2), .withheld)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .withheld)
+      // Offline participation evidence never erases counter-epoch membership.
+      XCTAssertEqual(table.proof(forCPU: 2), proof)
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: 2), .alreadyWithheld)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .withheld)
+    }
+  }
+
+  func testRefreshWithholdingRefusalsAreExactAndMutateNothing() throws {
+    try withMachineTable { table in
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: 3), .unproven)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 3), .unproven)
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: 8), .cpuOutOfRange)
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: -1), .cpuOutOfRange)
+      XCTAssertNil(table.state(forCPU: 8))
+    }
+  }
+
+  func testRefreshParticipantSelectionExcludesOnlyWithheldMembership() throws {
+    try withMachineTable { table in
+      var firstRound = UInt64(1)
+      for cpu in [1, 3, 6] {
+        guard let proof = admitScriptedProof(
+          cpu: cpu, frequency: 1_000_000_000, firstRound: firstRound)
+        else { return XCTFail("scripted admission must succeed") }
+        firstRound &+= 2
+        XCTAssertNil(table.record(cpu: cpu, outcome: .admitted(proof)))
+      }
+      XCTAssertEqual(table.withholdRefreshParticipant(cpu: 3), .withheld)
+      XCTAssertNil(table.record(cpu: 4, outcome: .noAnswer))
+
+      var admittedOutput = Array(repeating: -1, count: 8)
+      let admitted = admittedOutput.withUnsafeMutableBufferPointer {
+        table.admittedCPUs(into: $0)
+      }
+      XCTAssertEqual(admitted.admitted, 4)
+      XCTAssertEqual(Array(admittedOutput.prefix(4)), [0, 1, 3, 6])
+
+      var participantOutput = Array(repeating: -1, count: 8)
+      let participants = participantOutput.withUnsafeMutableBufferPointer {
+        table.refreshParticipantCPUs(into: $0)
+      }
+      XCTAssertEqual(participants.written, 3)
+      XCTAssertEqual(participants.participants, 3)
+      XCTAssertFalse(participants.truncated)
+      XCTAssertEqual(Array(participantOutput.prefix(3)), [0, 1, 6])
+
+      var shortOutput = Array(repeating: -1, count: 1)
+      let short = shortOutput.withUnsafeMutableBufferPointer {
+        table.refreshParticipantCPUs(into: $0)
+      }
+      XCTAssertEqual(short.written, 1)
+      XCTAssertEqual(short.participants, 3)
+      XCTAssertTrue(short.truncated)
+      XCTAssertEqual(shortOutput, [0])
     }
   }
 

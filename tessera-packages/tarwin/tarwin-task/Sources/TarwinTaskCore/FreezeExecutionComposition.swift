@@ -5,11 +5,15 @@ public enum FreezeExecutionAdmissionOutcome: Equatable, Sendable {
   case admitted(ThreadExecutionToken)
   case processTerminated
   case jobLimitExceeded
+  case qosCeilingExceeded
   case invalidThread
   case invalidQoS
   case inconsistentMachineState
   case duplicateIdentifier
   case executionCapacityExhausted
+  /// The memory owner did not prove the user-supplied initial stack/control
+  /// ownership before freeze or execution membership was consumed.
+  case unownedMemory
   case freezeCapacityExhausted
   case inconsistentFreezeState
 }
@@ -77,6 +81,9 @@ extension ProcessExecutionLifecycle {
     case .jobLimitExceeded:
       _ = freeze.removeThread(id)
       return .jobLimitExceeded
+    case .qosCeilingExceeded:
+      _ = freeze.removeThread(id)
+      return .qosCeilingExceeded
     case .invalidThread:
       _ = freeze.removeThread(id)
       return .invalidThread
@@ -92,7 +99,34 @@ extension ProcessExecutionLifecycle {
     case .capacityExhausted:
       _ = freeze.removeThread(id)
       return .executionCapacityExhausted
+    case .unownedMemory:
+      _ = freeze.removeThread(id)
+      return .unownedMemory
     }
+  }
+
+  /// Admit a user-memory-backed thread atomically across memory ownership,
+  /// execution membership and freeze ownership. The memory proof runs before
+  /// either membership owner consumes state, so `.unownedMemory` leaves freeze
+  /// capacity and process width untouched. Fused kernel-created reservations
+  /// use `admitThreadWithFreeze` after their machine owner has established the
+  /// equivalent ownership by construction.
+  public mutating func admitThreadWithFreezeAndMemoryOwnership(
+    id: UInt64,
+    contract: ThreadCreateContract,
+    runtime: ThreadRuntimeState,
+    jobs: inout JobTable,
+    freeze: inout JobFreezeController,
+    qos: UInt8 = 2,
+    memoryOwnsGuardedUserStack: (UInt64, UInt64, UInt64) -> Bool,
+    memoryOwnsWritableControlBlock: (UInt64) -> Bool
+  ) -> FreezeExecutionAdmissionOutcome {
+    guard memoryOwnsGuardedUserStack(
+      contract.userStackBase, contract.userStackBytes, contract.userGuardBytes),
+      memoryOwnsWritableControlBlock(contract.tcb)
+    else { return .unownedMemory }
+    return admitThreadWithFreeze(
+      id: id, contract: contract, runtime: runtime, jobs: &jobs, freeze: &freeze, qos: qos)
   }
 
   /// Accept direct kill authority while treating a member committed to a
@@ -149,6 +183,8 @@ extension ProcessExecutionLifecycle {
         return .inconsistentThreadAccounting
       case .alreadyEnded:
         return .alreadyEnded
+      case .inconsistentProcessMembership:
+        return .inconsistentThreadAccounting
       case .inconsistentThreadAccounting:
         return .inconsistentThreadAccounting
       case .inconsistentRealtimeAccounting:
@@ -233,5 +269,31 @@ extension ProcessExecutionLifecycle {
       _ = freeze.removeThread(token.id)
       return true
     }
+  }
+
+  /// Drain ended members with exact resource-class progress while erasing
+  /// freeze registrations as part of the kernel-resource commit edge. Freeze
+  /// ownership is scheduler/kernel execution state, never user memory, so it
+  /// is removed after `releaseKernelResources` commits and before any user
+  /// stack/TLS edge. Removal is idempotent: an end path that already erased
+  /// the registration has reached the same required terminal state. The
+  /// end-cause user-memory rule is unchanged — cooperative exit and creation
+  /// rollback can reclaim per-thread user resources, while noncooperative
+  /// death retains them for process address-space teardown.
+  @discardableResult
+  public mutating func drainEndedThreadResourcesWithFreeze(
+    maximum: Int,
+    freeze: inout JobFreezeController,
+    releaseKernelResources: (ThreadExecutionToken) -> Bool,
+    releaseUserResources: (ThreadExecutionToken) -> Bool
+  ) -> ThreadResourceTeardownDrain {
+    drainEndedThreadResources(
+      maximum: maximum,
+      releaseKernelResources: { token in
+        guard releaseKernelResources(token) else { return false }
+        _ = freeze.removeThread(token.id)
+        return true
+      },
+      releaseUserResources: releaseUserResources)
   }
 }

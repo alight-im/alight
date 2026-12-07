@@ -42,10 +42,10 @@ public struct PCICommon {
     // Device-specific features, event-index and VERSION_1 only: no indirect
     // descriptors, packed queues, notification data, access platform or ring
     // reset. Virtio's original device-specific range is bits 0...23, but
-    // virtio-net RSS is architecturally assigned bit 60, so the transport
-    // admits that device bit explicitly rather than treating the old range
-    // as a ceiling.
-    let supported: UInt64 = (1 << 32) | (1 << 29) | ((1 << 24) - 1) | (1 << 60)
+    // virtio-net HASH_REPORT and RSS are architecturally assigned bits 57
+    // and 60, so the transport admits those device bits explicitly rather
+    // than treating the old range as a ceiling.
+    let supported: UInt64 = (1 << 32) | (1 << 29) | ((1 << 24) - 1) | (1 << 57) | (1 << 60)
     guard features & (1 << 32) != 0, features & ~supported == 0, vectors <= 2048,
       !sizes.isEmpty, sizes.count <= Int(UInt16.max),
       sizes.allSatisfy({ $0.nonzeroBitCount == 1 && $0 <= 32768 })

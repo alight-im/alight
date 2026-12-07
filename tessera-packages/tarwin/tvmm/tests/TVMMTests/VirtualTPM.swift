@@ -31,10 +31,18 @@ private final class TPMEntropy: VirtualTPMEntropySource {
   }
 }
 
+private final class TPMClock: VirtualTPMClockSource {
+  var now: UInt64 = 1_000_000_000
+  func monotonicNanoseconds() -> UInt64 { now }
+  func advance(nanoseconds: UInt64) { now += nanoseconds }
+}
+
 private func tpmFixture(
-  entropy: TPMEntropy = TPMEntropy(Array(0..<64)), indexes: [VirtualTPMNVIndex] = []
+  entropy: TPMEntropy = TPMEntropy(Array(0..<64)), clock: TPMClock = TPMClock(),
+  indexes: [VirtualTPMNVIndex] = []
 ) -> VirtualTPM? {
-  VirtualTPM(entropy: entropy, platformAuthorization: [9, 8, 7], indexes: indexes)
+  VirtualTPM(
+    entropy: entropy, clock: clock, platformAuthorization: [9, 8, 7], indexes: indexes)
 }
 
 private func startupClear() -> [UInt8] { command(0x8001, 0x144, [0, 0]) }
@@ -195,6 +203,11 @@ private func fifoTransact(_ fifo: inout VirtualTPMFIFO, _ packet: [UInt8]) -> [U
   let random = fifoTransact(&fifo, command(0x8001, 0x17b, [0, 4]))
   #expect(random.count == 16)
   #expect(Array(random[12..<16]) == [0, 1, 2, 3])
+
+  fifo.machineReset()
+  #expect(fifo.readByte(0) & 0xa0 == 0x80)
+  let restarted = fifoTransact(&fifo, startupClear())
+  #expect(restarted == startup)
 }
 
 private struct TPMTestBytes: ByteBuffer {
@@ -400,6 +413,62 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(invalidHierarchy, 6, 4) != 0)
 }
 
+/// TPM2_ClockRead exposes VM-local monotonic milliseconds. The observable
+/// behavior is progress and the safe indication, not any host wall-clock
+/// value: the controlled host clock starts at an arbitrary epoch and only
+/// elapsed time may reach the guest.
+@Test func tpmClockReadReportsMonotonicElapsedMilliseconds() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  let beforeStartup = tpm.execute(command(0x8001, 0x178, []))
+  #expect(word(beforeStartup, 6, 4) != 0)
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+
+  let initial = tpm.execute(command(0x8001, 0x178, []))
+  #expect(word(initial, 6, 4) == 0)
+  #expect(initial.count == 27)
+  #expect(word(initial, 10, 8) == 0)
+  #expect(word(initial, 18, 4) != 0)
+  #expect(initial[26] == 1)
+
+  clock.advance(nanoseconds: 1_234_500_000)
+  let later = tpm.execute(command(0x8001, 0x178, []))
+  #expect(word(later, 6, 4) == 0)
+  #expect(word(later, 10, 8) == 1_234)
+  #expect(later[26] == 1)
+  #expect(word(later, 10, 8) >= word(initial, 10, 8))
+}
+
+/// Snapshot and migration carry the TPM's logical clock, then re-anchor it
+/// to the destination host clock. Different host epochs therefore do not
+/// make TPM time jump backwards or forward by an epoch difference; only time
+/// elapsed after restore advances it.
+@Test func tpmClockSnapshotRestoresLogicalTimeAcrossHostEpochs() throws {
+  let sourceClock = TPMClock()
+  var source = try #require(tpmFixture(clock: sourceClock))
+  #expect(word(source.execute(startupClear()), 6, 4) == 0)
+  sourceClock.advance(nanoseconds: 2_000_000_000)
+  let beforeCapture = source.execute(command(0x8001, 0x178, []))
+  let capturedClock = word(beforeCapture, 10, 8)
+  #expect(capturedClock == 2_000)
+
+  var writer = StateWriter()
+  source.encodeState(into: &writer)
+  let destinationClock = TPMClock()
+  destinationClock.now = 60_000_000_000
+  var restored = try #require(tpmFixture(clock: destinationClock))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+
+  let restoredReading = restored.execute(command(0x8001, 0x178, []))
+  #expect(word(restoredReading, 6, 4) == 0)
+  #expect(word(restoredReading, 10, 8) == capturedClock)
+  #expect(restoredReading[26] == 1)
+  destinationClock.advance(nanoseconds: 750_000_000)
+  let progressed = restored.execute(command(0x8001, 0x178, []))
+  #expect(word(progressed, 10, 8) == capturedClock + 750)
+}
+
 /// TPM2_GetTestResult reports the observable self-test state rather than
 /// implying success before TPM2_SelfTest ran.
 @Test func tpmGetTestResultFollowsSelfTestExecution() throws {
@@ -449,9 +518,9 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 
   let commandReply = capability(2, 0, 32)
   let commandCount = Int(word(commandReply, 15, 4))
-  #expect(commandCount == 15)
+  #expect(commandCount == 18)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
-  #expect(commands == [0x134, 0x137, 0x13c, 0x13d, 0x143, 0x144, 0x145, 0x14e, 0x169, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x182])
+  #expect(commands == [0x134, 0x137, 0x138, 0x13c, 0x13d, 0x143, 0x144, 0x145, 0x14e, 0x14f, 0x169, 0x178, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x182])
 }
 
 /// TPM2_Shutdown is not the machine reset that permits TPM2_Startup again:
@@ -472,6 +541,36 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   let after = tpm.execute(readCommand)
   #expect(word(after, 6, 4) == 0)
   #expect(Array(after[30..<62]) == Array(measured[30..<62]))
+}
+
+/// The explicit machine reset boundary is the architectural `_TPM_Init`:
+/// it advances resetCount, permits Startup(STATE), resumes the PCRs saved by
+/// Shutdown(STATE), counts that restart and keeps monotonic time continuous.
+@Test func tpmMachineResetResumesShutdownStateAndCountsTheRestart() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  let firstClock = tpm.execute(command(0x8001, 0x178, []))
+  let firstResetCount = word(firstClock, 18, 4)
+  let digest = [UInt8](repeating: 0x5a, count: 32)
+  #expect(word(tpm.execute(extendPcrCommand(8, digest: digest)), 6, 4) == 0)
+  let readCommand = command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 1, 0])
+  let measured = tpm.execute(readCommand)
+  #expect(word(tpm.execute(command(0x8001, 0x145, [0, 1])), 6, 4) == 0)
+
+  clock.advance(nanoseconds: 100_000_000)
+  tpm.machineReset()
+  #expect(word(tpm.execute(command(0x8001, 0x178, [])), 6, 4) != 0)
+  #expect(word(tpm.execute(command(0x8001, 0x144, [0, 1])), 6, 4) == 0)
+  let resumed = tpm.execute(readCommand)
+  #expect(word(resumed, 6, 4) == 0)
+  #expect(Array(resumed[30..<62]) == Array(measured[30..<62]))
+
+  let restartedClock = tpm.execute(command(0x8001, 0x178, []))
+  #expect(word(restartedClock, 18, 4) == firstResetCount + 1)
+  #expect(word(restartedClock, 22, 4) == 1)
+  #expect(word(restartedClock, 10, 8) >= word(firstClock, 10, 8) + 100)
+  #expect(restartedClock[26] == 1)
 }
 
 /// TPM2_PCR_Read's digest list holds at most eight digests; when more PCRs
@@ -527,4 +626,159 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   _ = largeTpm.execute(startupClear())
   #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1024)), 6, 4) == 0)
   #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1025)), 6, 4) != 0)
+}
+
+private func nvLockCommand(_ code: UInt32, index: UInt32, password: [UInt8] = []) -> [UInt8] {
+  command(
+    0x8002, code,
+    be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea(password))
+}
+
+private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -> [UInt8] {
+  command(
+    0x8002, 0x137,
+    be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea([])
+      + be(UInt64(bytes.count), 2) + bytes + be(UInt64(offset), 2))
+}
+
+/// TPM2_NV_WriteLock is an authorized TPM state transition, not host policy:
+/// it blocks later writes exactly once, a repeated lock is a no-op, and an
+/// until-restart lock reopens only across the reset that Startup(CLEAR)
+/// follows.
+@Test func tpmNvWriteLockOwnsWritesUntilTheNextReset() throws {
+  let attributes = VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+    | VirtualTPMNVIndex.writeUntilRestart | VirtualTPMNVIndex.written
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0030, attributes: attributes, data: [1, 2, 3, 4], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [9, 8, 7, 6])), 6, 4) == 0)
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0030)), 6, 4) == 0)
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0030)), 6, 4) == 0)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [0, 0, 0, 0])), 6, 4) == 0x148)
+
+  let publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0030, 4)))
+  #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) != 0)
+
+  _ = tpm.execute(command(0x8001, 0x145, [0, 0]))
+  // Shutdown is not reset, so the lock survives it.
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [0, 0, 0, 0])), 6, 4) == 0x148)
+
+  // A locked until-restart index carried into the next machine generation
+  // is opened by that generation's Startup(CLEAR), because startup is the
+  // reset boundary of this virtual chip.
+  let lockedAcrossReset = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0030,
+      attributes: attributes | VirtualTPMNVIndex.writeLocked,
+      data: [1, 2, 3, 4], authorization: []))
+  var restarted = try #require(tpmFixture(indexes: [lockedAcrossReset]))
+  _ = restarted.execute(startupClear())
+  #expect(word(restarted.execute(nvWriteCommand(index: 0x0100_0030, bytes: [5, 4, 3, 2])), 6, 4) == 0)
+}
+
+/// TPM2_NV_ReadLock may lock even an unwritten index. The locked answer is
+/// lock evidence rather than unwritten evidence, while Startup(CLEAR) drops
+/// only the until-restart lock bit and never fabricates written data.
+@Test func tpmNvReadLockHidesUnwrittenStateUntilReset() throws {
+  let attributes = VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+    | VirtualTPMNVIndex.readUntilRestart
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0031, attributes: attributes, data: [1, 2, 3, 4], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+
+  func readCommand() -> [UInt8] {
+    command(
+      0x8002, 0x14e,
+      be(0x0100_0031, 4) + be(0x0100_0031, 4) + passwordArea([]) + [0, 4, 0, 0])
+  }
+  #expect(word(tpm.execute(readCommand()), 6, 4) == 0x14a)
+  #expect(word(tpm.execute(nvLockCommand(0x14f, index: 0x0100_0031)), 6, 4) == 0)
+  #expect(word(tpm.execute(readCommand()), 6, 4) == 0x148)
+
+  let lockedAcrossReset = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0031,
+      attributes: attributes | VirtualTPMNVIndex.readLocked,
+      data: [1, 2, 3, 4], authorization: []))
+  var restarted = try #require(tpmFixture(indexes: [lockedAcrossReset]))
+  _ = restarted.execute(startupClear())
+  #expect(word(restarted.execute(readCommand()), 6, 4) == 0x14a)
+}
+
+/// Lock commands require the index authority they claim. A wrong password
+/// leaves the public attributes unchanged and an index without the matching
+/// lock attribute cannot be locked even by its correct authorization.
+@Test func tpmNvLockRequiresExactAuthorityAndDeclaredBehavior() throws {
+  let lockable = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0032,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.writeUntilRestart,
+      data: [0, 0, 0, 0], authorization: [1, 2, 3]))
+  let plain = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0033,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.written,
+      data: [0, 0, 0, 0], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [lockable, plain]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0032, password: [3, 2, 1])), 6, 4) == 0x149)
+  var publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0032, 4)))
+  #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) == 0)
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0032, password: [1, 2, 3])), 6, 4) == 0)
+
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0033)), 6, 4) != 0)
+  publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0033, 4)))
+  #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) == 0)
+}
+
+/// A write-define lock is persistent in tvmm's profile because runtime
+/// undefine is deliberately absent: unlike an until-restart lock, Startup(CLEAR)
+/// does not reopen it.
+@Test func tpmNvWriteDefineLockSurvivesStartupClear() throws {
+  let attributes = VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.writeDefine
+    | VirtualTPMNVIndex.written | VirtualTPMNVIndex.writeLocked
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0036, attributes: attributes, data: [1, 2, 3, 4], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0036, bytes: [0, 0, 0, 0])), 6, 4) == 0x148)
+  let publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0036, 4)))
+  #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) != 0)
+}
+
+/// Startup(CLEAR) is also the non-volatile clear-at-restart boundary:
+/// contents marked clear-at-restart become unwritten zeroes, while an
+/// ordinary index keeps its guest-visible bytes.
+@Test func tpmStartupClearAppliesNonVolatileRestartSemantics() throws {
+  let clearing = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0034,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.clearAtRestart | VirtualTPMNVIndex.written,
+      data: [9, 9, 9, 9], authorization: []))
+  let persistent = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0035,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.written,
+      data: [7, 7, 7, 7], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [clearing, persistent]))
+  _ = tpm.execute(startupClear())
+
+  func readCommand(_ index: UInt32) -> [UInt8] {
+    command(
+      0x8002, 0x14e,
+      be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea([]) + [0, 4, 0, 0])
+  }
+  #expect(word(tpm.execute(readCommand(0x0100_0034)), 6, 4) == 0x14a)
+  let persistentReply = tpm.execute(readCommand(0x0100_0035))
+  #expect(word(persistentReply, 6, 4) == 0)
+  #expect(Array(persistentReply[16..<20]) == [7, 7, 7, 7])
 }

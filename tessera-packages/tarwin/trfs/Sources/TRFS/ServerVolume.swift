@@ -90,6 +90,15 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public private(set) var lost = false
   /// Requests sent over the volume's life.
   public private(set) var requests: UInt64 = 0
+  /// The outside-change generation file-memory versions belong to. An
+  /// overflow event means the server lost the exact object identity of at
+  /// least one outside change; advancing this generation makes versions
+  /// acquired before it ineligible for new mappings without scanning the
+  /// memory table. Exact events do not advance it: the kernel invalidates
+  /// the one file they name. The counter never decides access by itself;
+  /// it is coherence evidence read while the mount's lock serializes both
+  /// watch completion and mapping acquisition.
+  public private(set) var memoryEpoch: UInt64 = 0
 
   /// The least the stages may hold: two names and their separator, and a
   /// link target.
@@ -208,6 +217,11 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         start: stage.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count)
     ) { event in
       if event.overflow {
+        // The exact object is unknown, so no object-indexed memory
+        // invalidation can prove what a new mapping may share. Crossing
+        // this generation boundary is deliberately constant-time; old
+        // versions remain valid for the mappings that already hold them.
+        memoryEpoch &+= 1
         link.watchOverflow()
       } else {
         unsafe link.watchEvent(
@@ -510,6 +524,50 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       return error
     }
     return nil
+  }
+
+  /// Create one relative symbolic link named `name` in `parent`, answering
+  /// its volume-local node. The wire input is `name`, one zero separator and
+  /// the exact target bytes. Creation does not resolve the target and gives
+  /// it no authority. A server whose backing format has no links answers
+  /// unsupported; malformed wire answers are volume damage, never a node.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
+  public mutating func createSymlink(
+    in parent: UInt64, name: UnsafeRawBufferPointer, target: UnsafeRawBufferPointer
+  ) -> Result<UInt64, ServerVolumeError> {
+    guard unsafe trfsValidLinkTargetBytes(target),
+      unsafe name.count + 1 + target.count <= input.bytes.count,
+      unsafe stage(name)
+    else { return .failure(.invalid) }
+    unsafe input.bytes[name.count] = 0
+    for index in 0..<target.count { unsafe input.bytes[name.count + 1 + index] = target[index] }
+    let sent = unsafe name.count + 1 + target.count
+    defer { for index in 0..<sent { unsafe input.bytes[index] = 0 } }
+    switch call(.symbolicLink, node: parent, sent: sent, room: 8) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count == 8, word() != 0 else { return .failure(damagedVolume()) }
+      return .success(word())
+    }
+  }
+
+  /// Copy the exact target bytes of the symlink `node` into `output`. The
+  /// answer is never a prefix: too small a buffer is the server's `noSpace`,
+  /// and a malformed or empty target answer ends the volume as damage.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
+  public mutating func readLink(
+    _ node: UInt64, into outputBytes: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, ServerVolumeError> {
+    guard outputBytes.count > 0, unsafe outputBytes.count <= output.bytes.count
+    else { return .failure(.invalid) }
+    let room = min(outputBytes.count, 4096)
+    switch call(.readLink, node: node, room: room) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count > 0, count <= room else { return .failure(damagedVolume()) }
+      for index in 0..<count { unsafe outputBytes[index] = output.bytes[index] }
+      return .success(count)
+    }
   }
 
   // MARK: Data

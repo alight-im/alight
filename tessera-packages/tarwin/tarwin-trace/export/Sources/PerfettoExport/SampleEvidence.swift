@@ -145,6 +145,12 @@ public struct PerfettoPerformanceSampleRing: ~Copyable {
   public var track: UInt64 { series.track }
   public var consumed: UInt64 { ring.drain.consumed }
   public var lost: UInt64 { ring.view.lost }
+  /// Whether the sample ring's reader sleeping indication remains published.
+  public var waiting: Bool { ring.view.waiting }
+
+  /// Publish the sample ring's reader sleeping indication before the
+  /// service's final empty scan across every source.
+  public func announceWaiting() { ring.view.announceWaiting() }
 
   /// Take `mapping` as one canonical sample ring and allocate its export
   /// track from the service's one allocator. Nil when either the transport

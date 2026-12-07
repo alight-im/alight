@@ -202,6 +202,220 @@ import Testing
     #expect(exact)
   }
 
+  /// Every word of the aarch64 host translation tuple is independently
+  /// observable: a root, ASID, input geometry, walk policy or memory-attribute
+  /// meaning left by the old kernel makes the handoff non-neutral even though
+  /// stage-one translation itself is already off.
+  @Test func aarch64HostTranslationControlNeutralStateIsExact() {
+    func neutral(
+      ttbr0: UInt64 = 0, ttbr1: UInt64 = 0, tcr: UInt64 = 0, mair: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
+        ttbr0EL2: ttbr0, ttbr1EL2: ttbr1, tcrEL2: tcr, mairEL2: mair)
+    }
+    #expect(neutral())
+    #expect(!neutral(ttbr0: 1))
+    #expect(!neutral(ttbr0: 1 << 48))
+    #expect(!neutral(ttbr1: 1))
+    #expect(!neutral(ttbr1: 1 << 48))
+    #expect(!neutral(tcr: 1))
+    #expect(!neutral(tcr: 1 << 39))
+    #expect(!neutral(mair: 1))
+    #expect(!neutral(mair: UInt64.max))
+  }
+
+  /// Optional permission-indirection and overlay policy is nonzero in normal
+  /// use but is not a state of either kernel while translation is closed. The
+  /// entered kernel therefore meets exact zero rather than merely having
+  /// TCR2's enable bits cleared while permissive tables remain installed.
+  @Test func aarch64ExtendedTranslationControlNeutralStateIsExact() {
+    func neutral(
+      tcr2: UInt64 = 0, pir: UInt64 = 0, pire0: UInt64 = 0,
+      porEL2: UInt64 = 0, porEL0: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
+        tcr2EL2: tcr2, pirEL2: pir, pire0EL2: pire0,
+        porEL2: porEL2, porEL0: porEL0)
+    }
+    #expect(neutral())
+    #expect(!neutral(tcr2: 1 << 3))
+    #expect(!neutral(pir: 0x7777))
+    #expect(!neutral(pire0: 0x7777))
+    #expect(!neutral(porEL2: 0x7777))
+    #expect(!neutral(porEL0: 7))
+  }
+
+  /// SPE composition must be erased exactly, while PMBSR's writable low
+  /// architectural state is exact. High RES0 bits do not fail entry because
+  /// they are not writable composition; no sticky syndrome, collision or
+  /// service cause may cross the jump.
+  @Test func aarch64StatisticalProfilingNeutralStateIsExact() {
+    func neutral(
+      pmscr: UInt64 = 0, pmsicr: UInt64 = 0, pmsirr: UInt64 = 0,
+      pmsfcr: UInt64 = 0, pmsevfr: UInt64 = 0, pmslatfr: UInt64 = 0,
+      pmsnevfr: UInt64 = 0, pmsdsfr: UInt64 = 0, pmblimitr: UInt64 = 0,
+      pmbptr: UInt64 = 0, pmbsr: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
+        pmscrEL2: pmscr, pmsicrEL1: pmsicr, pmsirrEL1: pmsirr,
+        pmsfcrEL1: pmsfcr, pmsevfrEL1: pmsevfr, pmslatfrEL1: pmslatfr,
+        pmsnevfrEL1: pmsnevfr, pmsdsfrEL1: pmsdsfr, pmblimitrEL1: pmblimitr,
+        pmbptrEL1: pmbptr, pmbsrEL1: pmbsr)
+    }
+    #expect(neutral())
+    #expect(neutral(pmbsr: 1 << 63))
+    #expect(!neutral(pmscr: 3))
+    #expect(!neutral(pmsicr: 0xffff_ff00))
+    #expect(!neutral(pmsirr: 0xffff_ff00))
+    #expect(!neutral(pmsfcr: 7))
+    #expect(!neutral(pmsevfr: 7))
+    #expect(!neutral(pmslatfr: 7))
+    #expect(!neutral(pmsnevfr: 7))
+    #expect(!neutral(pmsdsfr: 7))
+    #expect(!neutral(pmblimitr: 1))
+    #expect(!neutral(pmbptr: 0x2000))
+    #expect(!neutral(pmbsr: 1))
+    #expect(!neutral(pmbsr: 1 << 16))
+    #expect(!neutral(pmbsr: 1 << 17))
+    #expect(!neutral(pmbsr: 1 << 26))
+  }
+
+  /// TRBE neutrality covers both the closed memory ring and all dormant
+  /// composition which would become live if trace were reopened. Only the
+  /// RES0 top byte of TRBSR is excluded; IRQ, service and supplementary
+  /// architectural status must be clear.
+  @Test func aarch64TraceBufferNeutralStateIsExact() {
+    func neutral(
+      limit: UInt64 = 0, pointer: UInt64 = 0, base: UInt64 = 0,
+      status: UInt64 = 0, attributes: UInt64 = 0, trigger: UInt64 = 0,
+      mpam: UInt64 = 0, evidence: UInt64 = 1
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64TraceBufferNeutral(
+        trblimitrEL1: limit, trbptrEL1: pointer, trbbaserEL1: base,
+        trbsrEL1: status, trbmarEL1: attributes, trbtrgEL1: trigger,
+        trbmpamEL1: mpam, trbeEvidence: evidence)
+    }
+    #expect(neutral())
+    #expect(neutral(status: 0xff << 56))
+    #expect(neutral(status: 0, evidence: 0))
+    #expect(!neutral(status: 0xff << 56, evidence: 0))
+    #expect(!neutral(limit: 1))
+    #expect(!neutral(pointer: 0x6000))
+    #expect(!neutral(base: 0x6000))
+    #expect(!neutral(status: 1 << 22))
+    #expect(!neutral(status: 1 << 55))
+    #expect(!neutral(attributes: 0x6ff))
+    #expect(!neutral(trigger: 1))
+    #expect(!neutral(mpam: 0x111))
+  }
+
+  /// BRBE control is fail closed rather than merely zeroed: with the feature
+  /// present the buffer stays paused while every enable, filter, bank and
+  /// timestamp choice is erased. Without the feature the same sample words
+  /// are architectural zero padding rather than a demand for nonexistent
+  /// pause state.
+  @Test func aarch64BranchRecordControlNeutralStateIsExact() {
+    func neutral(
+      host: UInt64 = 0, nonHost: UInt64 = 0, filter: UInt64 = 0,
+      timestamp: UInt64 = 0, evidence: UInt64 = 1
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64BranchRecordControlNeutral(
+        brbcrEL2: host, brbcrEL12: nonHost, brbfcrEL1: filter,
+        brbtsEL1: timestamp, brbeEvidence: evidence)
+    }
+    #expect(neutral(filter: 1 << 7))
+    #expect(neutral(evidence: 0))
+    #expect(!neutral(filter: 1 << 7, evidence: 0))
+    #expect(!neutral())
+    #expect(!neutral(host: 0x3b, filter: 1 << 7))
+    #expect(!neutral(nonHost: 0x3b, filter: 1 << 7))
+    #expect(!neutral(filter: (1 << 7) | (1 << 16)))
+    #expect(!neutral(timestamp: 0x5151, filter: 1 << 7))
+  }
+
+  /// aarch64 scalable-vector control has exact polarity rather than generic
+  /// zeroing: SVCR and both length fields are closed, FA64 is closed, EZT0 is
+  /// present exactly for admitted SME2, and implementation-defined upper
+  /// control bits are preserved rather than mistaken for residue.
+  @Test func aarch64ScalableVectorControlNeutralStateIsExact() {
+    let upperZcr = (UInt64(1) << 63) | (1 << 4)
+    let upperSmcr = (UInt64(1) << 63) | (1 << 29)
+    let ezt0 = UInt64(1) << 30
+    func neutral(
+      svcr: UInt64 = 0, zcr: UInt64? = nil, smcr: UInt64? = nil,
+      sme2: UInt64 = 1
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
+        svcr: svcr, zcrEL2: zcr ?? upperZcr, smcrEL2: smcr ?? (upperSmcr | ezt0),
+        sme2Evidence: sme2)
+    }
+    #expect(neutral())
+    // Without SME2 the same machine evidence is zero padding and EZT0 must
+    // not survive as an unadmitted streaming-state activation.
+    #expect(neutral(zcr: 0, smcr: 0, sme2: 0))
+    for mode in [UInt64(1), 2, 3, UInt64.max] {
+      #expect(!neutral(svcr: mode))
+    }
+    for length in [UInt64(1), 2, 0xf] {
+      #expect(!neutral(zcr: upperZcr | length))
+      #expect(!neutral(smcr: upperSmcr | ezt0 | length))
+    }
+    #expect(!neutral(smcr: upperSmcr | ezt0 | (UInt64(1) << 31)))
+    // SME2's ZT0 state is part of Tarwin's exact streaming profile: neither
+    // its loss on an admitted machine nor its activation without that machine
+    // evidence is neutral.
+    #expect(!neutral(smcr: upperSmcr))
+    #expect(!neutral(zcr: 0, smcr: ezt0, sme2: 0))
+  }
+
+  /// Every aarch64 hypervisor translation or auxiliary trap control word is
+  /// independently observable: exact zero is the only neutral dormant-machine
+  /// handoff once HCR_EL2's master enable has been closed.
+  @Test func aarch64HypervisorControlNeutralStateIsExact() {
+    func neutral(
+      vtcr: UInt64 = 1 << 31, vttbr: UInt64 = 0, hstr: UInt64 = 0, hacr: UInt64 = 0,
+      cntvoff: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64HypervisorControlNeutral(
+        vtcrEL2: vtcr, vttbrEL2: vttbr, hstrEL2: hstr, hacrEL2: hacr,
+        cntvoffEL2: cntvoff)
+    }
+    #expect(neutral())
+    #expect(!neutral(vtcr: 0))
+    #expect(!neutral(vtcr: 1))
+    #expect(!neutral(vtcr: (1 << 31) | 1))
+    #expect(!neutral(vttbr: 1))
+    #expect(!neutral(vttbr: 1 << 48))
+    #expect(!neutral(hstr: 1))
+    #expect(!neutral(hacr: 1))
+    #expect(!neutral(cntvoff: 1))
+    #expect(!neutral(vtcr: 0x51, vttbr: 0x51, hstr: 0xfff, hacr: 0x51, cntvoff: 0x1234))
+  }
+
+  /// Active aarch64 PMU counting, interrupt, sticky-overflow and user-access
+  /// state is independently observable residue; counter values and event
+  /// filters remain outside the active-control contract.
+  @Test func aarch64PerformanceMonitorNeutralStateIsExact() {
+    func neutral(
+      pmcr: UInt64 = 0, counters: UInt64 = 0, interrupts: UInt64 = 0,
+      overflow: UInt64 = 0, user: UInt64 = 0, pmu: UInt64 = 1
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64PerformanceMonitorNeutral(
+        pmcrEL0: pmcr, counterEnable: counters, interruptEnable: interrupts,
+        overflowStatus: overflow, userEnable: user, pmuEvidence: pmu)
+    }
+    #expect(neutral())
+    #expect(neutral(pmcr: 0x1f << 11))
+    #expect(!neutral(pmcr: 1))
+    #expect(!neutral(counters: 1))
+    #expect(!neutral(counters: 1 << 31))
+    #expect(!neutral(interrupts: 1))
+    #expect(!neutral(overflow: 1))
+    #expect(!neutral(user: 1))
+    #expect(neutral(pmu: 0))
+    #expect(!neutral(pmcr: 1, pmu: 0))
+  }
+
   /// A nonzero aarch64 vector base is control over every later synchronous
   /// exception; only the trampoline's fail-closed zero is neutral.
   @Test func aarch64TrapVectorNeutralStateIsExact() {
@@ -215,13 +429,15 @@ import Testing
 
   /// CET, event delivery, address-space separation and linear-address
   /// masking, segment-control instructions, supervisor and user protection
-  /// keys, supervisor access protections, write enforcement, process-context
+  /// keys, supervisor access protections, write enforcement, user counter,
+  /// Key Locker and user-interrupt activation, process-context
   /// identifiers and global translations must not cross the x64 trampoline's
   /// root switch, while the long-mode enables of the machine remain
   /// architectural state.
   @Test func x64NeutralStateIsExact() {
-    let architecturalCR4: UInt64 = (1 << 5) | (1 << 2)  // PAE, with TSD closed.
-    let architecturalCR0: UInt64 = 0x8000_0001  // PG and PE, with WP clear.
+    let architecturalCR4: UInt64 = (1 << 5) | (1 << 2) | (1 << 9) | (1 << 10)
+    // PAE and the boot vector baseline, with TSD closed.
+    let architecturalCR0: UInt64 = 0x8000_0001  // PG and PE, with WP/TS/EM clear.
     let flags: UInt64 = 0x2
     #expect(
       SoftRebootTrampolineEntryControl.x64Neutral(
@@ -232,15 +448,26 @@ import Testing
       !SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4 & ~(UInt64(1) << 2), efer: 0xd00,
         rflags: flags))
-    for bit in [7, 11, 12, 13, 14, 16, 17, 20, 21, 22, 23, 24, 27, 28, 32] {
+    // OSFXSR and OSXMMEXCPT are handoff controls in the opposite polarity:
+    // their absence, not only residue such as OSXSAVE, breaks entry equivalence.
+    for bit in [9, 10] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4 & ~(UInt64(1) << bit), efer: 0xd00,
+          rflags: flags))
+    }
+    for bit in [7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 28, 32] {
       #expect(
         !SoftRebootTrampolineEntryControl.x64Neutral(
           cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4 | (UInt64(1) << bit), efer: 0xd00,
           rflags: flags))
     }
-    #expect(
-      !SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0 | (1 << 16), cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags))
+    for bit in [2, 3, 16, 29, 30] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: architecturalCR0 | (UInt64(1) << bit), cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00,
+          rflags: flags))
+    }
     #expect(
       !SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00 | (1 << 12), rflags: flags))
@@ -257,6 +484,53 @@ import Testing
         !SoftRebootTrampolineEntryControl.x64Neutral(
           cr0: architecturalCR0, cr3: 0x1000 | control, cr4: architecturalCR4, efer: 0xd00,
           rflags: flags))
+    }
+  }
+
+  /// XCR0 is exact boot state rather than generic zero state: x87 alone is
+  /// architectural reset state, while even mandatory SSE/AVX component use
+  /// and every optional component belong to the entered kernel's composition.
+  @Test func x64ExtendedStateControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1))
+    for residue in [UInt64(0), 3, 7 | (1 << 5), 7 | (1 << 9), 7 | (1 << 16), UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: residue))
+    }
+    #expect(SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 1 << 12))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(
+        xss: 0xffff_ffff_ffff_ffff))
+    #expect(SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 1 << 18))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(
+        xfd: 0xffff_ffff_ffff_ffff))
+  }
+
+  /// IA32_PKRS is exact dormant ownership: zero is the reset and fail-closed
+  /// handoff, while any surviving pair would become the next kernel's live
+  /// supervisor-page policy when PKS is enabled again.
+  @Test func x64ProtectionKeyControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0))
+    for residue in [UInt64(1), 2, 0x5555_5555, 0xffff_ffff, 0x1_0000_0000, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: residue))
+    }
+  }
+
+  /// IA32_PAT is exact memory-type ownership rather than generic zero state:
+  /// the architectural reset table is the only live handoff, one changed entry
+  /// is residue, and absence of the mechanism has zero padding rather than a
+  /// demand for a nonexistent register.
+  @Test func x64MemoryTypeControlNeutralStateIsExact() {
+    let reset: UInt64 = 0x0007_0406_0007_0406
+    #expect(SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(pat: reset, patEvidence: 1))
+    #expect(SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(pat: 0, patEvidence: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(pat: reset, patEvidence: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(pat: 0, patEvidence: 1))
+    for residue in [UInt64(1), 0x0101_0101_0101_0101, reset ^ (1 << 63), UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(
+          pat: residue, patEvidence: 1))
     }
   }
 
@@ -300,6 +574,22 @@ import Testing
       !SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: 0xffff_ffff_ffff_ffff))
   }
 
+  /// The x64 timestamp adjustment is exact: zero is the reset time base and
+  /// any surviving offset belongs to the old kernel's clock composition.
+  @Test func x64TscAdjustNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64TscAdjustNeutral(adjust: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64TscAdjustNeutral(adjust: 1))
+    #expect(!SoftRebootTrampolineEntryControl.x64TscAdjustNeutral(adjust: 0xffff_ffff_ffff_ffff))
+  }
+
+  /// The x64 timestamp auxiliary word is exact: zero is the reset processor
+  /// identity handoff and any surviving value is the old kernel's composition.
+  @Test func x64TscAuxNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64TscAuxNeutral(aux: 0))
+    #expect(!SoftRebootTrampolineEntryControl.x64TscAuxNeutral(aux: 1))
+    #expect(!SoftRebootTrampolineEntryControl.x64TscAuxNeutral(aux: 0xffff_ffff_ffff_ffff))
+  }
+
   /// x64 descriptor, segment-base and system-entry neutrality are exact:
   /// every surviving nonzero word is control or a pointer owned before the jump.
   @Test func x64EntryControlNeutralStateIsExact() {
@@ -322,6 +612,16 @@ import Testing
       star: 0, lstar: 1, sfmask: 0)
     exact = exact && !SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(
       star: 0, lstar: 0, sfmask: 1)
+    exact = exact && SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+      cstar: 0, sysenterCS: 0, sysenterESP: 0, sysenterEIP: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+      cstar: 1, sysenterCS: 0, sysenterESP: 0, sysenterEIP: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+      cstar: 0, sysenterCS: 1, sysenterESP: 0, sysenterEIP: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+      cstar: 0, sysenterCS: 0, sysenterESP: 1, sysenterEIP: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+      cstar: 0, sysenterCS: 0, sysenterESP: 0, sysenterEIP: 1)
     #expect(exact)
   }
 
@@ -386,6 +686,11 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: configuration, sstatus: status | (1 << 18)))
+    for lazyOrUnknown in [UInt64(0), 0x200, 0x400, 0x2000, 0x4000, 0x600, 0x6000] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.rv64Neutral(
+          senvcfg: configuration, sstatus: lazyOrUnknown))
+    }
   }
 
   /// rv64 trap control is exact independently of pending status: any vector

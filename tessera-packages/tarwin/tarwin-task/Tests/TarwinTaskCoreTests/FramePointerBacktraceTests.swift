@@ -112,7 +112,9 @@ private func captureWords(
 
 @Test func exceptionCapturePublishesTheExactBacktracePrefixAndTerminator() {
   var storage = [UInt64](repeating: 0, count: 4)
-  let registers: [UInt64] = [1, 2, 3]
+  var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+  registers[29] = 0x2000
+  registers[32] = 0x1000
   storage.withUnsafeMutableBufferPointer { backtraceStorage in
     registers.withUnsafeBufferPointer { registerBuffer in
       let captured = ExceptionCapture.message(
@@ -133,7 +135,7 @@ private func captureWords(
 
 @Test func invalidInterruptedPCProducesNoExceptionMessage() {
   var storage = [UInt64](repeating: 0, count: 2)
-  let registers: [UInt64] = [1]
+  let registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
   storage.withUnsafeMutableBufferPointer { backtraceStorage in
     registers.withUnsafeBufferPointer { registerBuffer in
       let captured = ExceptionCapture.message(

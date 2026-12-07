@@ -127,6 +127,78 @@ final class ParavirtualCPUChargePerformanceTests: XCTestCase {
     }
   }
 
+  /// XCTest's measurement closure is copyable, while the accounting machine
+  /// and process/thread clocks deliberately are not. Owning them in a class
+  /// keeps the measured operation exact without making the benchmark depend on
+  /// noncopyable closure-capture verification.
+  private final class CoherentThreadClockBenchmark {
+    var machine: ParavirtualCPUChargeMachine
+    var process: ProcessCPUTime
+    var thread: ThreadCPUTime
+
+    init(
+      machine: consuming ParavirtualCPUChargeMachine,
+      process: consuming ProcessCPUTime,
+      thread: consuming ThreadCPUTime
+    ) {
+      self.machine = machine
+      self.process = process
+      self.thread = thread
+    }
+
+    func sample(at monotonic: UInt64) -> UInt64? {
+      machine.sampleThreadCPUTime(
+        process: process, thread: thread, at: monotonic, barrier: {})
+    }
+  }
+
+  private func runCoherentThreadClockSampleBenchmark(
+    chargeStorage: UnsafeMutableBufferPointer<ParavirtualCPUChargeSlot>,
+    processStorage: UnsafeMutableBufferPointer<CPUTimeLane>,
+    memory: Memory, count: Int
+  ) {
+    guard var machine = unsafe ParavirtualCPUChargeMachine(storage: chargeStorage) else {
+      XCTFail("coherent accounting machine must construct")
+      return
+    }
+    guard var process = ProcessCPUTime(
+      id: 90, frequency: ParavirtualCPUChargeLane.frequency, lanes: processStorage)
+    else {
+      XCTFail("process clock must construct")
+      return
+    }
+    guard var thread = ThreadCPUTime(id: 91, process: 90) else {
+      XCTFail("thread clock must construct")
+      return
+    }
+    guard let lane = unsafe ParavirtualStealLane(
+      cpu: 0, cpuCount: UInt64(count), format: .x64,
+      record: UnsafeRawPointer(memory.storage))
+    else {
+      XCTFail("aligned lane must construct")
+      return
+    }
+    XCTAssertEqual(machine.admit(cpu: 0, lane: lane, at: 0, barrier: {}), .admitted)
+    guard case .begun = machine.beginThreadAccounting(
+      process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+    else {
+      XCTFail("thread run must begin")
+      return
+    }
+    let benchmark = CoherentThreadClockBenchmark(
+      machine: machine, process: process, thread: thread)
+    var total: UInt64 = 0
+    var now = UInt64(0)
+    measure {
+      total = 0
+      for _ in 0..<100_000 {
+        now &+= 1
+        total &+= benchmark.sample(at: now) ?? 0
+      }
+    }
+    XCTAssertGreaterThan(total, 0)
+  }
+
   /// The joined scheduler/process-clock sampler is also a hot path. At the
   /// architectural machine width it must remain one fixed-table lane lookup,
   /// one consistent host-record read and the process clock's active-lane
@@ -139,40 +211,9 @@ final class ParavirtualCPUChargePerformanceTests: XCTestCase {
     var processLaneValues = [CPUTimeLane](repeating: CPUTimeLane(), count: count)
     slotValues.withUnsafeMutableBufferPointer { chargeStorage in
       processLaneValues.withUnsafeMutableBufferPointer { processStorage in
-        guard var machine = unsafe ParavirtualCPUChargeMachine(storage: chargeStorage),
-          var process = ProcessCPUTime(
-            id: 90, frequency: ParavirtualCPUChargeLane.frequency, lanes: processStorage),
-          var thread = ThreadCPUTime(id: 91, process: 90),
-          let lane = unsafe ParavirtualStealLane(
-            cpu: 0, cpuCount: UInt64(count), format: .x64,
-            record: UnsafeRawPointer(memory.storage))
-        else {
-          XCTFail("coherent accounting composition must construct")
-          return
-        }
-        XCTAssertEqual(machine.admit(cpu: 0, lane: lane, at: 0, barrier: {}), .admitted)
-        guard case .begun = machine.beginThreadAccounting(
-          process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
-        else {
-          XCTFail("thread run must begin")
-          return
-        }
-        var total: UInt64 = 0
-        var now = UInt64(0)
-        withUnsafeMutablePointer(to: &process) { processPointer in
-          withUnsafeMutablePointer(to: &thread) { threadPointer in
-            measure {
-              total = 0
-              for _ in 0..<100_000 {
-                now &+= 1
-                total &+= machine.sampleThreadCPUTime(
-                  process: processPointer.pointee, thread: threadPointer.pointee,
-                  at: now, barrier: {}) ?? 0
-              }
-            }
-          }
-        }
-        XCTAssertGreaterThan(total, 0)
+        runCoherentThreadClockSampleBenchmark(
+          chargeStorage: chargeStorage, processStorage: processStorage,
+          memory: memory, count: count)
       }
     }
   }

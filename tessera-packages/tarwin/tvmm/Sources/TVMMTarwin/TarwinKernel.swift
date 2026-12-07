@@ -90,6 +90,30 @@ public struct TvmmTarwinBootEntropy {
   }
 }
 
+/// The authenticated boot-information facts every direct-boot architecture
+/// publishes identically. Placement-owned physical and firmware addresses
+/// remain the installer/composer's fields; this helper exists so train,
+/// entropy and kernel virtual-base publication cannot drift between the
+/// architecture composers.
+func tvmmTarwinBootTemplate(
+  train: TarwinTrainVersion, entropy: TvmmTarwinBootEntropy, kernelVirtual: UInt64
+) -> BootInfo {
+  var template = emptyBootInfo()
+  template.year = train.year
+  template.month = train.month
+  template.week = train.week
+  template.entropy0 = entropy.seed[0]
+  template.entropy1 = entropy.seed[1]
+  template.entropy2 = entropy.seed[2]
+  template.entropy3 = entropy.seed[3]
+  template.entropy4 = entropy.seed[4]
+  template.entropy5 = entropy.seed[5]
+  template.entropy6 = entropy.seed[6]
+  template.entropy7 = entropy.seed[7]
+  template.kernelVirtual = kernelVirtual
+  return template
+}
+
 /// An x64 Tessera guest's memory: where each extent of the §6.6 handoff
 /// lies in one aperture of RAM starting at zero, and the kernel placed at a
 /// drawn page among those that keep it inside RAM.
@@ -141,19 +165,8 @@ public enum TvmmTarwinX64Boot {
         positionIndex: entropy.virtualDraw & (kernelImagePositionCount - 1))
     else { return nil }
 
-    var template = emptyBootInfo()
-    template.year = train.year
-    template.month = train.month
-    template.week = train.week
-    template.entropy0 = entropy.seed[0]
-    template.entropy1 = entropy.seed[1]
-    template.entropy2 = entropy.seed[2]
-    template.entropy3 = entropy.seed[3]
-    template.entropy4 = entropy.seed[4]
-    template.entropy5 = entropy.seed[5]
-    template.entropy6 = entropy.seed[6]
-    template.entropy7 = entropy.seed[7]
-    template.kernelVirtual = kernel.virtualBase
+    var template = tvmmTarwinBootTemplate(
+      train: train, entropy: entropy, kernelVirtual: kernel.virtualBase)
     template.logAddress = eventLog.base
     template.logSize = UInt64(logBytes.count)
     // The firmware extent's complete contents: ACPI in its first half and

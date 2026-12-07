@@ -29,6 +29,8 @@ public enum ArmPsciReply: Equatable, Sendable {
 
 public struct ArmPsciMachine {
   public static let version: UInt64 = 0x0001_0001
+  /// The device number of this machine control plane in a snapshot.
+  public static let snapshotDevice = 34
 
   private static let fnVersion: UInt32 = 0x8400_0000
   private static let fnCpuSuspend32: UInt32 = 0x8400_0001
@@ -272,6 +274,95 @@ public struct ArmPsciMachine {
     default:
       return .return(Self.notSupported)
     }
+  }
+}
+
+extension ArmPsciMachine {
+  /// The complete stopped state of this control plane: hot-plug presence,
+  /// architectural power state and any latched terminal system transition.
+  /// The record is fixed in the machine's CPU capacity, independent of call
+  /// history. It deliberately omits the topology and executable extents as
+  /// data: restoration is into the same immutable machine construction, so
+  /// accepting them from the record would let foreign bytes reshape authority.
+  public func stoppedState() -> [UInt8] {
+    var out = StateWriter()
+    out.put(1, 1)
+    out.put(UInt64(topology.maximumCount), 2)
+    out.put(UInt64(topology.bootCount), 2)
+    switch terminalEvent {
+    case nil:
+      out.put(0, 1)
+      out.put(0, 4)
+      out.put(0, 8)
+    case .shutdown:
+      out.put(1, 1)
+      out.put(0, 4)
+      out.put(0, 8)
+    case .systemReset:
+      out.put(2, 1)
+      out.put(0, 4)
+      out.put(0, 8)
+    case .systemReset2(let type, let cookie):
+      out.put(3, 1)
+      out.put(UInt64(type), 4)
+      out.put(cookie, 8)
+    }
+    encodeStateBits(present, into: &out)
+    encodeStateBits(poweredOn, into: &out)
+    return out.bytes
+  }
+
+  /// Install a record produced by `stoppedState` into this same immutable
+  /// machine shape. False means the record was refused whole: presence,
+  /// power state and the terminal transition are all left exactly as they
+  /// were. The receiver must be a control plane that has not run since
+  /// machine construction, as with every stopped-state restore.
+  public mutating func restoreStoppedState(_ bytes: [UInt8]) -> Bool {
+    var input = StateReader(bytes)
+    guard input.take(1) == 1,
+      Int(input.take(2)) == topology.maximumCount,
+      Int(input.take(2)) == topology.bootCount
+    else { return false }
+    let kind = input.take(1)
+    let type = UInt32(truncatingIfNeeded: input.take(4))
+    let cookie = input.take(8)
+    guard let restoredPresent = decodeStateBits(
+      expectedCount: topology.maximumCount, from: &input),
+      let restoredPowered = decodeStateBits(expectedCount: topology.maximumCount, from: &input),
+      input.finished
+    else { return false }
+
+    let event: ArmPsciSystemEvent?
+    switch kind {
+    case 0:
+      guard type == 0, cookie == 0 else { return false }
+      event = nil
+    case 1:
+      guard type == 0, cookie == 0 else { return false }
+      event = .shutdown
+    case 2:
+      guard type == 0, cookie == 0 else { return false }
+      event = .systemReset
+    case 3:
+      // Only forms CPU_SYSTEM_RESET2 could have admitted may return.
+      guard type == 0 || type & 0x8000_0000 != 0 else { return false }
+      event = .systemReset2(type: type, cookie: cookie)
+    default:
+      return false
+    }
+
+    // Presence is permanent for boot-capacity processors, and no processor
+    // can be powered while absent. Restoring those invariants is what makes
+    // a foreign record incapable of creating firmware visibility the machine
+    // never had.
+    for index in 0..<topology.maximumCount {
+      guard !restoredPowered[index] || restoredPresent[index] else { return false }
+      if index < topology.bootCount { guard restoredPresent[index] else { return false } }
+    }
+    present = restoredPresent
+    poweredOn = restoredPowered
+    terminalEvent = event
+    return true
   }
 }
 

@@ -856,7 +856,7 @@ attributes #8 = { noredzone nounwind optsize }
 attributes #9 = { nounwind }
 
 !swift.module.flags = !{!0}
-!llvm.module.flags = !{!1, !2, !3, !4, !5, !6}
+!llvm.module.flags = !{!1, !2, !3, !4, !5, !6, !23, !24}
 !llvm.linker.options = !{}
 
 !0 = !{!"standard-library", i1 false}
@@ -882,3 +882,5 @@ attributes #9 = { nounwind }
 !20 = !{!16, !9, i64 32}
 !21 = !{!16, !18, i64 80}
 !22 = !{!"branch_weights", !"expected", i32 1, i32 2000}
+!23 = !{i32 8, !"cf-protection-branch", i32 1}
+!24 = !{i32 8, !"cf-protection-return", i32 1}

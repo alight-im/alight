@@ -38,6 +38,26 @@ public struct DeepCPUTimerMigrationBatch: Equatable, Sendable {
   public var complete: Bool { remaining == 0 && !refused }
 }
 
+/// A CPU-time migration batch plus the exact comparator repair owed to each
+/// lane owner when migration is performed by a foreign CPU. Either need is
+/// nil when no timer moved or migration was refused before ownership changed;
+/// a nonempty batch always carries evidence sampled after both lane centers
+/// were republished. Neither value programs architectural hardware.
+public struct DeepCPUTimerMigrationRemote {
+  public let batch: DeepCPUTimerMigrationBatch
+  public let sourceNeed, destinationNeed: DeepRemoteComparatorNeed?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    batch: DeepCPUTimerMigrationBatch,
+    sourceNeed: DeepRemoteComparatorNeed?, destinationNeed: DeepRemoteComparatorNeed?
+  ) {
+    self.batch = batch
+    self.sourceNeed = sourceNeed
+    self.destinationNeed = destinationNeed
+  }
+}
+
 /// Shared fixed-storage queue behavior beneath the two public CPU-time owner
 /// types. The public wrappers are separate so a thread accounting sample can
 /// never be applied to a process queue, or the reverse.
@@ -62,6 +82,13 @@ struct DeepCPUTimerQueueCore: ~Copyable {
 
   @_semantics("tarwin.context.any")
   var count: Int { timers.count }
+
+  @_semantics("tarwin.context.any")
+  func canAcceptAllTimersForCPUOffline(
+    from source: borrowing DeepCPUTimerQueueCore
+  ) -> Bool {
+    timers.canAcceptAllTimersForCPUOffline(from: source.timers)
+  }
 
   @_semantics("tarwin.context.any")
   mutating func arm(
@@ -213,6 +240,18 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
+
+  /// Whether this queue can accept the complete live occupancy of `source`
+  /// for CPU offline before any destructive export begins. The underlying
+  /// queue evidence includes the same measured thread clock, free slots and
+  /// generation space. CPU-time queues never accept wake sources, so wake
+  /// capability is not separate evidence here.
+  @_semantics("tarwin.context.any")
+  public func canAcceptAllTimersForCPUOffline(
+    from source: borrowing DeepThreadCPUTimerQueue
+  ) -> Bool {
+    core.canAcceptAllTimersForCPUOffline(from: source.core)
+  }
 
   @_semantics("tarwin.context.any")
   private func sampled(_ consumedCPUTime: UInt64, at now: SystemTime) -> SystemTime {
@@ -519,6 +558,39 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     return batch
   }
 
+  /// Move one bounded ThreadCpu migration batch from a CPU other than either
+  /// lane owner and return the exact post-migration comparator evidence for
+  /// both owners. Both center publications use the same accounting snapshot,
+  /// and both needs are sampled only after those publications complete. The
+  /// source owner may need to disarm or retain its comparator and the
+  /// destination owner may need an earlier program; neither owner’s hardware
+  /// is written here.
+  // Invariant: as `migrateTimersAndPublish`; both lanes are serialized
+  // together for the whole operation.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndRemoteNeed(
+    from source: inout DeepThreadCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    consumedCPUTime: UInt64?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
+  ) -> DeepCPUTimerMigrationRemote {
+    let batch = unsafe migrateTimersAndPublish(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      consumedCPUTime: consumedCPUTime, at: now, output: output)
+    guard batch.moved != 0 else {
+      return DeepCPUTimerMigrationRemote(
+        batch: batch, sourceNeed: nil, destinationNeed: nil)
+    }
+    return DeepCPUTimerMigrationRemote(
+      batch: batch,
+      sourceNeed: deepRemoteComparatorNeed(clock: clock, lane: sourceLane, counter: counter),
+      destinationNeed: deepRemoteComparatorNeed(
+        clock: clock, lane: destinationLane, counter: counter))
+  }
+
   /// Move one bounded batch, republish both lanes and reprogram the
   /// destination CPU's comparator before returning. The live or offline
   /// source CPU remains responsible for its own comparator transition.
@@ -545,6 +617,116 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public func forEachActiveCookie(_ body: (UInt64) -> Void) {
     core.forEachActiveCookie(body)
+  }
+
+  // MARK: Foreign-CPU mutation forms
+
+  /// Arm a one-shot ThreadCpu timer from a CPU other than the lane owner and
+  /// produce the owner's kick evidence in the same serialized operation. The
+  /// lane key is validated before the queue is touched. After a successful
+  /// arm the exact CPU-time checkpoint projection is published and the center
+  /// root/comparator-belief evidence is sampled without an intervening lane
+  /// mutation, so the publisher cannot forget or misorder the owner kick.
+  /// This form never writes architectural comparator hardware.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    deadline: UInt64, consumedCPUTime: UInt64, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      let armed = arm(
+        deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
+        tolerance: tolerance, slack: slack, cookie: cookie)
+    else { return DeepTimerRemoteResult(mutation: nil, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: armed, need: published.need)
+  }
+
+  /// Arm a periodic ThreadCpu timer from a foreign CPU with exact phase and
+  /// serialized post-projection kick evidence. The architectural comparator
+  /// remains exclusively the lane owner's hardware.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    first: UInt64, period: UInt64, consumedCPUTime: UInt64, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      let armed = armPeriodic(
+        first: first, period: period, consumedCPUTime: consumedCPUTime, at: now,
+        tolerance: tolerance, slack: slack, cookie: cookie)
+    else { return DeepTimerRemoteResult(mutation: nil, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: armed, need: published.need)
+  }
+
+  /// Rearm a live ThreadCpu timer from a foreign CPU and carry exact
+  /// post-mutation kick evidence. Failure leaves the queue, projection and
+  /// comparator-belief evidence unchanged.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, deadline: UInt64, consumedCPUTime: UInt64, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      rearm(
+        timer, deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
+        tolerance: tolerance, slack: slack)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
+  }
+
+  /// Replace a live ThreadCpu arming with a periodic phase from a foreign CPU
+  /// while keeping queue mutation, projection publication and owner-kick
+  /// evidence in one serialized operation.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, first: UInt64, period: UInt64,
+    consumedCPUTime: UInt64, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      rearmPeriodic(
+        timer, first: first, period: period, consumedCPUTime: consumedCPUTime,
+        at: now, tolerance: tolerance, slack: slack)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
+  }
+
+  /// Cancel a live ThreadCpu timer from a foreign CPU and publish the exact
+  /// post-cancellation accounting projection before sampling kick evidence.
+  /// Missing accounting evidence does not prevent cancellation: a remaining
+  /// queue becomes explicit uncertainty and therefore correctly requires a
+  /// kick even when no concrete compare exists.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, consumedCPUTime: UInt64?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
   }
 
   // MARK: Interrupt-safe forms
@@ -716,6 +898,18 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
+
+  /// Whether this queue can accept the complete live occupancy of `source`
+  /// for CPU offline before any destructive export begins. The underlying
+  /// queue evidence includes the same measured process clock, free slots and
+  /// generation space. CPU-time queues never accept wake sources, so wake
+  /// capability is not separate evidence here.
+  @_semantics("tarwin.context.any")
+  public func canAcceptAllTimersForCPUOffline(
+    from source: borrowing DeepProcessCPUTimerQueue
+  ) -> Bool {
+    core.canAcceptAllTimersForCPUOffline(from: source.core)
+  }
 
   @_semantics("tarwin.context.any")
   private func sampled(_ nanoseconds: UInt64, at now: SystemTime) -> SystemTime {
@@ -981,6 +1175,38 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     return batch
   }
 
+  /// Move one bounded ProcessCpu migration batch from a foreign CPU and carry
+  /// exact post-migration comparator evidence for both lane owners. The one
+  /// supplied accounting sample is used for both source and destination
+  /// projections, preserving consumed nanoseconds and active-consumer
+  /// concurrency as one coherent instant before either kick decision is made.
+  /// Architectural comparator hardware remains owner-local.
+  // Invariant: as `migrateTimersAndPublish`; both lanes are serialized
+  // together for the whole operation.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndRemoteNeed(
+    from source: inout DeepProcessCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    sample: ProcessCPUAccountingSample?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
+  ) -> DeepCPUTimerMigrationRemote {
+    let batch = unsafe migrateTimersAndPublish(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      sample: sample, at: now, output: output)
+    guard batch.moved != 0 else {
+      return DeepCPUTimerMigrationRemote(
+        batch: batch, sourceNeed: nil, destinationNeed: nil)
+    }
+    return DeepCPUTimerMigrationRemote(
+      batch: batch,
+      sourceNeed: deepRemoteComparatorNeed(clock: clock, lane: sourceLane, counter: counter),
+      destinationNeed: deepRemoteComparatorNeed(
+        clock: clock, lane: destinationLane, counter: counter))
+  }
+
   // Invariant: as `migrateTimersAndPublish`; hardware is destination hardware.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func migrateTimersAndReplan<Hardware: DeepDeadlineTimerHardware>(
@@ -1002,6 +1228,114 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public func forEachActiveCookie(_ body: (UInt64) -> Void) {
     core.forEachActiveCookie(body)
+  }
+
+  // MARK: Foreign-CPU mutation forms
+
+  /// Arm a one-shot ProcessCpu timer from a CPU other than the lane owner and
+  /// produce exact owner-kick evidence in the same serialized operation. The
+  /// accounting sample supplies both aggregate consumption and active-consumer
+  /// concurrency for the arming and projection, so the foreign publisher cannot
+  /// divide one instant's consumed time by another instant's consumer count.
+  /// Architectural comparator hardware remains exclusive to the lane owner.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    deadline: UInt64, sample: ProcessCPUAccountingSample, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      let armed = arm(
+        deadline: deadline, sample: sample, at: now,
+        tolerance: tolerance, slack: slack, cookie: cookie)
+    else { return DeepTimerRemoteResult(mutation: nil, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(sample: sample, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: armed, need: published.need)
+  }
+
+  /// Arm a periodic ProcessCpu timer from a foreign CPU with exact CPU-time
+  /// phase, projection publication and owner-kick evidence serialized together.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    first: UInt64, period: UInt64, sample: ProcessCPUAccountingSample,
+    at now: SystemTime, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      let armed = armPeriodic(
+        first: first, period: period, sample: sample, at: now,
+        tolerance: tolerance, slack: slack, cookie: cookie)
+    else { return DeepTimerRemoteResult(mutation: nil, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(sample: sample, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: armed, need: published.need)
+  }
+
+  /// Rearm a live ProcessCpu timer from a foreign CPU and carry exact
+  /// post-mutation kick evidence. Mutation failure leaves the existing queue
+  /// and published projection unchanged.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, deadline: UInt64, sample: ProcessCPUAccountingSample,
+    at now: SystemTime, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      rearm(
+        timer, deadline: deadline, sample: sample, at: now,
+        tolerance: tolerance, slack: slack)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(sample: sample, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
+  }
+
+  /// Replace a live ProcessCpu arming with a periodic phase from a foreign CPU
+  /// without splitting queue mutation, accounting projection and owner-kick
+  /// evidence into separately ordered operations.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, first: UInt64, period: UInt64,
+    sample: ProcessCPUAccountingSample, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic,
+      rearmPeriodic(
+        timer, first: first, period: period, sample: sample, at: now,
+        tolerance: tolerance, slack: slack)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(sample: sample, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
+  }
+
+  /// Cancel a live ProcessCpu timer from a foreign CPU and publish the exact
+  /// post-cancellation accounting projection before sampling owner-kick
+  /// evidence. A zero-consumer or missing sample is deliberate uncertainty or
+  /// stopped-clock evidence for any remaining queue, never a reason to retain
+  /// a stale concrete compare.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, sample: ProcessCPUAccountingSample?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    else { return DeepTimerRemoteResult(mutation: false, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(sample: sample, at: now),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: true, need: published.need)
   }
 
   // MARK: Interrupt-safe forms

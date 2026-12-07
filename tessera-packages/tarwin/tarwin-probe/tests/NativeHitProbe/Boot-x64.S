@@ -161,15 +161,16 @@ blob_stores:
     ret
 blob_stores_end:
 
-/* Call the function the context's first word names, return its second. */
+/* Call the function the trace record's first word names (lane 1), return
+ * its second (lane 2); lane zero is the record's word count. */
 .balign 16
 .globl blob_calls
 .globl blob_calls_end
 blob_calls:
     push %rbx
     mov %rdi, %rbx
-    call *(%rdi)
-    mov 8(%rbx), %rax
+    call *8(%rdi)
+    mov 16(%rbx), %rax
     pop %rbx
     ret
 blob_calls_end:
@@ -180,7 +181,7 @@ blob_calls_end:
 blob_calls_then_traps:
     push %rbx
     mov %rdi, %rbx
-    call *(%rdi)
+    call *8(%rdi)
     ud2
 blob_calls_then_traps_end:
 

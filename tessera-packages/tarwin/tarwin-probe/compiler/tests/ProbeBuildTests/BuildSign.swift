@@ -1,6 +1,6 @@
 import Foundation
 import ProbeAnalysis
-import ProbeBuild
+@testable import ProbeBuild
 import TarwinProbe
 import TarwinSecurity
 import Testing
@@ -17,7 +17,7 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   let train = ProbeTrainVersion(year: 26, month: 11, week: 1)
   let hardening = ProbeHardeningPolicy.minimumWord(for: .x64)
   var messages: [[UInt8]] = []
-  let result = buildAndSignProbe(
+  let result = buildAndSignProbeUnchecked(
     source: source, kit: kit, architecture: .x64, hook: .packet, hookIdentifier: 443,
     train: train, hardening: hardening,
     ed25519Sign: { message in
@@ -70,7 +70,7 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   let package = packageFolder()
   let source = package.appendingPathComponent("tests/ProbeFrontendTests/Fixtures/filter.swift").path
   let kit = package.appendingPathComponent("kit/ProbeKit.swift").path
-  let result = buildAndSignProbe(
+  let result = buildAndSignProbeUnchecked(
     source: source, kit: kit, architecture: .x64, hook: .packet, hookIdentifier: 443,
     train: ProbeTrainVersion(year: 26, month: 11, week: 1),
     hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
@@ -84,6 +84,34 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   }
 }
 
+@Test func publicKeyVerifiedSigningNeverPublishesOpaqueCallbackBytes() {
+  let package = packageFolder()
+  let source = package.appendingPathComponent("tests/ProbeFrontendTests/Fixtures/filter.swift").path
+  let kit = package.appendingPathComponent("kit/ProbeKit.swift").path
+  let edPublic = [UInt8](repeating: 0x19, count: 32)
+  let mlPublic = [UInt8](repeating: 0x65, count: 1952)
+  var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+  let result = edPublic.withUnsafeBytes { edKey in
+    mlPublic.withUnsafeBytes { mlKey in
+      work.withUnsafeMutableBufferPointer { verificationWork in
+        buildAndSignProbeWithPublicKeyVerification(
+          source: source, kit: kit, architecture: .x64, hook: .packet, hookIdentifier: 443,
+          train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+          hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
+          ed25519Sign: { _ in [UInt8](repeating: 0x45, count: 64) },
+          mldsa65Sign: { _ in [UInt8](repeating: 0x4d, count: 3309) },
+          ed25519PublicKey: edKey, mldsa65PublicKey: mlKey,
+          verificationWork: verificationWork)
+      }
+    }
+  }
+
+  if case .failure(.compiler) = result { return }  // This host has no embedded x64 compiler.
+  guard case .failure(.signatureInvalid) = result else {
+    Issue.record("unauthenticated callback bytes became a signed build: \(result)")
+    return
+  }
+}
 
 @Test func keyringDeviceKeySignsAVerifiableProbeImage() {
   let package = packageFolder()

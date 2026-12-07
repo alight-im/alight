@@ -22,6 +22,7 @@ public final class VirtioFSSession {
 
   private let ordinary: FuseMessageTransport
   private let hiprio: FuseMessageTransport
+  private let notificationQueue: VirtioFSNotificationQueue?
   private var ended = false
 
   public enum Error: Swift.Error, Equatable {
@@ -34,7 +35,10 @@ public final class VirtioFSSession {
 
   /// Construct the mounted session. `ordinary` must be an ordinary request
   /// queue and `hiprio` queue zero; the lane router makes cross-lane fallback
-  /// impossible. Supplying `daxLength` and `cpu` offers MAP_ALIGNMENT. If the
+  /// impossible. `notificationQueue`, when supplied for a device that
+  /// negotiated VIRTIO_FS_F_NOTIFICATION, becomes session-owned coherence
+  /// evidence and is invalidated with the same teardown edge as the lanes.
+  /// Supplying `daxLength` and `cpu` offers MAP_ALIGNMENT. If the
   /// server declines it the mount still succeeds with `dax == nil`; if it
   /// accepts with an alignment that cannot describe the window, construction
   /// fails closed because silently exposing a partial interpretation of the
@@ -44,10 +48,12 @@ public final class VirtioFSSession {
     hiprio: FuseMessageTransport,
     daxLength: UInt64? = nil,
     cpu: VirtioFSDaxCpuBoundary? = nil,
-    wantedFuseFlags: UInt32 = 0
+    wantedFuseFlags: UInt32 = 0,
+    notificationQueue: VirtioFSNotificationQueue? = nil
   ) throws {
     self.ordinary = ordinary
     self.hiprio = hiprio
+    self.notificationQueue = notificationQueue
     let router = VirtioFSLaneRouter(ordinary: ordinary, hiprio: hiprio)
     client = FuseClient(transport: router)
     let wantsDax = daxLength != nil || cpu != nil
@@ -58,7 +64,9 @@ public final class VirtioFSSession {
     var offered = wantedFuseFlags
     if wantsDax { offered |= FuseWire.mapAlignmentFlag }
     do {
-      volume = try FuseVolume(client: client, wantedFuseFlags: offered)
+      volume = try FuseVolume(
+        client: client, wantedFuseFlags: offered,
+        notificationSource: notificationQueue)
     } catch {
       // A failed INIT or malformed session boundary cannot be retried on the
       // same device queues. Retire their ownership explicitly rather than
@@ -66,6 +74,7 @@ public final class VirtioFSSession {
       // initializer.
       ordinary.invalidate()
       hiprio.invalidate()
+      notificationQueue?.invalidate()
       throw error
     }
     if wantsDax, let length = daxLength, let cpu {
@@ -73,6 +82,7 @@ public final class VirtioFSSession {
         volume.endSessionAfterTransportLoss()
         ordinary.invalidate()
         hiprio.invalidate()
+        notificationQueue?.invalidate()
         throw FuseClientError.transport
       }
       if session.flags & FuseWire.mapAlignmentFlag != 0 {
@@ -81,6 +91,7 @@ public final class VirtioFSSession {
           volume.endSession()
           ordinary.invalidate()
           hiprio.invalidate()
+          notificationQueue?.invalidate()
           throw Error.invalidDaxComposition
         }
         dax = window
@@ -104,6 +115,7 @@ public final class VirtioFSSession {
     volume.endSession()
     ordinary.invalidate()
     hiprio.invalidate()
+    notificationQueue?.invalidate()
   }
 
   /// End local state after the machine reset the device. Reset ends every
@@ -120,6 +132,7 @@ public final class VirtioFSSession {
     volume.endSessionAfterTransportLoss()
     ordinary.invalidate()
     hiprio.invalidate()
+    notificationQueue?.invalidate()
   }
 
   deinit {

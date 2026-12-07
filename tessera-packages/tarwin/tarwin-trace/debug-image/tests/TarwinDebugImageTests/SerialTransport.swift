@@ -311,6 +311,269 @@ private final class SerialTransportRig {
   #expect(rig.model.sent.isEmpty)
 }
 
+/// Heap owner of the noncopyable trap-test board and breakpoint table. The
+/// closures passed to transport composition capture this copyable owner, not
+/// the board itself, exactly as the kernel image's pinned-memory owner does.
+private struct SerialHardwareOperation: Equatable {
+  let insert: Bool
+  let type: DebugBreakpointType
+  let address: UInt64
+  let kind: UInt64
+}
+
+private final class SerialTrapMachine {
+  let boardRegion: UnsafeMutableRawPointer
+  let tableRegion: UnsafeMutableRawPointer
+  let board: DebugStopBoard
+  var table: DebugBreakpointTable
+
+  init() {
+    let registerBytes = UInt32(DebugTargetArchitecture.x64.registerBytes)
+    let boardBytes = DebugStopBoard.regionBytes(cpus: 1, registerBytes: registerBytes)!
+    boardRegion = .allocate(byteCount: Int(boardBytes), alignment: 8)
+    board = DebugStopBoard(
+      region: boardRegion, bytes: boardBytes, cpus: 1, registerBytes: registerBytes)!
+    let tableBytes = DebugBreakpointTable.regionBytes(breakpoints: 2)!
+    tableRegion = .allocate(byteCount: Int(tableBytes), alignment: 8)
+    table = DebugBreakpointTable(
+      region: tableRegion, bytes: tableBytes, breakpoints: 2, architecture: .x64)!
+  }
+
+  deinit {
+    boardRegion.deallocate()
+    tableRegion.deallocate()
+  }
+
+  func readRegister(cpu: UInt32, offset: UInt64) -> UInt8 {
+    guard cpu == 0, let narrow = UInt32(exactly: offset) else { return 0 }
+    return board.registerByte(cpu: 0, offset: narrow) ?? 0
+  }
+
+  func writeRegister(cpu: UInt32, offset: UInt64, byte: UInt8) -> Bool {
+    guard cpu == 0, let narrow = UInt32(exactly: offset) else { return false }
+    return board.setRegisterByte(cpu: 0, offset: narrow, byte)
+  }
+}
+
+@Test func serialMachineTrapPublishesThroughFixedOutputAndOverflowDisconnects() throws {
+  let architecture = DebugTargetArchitecture.x64
+  let machine = SerialTrapMachine()
+  var control = try #require(DebugMachineControl(architecture: .x64, cpus: 1, stopper: 0))
+
+  let model = SerialTransportLineModel()
+  let line = try #require(PolledSerial16550(registers: model, divisor: 1))
+  var transport = DebugTransport()
+  var output = DebugOutputBuffer()
+  var scratch = DebugPacketScratch()
+  var closeouts = 0
+  let closeout = { closeouts += 1 }
+  let readRegister = { (cpu: UInt32, offset: UInt64) -> UInt8 in
+    machine.readRegister(cpu: cpu, offset: offset)
+  }
+  let writeRegister = { (cpu: UInt32, offset: UInt64, byte: UInt8) -> Bool in
+    machine.writeRegister(cpu: cpu, offset: offset, byte: byte)
+  }
+
+  func pollOne() {
+    _ = pollDebugSerialTransport(
+      line: line, transport: &transport, output: &output, scratch: &scratch,
+      verifiedDebug: true, exclusiveTransport: true,
+      stopAll: {
+        control.stopForConnection(
+          board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+      },
+      resumeAll: closeout,
+      registerBytes: architecture.registerBytes,
+      getRegisterByte: { readRegister(0, $0) },
+      setRegisterByte: { writeRegister(0, $0, $1) },
+      readMemory: { _ in 0 }, writeMemory: { _, _ in true },
+      continueAll: {
+        control.continueMachine(board: machine.board, restoreOwn: { _, _ in }, wait: { true })
+      },
+      stepAll: { false },
+      targetArchitecture: architecture)
+  }
+  func feedSerial(_ bytes: [UInt8]) {
+    model.incoming.append(contentsOf: bytes)
+    for _ in bytes { pollOne() }
+  }
+
+  feedSerial(serialRSPPacket("c"))
+  #expect(transport.stop.running)
+  let firstStop = control.stopForConnection(
+    board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+  #expect(firstStop)
+
+  let trap = machineTrapDebugSerialTransport(
+    cpu: 0, programCounter: 0, singleStep: false,
+    trapRegisters: { _ in 0 },
+    line: line, transport: &transport, control: &control,
+    board: machine.board, breakpoints: &machine.table,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: { _, _ in true }, restoreOwn: { _, _ in },
+    resumeWait: { true }, closeout: closeout, output: &output)
+  #expect(trap == .reported)
+  #expect(model.sent.contains(36))
+  let connectedAfterTrap = transport.connected
+  #expect(connectedAfterTrap)
+
+  // Fill the fixed output before a second stop. The wrapper must erase the
+  // partial packet and close the session rather than emit a truncated frame.
+  feedSerial(serialRSPPacket("c"))
+  #expect(transport.stop.running)
+  while !output.overflowed, output.count < DebugOutputBuffer.capacity { output.write(120) }
+  let secondStop = control.stopForConnection(
+    board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+  #expect(secondStop)
+  let sentBefore = model.sent.count
+  let overflowed = machineTrapDebugSerialTransport(
+    cpu: 0, programCounter: 0, singleStep: false,
+    trapRegisters: { _ in 0 },
+    line: line, transport: &transport, control: &control,
+    board: machine.board, breakpoints: &machine.table,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: { _, _ in true }, restoreOwn: { _, _ in },
+    resumeWait: { true }, closeout: closeout, output: &output)
+  #expect(overflowed == .reported)
+  let connectedAfterOverflow = transport.connected
+  #expect(!connectedAfterOverflow)
+  #expect(output.count == 0)
+  #expect(model.sent.count == sentBefore)
+  #expect(closeouts != 0)
+}
+
+@Test func serialRemoteProtocolReachesHardwareBreakpointComposition() throws {
+  let architecture = DebugTargetArchitecture.x64
+  let machine = SerialTrapMachine()
+  var control = try #require(DebugMachineControl(architecture: .x64, cpus: 1, stopper: 0))
+  let model = SerialTransportLineModel()
+  let line = try #require(PolledSerial16550(registers: model, divisor: 1))
+  var transport = DebugTransport()
+  var output = DebugOutputBuffer()
+  var scratch = DebugPacketScratch()
+  var operations: [SerialHardwareOperation] = []
+  let readRegister = { (cpu: UInt32, offset: UInt64) -> UInt8 in
+    machine.readRegister(cpu: cpu, offset: offset)
+  }
+  let writeRegister = { (cpu: UInt32, offset: UInt64, byte: UInt8) -> Bool in
+    machine.writeRegister(cpu: cpu, offset: offset, byte: byte)
+  }
+  func pollOne() {
+    _ = pollDebugSerialTransport(
+      line: line, transport: &transport, output: &output, scratch: &scratch,
+      verifiedDebug: true, exclusiveTransport: true,
+      stopAll: {
+        control.stopForConnection(
+          board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+      },
+      resumeAll: {},
+      registerBytes: architecture.registerBytes,
+      getRegisterByte: { readRegister(0, $0) },
+      setRegisterByte: { writeRegister(0, $0, $1) },
+      readMemory: { _ in 0 }, writeMemory: { _, _ in true },
+      continueAll: { false },
+      stepAll: { false },
+      setBreakpoint: { type, address, kind in
+        control.setBreakpoint(
+          type, address: address, kind: kind,
+          board: machine.board, breakpoints: &machine.table,
+          readMemory: { _ in 0 }, writeMemory: { _, _ in true },
+          setHardware: { type, address, kind in
+            operations.append(SerialHardwareOperation(insert: true, type: type, address: address, kind: kind))
+            return true
+          })
+      },
+      clearBreakpoint: { type, address, kind in
+        control.clearBreakpoint(
+          type, address: address, kind: kind,
+          board: machine.board, breakpoints: &machine.table,
+          writeMemory: { _, _ in true },
+          clearHardware: { type, address, kind in
+            operations.append(SerialHardwareOperation(insert: false, type: type, address: address, kind: kind))
+            return true
+          })
+      },
+      targetArchitecture: architecture)
+  }
+  func feedSerial(_ bytes: [UInt8]) {
+    model.incoming.append(contentsOf: bytes)
+    for _ in bytes { pollOne() }
+  }
+
+  feedSerial(serialRSPPacket("g"))
+  let stoppedAfterConnect = machine.board.stopped
+  #expect(transport.connected && stoppedAfterConnect)
+  feedSerial(serialRSPPacket("Z1,ffff800000001000,4"))
+  feedSerial(serialRSPPacket("z2,ffff800000002000,8"))
+
+  #expect(
+    operations == [
+      SerialHardwareOperation(insert: true, type: .hardware, address: 0xffff_8000_0000_1000, kind: 4),
+      SerialHardwareOperation(insert: false, type: .writeWatchpoint, address: 0xffff_8000_0000_2000, kind: 8),
+    ])
+}
+
+@Test func serialMachineTrapForwardsExactHardwareWatchpointEvidence() throws {
+  let architecture = DebugTargetArchitecture.x64
+  let machine = SerialTrapMachine()
+  var control = try #require(DebugMachineControl(architecture: .x64, cpus: 1, stopper: 0))
+  let model = SerialTransportLineModel()
+  let line = try #require(PolledSerial16550(registers: model, divisor: 1))
+  var transport = DebugTransport()
+  var output = DebugOutputBuffer()
+  var scratch = DebugPacketScratch()
+  let readRegister = { (cpu: UInt32, offset: UInt64) -> UInt8 in
+    machine.readRegister(cpu: cpu, offset: offset)
+  }
+  let writeRegister = { (cpu: UInt32, offset: UInt64, byte: UInt8) -> Bool in
+    machine.writeRegister(cpu: cpu, offset: offset, byte: byte)
+  }
+  func pollOne() {
+    _ = pollDebugSerialTransport(
+      line: line, transport: &transport, output: &output, scratch: &scratch,
+      verifiedDebug: true, exclusiveTransport: true,
+      stopAll: {
+        control.stopForConnection(
+          board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+      },
+      resumeAll: {},
+      registerBytes: architecture.registerBytes,
+      getRegisterByte: { readRegister(0, $0) },
+      setRegisterByte: { writeRegister(0, $0, $1) },
+      readMemory: { _ in 0 }, writeMemory: { _, _ in true },
+      continueAll: {
+        control.continueMachine(board: machine.board, restoreOwn: { _, _ in }, wait: { true })
+      },
+      stepAll: { false },
+      targetArchitecture: architecture)
+  }
+
+  let continuePacket = serialRSPPacket("c")
+  model.incoming.append(contentsOf: continuePacket)
+  for _ in continuePacket { pollOne() }
+  #expect(transport.stop.running)
+  let stopped = control.stopForConnection(
+    board: machine.board, registers: { _ in 0 }, signal: { _ in }, wait: { true })
+  #expect(stopped)
+  model.sent.removeAll()
+  let watched = UInt64(0xffff_8000_0000_5000)
+
+  let trap = machineTrapDebugSerialTransport(
+    cpu: 0, programCounter: 0, singleStep: false,
+    trapRegisters: { _ in 0 },
+    line: line, transport: &transport, control: &control,
+    board: machine.board, breakpoints: &machine.table,
+    readRegister: readRegister, writeRegister: writeRegister,
+    writeMemory: { _, _ in true }, restoreOwn: { _, _ in },
+    resumeWait: { true }, closeout: {}, output: &output,
+    hardwareTrapCause: { _, _ in .writeWatchpoint(watched) })
+
+  #expect(trap == .reported)
+  #expect(
+    String(decoding: model.sent, as: UTF8.self).contains(
+      "watch:" + String(watched, radix: 16)))
+}
+
 private func serialBenchmarkNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_MONOTONIC, &time)

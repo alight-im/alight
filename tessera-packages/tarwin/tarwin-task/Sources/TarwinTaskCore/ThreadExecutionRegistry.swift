@@ -106,6 +106,19 @@ public enum ThreadRealtimeRevocationOutcome: Equatable, Sendable {
   case badState
 }
 
+/// Result of replacing the architectural thread pointer for one exact live
+/// generation. `unownedAddress` means the memory owner could not prove the
+/// replacement control-block extent valid user data; `invalidAddress` means
+/// the value is structurally impossible for this thread's geometry before
+/// memory ownership is even consulted.
+public enum ThreadPointerReplacementOutcome: Equatable, Sendable {
+  case replaced
+  case invalidToken
+  case badState
+  case invalidAddress
+  case unownedAddress
+}
+
 /// Observable state of one exact token. This is a snapshot for diagnostics
 /// and tests; the registry remains authoritative and the token plus generation
 /// must be validated again by every mutation.
@@ -191,6 +204,65 @@ public struct ThreadRetirementDrain: Equatable, Sendable {
   public init() {}
 }
 
+/// What the end cause permits the owner of the user stack and TLS mapping to
+/// do before the execution slot retires. Kernel stacks, user shadow stacks,
+/// machine contexts and scheduler registrations are always per-thread kernel
+/// execution resources and are released at thread end. The user address-space
+/// resources obey LibTessera's different rule: a voluntary exit can hand its
+/// stack and TLS back to the runtime, while a thread killed without unwinding
+/// leaves that memory in place until process teardown destroys the whole
+/// address space. Creation rollback is neither case because the thread never
+/// became user-visible.
+public enum ThreadUserResourceReclaimDisposition: Equatable, Sendable {
+  /// Cooperative thread death: runtime-owned stack/TLS teardown may commit
+  /// before the execution slot is retired.
+  case runtimeReclaimable
+  /// Creation rollback after the kernel made resources but before the thread
+  /// could be observed. Those resources may be reclaimed immediately because
+  /// no user thread ever owned them.
+  case creationRollbackReclaimable
+  /// Noncooperative death. Individual user-stack/TLS release is deliberately
+  /// not attempted; process address-space teardown is the only owner that may
+  /// destroy the mapping.
+  case retainedUntilProcessTeardown
+
+  public init(endCause: ThreadExecutionEndCause) {
+    switch endCause {
+    case .exited:
+      self = .runtimeReclaimable
+    case .discardedBeforeStart:
+      self = .creationRollbackReclaimable
+    case .killed, .killedBeforeStart, .exceptionTerminated, .processTerminationRequested:
+      self = .retainedUntilProcessTeardown
+    }
+  }
+
+  /// Whether per-thread user-address-space teardown is required before
+  /// retirement. Retained memory is not a leak in the kernel ledger: the
+  /// process memory-release edge destroys it with the rest of the address
+  /// space, exactly as LibTessera specifies for a killed thread.
+  public var requiresPerThreadUserRelease: Bool {
+    self != .retainedUntilProcessTeardown
+  }
+}
+
+/// Bounded exact-progress drain over ended threads with resource classes
+/// separated. The counts are observable evidence for tests and workers; they
+/// are not inputs to the state machine. `retainedUserResources` counts
+/// generations whose noncooperative death deliberately skipped per-thread
+/// user-memory release before retirement.
+public struct ThreadResourceTeardownDrain: Equatable, Sendable {
+  public var attempted = 0
+  public var retired = 0
+  public var refusals = 0
+  public var kernelResourceCommits = 0
+  public var userResourceCommits = 0
+  public var retainedUserResources = 0
+  public var remaining = false
+
+  public init() {}
+}
+
 public struct ThreadExecutionSlot {
   fileprivate var id: UInt64 = 0
   fileprivate var generation: UInt32 = 1
@@ -214,6 +286,12 @@ public struct ThreadExecutionSlot {
   /// the same edge that ends the thread so a later route can never treat an
   /// ended generation as its fault-handling identity.
   fileprivate var exceptionChannel: UInt64 = 0
+  /// Exact resource-teardown progress for this generation. These bits are
+  /// meaningful only in the ended state and are reset at admission. They let
+  /// a bounded retry skip a class that already committed instead of either
+  /// repeating it or hiding a partial teardown by retiring early.
+  fileprivate var kernelResourcesReleased = false
+  fileprivate var userResourcesReleased = false
   fileprivate var activePrevious = -1
   fileprivate var activeNext = -1
   fileprivate var endedPrevious = -1
@@ -485,6 +563,8 @@ public struct ProcessThreadRegistry: ~Copyable {
     // normal retirement zeroes the slot, lane identity must be initialized
     // here rather than inherited as an accidental consequence of teardown.
     slots[slot].exceptionChannel = 0
+    slots[slot].kernelResourcesReleased = false
+    slots[slot].userResourcesReleased = false
     slots[slot].contract = contract
     slots[slot].runtime = runtime
     insertIndex(slot, id: id)
@@ -506,14 +586,16 @@ public struct ProcessThreadRegistry: ~Copyable {
   /// therefore leaves the thread suspended instead of becoming an execution
   /// problem discovered after dispatch.
   public mutating func start(
-    _ token: ThreadExecutionToken, process: ProcessLaunchContract
+    _ token: ThreadExecutionToken, process: ProcessLaunchContract,
+    cpuIsaFeatures: UInt64 = 0
   ) -> ThreadStartOutcome {
     guard let slot = exactIndex(of: token) else { return .invalidToken }
     guard slots[slot].phase == .suspended,
       var contract = slots[slot].contract,
       let runtime = slots[slot].runtime,
       let restore = MachineContextRestoreContract(
-        process: process, thread: contract, runtime: runtime),
+        process: process, thread: contract, runtime: runtime,
+        cpuIsaFeatures: cpuIsaFeatures),
       contract.start()
     else { return .badState }
     slots[slot].contract = contract
@@ -534,9 +616,22 @@ public struct ProcessThreadRegistry: ~Copyable {
     }
     return ThreadExecutionSnapshot(
       token: token, phase: slots[slot].phase, endCause: slots[slot].endCause,
-      isa: contract.isa, threadPointer: contract.tcb, exitCode: slots[slot].exitCode,
+      isa: contract.isa,
+      threadPointer: slots[slot].runtime?.threadPointerValue() ?? contract.tcb,
+      exitCode: slots[slot].exitCode,
       visibleState: visibleState, requestedQoS: slots[slot].requestedQoS,
       cpuTime: slots[slot].cpuTime, realtime: slots[slot].realtime)
+  }
+
+  /// Whether `mappingBase` is the base of this exact generation's immutable
+  /// user-stack mapping. The memory owner reports only the guarded mapping's
+  /// base for a guard fault; comparing it here, rather than inferring stack
+  /// overflow from any nearby guard page, is what distinguishes §11.4 stack
+  /// overflow from an ordinary unmapped access in another object's guard.
+  /// Nil means the token does not name this exact resident generation.
+  public func isUserStackMappingBase(of token: ThreadExecutionToken, mappingBase: UInt64) -> Bool? {
+    guard let slot = exactIndex(of: token), let contract = slots[slot].contract else { return nil }
+    return contract.userStackBase == mappingBase
   }
 
   /// Mark the exact generation blocked or runnable at a scheduler wait/wake
@@ -642,6 +737,18 @@ public struct ProcessThreadRegistry: ~Copyable {
     return amount
   }
 
+  /// Whether one exact generation can accept a scheduler CPU accounting edge
+  /// without changing its counter. Compositions use this as the first half of
+  /// a wider all-or-nothing admission: job, process and thread overflow and
+  /// state validation all complete before any one of the three is mutated.
+  public func canChargeCPU(_ nanoseconds: UInt64, to token: ThreadExecutionToken) -> Bool {
+    guard nanoseconds != 0, let slot = exactIndex(of: token),
+      slots[slot].phase == .running || slots[slot].phase == .stopping,
+      !slots[slot].blocked
+    else { return false }
+    return nanoseconds <= UInt64.max - slots[slot].cpuTime
+  }
+
   /// Charge CPU nanoseconds to this exact execution generation. Charging is
   /// atomic and monotonic: zero is not an execution boundary, overflow refuses
   /// the whole charge, and ended generations cannot accrue new time. Running
@@ -690,7 +797,8 @@ public struct ProcessThreadRegistry: ~Copyable {
   /// wake evidence clears that state, and an ended thread must never be
   /// restored again.
   public func restoreContract(
-    for token: ThreadExecutionToken, process: ProcessLaunchContract
+    for token: ThreadExecutionToken, process: ProcessLaunchContract,
+    cpuIsaFeatures: UInt64 = 0
   ) -> MachineContextRestoreContract? {
     guard let slot = exactIndex(of: token),
       slots[slot].phase == .running || slots[slot].phase == .stopping,
@@ -698,7 +806,36 @@ public struct ProcessThreadRegistry: ~Copyable {
       let contract = slots[slot].contract,
       let runtime = slots[slot].runtime
     else { return nil }
-    return MachineContextRestoreContract(process: process, thread: contract, runtime: runtime)
+    return MachineContextRestoreContract(
+      process: process, thread: contract, runtime: runtime,
+      cpuIsaFeatures: cpuIsaFeatures)
+  }
+
+  /// Replace the current architectural thread pointer of one exact running
+  /// generation, implementing the execution half of LibTessera
+  /// `Thread.setTlsBase`. The caller supplies the memory-owner proof for the
+  /// whole replacement control-block extent because this registry owns
+  /// geometry and execution lifetime, not mappings. Mutation is atomic:
+  /// malformed geometry, missing ownership evidence, blocking, stopping,
+  /// suspension, death or a stale token leaves the prior pointer intact.
+  /// Replacing with the current pointer is exact success but not a new edge.
+  @discardableResult
+  public mutating func replaceThreadPointer(
+    of token: ThreadExecutionToken, to newValue: UInt64,
+    memoryOwnsWritableControlBlock: (UInt64) -> Bool
+  ) -> ThreadPointerReplacementOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    guard slots[slot].phase == .running, !slots[slot].blocked,
+      let contract = slots[slot].contract
+    else { return .badState }
+    guard contract.validReplacementThreadControlBlock(newValue) else {
+      return .invalidAddress
+    }
+    guard memoryOwnsWritableControlBlock(newValue) else { return .unownedAddress }
+    guard var runtime = slots[slot].runtime else { return .badState }
+    runtime.installReplacedThreadPointer(newValue)
+    slots[slot].runtime = runtime
+    return .replaced
   }
 
   /// Record lazy extended-unit first use only while the thread remains
@@ -928,6 +1065,86 @@ public struct ProcessThreadRegistry: ~Copyable {
       freeHead = slot
     }
     return true
+  }
+
+  /// Drain ended generations with per-resource-class exact progress.
+  /// `releaseKernelResources` commits the kernel stack, user shadow stack,
+  /// machine context and scheduler registration owned by this generation.
+  /// `releaseUserResources` commits only the user stack/TLS resources whose
+  /// owner participates in per-thread reclamation. Both closures are atomic
+  /// commit edges: false means nothing committed and the operation may be
+  /// retried; true means the whole class committed. The registry records each
+  /// successful class before moving to the next, so a later refusal never
+  /// repeats an already committed release.
+  ///
+  /// Voluntary exit and never-published creation rollback require the user
+  /// resource edge before retirement. Every noncooperative end — kill,
+  /// kill-before-start, exception-directed termination and process
+  /// termination — deliberately skips that edge. This implements LibTessera's
+  /// rule that a killed thread's stack remains until process exit rather than
+  /// being reclaimed under a runtime that never unwound it. Process memory
+  /// teardown remains the wholesale owner of that retained memory.
+  ///
+  /// As in `drainEnded`, a slot that cannot complete is rotated behind the
+  /// FIFO, at most one attempt is made per resident slot in one serialized
+  /// pass, and the closures must not mutate this registry.
+  @discardableResult
+  public mutating func drainEndedResources(
+    maximum: Int,
+    releaseKernelResources: (ThreadExecutionToken) -> Bool,
+    releaseUserResources: (ThreadExecutionToken) -> Bool
+  ) -> ThreadResourceTeardownDrain {
+    var result = ThreadResourceTeardownDrain()
+    let bound = min(maximum, endedCount)
+    while result.attempted < bound, let token = nextEndedForTeardown() {
+      result.attempted += 1
+      guard let slot = exactIndex(of: token), slots[slot].phase == .ended,
+        let endCause = slots[slot].endCause
+      else {
+        result.refusals += 1
+        rotateEndedHead()
+        continue
+      }
+
+      if !slots[slot].kernelResourcesReleased {
+        if releaseKernelResources(token) {
+          slots[slot].kernelResourcesReleased = true
+          result.kernelResourceCommits += 1
+        }
+      }
+
+      let disposition = ThreadUserResourceReclaimDisposition(endCause: endCause)
+      if slots[slot].kernelResourcesReleased,
+        disposition.requiresPerThreadUserRelease,
+        !slots[slot].userResourcesReleased
+      {
+        if releaseUserResources(token) {
+          slots[slot].userResourcesReleased = true
+          result.userResourceCommits += 1
+        }
+      }
+
+      let userComplete = !disposition.requiresPerThreadUserRelease || slots[slot].userResourcesReleased
+      if slots[slot].kernelResourcesReleased, userComplete {
+        if !disposition.requiresPerThreadUserRelease {
+          result.retainedUserResources += 1
+        }
+        if retire(token) {
+          result.retired += 1
+        } else {
+          // Retirement of an exact ended token is normally infallible. Treat
+          // divergence as retryable corruption evidence rather than erasing
+          // the already exact resource-progress bits.
+          result.refusals += 1
+          rotateEndedHead()
+        }
+      } else {
+        result.refusals += 1
+        rotateEndedHead()
+      }
+    }
+    result.remaining = endedHead != -1
+    return result
   }
 
   /// Drain at most `maximum` distinct ended slots. The closure performs the

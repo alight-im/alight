@@ -9,7 +9,8 @@
  * disabled, a0 = hart identifier, a1 = physical address of the boot
  * information block.  Trap-vector, interrupt-enable, control-flow,
  * hypervisor and supervisor-access control of the kernel being replaced is
- * neutralized before the branch, and the branch history and return-stack
+ * neutralized before the branch, the FS/VS fields are restored to tarboot's
+ * exact eager Dirty handoff, and the branch history and return-stack
  * predictions trained before the jump are overwritten by the trampoline's
  * own bounded instruction sequence.  The jump is made through t2, the software-guarded
  * register, so it needs no landing pad at the new kernel's entry.
@@ -57,6 +58,17 @@ tarwin_soft_reboot_trampoline:
     csrc senvcfg, t3
     li t3, 0x40000
     csrc sstatus, t3
+    /* sstatus.FS and VS are exact boot state rather than residue to erase:
+     * tarboot hands a kernel to its entry with both fields Dirty, making
+     * ordinary floating-point and vector state eager rather than inheriting
+     * a lazy-availability policy or unknown initial machine state.  The
+     * entered kernel's architecture entry can set the same fields again, but
+     * that is too late to make the handoff equivalent: its first instruction
+     * must already observe the boot contract.  Set both fields before the
+     * branch; the vector registers themselves are per-thread state, while
+     * kernel control and enablement are what cross this boundary. */
+    li t3, 0x6600
+    csrs sstatus, t3
     /* Tarwin's rv64 profile requires the H extension and runs in HS-mode, so
      * there is no VMXON-like enable to remove.  The residue is instead the
      * replaced kernel's hypervisor control state.  Write hstatus exactly as

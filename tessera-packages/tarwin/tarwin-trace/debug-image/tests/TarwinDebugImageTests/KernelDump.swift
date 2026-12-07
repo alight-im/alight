@@ -206,13 +206,13 @@ struct StoredDump {
   }
 }
 
-private let partition = DumpPartition(firstBlock: 24, blockCount: 400)
-private let someExtents = [
+let partition = DumpPartition(firstBlock: 24, blockCount: 400)
+let someExtents = [
   DumpExtent(base: 0, bytes: 4096), DumpExtent(base: 8192, bytes: 12_345),
   DumpExtent(base: 40_000, bytes: 1), DumpExtent(base: 65_536, bytes: 90_000),
 ]
 
-private func rig() -> DumpRig { DumpRig(workPages: 13, memoryBytes: 1 << 18, diskBytes: 1 << 21) }
+func rig() -> DumpRig { DumpRig(workPages: 13, memoryBytes: 1 << 18, diskBytes: 1 << 21) }
 
 @Test(arguments: BootDevice.allCases)
 func dumpOfKernelMemoryIsReadBackWholeFromTheDumpPartition(device: BootDevice) {

@@ -128,6 +128,7 @@ private final class TraceEvidenceBox {
 
   func step(sink: ([UInt8]) -> Bool) -> DrainResult { evidence.step(sink: sink) }
   func drainOne() -> DrainResult { evidence.step { _ in true } }
+  func announceWaiting() { evidence.announceWaiting() }
   func attachUserTrace(
     mapping: UnsafeMutableRawBufferPointer, label: String
   ) -> PerfettoTraceEvidenceUserToken? {
@@ -135,6 +136,14 @@ private final class TraceEvidenceBox {
   }
   func detachUserTrace(_ token: PerfettoTraceEvidenceUserToken) -> Bool {
     evidence.detachUserTrace(token)
+  }
+  func attachUserTraceThread(
+    mapping: UnsafeMutableRawBufferPointer, thread: UInt64
+  ) -> PerfettoTraceEvidenceUserToken? {
+    evidence.attachUserTraceThread(mapping: mapping, thread: thread)
+  }
+  func userToken(thread: UInt64) -> PerfettoTraceEvidenceUserToken? {
+    evidence.userToken(thread: thread)
   }
   func attachPerformanceSample(
     mapping: UnsafeMutableRawBufferPointer, label: String
@@ -207,6 +216,49 @@ private final class TraceEvidenceBox {
   #expect(box.logConsumed == 1 && box.kernelTraceConsumed == 1)
   #expect(box.userConsumed(box.userToken) == 1)
   #expect(box.drainOne() == .empty)
+}
+
+@Test func traceEvidenceCanonicalThreadAssociationIsUniqueIndexedAndReusableAfterDetach() throws {
+  let box = try #require(TraceEvidenceBox())
+  let ring = try #require(TraceEvidenceUserRing(thread: 45))
+  let duplicateRing = try #require(TraceEvidenceUserRing(thread: 45))
+
+  #expect(box.attachUserTraceThread(mapping: ring.storage, thread: 0) == nil)
+  let token = try #require(box.attachUserTraceThread(mapping: ring.storage, thread: 45))
+  #expect(token.thread == 45)
+  #expect(box.userToken(thread: 45) == token)
+  // Neither another copy of the same ring nor a distinct mapping may split one
+  // thread's execution evidence across two active export tracks.
+  #expect(box.attachUserTraceThread(mapping: ring.storage, thread: 45) == nil)
+  #expect(box.attachUserTraceThread(mapping: duplicateRing.storage, thread: 45) == nil)
+  #expect(box.activeUserCount == 2)
+
+  #expect(box.detachUserTrace(token))
+  #expect(box.userToken(thread: 45) == nil)
+  let reattached = try #require(box.attachUserTraceThread(mapping: ring.storage, thread: 45))
+  #expect(reattached.thread == 45)
+  #expect(reattached != token)
+  #expect(box.userToken(thread: 45) == reattached)
+}
+
+@Test func canonicalUserThreadAssociationAnnotatesEveryExportedEvent() throws {
+  let box = try #require(TraceEvidenceBox())
+  let ring = try #require(TraceEvidenceUserRing(thread: 45))
+  let token = try #require(box.attachUserTraceThread(mapping: ring.storage, thread: 45))
+  #expect(ring.produce(monotonic: 77) == .stored)
+
+  var packets: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      packets.append(packet)
+      return true
+    } == .progress)
+  let track = try #require(box.userTrack(token))
+  #expect(packets.count == 2)
+  #expect(packets[0] == perfettoTrack(track, "thread 45", false))
+  #expect(
+    packets[1] == perfettoEvent(
+      track, 77, .instant, "abc", "nopq", 0, annotations: [("thread", 45)]))
 }
 
 @Test func traceEvidenceDetachmentRevokesTokensAndReattachmentResumesAtTheTail() throws {
@@ -507,6 +559,56 @@ private final class TraceEvidenceSampleRing {
   #expect(box.drainOne() == .empty)
 }
 
+@Test func traceEvidenceAnnounceWaitingCoversEveryKernelBackedSource() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 2, capacity: 64, sampleCapacity: 1))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  _ = try #require(box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+
+  box.announceWaiting()
+  let logView = try #require(KernelLogRingView(mapping: box.log.ringRegion))
+  #expect(logView.waiting)
+  for region in box.traceRegions {
+    let view = try #require(KernelTraceRingView(mapping: region))
+    #expect(view.waiting)
+  }
+  let sampleView = try #require(PerformanceSampleRingView(mapping: sampleRing.storage))
+  #expect(sampleView.waiting)
+
+  // Writable per-thread rings cannot participate: their producers never enter
+  // the kernel and therefore cannot consume or wake through a kernel-backed word.
+  #expect(box.user.produce() == .stored)
+  #expect(logView.waiting && sampleView.waiting)
+}
+
+/// Coordinated sleep preparation must cost with the number of active
+/// kernel-backed sources, never with empty fixed attachment capacity.
+@Test func traceEvidenceAnnounceWaitingCostDoesNotScanReservedSlots() throws {
+  func cost(userSlots: Int, sampleSlots: Int) throws -> Double {
+    let box = try #require(
+      TraceEvidenceBox(
+        cpus: 1, capacity: 64, userCapacity: userSlots, sampleCapacity: sampleSlots))
+    let sampleRing = try #require(TraceEvidenceSampleRing())
+    _ = try #require(
+      box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+    box.announceWaiting()
+
+    let batch = 128
+    var best = UInt64.max
+    for _ in 0..<4 {
+      let start = traceEvidenceNanoseconds()
+      for _ in 0..<batch { box.announceWaiting() }
+      best = min(best, traceEvidenceNanoseconds() - start)
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let fewReserved = try cost(userSlots: 2, sampleSlots: 1)
+  let manyReserved = try cost(userSlots: 128, sampleSlots: 128)
+  print(
+    "trace evidence announce waiting: few reserved \(fewReserved) ns; many reserved \(manyReserved) ns")
+  #expect(manyReserved <= fewReserved * 8 + 20_000)
+}
+
 @Test func traceEvidenceSampleDetachmentRevokesTokensAndReattachmentResumesAtByteTail() throws {
   let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 1))
   let sampleRing = try #require(TraceEvidenceSampleRing())
@@ -705,6 +807,42 @@ private final class TraceEvidenceSampleRing {
   // absolute noise allowance is generous; scanning empty slots or exported
   // history would diverge by orders of magnitude at these dimensions.
   #expect(large <= small * 8 + 4_000)
+}
+
+/// Scale benchmark for canonical thread associations. Association lookup,
+/// duplicate refusal and replacement must use indexed state: neither the
+/// service's reserved user-slot capacity nor a long detach/replacement
+/// history may make the operation scan slots.
+@Test func userThreadAssociationCostDoesNotGrowWithCapacityOrReplacementHistory() throws {
+  func cost(userCapacity: Int, history: Int) throws -> Double {
+    let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, userCapacity: userCapacity))
+    let ring = try #require(TraceEvidenceUserRing(thread: 45))
+    for _ in 0..<history {
+      let token = box.attachUserTraceThread(mapping: ring.storage, thread: 45)!
+      #expect(box.detachUserTrace(token))
+    }
+
+    let batch = 256
+    var best = UInt64.max
+    for _ in 0..<5 {
+      let start = traceEvidenceNanoseconds()
+      for _ in 0..<batch {
+        let token = box.attachUserTraceThread(mapping: ring.storage, thread: 45)!
+        if box.userToken(thread: 45) != token { Issue.record("association lookup missed") }
+        if !box.detachUserTrace(token) { Issue.record("association detach refused") }
+      }
+      best = min(best, traceEvidenceNanoseconds() - start)
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let small = try cost(userCapacity: 4, history: 0)
+  let large = try cost(userCapacity: 4096, history: 5_000)
+  print(
+    "user thread association: 4 slots \(small) ns; 4096 slots after 5,000 replacements \(large) ns")
+  // Hash-table and token bookkeeping dominate this host measurement. The
+  // allowance still rejects a scan of empty slots or replacement generations.
+  #expect(large <= small * 8 + 2_000)
 }
 
 /// Scale benchmark for the unified fan-in. Empty fixed slots must cost nothing:

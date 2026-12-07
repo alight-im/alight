@@ -9,28 +9,88 @@ public enum TaskISA: UInt8, Sendable {
   }
 }
 
+/// Immutable evidence of the trust-store lane that signed the process image.
+/// The case names match section 25.3's signer classes and the loader's
+/// independent authentication evidence. A developer-certificate image is a
+/// development build accepted only in developer mode; the launch contract
+/// preserves that relationship so later memory-tagging and restore policy
+/// cannot be paired with a contradictory identity. The short aliases keep
+/// source compatibility with the task package's first local names, but new
+/// composition should use the exact signer-class cases.
 public enum CodeSigningSource: UInt8, Sendable {
-  case tessera, user, debug
+  case tesseraRelease = 0
+  case userPlatform = 1
+  case developer = 2
+  case device = 3
+
+  public static let tessera = Self.tesseraRelease
+  public static let user = Self.userPlatform
+  public static let debug = Self.developer
 }
 
 public enum MemoryTaggingMode: UInt8, Sendable {
   case disabled, synchronous, asymmetric
 }
 
+/// The launch-time subject whose heap memory-tag checking section 13.11
+/// selects. This is Launcher/kernel classification evidence, not a process
+/// preference: system processes, drivers and development builds require
+/// synchronous checking on an MTE machine, while applications use asymmetric
+/// checking. A development build is a developer-certificate signed image,
+/// represented here by debug signing evidence and valid only in developer
+/// mode; developer mode itself does not reclassify every release or system
+/// process running on the machine. The mode it proves is the process-owned
+/// state carried by later machine restores; the subject itself remains
+/// immutable launch evidence because absence of a Startup message is defined
+/// as early-system-process authority.
+public enum ProcessMemoryTaggingSubject: UInt8, Sendable {
+  case application
+  case system
+  case driver
+  case development
+}
+
+extension MemoryTaggingMode {
+  /// Exact mode required by the machine and launch subject. Memory tagging
+  /// exists only when aarch64 machine evidence proves MTE on every processor;
+  /// without that evidence every subject runs untagged rather than receiving
+  /// a nominal mode the machine cannot enforce. A mismatch between this
+  /// required mode and the mode supplied to process construction is malformed
+  /// launch evidence and fails closed.
+  public static func required(
+    isa: TaskISA,
+    machineMemoryTaggingPresent: Bool,
+    subject: ProcessMemoryTaggingSubject
+  ) -> Self {
+    guard isa == .aarch64, machineMemoryTaggingPresent else { return .disabled }
+    switch subject {
+    case .application:
+      return .asymmetric
+    case .system, .driver, .development:
+      return .synchronous
+    }
+  }
+}
+
 public struct ProcessIdentity: Equatable, Sendable {
   public let application, process, team: UInt64
   public let signingSource: CodeSigningSource
   public let developerMode: Bool
+  /// Whether the Launcher designated this process as the application's main
+  /// process. This is immutable identity, not launch-time object information
+  /// that could be paired inconsistently with the rest of the contract.
+  public let isMain: Bool
 
   public init(
     application: UInt64, process: UInt64, team: UInt64,
-    signingSource: CodeSigningSource, developerMode: Bool
+    signingSource: CodeSigningSource, developerMode: Bool, isMain: Bool
   ) {
     self.application = application
     self.process = process
     self.team = team
     self.signingSource = signingSource
     self.developerMode = developerMode
+    self.isMain = isMain
   }
 }
 
@@ -144,6 +204,11 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   public let entitlements: UInt64
   public let keys: ProcessKeySet
   public let memoryTagging: MemoryTaggingMode
+  /// Immutable section 13.11 role evidence from which `memoryTagging` was
+  /// derived. The machine restore installs only the mode, but startup
+  /// authority still needs the subject because a process with no Startup
+  /// message is definitionally a system process.
+  public let memoryTaggingSubject: ProcessMemoryTaggingSubject
   public let vscale: UInt16
   public let shadowStackConfiguration: ProcessShadowStackConfiguration
   public let syscallRange: SyscallRange
@@ -158,7 +223,35 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   /// process only on CPUs satisfying every bit; unlike optional feature use,
   /// these bits are part of launch admission and immutable process state.
   public let requiredIsaFeatures: UInt64
+  /// Exact QoS class selected for the main thread by launch admission. When
+  /// LibTessera INHERIT_QOS is clear this is the platform default class; when
+  /// it is set this is the launching thread's already proven class. Recording
+  /// the result here prevents a separate lifecycle input from diverging from
+  /// the launch decision.
+  public let initialMainThreadQoS: UInt8
+  /// Immutable launch confinement classification selected from the validated
+  /// LaunchOptions flags. Namespace and sandbox owners consume this bit when
+  /// deciding which platform-runtime, bundle and container authority the
+  /// child may observe; it is recorded here because those owners must agree
+  /// about one launch decision rather than carrying independent copies that
+  /// can diverge during process construction.
+  public let confined: Bool
+  /// Immutable SUSPENDED launch decision. When true, creation produces a
+  /// process-wide user-dispatch veto that remains after the Launcher finishes
+  /// bootstrap construction and starts the main thread; only a later
+  /// Manage-authorized resume clears it. Recording the bit here prevents the
+  /// execution owner from being paired with a second initial-suspension input.
+  public let startSuspended: Bool
 
+  /// Validate immutable process admission before any object or execution state
+  /// is published. `machineMemoryTaggingPresent` is architecture-owner proof
+  /// that every processor provides MTE, not a per-CPU observation; asymmetric
+  /// and synchronous modes would otherwise be unenforceable on part of the
+  /// placement set. `memoryTaggingSubject` is the Launcher/kernel's exact
+  /// section 13.11 role classification. Construction accepts only the mode
+  /// those two pieces of evidence require, so the retained `memoryTagging`
+  /// field is authoritative immutable process access-control state rather
+  /// than a mode requested by userspace.
   public init?(
     isa: TaskISA,
     identity: ProcessIdentity,
@@ -166,6 +259,8 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     entitlementCeiling: UInt64,
     keys: ProcessKeySet,
     memoryTagging: MemoryTaggingMode,
+    machineMemoryTaggingPresent: Bool,
+    memoryTaggingSubject: ProcessMemoryTaggingSubject,
     vscale: UInt16,
     shadowStackConfiguration: ProcessShadowStackConfiguration,
     syscallRange: SyscallRange,
@@ -176,20 +271,27 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     handleTable: UInt64,
     processHandle: UInt64,
     launcherChannel: UInt64,
-    requiredIsaFeatures: UInt64 = 0
+    requiredIsaFeatures: UInt64 = 0,
+    initialMainThreadQoS: UInt8 = 2,
+    confined: Bool = false,
+    startSuspended: Bool = false
   ) {
     guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
       keys.independent, entitlements & ~entitlementCeiling == 0,
-      shadowStackConfiguration.isa == isa
+      memoryTagging == MemoryTaggingMode.required(
+        isa: isa,
+        machineMemoryTaggingPresent: machineMemoryTaggingPresent,
+        subject: memoryTaggingSubject),
+      (identity.signingSource == .developer) == (memoryTaggingSubject == .development),
+      identity.signingSource != .developer || identity.developerMode,
+      shadowStackConfiguration.isa == isa, initialMainThreadQoS <= 5
     else { return nil }
-    if memoryTagging != .disabled {
-      guard isa == .aarch64 else { return nil }
-    }
     self.isa = isa
     self.identity = identity
     self.entitlements = entitlements
     self.keys = keys
     self.memoryTagging = memoryTagging
+    self.memoryTaggingSubject = memoryTaggingSubject
     self.vscale = vscale
     self.shadowStackConfiguration = shadowStackConfiguration
     self.syscallRange = syscallRange
@@ -201,5 +303,8 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     self.processHandle = processHandle
     self.launcherChannel = launcherChannel
     self.requiredIsaFeatures = requiredIsaFeatures
+    self.initialMainThreadQoS = initialMainThreadQoS
+    self.confined = confined
+    self.startSuspended = startSuspended
   }
 }

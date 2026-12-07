@@ -170,6 +170,74 @@ extension ServerVolume {
     }
   }
 
+  /// Create one relative symbolic link (`TrfsNamespace.createSymlink`). The
+  /// target is validated but never resolved: it receives no authority from
+  /// creation. The server's atomic create-or-refuse answer is the truth of
+  /// the namespace change after this capability check has authorized it.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func createSymlink(
+    directory: TrfsNodeCapability, name: UnsafeRawBufferPointer,
+    target: UnsafeRawBufferPointer, rights requested: UInt64
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    if let error = rules.valid(node: directory) { return .failure(error) }
+    guard unsafe rules.componentBytes(name), unsafe trfsValidLinkTargetBytes(target),
+      let rights = rules.effectiveRights(requested, base: directory.rights)
+    else { return .failure(.invalidArgument) }
+    guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
+    switch unsafe child(directory.object, name) {
+    case .failure(let error): return .failure(error)
+    case .success(.some): return .failure(.alreadyExists)
+    case .success(nil): break
+    }
+    switch unsafe createSymlink(in: directory.object, name: name, target: target) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let made):
+      return .success(TrfsNodeCapability(volume: volume, mount: epoch, object: made, rights: rights))
+    }
+  }
+
+  /// Read a symlink's own target, never the object it names. This is the
+  /// server-volume spelling of `TrfsNamespace.readLinkBytes`: Read is the
+  /// required right because the bytes are the link's contents; resolution
+  /// authority is irrelevant because nothing is resolved. A short output is
+  /// the server's no-space answer, never a successful prefix.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func readLinkBytes(
+    node: TrfsNodeCapability, into outputBytes: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = rules.valid(node: node) { return .failure(error) }
+    guard node.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
+    switch attributes(of: node.object) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let found):
+      guard found.type == .symlink else { return .failure(.invalidArgument) }
+    }
+    switch readLink(node.object, into: outputBytes) {
+    case .failure(let failure): return .failure(error(failure))
+    case .success(let count): return .success(count)
+    }
+  }
+
+#if !hasFeature(Embedded)
+  /// Read a symlink target into a new byte array. Kernel composition uses
+  /// `readLinkBytes` so no heap byte string is constructed there.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public mutating func readLink(
+    node: TrfsNodeCapability
+  ) -> Result<[UInt8], TrfsNamespaceError> {
+    var output = [UInt8](repeating: 0, count: 4096)
+    let result = output.withUnsafeMutableBytes { buffer in
+      unsafe readLinkBytes(node: node, into: buffer)
+    }
+    switch result {
+    case .success(let count):
+      output.removeSubrange(count..<output.count)
+      return .success(output)
+    case .failure(let failure): return .failure(failure)
+    }
+  }
+#endif
+
   /// Remove every entry of one directory, bottom up. The wire removes one
   /// name at a time and names no stable directory snapshot, so the position
   /// is not advanced after a successful removal: the next entry takes the

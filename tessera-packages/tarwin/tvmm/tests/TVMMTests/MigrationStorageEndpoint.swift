@@ -111,17 +111,18 @@ private func feedStorageDestination(
   let storagePosition = MigrationStoragePosition(
     sequence: 19, objectOrdinal: 1, objectOffset: 4096, streamFinished: false)
   var control = MigrationDestinationControl(epoch: 9)
-  let extended = try #require(
-    control.makePositions(
-      memoryNextSequence: 8, stateNextSequence: 4, stateObjectCount: 3,
-      storagePosition: storagePosition))
+  let extendedPositions = control.makePositions(
+    memoryNextSequence: 8, stateNextSequence: 4, stateObjectCount: 3,
+    storagePosition: storagePosition)
+  let extended = try #require(extendedPositions)
   let extendedWire = try #require(encodeMigrationControlRecord(extended))
   #expect(extendedWire.count == MigrationControlLimit.headerBytes + 64)
   #expect(try decodeMigrationControlRecord(extendedWire).get().record == extended)
   #expect(extended.storagePosition == storagePosition)
 
-  let original = try #require(
-    control.makePositions(memoryNextSequence: 8, stateNextSequence: 4, stateObjectCount: 3))
+  let originalPositions = control.makePositions(
+    memoryNextSequence: 8, stateNextSequence: 4, stateObjectCount: 3)
+  let original = try #require(originalPositions)
   let originalWire = try #require(encodeMigrationControlRecord(original))
   #expect(originalWire.count == MigrationControlLimit.headerBytes + 32)
   #expect(try decodeMigrationControlRecord(originalWire).get().record == original)
@@ -163,7 +164,8 @@ private func feedStorageDestination(
   #expect(backing.destination == backing.source)
   #expect(destination.endpoint.session.transfer.phase == .prepared)
 
-  let positions = try #require(destination.makePositions())
+  let madePositions = destination.makePositions()
+  let positions = try #require(madePositions)
   #expect(positions.record.storagePosition?.streamFinished == true)
   #expect(positions.record.storageFlags == 3)
   #expect(confidentialSuccess(feedConfidentialSource(
@@ -193,7 +195,8 @@ private func feedStorageDestination(
 
   #expect(feedStorageDestination(
     frames[0], chunk: 11, destination: &destination, rig: rig, backing: backing))
-  let positions = try #require(destination.makePositions())
+  let madePositions = destination.makePositions()
+  let positions = try #require(madePositions)
   #expect(positions.record.storageNextSequence == 1)
   #expect(positions.record.storageObjectOffset == object.byteCount)
   #expect(confidentialSuccess(feedConfidentialSource(

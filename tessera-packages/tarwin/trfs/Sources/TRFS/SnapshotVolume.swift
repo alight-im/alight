@@ -212,6 +212,27 @@ public struct TrfsDirectoryEntry: Equatable {
   }
 }
 
+/// The shared format-level validity rule for one relative symbolic-link
+/// target. TRFS publication and server-volume namespace admission use the
+/// same rule, so a link that cannot later be confined by the section 20.4
+/// resolver is never created through either surface.
+// Invariant: the target bytes are borrowed only for this validation.
+func trfsValidLinkTargetBytes(_ target: UnsafeRawBufferPointer) -> Bool {
+  guard unsafe !target.isEmpty, target.count <= 4096 else { return false }
+  var component = 0
+  var iterator = unsafe target.makeIterator()
+  while let byte = unsafe iterator.next() {
+    if byte == 47 {
+      guard component > 0 else { return false }
+      component = 0
+    } else {
+      guard byte >= 32, component < 255 else { return false }
+      component += 1
+    }
+  }
+  return component > 0
+}
+
 /// Serialized owner of one mounted or formatable TRFS v1 volume.
 ///
 /// The value owns the media implementation and one private 4 KiB scratch page.
@@ -727,30 +748,14 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Kernel spelling of link-target validation over borrowed bytes.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public static func validLinkTargetBytes(_ target: UnsafeRawBufferPointer) -> Bool {
-    unsafe validTarget(target)
+    unsafe trfsValidLinkTargetBytes(target)
   }
 #if !hasFeature(Embedded)
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public static func validLinkTarget(_ target: [UInt8]) -> Bool {
-    target.withUnsafeBytes { unsafe validTarget($0) }
+    target.withUnsafeBytes { unsafe trfsValidLinkTargetBytes($0) }
   }
 #endif
-  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
-  private static func validTarget(_ target: UnsafeRawBufferPointer) -> Bool {
-    guard unsafe !target.isEmpty, target.count <= 4096 else { return false }
-    var n = 0
-    var targetIterator = unsafe target.makeIterator()
-    while let b = unsafe targetIterator.next() {
-      if b == 47 {
-        guard n > 0 else { return false }
-        n = 0
-      } else {
-        guard b >= 32, n < 255 else { return false }
-        n += 1
-      }
-    }
-    return n > 0
-  }
   /// Copy one authenticated symlink target into caller-owned output. This is
   /// the kernel spelling of `readLink`; no heap byte string is constructed.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.

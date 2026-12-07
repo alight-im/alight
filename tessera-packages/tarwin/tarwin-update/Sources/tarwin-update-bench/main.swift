@@ -144,7 +144,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "x64 trampoline debug residue, \(samples) samples",
-    units: samples * 5, unit: "control word"
+    units: samples * 13, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -195,16 +195,46 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// x64 TSC-deadline neutrality is the one machine-visible control word of
-// the replaced kernel's countdown timer.
+// x64 TSC-deadline, TSC-adjust and TSC-aux neutrality are the three
+// machine-visible time-control words of the replaced kernel's countdown,
+// time base and processor identity.
 for samples in [1_024, 16_384] {
   measure(
     "x64 trampoline timer residue, \(samples) samples",
-    units: samples, unit: "control word"
+    units: samples * 3, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
-      if SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: 0) { total &+= 1 }
+      if SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: 0),
+        SoftRebootTrampolineEntryControl.x64TscAdjustNeutral(adjust: 0),
+        SoftRebootTrampolineEntryControl.x64TscAuxNeutral(aux: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// x64 memory-type neutrality is a fixed two-control-word first-instruction
+// sample: CR0's cache-disable/not-write-through bits inside the wider control
+// proof plus exact IA32_PAT ownership. Its cost cannot grow with the size of
+// memory whose cache behaviour those controls reinterpret.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline memory-type residue, \(samples) samples",
+    units: samples * 2, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: 0x8000_0001, cr3: 0x1000, cr4: (1 << 5) | (1 << 2) | (1 << 9) | (1 << 10),
+        efer: 0xd00, rflags: 2),
+        SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(
+          pat: 0x0007_0406_0007_0406, patEvidence: 1)
+      {
+        total &+= 1
+      }
     }
     return total
   }
@@ -219,7 +249,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline trap-control residue, \(samples) samples",
-    units: samples * 5, unit: "control word"
+    units: samples * 13, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -235,18 +265,21 @@ for samples in [1_024, 16_384] {
 }
 
 // x64 entry ownership beyond IDTR is another fixed-width sample: GDTR's
-// two words, three segment bases and three syscall-entry control words. The
-// cost is in the same first-instruction evidence class as trap control.
+// two words, three segment bases, three syscall-entry control words and the
+// four compatibility-SYSCALL/SYSENTER control words. The cost is in the same
+// first-instruction evidence class as trap control.
 for samples in [1_024, 16_384] {
   measure(
     "x64 trampoline entry-control residue, \(samples) samples",
-    units: samples * 8, unit: "control word"
+    units: samples * 12, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.x64DescriptorTableNeutral(gdtBase: 0, gdtLimit: 0),
         SoftRebootTrampolineEntryControl.x64SegmentBaseNeutral(fsBase: 0, gsBase: 0, kernelGSBase: 0),
-        SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(star: 0, lstar: 0, sfmask: 0)
+        SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(star: 0, lstar: 0, sfmask: 0),
+        SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+          cstar: 0, sysenterCS: 0, sysenterESP: 0, sysenterEIP: 0)
       {
         total &+= 1
       }
@@ -338,21 +371,53 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// Counter-access neutrality is another fixed first-instruction sample: the
-// live aarch64 host control and dormant non-host control, x64's inverted TSD
-// bit inside the wider CR4 proof and one rv64 supervisor counter-enable word.
-// The batch sizes show the proof cost stays proportional to entries validated,
-// never to machine counter count.
+// Counter, translation and vector-control neutrality is another fixed
+// first-instruction sample: the live aarch64 host counter control and dormant
+// non-host control, the four host stage-one translation-composition words,
+// the three aarch64 scalable-vector mode/length controls and four hypervisor
+// translation/trap controls, five active PMU control words and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
+// exact x64 user/supervisor XSAVE component control, dormant x64 supervisor-key
+// policy, one rv64 supervisor counter-enable word and rv64's eager FS/VS boot
+// fields. The batch sizes show the proof cost stays proportional to entries
+// validated, never to machine counter count.
 for samples in [1_024, 16_384] {
   measure(
-    "trampoline counter-access residue, \(samples) samples",
-    units: samples * 4, unit: "control word"
+    "trampoline translation/counter/vector-control residue, \(samples) samples",
+    units: samples * 58, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64CounterAccessNeutral(cnthctlEL2: 0, cntkctlEL1: 0),
-        SoftRebootTrampolineEntryControl.x64Neutral(cr0: 0, cr3: 0x1000, cr4: 1 << 2, efer: 0, rflags: 0),
-        SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0)
+        SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
+          ttbr0EL2: 0, ttbr1EL2: 0, tcrEL2: 0, mairEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
+          tcr2EL2: 0, pirEL2: 0, pire0EL2: 0, porEL2: 0, porEL0: 0),
+        SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
+          pmscrEL2: 0, pmsicrEL1: 0, pmsirrEL1: 0, pmsfcrEL1: 0,
+          pmsevfrEL1: 0, pmslatfrEL1: 0, pmsnevfrEL1: 0, pmsdsfrEL1: 0,
+          pmblimitrEL1: 0, pmbptrEL1: 0, pmbsrEL1: 1 << 63),
+        SoftRebootTrampolineEntryControl.aarch64BranchRecordControlNeutral(
+          brbcrEL2: 0, brbcrEL12: 0, brbfcrEL1: 1 << 7, brbtsEL1: 0,
+          brbeEvidence: 1),
+        SoftRebootTrampolineEntryControl.aarch64TraceBufferNeutral(
+          trblimitrEL1: 0, trbptrEL1: 0, trbbaserEL1: 0, trbsrEL1: 0,
+          trbmarEL1: 0, trbtrgEL1: 0, trbmpamEL1: 0, trbeEvidence: 1),
+        SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
+          svcr: 0, zcrEL2: 0, smcrEL2: 1 << 30, sme2Evidence: 1),
+        SoftRebootTrampolineEntryControl.aarch64HypervisorControlNeutral(
+          vtcrEL2: 1 << 31, vttbrEL2: 0, hstrEL2: 0, hacrEL2: 0,
+          cntvoffEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64PerformanceMonitorNeutral(
+          pmcrEL0: 0, counterEnable: 0, interruptEnable: 0, overflowStatus: 0,
+          userEnable: 0, pmuEvidence: 1),
+        SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: 0, cr3: 0x1000, cr4: (1 << 2) | (1 << 9) | (1 << 10), efer: 0, rflags: 0),
+        SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1),
+        SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0),
+        SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0),
+        SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0),
+        SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
+        SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600)
       {
         total &+= 1
       }

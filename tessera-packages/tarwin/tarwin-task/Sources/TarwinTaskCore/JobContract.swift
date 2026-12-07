@@ -21,6 +21,10 @@ public struct JobPolicy: Equatable, Sendable {
   public let memoryLimit: UInt64
   public let jetsamBand: UInt32
   public let qosCeiling: UInt8
+  /// Relative CPU scheduling weight inherited as a job ceiling. Lower is
+  /// stricter, zero cannot occur in normalized policy because the public wire
+  /// uses zero to inherit the parent's weight.
+  public let cpuShare: UInt32
   public let cpuLimitPpb: UInt64
   public let cpuWindowNS: UInt64
   public let ioCeiling: UInt8
@@ -50,6 +54,7 @@ public struct JobPolicy: Equatable, Sendable {
     memoryLimit: UInt64,
     jetsamBand: UInt32,
     qosCeiling: UInt8,
+    cpuShare: UInt32 = .max,
     cpuLimitPpb: UInt64,
     cpuWindowNS: UInt64,
     ioCeiling: UInt8,
@@ -63,7 +68,7 @@ public struct JobPolicy: Equatable, Sendable {
   ) {
     guard cpuLimitPpb <= 1_000_000_000,
       cpuLimitPpb == 1_000_000_000 || cpuWindowNS != 0,
-      jetsamBand <= 6, qosCeiling <= 5,
+      jetsamBand <= 6, qosCeiling <= 5, cpuShare != 0,
       maximumProcesses <= 1_048_576,
       maximumThreadsPerProcess != 0, maximumThreadsPerProcess <= 65_536,
       maximumHandlesPerProcess != 0, maximumHandlesPerProcess <= 1_048_576,
@@ -72,6 +77,7 @@ public struct JobPolicy: Equatable, Sendable {
     self.memoryLimit = memoryLimit
     self.jetsamBand = jetsamBand
     self.qosCeiling = qosCeiling
+    self.cpuShare = cpuShare
     self.cpuLimitPpb = cpuLimitPpb
     self.cpuWindowNS = cpuWindowNS
     self.ioCeiling = ioCeiling
@@ -95,6 +101,7 @@ public struct JobPolicy: Equatable, Sendable {
     memoryLimit <= ceiling.memoryLimit
       && jetsamBand <= ceiling.jetsamBand
       && qosCeiling <= ceiling.qosCeiling
+      && cpuShare <= ceiling.cpuShare
       && cpuLimitPpb <= ceiling.cpuLimitPpb
       && ioCeiling <= ceiling.ioCeiling
       && maximumProcesses <= ceiling.maximumProcesses
@@ -172,6 +179,11 @@ public struct JobSlot {
   fileprivate var cpuWindowActive = false
   fileprivate var cpuWindowStart: UInt64 = 0
   fileprivate var cpuUsedInWindow: UInt64 = 0
+  /// CPU reserved by in-flight scheduler admissions in the same accounting
+  /// window. Reservations are not consumption: they enforce the ceiling before
+  /// execution and are replaced by exact consumed time (or released) only at
+  /// the admission's settlement edge.
+  fileprivate var cpuReservedInWindow: UInt64 = 0
   /// Monotonic CPU nanoseconds accepted beneath this job, including all
   /// descendants. Unlike the windowed throttle accumulator this total never
   /// rolls over; it is the execution-accounting value object information and
@@ -237,6 +249,53 @@ public struct JobDeathPublicationDrain: Equatable, Sendable {
   public var remaining = false
 
   public init() {}
+}
+
+/// One exactly owned CPU-budget reservation beneath a job. The reservation is
+/// noncopyable because it is accounting ownership: every admission must either
+/// be settled with the exact amount the thread consumed or be cancelled before
+/// its execution domain ends. `validUntil` is the closest saturated end of an
+/// ancestor accounting window. The scheduler must split execution at that
+/// instant and admit the remainder as a new budget rather than treating one
+/// reservation as authority across a window boundary.
+public struct JobCPUAdmission: ~Copyable, Sendable {
+  public let job: UInt64
+  public let reservedNanoseconds: UInt64
+  public let validUntil: UInt64
+
+  init(job: UInt64, reservedNanoseconds: UInt64, validUntil: UInt64) {
+    self.job = job
+    self.reservedNanoseconds = reservedNanoseconds
+    self.validUntil = validUntil
+  }
+}
+
+/// Result of reserving CPU budget before a thread may consume it. Refusals
+/// mutate no window, reservation, throttle or cumulative counter. `windowBusy`
+/// means an ancestor's nominal window end has passed while earlier in-flight
+/// reservations are still unsettled; the window remains open only so that
+/// consumption already admitted inside it can be accounted exactly, and new
+/// execution must wait for a later admission attempt rather than stretching
+/// the wall-clock window indefinitely.
+public enum JobCPUAdmissionOutcome: ~Copyable, Sendable {
+  case admitted(JobCPUAdmission)
+  case invalidRuntime
+  case missingJob
+  case windowBusy
+  case limitExceeded
+  case accountingOverflow
+}
+
+/// Result of committing or releasing a CPU reservation. Settlement is the
+/// exact execution-boundary edge: only consumed nanoseconds enter windowed and
+/// cumulative CPU accounting, while the unused reserved remainder disappears.
+public enum JobCPUSettlementOutcome: Equatable, Sendable {
+  case settled
+  case cancelled
+  case invalidRuntime
+  case missingJob
+  case inconsistentReservation
+  case accountingOverflow
 }
 
 /// Fixed-capacity job tree. All stored process and memory totals are
@@ -1139,67 +1198,226 @@ public struct JobTable: ~Copyable {
     }
   }
 
-  private func rolledCPUUse(_ i: Int, now: UInt64) -> UInt64 {
-    guard let policy = slots[i].policy, policy.cpuWindowNS != 0 else {
-      return slots[i].cpuUsedInWindow
-    }
-    if !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
+  private func cpuWindowExpired(_ i: Int, now: UInt64) -> Bool {
+    guard let policy = slots[i].policy, policy.cpuWindowNS != 0,
+      slots[i].cpuWindowActive
+    else { return false }
+    return now < slots[i].cpuWindowStart
       || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
-    {
-      return 0
-    }
+  }
+
+  private func rolledCPUUse(_ i: Int, now: UInt64) -> UInt64 {
+    if cpuWindowExpired(i, now: now), slots[i].cpuReservedInWindow == 0 { return 0 }
     return slots[i].cpuUsedInWindow
+  }
+
+  private func rolledCPUReservation(_ i: Int, now: UInt64) -> UInt64 {
+    if cpuWindowExpired(i, now: now), slots[i].cpuReservedInWindow == 0 { return 0 }
+    return slots[i].cpuReservedInWindow
+  }
+
+  private func cpuWindowEnd(start: UInt64, length: UInt64) -> UInt64 {
+    start <= UInt64.max - length ? start + length : UInt64.max
+  }
+
+  private enum JobCPUAdmissionFailure {
+    case windowBusy
+    case limitExceeded
+    case accountingOverflow
   }
 
   /// Validate every ancestor without changing a window. The job-table lock
   /// serializes this validation with the application below, so success is
-  /// atomic and failure changes no counter. No fixed-depth scratch array
-  /// truncates a deeper valid ancestry.
-  private func cpuAdmissionChainAllows(_ job: UInt64, runtime: UInt64, now: UInt64) -> Bool {
-    ancestors(of: job) { i in
-      guard let policy = slots[i].policy else { return false }
+  /// atomic and failure changes no counter. Reservations count against the
+  /// ceiling before execution, which is what keeps simultaneous CPUs from
+  /// independently admitting the same remaining budget.
+  private func cpuAdmissionChainFailure(
+    _ job: UInt64, runtime: UInt64, now: UInt64, validUntil: inout UInt64
+  ) -> JobCPUAdmissionFailure? {
+    var failure: JobCPUAdmissionFailure?
+    _ = ancestors(of: job) { i in
+      guard let policy = slots[i].policy else {
+        failure = .accountingOverflow
+        return false
+      }
+      let expired = cpuWindowExpired(i, now: now)
+      if expired, slots[i].cpuReservedInWindow != 0 {
+        failure = .windowBusy
+        return false
+      }
       let used = rolledCPUUse(i, now: now)
-      guard runtime <= .max - used, runtime <= .max - slots[i].cpuTime else { return false }
+      let reserved = rolledCPUReservation(i, now: now)
+      guard used <= UInt64.max - reserved else {
+        failure = .accountingOverflow
+        return false
+      }
+      let occupied = used + reserved
+      guard runtime <= UInt64.max - occupied, runtime <= UInt64.max - slots[i].cpuTime,
+        runtime <= UInt64.max - reserved
+      else {
+        failure = .accountingOverflow
+        return false
+      }
+      if policy.cpuWindowNS != 0 {
+        let start = expired || !slots[i].cpuWindowActive ? now : slots[i].cpuWindowStart
+        validUntil = min(validUntil, cpuWindowEnd(start: start, length: policy.cpuWindowNS))
+      }
       if policy.cpuLimitPpb != 1_000_000_000 {
         // Exact floor(window * ppb / 1e9). The wide product can overflow a
         // single word for valid policy windows, but the quotient cannot: ppb
         // is itself bounded by the divisor.
         let product = policy.cpuWindowNS.multipliedFullWidth(by: policy.cpuLimitPpb)
         let permitted = UInt64(1_000_000_000).dividingFullWidth(product).quotient
-        if used > permitted || runtime > permitted - used { return false }
+        if occupied > permitted || runtime > permitted - occupied {
+          failure = .limitExceeded
+          return false
+        }
       }
       return true
     }
+    return failure
   }
 
-  /// Ask before a thread beneath this job may consume runtime in the current
-  /// window. A positive amount is charged only after the admission succeeds;
-  /// failed admission changes no window. An unlimited policy still advances
-  /// its window so diagnostics never read stale time as current use.
-  public mutating func consumeCPU(in job: UInt64, runtime: UInt64, now: UInt64) -> Bool {
-    guard runtime != 0, contains(job), cpuAdmissionChainAllows(job, runtime: runtime, now: now)
-    else { return false }
+  /// Reserve CPU budget beneath this job before execution. The reservation is
+  /// written into every ancestor only after the whole ancestry validates, so
+  /// a refusal is non-mutating. When an accounting window has expired with no
+  /// in-flight reservation it rolls at this admission edge; when it has
+  /// expired with reservations still outstanding, admission is refused as
+  /// `windowBusy` rather than indefinitely extending its wall-clock interval.
+  public mutating func admitCPU(
+    in job: UInt64, runtime: UInt64, now: UInt64
+  ) -> JobCPUAdmissionOutcome {
+    guard runtime != 0 else { return .invalidRuntime }
+    guard contains(job) else { return .missingJob }
+    var validUntil = UInt64.max
+    if let failure = cpuAdmissionChainFailure(job, runtime: runtime, now: now, validUntil: &validUntil) {
+      switch failure {
+      case .windowBusy: return .windowBusy
+      case .limitExceeded: return .limitExceeded
+      case .accountingOverflow: return .accountingOverflow
+      }
+    }
     _ = ancestors(of: job) { i in
-      if let policy = slots[i].policy, policy.cpuWindowNS != 0,
-        !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
-          || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+      if cpuWindowExpired(i, now: now), slots[i].cpuReservedInWindow == 0 {
+        slots[i].cpuWindowActive = true
+        slots[i].cpuWindowStart = now
+        slots[i].cpuUsedInWindow = 0
+      } else if let policy = slots[i].policy, policy.cpuWindowNS != 0,
+        !slots[i].cpuWindowActive
       {
         slots[i].cpuWindowActive = true
         slots[i].cpuWindowStart = now
         slots[i].cpuUsedInWindow = 0
       }
-      slots[i].cpuUsedInWindow += runtime
-      slots[i].cpuTime += runtime
+      slots[i].cpuReservedInWindow += runtime
       return true
     }
-    return true
+    return .admitted(JobCPUAdmission(job: job, reservedNanoseconds: runtime, validUntil: validUntil))
+  }
+
+  private func cpuSettlementFailure(
+    _ admission: borrowing JobCPUAdmission, consumed: UInt64, cancelling: Bool
+  ) -> JobCPUSettlementOutcome? {
+    guard contains(admission.job) else { return .missingJob }
+    var failure: JobCPUSettlementOutcome?
+    _ = ancestors(of: admission.job) { i in
+      guard slots[i].cpuReservedInWindow >= admission.reservedNanoseconds else {
+        failure = .inconsistentReservation
+        return false
+      }
+      if !cancelling {
+        guard consumed <= UInt64.max - slots[i].cpuUsedInWindow,
+          consumed <= UInt64.max - slots[i].cpuTime
+        else {
+          failure = .accountingOverflow
+          return false
+        }
+      }
+      return true
+    }
+    return failure
+  }
+
+  private mutating func releaseInvalidCPUAdmission(_ admission: borrowing JobCPUAdmission) {
+    guard contains(admission.job) else { return }
+    var releasable = true
+    _ = ancestors(of: admission.job) { i in
+      guard slots[i].cpuReservedInWindow >= admission.reservedNanoseconds else {
+        releasable = false
+        return false
+      }
+      return true
+    }
+    guard releasable else { return }
+    _ = ancestors(of: admission.job) { i in
+      slots[i].cpuReservedInWindow -= admission.reservedNanoseconds
+      return true
+    }
+  }
+
+  /// Commit the exact consumed part of one admission at its execution
+  /// boundary. Validation across the whole ancestry precedes every mutation;
+  /// then the full reservation leaves the reservation counter, only consumed
+  /// nanoseconds become CPU use, and the unused remainder cannot inflate
+  /// either JobInfo.cpuTime or the throttle window. A zero consumed time is
+  /// exact for an admitted thread descheduled before it ran. Reporting more
+  /// CPU than was reserved is a caller-contract violation: the impossible
+  /// charge is refused and the reservation is released rather than leaked
+  /// forever as scheduler capacity.
+  public mutating func settleCPU(
+    _ admission: consuming JobCPUAdmission, consumed: UInt64
+  ) -> JobCPUSettlementOutcome {
+    if consumed > admission.reservedNanoseconds {
+      releaseInvalidCPUAdmission(admission)
+      return .invalidRuntime
+    }
+    if let failure = cpuSettlementFailure(admission, consumed: consumed, cancelling: false) {
+      return failure
+    }
+    _ = ancestors(of: admission.job) { i in
+      slots[i].cpuReservedInWindow -= admission.reservedNanoseconds
+      slots[i].cpuUsedInWindow += consumed
+      slots[i].cpuTime += consumed
+      return true
+    }
+    return .settled
+  }
+
+  /// Release one admission whose execution never began. Cancellation is not
+  /// CPU consumption and touches neither the throttle-use nor cumulative
+  /// accounting counters.
+  public mutating func cancelCPUAdmission(
+    _ admission: consuming JobCPUAdmission
+  ) -> JobCPUSettlementOutcome {
+    if let failure = cpuSettlementFailure(admission, consumed: 0, cancelling: true) {
+      return failure
+    }
+    _ = ancestors(of: admission.job) { i in
+      slots[i].cpuReservedInWindow -= admission.reservedNanoseconds
+      return true
+    }
+    return .cancelled
+  }
+
+  /// Compatibility composition for callers whose admission and execution
+  /// boundary are the same serialized edge. New scheduler composition uses
+  /// `admitCPU` before dispatch and `settleCPU` at the exact boundary so an
+  /// early-running thread does not pay for budget it never consumed.
+  public mutating func consumeCPU(in job: UInt64, runtime: UInt64, now: UInt64) -> Bool {
+    switch admitCPU(in: job, runtime: runtime, now: now) {
+    case .admitted(let admission):
+      return settleCPU(admission, consumed: runtime) == .settled
+    default:
+      return false
+    }
   }
 
   public func cpuUsedInCurrentWindow(of job: UInt64, now: UInt64) -> UInt64? {
     guard let i = index(of: job), live(i), let policy = slots[i].policy else { return nil }
     if policy.cpuWindowNS == 0 { return slots[i].cpuUsedInWindow }
     if !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
-      || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+      || (now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+        && slots[i].cpuReservedInWindow == 0)
     { return 0 }
     return slots[i].cpuUsedInWindow
   }
@@ -1247,9 +1465,12 @@ public struct JobTable: ~Copyable {
     return isFrozen(job) ? 0 : 1
   }
 
+  /// Duplicate one live job handle. Terminal standing refuses this admission
+  /// even though closing existing handles remains valid: a condemned job must
+  /// never gain new object authority while its death publication is pending.
   @discardableResult
   public mutating func duplicateHandle(to job: UInt64) -> Bool {
-    guard let i = index(of: job), live(i), slots[i].handles != 0,
+    guard let i = index(of: job), live(i), !terminalAt(i), slots[i].handles != 0,
       slots[i].handles != .max
     else { return false }
     slots[i].handles += 1

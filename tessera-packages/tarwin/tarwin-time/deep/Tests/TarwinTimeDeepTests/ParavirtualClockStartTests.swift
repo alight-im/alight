@@ -83,6 +83,23 @@ private func startFailure(
   return nil
 }
 
+private struct ParavirtualAdmissionFixtureFailure: Error {}
+
+/// Bind a fixed machine admission table in the synthetic paravirtual clock
+/// epoch for the duration of one test body.
+private func withParavirtualMachineTable<Result>(
+  capacity: Int = 4, frequency: UInt64 = 1_000_000_000,
+  _ body: (borrowing DeepMachineClockAdmission) throws -> Result
+) throws -> Result {
+  var slots = Array(repeating: DeepClockAdmissionSlot(), count: capacity)
+  return try slots.withUnsafeMutableBufferPointer { storage in
+    guard let table = unsafe DeepMachineClockAdmission(
+      storage: storage, frequency: frequency, bootCPU: 0)
+    else { throw ParavirtualAdmissionFixtureFailure() }
+    return try body(table)
+  }
+}
+
 final class ParavirtualClockStartTests: XCTestCase {
   private func makeStartedMemory(
     anchor: UInt64 = 1_000, systemTime: UInt64 = 5_000, stable: Bool = true
@@ -293,6 +310,101 @@ final class ParavirtualClockStartTests: XCTestCase {
       .noClockEvidence)
   }
 
+  func testJoinedSecondaryAdmissionRecordsExactHostStabilityProof() throws {
+    try withParavirtualMachineTable { table in
+      let memory = makeStartedMemory()
+      let counter = ClockStartCounter(1_250)
+      let result = deepParavirtualAdmitSecondary(
+        into: table, lane: memory.lane(cpu: 1, cpuCount: 4), hypervisor: startFeatures,
+        counter: { counter.read() }, barrier: {})
+      XCTAssertNil(result.recording)
+      guard case .admitted(let snapshot) = result.outcome else {
+        return XCTFail("machine-stable lane was not admitted: \(result.outcome)")
+      }
+      let proof = try XCTUnwrap(table.proof(forCPU: 1))
+      guard case .paravirtualStability(let rawCounter, let systemTime) = proof.evidence else {
+        return XCTFail("secondary vCPU membership must be host-stability evidence")
+      }
+      XCTAssertEqual(rawCounter, snapshot.counter)
+      XCTAssertEqual(systemTime, snapshot.systemTime)
+      XCTAssertEqual(proof.frequency, 1_000_000_000)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 1), .participating)
+    }
+  }
+
+  func testJoinedSecondaryAdmissionRecordsRecordingRefusalExactly() throws {
+    try withParavirtualMachineTable(capacity: 2) { table in
+      let memory = makeStartedMemory()
+      let result = deepParavirtualAdmitSecondary(
+        into: table, lane: memory.lane(cpu: 2, cpuCount: 4), hypervisor: startFeatures,
+        counter: { 1_250 }, barrier: {})
+      guard case .admitted = result.outcome else {
+        return XCTFail("machine-stable lane must admit even when the table cannot hold it")
+      }
+      XCTAssertEqual(result.recording, .cpuOutOfRange)
+      XCTAssertNil(table.proof(forCPU: 2))
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .outOfRange)
+    }
+
+    try withParavirtualMachineTable(frequency: 24_000_000) { table in
+      let memory = makeStartedMemory()
+      let result = deepParavirtualAdmitSecondary(
+        into: table, lane: memory.lane(cpu: 1, cpuCount: 4), hypervisor: startFeatures,
+        counter: { 1_250 }, barrier: {})
+      guard case .admitted = result.outcome else {
+        return XCTFail("machine-stable lane must admit before table epoch validation")
+      }
+      XCTAssertEqual(result.recording, .foreignEpoch)
+      XCTAssertNil(table.proof(forCPU: 1))
+      XCTAssertEqual(table.refreshParticipation(forCPU: 1), .unproven)
+    }
+  }
+
+  func testJoinedSecondaryAdmissionFailureRecordsExactCPURefusal() throws {
+    try withParavirtualMachineTable { table in
+      let unstable = makeStartedMemory(stable: false)
+      let unstableResult = deepParavirtualAdmitSecondary(
+        into: table, lane: unstable.lane(cpu: 1, cpuCount: 4), hypervisor: startFeatures,
+        counter: { 1_250 }, barrier: {})
+      XCTAssertEqual(unstableResult.outcome, .machineUnstable)
+      XCTAssertNil(unstableResult.recording)
+      XCTAssertEqual(
+        table.state(forCPU: 1), DeepClockAdmissionSlot.refusedHostMachineUnstable)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 1), .unproven)
+
+      let torn = ClockStartMemory()
+      torn.publishSystemTorn(anchor: 1_000, systemTime: 5_000)
+      let tornResult = deepParavirtualAdmitSecondary(
+        into: table, lane: torn.lane(cpu: 2, cpuCount: 4), hypervisor: startFeatures,
+        counter: { 1_250 }, barrier: {})
+      XCTAssertEqual(tornResult.outcome, .scaleUnreadable)
+      XCTAssertNil(tornResult.recording)
+      XCTAssertEqual(
+        table.state(forCPU: 2), DeepClockAdmissionSlot.refusedScalePublicationUnreadable)
+      XCTAssertEqual(table.refreshParticipation(forCPU: 2), .unproven)
+    }
+  }
+
+  func testJoinedSecondaryAdmissionMissingClockEvidenceIsMachineConstruction() throws {
+    try withParavirtualMachineTable { table in
+      let memory = makeStartedMemory()
+      let hypervisor = ParavirtualHypervisor(
+        tarwin: true, clock: false, stealTime: false, kick: false, yield: false,
+        stableClock: true, featureBase: ParavirtualGuestABI.x64CompatibleBase)
+      var sampled = false
+      let result = deepParavirtualAdmitSecondary(
+        into: table, lane: memory.lane(cpu: 1, cpuCount: 4), hypervisor: hypervisor,
+        counter: {
+          sampled = true
+          return 1_250
+        }, barrier: {})
+      XCTAssertEqual(result.outcome, .noClockEvidence)
+      XCTAssertNil(result.recording)
+      XCTAssertFalse(sampled)
+      XCTAssertEqual(table.state(forCPU: 1), 0)
+    }
+  }
+
   func testTimePagePublicationFromParavirtualStartIsExact() throws {
     let memory = makeStartedMemory()
     memory.publishWall(seconds: 20, nanoseconds: 0)
@@ -309,7 +421,7 @@ final class ParavirtualClockStartTests: XCTestCase {
     defer { bytes.deallocate() }
     guard let clock = unsafe DeepTimePageClock(
       freshPage: bytes, paravirtualStart: start, clockResource: 7, powerResource: 9,
-      verificationCounter: start.originCounter)
+      verificationCounter: { start.originCounter })
     else {
       XCTFail("time page refused the paravirtual start")
       return

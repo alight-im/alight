@@ -86,8 +86,13 @@ public struct VirtioPmem {
     return backend.kick(queue: 0, layout: function.common.queues[0])
   }
 
+  /// Validate and execute one flush-request chain. `commandOverride` is the
+  /// exact four-byte request retained behind host backpressure; `snapshot`
+  /// receives that validated request on its first execution so a retry never
+  /// reinterprets driver-owned memory.
   static func transfer(
-    segments: [Segment], host: any PersistentMemoryHost, flushActive: inout Bool
+    segments: [Segment], host: any PersistentMemoryHost, flushActive: inout Bool,
+    commandOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     var inputSize: UInt64 = 0
     var outputSize: UInt64 = 0
@@ -109,8 +114,16 @@ public struct VirtioPmem {
     guard inputSize == 4, outputSize >= 4 else { return .invalid }
 
     return host.withPinnedPayload(segments) {
-      guard let command = gatherDeviceRequest(segments, host.readByte), command.count == 4
-      else { return .invalid }
+      let command: [UInt8]
+      if let commandOverride {
+        guard commandOverride.count == 4 else { return .invalid }
+        command = commandOverride
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte), gathered.count == 4
+        else { return .invalid }
+        command = gathered
+        snapshot?(gathered)
+      }
 
       // An unknown request type is completed with -1 by the device itself; it
       // neither starts nor consumes a backing flush.
@@ -142,6 +155,8 @@ private final class PmemBackend: VirtioPCIBackend {
   var pump: QueuePump?
   var master = false
   var flushActive = false
+  /// The exact flush-request bytes retained behind host backpressure.
+  var retainedCommand: [UInt8]?
   var ram: GuestAperture { host.ram }
 
   init(_ host: any PersistentMemoryHost, backing: GuestAperture) {
@@ -159,6 +174,7 @@ private final class PmemBackend: VirtioPCIBackend {
     guard host.reset() else { return false }
     pump = nil
     flushActive = false
+    retainedCommand = nil
     return true
   }
 
@@ -174,7 +190,18 @@ private final class PmemBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: { VirtioPmem.transfer(segments: $0, host: host, flushActive: &flushActive) },
+      attempt: { segments in
+        var gathered: [UInt8]?
+        let transfer = VirtioPmem.transfer(
+          segments: segments, host: host, flushActive: &flushActive,
+          commandOverride: retainedCommand, snapshot: { gathered = $0 })
+        if transfer == .waitForHost {
+          if retainedCommand == nil { retainedCommand = gathered }
+        } else {
+          retainedCommand = nil
+        }
+        return transfer
+      },
       interrupt: { delivered = function.queueInterrupt(0) })
     self.pump = pump
     if result == .waiting || result == .reschedule { host.schedule() }
@@ -201,11 +228,14 @@ private final class PmemBackend: VirtioPCIBackend {
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
   // A stopped machine can carry the queue's position only when no backing
-  // flush is in flight. The completion of one belongs to the host operation
-  // generation that started it; carrying the device-visible bit without that
-  // generation would complete or drop the wrong flush after restore (VM-066).
+  // flush is in flight and no request is retained for host backpressure. The
+  // completion of one belongs to the host operation generation that started
+  // it; carrying the device-visible bit without that generation would complete
+  // or drop the wrong flush after restore (VM-066). Retained-chain stopped
+  // state remains a separate migration-format boundary.
   func stoppedState() -> [UInt8]? {
-    guard !flushActive, stoppedMasterMatches(master, function: function) else { return nil }
+    guard !flushActive, retainedCommand == nil, stoppedMasterMatches(master, function: function)
+    else { return nil }
     return encodeQueues([pump], master: master)
   }
 

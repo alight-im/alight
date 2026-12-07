@@ -301,7 +301,7 @@ struct X64IdentityRootTests {
       }
       let block: UInt64 = 0x8000
       let evidence = X64KernelEntryEvidence(
-        cr0: 0x8000_0011, cr3: root, cr4: 0x20, efer: 0x500, rflags: 2, rdi: block,
+        cr0: 0x8000_0011, cr3: root, cr4: 0x624, efer: 0x500, rflags: 2, rdi: block,
         tbibPhysical: block, codeSegmentIs64Bit: true)
       let extents: [Range<UInt64>] = [0x1_0000..<0x5_0000, 0x18_0000..<0x1f_ffff]
       let valid = extents.withUnsafeBufferPointer {
@@ -314,10 +314,10 @@ struct X64IdentityRootTests {
       // unclean for the entered kernel.
       #expect(
         SoftRebootTrampolineEntryControl.x64Neutral(
-          cr0: 0x8000_0011, cr3: root, cr4: 0x20, efer: 0x500, rflags: 2))
+          cr0: 0x8000_0011, cr3: root, cr4: 0x624, efer: 0x500, rflags: 2))
       #expect(
         !SoftRebootTrampolineEntryControl.x64Neutral(
-          cr0: 0x8000_0011, cr3: root | 1, cr4: 0x20, efer: 0x500, rflags: 2))
+          cr0: 0x8000_0011, cr3: root | 1, cr4: 0x624, efer: 0x500, rflags: 2))
       // Without the tables the same evidence fails.
       let empty = extents.withUnsafeBufferPointer {
         x64KernelEntryStateValid(
@@ -370,7 +370,7 @@ struct X64IdentityRootTests {
       let valid = extents.withUnsafeBufferPointer {
         x64KernelEntryStateValid(
           evidence: X64KernelEntryEvidence(
-            cr0: 0x8000_0011, cr3: physical, cr4: 0x20, efer: 0x500, rflags: 2, rdi: block,
+            cr0: 0x8000_0011, cr3: physical, cr4: 0x624, efer: 0x500, rflags: 2, rdi: block,
             tbibPhysical: block, codeSegmentIs64Bit: true),
           loadedImageExtents: $0, physicalMemory: machine)
       }

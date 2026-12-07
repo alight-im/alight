@@ -871,3 +871,27 @@ private func options(_ message: ArraySlice<UInt8>) -> [UInt8: [UInt8]] {
   guest.segment(flags: 16, acknowledgment: 77)
   #expect(try guest.reset())
 }
+
+@Test func natTurnsUdpSegmentationIntoIndependentHostDatagrams() throws {
+  let guest = Guest()
+  let payload = pattern(2_600)
+  var frame = guest.configuration.gatewayMac + guest.mac + put(UInt16(0x0800))
+  // A UDP_GRO-style superframe's own IP and UDP lengths need not name all
+  // of the train; the virtio segmentation metadata does. The NAT must not
+  // treat only the first UDP-length portion and drop the rest.
+  frame += [0x45, 0, 0, 28, 0, 1, 0x40, 0, 64, 17, 0, 0]
+  frame += put(guest.configuration.guest) + put(guest.remote)
+  frame += put(guest.port) + put(UInt16(53)) + put(UInt16(1_008)) + [0, 0]
+  frame += payload
+  guest.nat.transmit(
+    NetTxPacket(
+      frame: frame, checksumStart: 34, checksumOffset: 6, gsoType: 5,
+      headerLength: 42, segmentSize: 1_000))
+
+  let socket = try #require(guest.sockets.order.last)
+  let sent = try #require(guest.sockets.datagrams[socket]?.sent)
+  #expect(sent.count == 3)
+  #expect(sent.allSatisfy { $0.address == guest.remote && $0.port == 53 })
+  #expect(sent.flatMap { $0.bytes } == payload)
+  #expect(sent.map { $0.bytes.count } == [1_000, 1_000, 600])
+}

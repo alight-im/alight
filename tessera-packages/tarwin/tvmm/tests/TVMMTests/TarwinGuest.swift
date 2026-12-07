@@ -17,9 +17,56 @@ import Testing
 
 private let tarwinKernelPath = ProcessInfo.processInfo.environment["TVMM_TARWIN_KERNEL"]
 private let tarwinSymbolsPath = ProcessInfo.processInfo.environment["TVMM_TARWIN_KERNEL_SYMBOLS"]
+private let tarwinRv64KernelPath = ProcessInfo.processInfo.environment["TVMM_TARWIN_KERNEL_RV64"]
+private let tarwinAarch64KernelPath = ProcessInfo.processInfo.environment["TVMM_TARWIN_KERNEL_AARCH64"]
 
 private func tarwinKernel() throws -> [UInt8] {
   [UInt8](try Data(contentsOf: URL(fileURLWithPath: try #require(tarwinKernelPath))))
+}
+
+private func tarwinRv64Kernel() throws -> [UInt8] {
+  [UInt8](try Data(contentsOf: URL(fileURLWithPath: try #require(tarwinRv64KernelPath))))
+}
+
+private func tarwinAarch64Kernel() throws -> [UInt8] {
+  [UInt8](try Data(contentsOf: URL(fileURLWithPath: try #require(tarwinAarch64KernelPath))))
+}
+
+private func tarwinAarch64Firmware(ramBytes: UInt64 = 0x1000_0000) -> ArmMachineFirmware? {
+  guard let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: 2, threadsPerCore: 1),
+    let topology = MachineCpuTopology(
+      architecture: .aarch64, hostCount: 512, hostGeometry: geometry, hostCommonFeatures: 0,
+      geometry: geometry, bootCount: 1, selectedFeatures: 0)
+  else { return nil }
+  return ArmMachineFirmware(
+    ram: GuestAperture(base: 0x4000_0000, length: ramBytes),
+    topology: topology,
+    ecam: GuestAperture(base: 0x1000_0000, length: 0x100000),
+    pciMemory: GuestAperture(base: 0x2000_0000, length: 0x1000_0000),
+    gicDistributor: GuestAperture(base: 0x0800_0000, length: 0x10000),
+    gicRedistributor: GuestAperture(base: 0x080a_0000, length: 0x40000),
+    its: GuestAperture(base: 0x0810_0000, length: 0x20000),
+    pciInterruptBase: 32)
+}
+
+private func tarwinRv64Firmware() -> Rv64MachineFirmware? {
+  guard let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: 2, threadsPerCore: 1),
+    let topology = MachineCpuTopology(
+      architecture: .rv64, hostCount: 512, hostGeometry: geometry, hostCommonFeatures: 0,
+      geometry: geometry, bootCount: 1, selectedFeatures: 0),
+    let isa = Rv64MachineFirmwareISA(
+      isa: "rv64imafdc_zicsr",
+      extensions: ["i", "m", "a", "f", "d", "c", "zicsr", "zicntr", "sstc", "ssaia"]),
+    let aia = Rv64MachineAiaGeometry(aplicSourceCount: 96, imsicIdentityCount: 255)
+  else { return nil }
+  return Rv64MachineFirmware(
+    ram: GuestAperture(base: 0x8000_0000, length: 0x0800_0000),
+    topology: topology, isa: isa, mmuMode: .sv48, timebaseFrequency: 10_000_000,
+    ecam: GuestAperture(base: 0x3000_0000, length: 0x100000),
+    pciMemory: GuestAperture(base: 0x4000_0000, length: 0x1000_0000),
+    aplic: GuestAperture(base: 0x0d00_0000, length: 0x8000),
+    imsic: GuestAperture(base: 0x2800_0000, length: 0x2000),
+    aia: aia, pciInterruptBase: 16)
 }
 
 private func tarwinEntropy(virtual: UInt64 = 5, physical: UInt64 = 9) -> TvmmTarwinBootEntropy {
@@ -50,6 +97,8 @@ private func tarwinAcpi(cpus: Int = 1, bootSet: [UInt8] = [1]) throws -> [UInt8]
   ).bytes
 }
 
+private struct TarwinGuestTestFailure: Error {}
+
 private final class SparseBootMemory: TvmmBootMemoryWriter {
   var written: UInt64 = 0
   func writeZeroes(guestAddress: UInt64, length: UInt64) -> Bool {
@@ -75,6 +124,145 @@ private final class SparseBootMemory: TvmmBootMemoryWriter {
         entropy: tarwinEntropy()) == nil)
   }
   #expect(TvmmTarwinBootEntropy(seed: [1, 2, 3], virtualDraw: 0, physicalDraw: 0) == nil)
+
+  let rvFirmware = try #require(tarwinRv64Firmware())
+  #expect(
+    TvmmTarwinRv64Boot.compose(
+      kernel: [], bootSet: [1], firmware: rvFirmware, entropy: tarwinEntropy()) == nil)
+  #expect(
+    TvmmTarwinRv64Boot.compose(
+      kernel: [UInt8](repeating: 0x90, count: 8192), bootSet: [1], firmware: rvFirmware,
+      entropy: tarwinEntropy()) == nil)
+
+  let armFirmware = try #require(tarwinAarch64Firmware())
+  #expect(
+    TvmmTarwinAarch64Boot.compose(
+      kernel: [], bootSet: [1], firmware: armFirmware, entropy: tarwinEntropy()) == nil)
+  #expect(
+    TvmmTarwinAarch64Boot.compose(
+      kernel: [UInt8](repeating: 0x90, count: 8192), bootSet: [1], firmware: armFirmware,
+      entropy: tarwinEntropy()) == nil)
+}
+
+@Test(.enabled(if: tarwinAarch64KernelPath != nil))
+func tarwinAarch64GuestPlacementInstallsOneMeasuredFirmwareBoot() throws {
+  let kernel = try tarwinAarch64Kernel()
+  let firmware = try #require(tarwinAarch64Firmware())
+  let bootSet = [UInt8](repeating: 0x5a, count: 3 * 4096 + 17)
+  var bases = Set<UInt64>()
+  for draw in 0..<16 as Range<UInt64> {
+    let composed = try #require(
+      TvmmTarwinAarch64Boot.compose(
+        kernel: kernel, bootSet: bootSet, firmware: firmware,
+        entropy: tarwinEntropy(virtual: draw, physical: draw &* 0x9e37_79b9_7f4a_7c15)))
+    let image = composed.image
+    #expect(image.handoff.base == firmware.ram.base)
+    #expect(image.bootSet.base == image.handoff.base + image.handoff.length)
+    let eventLog = try #require(image.eventLog)
+    #expect(eventLog.base == image.bootSet.base + image.bootSet.length)
+    #expect(image.kernel.base % 16_384 == 0)
+    #expect(image.kernel.base >= eventLog.base + eventLog.length)
+    #expect(image.kernel.base + image.kernel.length <= image.deviceTree.base)
+    #expect(image.deviceTree.base + image.deviceTree.length == firmware.ram.base + firmware.ram.length)
+    bases.insert(image.kernel.base)
+
+    let memory = SparseBootMemory()
+    guard case .installed(let installed) = TvmmDirectBootInstaller.install(image, writer: memory)
+    else {
+      Issue.record("a composed aarch64 Tessera guest image was refused")
+      return
+    }
+    let info = installed.handoff.info
+    #expect(validBootInfo(info))
+    #expect(info.deviceTree == image.deviceTree.base)
+    #expect(info.rsdp == 0)
+    #expect(info.logAddress == eventLog.base)
+    #expect(info.logSize == UInt64(composed.eventLog.count))
+    #expect(info.kernelPhysical == image.kernel.base)
+    #expect(info.kernelVirtual == composed.kernel.virtualBase)
+    #expect(installed.entryState == .aarch64(x0: installed.handoff.address))
+    for window in firmware.machineReservations {
+      #expect(
+        installed.handoff.regions.contains {
+          $0.base == window.base && $0.length == window.length && $0.kind == 1
+        })
+    }
+  }
+  #expect(bases.count > 8)
+}
+
+/// Composing an aarch64 guest costs in the kernel image and firmware tree,
+/// not in the guest's memory size. The placement arithmetic itself is fixed
+/// width; this test keeps it that way as memory shapes grow.
+@Test(.enabled(if: tarwinAarch64KernelPath != nil))
+func tarwinAarch64GuestCompositionCostDoesNotGrowWithGuestMemory() throws {
+  let kernel = try tarwinAarch64Kernel()
+  let clock = ContinuousClock()
+  func cost(_ ramBytes: UInt64) throws -> Duration {
+    guard let firmware = tarwinAarch64Firmware(ramBytes: ramBytes)
+    else { throw TarwinGuestTestFailure() }
+    var best = Duration.seconds(1000)
+    for round in 0..<20 as Range<UInt64> {
+      let start = clock.now
+      _ = try #require(
+        TvmmTarwinAarch64Boot.compose(
+          kernel: kernel, bootSet: [1, 2, 3], firmware: firmware,
+          entropy: tarwinEntropy(virtual: round, physical: round &* 77)))
+      best = min(best, clock.now - start)
+    }
+    return best
+  }
+  let small = try cost(64 << 20)
+  let large = try cost(3 << 30)
+  print("tarwin aarch64 guest composition: \(small) at 64 MiB, \(large) at 3 GiB")
+  #expect(large < small * 4 + .milliseconds(1))
+}
+
+@Test(.enabled(if: tarwinRv64KernelPath != nil))
+func tarwinRv64GuestPlacementInstallsOneMeasuredFirmwareBoot() throws {
+  let kernel = try tarwinRv64Kernel()
+  let firmware = try #require(tarwinRv64Firmware())
+  let bootSet = [UInt8](repeating: 0x5a, count: 3 * 4096 + 17)
+  var bases = Set<UInt64>()
+  for draw in 0..<16 as Range<UInt64> {
+    let composed = try #require(
+      TvmmTarwinRv64Boot.compose(
+        kernel: kernel, bootSet: bootSet, firmware: firmware,
+        entropy: tarwinEntropy(virtual: draw, physical: draw &* 0x9e37_79b9_7f4a_7c15)))
+    let image = composed.image
+    #expect(image.handoff.base == firmware.ram.base)
+    #expect(image.bootSet.base == image.handoff.base + image.handoff.length)
+    let eventLog = try #require(image.eventLog)
+    #expect(eventLog.base == image.bootSet.base + image.bootSet.length)
+    #expect(image.kernel.base % 4096 == 0)
+    #expect(image.kernel.base >= eventLog.base + eventLog.length)
+    #expect(image.kernel.base + image.kernel.length <= image.deviceTree.base)
+    #expect(image.deviceTree.base + image.deviceTree.length == firmware.ram.base + firmware.ram.length)
+    bases.insert(image.kernel.base)
+
+    let memory = SparseBootMemory()
+    guard case .installed(let installed) = TvmmDirectBootInstaller.install(image, writer: memory)
+    else {
+      Issue.record("a composed rv64 Tessera guest image was refused")
+      return
+    }
+    let info = installed.handoff.info
+    #expect(validBootInfo(info))
+    #expect(info.deviceTree == image.deviceTree.base)
+    #expect(info.rsdp == 0)
+    #expect(info.logAddress == eventLog.base)
+    #expect(info.logSize == UInt64(composed.eventLog.count))
+    #expect(info.kernelPhysical == image.kernel.base)
+    #expect(info.kernelVirtual == composed.kernel.virtualBase)
+    #expect(installed.entryState == .rv64(a0: 0, a1: installed.handoff.address))
+    for window in firmware.machineReservations {
+      #expect(
+        installed.handoff.regions.contains {
+          $0.base == window.base && $0.length == window.length && $0.kind == 1
+        })
+    }
+  }
+  #expect(bases.count > 8)
 }
 
 @Test(.enabled(if: tarwinKernelPath != nil))

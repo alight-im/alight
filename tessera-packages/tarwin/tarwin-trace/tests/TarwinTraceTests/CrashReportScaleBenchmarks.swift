@@ -17,7 +17,9 @@ private struct LargeCrashFixture: CrashSnapshot {
   let process: UInt64 = 7
   let thread: UInt64 = 8
   let runtimeCode: UInt32 = 0x8000_0001
+  let crashCause: CrashReportCause = .exception
   let faultAddress: UInt64 = 0x1000
+  let retiredMemoryPage: UInt64 = 0
   let signingSource: UInt8 = 1
   let developerMode: UInt8 = 1
   let applicationIdentifierBytes: UInt16 = 128

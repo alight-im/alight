@@ -149,7 +149,7 @@ public struct ProbeExecutionHarness: ~Copyable, @unchecked Sendable {
     packet: ProbePacket = .none,
     redirectEndpointValid: (UInt64) -> Bool = { _ in false }
   ) -> ProbeHitResult {
-    dispatcher.hit(
+    unsafe dispatcher.hit(
       point: point, cpu: cpu, context: context, meter: meter, packet: packet,
       redirectEndpointValid: redirectEndpointValid)
   }

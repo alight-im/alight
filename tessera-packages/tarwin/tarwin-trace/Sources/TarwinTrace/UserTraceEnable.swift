@@ -44,10 +44,12 @@ public enum UserTraceEnableLayout {
 /// categories that collide. The service serializes calls to this value (one
 /// writer); readers in user threads use atomic word loads.
 ///
-/// Initialization zeroes both storages before the bitmap is shared. Enabling
-/// a bit already enabled by another recording still counts the new recording,
-/// and only the last disable clears the shared bit. Enable fails when a bit's
-/// fixed reference count is full rather than wrapping into a false disable.
+/// The shared bitmap must already have been initialized exactly once, normally
+/// by `UserTraceEnableMemory` before the Memory object is mapped. Initialization
+/// here zeroes only the service-private references. Enabling a bit already
+/// enabled by another recording still counts the new recording, and only the
+/// last disable clears the shared bit. Enable fails when a bit's fixed
+/// reference count is full rather than wrapping into a false disable.
 public struct UserTraceEnableBitmap {
   private let words: UnsafeMutablePointer<Atomic<UInt64>>
   private let references: UnsafeMutableBufferPointer<UInt16>
@@ -63,14 +65,12 @@ public struct UserTraceEnableBitmap {
       UInt64(references.count) == UInt64(bitmap.count) * 8,
       references.baseAddress != nil
     else { return nil }
-    let wordCount = bitmap.count / 8
+    // Invariant: `bitmap` was initialized exactly once before sharing, normally
+    // by `UserTraceEnableMemory`; this service value only binds those atomic
+    // words. Reinitializing them here would erase bits another composition
+    // already published through the canonical object initialization order.
     words = base.assumingMemoryBound(to: Atomic<UInt64>.self)
     var index = 0
-    while index < wordCount {
-      (words + index).initialize(to: Atomic<UInt64>(0))
-      index += 1
-    }
-    index = 0
     while index < references.count {
       references[index] = 0
       index += 1
@@ -113,5 +113,49 @@ public struct UserTraceEnableBitmap {
     let old = word.pointee.load(ordering: .relaxed)
     word.pointee.store(old & ~mask, ordering: .releasing)
     return true
+  }
+}
+
+/// The zero-system-call reading end of one shared category-enable bitmap.
+///
+/// LibTessera or a thread runtime binds this value after the kernel maps the
+/// enable Memory object read-only into its process. It never initializes or
+/// mutates the shared bytes: every probe is one folded-hash bit calculation,
+/// one acquire word load and one compare. Hash collisions may enable an extra
+/// category by design; they can never disable a category the service still
+/// has referenced. The caller keeps the mapping alive for the lifetime of the
+/// value.
+public struct UserTraceEnableReader: @unchecked Sendable {
+  private let words: UnsafePointer<Atomic<UInt64>>
+  public let bitCount: UInt64
+
+  /// Bind an already initialized bitmap prefix. Nil when its length is not a
+  /// canonical bitmap size or its base is not 64-bit aligned.
+  // Invariant: `bitmap` is the exact initialized shared bitmap prefix of a
+  // live mapping, initialized by `UserTraceEnableMemory` or an equivalent
+  // kernel composition before userspace first reads it.
+  public init?(bitmap: UnsafeRawBufferPointer) {
+    guard let base = bitmap.baseAddress,
+      UserTraceEnableLayout.validBitmapBytes(UInt64(bitmap.count)),
+      UInt(bitPattern: base) & 7 == 0
+    else { return nil }
+    words = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+    bitCount = UInt64(bitmap.count) * 8
+  }
+
+  /// Whether the category hash's folded bit is currently enabled.
+  public func enabled(hash: UInt64) -> Bool {
+    let bit = UserTraceEnableLayout.bit(hash: hash, bitCount: bitCount)
+    return (words + Int(bit >> 6)).pointee.load(ordering: .acquiring)
+      & (UInt64(1) << (bit & 63)) != 0
+  }
+
+  /// Whether a category byte string is enabled. Malformed categories are not
+  /// enabled; this is a producer-side admission result, never transport loss.
+  public func categoryEnabled(bytes count: UInt64, byte: (UInt64) -> UInt8) -> Bool {
+    guard let hash = UserTraceEnableLayout.categoryHash(bytes: count, byte: byte) else {
+      return false
+    }
+    return enabled(hash: hash)
   }
 }

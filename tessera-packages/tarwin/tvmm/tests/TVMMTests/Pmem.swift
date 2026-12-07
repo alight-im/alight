@@ -177,7 +177,10 @@ private func flushRequest(_ type: UInt32 = 0) -> [UInt8] {
   #expect(host.scheduleCalls == 1)
   #expect(host.load16Acquire(130) == 0 && vword(host.bytes, 1040, 4) == 0)
 
-  // Completion readiness, not another guest kick, retries exactly the same head.
+  // Completion readiness, not another guest kick, retries exactly the same
+  // head and request bytes. The driver still owns the chain until the used
+  // entry is published, so a racing overwrite cannot become a new request.
+  for index in 1024..<1028 { host.bytes[index] = 0xff }
   host.completion = .success
   #expect(device.resume())
   #expect(host.beginCalls == 1 && host.finishCalls == 2)
@@ -255,4 +258,25 @@ private func flushRequest(_ type: UInt32 = 0) -> [UInt8] {
   #expect(activeBridge.write(address: base + 4096, width: 2, value: 0))
   #expect(activeHost.beginCalls == 1)
   #expect(activeDevice.function.stoppedState() == nil)
+
+  // Definite begin-flush backpressure leaves the exact request retained even
+  // though no host flush generation exists. That pre-operation state is not a
+  // quiesced queue either, so it is refused rather than silently dropped.
+  let backpressureHost = PmemPort()
+  backpressureHost.beginAllowed = false
+  let backpressureDevice = try #require(
+    VirtioPmem(queueSize: 4, vectors: 2, pageSize: 4096, host: backpressureHost))
+  let backpressureBridge = try enable(backpressureDevice)
+  backpressureHost.put(0, 1024, 8)
+  backpressureHost.put(8, 4, 4)
+  backpressureHost.put(12, 1, 2)
+  backpressureHost.put(14, 1, 2)
+  backpressureHost.put(16, 1040, 8)
+  backpressureHost.put(24, 4, 4)
+  backpressureHost.put(28, 2, 2)
+  for (index, byte) in flushRequest().enumerated() { backpressureHost.bytes[1024 + index] = byte }
+  backpressureHost.put(66, 1, 2)
+  #expect(backpressureBridge.write(address: base + 4096, width: 2, value: 0))
+  #expect(backpressureHost.beginCalls == 0 && backpressureHost.finishCalls == 0)
+  #expect(backpressureDevice.function.stoppedState() == nil)
 }

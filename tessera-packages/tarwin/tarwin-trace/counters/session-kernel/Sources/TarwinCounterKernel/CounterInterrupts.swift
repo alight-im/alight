@@ -26,6 +26,10 @@ public struct KernelCounterOverflowReport: Equatable, Sendable {
   public private(set) var busy: UInt64 = 0
   /// Samples lost because the owner had not consumed enough ring bytes.
   public private(set) var full: UInt64 = 0
+  /// Stored samples whose publication consumed a ring reader's waiting
+  /// indication. Each one is also reported through the bridge's wake callback
+  /// with the session owner the kernel composition must wake.
+  public private(set) var readerWakes: UInt64 = 0
 
   public init() {}
 
@@ -47,6 +51,10 @@ public struct KernelCounterOverflowReport: Equatable, Sendable {
     case .full: full += 1
     }
   }
+
+  mutating func recordReaderWake() {
+    readerWakes += 1
+  }
 }
 
 /// The architecture's canonical performance-counter interrupt bridge.
@@ -62,7 +70,12 @@ public struct KernelCounterOverflowReport: Equatable, Sendable {
 /// The caller supplies the machine time and interrupted-context facts exactly
 /// once for the pass. `target` is the identity the composition's
 /// `targetInScope` relation expects for the interrupted thread (normally the
-/// thread KOID; process membership is the relation's responsibility). Frame
+/// thread KOID; process membership is the relation's responsibility). When a
+/// stored sample consumes its ring's reader-sleeping indication, `wakeReader`
+/// receives that sample's counter token and session owner before the interrupt
+/// pass continues. The callback must be bounded and nonwaiting; it normally
+/// records or posts the composition's owner wake, rather than scanning session
+/// state in interrupt context. Frame
 /// and shadow-stack iterators are architecture-validated and bounded. The
 /// scratch buffer must be pinned kernel memory at least
 /// `PerformanceSampleLayout.recordBytes` long and must not be shared with
@@ -85,18 +98,23 @@ public func performanceCounterOverflow<Machine: CounterCallMachine>(
   targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
   frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
   shadowPC: (UInt64) -> UInt64?,
+  wakeReader: (UInt64, UInt64) -> Void = { _, _ in },
   scratch: UnsafeMutableRawBufferPointer
 ) -> KernelCounterOverflowReport {
   var report = KernelCounterOverflowReport()
   machine.withCpuCounters { counters in
     counters.overflow { token, precise in
-      let result = unsafe space.pointee.performanceOverflowSample(
+      let sample = unsafe space.pointee.performanceOverflowSampleDetailed(
         token: token, cpu: cpu, monotonicNanos: monotonicNanos, target: target,
         precise: precise, interruptedPC: interruptedPC,
         framePointer: framePointer, shadowStack: shadowStack, firstFrame: firstFrame,
         targetInScope: targetInScope, frameStep: frameStep, shadowPC: shadowPC,
         scratch: scratch)
-      report.record(result)
+      report.record(sample.write.result)
+      if sample.write.result == .stored, sample.write.wakeReader, sample.owner != 0 {
+        report.recordReaderWake()
+        wakeReader(token, sample.owner)
+      }
     }
   }
   return report

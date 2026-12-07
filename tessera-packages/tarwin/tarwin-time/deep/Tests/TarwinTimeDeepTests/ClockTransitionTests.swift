@@ -54,7 +54,7 @@ final class DeepClockTransitionTests: XCTestCase {
     guard let start,
       var clock = DeepTimePageClock(
         freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
-        verificationCounter: 0)
+        verificationCounter: { 0 })
     else {
       XCTFail("time page clock refused valid storage")
       throw XCTSkip("clock construction failed")
@@ -79,6 +79,165 @@ final class DeepClockTransitionTests: XCTestCase {
           return try body(&clock, &lane, &hardware)
         }
       }
+    }
+  }
+
+  private func withUTCClockComposition<Result>(
+    utcCapacity: Int = 8,
+    _ body: (inout DeepTimePageClock, inout DeepTimerLane, inout DeepUTCTimerQueue,
+      DeepDeadlineKey, inout TransitionHardware) throws -> Result
+  ) throws -> Result {
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { bytes.deallocate() }
+    let start = DeepClockStart(
+      calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
+      reference: nil, originCounter: 0)
+    guard let start,
+      var clock = DeepTimePageClock(
+        freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
+        verificationCounter: { 0 })
+    else {
+      XCTFail("time page clock refused valid storage")
+      throw XCTSkip("clock construction failed")
+    }
+    XCTAssertTrue(clock.update(.stepUTC(20_000), counter: 0, authorizedBy: 7))
+
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
+    var bootSlots = Array(repeating: TimerSlot(), count: 8)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 4)
+    var utcSlots = Array(repeating: TimerSlot(), count: utcCapacity)
+    return try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+            guard let identities = DeepTimerLaneIdentities(
+              monotonicQueue: 111, bootQueue: 222, center: 333),
+              var lane = DeepTimerLane(
+                monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+                centerStorage: centerStorage, identities: identities, wakesSystem: true),
+              var queue = DeepUTCTimerQueue(
+                storage: utcStorage, identity: 444, wakesSystem: true),
+              let key = lane.registerDeadlineSource(token: 5, domain: .boot)
+            else {
+              XCTFail("typed UTC clock composition refused valid fixed storage")
+              throw XCTSkip("composition construction failed")
+            }
+            var hardware = TransitionHardware()
+            return try body(&clock, &lane, &queue, key, &hardware)
+          }
+        }
+      }
+    }
+  }
+
+  /// The typed UTC transition is the canonical external-projection form of
+  /// an awake clock correction: the deadline remains 20,100 UTC while the
+  /// step makes its corrected Boot projection 50 ns in the future. The
+  /// comparator must program that corrected projection, not the pre-step 100.
+  func testTypedUTCClockTransitionRepublishesProjectionBeforeComparatorRepair() throws {
+    try withUTCClockComposition { clock, lane, queue, key, hardware in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 91))
+      XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+
+      let result = queue.stepUTCAndRefreshLane(
+        to: 20_050, clock: &clock, into: &lane, key: key,
+        hardware: &hardware, authorizedBy: 7)
+      XCTAssertEqual(
+        result,
+        .applied(DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .armed(counter: 50, changed: true, uncertain: false))))
+      XCTAssertEqual(hardware.programmed, 50)
+      XCTAssertEqual(clock.read(counter: { 0 })?.utc, 20_050)
+    }
+  }
+
+  /// A registration in the wrong clock domain cannot become UTC projection
+  /// evidence merely because the typed composition knows the queue is UTC.
+  /// The clock publication is not rolled back; the resulting refresh carries
+  /// exact false publication evidence instead of acknowledging stale state.
+  func testTypedUTCClockTransitionRefusesAWrongDomainProjection() throws {
+    try withUTCClockComposition { clock, lane, queue, _, hardware in
+      let wrong = try XCTUnwrap(lane.registerDeadlineSource(token: 6, domain: .monotonic))
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 92))
+
+      let result = queue.stepUTCAndRefreshLane(
+        to: 20_050, clock: &clock, into: &lane, key: wrong,
+        hardware: &hardware, authorizedBy: 7)
+      guard case .applied(let refresh) = result else {
+        XCTFail("wrong-domain registration rejected the clock publication itself")
+        return
+      }
+      XCTAssertFalse(refresh.publicationsCurrent)
+      XCTAssertEqual(clock.read(counter: { 0 })?.utc, 20_050)
+    }
+  }
+
+  /// UTC deadlines continue in wall-clock time across sleep. After a 1,000 ns
+  /// sleep, a deadline that was 100 ns in the future when the machine entered
+  /// sleep is due immediately; typed resume republication must turn it into
+  /// fire-now evidence rather than preserving the pre-sleep compare word.
+  func testTypedUTCResumeRefreshMakesAWakeExpiredDeadlineImmediate() throws {
+    try withUTCClockComposition { clock, lane, queue, key, hardware in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 93))
+      XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+      _ = try XCTUnwrap(
+        queue.refreshLaneAfterClockPublication(
+          clock: clock, into: &lane, key: key, hardware: &hardware))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      XCTAssertEqual(
+        deepSuspendClockAndLane(
+          clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9),
+        .suspended(comparatorDisarmed: true))
+      hardware.counter = 200
+      let result = queue.resumeClockAndRefreshLane(
+        sleptNS: 1_000, clock: &clock, into: &lane, key: key,
+        hardware: &hardware, authorizedBy: 9)
+      XCTAssertEqual(
+        result,
+        .resumed(DeepLaneClockRefresh(
+          publicationsCurrent: true, comparator: .fireNow)))
+    }
+  }
+
+  /// The typed interrupt-safe transition is a real critical section, not a
+  /// wrapper that restores before programming. Ordering is the behavior:
+  /// masking is first, restoration is last and the corrected compare program
+  /// happens between them.
+  func testTypedUTCInterruptTransitionRestoresOnlyAfterProgramming() throws {
+    try withUTCClockComposition { clock, lane, queue, key, hardware in
+      let recorder = TransitionInterruptRecorder()
+      hardware.recorder = recorder
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        queue.arm(deadlineUTC: 20_100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 94))
+
+      let result = queue.stepUTCAndRefreshLaneInterrupts(
+        to: 20_050, clock: &clock, into: &lane, key: key,
+        hardware: &hardware, authorizedBy: 7,
+        mask: recorder.mask, restore: recorder.restore)
+      guard case .applied = result else {
+        XCTFail("typed interrupt transition was rejected: \(result)")
+        return
+      }
+      XCTAssertEqual(recorder.events.first, "mask")
+      XCTAssertEqual(recorder.events.last, "restore(91)")
+      XCTAssertTrue(recorder.events.contains("program(50)"))
     }
   }
 
@@ -505,6 +664,46 @@ final class DeepClockTransitionTests: XCTestCase {
           refresh.comparator, .armed(counter: 700, changed: true, uncertain: false))
         XCTAssertEqual(hardware.programmed, 700)
       }
+    }
+  }
+
+  /// Typed UTC refresh remains root-only at queue scale: arming 1,024 UTC
+  /// timers builds the indexed queue, while each measured refresh republishes
+  /// only the coalesced earliest projection and repairs the comparator once.
+  func testTypedUTCLaneRefreshBenchmark() throws {
+    try withUTCClockComposition(utcCapacity: 1_024) { clock, lane, queue, key, hardware in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      for index in 0..<1_024 {
+        XCTAssertNotNil(
+          queue.arm(
+            deadlineUTC: 30_000 + UInt64(index) * 17,
+            clock: clocks, counter: 0, tolerance: .strict,
+            cookie: UInt64(index + 1)))
+      }
+      XCTAssertTrue(queue.publish(into: &lane, key: key, clock: clocks, counter: 0))
+      withUnsafeMutablePointer(to: &clock) { clockPointer in
+        withUnsafeMutablePointer(to: &lane) { lanePointer in
+          withUnsafeMutablePointer(to: &queue) { queuePointer in
+            let queueAddress = UnsafeMutableRawPointer(queuePointer)
+            measure {
+              let measuredQueue = unsafe queueAddress.assumingMemoryBound(
+                to: DeepUTCTimerQueue.self)
+              var current = false
+              for _ in 0..<1_024 {
+                if let refresh = measuredQueue.pointee.refreshLaneAfterClockPublication(
+                  clock: clockPointer.pointee, into: &lanePointer.pointee,
+                  key: key, hardware: &hardware)
+                {
+                  current = refresh.publicationsCurrent
+                }
+              }
+              XCTAssertTrue(current)
+            }
+          }
+        }
+      }
+      XCTAssertNotNil(hardware.programmed)
     }
   }
 

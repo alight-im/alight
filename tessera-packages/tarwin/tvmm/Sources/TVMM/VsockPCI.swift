@@ -366,7 +366,7 @@ private final class VsockBackend: VirtioPCIBackend {
   // machine tells the guest of a transport reset (virtio 1.3 §5.10.6.6)
   // and the guest closes them.
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    guard retainedPackets.isEmpty, stoppedMasterMatches(master, function: function) else { return nil }
     return encodeQueues((0..<VirtioVsock.queueCount).map { pumps[$0] }, master: master)
   }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {

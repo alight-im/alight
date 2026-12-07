@@ -99,8 +99,33 @@ private func withMachineVerifier<R>(
           unsafe machine.probeImageStanding(image: imageBytes, signature: signatureBytes)
         }
       }
+      let validAdmission = image.withUnsafeBytes { imageBytes in
+        signature.withUnsafeBytes { signatureBytes in
+          unsafe machine.probeImageAdmission(
+            image: imageBytes, signature: signatureBytes, architecture: .x64,
+            hardening: verifiedTestHardening, train: verifiedTestTrain)
+        }
+      }
+      let refusedAdmission = image.withUnsafeBytes { imageBytes in
+        tamperedSignature.withUnsafeBytes { signatureBytes in
+          unsafe machine.probeImageAdmission(
+            image: imageBytes, signature: signatureBytes, architecture: .x64,
+            hardening: verifiedTestHardening, train: verifiedTestTrain)
+        }
+      }
       #expect(valid == .authentic)
       #expect(refused == .refused)
+      guard case .authentic(let layout, let manifest) = validAdmission else {
+        Issue.record("verified machine admission refused an authentic canonical image")
+        return
+      }
+      #expect(manifest.train == verifiedTestTrain)
+      #expect(manifest.hardening == verifiedTestHardening)
+      #expect(layout.manifestLength == manifest.byteCount)
+      guard case .unsigned = refusedAdmission else {
+        Issue.record("verified machine admission accepted a tampered signature")
+        return
+      }
     }
   }
 }

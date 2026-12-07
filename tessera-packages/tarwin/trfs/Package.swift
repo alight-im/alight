@@ -53,6 +53,8 @@ let package = Package(
       name: "VirtioFSTests",
       dependencies: [
         "TarwinVirtioFS", "TarwinReadOnlyFS", "TarwinFsWire",
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "VirtioGuest", package: "VirtioGuest"),
       ], path: "tests/VirtioFSTests"),
     .testTarget(

@@ -78,8 +78,11 @@ public struct KernelCounterInterruptLanes: @unchecked Sendable {
 /// nonfaulting word readers for those two memory kinds. Everything that can
 /// be centralized is centralized here: scratch selection, target scope
 /// membership, frame/return-stack validation, chain cap
-/// behavior, backend presence, PMU acknowledgment ordering and exact loss
-/// accounting.
+/// behavior, backend presence, PMU acknowledgment ordering, exact loss
+/// accounting and reader-wake routing. `wakeReader` receives token and
+/// session owner for every stored sample that consumed a ring's waiting
+/// indication; it is bounded and nonwaiting exactly as in the lower-level
+/// bridge.
 ///
 /// `frameWalker` and `returnStack` are independent because an architecture
 /// may have either, both or neither in the interrupted context. A nil walker
@@ -105,7 +108,8 @@ public func performanceCounterOverflowWithWalkers<Machine: CounterCallMachine>(
   interruptedPC: UInt64, firstFrame: UInt64,
   frameWalker: PerformanceFrameWalker?, returnStack: PerformanceReturnStack?,
   readFrameWord: (UInt64) -> UInt64?,
-  readShadowWord: (UInt64) -> UInt64?
+  readShadowWord: (UInt64) -> UInt64?,
+  wakeReader: (UInt64, UInt64) -> Void = { _, _ in }
 ) -> KernelCounterOverflowReport? {
   guard let scratch = lanes.scratch(forCPU: cpu) else { return nil }
   return performanceCounterOverflow(
@@ -127,5 +131,6 @@ public func performanceCounterOverflowWithWalkers<Machine: CounterCallMachine>(
       guard let returnStack else { return nil }
       return returnStack.pc(at: index, readWord: readShadowWord)
     },
+    wakeReader: wakeReader,
     scratch: scratch)
 }

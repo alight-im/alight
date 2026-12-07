@@ -84,6 +84,25 @@ private func term(for refusal: ProbeRefusal) -> ProbeTerm {
 /// for `architecture` (PR-044): its target features rule out every register
 /// a hit does not own, and on x64 it keeps no red zone. A function without
 /// attributes has the target's defaults, which include those registers.
+
+/// Whether the module carries the control-flow facts the exact backend must
+/// lower into object compatibility properties. These are semantic LLVM module
+/// flags, not compile-command evidence: the backend consumes them from the
+/// verified byte string, so verification has to require them before that byte
+/// string is admitted as probe input.
+func insideControlFlowModule(_ module: IRModule, _ architecture: ProbeArchitecture) -> Bool {
+  switch architecture {
+  case .aarch64:
+    // Return signing is function-attribute/machine-instruction evidence.
+    return true
+  case .x64:
+    return module.controlFlowBranch && module.controlFlowReturn
+  case .rv64:
+    return module.controlFlowBranch && module.controlFlowReturn
+      && module.controlFlowBranchLabelScheme == "unlabeled"
+  }
+}
+
 func insideCodeModel(_ group: IRAttributeGroup?, _ architecture: ProbeArchitecture) -> Bool {
   guard let group, let features = group.features else { return false }
   var enabled: Set<Substring> = []
@@ -111,6 +130,21 @@ func insideCodeModel(_ group: IRAttributeGroup?, _ architecture: ProbeArchitectu
   case .rv64: vector = ["q", "zfh", "zfhmin", "zve32x", "zve64x", "zfinx", "zdinx"]
   }
   for feature in vector where enabled.contains(feature) { return false }
+  if architecture == .rv64 {
+    // Forward and backward control-flow integrity are part of the probe code
+    // model, not optional machine conveniences. LLVM spells both extensions
+    // with the experimental prefix while they are ratified in that form;
+    // accept the nonexperimental spelling as well so the verifier is not
+    // tied to one toolchain's transition point. An explicit disable of either
+    // spelling always loses to the other spelling's enable: the target attrs
+    // are ordered compiler evidence, not a place for ambiguous interpretation.
+    func controlFlowFeature(_ stable: Substring) -> Bool {
+      let experimental = Substring("experimental-" + String(stable))
+      return (enabled.contains(stable) || enabled.contains(experimental))
+        && !disabled.contains(stable) && !disabled.contains(experimental)
+    }
+    guard controlFlowFeature("zicfilp"), controlFlowFeature("zicfiss") else { return false }
+  }
   return true
 }
 
@@ -270,6 +304,9 @@ struct ProbeLowerer {
     let returned = verdicts[entry] ?? 0x80
     let function = module.functions[entry]
     if returned & 0x80 != 0 { root = sequence(root, refuse(.verdict, function, function.line)) }
+    if !insideControlFlowModule(module, architecture) {
+      root = sequence(root, refuse(.codeModel, function, function.line))
+    }
     // Every function the entry reaches is in the image, so each has to be
     // compiled under the probe code model.
     for reached in state.keys.sorted() {

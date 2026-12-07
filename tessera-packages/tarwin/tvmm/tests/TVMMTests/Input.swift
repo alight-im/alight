@@ -208,9 +208,12 @@ private final class InputPort: QueueTestRAM, InputHost {
   #expect(host.statusCalls == 1 && host.acceptedStatus.isEmpty)
   #expect(host.schedules.last?.0 == 1 && host.schedules.last?.1 == true)
   #expect(host.load16Acquire(386) == 0)
+  #expect(device.function.stoppedState() == nil)
 
-  // New status credit retries the same head; successful input-direction use
-  // length is zero because the device wrote nothing.
+  // New status credit retries the same head and the exact bytes validated
+  // before backpressure. The chain is still driver-owned, so writes racing
+  // that ownership must not become a different command.
+  for index in 1152..<1168 { host.bytes[index] = 0xff }
   host.acceptStatusResult = true
   #expect(device.resume(queue: 1))
   #expect(host.acceptedStatus == [[key, sync]])

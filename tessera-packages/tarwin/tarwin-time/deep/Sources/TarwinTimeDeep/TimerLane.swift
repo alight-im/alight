@@ -196,6 +196,10 @@ public struct DeepTimerLane: ~Copyable {
   private var center: DeepDeadlineCenter
   private var tickless: DeepTicklessCPU
   private let monotonicSource, bootSource: DeepDeadlineKey
+  /// Nonzero kernel-private identities bound to the lane's two queues and
+  /// center. CPU-offline evidence carries these words so a quiesce proof
+  /// cannot be paired accidentally with another lane's storage.
+  public let identities: DeepTimerLaneIdentities
 
   /// Construct a lane over storage its caller pinned for the lane's whole
   /// lifetime. `wakesSystem` is the lane's wake-source capability; individual
@@ -232,12 +236,67 @@ public struct DeepTimerLane: ~Copyable {
     tickless = DeepTicklessCPU()
     self.monotonicSource = monotonicSource
     self.bootSource = bootSource
+    self.identities = identities
   }
 
   /// The number of live timers in both lane-owned queues. Additional center
   /// registrations are sources, not individual timers, and are not included.
   @_semantics("tarwin.context.any")
   public var timerCount: Int { monotonicTimers.count + bootTimers.count }
+
+  /// Live timers in one lane-owned clock domain. Bulk CPU-offline preflight
+  /// uses the per-domain count because Monotonic and Boot backing are
+  /// independent fixed stores even when their capacities happen to be equal.
+  @_semantics("tarwin.context.any")
+  public func timerCount(on domain: DeepDeadlineDomain) -> Int {
+    switch domain {
+    case .monotonic: return monotonicTimers.count
+    case .boot: return bootTimers.count
+    }
+  }
+
+  /// Visit each live timer cookie in one lane-owned clock domain exactly
+  /// once. The underlying deadline heap's live prefix means cost is
+  /// proportional to active timers rather than pinned backing capacity. Heap
+  /// order is audit evidence only, never a firing-order guarantee.
+  @_semantics("tarwin.context.any")
+  public func forEachActiveCookie(on domain: DeepDeadlineDomain, _ body: (UInt64) -> Void) {
+    switch domain {
+    case .monotonic: monotonicTimers.forEachActiveCookie(body)
+    case .boot: bootTimers.forEachActiveCookie(body)
+    }
+  }
+
+  /// Visit every live lane-owned timer cookie exactly once, tagged with the
+  /// clock domain that owns it. The Monotonic partition is enumerated before
+  /// the Boot partition as fixed audit evidence; because the clocks are
+  /// distinct, that ordering carries no cross-clock firing-order meaning.
+  @_semantics("tarwin.context.any")
+  public func forEachActiveCookie(_ body: (DeepDeadlineDomain, UInt64) -> Void) {
+    monotonicTimers.forEachActiveCookie { body(.monotonic, $0) }
+    bootTimers.forEachActiveCookie { body(.boot, $0) }
+  }
+
+  private static func canAcceptAllForOffline(
+    source: borrowing OneShotTimers, destination: borrowing OneShotTimers
+  ) -> Bool {
+    destination.canAcceptAllTimersForCPUOffline(from: source)
+  }
+
+  /// Whether this lane can accept every lane-owned timer of `source` without
+  /// one destructive export failing for queue-state reasons. The check is
+  /// exact preflight, not a sample: per domain it requires equal clock
+  /// bindings, enough free slots, enough unused generations, and wake
+  /// capability for every wake-marked timer. It does not prove anything
+  /// about external center registrations, whose owners must join CPU-offline
+  /// evacuation separately.
+  @_semantics("tarwin.context.any")
+  public func canAcceptAllTimersForCPUOffline(from source: borrowing DeepTimerLane) -> Bool {
+    guard identities != source.identities else { return false }
+    return Self.canAcceptAllForOffline(
+      source: source.monotonicTimers, destination: monotonicTimers)
+      && Self.canAcceptAllForOffline(source: source.bootTimers, destination: bootTimers)
+  }
 
   /// Whether any source registered in the lane's center currently cannot
   /// prove its next instant. Idle policy treats this as a zero-length idle

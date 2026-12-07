@@ -197,3 +197,51 @@ public func deepParavirtualAdmitSecondary(
   guard snapshot.machineStable else { return .machineUnstable }
   return .admitted(snapshot)
 }
+
+/// Admit one secondary virtual CPU and record successful membership in the
+/// machine clock-epoch table as one operation. This is the paravirtual form
+/// of the joined bare-metal admission composition: epoch-driven clock
+/// refresh consumes the same table on every machine, while the evidence that
+/// creates membership remains architecture-correct. No raw-counter rendezvous
+/// is run across virtual CPUs.
+///
+/// Failure outcomes are returned exactly. Missing clock evidence is machine
+/// construction evidence and writes no per-CPU state; a torn scaling copy and
+/// missing machine stability are recorded as distinct refused CPU evidence
+/// because both were measured through this vCPU's own lane. Successful
+/// admission is stable membership in the epoch and must be impossible to
+/// lose, so the table recording result is returned beside every measured
+/// outcome. `.cpuOutOfRange` means the lane's vCPU identity does not fit the
+/// table's dense index space; `.foreignEpoch` means the table is not the
+/// synthetic one-nanosecond clock epoch this proof belongs to.
+@_semantics("tarwin.context.any")
+public func deepParavirtualAdmitSecondary(
+  into table: borrowing DeepMachineClockAdmission,
+  lane: X64ParavirtualClockLane, hypervisor: ParavirtualHypervisor?,
+  counter: () -> UInt64, barrier: () -> Void
+) -> (outcome: DeepParavirtualAdmissionOutcome, recording: DeepClockAdmissionRecordRefusal?) {
+  let outcome = deepParavirtualAdmitSecondary(
+    lane: lane, hypervisor: hypervisor, counter: counter, barrier: barrier)
+  if outcome == .noClockEvidence {
+    // Missing clock-feature evidence is construction evidence for the whole
+    // machine, not measurement evidence about this vCPU. There is no exact
+    // per-CPU refusal to write.
+    return (outcome, nil)
+  }
+  guard let cpu = Int(exactly: lane.cpu) else { return (outcome, .cpuOutOfRange) }
+  let recordingOutcome: DeepClockAdmissionOutcome
+  switch outcome {
+  case .admitted(let snapshot):
+    guard let proof = DeepCounterEpochProof.paravirtual(
+      cpu: cpu, frequency: ParavirtualSyntheticClock.frequency, snapshot: snapshot)
+    else { return (.machineUnstable, nil) }
+    recordingOutcome = .admitted(proof)
+  case .scaleUnreadable:
+    recordingOutcome = .scalePublicationUnreadable
+  case .machineUnstable:
+    recordingOutcome = .hostMachineUnstable
+  case .noClockEvidence:
+    return (outcome, nil)
+  }
+  return (outcome, table.record(cpu: cpu, outcome: recordingOutcome))
+}

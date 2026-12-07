@@ -27,6 +27,12 @@ public enum DeepCounterEpochEvidence: Equatable, Sendable {
   /// Membership proven by the two-round `CounterExchange` rendezvous that
   /// began at `firstRound` of the admitting pair's exchange.
   case rendezvous(firstRound: UInt64)
+  /// Membership proven by the host's stable paravirtual clock contract at
+  /// one unchanged-scale snapshot through the admitted virtual CPU's own
+  /// lane. The raw architectural `counter` and converted `systemTime` are
+  /// carried as evidence of exactly that admission sample; they are not a
+  /// frequency measurement and are never compared across virtual CPUs.
+  case paravirtualStability(counter: UInt64, systemTime: UInt64)
 }
 
 /// Proof that one CPU shares the machine's one counter epoch. The token
@@ -56,6 +62,21 @@ public struct DeepCounterEpochProof: Equatable, Sendable {
     self.cpu = cpu
     self.frequency = frequency
     self.evidence = evidence
+  }
+
+  /// Construct host-stability membership evidence inside the package. The
+  /// machine-stable snapshot requirement is part of the token rather than a
+  /// caller convention; per-CPU-only paravirtual evidence cannot become
+  /// machine-clock membership even inside a composition.
+  @_semantics("tarwin.context.any")
+  static func paravirtual(
+    cpu: Int, frequency: UInt64, snapshot: ParavirtualCounterSnapshot
+  ) -> DeepCounterEpochProof? {
+    guard snapshot.machineStable else { return nil }
+    return DeepCounterEpochProof(
+      cpu: cpu, frequency: frequency,
+      evidence: .paravirtualStability(
+        counter: snapshot.counter, systemTime: snapshot.systemTime))
   }
 }
 
@@ -138,6 +159,13 @@ public enum DeepClockAdmissionOutcome: Equatable, Sendable {
   case roundsExhausted
   /// The machine clock frequency cannot size a synchronization policy.
   case invalidFrequency
+  /// Host scaling evidence was torn while a paravirtual secondary CPU was
+  /// being sampled. The CPU is measured only as lacking stable host
+  /// publication at that instant; a later retry is meaningful.
+  case scalePublicationUnreadable
+  /// Host evidence was readable but did not carry the machine-wide stable
+  /// clock contract a paravirtual machine clock requires.
+  case hostMachineUnstable
 
   /// The proof token, exactly when admission succeeded.
   @_semantics("tarwin.context.any")
@@ -214,24 +242,47 @@ public struct DeepClockAdmissionSlot: Equatable, Sendable {
   public static let refusedNoAnswer: UInt8 = 2
   public static let refusedOutsideBracket: UInt8 = 3
   public static let refusedNotAdvancing: UInt8 = 4
+  /// Paravirtual host scaling publication was torn during the CPU's own
+  /// lane sample.
+  public static let refusedScalePublicationUnreadable: UInt8 = 5
+  /// Readable paravirtual host evidence lacked machine-wide clock stability.
+  public static let refusedHostMachineUnstable: UInt8 = 6
   /// Whether the rendezvous was the evidence (secondary) or the epoch
   /// definition was (boot CPU). Zero when no admission concluded.
   public fileprivate(set) var state: UInt8
   /// Whether the recorded membership or refusal came from the epoch-
   /// defining boot CPU. Meaningful only beside `admittedState`.
   public fileprivate(set) var isEpochDefinition: Bool
+  /// Whether admitted membership came from host stable-clock evidence rather
+  /// than the bare-metal rendezvous. Meaningful only beside `admittedState`.
+  public fileprivate(set) var isParavirtualStability: Bool
   /// The frequency the concluded admission was measured in.
   public fileprivate(set) var frequency: UInt64
   /// The first round of the rendezvous that admitted the CPU. Zero when the
-  /// CPU is not admitted or was admitted by epoch definition.
+  /// CPU is not admitted through rendezvous evidence.
   public fileprivate(set) var firstRound: UInt64
+  /// The raw architectural counter sample of host-stability admission. Zero
+  /// when the CPU is not admitted through paravirtual evidence.
+  public fileprivate(set) var paravirtualCounter: UInt64
+  /// The paravirtual system time of host-stability admission. Zero when the
+  /// CPU is not admitted through paravirtual evidence.
+  public fileprivate(set) var paravirtualSystemTime: UInt64
+  /// Whether this admitted CPU is a target of future machine clock-refresh
+  /// generations. Membership evidence and participation are deliberately
+  /// separate: taking a CPU offline does not erase the epoch proof, but the
+  /// offline CPU cannot owe a lane repair it is no longer executing.
+  public fileprivate(set) var participatesInRefresh: Bool
 
   @_semantics("tarwin.context.any")
   public init() {
     state = 0
     isEpochDefinition = false
+    isParavirtualStability = false
     frequency = 0
     firstRound = 0
+    paravirtualCounter = 0
+    paravirtualSystemTime = 0
+    participatesInRefresh = false
   }
 }
 
@@ -245,6 +296,10 @@ public enum DeepClockAdmissionRecordRefusal: Equatable, Sendable {
   /// The outcome's frequency is not the machine clock's frequency, so the
   /// proof or refusal belongs to a different epoch than this table records.
   case foreignEpoch
+  /// The admission proof names a different CPU than the table slot it was
+  /// presented for. Cross-CPU evidence is never membership evidence: the
+  /// slot remains exactly as it was.
+  case proofCPUMismatch
   /// The CPU is already admitted in this epoch. Membership in one counter
   /// epoch is stable evidence: a second admission cannot add to it, and
   /// overwriting it would erase the rounds the first one consumed. A CPU
@@ -255,6 +310,49 @@ public enum DeepClockAdmissionRecordRefusal: Equatable, Sendable {
   /// Round exhaustion is not per-CPU evidence and is never recorded as one:
   /// the CPU remains unmeasured, exactly the state its slot already has.
   case unmeasurable
+}
+
+/// One CPU's participation in future machine clock-refresh generations.
+/// Participation is narrower than epoch membership: an admitted CPU can be
+/// temporarily withheld while offline or quiescent, while an unproven CPU can
+/// never participate. The distinction is exact because a clock transition must
+/// not confuse "does not share this counter epoch" with "shares it but is not
+/// currently executing lane repairs".
+public enum DeepClockRefreshParticipation: Equatable, Sendable {
+  /// The CPU is admitted and future refresh generations must capture it.
+  case participating
+  /// The CPU is admitted but deliberately absent from future captures. Any
+  /// generation already captured before the withholding remains owed by the
+  /// offline transition's serialization; withholding is never retroactive
+  /// cancellation evidence.
+  case withheld
+  /// No concluded admission proved this CPU's membership in the epoch.
+  case unproven
+  /// The CPU identity lies outside the machine table.
+  case outOfRange
+}
+
+/// Exact outcome of withholding one CPU from future machine clock-refresh
+/// generations. The operation is idempotent because CPU-offline composition
+/// can be retried after an unrelated refusal, but the first transition and a
+/// repeated no-op remain distinct evidence.
+public enum DeepClockRefreshWithholding: Equatable, Sendable {
+  /// The CPU was participating and is now withheld from future captures.
+  case withheld
+  /// The CPU was already withheld; nothing changed.
+  case alreadyWithheld
+  /// The CPU identity lies outside the machine table.
+  case cpuOutOfRange
+  /// A CPU without epoch proof cannot be given or denied refresh participation.
+  case unproven
+}
+
+/// Internal evidence produced when a refreshed CPU rejoins future refresh
+/// generations. Callers outside the package use
+/// `deepAdmitRefreshedClockCPU`, which performs the lane repair before this
+/// mutation can exist.
+struct DeepClockRefreshAdmissionMutation: Equatable, Sendable {
+  let previouslyParticipating: Bool
 }
 
 /// Result of selecting the CPUs admitted to a machine clock epoch.
@@ -275,6 +373,23 @@ public struct DeepClockAdmissionSelection: Equatable, Sendable {
   }
 }
 
+/// Result of selecting admitted CPUs that currently participate in machine
+/// clock refreshes. As with admission selection, the complete participant
+/// count is carried beside the written count so a short output buffer is
+/// exact truncation evidence.
+public struct DeepClockRefreshParticipantSelection: Equatable, Sendable {
+  public let written: Int
+  public let participants: Int
+
+  public var truncated: Bool { written != participants }
+
+  @_semantics("tarwin.context.any")
+  public init(written: Int, participants: Int) {
+    self.written = written
+    self.participants = participants
+  }
+}
+
 /// Machine-wide exact evidence of which CPUs share the one counter epoch.
 /// Fixed capacity, indexed directly by CPU identity: membership of one CPU
 /// is a constant-cost read at every machine scale, never a scan of other
@@ -288,6 +403,14 @@ public struct DeepClockAdmissionSelection: Equatable, Sendable {
 /// so recording is a plain mutation. Readout for clock-refresh target
 /// selection happens under the same machine serialization the rendezvous
 /// itself requires.
+///
+/// The table also owns refresh participation, which is narrower than epoch
+/// membership. Offline or otherwise quiesced CPUs keep their proof but are
+/// withheld from future rendezvous captures; a returning CPU rejoins only
+/// through the package composition that refreshes its lane and comparator
+/// first. This separation prevents a clock transition either from waiting
+/// forever on a CPU that cannot execute or from erasing stable epoch evidence
+/// merely because the CPU is temporarily offline.
 @safe
 public struct DeepMachineClockAdmission: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<DeepClockAdmissionSlot>
@@ -324,6 +447,10 @@ public struct DeepMachineClockAdmission: ~Copyable {
     unsafe slots[bootCPU].state = DeepClockAdmissionSlot.admittedState
     unsafe slots[bootCPU].isEpochDefinition = true
     unsafe slots[bootCPU].frequency = frequency
+    // The boot CPU publishes the epoch while executing, so it starts as a
+    // refresh participant. A later CPU-offline transition can withhold it
+    // without erasing the epoch-definition membership.
+    unsafe slots[bootCPU].participatesInRefresh = true
   }
 
   private func slotInRange(_ cpu: Int) -> Bool {
@@ -344,10 +471,22 @@ public struct DeepMachineClockAdmission: ~Copyable {
     guard slotInRange(cpu) else { return .cpuOutOfRange }
     switch outcome {
     case .admitted(let proof):
+      guard proof.cpu == cpu else { return .proofCPUMismatch }
       guard proof.frequency == frequency else { return .foreignEpoch }
       guard unsafe slots[cpu].state != DeepClockAdmissionSlot.admittedState
       else { return .alreadyAdmitted }
-      guard case .rendezvous(let firstRound) = proof.evidence else {
+      var firstRound = UInt64(0)
+      var paravirtualCounter = UInt64(0)
+      var paravirtualSystemTime = UInt64(0)
+      var isParavirtualStability = false
+      switch proof.evidence {
+      case .rendezvous(let round):
+        firstRound = round
+      case .paravirtualStability(let counter, let systemTime):
+        isParavirtualStability = true
+        paravirtualCounter = counter
+        paravirtualSystemTime = systemTime
+      case .clockDefinition:
         // Epoch-definition membership enters the table through the binding
         // initializer alone; a rendezvous-less proof here means the caller
         // constructed boot evidence for a non-boot CPU.
@@ -355,8 +494,17 @@ public struct DeepMachineClockAdmission: ~Copyable {
       }
       unsafe slots[cpu].state = DeepClockAdmissionSlot.admittedState
       unsafe slots[cpu].isEpochDefinition = false
+      unsafe slots[cpu].isParavirtualStability = isParavirtualStability
       unsafe slots[cpu].frequency = proof.frequency
       unsafe slots[cpu].firstRound = firstRound
+      unsafe slots[cpu].paravirtualCounter = paravirtualCounter
+      unsafe slots[cpu].paravirtualSystemTime = paravirtualSystemTime
+      // A CPU that has just passed the CPU-online rendezvous is executing
+      // and joins future refresh generations immediately. If a clock
+      // transition was published while it was being admitted, CPU-online
+      // serialization cannot interleave the two operations; the catch-up
+      // composition covers a CPU returning after having been withheld.
+      unsafe slots[cpu].participatesInRefresh = true
       return nil
     case .noAnswer:
       return recordRefusal(cpu: cpu, state: DeepClockAdmissionSlot.refusedNoAnswer)
@@ -364,6 +512,11 @@ public struct DeepMachineClockAdmission: ~Copyable {
       return recordRefusal(cpu: cpu, state: DeepClockAdmissionSlot.refusedOutsideBracket)
     case .notAdvancing:
       return recordRefusal(cpu: cpu, state: DeepClockAdmissionSlot.refusedNotAdvancing)
+    case .scalePublicationUnreadable:
+      return recordRefusal(
+        cpu: cpu, state: DeepClockAdmissionSlot.refusedScalePublicationUnreadable)
+    case .hostMachineUnstable:
+      return recordRefusal(cpu: cpu, state: DeepClockAdmissionSlot.refusedHostMachineUnstable)
     case .roundsExhausted:
       return .unmeasurable
     case .invalidFrequency:
@@ -376,8 +529,12 @@ public struct DeepMachineClockAdmission: ~Copyable {
     else { return .alreadyAdmitted }
     unsafe slots[cpu].state = state
     unsafe slots[cpu].isEpochDefinition = false
+    unsafe slots[cpu].isParavirtualStability = false
     unsafe slots[cpu].frequency = frequency
     unsafe slots[cpu].firstRound = 0
+    unsafe slots[cpu].paravirtualCounter = 0
+    unsafe slots[cpu].paravirtualSystemTime = 0
+    unsafe slots[cpu].participatesInRefresh = false
     return nil
   }
 
@@ -403,8 +560,15 @@ public struct DeepMachineClockAdmission: ~Copyable {
     guard slotInRange(cpu), unsafe slots[cpu].state == DeepClockAdmissionSlot.admittedState
     else { return nil }
     let slot = unsafe slots[cpu]
-    let evidence: DeepCounterEpochEvidence = slot.isEpochDefinition
-      ? .clockDefinition : .rendezvous(firstRound: slot.firstRound)
+    let evidence: DeepCounterEpochEvidence
+    if slot.isEpochDefinition {
+      evidence = .clockDefinition
+    } else if slot.isParavirtualStability {
+      evidence = .paravirtualStability(
+        counter: slot.paravirtualCounter, systemTime: slot.paravirtualSystemTime)
+    } else {
+      evidence = .rendezvous(firstRound: slot.firstRound)
+    }
     return DeepCounterEpochProof(cpu: cpu, frequency: slot.frequency, evidence: evidence)
   }
 
@@ -430,6 +594,79 @@ public struct DeepMachineClockAdmission: ~Copyable {
       written &+= 1
     }
     return DeepClockAdmissionSelection(written: written, admitted: admitted)
+  }
+
+  /// One CPU's exact participation in future machine clock-refresh captures.
+  /// This is deliberately a different question from `proof(forCPU:)`: the
+  /// proof is epoch membership evidence, while participation says whether the
+  /// CPU is currently executing lane repair and therefore may owe a future
+  /// rendezvous acknowledgment.
+  @_semantics("tarwin.context.any")
+  public func refreshParticipation(forCPU cpu: Int) -> DeepClockRefreshParticipation {
+    guard slotInRange(cpu) else { return .outOfRange }
+    guard unsafe slots[cpu].state == DeepClockAdmissionSlot.admittedState else { return .unproven }
+    return unsafe slots[cpu].participatesInRefresh ? .participating : .withheld
+  }
+
+  /// Withhold an admitted CPU from future machine clock-refresh captures.
+  /// The CPU-offline transition calls this only after the target has handled
+  /// or been removed from every already-active generation by the offline
+  /// serialization. Withholding is prospective only: it never cancels a
+  /// ticket captured before this operation, because rewriting an active
+  /// generation would destroy the exact acknowledgment evidence remote CPUs
+  /// may already be serving.
+  ///
+  /// Epoch membership is not erased. When the CPU returns, use
+  /// `deepAdmitRefreshedClockCPU` rather than a bare participation mutation:
+  /// that composition first refreshes the CPU's lane from the current clock
+  /// and only then makes future machine transitions target it.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func withholdRefreshParticipant(cpu: Int) -> DeepClockRefreshWithholding {
+    guard slotInRange(cpu) else { return .cpuOutOfRange }
+    guard unsafe slots[cpu].state == DeepClockAdmissionSlot.admittedState else { return .unproven }
+    guard unsafe slots[cpu].participatesInRefresh else { return .alreadyWithheld }
+    unsafe slots[cpu].participatesInRefresh = false
+    return .withheld
+  }
+
+  /// Admit a proven CPU back into future refresh captures after its lane has
+  /// already been refreshed. Internal construction keeps the ordering
+  /// structural: package clients cannot set this bit without the catch-up
+  /// composition in `ClockTransitions.swift`.
+  @_semantics("tarwin.context.any")
+  func admitRefreshParticipant(cpu: Int) -> DeepClockRefreshAdmissionMutation? {
+    guard slotInRange(cpu), unsafe slots[cpu].state == DeepClockAdmissionSlot.admittedState
+    else { return nil }
+    let mutation = DeepClockRefreshAdmissionMutation(
+      previouslyParticipating: unsafe slots[cpu].participatesInRefresh)
+    unsafe slots[cpu].participatesInRefresh = true
+    return mutation
+  }
+
+  /// The admitted CPUs that currently participate in machine clock refresh,
+  /// written in increasing CPU order. This is the target ownership input of
+  /// epoch-driven clock transitions. Unmeasured and refused CPUs are absent
+  /// because they do not share the epoch; withheld CPUs are absent because
+  /// they cannot execute lane repair while offline, not because their epoch
+  /// proof disappeared.
+  @_semantics("tarwin.context.any")
+  public func refreshParticipantCPUs(into output: UnsafeMutableBufferPointer<Int>)
+    -> DeepClockRefreshParticipantSelection
+  {
+    var written = 0
+    var participants = 0
+    let count = unsafe slots.count
+    for cpu in 0..<count {
+      let slot = unsafe slots[cpu]
+      guard slot.state == DeepClockAdmissionSlot.admittedState, slot.participatesInRefresh
+      else { continue }
+      participants &+= 1
+      guard written < output.count else { continue }
+      unsafe output[written] = cpu
+      written &+= 1
+    }
+    return DeepClockRefreshParticipantSelection(written: written, participants: participants)
   }
 }
 

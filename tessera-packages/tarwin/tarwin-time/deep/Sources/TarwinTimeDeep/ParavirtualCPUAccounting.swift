@@ -41,6 +41,35 @@ public struct DeepParavirtualProcessCPUAccounting {
   }
 }
 
+/// Result of projecting one ThreadCpu queue from paravirtual charge evidence
+/// on a CPU other than the lane owner. `remote` carries the exact post-
+/// mutation kick decision sampled in the same serialized lane operation;
+/// comparator hardware is never written by the publishing CPU.
+public struct DeepParavirtualThreadCPUAccountingRemote {
+  public let consumedCPUTime: UInt64?
+  public let remote: DeepTimerRemoteResult<Bool>
+
+  @_semantics("tarwin.context.any")
+  public init(consumedCPUTime: UInt64?, remote: DeepTimerRemoteResult<Bool>) {
+    self.consumedCPUTime = consumedCPUTime
+    self.remote = remote
+  }
+}
+
+/// Result of projecting one ProcessCpu queue from paravirtual charge evidence
+/// on a foreign CPU. The sample and remote decision are coherent with the same
+/// serialized accounting and lane mutation instant.
+public struct DeepParavirtualProcessCPUAccountingRemote {
+  public let sample: ProcessCPUAccountingSample?
+  public let remote: DeepTimerRemoteResult<Bool>
+
+  @_semantics("tarwin.context.any")
+  public init(sample: ProcessCPUAccountingSample?, remote: DeepTimerRemoteResult<Bool>) {
+    self.sample = sample
+    self.remote = remote
+  }
+}
+
 /// Sample one thread's CPU clock through the paravirtual charge machine,
 /// project its timer queue into the lane deadline center and repair the
 /// owning CPU's comparator as one serialized operation.
@@ -77,6 +106,38 @@ public func deepPublishParavirtualThreadCPUAccountingAndReplan<Hardware: DeepDea
     lane: &lane, source: source, queue: queue, consumedCPUTime: consumed,
     at: now, clock: clock, hardware: &hardware)
   return DeepParavirtualThreadCPUAccounting(consumedCPUTime: consumed, replan: replan)
+}
+
+/// Sample one thread's paravirtual CPU clock, project its queue into a lane
+/// from a CPU other than the lane owner and produce exact owner-kick evidence
+/// in the same serialized operation. The center key is validated before any
+/// host steal record is sampled. Missing or torn charge evidence publishes
+/// explicit unavailability for a nonempty queue, and that uncertainty is part
+/// of the returned kick decision rather than a hidden stale compare.
+///
+/// `counter` is the publishing CPU's architectural counter sample in the one
+/// admitted machine epoch. The function never programs hardware: only the lane
+/// owner may write its comparator after receiving the kick.
+@_semantics("tarwin.context.any")
+public func deepPublishParavirtualThreadCPUAccountingAndRemoteNeed(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, chargeMachine: inout ParavirtualCPUChargeMachine,
+  process: borrowing ProcessCPUTime, thread: borrowing ThreadCPUTime,
+  at now: SystemTime, clock: SystemClocks, counter: UInt64,
+  barrier: () -> Void
+) -> DeepParavirtualThreadCPUAccountingRemote {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepParavirtualThreadCPUAccountingRemote(
+      consumedCPUTime: nil,
+      remote: DeepTimerRemoteResult(mutation: false, need: nil))
+  }
+  let consumed = chargeMachine.sampleThreadCPUTime(
+    process: process, thread: thread, at: now.monotonic, barrier: barrier)
+  let remote = deepPublishThreadCPUAccountingAndRemoteNeed(
+    lane: &lane, source: source, queue: queue, consumedCPUTime: consumed,
+    at: now, clock: clock, counter: counter)
+  return DeepParavirtualThreadCPUAccountingRemote(
+    consumedCPUTime: consumed, remote: remote)
 }
 
 /// The interrupt-safe form of ThreadCpu paravirtual accounting publication.
@@ -132,6 +193,33 @@ public func deepPublishParavirtualProcessCPUAccountingAndReplan<Hardware: DeepDe
     lane: &lane, source: source, queue: queue, sample: sample,
     at: now, clock: clock, hardware: &hardware)
   return DeepParavirtualProcessCPUAccounting(sample: sample, replan: replan)
+}
+
+/// Sample one process's paravirtual CPU clock, project its queue from a CPU
+/// other than the lane owner and produce exact owner-kick evidence in the same
+/// serialized operation. Active lanes are sampled at exactly `now.monotonic`,
+/// so consumed nanoseconds and active-consumer count remain one accounting
+/// instant through the division. Wrong center keys are refused before host
+/// evidence is sampled; torn evidence publishes uncertainty rather than
+/// preserving stale concrete deadline evidence.
+@_semantics("tarwin.context.any")
+public func deepPublishParavirtualProcessCPUAccountingAndRemoteNeed(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, chargeMachine: inout ParavirtualCPUChargeMachine,
+  process: borrowing ProcessCPUTime, at now: SystemTime,
+  clock: SystemClocks, counter: UInt64, barrier: () -> Void
+) -> DeepParavirtualProcessCPUAccountingRemote {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepParavirtualProcessCPUAccountingRemote(
+      sample: nil,
+      remote: DeepTimerRemoteResult(mutation: false, need: nil))
+  }
+  let sample = chargeMachine.sampleProcessCPUAccounting(
+    process: process, at: now.monotonic, barrier: barrier)
+  let remote = deepPublishProcessCPUAccountingAndRemoteNeed(
+    lane: &lane, source: source, queue: queue, sample: sample,
+    at: now, clock: clock, counter: counter)
+  return DeepParavirtualProcessCPUAccountingRemote(sample: sample, remote: remote)
 }
 
 /// The interrupt-safe ProcessCpu form. Charge-lane sampling across every

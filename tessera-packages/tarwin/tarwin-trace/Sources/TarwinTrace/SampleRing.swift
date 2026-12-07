@@ -12,6 +12,9 @@ import Synchronization
 //   64    u64 producer head: sample bytes published since creation
 //   128   u64 consumer tail: sample bytes the owner has taken
 //   192   u64 samples lost (ring full, or the ring was being written)
+//   256   u64 waiting: the owner or trace service stores 1 before it
+//         sleeps; the kernel clears it when it publishes a sample so the
+//         composition can wake that reader
 //   4096  capacity bytes of tightly packed OB-021 records, wrapping circularly
 //
 // Head and tail count bytes without wrapping. The producer publishes head
@@ -27,6 +30,7 @@ public enum PerformanceSampleRingLayout {
   public static let headOffset: UInt64 = 64
   public static let tailOffset: UInt64 = 128
   public static let lostOffset: UInt64 = 192
+  public static let waitingOffset: UInt64 = 256
   public static let recordsOffset: UInt64 = 4096
 
   /// Byte geometry of a sample ring. The lower bound admits one longest
@@ -84,6 +88,7 @@ public struct PerformanceSampleRingMemory: @unchecked Sendable {
     ringWord(base, PerformanceSampleRingLayout.headOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(base, PerformanceSampleRingLayout.tailOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(base, PerformanceSampleRingLayout.lostOffset).initialize(to: Atomic<UInt64>(0))
+    ringWord(base, PerformanceSampleRingLayout.waitingOffset).initialize(to: Atomic<UInt64>(0))
     self.base = base
     self.capacity = capacity
   }
@@ -113,10 +118,17 @@ public struct PerformanceSampleRingMemory: @unchecked Sendable {
   }
 
   /// Publish the producer head once a complete record's bytes are present.
+  /// The result is true for the single publication that consumes the
+  /// reader's waiting indication; the wake itself belongs to the kernel
+  /// composition, never to this shared-memory writer.
+  @discardableResult
   @inlinable
-  public func publish(_ head: UInt64) {
+  public func publish(_ head: UInt64) -> Bool {
     ringWord(base, PerformanceSampleRingLayout.headOffset).pointee.store(
       head, ordering: .releasing)
+    let word = ringWord(base, PerformanceSampleRingLayout.waitingOffset)
+    guard word.pointee.load(ordering: .sequentiallyConsistent) != 0 else { return false }
+    return word.pointee.exchange(0, ordering: .sequentiallyConsistent) != 0
   }
 
   /// Count one sample that did not reach the ring.
@@ -124,6 +136,20 @@ public struct PerformanceSampleRingMemory: @unchecked Sendable {
   public func countLost() {
     ringWord(base, PerformanceSampleRingLayout.lostOffset).pointee.wrappingAdd(
       1, ordering: .relaxed)
+  }
+}
+
+/// The complete scheduling-relevant result of one sample-ring write.
+/// `wakeReader` is true only when a stored sample consumed the reader's
+/// waiting indication. Session admission failure, malformed input and
+/// transport loss never consume that indication.
+public struct PerformanceSampleRingWrite: Equatable, Sendable {
+  public let result: PerformanceSampleRingWriteResult
+  public let wakeReader: Bool
+
+  public init(_ result: PerformanceSampleRingWriteResult, wakeReader: Bool = false) {
+    self.result = result
+    self.wakeReader = wakeReader
   }
 }
 
@@ -184,15 +210,15 @@ public struct PerformanceSampleRingProducer: ~Copyable, @unchecked Sendable {
   /// cannot pass one byte sequence while publishing another. A tail no
   /// consumer could have reached makes the ring full, never a write outside
   /// the ring.
-  public mutating func publishRecord(
+  public mutating func publishRecordDetailed(
     cpu: UInt64, length: UInt64, byte: (UInt64) -> UInt8
-  ) -> PerformanceSampleRingWriteResult {
+  ) -> PerformanceSampleRingWrite {
     guard cpu < 4096, length >= PerformanceSampleLayout.headerBytes,
       length <= PerformanceSampleLayout.recordBytes
-    else { return .invalid }
+    else { return .init(.invalid) }
     guard acquire(cpu: cpu) else {
       memory.countLost()
-      return .busy
+      return .init(.busy)
     }
     let consumed = memory.consumed()
     guard consumed <= produced, produced - consumed <= memory.capacity,
@@ -201,7 +227,7 @@ public struct PerformanceSampleRingProducer: ~Copyable, @unchecked Sendable {
     else {
       releaseWriter()
       memory.countLost()
-      return .full
+      return .init(.full)
     }
     var index: UInt64 = 0
     while index < length {
@@ -211,12 +237,21 @@ public struct PerformanceSampleRingProducer: ~Copyable, @unchecked Sendable {
     guard parsePerformanceSample(length, { memory.read(position: produced, index: $0) }) != nil
     else {
       releaseWriter()
-      return .invalid
+      return .init(.invalid)
     }
     produced += length
-    memory.publish(produced)
+    let wakeReader = memory.publish(produced)
     releaseWriter()
-    return .stored
+    return .init(.stored, wakeReader: wakeReader)
+  }
+
+  /// Publish one record and report only its transport result. Compositions
+  /// that service readers use `publishRecordDetailed` so the reader wake is
+  /// not silently discarded.
+  public mutating func publishRecord(
+    cpu: UInt64, length: UInt64, byte: (UInt64) -> UInt8
+  ) -> PerformanceSampleRingWriteResult {
+    publishRecordDetailed(cpu: cpu, length: length, byte: byte).result
   }
 
   /// Serialize and publish the sample of one active session overflow.
@@ -224,6 +259,40 @@ public struct PerformanceSampleRingProducer: ~Copyable, @unchecked Sendable {
   /// record size. It is never published: a malformed or unauthorized sample
   /// leaves no partial record in shared memory, while a valid record is
   /// validated once more before the ring reserves bytes for it.
+  public mutating func publishSessionSampleDetailed(
+    _ session: borrowing PerformanceSession, caller: UInt64,
+    monotonicNanos: UInt64, target: UInt64,
+    targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
+    backend: PerformanceSampleBackend,
+    capabilities: PerformanceSamplingCapabilities,
+    sampledPC: UInt64 = 0,
+    firstFrame: UInt64,
+    frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
+    shadowPC: (UInt64) -> UInt64?,
+    scratch: UnsafeMutableRawBufferPointer,
+    cpu: UInt64
+  ) -> PerformanceSampleRingWrite {
+    guard let base = scratch.baseAddress, UInt64(scratch.count) >= PerformanceSampleLayout.recordBytes
+    else { return .init(.invalid) }
+    guard let written = writePerformanceSessionSample(
+      session, caller: caller, monotonicNanos: monotonicNanos, target: target,
+      targetInScope: targetInScope, backend: backend, capabilities: capabilities,
+      sampledPC: sampledPC, firstFrame: firstFrame, frameStep: frameStep,
+      shadowPC: shadowPC, capacity: UInt64(scratch.count),
+      write: { index, byte in
+        guard index < UInt64(scratch.count) else { return false }
+        base.storeBytes(of: byte, toByteOffset: Int(index), as: UInt8.self)
+        return true
+      })
+    else { return .init(.noSample) }
+    return publishRecordDetailed(cpu: cpu, length: written) { index in
+      base.load(fromByteOffset: Int(index), as: UInt8.self)
+    }
+  }
+
+  /// Serialize and publish one session sample, discarding only the
+  /// scheduling bit. New kernel compositions use
+  /// `publishSessionSampleDetailed` so a waiting reader is woken exactly once.
   public mutating func publishSessionSample(
     _ session: borrowing PerformanceSession, caller: UInt64,
     monotonicNanos: UInt64, target: UInt64,
@@ -237,22 +306,11 @@ public struct PerformanceSampleRingProducer: ~Copyable, @unchecked Sendable {
     scratch: UnsafeMutableRawBufferPointer,
     cpu: UInt64
   ) -> PerformanceSampleRingWriteResult {
-    guard let base = scratch.baseAddress, UInt64(scratch.count) >= PerformanceSampleLayout.recordBytes
-    else { return .invalid }
-    guard let written = writePerformanceSessionSample(
+    publishSessionSampleDetailed(
       session, caller: caller, monotonicNanos: monotonicNanos, target: target,
       targetInScope: targetInScope, backend: backend, capabilities: capabilities,
       sampledPC: sampledPC, firstFrame: firstFrame, frameStep: frameStep,
-      shadowPC: shadowPC, capacity: UInt64(scratch.count),
-      write: { index, byte in
-        guard index < UInt64(scratch.count) else { return false }
-        base.storeBytes(of: byte, toByteOffset: Int(index), as: UInt8.self)
-        return true
-      })
-    else { return .noSample }
-    return publishRecord(cpu: cpu, length: written) { index in
-      base.load(fromByteOffset: Int(index), as: UInt8.self)
-    }
+      shadowPC: shadowPC, scratch: scratch, cpu: cpu).result
   }
 }
 
@@ -318,6 +376,21 @@ public struct PerformanceSampleRingView: @unchecked Sendable {
   /// Samples the producer could not record.
   public var lost: UInt64 {
     ringWord(base, PerformanceSampleRingLayout.lostOffset).pointee.load(ordering: .relaxed)
+  }
+
+  /// Say that this ring's reader is about to sleep. The reader performs this
+  /// store before one final empty scan; a publication after it clears the
+  /// word and makes exactly one kernel-side wake indication.
+  public func announceWaiting() {
+    ringWord(base, PerformanceSampleRingLayout.waitingOffset).pointee.store(
+      1, ordering: .sequentiallyConsistent)
+  }
+
+  /// Whether the reader's waiting indication remains published. This is
+  /// scheduling state only, never part of sample ordering or evidence validity.
+  public var waiting: Bool {
+    ringWord(base, PerformanceSampleRingLayout.waitingOffset).pointee.load(
+      ordering: .sequentiallyConsistent) != 0
   }
 }
 
@@ -403,6 +476,16 @@ public struct PerformanceSampleServiceRing: ~Copyable {
     self.view = view
     self.drain = drain
   }
+
+  /// Publish the reader sleeping indication before the caller's final empty
+  /// scan. Wake ownership and the sleep itself remain in the owner or service
+  /// composition; this ring only preserves the canonical shared-word access.
+  public func announceWaiting() {
+    view.announceWaiting()
+  }
+
+  /// Whether the reader's waiting indication is published in the ring.
+  public var waiting: Bool { view.waiting }
 
   /// Take at most one complete sample. Validation and sink backpressure are
   /// completed before the shared byte tail moves.

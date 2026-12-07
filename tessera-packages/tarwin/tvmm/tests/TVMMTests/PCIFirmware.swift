@@ -79,6 +79,17 @@ private func pciFixture(_ kind: VirtioPCIFirmwareInterruptKind = .armGicSPI) -> 
   #expect(Array(map[(map.count - 6)...]) == [31 << 11, 0, 0, 4, 1, 18])
 }
 
+@Test func pciFirmwareRiscvAplicInterruptCellsCarrySourceAndLevelHighTrigger() {
+  guard let fixture = pciFixture(.riscvAplic) else {
+    Issue.record("valid rv64 AIA PCI firmware description was rejected")
+    return
+  }
+  let map = cells(firmwareProperty(fixture.node, "interrupt-map") ?? [])
+  #expect(map.count == 32 * 4 * 7)
+  #expect(Array(map[..<7]) == [0, 0, 0, 1, 1, 16, 4])
+  #expect(Array(map[(map.count - 7)...]) == [31 << 11, 0, 0, 4, 1, 18, 4])
+}
+
 @Test func pciFirmwareRejectsUnsupportedAperturesAndInterruptFacts() {
   guard let interrupts = VirtioPCIFirmwareInterrupts(
     kind: .armGicSPI, parentPhandle: 1, base: 32, msiPhandle: 2)

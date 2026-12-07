@@ -47,19 +47,33 @@ for isa in "$@"; do
   work="$out/$isa"
   mkdir "$work"
 
-  # The fixture probes through the whole pipeline, as C arrays for the image.
-  image() { # name, hook, source
+  # The fixture probes go through verification, exact LLVM lowering, canonical
+  # ELF construction and hybrid device signing. The harness embeds the complete
+  # Probe.attach wire, never the unsigned convenience text, plus the public key
+  # identity emitted by the compile service. The seed is per-run evidence
+  # material and never enters either the fixture kernel or this repository.
+  dd if=/dev/urandom of="$work/device-seed" bs=32 count=1 2>/dev/null
+  emit_array() { # name, file
+    echo "static const unsigned char $1[] = {"
+    od -An -v -tx1 "$2" | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g'
+    echo "};"
+  }
+  image() { # name, hook, hook-identifier, source
     "$build" --architecture "$isa" --hook "$2" --kit "$probe/compiler/kit/ProbeKit.swift" \
       --map array:64:8 --map ring:1024:16 --map hash:1024:24 \
-      --output "$work/$1.bin" "$fixtures/$3" >&2
-    {
-      echo "static const unsigned char ${1}_image[] = {"
-      od -An -v -tx1 "$work/$1.bin" | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g'
-      echo "};"
-    } >>"$work/images.h"
+      --signed-output "$work/$1.wire" --device-seed "$work/device-seed" \
+      --hook-identifier "$3" --train 26.1.1 --hardening minimum \
+      --public-keys-output "$work/probe.keys" \
+      --output "$work/$1.bin" "$fixtures/$4" >&2
+    emit_array "${1}_wire" "$work/$1.wire" >>"$work/images.h"
   }
-  image counter tracepoint counter.swift
-  image filter packet filter.swift
+  image counter tracepoint 1 counter.swift
+  image filter packet 2 filter.swift
+  head -c 32 "$work/probe.keys" >"$work/ed25519.public"
+  tail -c +33 "$work/probe.keys" >"$work/mldsa65.public"
+  emit_array probe_ed25519_public_key "$work/ed25519.public" >>"$work/images.h"
+  emit_array probe_mldsa65_public_key "$work/mldsa65.public" >>"$work/images.h"
+  rm -f "$work/device-seed" "$work/probe.keys" "$work/ed25519.public" "$work/mldsa65.public"
 
   $cc -c "$here/Boot-$isa.S" -o "$work/Boot.o"
   $cc -c "$probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$work/Enter.o"
@@ -85,6 +99,17 @@ for isa in "$@"; do
   module TarwinSecurity "$tarwin"/tarwin-security/Sources/TarwinSecurity/*.swift
   module TarwinProbe "$probe"/Sources/TarwinProbe/*.swift
   module TarwinProbeEntries "$probe"/Sources/TarwinProbeEntries/*.swift
+  # Compile the production admission implementation itself. Only its
+  # dependency-closed source files enter this bare machine; the rest of the
+  # verified package composes kernel object storage and is host/kernel boot
+  # surface rather than a dependency of authenticate-then-inspect.
+  module TarwinProbeVerified \
+    "$probe"/verified/Sources/TarwinProbeVerified/Blake3.swift \
+    "$probe"/verified/Sources/TarwinProbeVerified/Verification.swift \
+    "$probe"/verified/Sources/TarwinProbeVerified/StorageLayout.swift \
+    "$probe"/verified/Sources/TarwinProbeVerified/TrapRepair.swift \
+    "$probe"/verified/Sources/TarwinProbeVerified/CanonicalImage.swift \
+    "$probe"/verified/Sources/TarwinProbeVerified/Admission.swift
   module NativeHitProbe "$here/Probe.swift"
 
   cat >"$work/layout.ld" <<LAYOUT
@@ -138,7 +163,7 @@ LAYOUT
     exit 1
   fi
   tr -d '\r' <"$log" | grep -Fx "NATIVE-HIT-PROBE $isa" >/dev/null
-  echo "$isa: compiled probes ran against real maps; trapped hits failed and unwound"
+  echo "$isa: signed compiled probes ran against real maps; trapped hits failed and unwound"
   if [ "$isa" = rv64 ]; then
     if tr -d '\r' <"$log" | grep -Fx "NATIVE-HIT-SHADOW-LIVE" >/dev/null; then
       echo "rv64: hits ran with a live Zicfiss shadow stack, balanced across trapped hits"

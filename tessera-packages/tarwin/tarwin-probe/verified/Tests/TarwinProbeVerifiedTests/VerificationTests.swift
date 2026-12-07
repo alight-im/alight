@@ -50,13 +50,16 @@ private func withVerificationTrust<R>(
       return
     }
     #expect(admitted.layout.executableBytes == UInt64(verifiedX64Text.count))
-    #expect(admitted.manifest.hookIdentifier == 5)
+    #expect(admitted.manifest.hookIdentifier == ProbeCanonicalHookSet.kernelWide.audit)
     var scratchHash = ProbeBlake3Scratch()
     let identifier = image.withUnsafeBytes { probeBlake3($0, scratch: &scratchHash) }
     #expect(admitted.buildIdentifier == identifier)
     #expect(verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 0))
     #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .tracepoint, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 0))
-    #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: 6, mapCount: 0))
+    #expect(
+      !verifiedProbeImageMatchesAttachment(
+        admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit + 1,
+        mapCount: 0))
   }
 }
 
@@ -86,7 +89,11 @@ private func withVerificationTrust<R>(
     }
   }
 
-  #expect(admission(changedWire) == .malformedImage)
+  // The executable byte is signed input, so the changed image is authentic;
+  // losing the endbranch marker means it no longer carries canonical train
+  // facts the verifier may compare, which the pre-parse train boundary names
+  // before the later structural admission parse.
+  #expect(admission(changedWire) == .trainMismatch)
   #expect(admission(goodWire, thisDevice: false) == .foreignDevice)
   #expect(admission(goodWire, keyRevoked: true) == .signerRevoked)
   guard case .imageRevoked = admission(goodWire, imageRevoked: { _ in true }) else {

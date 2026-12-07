@@ -24,6 +24,12 @@ public struct PerfettoKernelTraceRing: ~Copyable {
   public var cpu: UInt64 { ring.view.cpu }
   public var consumed: UInt64 { ring.drain.consumed }
   public var lost: UInt64 { ring.view.lost }
+  /// Whether this ring's trace-service sleeping indication remains published.
+  public var waiting: Bool { ring.view.waiting }
+
+  /// Publish this ring's trace-service sleeping indication before the
+  /// service's final empty scan across every source.
+  public func announceWaiting() { ring.view.announceWaiting() }
 
   /// Take `mapping` as one kernel trace ring and allocate its track from
   /// the service's one allocator. Nil when the mapping is not canonical or
@@ -163,6 +169,12 @@ public struct PerfettoKernelLogRing: ~Copyable {
 
   public var consumed: UInt64 { ring.drain.consumed }
   public var lost: UInt64 { ring.view.lost }
+  /// Whether the log ring's logger-service sleeping indication remains published.
+  public var waiting: Bool { ring.view.waiting }
+
+  /// Publish the log ring's logger-service sleeping indication before the
+  /// service's final empty scan across every source.
+  public func announceWaiting() { ring.view.announceWaiting() }
 
   /// Take `mapping` as the kernel log ring and allocate its track from the
   /// service's one allocator. Nil when the mapping is not canonical or the

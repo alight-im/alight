@@ -10,6 +10,9 @@ public enum VirtioPCIFirmwareInterruptKind: Sendable {
   case armGicSPI
   /// PLIC interrupt cells are the interrupt number alone.
   case riscvPlic
+  /// APLIC interrupt cells are (interrupt number, level-high flags). An AIA
+  /// machine uses this wired domain beside its IMSIC message controller.
+  case riscvAplic
 }
 
 public struct VirtioPCIFirmwareInterrupts: Sendable {
@@ -22,20 +25,28 @@ public struct VirtioPCIFirmwareInterrupts: Sendable {
   /// MSI/MSI-X controller phandle. When present the bridge publishes an
   /// identity `msi-map` for the requester IDs possible on bus zero.
   public let msiPhandle: UInt32?
+  /// Number of controller-specific MSI cells in each `msi-map` row. GIC ITS
+  /// uses one device-ID cell; IMSIC uses none because message data is the
+  /// interrupt identity itself.
+  public let msiCells: UInt32
 
-  public init?(kind: VirtioPCIFirmwareInterruptKind, parentPhandle: UInt32, base: UInt32, msiPhandle: UInt32?) {
-    guard parentPhandle != 0, msiPhandle != 0 else { return nil }
+  public init?(
+    kind: VirtioPCIFirmwareInterruptKind, parentPhandle: UInt32, base: UInt32,
+    msiPhandle: UInt32?, msiCells: UInt32 = 1
+  ) {
+    guard parentPhandle != 0, msiPhandle != 0, msiCells <= 1 else { return nil }
     switch kind {
     case .armGicSPI:
       // Architectural SPIs occupy 32...1019; four pin wires are published.
       guard base >= 32, base <= 1016 else { return nil }
-    case .riscvPlic:
+    case .riscvPlic, .riscvAplic:
       guard base != 0, base <= UInt32.max - 3 else { return nil }
     }
     self.kind = kind
     self.parentPhandle = parentPhandle
     self.base = base
     self.msiPhandle = msiPhandle
+    self.msiCells = msiCells
   }
 }
 
@@ -101,12 +112,18 @@ public func virtioPCIFirmwareNode(
         interruptMap.append(4)  // level-high
       case .riscvPlic:
         interruptMap.append(wire)
+      case .riscvAplic:
+        interruptMap.append(wire)
+        interruptMap.append(4)  // level-high
       }
     }
   }
   properties.append(FdtProperty(name: "interrupt-map", value: fdtCells(interruptMap)))
   if let msi = interrupts.msiPhandle {
-    properties.append(FdtProperty(name: "msi-map", value: fdtCells([0, msi, 0, 0x100])))
+    var map: [UInt32] = [0, msi]
+    if interrupts.msiCells == 1 { map.append(0) }
+    map.append(0x100)
+    properties.append(FdtProperty(name: "msi-map", value: fdtCells(map)))
   }
 
   return FdtNode(name: "pcie@\(pciHex(ecam.base))", properties: properties)

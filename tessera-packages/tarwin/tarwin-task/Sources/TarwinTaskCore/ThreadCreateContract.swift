@@ -44,6 +44,33 @@ public struct ThreadCreateContract: Equatable, Sendable {
     isa == .aarch64 ? 32 * 1024 : 24 * 1024
   }
 
+  /// Whether `tcb` can name the thread-control byte of this geometry. The
+  /// control block itself is variable architectural/runtime state, so the
+  /// contract proves the point is nonzero, aligned and outside both the user
+  /// stack and its contiguous guard; the memory owner separately proves the
+  /// whole control-block extent is valid user data before publication or
+  /// replacement. The end of the stack is valid because the user-stack range
+  /// is exclusive and spawn layouts put control storage immediately after it.
+  public static func validThreadControlBlock(
+    _ tcb: UInt64, userStackBase: UInt64, userStackBytes: UInt64, userGuardBytes: UInt64
+  ) -> Bool {
+    guard tcb != 0, tcb % 64 == 0,
+      userStackBytes <= UInt64.max - userStackBase,
+      userStackBase >= userGuardBytes
+    else { return false }
+    let guardBase = userStackBase - userGuardBytes
+    let stackEnd = userStackBase + userStackBytes
+    return tcb < guardBase || tcb >= stackEnd
+  }
+
+  /// Instance form of the creation-geometry TCB predicate, used by runtime
+  /// replacement after the immutable geometry has been validated.
+  public func validReplacementThreadControlBlock(_ tcb: UInt64) -> Bool {
+    Self.validThreadControlBlock(
+      tcb, userStackBase: userStackBase, userStackBytes: userStackBytes,
+      userGuardBytes: userGuardBytes)
+  }
+
   public init?(
     isa: TaskISA,
     entry: UInt64,
@@ -73,7 +100,9 @@ public struct ThreadCreateContract: Equatable, Sendable {
       shadowStackBytes == Self.requiredShadowStackBytes(forStack: userStackBytes, isa: isa),
       kernelStackBytes == Self.requiredKernelStackBytes(for: isa), kernelGuardBelow,
       kernelShadowStackBytes != 0, kernelShadowStackBytes % page == 0,
-      tcb % 64 == 0,
+      Self.validThreadControlBlock(
+        tcb, userStackBase: userStackBase, userStackBytes: userStackBytes,
+        userGuardBytes: userGuardBytes),
       stackPointer >= userStackBase,
       stackPointer <= userStackBase + userStackBytes
     else { return nil }

@@ -83,6 +83,11 @@ public enum FuseWire {
   public static let fallocatePunchHole: UInt32 = 2
   public static let fallocateZeroRange: UInt32 = 16
 
+  /// FUSE INIT flag saying `max_pages` is authoritative for request data.
+  /// Without it the field exists in the 7.28+ reply shape but does not bound
+  /// ordinary I/O; zero is therefore a valid ignored value rather than damage.
+  public static let maximumPagesFlag: UInt32 = 1 << 22
+
   /// FUSE INIT flag asking the server to publish `map_alignment`, the log2
   /// alignment required for DAX setup/remove offsets and lengths.
   public static let mapAlignmentFlag: UInt32 = 1 << 26
@@ -183,6 +188,20 @@ public struct FuseSession: Equatable, Sendable {
   public var maximumPages: Int
   public var mapAlignment: UInt16?
 
+  /// The maximum byte count one FUSE READ or WRITE may request. `max_write`
+  /// is always a byte limit. When the server sets FUSE_MAX_PAGES, the page
+  /// count is a second independent data-payload limit expressed in 4 KiB
+  /// request pages; both limits apply, so the smaller one is authoritative.
+  /// Tarwin's portable filesystem page quantum is 4 KiB, matching the only
+  /// virtio-fs page geometry this client composes.
+  public var maximumIOBytes: Int {
+    var maximum = maximumWrite
+    if flags & FuseWire.maximumPagesFlag != 0 {
+      maximum = min(maximum, maximumPages * 4096)
+    }
+    return maximum
+  }
+
   public init(minor: UInt32, flags: UInt32, maximumWrite: Int, maximumPages: Int, mapAlignment: UInt16?) {
     self.minor = minor
     self.flags = flags
@@ -261,8 +280,11 @@ public final class FuseClient {
     guard major == 7, minor == 34 else { throw FuseClientError.versionMismatch }
     let maximumWrite = Int(FuseWire.readU32(reply, 20))
     let maximumPages = Int(FuseWire.readU16(reply, 28))
-    guard maximumWrite > 0, maximumPages > 0 else { throw FuseClientError.malformed }
     let flags = FuseWire.readU32(reply, 12)
+    guard maximumWrite > 0 else { throw FuseClientError.malformed }
+    if flags & FuseWire.maximumPagesFlag != 0 {
+      guard maximumPages > 0 else { throw FuseClientError.malformed }
+    }
     let alignment = FuseWire.readU16(reply, 30)
     if flags & FuseWire.mapAlignmentFlag == 0 {
       guard alignment == 0 else { throw FuseClientError.malformed }

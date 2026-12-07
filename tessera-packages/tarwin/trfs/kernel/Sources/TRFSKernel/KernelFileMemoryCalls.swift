@@ -39,7 +39,8 @@ extension KernelFileContext {
       else { return nil }
       return unsafe memory.pointee.acquire(
         volume: view.volume, mount: view.mount, object: view.object, root: nil, size: found.size,
-        writable: view.rights & TarwinRights.write != 0)
+        writable: view.rights & TarwinRights.write != 0,
+        coherenceEpoch: mount.volume.memoryEpoch)
     }
     return served ?? nil
   }

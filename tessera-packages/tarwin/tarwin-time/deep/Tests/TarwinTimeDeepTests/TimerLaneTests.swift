@@ -30,11 +30,11 @@ final class DeepTimerLaneTests: XCTestCase {
   }
 
   private func withLane<Result>(
-    wakesSystem: Bool = true,
+    capacity: Int = 16, wakesSystem: Bool = true,
     _ body: (inout DeepTimerLane) throws -> Result
   ) throws -> Result {
-    var monotonicSlots = Array(repeating: TimerSlot(), count: 16)
-    var bootSlots = Array(repeating: TimerSlot(), count: 16)
+    var monotonicSlots = Array(repeating: TimerSlot(), count: capacity)
+    var bootSlots = Array(repeating: TimerSlot(), count: capacity)
     var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 8)
     return try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
       try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
@@ -122,6 +122,40 @@ final class DeepTimerLaneTests: XCTestCase {
         lane.replanComparator(clock: clock, hardware: &hardware),
         .armed(counter: 80, changed: false, uncertain: false))
       XCTAssertEqual(hardware.programs, 1)
+    }
+  }
+
+  /// Lane-owned audit visits the live prefix of each clock domain exactly
+  /// once and preserves domain identity. Cancellation removes the cookie
+  /// without scanning or exposing empty pinned backing slots.
+  func testActiveCookieAuditVisitsExactlyTheLiveLaneTimers() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let monotonic = try XCTUnwrap(
+        lane.arm(on: .monotonic, deadline: 100, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 11))
+      _ = try XCTUnwrap(
+        lane.arm(on: .monotonic, deadline: 200, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 12))
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 150, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 21))
+      XCTAssertTrue(lane.cancel(monotonic, clock: clock, counter: 0))
+
+      var monotonicCookies: [UInt64] = []
+      var bootCookies: [UInt64] = []
+      lane.forEachActiveCookie { domain, cookie in
+        switch domain {
+        case .monotonic: monotonicCookies.append(cookie)
+        case .boot: bootCookies.append(cookie)
+        }
+      }
+      XCTAssertEqual(monotonicCookies, [12])
+      XCTAssertEqual(bootCookies, [21])
+
+      var perDomain: [UInt64] = []
+      lane.forEachActiveCookie(on: .boot) { perDomain.append($0) }
+      XCTAssertEqual(perDomain, [21])
     }
   }
 
@@ -473,6 +507,87 @@ final class DeepTimerLaneTests: XCTestCase {
     }
   }
 
+  /// Foreign-CPU lane migration carries independent source and destination
+  /// owner evidence sampled only after both centers have been republished.
+  /// The source's existing earlier program makes its remaining later window
+  /// harmless, while the destination must repair its comparator for the
+  /// migrated earlier window. No hardware is written by the migrating CPU.
+  func testRemoteMigrationCarriesSourceAndDestinationKickEvidence() throws {
+    try withTwoLanes { source, destination in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let first = try XCTUnwrap(
+        source.arm(
+          on: .boot, deadline: 200, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 21))
+      _ = try XCTUnwrap(
+        source.arm(
+          on: .boot, deadline: 300, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 22))
+      _ = try XCTUnwrap(
+        destination.arm(
+          on: .boot, deadline: 400, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 23))
+      var sourceHardware = LaneFakeHardware()
+      var destinationHardware = LaneFakeHardware()
+      XCTAssertEqual(
+        source.replanComparator(clock: clock, hardware: &sourceHardware),
+        .armed(counter: 200, changed: true, uncertain: false))
+      XCTAssertEqual(
+        destination.replanComparator(clock: clock, hardware: &destinationHardware),
+        .armed(counter: 400, changed: true, uncertain: false))
+      let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = unsafe destination.migrateTimersAndRemoteNeed(
+        from: &source, clock: clock, counter: 0, into: entries)
+
+      XCTAssertEqual(
+        migrated.batch,
+        DeepTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(
+        migrated.sourceNeed,
+        DeepRemoteComparatorNeed(action: .none, uncertain: false))
+      XCTAssertEqual(
+        migrated.destinationNeed,
+        DeepRemoteComparatorNeed(
+          action: .reprogramEarlier(counter: 200, programmed: 400), uncertain: false))
+      XCTAssertEqual(entries[0].source, first)
+      XCTAssertEqual(entries[0].cookie, 21)
+      XCTAssertEqual(source.timerCount, 1)
+      XCTAssertEqual(destination.timerCount, 2)
+      XCTAssertEqual(sourceHardware.programs, 1)
+      XCTAssertEqual(destinationHardware.programs, 1)
+    }
+  }
+
+  /// Refusal before the first destructive export changes neither center and
+  /// therefore fabricates no owner-kick evidence. The exact ownership and
+  /// wake mark remain behind the source key.
+  func testRemoteMigrationRefusalBeforeMovementHasNoKickEvidence() throws {
+    try withTwoLanes(destinationWakesSystem: false) { source, destination in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let key = try XCTUnwrap(
+        source.arm(
+          on: .boot, deadline: 100, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 31, wakeSource: true))
+      let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = unsafe destination.migrateTimersAndRemoteNeed(
+        from: &source, clock: clock, counter: 0, into: entries)
+
+      XCTAssertEqual(
+        migrated.batch,
+        DeepTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+      XCTAssertNil(migrated.sourceNeed)
+      XCTAssertNil(migrated.destinationNeed)
+      XCTAssertEqual(source.timerCount, 1)
+      XCTAssertEqual(destination.timerCount, 0)
+      XCTAssertTrue(source.isWakeSource(key))
+      XCTAssertTrue(source.cancel(key, clock: clock, counter: 0))
+    }
+  }
+
   /// A small caller-provided migration batch is continuation evidence, not
   /// refusal. Repeating the bounded operation drains the finite source lane.
   func testMigrationBatchCanContinueWithoutRefusal() throws {
@@ -561,6 +676,43 @@ final class DeepTimerLaneTests: XCTestCase {
     }
   }
 
+  /// Foreign-CPU migration evidence adds only two fixed center/comparator
+  /// samples to bulk heap motion. Each measured round moves 1,024 exact
+  /// timers in both directions and samples both owner decisions each way,
+  /// proving the evidence boundary does not scan unrelated lane state.
+  func testFullLaneRemoteMigrationBenchmark() throws {
+    try withTwoLanes(capacity: 1_024) { source, destination in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      for i in 0..<1_024 {
+        let domain: DeepDeadlineDomain = i % 2 == 0 ? .monotonic : .boot
+        XCTAssertNotNil(
+          source.arm(
+            on: domain, deadline: 10_000 + UInt64(i) * 17, clock: clock, counter: 0,
+            tolerance: .strict, cookie: UInt64(i + 1)))
+      }
+      let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1_024)
+      defer { entries.deallocate() }
+      withUnsafeMutablePointer(to: &source) { sourcePointer in
+        withUnsafeMutablePointer(to: &destination) { destinationPointer in
+          measure {
+            let forward = unsafe destinationPointer.pointee.migrateTimersAndRemoteNeed(
+              from: &sourcePointer.pointee, clock: clock, counter: 0, into: entries)
+            let backward = unsafe sourcePointer.pointee.migrateTimersAndRemoteNeed(
+              from: &destinationPointer.pointee, clock: clock, counter: 0, into: entries)
+            XCTAssertEqual(forward.batch.moved, 1_024)
+            XCTAssertEqual(backward.batch.moved, 1_024)
+            XCTAssertNotNil(forward.sourceNeed)
+            XCTAssertNotNil(forward.destinationNeed)
+            XCTAssertNotNil(backward.sourceNeed)
+            XCTAssertNotNil(backward.destinationNeed)
+          }
+        }
+      }
+      XCTAssertEqual(source.timerCount, 1_024)
+      XCTAssertEqual(destination.timerCount, 0)
+    }
+  }
+
   /// Re-arming is the timer hot path after a caller changes a deadline. At
   /// full lane scale it must remain heap repair plus one source publication,
   /// never a scan of unrelated timer storage.
@@ -601,6 +753,29 @@ final class DeepTimerLaneTests: XCTestCase {
             }
           }
           XCTAssertEqual(lane.timerCount, 1_024)
+        }
+      }
+    }
+  }
+
+  /// Active-cookie audit at full lane scale touches exactly the live heap
+  /// entries. Each measured iteration audits 1,024 lane-owned timers split
+  /// across both clock domains and asserts the complete count behaviorally.
+  func testFullLaneActiveCookieAuditBenchmark() throws {
+    try withLane(capacity: 512) { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      for i in 0..<1_024 {
+        let domain: DeepDeadlineDomain = i % 2 == 0 ? .monotonic : .boot
+        XCTAssertNotNil(
+          lane.arm(
+            on: domain, deadline: 10_000 + UInt64(i) * 17, clock: clock, counter: 0,
+            tolerance: .strict, cookie: UInt64(i + 1)))
+      }
+      withUnsafeMutablePointer(to: &lane) { lanePointer in
+        measure {
+          var seen = 0
+          lanePointer.pointee.forEachActiveCookie { _, _ in seen += 1 }
+          XCTAssertEqual(seen, 1_024)
         }
       }
     }

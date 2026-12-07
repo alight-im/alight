@@ -27,6 +27,7 @@ final class NetDriver {
   private var nextDescriptor: [Int: UInt64] = [:]
   private var posted: [Int: UInt64] = [:]
   private var data: UInt64 = 0x4000
+  private(set) var headerBytes = 12
 
   /// Bits 0, 3, 5, 11, 12 and 16 are what a driver of the plain device takes.
   static let plain: UInt64 = 0x11829
@@ -36,6 +37,7 @@ final class NetDriver {
   static let guestAnnounce: UInt64 = 1 << 21
   static let multiqueue: UInt64 = 1 << 22
   static let stationAddress: UInt64 = 1 << 23
+  static let hashReport: UInt64 = 1 << 57
   static let rss: UInt64 = 1 << 60
   static let everything =
     plain | control | receiveModes | vlan | guestAnnounce | multiqueue | stationAddress
@@ -66,6 +68,7 @@ final class NetDriver {
     try #require(register(8, 4, 0) && register(12, 4, features & 0xffff_ffff))
     try #require(register(8, 4, 1) && register(12, 4, (features >> 32) | 1))
     try #require(register(20, 1, 11))
+    headerBytes = features & Self.hashReport != 0 ? 20 : 12
     var queues = features & (Self.multiqueue | Self.rss) != 0 ? Array(0..<controlQueue) : [0, 1]
     if features & Self.control != 0 { queues.append(controlQueue) }
     for queue in queues {
@@ -125,7 +128,7 @@ final class NetDriver {
 
   /// Send one frame on a pair's transmit queue.
   func send(_ frame: [UInt8], pair: Int) throws {
-    let bytes = [UInt8](repeating: 0, count: 12) + frame
+    let bytes = [UInt8](repeating: 0, count: headerBytes) + frame
     let buffer = allocate(bytes.count)
     for (index, byte) in bytes.enumerated() { host.bytes[Int(buffer) + index] = byte }
     let before = used(pair * 2 + 1)
@@ -152,7 +155,16 @@ final class NetDriver {
 
   /// The frame the device wrote into a receive buffer.
   func frame(at buffer: UInt64, length: Int) -> [UInt8] {
-    Array(host.bytes[(Int(buffer) + 12)..<(Int(buffer) + length)])
+    Array(host.bytes[(Int(buffer) + headerBytes)..<(Int(buffer) + length)])
+  }
+
+  /// The little-endian hash evidence of an extended receive header.
+  func hashEvidence(at buffer: UInt64) -> (value: UInt32, report: UInt16, padding: UInt16) {
+    let at = Int(buffer)
+    let value = UInt32(vword(host.bytes, at + 12, 4))
+    let report = UInt16(vword(host.bytes, at + 16, 2))
+    let padding = UInt16(vword(host.bytes, at + 18, 2))
+    return (value, report, padding)
   }
 }
 

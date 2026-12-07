@@ -127,6 +127,49 @@ public func deepPublishProcessCPUAccountingAndReplan<Hardware: DeepDeadlineTimer
   return DeepTimerReplanResult(mutation: replanned.mutation, comparator: replanned.comparator)
 }
 
+/// Publish a ThreadCpu accounting transition from a CPU other than the lane
+/// owner and produce exact owner-kick evidence before the serialized operation
+/// ends. The checkpoint conversion is the same one the owner-local replan form
+/// uses; only comparator programming is absent, because architectural timer
+/// hardware remains exclusive to the owning CPU. Wrong or dead center keys
+/// fail closed before publication and carry no evidence.
+@_semantics("tarwin.context.any")
+public func deepPublishThreadCPUAccountingAndRemoteNeed(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime,
+  clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return lane.publishDeadlineSourceAndRemoteNeed(
+    source,
+    publication: deepThreadCPUAccountingPublication(
+      queue: queue, consumedCPUTime: consumedCPUTime, at: now),
+    clock: clock, counter: counter)
+}
+
+/// Publish a ProcessCpu accounting transition from a foreign CPU with the
+/// consumed-time/active-consumer sample kept together through conversion and
+/// serialized owner-kick evidence. Empty, stopped-clock and missing-evidence
+/// publications are real mutations: their post-mutation uncertainty or lack of
+/// a concrete deadline is exactly what the kick decision must describe.
+@_semantics("tarwin.context.any")
+public func deepPublishProcessCPUAccountingAndRemoteNeed(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime,
+  clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return lane.publishDeadlineSourceAndRemoteNeed(
+    source,
+    publication: deepProcessCPUAccountingPublication(
+      queue: queue, sample: sample, at: now),
+    clock: clock, counter: counter)
+}
+
 /// Interrupt-safe ThreadCpu accounting publication and comparator repair.
 /// The mask begins before the queue checkpoint is read and remains held
 /// through publication and the comparator program, so a timer interrupt on

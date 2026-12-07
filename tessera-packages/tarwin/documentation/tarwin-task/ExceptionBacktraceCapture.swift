@@ -19,6 +19,10 @@ enum ExceptionBacktraceCaptureGuide {
         Frame pointers must satisfy the ISA alignment, frame-record address arithmetic must not wrap, every return address must be nonzero and every nonempty caller frame pointer must be strictly higher than its callee. Tarwin user stacks grow downward, so strict increase is the valid-chain shape. It is also the fixed-storage cycle proof: a cyclic or corrupted chain ends as `invalidFrameChain` rather than looping forever.
         """#)
 
+        DocText(#"""
+        The register payload is the authority for that starting state once trap entry has made it. `ExceptionCapture` validates the canonical per-ISA register shape and requires the separately decoded interrupted program counter and frame-pointer arguments to equal the snapshot's control words before it reads even one frame record. A disagreement is malformed trap evidence, not a merely incomplete backtrace: routing it would combine registers from one transcription with a backtrace from another.
+        """#)
+
         DocText("Bounded evidence, not delivery failure").docHeading(1).tocID("bounded-evidence-not-delivery-failure")
 
         DocText(#"""

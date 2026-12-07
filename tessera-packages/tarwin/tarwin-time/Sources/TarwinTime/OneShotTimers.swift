@@ -169,6 +169,59 @@ public struct OneShotTimers: ~Copyable {
   private var wakeCount = 0
   public private(set) var count = 0
 
+  /// The clock whose nanoseconds every deadline in this queue names. Deep
+  /// per-CPU compositions need this as positive evidence when an external
+  /// owner migrates a queue: matching two queues to each other is not enough
+  /// if both were registered for the wrong architectural projection domain.
+  @_semantics("tarwin.context.any")
+  public var timerDomain: TimerDomain { domain }
+
+  /// Fixed slot capacity of this queue's pinned backing. CPU-offline and
+  /// other bulk ownership compositions need this exact bound to prove that a
+  /// destination can receive a complete source queue before any destructive
+  /// export begins.
+  @_semantics("tarwin.context.any")
+  public var capacity: Int { unsafe slots.count }
+
+  /// Whether this queue can own timers individually marked as system wake
+  /// sources. Capability is construction-time evidence; exposing it lets a
+  /// bulk migration preflight preserve the same refusal that per-timer
+  /// migration would apply, without exporting a timer first.
+  @_semantics("tarwin.context.any")
+  public var acceptsWakeSources: Bool { wakesSystem }
+
+  /// Number of live timers currently marked as system wake sources. This is
+  /// heap-root accounting maintained by arm, cancel, wake-mark mutation and
+  /// migration, never a scan of timer storage.
+  @_semantics("tarwin.context.any")
+  public var wakeSourceCount: Int { wakeCount }
+
+  /// Number of further insertions this queue's generation space can carry
+  /// before generation zero permanently closes it. Bulk migration compares
+  /// the source occupancy with this exact space rather than treating slot
+  /// capacity as sufficient evidence by itself.
+  @_semantics("tarwin.context.any")
+  public var insertionGenerationsRemaining: UInt64 {
+    nextGeneration == 0 ? 0 : UInt64.max - nextGeneration + 1
+  }
+
+  /// Whether this queue can accept every timer of `source` without one
+  /// destructive export failing for queue-state reasons. The answer is exact
+  /// only while the caller holds the serialization joining both queues. It
+  /// requires the same clock domain and binding, enough free slots, enough
+  /// unused generations, and wake capability for every wake-marked timer;
+  /// comparing only slot capacity would let a generation-exhausted or
+  /// wake-incapable destination fail after ownership movement had begun.
+  @_semantics("tarwin.context.any")
+  public func canAcceptAllTimersForCPUOffline(
+    from source: borrowing OneShotTimers
+  ) -> Bool {
+    domain == source.domain && clockBinding == source.clockBinding
+      && source.count <= capacity - count
+      && UInt64(source.count) <= insertionGenerationsRemaining
+      && (source.wakeSourceCount == 0 || acceptsWakeSources)
+  }
+
   /// Most armed timers one queue's storage can hold. The process object
   /// owner enforces section 32's aggregate per-process quota across queues;
   /// this is the fixed width of one queue, shared by every composition that

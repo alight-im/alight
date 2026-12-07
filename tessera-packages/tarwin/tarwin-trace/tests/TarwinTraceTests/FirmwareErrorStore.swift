@@ -230,7 +230,10 @@ private struct OneCPU: PanicSnapshots {
   var log: [UInt8] = Array("the kernel log before the panic".utf8)
   var cpuCount: UInt32 { 1 }
   func registerByteCount(cpu: UInt32) -> UInt32 { 16 }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(offset) }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
+    // Byte zero is the capture status; a stopped CPU carries a valid stop source.
+    offset == 0 ? PanicLayout.capturedStopSourceLowest : UInt8(offset)
+  }
   func frameCount(cpu: UInt32) -> UInt16 { 2 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0010_0000 + UInt64(index) }
   var logBytes: UInt64 { UInt64(log.count) }

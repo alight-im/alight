@@ -41,6 +41,10 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinABI tarwin-syscall/Sources/TarwinABI
     compile_module TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
     compile_module KCore kcore/Sources/KCore
+    compile_module TarwinTaskCore tarwin-task/Sources/TarwinTaskCore
+    compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64
+    compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64
+    compile_module TarwinArchRv64 tarwin-arch-rv64/Sources/TarwinArchRv64
     compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
     compile_module TarwinSecurityKernel tarwin-security/security-kernel/Sources/TarwinSecurityKernel
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
@@ -59,6 +63,8 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
     compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
     compile_module TarwinLaunchKernel tarwin-syscall/launch/Sources/TarwinLaunchKernel
+    compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
+    compile_module TarwinLoader tarwin-loader/Sources/TarwinLoader
     compile_module TarwinTaskLifecycle tarwin-task/lifecycle/Sources/TarwinTaskLifecycle
     echo "Compiled TarwinTaskLifecycle: $target"
 done

@@ -285,3 +285,37 @@ private func benchmarkNanoseconds() -> UInt64 {
   print("kernel log-list wire install batch times (ns per \(batch)): \(batchTimes)")
   #expect(last <= first * 5)
 }
+
+// Logger wake publication is a fixed atomic protocol over the shared word:
+// it neither scans the ring nor becomes slower after long transport history.
+@Test func kernelLogWaitingPublicationCostDoesNotGrowWithCapacityOrHistory() throws {
+  func cost(capacity: UInt64) throws -> (cold: UInt64, warm: UInt64) {
+    let box = try #require(TestLog(capacity: capacity))
+    var clock: UInt64 = 0
+    var wakes: UInt64 = 0
+    func publication() {
+      clock += 1
+      box.view.announceWaiting()
+      let written = box.writeDetailed(.boot, .info, cpu: 0, at: { clock }, "wake")
+      if written.wakeReader { wakes += 1 }
+      box.view.releaseTail(box.view.head())
+    }
+    func batch() -> UInt64 {
+      let start = benchmarkNanoseconds()
+      for _ in 0..<1_000 { publication() }
+      return benchmarkNanoseconds() - start
+    }
+    let cold = batch()
+    #expect(wakes == 1_000)
+    for _ in 0..<100 { _ = batch() }
+    let warm = batch()
+    return (cold, warm)
+  }
+  let small = try cost(capacity: 64)
+  let large = try cost(capacity: 65_536)
+  print(
+    "kernel log waiting publication: small \(small.cold)/\(small.warm) ns per 1,000; large \(large.cold)/\(large.warm)")
+  #expect(small.warm <= small.cold * 6 + 200_000)
+  #expect(large.warm <= large.cold * 6 + 200_000)
+  #expect(large.warm <= small.warm * 8 + 500_000)
+}

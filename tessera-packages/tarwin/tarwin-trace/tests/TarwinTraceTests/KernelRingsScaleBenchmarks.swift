@@ -81,3 +81,40 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
     large.enabled <= small.enabled * 8 + 400,
     "1 CPU: \(small.enabled) ns, 256 CPUs: \(large.enabled) ns")
 }
+
+// The waiting word is scheduling evidence, not a scan: after long publication
+// history, the explicit wake publication on the largest machine costs no more
+// than on the smallest beyond cache noise.
+@Test func kernelTraceWaitingPublicationCostIsFlatInCPUCountAndHistory() throws {
+  func cost(cpus: UInt64, capacity: UInt64) throws -> (cold: Double, warm: Double) {
+    let box = try #require(TestRings(cpus: cpus, capacity: capacity))
+    #expect(box.enable(.contextSwitch))
+    let views = try (0..<cpus).map { try #require(box.view($0)) }
+    var clock: UInt64 = 0
+    var next: UInt64 = 0
+    var wakes: UInt64 = 0
+    func publication() {
+      next = (next &* 5 &+ 1) & (cpus - 1)
+      clock += 1
+      let view = views[Int(next)]
+      view.announceWaiting()
+      let emitted = box.emitDetailed(.contextSwitch, cpu: next, at: { clock }) {
+        .contextSwitch(previousThread: clock, nextThread: clock + 1)
+      }
+      if emitted.wakeReader { wakes += 1 }
+      view.releaseTail(view.head())
+    }
+    let cold = bestNanosecondsEach(batch: 2_000, publication)
+    #expect(wakes == 16_000)
+    for _ in 0..<100_000 { publication() }
+    let warm = bestNanosecondsEach(batch: 2_000, publication)
+    return (cold, warm)
+  }
+  let small = try cost(cpus: 1, capacity: 64)
+  let large = try cost(cpus: 256, capacity: 65_536)
+  print(
+    "kernel trace waiting publication: small \(small.cold)/\(small.warm) ns; large \(large.cold)/\(large.warm) ns")
+  #expect(small.warm <= small.cold * 6 + 200)
+  #expect(large.warm <= large.cold * 6 + 200)
+  #expect(large.warm <= small.warm * 8 + 500)
+}

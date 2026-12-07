@@ -44,6 +44,13 @@ public enum ProbeLinkRefusal: Equatable, Sendable {
   /// function's own for an unsigned entry, the returning instruction's for
   /// an unauthenticated return.
   case returnSigning(section: String, offset: UInt64)
+  /// The object lacks the architecture's control-flow compatibility note:
+  /// x64 text must be marked for both indirect-branch tracking and the CET
+  /// shadow stack, and rv64 text for both Zicfilp landing pads and the
+  /// Zicfiss shadow stack. The machine-code audits below still judge the
+  /// instructions themselves; this note is the processor-mode compatibility
+  /// evidence no instruction pattern can express on x64.
+  case controlFlowProperty
   /// The linked text is larger than a probe may be.
   case tooLarge
 }
@@ -685,6 +692,92 @@ private struct Linker {
     }
   }
 
+  // MARK: Control-flow compatibility notes
+
+  /// Whether one ELF GNU property note section contains the architecture's
+  /// required control-flow properties. The note is small and fixed-layout:
+  /// ELF64 note fields and property entries are eight-byte aligned, the note
+  /// name is exactly `GNU\\0`, and the x86/RISC-V feature property carries
+  /// one little-endian UInt32 bitset. Malformed notes are not skipped as
+  /// absence: they are evidence the object is outside the compiler shape the
+  /// linker knows, so the link refuses them as malformed input.
+  func controlFlowPropertiesValid() throws(Refused) -> Bool {
+    let expectedType: UInt32
+    let requiredBits: UInt32
+    switch architecture {
+    case .x64:
+      expectedType = 0xc000_0002  // GNU_PROPERTY_X86_FEATURE_1_AND
+      requiredBits = 3  // IBT and SHSTK
+    case .rv64:
+      expectedType = 0xc000_0000  // GNU_PROPERTY_RISCV_FEATURE_1_AND
+      requiredBits = 3  // unlabeled Zicfilp landing pads and Zicfiss
+    case .aarch64:
+      // PAC/BTI presence is proved directly in every reached instruction
+      // stream below; AArch64 needs no processor-mode property here.
+      return true
+    }
+
+    var found = false
+    for section in sections where section.name == ".note.gnu.property" {
+      guard inside(section.offset, section.size) else {
+        throw Refused(refusal: .malformed)
+      }
+      var at = section.offset
+      let end = section.offset + section.size
+      while at < end {
+        guard end - at >= 12 else { throw Refused(refusal: .malformed) }
+        let nameBytes = read(at, 4)
+        let descriptionBytes = read(at + 4, 4)
+        let noteType = read(at + 8, 4)
+        at += 12
+        guard noteType == 5, nameBytes == 4, descriptionBytes <= end - at,
+          at + 4 <= end,
+          object[Int(at)] == 0x47, object[Int(at + 1)] == 0x4e,
+          object[Int(at + 2)] == 0x55, object[Int(at + 3)] == 0
+        else { throw Refused(refusal: .malformed) }
+        // GNU property notes align their fixed four-byte owner name to the
+        // note's four-byte record alignment. Property entries inside the
+        // descriptor remain eight-byte aligned on ELF64.
+        at += 4
+        guard at <= end, descriptionBytes <= end - at else {
+          throw Refused(refusal: .malformed)
+        }
+        let descriptionEnd = at + descriptionBytes
+        while at < descriptionEnd {
+          guard descriptionEnd - at >= 8 else { throw Refused(refusal: .malformed) }
+          let propertyType = UInt32(read(at, 4))
+          let dataBytes = read(at + 4, 4)
+          at += 8
+          guard dataBytes <= descriptionEnd - at else {
+            throw Refused(refusal: .malformed)
+          }
+          if propertyType == expectedType {
+            guard dataBytes == 4 else { throw Refused(refusal: .malformed) }
+            if UInt32(read(at, 4)) & requiredBits == requiredBits { found = true }
+          }
+          at += (dataBytes + 7) & ~7
+        }
+        // Padding after the descriptor belongs to the note and must not be
+        // interpreted as another property entry.
+        at = descriptionEnd
+      }
+    }
+    return found
+  }
+
+  /// Require the object processor-mode compatibility note before trusting
+  /// any linked instruction bytes. x64's CET shadow-stack protection needs
+  /// no instruction inside an ordinary frame, so the object property is the
+  /// only compiler-emitted evidence that the text is intended for that mode;
+  /// rv64's note additionally binds shadow-stack mode to the unlabeled
+  /// landing-pad scheme the entry pads already use. The rv64 instruction
+  /// audit below still proves the software assistance operations themselves.
+  mutating func auditControlFlowProperties() throws(Refused) {
+    guard try controlFlowPropertiesValid() else {
+      throw Refused(refusal: .controlFlowProperty)
+    }
+  }
+
   // MARK: Backward-edge audit (PR-062)
 
   /// aarch64 instructions of the return-address signing discipline, as
@@ -702,24 +795,24 @@ private struct Linker {
   static let retaa: UInt64 = 0xd65f_0bff
   static let retab: UInt64 = 0xd65f_0fff
 
-  /// On aarch64, prove the return-address discipline from the machine code
-  /// of every reached function: a function that makes a call — its own
-  /// return address is live across a transfer into other code — must sign it
-  /// with `paciasp` or `pacibsp` as its first instruction (which is then
-  /// also the pad PR-056 accepts), and every return of such a function must
-  /// authenticate it: an `autiasp`/`autibsp` immediately before the `ret`,
-  /// or the fused `retaa`/`retab` instead. A leaf function's return address
-  /// never leaves the link register while other code runs, so it needs no
-  /// signing and the audit asks nothing of it. aarch64 instructions are a
-  /// fixed four bytes at four-byte alignment, so the scan is exact rather
-  /// than a decode. x64 and rv64 are different machines here, not weaker
-  /// audits: under CET or Zicfiss the return-address comparison is the
-  /// processor's own on every `ret`, no instruction of the function bodies
-  /// participates in it, and the Zicfiss software-assistance instructions
-  /// the rv64 compiler is to emit join this audit when the toolchain's
-  /// emission is itself the evidence.
+  /// Prove the backward-edge discipline from machine evidence. On aarch64 a
+  /// function that makes a call — its own return address is live across a
+  /// transfer into other code — must sign it with `paciasp` or `pacibsp` as
+  /// its first instruction (which is then also the pad PR-056 accepts), and
+  /// every return of such a function must authenticate it: an
+  /// `autiasp`/`autibsp` immediately before the `ret`, or the fused
+  /// `retaa`/`retab` instead. On rv64 the equivalent caller shape is Zicfiss
+  /// software assistance: `sspush x1` immediately after the entry pad and
+  /// `sspopchk x1` immediately before every return. A leaf function's return
+  /// address never leaves the link register while other code runs, so it
+  /// needs neither operation. aarch64 instructions are fixed-width; rv64's
+  /// probe code model includes compressed instructions, so the rv64 scan
+  /// walks two- and four-byte instruction lengths exactly. x64 needs no
+  /// instruction-pattern scan here because CET shadow-stack comparison is
+  /// the processor's own on every `ret`; its exact evidence is the required
+  /// object compatibility property audited before linking.
   mutating func auditBackwardEdge() throws(Refused) {
-    guard architecture == .aarch64 else { return }
+    guard architecture == .aarch64 || architecture == .rv64 else { return }
     for symbol in symbols
     where symbol.info & 0xf == 2 && symbol.section != 0 && symbol.section < 0xff00
     {
@@ -730,28 +823,97 @@ private struct Linker {
       guard start + 4 <= end else { continue }
       var calls = false
       var unauthenticated: UInt64?
-      var at = start
-      while at + 4 <= end {
-        let instruction = word(at, 4)
-        // bl is 100101 in its top six bits; blr is 0xd63f0000 in its register
-        // field. Either makes the function a caller.
-        if instruction & 0xfc00_0000 == 0x9400_0000
-          || instruction & 0xffff_fc1f == 0xd63f_0000
-        {
-          calls = true
+
+      if architecture == .aarch64 {
+        var at = start
+        while at + 4 <= end {
+          let instruction = word(at, 4)
+          // bl is 100101 in its top six bits; blr is 0xd63f0000 in its register
+          // field. Either makes the function a caller.
+          if instruction & 0xfc00_0000 == 0x9400_0000
+            || instruction & 0xffff_fc1f == 0xd63f_0000
+          {
+            calls = true
+          }
+          // ret on any register, the fused authenticating returns excepted.
+          if instruction & 0xffff_fc1f == 0xd65f_0000 {
+            let before = at - 4 >= start ? word(at - 4, 4) : 0
+            if before != Linker.autiasp && before != Linker.autibsp {
+              if unauthenticated == nil { unauthenticated = at - base }
+            }
+          }
+          at += 4
         }
-        // ret on any register, the fused authenticating returns excepted.
-        if instruction & 0xffff_fc1f == 0xd65f_0000 {
-          let before = at - 4 >= start ? word(at - 4, 4) : 0
-          if before != Linker.autiasp && before != Linker.autibsp {
-            if unauthenticated == nil { unauthenticated = at - base }
+        guard calls else { continue }
+        let first = word(start, 4)
+        if first != Linker.paciasp && first != Linker.pacibsp {
+          throw Refused(
+            refusal: .returnSigning(section: section.name, offset: symbol.value))
+        }
+        if let unauthenticated {
+          throw Refused(
+            refusal: .returnSigning(section: section.name, offset: unauthenticated))
+        }
+        continue
+      }
+
+      // rv64 Zicfiss: instructions are two or four bytes under the probe's
+      // C-enabled code model, so scan by instruction length rather than by
+      // fixed-width words. LLVM emits `sspush x1` immediately after the
+      // landing pad in a frame whose return address is live across a call
+      // and `sspopchk x1` immediately before every epilogue return. The
+      // uncompressed push is 0xce104073; its Zcmop form is 0x6081. LLVM
+      // deliberately uses the uncompressed pop-check 0xcdc0c073 because x1
+      // has no compressed pop-check form. A leaf function needs neither.
+      let rvSSPush: UInt64 = 0xce10_4073
+      let rvCompressedSSPush: UInt64 = 0x6081
+      let rvSSPopCheck: UInt64 = 0xcdc0_c073
+      var at = start
+      var cursor = start
+      var pushed = false
+      if cursor + 4 <= end && word(cursor, 4) == 0x17 { cursor += 4 }
+      if cursor + 2 <= end && word(cursor, 2) == rvCompressedSSPush {
+        pushed = true
+      } else if cursor + 4 <= end && word(cursor, 4) == rvSSPush {
+        pushed = true
+      }
+      var previousWasPopCheck = false
+      while at + 2 <= end {
+        let half = word(at, 2)
+        let length: UInt64 = half & 3 == 3 ? 4 : 2
+        guard at + length <= end else { break }
+        let instruction = length == 4 ? word(at, 4) : half
+        if length == 4 {
+          let opcode = instruction & 0x7f
+          let destination = (instruction >> 7) & 0x1f
+          let source = (instruction >> 15) & 0x1f
+          let funct3 = (instruction >> 12) & 7
+          // jal/jalr with a nonzero link register makes this frame's return
+          // address live across a call. jal x0 is a jump, not a call.
+          if (opcode == 0x6f && destination != 0)
+            || (opcode == 0x67 && funct3 == 0 && destination != 0)
+          {
+            calls = true
+          }
+          // jalr x0, imm(x1) is a return. Compiler output normally uses the
+          // canonical zero immediate; accepting any immediate is the exact
+          // architectural shape rather than one assembler spelling.
+          if opcode == 0x67 && funct3 == 0 && destination == 0 && source == 1 {
+            if !previousWasPopCheck, unauthenticated == nil { unauthenticated = at - base }
+          }
+        } else {
+          // c.jalr rs1 (bit twelve set, register operand nonzero) is a call;
+          // c.jr x1 is the compressed return.
+          if half & 0xf07f == 0x9002 && (half >> 7) & 0x1f != 0 { calls = true }
+          if half == 0x8082, !previousWasPopCheck, unauthenticated == nil {
+            unauthenticated = at - base
           }
         }
-        at += 4
+        previousWasPopCheck = length == 4 && instruction == rvSSPopCheck
+        at += length
       }
       guard calls else { continue }
-      let first = word(start, 4)
-      if first != Linker.paciasp && first != Linker.pacibsp {
+      if !pushed {
         throw Refused(
           refusal: .returnSigning(section: section.name, offset: symbol.value))
       }
@@ -778,6 +940,7 @@ private struct Linker {
       sections[Int(entry.section)].flags & 4 != 0,
       entry.value < sections[Int(entry.section)].size
     else { throw Refused(refusal: .entryMissing) }
+    try auditControlFlowProperties()
     text = [UInt8](repeating: 0, count: Int(ProbeLinkLayout.headerBytes))
     try reach(from: Int(entry.section))
     let body = text
@@ -793,8 +956,8 @@ private struct Linker {
   }
 }
 
-/// Link the object the Swift compiler emitted for a probe module
-/// (`probeCompilerArguments` with `.object`) into the text of its image.
+/// Link the object LLVM emitted for the exact verified probe module
+/// (`probeLLVMBackendArguments`) into the text of its image.
 /// The entry is always at offset zero of the result.
 public func linkProbeObject(_ object: [UInt8], architecture: ProbeArchitecture) -> ProbeLinkResult {
   var linker = Linker(object, architecture)

@@ -255,7 +255,7 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
     guard let start,
       var clock = DeepTimePageClock(
         freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
-        verificationCounter: 0)
+        verificationCounter: { 0 })
     else {
       XCTFail("time page clock refused valid storage")
       throw XCTSkip("clock construction failed")
@@ -517,6 +517,83 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
     }
   }
 
+  /// The queue-owned refresh service carries the same machine evidence as a
+  /// correctly hand-written republication closure, without depending on the
+  /// caller to write that closure. Acknowledgment is still ordered after the
+  /// corrected UTC Boot projection and comparator repair.
+  func testTypedTargetServiceRepublishesUTCProjectionBeforeAcknowledging() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        var utcSlots = Array(repeating: TimerSlot(), count: 4)
+        try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+          guard var queue = DeepUTCTimerQueue(storage: utcStorage, identity: 55, wakesSystem: true)
+          else {
+            XCTFail("UTC queue refused valid fixed storage")
+            return
+          }
+          XCTAssertTrue(clock.update(.stepUTC(10_000), counter: 0, authorizedBy: 7))
+          let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+          let clocks = try XCTUnwrap(snapshot)
+          _ = try XCTUnwrap(
+            queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+              tolerance: .strict, cookie: 9))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
+
+          let targets = [0, 2]
+          let started = targets.withUnsafeBufferPointer { targetBuffer in
+            deepStepUTCAndRefreshMachine(
+              to: 10_050, clock: &clock, lane: &lane, hardware: &hardware,
+              authorizedBy: 7, rendezvous: rendezvous,
+              initiatingCpu: 0, targets: targetBuffer,
+              kick: { _, _ in true })
+          }
+          guard case .pending(let ticket, _) = started else {
+            XCTFail("machine step did not leave the remote target pending: \(started)")
+            return
+          }
+
+          let outcome = queue.serveClockRefresh(
+            on: 2, clock: clock, into: &remoteLane, key: source,
+            hardware: &remoteHardware, rendezvous: rendezvous)
+          XCTAssertEqual(
+            outcome,
+            .acknowledged(
+              ticket: ticket,
+              refresh: DeepLaneClockRefresh(
+                publicationsCurrent: true,
+                comparator: .armed(counter: 50, changed: true, uncertain: false))))
+          XCTAssertEqual(remoteHardware.programmed, 50)
+          XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+
+          var masks = 0
+          var restores: [UInt64] = []
+          let noAwakeRequest = queue.serveClockRefreshInterrupts(
+            on: 2, clock: clock, into: &remoteLane, key: source,
+            hardware: &remoteHardware, rendezvous: rendezvous,
+            mask: {
+              masks += 1
+              return 71
+            },
+            restore: { restores.append($0) })
+          let noResumeRequest = queue.serveClockResumeRefreshInterrupts(
+            on: 2, clock: clock, into: &remoteLane, key: source,
+            hardware: &remoteHardware, rendezvous: rendezvous,
+            mask: {
+              masks += 1
+              return 72
+            },
+            restore: { restores.append($0) })
+          XCTAssertEqual(noAwakeRequest, .none)
+          XCTAssertEqual(noResumeRequest, .none)
+          XCTAssertEqual(masks, 2)
+          XCTAssertEqual(restores, [71, 72])
+        }
+      }
+    }
+  }
+
   func testTargetClockRefreshServiceWithoutARequestDoesNotTouchTheLaneOrComparator() throws {
     try withClockLaneAndRendezvous { clock, _, _, rendezvous in
       try withRemoteClockLane { remoteLane in
@@ -763,6 +840,71 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
         let time = try XCTUnwrap(clock.read(counter: { 1_000 }))
         XCTAssertEqual(time.monotonic, 0)
         XCTAssertEqual(time.boot, 1_000)
+      }
+    }
+  }
+
+  /// Typed UTC resume service makes wall-clock expiry machine evidence. A
+  /// deadline 100 ns in the future before a 1,000 ns sleep is already closed
+  /// in the resumed epoch, so the remote target acknowledges only after its
+  /// refreshed projection becomes fire-now comparator evidence.
+  func testTypedTargetResumeServiceMakesSleepExpiredUTCDeadlineImmediate() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        var utcSlots = Array(repeating: TimerSlot(), count: 4)
+        try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+          guard var queue = DeepUTCTimerQueue(storage: utcStorage, identity: 77, wakesSystem: true)
+          else {
+            XCTFail("UTC queue refused valid fixed storage")
+            return
+          }
+          XCTAssertTrue(clock.update(.stepUTC(10_000), counter: 0, authorizedBy: 7))
+          let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+          let clocks = try XCTUnwrap(snapshot)
+          _ = try XCTUnwrap(
+            queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+              tolerance: .strict, cookie: 19))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
+          _ = try XCTUnwrap(
+            queue.refreshLaneAfterClockPublication(
+              clock: clock, into: &remoteLane, key: source, hardware: &remoteHardware))
+          XCTAssertEqual(remoteHardware.programmed, 100)
+
+          XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+          // The machine suspend composition disarms every comparator before
+          // parking, and power loss removes any architectural program either
+          // way: no pre-sleep compare word survives into the resumed epoch.
+          hardware.programmed = nil
+          remoteHardware.programmed = nil
+          hardware.counter = 1_000
+          remoteHardware.counter = 1_000
+          let targets = [0, 2]
+          let started = targets.withUnsafeBufferPointer { targetBuffer in
+            deepResumeClockAndRefreshMachine(
+              sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+              authorizedBy: 9, rendezvous: rendezvous,
+              initiatingCpu: 0, targets: targetBuffer,
+              kick: { _, _ in true })
+          }
+          guard case .pending(let ticket, _) = started else {
+            XCTFail("machine resume did not leave the remote target pending: \(started)")
+            return
+          }
+
+          let outcome = queue.serveClockResumeRefresh(
+            on: 2, clock: clock, into: &remoteLane, key: source,
+            hardware: &remoteHardware, rendezvous: rendezvous)
+          XCTAssertEqual(
+            outcome,
+            .acknowledged(
+              ticket: ticket,
+              refresh: DeepLaneClockRefresh(
+                publicationsCurrent: true, comparator: .fireNow)))
+          XCTAssertNil(remoteHardware.programmed)
+          XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+        }
       }
     }
   }

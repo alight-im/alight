@@ -307,7 +307,7 @@ private final class BalloonBackend: VirtioPCIBackend {
   // pages in the balloon are the guest's to remember; in the machine's
   // memory they are zero pages like any other.
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    guard retainedCommands.isEmpty, stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues((0..<5).map { pumps[$0] }, master: master))
     out.put(UInt64(targetPages), 4)

@@ -65,9 +65,10 @@ public enum ProbeBuildFailure: Error {
   case refused([ProbeFinding])
   case rejected(AnalysisFailure)
   case link(ProbeLinkRefusal)
-  /// The source or kit input changed after its one compile-time snapshot.
-  /// No image or signature is published for input whose two compiler reads
-  /// cannot be shown to describe one module.
+  /// The source or kit input changed after its one compile-time snapshot, or
+  /// the exact verified module changed before/during backend lowering. No
+  /// image or signature is published for input whose reads cannot be shown to
+  /// describe one module.
   case compileInputChanged
   /// The verified term graph could not be written as canonical evidence or
   /// bound to the exact native text. No artifact is emitted for that build.
@@ -87,19 +88,42 @@ private struct VerifiedNativeProbe {
   let terms: [ProbeTerm]
 }
 
-/// The first `swiftc` on `PATH`.
-public func probeSwiftCompiler() -> String? {
+/// The first executable named `name` on `PATH`.
+private func probeExecutableOnPath(_ name: String) -> String? {
   guard let path = ProcessInfo.processInfo.environment["PATH"] else { return nil }
   for folder in path.split(separator: ":") {
-    let candidate = "\(folder)/swiftc"
+    let candidate = "\(folder)/\(name)"
     if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
   }
   return nil
 }
 
+/// The first `swiftc` on `PATH`.
+public func probeSwiftCompiler() -> String? {
+  probeExecutableOnPath("swiftc")
+}
+
+/// The LLVM C compiler used as the backend for the exact verified IR module.
+/// When `swiftc` is a toolchain executable rather than a compile-queue shim,
+/// prefer the executable `clang` beside it after resolving symbolic links:
+/// exact-module lowering must understand the IR emitted by that Swift
+/// compiler, so an unrelated earlier `clang` on `PATH` is weaker evidence.
+/// If no sibling exists (including when a machine-wide queue shim is the
+/// compiler entry point), fall back to the first `clang` on `PATH`, which is
+/// still part of the trusted host-compiler boundary and is validated by the
+/// backend option and linker evidence tests.
+public func probeLLVMBackendCompiler(matchingSwiftc swiftc: String? = nil) -> String? {
+  if let swiftc {
+    let resolved = URL(fileURLWithPath: swiftc).resolvingSymlinksInPath()
+    let sibling = resolved.deletingLastPathComponent().appendingPathComponent("clang").path
+    if FileManager.default.isExecutableFile(atPath: sibling) { return sibling }
+  }
+  return probeExecutableOnPath("clang")
+}
+
 /// One compile input copied exactly once into the build's private working
 /// folder. The byte array is the snapshot evidence used to detect replacement
-/// of the file between the verification and code-generation compilations.
+/// of the file while the compiler is reading it.
 struct ProbeCompileInput {
   let path: String
   let bytes: [UInt8]
@@ -131,9 +155,9 @@ func probeCompileInputUnchanged(_ input: ProbeCompileInput) -> Bool {
 /// driver consumes paths, so the compile service cannot pass memory directly;
 /// the private copies are the closest exact input boundary available to a host
 /// compiler. They are read-only in a private folder and their bytes are
-/// compared again before the second compilation, closing the ordinary rename
-/// or overwrite race instead of silently verifying one module and signing
-/// another. A machine that lets an attacker write inside the compile service's
+/// compared again after the one frontend compilation, closing the ordinary
+/// rename or overwrite race instead of silently verifying a module read from
+/// replaced inputs. A machine that lets an attacker write inside the compile service's
 /// private folder is outside the trusted-compiler boundary.
 func installProbeCompileInputs(source: String, kit: String, into folder: URL)
   -> (source: ProbeCompileInput, kit: ProbeCompileInput)?
@@ -144,18 +168,18 @@ func installProbeCompileInputs(source: String, kit: String, into folder: URL)
   return (copiedSource, copiedKit)
 }
 
-private func compile(
-  _ swiftc: String, _ architecture: ProbeArchitecture, _ output: ProbeCompilerOutput,
-  kit: String, source: String, to destination: URL
+private func compileProcess(
+  _ executable: String, arguments: [String], to destination: URL
 ) -> Result<[UInt8], ProbeBuildFailure> {
   let process = Process()
-  process.executableURL = URL(fileURLWithPath: swiftc)
-  process.arguments = probeCompilerArguments(
-    architecture: architecture, output: output, kit: kit, source: source, to: destination.path)
+  process.executableURL = URL(fileURLWithPath: executable)
+  process.arguments = arguments
   let errors = Pipe()
   process.standardOutput = FileHandle.nullDevice
   process.standardError = errors
-  guard (try? process.run()) != nil else { return .failure(.environment("cannot run \(swiftc)")) }
+  guard (try? process.run()) != nil else {
+    return .failure(.environment("cannot run \(executable)"))
+  }
   let diagnostics = errors.fileHandleForReading.readDataToEndOfFile()
   process.waitUntilExit()
   guard process.terminationStatus == 0, let data = try? Data(contentsOf: destination) else {
@@ -164,14 +188,59 @@ private func compile(
   return .success(Array(data))
 }
 
-/// Compile, verify, compile and link one probe, retaining the verified term
-/// graph for canonical evidence. The object is temporary host state only.
+private func compileSwift(
+  _ swiftc: String, _ architecture: ProbeArchitecture, _ output: ProbeCompilerOutput,
+  kit: String, source: String, to destination: URL
+) -> Result<[UInt8], ProbeBuildFailure> {
+  compileProcess(
+    swiftc,
+    arguments: probeCompilerArguments(
+      architecture: architecture, output: output, kit: kit, source: source,
+      to: destination.path),
+    to: destination)
+}
+
+/// Copy the verified module into the backend's read-only input file. The
+/// bytes copied here are exactly the bytes `verifyProbeModule` accepted;
+/// comparing them again after backend compilation proves the object was not
+/// produced from a replaced module file.
+private func installVerifiedModule(_ module: [UInt8], into folder: URL) -> String? {
+  let destination = folder.appendingPathComponent("verified-module.ll")
+  do {
+    try Data(module).write(to: destination, options: [.withoutOverwriting])
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o400], ofItemAtPath: destination.path)
+  } catch {
+    return nil
+  }
+  guard let reread = try? Data(contentsOf: destination), reread == Data(module) else {
+    return nil
+  }
+  return destination.path
+}
+
+private func compileVerifiedModule(
+  _ clang: String, _ architecture: ProbeArchitecture, modulePath: String, to destination: URL
+) -> Result<[UInt8], ProbeBuildFailure> {
+  compileProcess(
+    clang,
+    arguments: probeLLVMBackendArguments(
+      architecture: architecture, module: modulePath, to: destination.path),
+    to: destination)
+}
+
+/// Compile, verify, lower the same verified module through LLVM and link one
+/// probe, retaining the verified term graph for canonical evidence. The object
+/// is temporary host state only.
 private func buildVerifiedProbe(
   source: String, kit: String, architecture: ProbeArchitecture, hook: ProbeHook,
-  maps: [ProbeMapShape], swiftc: String?
+  maps: [ProbeMapShape], swiftc: String? = nil, backend: String? = nil
 ) -> Result<VerifiedNativeProbe, ProbeBuildFailure> {
   guard let swiftc = swiftc ?? probeSwiftCompiler() else {
     return .failure(.environment("no swiftc on PATH"))
+  }
+  guard let backend = backend ?? probeLLVMBackendCompiler(matchingSwiftc: swiftc) else {
+    return .failure(.environment("no clang beside swiftc or on PATH"))
   }
   let folder = FileManager.default.temporaryDirectory
     .appendingPathComponent("tarwin-probe-build-\(UUID().uuidString)")
@@ -184,7 +253,7 @@ private func buildVerifiedProbe(
   else { return .failure(.environment("cannot snapshot the probe compile inputs")) }
 
   let module: [UInt8]
-  switch compile(
+  switch compileSwift(
     swiftc, architecture, .module, kit: inputs.kit.path, source: inputs.source.path,
     to: folder.appendingPathComponent("probe.ll"))
   {
@@ -201,15 +270,22 @@ private func buildVerifiedProbe(
 
   guard probeCompileInputUnchanged(inputs.source), probeCompileInputUnchanged(inputs.kit)
   else { return .failure(.compileInputChanged) }
+
+  // Verify one module and compile that same byte string. A second source
+  // compilation would leave the link between verified control flow and signed
+  // native text dependent on compiler reproducibility, which no evidence binds.
+  guard let backendModulePath = installVerifiedModule(module, into: folder)
+  else { return .failure(.environment("cannot install the verified module")) }
   let object: [UInt8]
-  switch compile(
-    swiftc, architecture, .object, kit: inputs.kit.path, source: inputs.source.path,
+  switch compileVerifiedModule(
+    backend, architecture, modulePath: backendModulePath,
     to: folder.appendingPathComponent("probe.o"))
   {
   case .success(let bytes): object = bytes
   case .failure(let failure): return .failure(failure)
   }
-  guard probeCompileInputUnchanged(inputs.source), probeCompileInputUnchanged(inputs.kit)
+  guard let rereadModule = try? Data(contentsOf: URL(fileURLWithPath: backendModulePath)),
+    Array(rereadModule) == module
   else { return .failure(.compileInputChanged) }
   switch linkProbeObject(object, architecture: architecture) {
   case .linked(let code, let entryOffset):
@@ -227,10 +303,11 @@ private func buildVerifiedProbe(
 /// `hook` with `maps` in manifest order. `kit` is the path of `ProbeKit.swift`.
 public func buildProbe(
   source: String, kit: String, architecture: ProbeArchitecture, hook: ProbeHook,
-  maps: [ProbeMapShape], swiftc: String? = nil
+  maps: [ProbeMapShape], swiftc: String? = nil, backend: String? = nil
 ) -> Result<ProbeBuild, ProbeBuildFailure> {
   buildVerifiedProbe(
-    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps, swiftc: swiftc
+    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps,
+    swiftc: swiftc, backend: backend
   ).map(\.build)
 }
 
@@ -273,16 +350,25 @@ private func boundProbeArtifact(
 /// device key's two private-key operations over the signing input. Neither
 /// private key leaves its holder: the compile service supplies operations, not
 /// key bytes.
-public func buildAndSignProbe(
+///
+/// This deliberately is not public compile-service API. Its result has not
+/// yet been authenticated against the device key's public halves, so exposing
+/// it as a normal operation would let a caller publish a tuple merely because
+/// two opaque callbacks returned byte strings. The primitive remains inside
+/// the module solely as the shared lower half of the public self-authenticating
+/// split-callback adapter below and as test surface for canonical assembly and
+/// failure propagation.
+func buildAndSignProbeUnchecked(
   source: String, kit: String, architecture: ProbeArchitecture, hook: ProbeHook,
   hookIdentifier: UInt64, maps: [ProbeMapShape] = [], train: ProbeTrainVersion,
   hardening: UInt64,
   ed25519Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
   mldsa65Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
-  swiftc: String? = nil
+  swiftc: String? = nil, backend: String? = nil
 ) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
   switch buildVerifiedProbe(
-    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps, swiftc: swiftc)
+    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps,
+    swiftc: swiftc, backend: backend)
   {
   case .failure(let failure): return .failure(failure)
   case .success(let verified):
@@ -345,13 +431,14 @@ public func buildAndSignProbeWithHybridDeviceSigner(
   ed25519PublicKey: UnsafeRawBufferPointer,
   mldsa65PublicKey: UnsafeRawBufferPointer,
   verificationWork: UnsafeMutableBufferPointer<Int32>,
-  swiftc: String? = nil
+  swiftc: String? = nil, backend: String? = nil
 ) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
   guard ed25519PublicKey.count == 32, mldsa65PublicKey.count == 1952,
     verificationWork.count >= 2048
   else { return .failure(.signing(.signingFailed)) }
   switch buildVerifiedProbe(
-    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps, swiftc: swiftc)
+    source: source, kit: kit, architecture: architecture, hook: hook, maps: maps,
+    swiftc: swiftc, backend: backend)
   {
   case .failure(let failure): return .failure(failure)
   case .success(let verified):
@@ -419,15 +506,15 @@ public func buildAndSignProbeWithPublicKeyVerification(
   ed25519PublicKey: UnsafeRawBufferPointer,
   mldsa65PublicKey: UnsafeRawBufferPointer,
   verificationWork: UnsafeMutableBufferPointer<Int32>,
-  swiftc: String? = nil
+  swiftc: String? = nil, backend: String? = nil
 ) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
   guard ed25519PublicKey.count == 32, mldsa65PublicKey.count == 1952,
     verificationWork.count >= 2048
   else { return .failure(.signing(.signingFailed)) }
-  let built = buildAndSignProbe(
+  let built = buildAndSignProbeUnchecked(
     source: source, kit: kit, architecture: architecture, hook: hook,
     hookIdentifier: hookIdentifier, maps: maps, train: train, hardening: hardening,
-    ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign, swiftc: swiftc)
+    ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign, swiftc: swiftc, backend: backend)
   guard case .success(let signed) = built else { return built }
   guard verifyProbeSignedBuild(
     signed, ed25519PublicKey: ed25519PublicKey,

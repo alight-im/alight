@@ -54,6 +54,38 @@ struct StateReader {
   var finished: Bool { !failed && at == bytes.count }
 }
 
+/// Append one fixed-capacity bit vector as 64-bit little-endian words. Bits
+/// beyond the vector's count in the final word are zero, so no hidden state
+/// can travel in padding.
+func encodeStateBits(_ bits: [Bool], into out: inout StateWriter) {
+  var base = 0
+  while base < bits.count {
+    var word: UInt64 = 0
+    for offset in 0..<64 where base + offset < bits.count && bits[base + offset] {
+      word |= UInt64(1) << UInt64(offset)
+    }
+    out.put(word, 8)
+    base += 64
+  }
+}
+
+/// Read one bit vector written by `encodeStateBits` for a receiver whose
+/// capacity is already known. Padding bits must be zero; anything else is
+/// foreign state, not a benign trailing detail.
+func decodeStateBits(expectedCount: Int, from input: inout StateReader) -> [Bool]? {
+  guard expectedCount >= 0 else { return nil }
+  var bits: [Bool] = []
+  bits.reserveCapacity(expectedCount)
+  let words = (expectedCount + 63) / 64
+  for wordIndex in 0..<words {
+    let word = input.take(8)
+    let used = min(64, expectedCount - wordIndex * 64)
+    if used < 64, word >> UInt64(used) != 0 { return nil }
+    for offset in 0..<used { bits.append(word & (UInt64(1) << UInt64(offset)) != 0) }
+  }
+  return input.failed ? nil : bits
+}
+
 /// One split queue's position, as its device model holds it.
 struct QueueState {
   var nextAvail: UInt64
@@ -61,8 +93,9 @@ struct QueueState {
   var broken: Bool
 }
 
-/// The pumps of a device model's queues: per queue, whether it is pinned
-/// and where it stands.
+/// The pumps of a device model's queues: per queue, whether it is pinned and
+/// where it stands. Positions are 16 bits because queue indices are 16-bit
+/// modulo positions.
 func encodeQueues(_ pumps: [QueuePump?], master: Bool) -> [UInt8] {
   var out = StateWriter()
   out.put(master)
@@ -101,6 +134,7 @@ func decodeQueues(_ bytes: [UInt8], count: Int, layouts: [SplitQueueLayout])
   }
   return input.finished ? (master, queues) : nil
 }
+
 
 extension GuestMSIX {
   func encodeState(into out: inout StateWriter) {

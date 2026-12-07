@@ -347,6 +347,160 @@ final class DeepParavirtualCPUAccountingTests: XCTestCase {
     }
   }
 
+  func testThreadRemoteAccountingUsesTheChargeSampleForExactKickEvidence() throws {
+    try withCPUAccountingComposition(domain: .threadCpu, binding: .thread(19)) {
+      lane, queue, source, machine, process, thread, memory in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let start = try XCTUnwrap(clock.read(counter: 0))
+      guard case .begun(_, let run) = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+      else {
+        XCTFail("thread run must begin")
+        return
+      }
+      XCTAssertNotNil(
+        queue.arm(
+          deadline: 301, at: start.withCPUTime(thread: 0), tolerance: .strict,
+          cookie: 1))
+      memory.finishUpdate(stolen: 30)
+      guard case .ended = machine.endThreadAccounting(
+        process: &process, thread: &thread, run: run, at: 100, barrier: {})
+      else {
+        XCTFail("thread run must end")
+        return
+      }
+      let now = try XCTUnwrap(clock.read(counter: 100))
+
+      let result = deepPublishParavirtualThreadCPUAccountingAndRemoteNeed(
+        lane: &lane, source: source, queue: queue, chargeMachine: &machine,
+        process: process, thread: thread, at: now, clock: clock, counter: 100,
+        barrier: {})
+
+      XCTAssertEqual(result.consumedCPUTime, 70)
+      XCTAssertTrue(result.remote.mutation)
+      XCTAssertEqual(
+        result.remote.need,
+        DeepRemoteComparatorNeed(action: .program(counter: 331), uncertain: false))
+    }
+  }
+
+  func testThreadRemoteAccountingTurnsTornChargeEvidenceIntoAKick() throws {
+    try withCPUAccountingComposition(domain: .threadCpu, binding: .thread(19)) {
+      lane, queue, source, machine, process, thread, memory in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let start = try XCTUnwrap(clock.read(counter: 0))
+      guard case .begun = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+      else {
+        XCTFail("thread run must begin")
+        return
+      }
+      XCTAssertNotNil(
+        queue.arm(
+          deadline: 301, at: start.withCPUTime(thread: 0), tolerance: .strict,
+          cookie: 1))
+      memory.beginUpdate()
+      let now = try XCTUnwrap(clock.read(counter: 100))
+
+      let result = deepPublishParavirtualThreadCPUAccountingAndRemoteNeed(
+        lane: &lane, source: source, queue: queue, chargeMachine: &machine,
+        process: process, thread: thread, at: now, clock: clock, counter: 100,
+        barrier: {})
+
+      XCTAssertNil(result.consumedCPUTime)
+      XCTAssertTrue(result.remote.mutation)
+      let need = try XCTUnwrap(result.remote.need)
+      XCTAssertTrue(need.uncertain)
+      XCTAssertTrue(need.requiresKick)
+      XCTAssertTrue(lane.hasUnavailableDeadlineEvidence)
+    }
+  }
+
+  func testProcessRemoteAccountingKeepsConsumersAndKickEvidenceCoherent() throws {
+    try withCPUAccountingComposition(domain: .processCpu, binding: .process(77)) {
+      lane, queue, source, machine, process, thread, memory in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let start = try XCTUnwrap(clock.read(counter: 0))
+      guard case .begun = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+      else {
+        XCTFail("thread run must begin")
+        return
+      }
+      XCTAssertNotNil(
+        queue.arm(
+          deadline: 301, at: start.withCPUTime(process: 0), tolerance: .strict,
+          cookie: 1))
+      memory.finishUpdate(stolen: 30)
+      let now = try XCTUnwrap(clock.read(counter: 100))
+
+      let result = deepPublishParavirtualProcessCPUAccountingAndRemoteNeed(
+        lane: &lane, source: source, queue: queue, chargeMachine: &machine,
+        process: process, at: now, clock: clock, counter: 100, barrier: {})
+
+      XCTAssertEqual(
+        result.sample, ProcessCPUAccountingSample(nanoseconds: 70, activeConsumers: 1))
+      XCTAssertTrue(result.remote.mutation)
+      XCTAssertEqual(
+        result.remote.need,
+        DeepRemoteComparatorNeed(action: .program(counter: 331), uncertain: false))
+    }
+  }
+
+  /// The foreign-CPU paravirtual projection is the same scheduler hot path as
+  /// the owner-local form, except it must not touch comparator hardware. At a
+  /// full queue its cost remains the bounded host sample, root conversion and
+  /// center/belief inspection.
+  func testParavirtualThreadRemoteProjectionBenchmarkAtFullQueueScale() throws {
+    try withCPUAccountingComposition(
+      domain: .threadCpu, binding: .thread(19), capacity: 1_024
+    ) { lane, queue, source, machine, process, thread, memory in
+      _ = memory
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let start = try XCTUnwrap(clock.read(counter: 0))
+      guard case .begun = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+      else {
+        XCTFail("thread run must begin")
+        return
+      }
+      for index in 0..<1_024 {
+        XCTAssertNotNil(
+          queue.arm(
+            deadline: 500 + UInt64(index) * 3, at: start.withCPUTime(thread: 0),
+            tolerance: .strict, cookie: UInt64(index + 1)))
+      }
+      var tick = UInt64(0)
+      var observed = UInt64(0)
+      withUnsafePointer(to: process) { processPointer in
+        withUnsafePointer(to: thread) { threadPointer in
+          withUnsafePointer(to: queue) { queuePointer in
+            withUnsafeMutablePointer(to: &lane) { lanePointer in
+              withUnsafeMutablePointer(to: &machine) { machinePointer in
+                measure {
+                  for _ in 0..<64 {
+                    tick &+= 1
+                    let now = SystemTime(monotonic: tick, boot: tick, utc: nil)
+                    let result = deepPublishParavirtualThreadCPUAccountingAndRemoteNeed(
+                      lane: &lanePointer.pointee, source: source, queue: queuePointer.pointee,
+                      chargeMachine: &machinePointer.pointee,
+                      process: processPointer.pointee, thread: threadPointer.pointee,
+                      at: now, clock: clock, counter: tick, barrier: {})
+                    if case .program(let counter)? = result.remote.need?.action {
+                      observed &+= counter
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      XCTAssertNotEqual(observed, 0)
+      XCTAssertEqual(queue.count, 1_024)
+    }
+  }
+
   /// The paravirtual projection is a scheduler hot path. A full queue must
   /// cost a bounded host-record read, heap-root checkpoint conversion, center
   /// repair and comparator update — never a scan of the timers behind it.

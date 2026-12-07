@@ -57,6 +57,7 @@ S_IFMT = 0o170000
 S_IFDIR = 0o040000
 S_IFREG = 0o100000
 S_IFLNK = 0o120000
+O_APPEND = 0o2000
 EPERM = 1
 ENOENT = 2
 EIO = 5
@@ -146,6 +147,7 @@ class Server:
         self.next_path = 2
         self.fids = {}
         self.open_fids = set()
+        self.append_fids = set()
         self.xattr_read_fids = {}
         self.xattr_write_fids = {}
         self.msize = 64 * 1024
@@ -276,7 +278,10 @@ class Server:
             node = self.fid(payload)
             if fid in self.open_fids:
                 raise NinePError(EIO, b"bad fid")
+            flags = u32(payload, 4)
             self.open_fids.add(fid)
+            if flags & O_APPEND:
+                self.append_fids.add(fid)
             return R_LOPEN, self.qid(node) + p32(8192)
 
         if type_byte == T_CREATE:
@@ -297,9 +302,12 @@ class Server:
             if not parent.is_dir() or fid in self.open_fids:
                 raise NinePError(EIO, b"bad fid")
             name, at = read_str(payload, 4)
+            flags = u32(payload, at)
             node = self.new_node(parent, name, "file")
             self.fids[fid] = node
             self.open_fids.add(fid)
+            if flags & O_APPEND:
+                self.append_fids.add(fid)
             return R_LCREATE, self.qid(node) + p32(8192)
 
         if type_byte == T_MKDIR:
@@ -392,6 +400,8 @@ class Server:
             node = self.fid(payload)
             if fid not in self.open_fids or node.kind != "file":
                 raise NinePError(EIO, b"bad fid")
+            if fid in self.append_fids:
+                offset = len(node.data)
             while len(node.data) < offset + count:
                 node.data.append(0)
             node.data[offset:offset + count] = payload[16:]
@@ -408,6 +418,7 @@ class Server:
             self.xattr_read_fids.pop(fid, None)
             self.fids.pop(fid, None)
             self.open_fids.discard(fid)
+            self.append_fids.discard(fid)
             return R_CLUNK, b""
 
         if type_byte == T_REMOVE:
@@ -416,6 +427,7 @@ class Server:
             # Tremove is also a clunk even when removal itself fails.
             self.fids.pop(fid, None)
             self.open_fids.discard(fid)
+            self.append_fids.discard(fid)
             if node.kind == "dir" and node.children:
                 raise NinePError(ENOTEMPTY, b"not empty")
             if node.parent is not None and node.parent.children.get(node.name) is node:

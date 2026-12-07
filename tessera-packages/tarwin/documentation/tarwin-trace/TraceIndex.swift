@@ -12,7 +12,7 @@ enum TraceIndex {
     DocText("Subsystems").docHeading(1).tocID("subsystems")
 
     DocText(#"""
-    Start with the observability architecture for producer and consumer boundaries, then the wire-format page for the canonical bytes those boundaries exchange. The counters and export page explains performance evidence and fan-in, while the recovery and debugging page explains evidence captured when ordinary services are unavailable.
+    Start with the observability architecture for producer and consumer boundaries, then the wire-format page for the canonical bytes those boundaries exchange. The logger page explains fan-in, privacy, Fault capture and bounded kernel text; the counters and export page explains performance evidence and fan-in, while the recovery and debugging page explains evidence captured when ordinary services are unavailable.
     """#)
 
     DocText(#"""

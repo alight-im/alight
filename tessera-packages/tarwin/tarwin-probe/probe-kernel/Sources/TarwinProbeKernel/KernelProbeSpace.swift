@@ -28,6 +28,18 @@ public struct ProbeMapMemory {
   }
 }
 
+/// The canonical result of authenticating and inspecting one resident probe
+/// image at the `Probe.attach` boundary. `.unsigned` covers every trust or
+/// signature refusal, while `.malformed` means the bytes are not the canonical
+/// image/manifest pair for the running kernel even if a legacy machine's
+/// signature standing was positive.
+public enum ProbeImageAdmission {
+  case authentic(layout: ProbeImageLayout, manifest: ProbeManifest)
+  case unsigned
+  case malformed
+  case busy
+}
+
 /// What `Probe.attach` needs from the kernel besides the call machine
 /// (Tarwin §27.4): the device-key check, the page protection of an image's
 /// text, and the memory objects that back maps.
@@ -56,6 +68,43 @@ public protocol ProbeCallMachine: CallMachine {
   /// disarmed while probes can be attached; false is fail-closed because a
   /// hit whose before and after readings are both zero has no enforced bound.
   func probeInstructionMetersArmed(cpus: UInt64) -> Bool
+
+  /// Authenticate and inspect exactly the resident image/signature pair as
+  /// one canonical admission operation. Implementations built over the
+  /// verified-probe trust store override this with the verifier's single
+  /// parse-of-authenticated-bytes result; the default below preserves older
+  /// machine adapters without letting attach duplicate ELF/manifest parsing.
+  func probeImageAdmission(
+    image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion
+  ) -> ProbeImageAdmission
+}
+
+extension ProbeCallMachine {
+  /// Legacy-machine canonical admission. This is deliberately implemented
+  /// once here rather than in the attach call: even a machine that exposes
+  /// only the older standing bit returns layout and manifest facts parsed by
+  /// the same boundary every caller consumes. Verified machines replace the
+  /// interior authentication step with their fixed workspace verifier.
+  public func probeImageAdmission(
+    image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion
+  ) -> ProbeImageAdmission {
+    switch unsafe probeImageStanding(image: image, signature: signature) {
+    case .busy: return .busy
+    case .refused: return .unsigned
+    case .authentic: break
+    }
+    let length = UInt64(image.count)
+    guard
+      let layout = parseProbeELFImage(
+        length: length, architecture: architecture, read: { unsafe image[Int($0)] }),
+      let manifest = parseProbeManifest(
+        layout.manifestLength, { unsafe image[Int(layout.manifestOffset + $0)] },
+        architecture: architecture, hardening: hardening, train: train)
+    else { return .malformed }
+    return .authentic(layout: layout, manifest: manifest)
+  }
 }
 
 /// The facts of the running kernel a signed manifest must match, and the

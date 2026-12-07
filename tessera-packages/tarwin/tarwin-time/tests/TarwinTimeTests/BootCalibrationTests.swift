@@ -257,6 +257,51 @@ private func off(_ frequency: UInt64, from truth: UInt64) -> UInt64 {
   }
 }
 
+private final class X64FrequencyCPUID {
+  let maximumBasic: UInt32
+  let leaf1ECX: UInt32
+  let maximumHypervisor: UInt32
+  var leaves: [UInt32] = []
+
+  init(maximumBasic: UInt32, leaf1ECX: UInt32, maximumHypervisor: UInt32) {
+    self.maximumBasic = maximumBasic
+    self.leaf1ECX = leaf1ECX
+    self.maximumHypervisor = maximumHypervisor
+  }
+
+  func leaf(_ leaf: UInt32) -> X64CpuidLeaf {
+    leaves.append(leaf)
+    switch leaf {
+    case 0: return (maximumBasic, 0, 0, 0)
+    case 1: return (0, 0, leaf1ECX, 0)
+    case 0x15: return (2, 216, 24_000_000, 0)
+    case 0x16: return (2_600, 0, 0, 0)
+    case 0x4000_0000: return (maximumHypervisor, 0, 0, 0)
+    case 0x4000_0010: return (2_591_998, 0, 0, 0)
+    default: return (0, 0, 0, 0)
+    }
+  }
+}
+
+@Test func x64CPUIDFrequencyEvidenceReadsOnlyLeavesTheProcessorStates() {
+  let bare = X64FrequencyCPUID(maximumBasic: 0x16, leaf1ECX: 0, maximumHypervisor: 0)
+  #expect(x64CounterFrequencyReport(cpuid: bare.leaf) == .exact(2_592_000_000))
+  #expect(!bare.leaves.contains(0x4000_0000))
+  #expect(!bare.leaves.contains(0x4000_0010))
+
+  let shortHypervisor = X64FrequencyCPUID(
+    maximumBasic: 0x14, leaf1ECX: 1 << 31, maximumHypervisor: 0x4000_000f)
+  #expect(x64CounterFrequencyReport(cpuid: shortHypervisor.leaf) == .none)
+  #expect(!shortHypervisor.leaves.contains(0x15))
+  #expect(!shortHypervisor.leaves.contains(0x16))
+  #expect(!shortHypervisor.leaves.contains(0x4000_0010))
+
+  let hypervisor = X64FrequencyCPUID(
+    maximumBasic: 0x14, leaf1ECX: 1 << 31, maximumHypervisor: 0x4000_0010)
+  #expect(x64CounterFrequencyReport(cpuid: hypervisor.leaf) == .exact(2_591_998_000))
+  #expect(hypervisor.leaves.contains(0x4000_0010))
+}
+
 final class BootCalibrationPerformanceTests: XCTestCase {
   /// What a boot pays for its clock beyond the time it waits: the reads and
   /// the arithmetic of a measured calibration against the narrowest and
@@ -279,6 +324,28 @@ final class BootCalibrationPerformanceTests: XCTestCase {
     var slow = Bench(counterHz: 20_000_000, reference: powerTimer)
     guard case .success = calibrate(&slow, .none) else { return XCTFail("no clock") }
     XCTAssertLessThanOrEqual(reads, slow.referenceReads)
+  }
+
+  /// CPUID frequency decoding is fixed boot evidence: the same small number
+  /// of leaf reads whether one CPU or a large physical machine is admitted.
+  /// Hidden scanning or allocation in the closure appears in this baseline.
+  func testX64CPUIDFrequencyReportBenchmarkAtMachineScale() {
+    func leaf(_ leaf: UInt32) -> X64CpuidLeaf {
+      switch leaf {
+      case 0: return (0x16, 0, 0, 0)
+      case 0x15: return (2, 216, 24_000_000, 0)
+      case 0x16: return (2_600, 0, 0, 0)
+      default: return (0, 0, 0, 0)
+      }
+    }
+    var exact = 0
+    measure {
+      exact = 0
+      for _ in 0..<4_096 {
+        if case .exact = x64CounterFrequencyReport(cpuid: leaf) { exact += 1 }
+      }
+    }
+    XCTAssertEqual(exact, 4_096)
   }
 }
 

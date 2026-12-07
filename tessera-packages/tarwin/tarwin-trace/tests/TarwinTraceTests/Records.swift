@@ -13,7 +13,8 @@ func panicCommitIsBoundedAndTornRecordsAreRejected() {
   panicBytes = []
   for _ in 0..<63 { panicBytes.append(0) }
   var writer = PanicWriter(capacity: 63)
-  #expect(writer.begin(cpuCount: 1, putByte, persist) == true)
+  let writerBegan = writer.begin(cpuCount: 1, putByte, persist)
+  #expect(writerBegan)
   let causeWritten = writer.section(
     PanicLayout.causeKind, PanicLayout.causeBytes,
     { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, putByte)
@@ -31,7 +32,8 @@ func panicCommitIsBoundedAndTornRecordsAreRejected() {
   #expect(!oversized)
   #expect(fitting && backtrace && log && trace)
   #expect(panicSize(63, readByte) == 0)
-  #expect(writer.commit(putByte, persist) == true)
+  let writerCommitted = writer.commit(putByte, persist)
+  #expect(writerCommitted)
   #expect(panicSize(63, readByte) == 59)
   #expect(panicRecordCause(63, readByte) == .kernelAssertionFailed)
   #expect(panicSize(57, readByte) == 0)

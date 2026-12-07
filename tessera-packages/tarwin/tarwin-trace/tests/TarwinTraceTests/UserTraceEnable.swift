@@ -16,7 +16,9 @@ private func bitmapFixture(
     bitmap.deallocate()
     references.deallocate()
   }
-  guard var enables = UserTraceEnableBitmap(bitmap: bitmap, references: references) else {
+  guard UserTraceEnableMemory(region: bitmap, bitmapBytes: 8) != nil,
+    var enables = UserTraceEnableBitmap(bitmap: bitmap, references: references)
+  else {
     Issue.record("valid bitmap storage refused")
     return
   }
@@ -88,4 +90,36 @@ func userTraceEnableRejectsBadGeometryAndCategories() {
   #expect(!UserTraceEnableLayout.validBitmapBytes(0))
   #expect(!UserTraceEnableLayout.validBitmapBytes(12))
   #expect(UserTraceEnableLayout.validBitmapBytes(8))
+}
+
+@Test
+func userTraceEnableReaderObservesServiceBitsWithoutMutatingTheSharedBitmap() {
+  bitmapFixture { enables, memory in
+    let readerStorage = UnsafeRawBufferPointer(memory)
+    guard let reader = UserTraceEnableReader(bitmap: readerStorage) else {
+      Issue.record("initialized bitmap did not bind its reader")
+      return
+    }
+    let category = Array("network".utf8)
+    #expect(!reader.categoryEnabled(
+      bytes: UInt64(category.count), byte: { category[Int($0)] }))
+    guard let hash = UserTraceEnableLayout.categoryHash(
+      bytes: UInt64(category.count), byte: { category[Int($0)] })
+    else {
+      Issue.record("valid category refused")
+      return
+    }
+    let enabled = enables.enable(hash: hash)
+    #expect(enabled)
+    #expect(reader.enabled(hash: hash))
+    #expect(reader.categoryEnabled(
+      bytes: UInt64(category.count), byte: { category[Int($0)] }))
+    #expect(!reader.categoryEnabled(bytes: 0, byte: { _ in 0 }))
+    let disabled = enables.disable(hash: hash)
+    #expect(disabled)
+    #expect(!reader.enabled(hash: hash))
+
+    let short = UnsafeRawBufferPointer(start: memory.baseAddress, count: 7)
+    #expect(UserTraceEnableReader(bitmap: short) == nil)
+  }
 }

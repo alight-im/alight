@@ -173,7 +173,7 @@ private func withIntegrationVerifier<R>(
         ed25519Key: ed, mldsa65Key: ml, thisDevice: true,
         keyRevoked: false, admissionTrain: verifiedTestTrain, imageRevoked: { _ in false })
       guard let layout = ProbeVerificationStorageLayout<ProbeMemoryVerificationTrust>(
-        maximumImageBytes: 4096)
+        maximumImageBytes: 8192)
       else { preconditionFailure("verification layout must be representable") }
       let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 16)
       let verifierStorage = UnsafeMutablePointer<ProbeSignatureVerifier<ProbeMemoryVerificationTrust>>.allocate(
@@ -192,7 +192,7 @@ private func withIntegrationVerifier<R>(
 
 @Test func integrationRequiresTheDispatcherForExactlyThePolicyCPUs() throws {
   let keys = try #require(VerifiedDeviceKeyFixture())
-  let imageSlotBytes = 8192
+  let imageSlotBytes = 16_384
   guard let fixture = ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: imageSlotBytes)
   else {
     Issue.record("probe-space fixture refused")
@@ -278,7 +278,7 @@ private func withIntegrationVerifier<R>(
 
 @Test func integrationRequiresMetersForExactlyThePolicyCPUs() throws {
   let keys = try #require(VerifiedDeviceKeyFixture())
-  let imageSlotBytes = 8192
+  let imageSlotBytes = 16_384
   guard let fixture = ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: imageSlotBytes)
   else {
     Issue.record("probe-space fixture refused")
@@ -429,7 +429,7 @@ private func withIntegrationVerifier<R>(
 
 @Test func verifiedCallProviderUsesOneMachineGenerationForAttachRoutingAndLifecycle() throws {
   let keys = try #require(VerifiedDeviceKeyFixture())
-  let imageSlotBytes = 8192
+  let imageSlotBytes = 16_384
   guard let fixture = ProbeIntegrationSpaceFixture(cpus: 2, imageSlotBytes: imageSlotBytes)
   else {
     Issue.record("probe-space fixture refused")
@@ -445,6 +445,8 @@ private func withIntegrationVerifier<R>(
     dispatcherLayout.install(storage: dispatcherBacking, dispatcherAt: dispatcherObject))
   defer { dispatcherObject.deinitialize(count: 1) }
 
+  let image = try #require(canonicalProbeImage())
+  let wire = try #require(keys.signedWire(image: image))
   withIntegrationVerifier(keys) { verifier in
     var backingStore = CapacityBacking()
     withUnsafePointer(to: &backingStore) { backing in
@@ -485,6 +487,19 @@ private func withIntegrationVerifier<R>(
       #expect(provider.wrapped.first.context.calls.machine.probes == probeSpace)
       #expect(provider.wrapped.second.machine.base.verifier == verifier)
       #expect(provider.wrapped.second.machine.probes == probeSpace)
+
+      let signature = Array(wire[image.count...])
+      let forwardedAdmission = image.withUnsafeBytes { imageBytes in
+        signature.withUnsafeBytes { signatureBytes in
+          unsafe provider.machine.probeImageAdmission(
+            image: imageBytes, signature: signatureBytes, architecture: .x64,
+            hardening: verifiedTestHardening, train: verifiedTestTrain)
+        }
+      }
+      guard case .authentic = forwardedAdmission else {
+        Issue.record("lifecycle-routing machine demoted verified admission to its fallback")
+        return
+      }
 
       let result = [UInt64]().withUnsafeBufferPointer {
         provider.invoke(number: verifiedProviderCallNumber, words: $0)

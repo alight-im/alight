@@ -1,5 +1,6 @@
 import TarwinTime
 import Testing
+import XCTest
 
 /// Firmware's tables as bytes at physical addresses, counting every read.
 private struct Firmware: FirmwareTableMemory {
@@ -491,5 +492,205 @@ private let both = AcpiReferenceTimers(
       calibrateCounter(
         report: .exact(bus.counterHz), acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus)
         == .failure(.referenceUnreadable))
+  }
+}
+
+/// CPUID frequency evidence for the complete x64 platform calibration
+/// composition. Unsupported leaves read as zero and every leaf read is
+/// recorded, matching the architectural decoder's input contract.
+private final class X64PlatformCPUID {
+  let maximumBasic: UInt32
+  let leaf1ECX: UInt32
+  let maximumHypervisor: UInt32
+  let ratio: (denominator: UInt32, numerator: UInt32, crystalHz: UInt32)
+  let hypervisorKHz: UInt32
+  let baseMHz: UInt32
+  private(set) var reads: [UInt32] = []
+
+  init(
+    maximumBasic: UInt32,
+    leaf1ECX: UInt32 = 0,
+    maximumHypervisor: UInt32 = 0,
+    ratio: (denominator: UInt32, numerator: UInt32, crystalHz: UInt32) = (0, 0, 0),
+    hypervisorKHz: UInt32 = 0,
+    baseMHz: UInt32 = 0
+  ) {
+    self.maximumBasic = maximumBasic
+    self.leaf1ECX = leaf1ECX
+    self.maximumHypervisor = maximumHypervisor
+    self.ratio = ratio
+    self.hypervisorKHz = hypervisorKHz
+    self.baseMHz = baseMHz
+  }
+
+  func leaf(_ leaf: UInt32) -> X64CpuidLeaf {
+    reads.append(leaf)
+    switch leaf {
+    case 0: return (maximumBasic, 0, 0, 0)
+    case 1: return (0, 0, leaf1ECX, 0)
+    case 0x15: return (ratio.denominator, ratio.numerator, ratio.crystalHz, 0)
+    case 0x16: return (baseMHz, 0, 0, 0)
+    case 0x4000_0000: return (maximumHypervisor, 0, 0, 0)
+    case 0x4000_0010: return (hypervisorKHz, 0, 0, 0)
+    default: return (0, 0, 0, 0)
+    }
+  }
+}
+
+@Suite struct X64PlatformCalibrationTests {
+  /// The exact crystal-ratio evidence is carried into the ACPI calibration:
+  /// 24 MHz × 624/5 is exactly the test machine's 2.9952 GHz counter.
+  @Test func crystalRatioEvidenceIsCorroboratedThroughTheAcpiReference() throws {
+    let cpuid = X64PlatformCPUID(
+      maximumBasic: 0x16,
+      ratio: (denominator: 5, numerator: 624, crystalHz: 24_000_000),
+      baseMHz: 3_000)
+    var firmware = machine([table("APIC", []), FixedTable().bytes, eventTimerTable()])
+    var bus = Bus()
+    let result = try calibrateX64Counter(
+      cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus
+    ).get()
+    #expect(result.reference == .eventTimer)
+    #expect(result.counter == CalibratedCounter(frequency: bus.counterHz, evidence: .corroborated))
+    #expect(cpuid.reads.contains(0x15))
+    #expect(!cpuid.reads.contains(0x4000_0000))
+    #expect(!cpuid.reads.contains(0x4000_0010))
+  }
+
+  /// CPUID leaf 16H is only a nominal processor frequency. The composition
+  /// measures the real counter against the reference instead of publishing
+  /// the nominal number as exact counter evidence.
+  @Test func nominalBaseFrequencyIsMeasuredAgainstThePlatformReference() throws {
+    let cpuid = X64PlatformCPUID(maximumBasic: 0x16, baseMHz: 3_000)
+    var firmware = machine([FixedTable().bytes, eventTimerTable()])
+    var bus = Bus()
+    let result = try calibrateX64Counter(
+      cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus
+    ).get()
+    #expect(result.reference == .eventTimer)
+    guard case .measured(let uncertainty) = result.counter.evidence else {
+      Issue.record("nominal CPUID evidence was promoted instead of measured")
+      return
+    }
+    let off =
+      result.counter.frequency > bus.counterHz
+      ? result.counter.frequency - bus.counterHz : bus.counterHz - result.counter.frequency
+    #expect(off <= uncertainty)
+    #expect(result.counter.frequency != 3_000_000_000)
+  }
+
+  /// When the basic leaves do not cover the ratio or base frequency, exact
+  /// hypervisor timing evidence remains usable under its own leaf-presence
+  /// contract.
+  @Test func hypervisorFrequencyEvidenceIsCorroboratedWhenBasicLeavesAreAbsent() throws {
+    let cpuid = X64PlatformCPUID(
+      maximumBasic: 0x14,
+      leaf1ECX: 1 << 31,
+      maximumHypervisor: 0x4000_0010,
+      hypervisorKHz: 2_995_200)
+    var firmware = machine([FixedTable().bytes, eventTimerTable()])
+    var bus = Bus()
+    let result = try calibrateX64Counter(
+      cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus
+    ).get()
+    #expect(result.counter == CalibratedCounter(frequency: bus.counterHz, evidence: .corroborated))
+    #expect(!cpuid.reads.contains(0x15))
+    #expect(!cpuid.reads.contains(0x16))
+    #expect(cpuid.reads.contains(0x4000_0010))
+  }
+
+  /// No ACPI is a valid no-reference machine only for exact counter
+  /// evidence. Nominal evidence still cannot become a clock by itself.
+  @Test func withoutAcpiOnlyExactCpuidEvidenceCanPublishAClock() throws {
+    let exact = X64PlatformCPUID(
+      maximumBasic: 0x16,
+      ratio: (denominator: 5, numerator: 624, crystalHz: 24_000_000),
+      baseMHz: 3_000)
+    var firmware = Firmware()
+    var bus = Bus()
+    let reported = try calibrateX64Counter(
+      cpuid: exact.leaf, acpiRootPointer: 0, memory: &firmware, bus: &bus
+    ).get()
+    #expect(reported.reference == nil)
+    #expect(reported.counter == CalibratedCounter(frequency: bus.counterHz, evidence: .reported))
+    #expect(firmware.reads == 0)
+
+    let nominal = X64PlatformCPUID(maximumBasic: 0x16, baseMHz: 3_000)
+    firmware = Firmware()
+    bus = Bus()
+    #expect(
+      calibrateX64Counter(
+        cpuid: nominal.leaf, acpiRootPointer: 0, memory: &firmware, bus: &bus)
+        == .failure(.noFrequency))
+  }
+
+  /// Firmware that states ACPI but cannot be trusted is not silently
+  /// treated as a machine without a second reference.
+  @Test func malformedAcpiFailsClosedEvenWhenCpuidStatesAnExactFrequency() {
+    let cpuid = X64PlatformCPUID(
+      maximumBasic: 0x16,
+      ratio: (denominator: 5, numerator: 624, crystalHz: 24_000_000),
+      baseMHz: 3_000)
+    var firmware = machine([FixedTable().bytes, eventTimerTable()])
+    firmware.bytes[0x10_0000 + 9]! ^= 1
+    var bus = Bus()
+    #expect(
+      calibrateX64Counter(
+        cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus)
+        == .failure(.referenceUnreadable))
+  }
+
+  /// A contradicted exact report remains a boot refusal; the composition
+  /// does not fall back to leaf 16H as though a nominal frequency could
+  /// repair exact evidence the reference contradicts.
+  @Test func contradictedCpuidEvidenceIsNotRepairedByTheNominalLeaf() {
+    let cpuid = X64PlatformCPUID(
+      maximumBasic: 0x16,
+      ratio: (denominator: 5, numerator: 1_248, crystalHz: 24_000_000),
+      baseMHz: 3_000)
+    var firmware = machine([FixedTable().bytes, eventTimerTable()])
+    var bus = Bus()
+    #expect(
+      calibrateX64Counter(
+        cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus)
+        == .failure(.notCorroborated))
+    #expect(bus.portReads == 0)
+  }
+
+  /// CPUID leaf presence is architectural evidence even for leaf 1: a
+  /// processor whose maximum basic leaf is zero must not manufacture a
+  /// hypervisor bit by reading a leaf it does not state.
+  @Test func leafOneIsNotReadWhenTheProcessorStatesNoBasicLeaves() {
+    let cpuid = X64PlatformCPUID(maximumBasic: 0, leaf1ECX: 1 << 31)
+    #expect(x64CounterFrequencyReport(cpuid: cpuid.leaf) == .none)
+    #expect(cpuid.reads == [0])
+  }
+}
+
+final class X64PlatformCalibrationPerformanceTests: XCTestCase {
+  /// The complete x64 boot composition runs once per machine boot. Its cost
+  /// is the calibration interval and the bounded firmware-table walk, never
+  /// the number of CPUs, timers or later clock updates; repeating whole
+  /// independent machine calibrations keeps hidden allocation or scaling in
+  /// the composition visible here.
+  func testCompleteX64BootCalibrationBenchmark() {
+    let cpuid = X64PlatformCPUID(
+      maximumBasic: 0x16,
+      ratio: (denominator: 5, numerator: 624, crystalHz: 24_000_000),
+      baseMHz: 3_000)
+    measure {
+      for _ in 0..<8 {
+        var firmware = machine([table("APIC", []), FixedTable().bytes, eventTimerTable()])
+        var bus = Bus()
+        guard
+          case .success(let result) = calibrateX64Counter(
+            cpuid: cpuid.leaf, acpiRootPointer: 0xe_0000, memory: &firmware, bus: &bus)
+        else {
+          XCTFail("x64 machine did not calibrate")
+          return
+        }
+        XCTAssertEqual(result.counter.frequency, bus.counterHz)
+      }
+    }
   }
 }

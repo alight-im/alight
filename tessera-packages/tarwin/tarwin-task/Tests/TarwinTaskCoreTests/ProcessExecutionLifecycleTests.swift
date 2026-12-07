@@ -15,32 +15,53 @@ private func lifecycleKeys() -> ProcessKeySet {
     db: lifecycleKey(401), ga: lifecycleKey(501))
 }
 
-private func lifecycleLaunch(_ isa: TaskISA) -> ProcessLaunchContract {
+private func lifecycleLaunch(
+  _ isa: TaskISA, requiredIsaFeatures: UInt64 = 0,
+  entitlements: UInt64 = 0, entitlementCeiling: UInt64 = .max,
+  isMain: Bool = true, initialMainThreadQoS: UInt8 = 2,
+  startSuspended: Bool = false
+) -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: isa,
     identity: ProcessIdentity(
-      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false),
-    entitlements: 0, entitlementCeiling: 0, keys: lifecycleKeys(),
-    memoryTagging: .disabled, vscale: 0,
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: isMain),
+    entitlements: entitlements, entitlementCeiling: entitlementCeiling, keys: lifecycleKeys(),
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
     shadowStackConfiguration: ProcessShadowStackConfiguration(
       isa: isa, hardwareShadowStackPresent: true)!,
     syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
     bootstrapChannel: 9, startupHandles: 0, launchResource: 10,
-    addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14)!
+    addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14,
+    requiredIsaFeatures: requiredIsaFeatures, initialMainThreadQoS: initialMainThreadQoS,
+    startSuspended: startSuspended)!
+}
+
+private func lifecycleThreadGeometry(
+  _ isa: TaskISA = .aarch64, id: UInt64
+) -> (base: UInt64, bytes: UInt64, top: UInt64, tcb: UInt64) {
+  let page = isa.pageSize
+  let base = page * (32 + id * 16)
+  let bytes = page * 8
+  let top = base + bytes
+  // Keep the default control block just beyond the stack it belongs to. A
+  // fixed process-wide address range eventually overlaps these per-id scale
+  // geometries, especially with x64's smaller pages, which would make the
+  // test input invalid before it can exercise the behavior under test.
+  return (base, bytes, top, top + page)
 }
 
 private func lifecycleThread(
   _ isa: TaskISA = .aarch64, id: UInt64, tcb: UInt64? = nil
 ) -> ThreadCreateContract {
   let page = isa.pageSize
-  let base = page * (32 + id * 16)
-  let stackBytes = page * 8
-  let top = base + stackBytes
-  let sp = isa == .x64 ? top - 8 : top
-  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
+  let geometry = lifecycleThreadGeometry(isa, id: id)
+  let sp = isa == .x64 ? geometry.top - 8 : geometry.top
+  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: geometry.bytes, isa: isa)!
   return ThreadCreateContract(
-    isa: isa, entry: 0x1100, argument: 0, stackPointer: sp, tcb: tcb ?? (0x40_0000 + id * 0x1000),
-    userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
+    isa: isa, entry: 0x1100, argument: 0, stackPointer: sp, tcb: tcb ?? geometry.tcb,
+    userStackBase: geometry.base, userStackBytes: geometry.bytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
     shadowGuardAbove: true, userShadowStackPrivate: true,
     kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
@@ -48,7 +69,9 @@ private func lifecycleThread(
 }
 
 private func lifecycleRuntime(_ isa: TaskISA = .aarch64, id: UInt64) -> ThreadRuntimeState {
-  ThreadRuntimeState(isa: isa, tcb: 0x40_0000 + id * 0x1000)!
+  ThreadRuntimeState(
+    isa: isa, tcb: lifecycleThreadGeometry(isa, id: id).tcb,
+    availableUnits: .architecturallyPossible(for: isa))!
 }
 
 private func lifecycleResources(job: UInt64 = 2) -> ProcessResourceSummary {
@@ -57,39 +80,49 @@ private func lifecycleResources(job: UInt64 = 2) -> ProcessResourceSummary {
     observersToNotify: 2, job: job)!
 }
 
-private func lifecyclePolicy(maxThreads: UInt32, realtimeLimitPpb: UInt64 = .max) -> JobPolicy {
+private func lifecyclePolicy(
+  maxThreads: UInt32, realtimeLimitPpb: UInt64 = .max,
+  qosCeiling: UInt8 = 5, entitlementCeiling: UInt64 = .max, denials: UInt32 = 0
+) -> JobPolicy {
   JobPolicy(
-    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: qosCeiling,
     cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
     ioCeiling: .max, maximumProcesses: 64,
     maximumThreadsPerProcess: maxThreads, maximumHandlesPerProcess: 1_024,
-    entitlementCeiling: .max, killOnClose: false,
-    realtimeLimitPpb: realtimeLimitPpb)!
+    entitlementCeiling: entitlementCeiling, killOnClose: false,
+    denials: denials, realtimeLimitPpb: realtimeLimitPpb)!
 }
 
 private func withLifecycle<T>(
   capacity: Int,
   mainQoS: UInt8 = 2,
   initiallySuspended: Bool = false,
+  launch: ProcessLaunchContract? = nil,
   _ body: (inout ProcessExecutionLifecycle) throws -> T
 ) throws -> T {
   var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: capacity)
-  return try storage.withUnsafeMutableBufferPointer { buffer in
-    guard var lifecycle = ProcessExecutionLifecycle(
-      threadStorage: buffer,
-      launch: lifecycleLaunch(.aarch64),
-      job: 2,
-      isMain: true,
-      startTime: 123_456,
-      initialResidentBytes: 128 * 1024,
-      initialMappedBytes: 256 * 1024,
-      mainThreadID: 1,
-      mainThreadContract: lifecycleThread(id: 1),
-      mainThreadRuntime: lifecycleRuntime(id: 1),
-      mainThreadQoS: mainQoS,
-      initiallySuspended: initiallySuspended)
+  var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+  return try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+    var jobs = JobTable(storage: jobBuffer)
+    guard jobs.createRoot(id: 1, policy: lifecyclePolicy(maxThreads: UInt32(capacity))),
+      jobs.createJob(parent: 1, id: 2, policy: lifecyclePolicy(maxThreads: UInt32(capacity)))
     else { throw LifecycleTestFailure.construction }
-    return try body(&lifecycle)
+    return try storage.withUnsafeMutableBufferPointer { buffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: buffer,
+        launch: launch ?? lifecycleLaunch(
+          .aarch64, initialMainThreadQoS: mainQoS, startSuspended: initiallySuspended),
+        job: 2,
+        jobs: jobs,
+        startTime: 123_456,
+        initialResidentBytes: 128 * 1024,
+        initialMappedBytes: 256 * 1024,
+        mainThreadID: 1,
+        mainThreadContract: lifecycleThread(id: 1),
+        mainThreadRuntime: lifecycleRuntime(id: 1))
+      else { throw LifecycleTestFailure.construction }
+      return try body(&lifecycle)
+    }
   }
 }
 
@@ -235,7 +268,7 @@ private func start(
 @Test func initiallySuspendedLaunchCannotDispatchUntilManageResume() throws {
   try withLifecycle(capacity: 1, initiallySuspended: true) { lifecycle in
     let launchInitiallySuspended = lifecycle.isSuspended
-    #expect(launchInitiallySuspended)
+    #expect(launchInitiallySuspended && lifecycle.launch.startSuspended)
     #expect(lifecycle.visibleState == .suspended)
     let mainStart = lifecycle.startThread(lifecycle.mainThread)
     #expect(mainStart == .startedButSuspended)
@@ -282,7 +315,7 @@ private func start(
         #expect(lifecycle.visibleState == .suspended)
         var charged = 0
         for token in admitted {
-          if lifecycle.chargeThreadCPU(1, to: token) { charged += 1 }
+          if lifecycle.chargeThreadCPU(1, to: token, now: 1, jobs: &jobs) { charged += 1 }
         }
         #expect(charged == threads)
         #expect(lifecycle.cpuTime == UInt64(threads))
@@ -299,26 +332,64 @@ private func start(
   }
 }
 
-@Test func invalidMainThreadQoSFailsConstructionBeforePublication() {
-  var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 1)
-  let invalidRejected = storage.withUnsafeMutableBufferPointer { buffer in
-    guard let lifecycle = ProcessExecutionLifecycle(
-      threadStorage: buffer,
-      launch: lifecycleLaunch(.aarch64),
-      job: 2,
-      isMain: true,
-      startTime: 123_456,
-      initialResidentBytes: 128 * 1024,
-      initialMappedBytes: 256 * 1024,
-      mainThreadID: 1,
-      mainThreadContract: lifecycleThread(id: 1),
-      mainThreadRuntime: lifecycleRuntime(id: 1),
-      mainThreadQoS: 6)
-    else { return true }
-    _ = lifecycle.liveThreadCount
-    return false
+@Test func immutableMainThreadQoSIsPublishedInInitialThreadInformation() throws {
+  try withLifecycle(capacity: 1, mainQoS: 4) { lifecycle in
+    #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
   }
-  #expect(invalidRejected)
+}
+
+@MainActor @Test func initialMainThreadConstructionUsesTheExactJobCeilings() {
+  func construct(
+    rootPolicy: JobPolicy, childPolicy: JobPolicy,
+    launch: ProcessLaunchContract? = nil, mainQoS: UInt8 = 2,
+    tightenRootTo tightenedRootPolicy: JobPolicy? = nil,
+    killChildFirst: Bool = false
+  ) -> Bool {
+    var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 1)
+    var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+    return jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+      var jobs = JobTable(storage: jobBuffer)
+      guard jobs.createRoot(id: 1, policy: rootPolicy),
+        jobs.createJob(parent: 1, id: 2, policy: childPolicy)
+      else { return false }
+      if let tightenedRootPolicy {
+        guard jobs.tightenPolicy(of: 1, to: tightenedRootPolicy) == .tightened else { return false }
+      }
+      if killChildFirst { _ = jobs.kill(2) }
+      return threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+        guard let lifecycle = ProcessExecutionLifecycle(
+          threadStorage: threadBuffer,
+          launch: launch ?? lifecycleLaunch(.aarch64, initialMainThreadQoS: mainQoS),
+          job: 2,
+          jobs: jobs,
+          startTime: 1,
+          initialResidentBytes: 1,
+          initialMappedBytes: 1,
+          mainThreadID: 1,
+          mainThreadContract: lifecycleThread(id: 1),
+          mainThreadRuntime: lifecycleRuntime(id: 1))
+        else { return false }
+        return lifecycle.liveThreadCount == 1
+      }
+    }
+  }
+
+  let wide = lifecyclePolicy(maxThreads: 1)
+  let qosCappedRoot = lifecyclePolicy(maxThreads: 1, qosCeiling: 3)
+  let entitlementCappedChild = lifecyclePolicy(maxThreads: 1, entitlementCeiling: 0x1)
+  let launchDeniedChild = lifecyclePolicy(maxThreads: 1, denials: JobPolicy.denyLaunch)
+  let entitledLaunch = lifecycleLaunch(.aarch64, entitlements: 0x2)
+
+  #expect(construct(rootPolicy: wide, childPolicy: wide))
+  #expect(!construct(
+    rootPolicy: wide, childPolicy: wide, mainQoS: 4,
+    tightenRootTo: qosCappedRoot))
+  #expect(construct(
+    rootPolicy: wide, childPolicy: wide, mainQoS: 3,
+    tightenRootTo: qosCappedRoot))
+  #expect(!construct(rootPolicy: wide, childPolicy: entitlementCappedChild, launch: entitledLaunch))
+  #expect(!construct(rootPolicy: wide, childPolicy: launchDeniedChild))
+  #expect(!construct(rootPolicy: wide, childPolicy: wide, killChildFirst: true))
 }
 
 @Test func threadInformationUpdatesComposeAtomicallyAndStopAtProcessDeath() throws {
@@ -333,10 +404,10 @@ private func start(
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 1)
       #expect(start(&lifecycle, lifecycle.mainThread))
 
-      let qosAccepted = lifecycle.setThreadRequestedQoS(4, of: lifecycle.mainThread)
-      let chargeAccepted = lifecycle.chargeThreadCPU(29, to: lifecycle.mainThread)
+      let qosAccepted = lifecycle.setThreadRequestedQoS(4, of: lifecycle.mainThread, jobs: &jobs)
+      let chargeAccepted = lifecycle.chargeThreadCPU(29, to: lifecycle.mainThread, now: 10, jobs: &jobs)
       let blockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
-      #expect(qosAccepted)
+      #expect(qosAccepted == .updated)
       #expect(chargeAccepted)
       #expect(blockAccepted)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .blocked)
@@ -349,11 +420,11 @@ private func start(
         Issue.record("process exit was not accepted")
         return
       }
-      let dyingQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread)
-      let dyingBlockedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      let dyingQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread, jobs: &jobs)
+      let dyingBlockedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
       let dyingUnblockAccepted = lifecycle.setThreadBlocked(false, of: lifecycle.mainThread)
-      let dyingChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
-      #expect(!dyingQoSAccepted)
+      let dyingChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
+      #expect(dyingQoSAccepted == .processTerminated)
       #expect(!dyingBlockedChargeAccepted)
       #expect(dyingUnblockAccepted)
       #expect(dyingChargeAccepted)
@@ -364,10 +435,10 @@ private func start(
 
       #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
         == .ended(processEmpty: true, termination: nil))
-      let endedQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread)
-      let endedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      let endedQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread, jobs: &jobs)
+      let endedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
       let endedBlockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
-      #expect(!endedQoSAccepted)
+      #expect(endedQoSAccepted == .processTerminated)
       #expect(!endedChargeAccepted)
       #expect(!endedBlockAccepted)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .terminated)
@@ -385,10 +456,10 @@ private func start(
   try withLifecycle(capacity: 2) { lifecycle in
     withJobs(maximumThreads: 2) { jobs in
       #expect(start(&lifecycle, lifecycle.mainThread))
-      let fullCharge = lifecycle.chargeThreadCPU(.max, to: lifecycle.mainThread)
+      let fullCharge = lifecycle.chargeThreadCPU(.max, to: lifecycle.mainThread, now: 10, jobs: &jobs)
       #expect(fullCharge)
       #expect(lifecycle.cpuTime == .max)
-      let overflowCharge = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      let overflowCharge = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread, now: 11, jobs: &jobs)
       #expect(!overflowCharge)
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == .max)
       #expect(lifecycle.cpuTime == .max)
@@ -400,10 +471,90 @@ private func start(
         return
       }
       #expect(start(&lifecycle, second))
-      let secondOverflowCharge = lifecycle.chargeThreadCPU(1, to: second)
+      let secondOverflowCharge = lifecycle.chargeThreadCPU(1, to: second, now: 11, jobs: &jobs)
       #expect(!secondOverflowCharge)
       #expect(lifecycle.threadSnapshot(of: second)?.cpuTime == 0)
       #expect(lifecycle.cpuTime == .max)
+    }
+  }
+}
+
+@Test func cpuAdmissionSettlementComposesJobProcessAndThreadAtomically() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      switch lifecycle.admitThreadCPU(100, for: lifecycle.mainThread, now: 10, jobs: &jobs) {
+      case .admitted(let admission):
+        #expect(lifecycle.cpuTime == 0)
+        #expect(jobs.cpuTime(of: 2) == 0)
+        #expect(lifecycle.settleThreadCPU(
+          admission, consumed: 40, for: lifecycle.mainThread, jobs: &jobs) == .settled)
+      default:
+        Issue.record("thread CPU admission failed")
+      }
+      #expect(lifecycle.cpuTime == 40)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 40)
+      #expect(jobs.cpuTime(of: 2) == 40)
+      #expect(jobs.cpuUsedInCurrentWindow(of: 2, now: 11) == 40)
+
+      switch lifecycle.admitThreadCPU(20, for: lifecycle.mainThread, now: 12, jobs: &jobs) {
+      case .admitted(let unused):
+        #expect(lifecycle.cancelThreadCPUAdmission(unused, jobs: &jobs) == .cancelled)
+      default:
+        Issue.record("cancellable thread CPU admission failed")
+      }
+      #expect(lifecycle.cpuTime == 40)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 40)
+      #expect(jobs.cpuTime(of: 2) == 40)
+
+      switch lifecycle.admitThreadCPU(20, for: lifecycle.mainThread, now: 12, jobs: &jobs) {
+      case .admitted(let zero):
+        #expect(lifecycle.settleThreadCPU(
+          zero, consumed: 0, for: lifecycle.mainThread, jobs: &jobs) == .settled)
+      default:
+        Issue.record("zero-length thread CPU admission failed")
+      }
+      #expect(lifecycle.cpuTime == 40)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 40)
+      #expect(jobs.cpuTime(of: 2) == 40)
+
+      let threadBlocked = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
+      #expect(threadBlocked)
+      switch lifecycle.admitThreadCPU(20, for: lifecycle.mainThread, now: 13, jobs: &jobs) {
+      case .threadNotChargeable:
+        break
+      case .admitted(let unexpected):
+        _ = lifecycle.cancelThreadCPUAdmission(unexpected, jobs: &jobs)
+        Issue.record("a blocked thread admitted CPU execution")
+      default:
+        Issue.record("blocked-thread CPU admission failed for the wrong reason")
+      }
+      #expect(lifecycle.cpuTime == 40)
+      #expect(jobs.cpuTime(of: 2) == 40)
+    }
+  }
+}
+
+@Test func resourceAndJobKillProofRefuseCrossJobTerminationAttribution() throws {
+  try withLifecycle(capacity: 1) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      let crossJob = lifecycleResources(job: 1)
+      #expect(lifecycle.threadExited(lifecycle.mainThread, code: 0, resources: crossJob, jobs: &jobs) == .inconsistentProcessMembership)
+      #expect(lifecycle.requestThreadStop(lifecycle.mainThread, resources: crossJob, jobs: &jobs) == .inconsistentProcessMembership)
+      #expect(lifecycle.terminate(.processExit, terminationCode: 0, resources: crossJob, jobs: &jobs) == .inconsistentProcessMembership)
+      #expect(lifecycle.isTerminated == false)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .suspended)
+
+      #expect(lifecycle.terminate(.jobKilled, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs) == .inconsistentProcessMembership)
+      #expect(lifecycle.isTerminated == false)
+      #expect(jobs.kill(2) == .changed)
+      guard case .claimed(let effects, _) = lifecycle.terminate(
+        .jobKilled, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs)
+      else {
+        Issue.record("terminal job proof did not admit its exact job-kill claim")
+        return
+      }
+      #expect(effects.reason == .jobKilled)
     }
   }
 }
@@ -502,9 +653,15 @@ private func start(
 
   try withLifecycle(capacity: 2) { lifecycle in
     withJobs(maximumThreads: 4) { jobs in
-      let mismatched = ThreadRuntimeState(isa: .aarch64, tcb: 0x80_0000)!
+      let mismatched = ThreadRuntimeState(
+        isa: .aarch64, tcb: 0x80_0000, availableUnits: .architecturallyPossible(for: .aarch64))!
       #expect(lifecycle.admitThread(
         id: 2, contract: lifecycleThread(id: 2), runtime: mismatched, jobs: &jobs
+      ) == .inconsistentMachineState)
+      let divergentEvidence = ThreadRuntimeState(
+        isa: .aarch64, tcb: 0x40_0000 + 2 * 0x1000, availableUnits: [.sme])!
+      #expect(lifecycle.admitThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: divergentEvidence, jobs: &jobs
       ) == .inconsistentMachineState)
       #expect(lifecycle.liveThreadCount == 1)
       #expect(lifecycle.isTerminated == false)
@@ -872,6 +1029,708 @@ private func start(
       }
     } catch {
       Issue.record("scale revocation lifecycle construction failed")
+    }
+  }
+}
+
+private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
+  JobPolicy(
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: ceiling,
+    cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
+    ioCeiling: .max, maximumProcesses: 64,
+    maximumThreadsPerProcess: maxThreads, maximumHandlesPerProcess: 1_024,
+    entitlementCeiling: .max, killOnClose: false,
+    realtimeLimitPpb: .max)!
+}
+
+@Test func inheritedQoSCeilingGatesAdmissionMutationAndRealtimeAtomically() throws {
+  try withLifecycle(capacity: 4) { lifecycle in
+    withJobs(maximumThreads: 4) { jobs in
+      #expect(jobs.tightenPolicy(of: 1, to: ceilingPolicy(maxThreads: 4, ceiling: 3)) == .tightened)
+      let contract = lifecycleThread(id: 2)
+      let runtime = lifecycleRuntime(id: 2)
+      #expect(lifecycle.admitThread(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs, qos: 4) == .qosCeilingExceeded)
+      #expect(lifecycle.activeThreadCount == 1)
+      guard case .admitted(let token) = lifecycle.admitThread(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs, qos: 3)
+      else {
+        Issue.record("ceiling-permitted admission failed")
+        return
+      }
+      #expect(start(&lifecycle, token))
+      #expect(lifecycle.setThreadRequestedQoS(4, of: token, jobs: &jobs) == .qosCeilingExceeded)
+      #expect(lifecycle.threadSnapshot(of: token)?.requestedQoS == 3)
+      #expect(lifecycle.setThreadRequestedQoS(2, of: token, jobs: &jobs) == .updated)
+      #expect(lifecycle.threadSnapshot(of: token)?.requestedQoS == 2)
+      #expect(lifecycle.setThreadRealtime(
+        of: token, period: 10_000_000, computation: 1_000, constraint: 1_000,
+        realtimeEntitled: true, jobs: &jobs) == .qosCeilingExceeded)
+      #expect(lifecycle.threadSnapshot(of: token)?.realtime == nil)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 0)
+    }
+  }
+}
+
+@Test func cpuFeatureProofGatesFirstStartAndMigrationRestore() throws {
+  var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 2)
+  try withJobs(maximumThreads: 2) { jobs in
+    try storage.withUnsafeMutableBufferPointer { buffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: buffer,
+        launch: lifecycleLaunch(.aarch64, requiredIsaFeatures: 0b101),
+        job: 2, jobs: jobs, startTime: 1, initialResidentBytes: 1,
+        initialMappedBytes: 1, mainThreadID: 1,
+        mainThreadContract: lifecycleThread(id: 1), mainThreadRuntime: lifecycleRuntime(id: 1))
+      else { throw LifecycleTestFailure.construction }
+      #expect(lifecycle.startThread(lifecycle.mainThread) == .badState)
+      #expect(lifecycle.startThread(lifecycle.mainThread, cpuIsaFeatures: 0b100) == .badState)
+      guard case .started = lifecycle.startThread(lifecycle.mainThread, cpuIsaFeatures: 0b111) else {
+        Issue.record("fully featured CPU did not start thread")
+        return
+      }
+      #expect(lifecycle.restoreContract(for: lifecycle.mainThread, cpuIsaFeatures: 0b100) == nil)
+      #expect(lifecycle.restoreContract(for: lifecycle.mainThread, cpuIsaFeatures: 0b101) != nil)
+      #expect(lifecycle.restoreContract(for: lifecycle.mainThread, cpuIsaFeatures: 0b111) != nil)
+    }
+  }
+}
+
+@Test func threadPointerReplacementIsGeometryOwnershipAndGenerationChecked() throws {
+  try withLifecycle(capacity: 3) { lifecycle in
+    withJobs(maximumThreads: 3) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      let stackBase = UInt64(16 * 1024) * (32 + 16)
+      let stackEnd = stackBase + UInt64(16 * 1024) * 8
+      let inGuard = stackBase - 64 * 1024
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: 0) { _ in true } == .invalidAddress)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: inGuard) { _ in true } == .invalidAddress)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: stackEnd - 64) { _ in true } == .invalidAddress)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: 0x41) { _ in true } == .invalidAddress)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: 0x50_0000) { _ in false } == .unownedAddress)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.threadPointer == lifecycleThread(id: 1).tcb)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: 0x50_0000) { _ in true } == .replaced)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.threadPointer == 0x50_0000)
+      #expect(lifecycle.restoreContract(for: lifecycle.mainThread)?.threadPointer == 0x50_0000)
+      #expect(lifecycle.replaceThreadPointer(of: lifecycle.mainThread, to: 0x51_0000) { _ in true } == .replaced)
+      let stale = lifecycle.mainThread
+      #expect(lifecycle.requestThreadStop(stale, resources: lifecycleResources(), jobs: &jobs) == .stopRequested)
+      #expect(lifecycle.replaceThreadPointer(of: stale, to: 0x52_0000) { _ in true } == .badState)
+      #expect(lifecycle.threadSnapshot(of: stale)?.threadPointer == 0x51_0000)
+    }
+  }
+}
+
+@Test func threadControlBlockCannotOverlapStackOrGuardAtCreation() {
+  let page = TaskISA.aarch64.pageSize
+  let base = page * (32 + 16)
+  let bytes = page * 8
+  let guardBytes: UInt64 = 64 * 1024
+  #expect(!ThreadCreateContract.validThreadControlBlock(
+    0, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(!ThreadCreateContract.validThreadControlBlock(
+    base - guardBytes, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(!ThreadCreateContract.validThreadControlBlock(
+    base + 64, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(!ThreadCreateContract.validThreadControlBlock(
+    base - guardBytes - 32, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(ThreadCreateContract.validThreadControlBlock(
+    base + bytes, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(ThreadCreateContract.validThreadControlBlock(
+    base - guardBytes - 64, userStackBase: base, userStackBytes: bytes, userGuardBytes: guardBytes))
+  #expect(lifecycleThread(id: 1).tcb != 0)
+}
+
+@Test func threadPointerReplacementAtScaleUsesExactGenerationLookup() throws {
+  let threads = 1_024
+  measureKernelOperations {
+    do {
+      try withLifecycle(capacity: threads) { lifecycle in
+        withJobs(maximumThreads: UInt32(threads)) { jobs in
+          var tokens: [ThreadExecutionToken] = [lifecycle.mainThread]
+          for id in 2...UInt64(threads) {
+            guard case .admitted(let token) = lifecycle.admitThread(
+              id: id, contract: lifecycleThread(id: id), runtime: lifecycleRuntime(id: id), jobs: &jobs)
+            else {
+              Issue.record("scale replacement admission failed")
+              return
+            }
+            tokens.append(token)
+          }
+          for token in tokens { #expect(start(&lifecycle, token)) }
+          for (index, token) in tokens.enumerated() {
+            let replacement = UInt64(0x4000_0000 + index * 0x1000)
+            #expect(lifecycle.replaceThreadPointer(of: token, to: replacement) { _ in true } == .replaced)
+          }
+          for (index, token) in tokens.enumerated() {
+            let replacement = UInt64(0x4000_0000 + index * 0x1000)
+            #expect(lifecycle.threadSnapshot(of: token)?.threadPointer == replacement)
+            #expect(lifecycle.restoreContract(for: token)?.threadPointer == replacement)
+          }
+        }
+      }
+    } catch {
+      Issue.record("scale replacement lifecycle construction failed")
+    }
+  }
+}
+
+@Test func immediateSpawnAtomicallyAdmitsAndStartsOneThread() throws {
+  try withLifecycle(capacity: 3) { lifecycle in
+    withJobs(maximumThreads: 3) { jobs in
+      guard case .spawned(let token, let restore) = lifecycle.spawnThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2), jobs: &jobs)
+      else {
+        Issue.record("valid immediate spawn did not start")
+        return
+      }
+      #expect(
+        lifecycle.activeThreadCount == 2
+          && lifecycle.liveThreadCount == 2
+          && lifecycle.threadSnapshot(of: token)?.visibleState == .running
+          && restore.threadPointer == lifecycleThread(id: 2).tcb)
+    }
+  }
+}
+
+@Test func immediateSpawnStartRefusalLeavesNoHalfCreatedMember() throws {
+  var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 2)
+  try withJobs(maximumThreads: 2) { jobs in
+    try storage.withUnsafeMutableBufferPointer { buffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: buffer,
+        launch: lifecycleLaunch(.aarch64, requiredIsaFeatures: 0b001),
+        job: 2, jobs: jobs, startTime: 1, initialResidentBytes: 1,
+        initialMappedBytes: 1, mainThreadID: 1,
+        mainThreadContract: lifecycleThread(id: 1), mainThreadRuntime: lifecycleRuntime(id: 1))
+      else { throw LifecycleTestFailure.construction }
+      var published = false
+      var withdrawn = false
+      #expect(lifecycle.spawnThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2),
+        jobs: &jobs, cpuIsaFeatures: 0,
+        publishBeforeStart: { _ in
+          published = true
+          return true
+        },
+        withdrawPublication: { _ in withdrawn = true }) == .startRefused)
+      #expect(
+        published && withdrawn
+          && lifecycle.activeThreadCount == 1
+          && lifecycle.liveThreadCount == 1)
+    }
+  }
+}
+
+@Test func immediateSpawnUnderProcessSuspensionStartsWithoutDispatchProof() throws {
+  try withLifecycle(capacity: 2, initiallySuspended: true) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      guard case .spawnedButSuspended(let token) = lifecycle.spawnThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2), jobs: &jobs)
+      else {
+        Issue.record("spawn beneath process suspension did not start")
+        return
+      }
+      #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+      #expect(lifecycle.restoreContract(for: token) != nil)
+    }
+  }
+}
+
+@Test func immediateSpawnAtScaleStartsEveryAdmittedGeneration() throws {
+  let threads = 1_024
+  measureKernelOperations {
+    do {
+      try withLifecycle(capacity: threads) { lifecycle in
+        withJobs(maximumThreads: UInt32(threads)) { jobs in
+          var spawned = 1
+          for id in 2...UInt64(threads) {
+            guard case .spawned = lifecycle.spawnThread(
+              id: id, contract: lifecycleThread(id: id), runtime: lifecycleRuntime(id: id), jobs: &jobs)
+            else {
+              Issue.record("immediate scale spawn failed")
+              return
+            }
+            spawned += 1
+          }
+          #expect(spawned == threads && lifecycle.activeThreadCount == threads)
+        }
+      }
+    } catch {
+      Issue.record("immediate spawn scale lifecycle construction failed")
+    }
+  }
+}
+
+@Test func immediateSpawnPublishesObjectAuthorityBeforeFirstStart() throws {
+  try withLifecycle(capacity: 3) { lifecycle in
+    withJobs(maximumThreads: 3) { jobs in
+      var events: [String] = []
+      guard case .spawned(let token, _) = lifecycle.spawnThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2), jobs: &jobs,
+        publishBeforeStart: { published in
+          events.append("publish:\(published.id)")
+          return true
+        })
+      else {
+        Issue.record("spawn with valid object publication refused")
+        return
+      }
+      events.append("returned")
+      #expect(
+        events == ["publish:2", "returned"]
+          && lifecycle.threadSnapshot(of: token)?.visibleState == .running)
+
+      #expect(lifecycle.spawnThread(
+        id: 3, contract: lifecycleThread(id: 3), runtime: lifecycleRuntime(id: 3), jobs: &jobs,
+        publishBeforeStart: { published in
+          events.append("publish:\(published.id)")
+          return false
+        },
+        withdrawPublication: { withdrawn in events.append("withdraw:\(withdrawn.id)") }
+      ) == .publicationRefused)
+      #expect(
+        events == ["publish:2", "returned", "publish:3", "withdraw:3"]
+          && lifecycle.activeThreadCount == 2
+          && lifecycle.liveThreadCount == 2)
+    }
+  }
+}
+
+@Test func wireOptionsComposeImmediateSpawnLayoutQoSAndNameOwnership() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      let name: [UInt8] = [0x77, 0x6f, 0x72, 0x6b]
+      name.withUnsafeBytes { rawName in
+        guard let options = ThreadSpawnOptionsContract(
+          isa: .aarch64, stackSize: 0, guardSize: 0, qos: 4,
+          flags: ThreadSpawnOptionsContract.detachedFlag, name: rawName,
+          defaultStackSize: 128 * 1024)
+        else {
+          Issue.record("valid wire spawn options refused")
+          return
+        }
+        let regionBase = TaskISA.aarch64.pageSize * 4_096
+        guard case .spawned(let token, let restore) = lifecycle.spawnThread(
+          id: 2, entry: 0x1100, argument: 77, regionBase: regionBase,
+          options: options, availableUnits: .architecturallyPossible(for: .aarch64), jobs: &jobs)
+        else {
+          Issue.record("wire-composed immediate spawn failed")
+          return
+        }
+        guard let contract = options.layout()?.contract(
+          regionBase: regionBase, entry: 0x1100, argument: 77)
+        else {
+          Issue.record("wire layout did not rebuild its exact contract")
+          return
+        }
+        #expect(
+          restore.threadPointer == contract.tcb
+            && lifecycle.threadSnapshot(of: token)?.requestedQoS == 4
+            && options.detached
+            && options.name.byteCount == name.count)
+      }
+      #expect(lifecycle.spawnThread(
+        id: 3, entry: 0x1100, argument: 0, regionBase: 1,
+        options: ThreadSpawnOptionsContract(
+          isa: .aarch64, stackSize: 64 * 1024, guardSize: 64 * 1024, qos: 2,
+          flags: 0, name: UnsafeRawBufferPointer(start: nil, count: 0),
+          defaultStackSize: 128 * 1024)!,
+        availableUnits: .architecturallyPossible(for: .aarch64), jobs: &jobs) == .invalidThread)
+      #expect(lifecycle.activeThreadCount == 2)
+    }
+  }
+}
+
+@Test func immutableIdentitySuppliesTheMainProcessInformationBit() throws {
+  try withLifecycle(
+    capacity: 1,
+    launch: lifecycleLaunch(.aarch64, isMain: false)
+  ) { lifecycle in
+    #expect(!lifecycle.isMain && !lifecycle.information.isMain)
+  }
+  try withLifecycle(capacity: 1) { lifecycle in
+    #expect(lifecycle.isMain && lifecycle.information.isMain)
+  }
+}
+
+@Test func processInformationDerivesExecutionIdentityAndCommitBoundaries() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      let initial = lifecycle.information
+      #expect(
+        initial.processId == 44 && initial.jobId == 2 && initial.appId == 3
+          && initial.state == .created && initial.isMain && initial.exitCode == 0
+          && initial.startTime == 123_456 && initial.cpuTime == 0 && initial.threadCount == 1
+          && initial.handleCount == 1 && initial.residentBytes == 128 * 1024
+          && initial.mappedBytes == 256 * 1024 && initial.terminationReason == nil)
+
+      let handlesPublished = lifecycle.publishHandleCount(7)
+      #expect(handlesPublished)
+      let memoryPublished = lifecycle.publishMemoryUse(residentBytes: 64 * 1024, mappedBytes: 96 * 1024)
+      #expect(memoryPublished)
+      #expect(
+        lifecycle.information.handleCount == 7 && lifecycle.information.residentBytes == 64 * 1024
+          && lifecycle.information.mappedBytes == 96 * 1024)
+
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.information.state == .running)
+      let cpuCharged = lifecycle.chargeThreadCPU(500, to: lifecycle.mainThread, now: 1, jobs: &jobs)
+      #expect(cpuCharged)
+      #expect(lifecycle.information.cpuTime == 500 && lifecycle.information.threadCount == 1)
+      #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
+      #expect(lifecycle.information.state == .suspended)
+      #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
+      #expect(lifecycle.information.state == .running)
+
+      guard case .claimed = lifecycle.terminate(
+        .processExit, terminationCode: 42, resources: lifecycleResources(), jobs: &jobs)
+      else {
+        Issue.record("process exit was not accepted")
+        return
+      }
+      // The claim is exact immediately, but transitional cleanup still reports
+      // running: only the completed effect sequence is the terminated public edge.
+      #expect(
+        lifecycle.information.exitCode == 42 && lifecycle.information.terminationReason == .exited
+          && lifecycle.information.state == .running && lifecycle.information.threadCount == 1)
+      #expect(
+        lifecycle.commitTermination(
+          closeHandles: { _ in true }, releaseMemory: { _ in true },
+          notifyObservers: { _ in true }, updateJobAccounting: { _ in true }
+        ) == .awaitingThreadStop(activeThreads: 1))
+      #expect(
+        lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
+          == .ended(processEmpty: true, termination: nil))
+
+      // A refused memory release stops the sequence after handles have
+      // committed: the close boundary already zeroes handle count and refuses
+      // later resurrection, while memory remains the last live publication.
+      var memoryRefused = true
+      #expect(
+        lifecycle.commitTermination(
+          closeHandles: { _ in true },
+          releaseMemory: { _ in !memoryRefused },
+          notifyObservers: { _ in true },
+          updateJobAccounting: { _ in true }
+        ) == .pending(.releaseMemory))
+      #expect(
+        lifecycle.information.handleCount == 0 && lifecycle.information.residentBytes == 64 * 1024
+          && lifecycle.information.mappedBytes == 96 * 1024)
+      let handlesRepublished = lifecycle.publishHandleCount(9)
+      #expect(!handlesRepublished)
+      #expect(lifecycle.information.handleCount == 0)
+      let memoryRepublished = lifecycle.publishMemoryUse(residentBytes: 32 * 1024, mappedBytes: 48 * 1024)
+      #expect(memoryRepublished)
+
+      memoryRefused = false
+      #expect(
+        lifecycle.commitTermination(
+          closeHandles: { _ in true },
+          releaseMemory: { _ in !memoryRefused },
+          notifyObservers: { _ in true },
+          updateJobAccounting: { _ in true }
+        ) == .complete)
+      // The release commit zeroes memory even though the owner has no later
+      // publication edge, and stale level state cannot resurrect either resource.
+      #expect(
+        lifecycle.information.state == .terminated && lifecycle.information.residentBytes == 0
+          && lifecycle.information.mappedBytes == 0)
+      let staleMemoryPublished = lifecycle.publishMemoryUse(residentBytes: 1, mappedBytes: 1)
+      #expect(!staleMemoryPublished)
+      #expect(lifecycle.information.residentBytes == 0)
+    }
+  }
+}
+
+@Test func processInformationTerminationReasonFollowsOnlyTheFirstClaimant() throws {
+  func reasonAfterClaim(
+    _ body: (inout ProcessExecutionLifecycle, inout JobTable) -> Void
+  ) throws -> (ProcessInformationTerminationReason?, Int64)? {
+    try withLifecycle(capacity: 1) { lifecycle in
+      withJobs(maximumThreads: 1) { jobs in
+        body(&lifecycle, &jobs)
+        let information = lifecycle.information
+        return (information.terminationReason, information.exitCode)
+      }
+    }
+  }
+
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = lifecycle.terminate(.processExit, terminationCode: 7, resources: lifecycleResources(), jobs: &jobs)
+    }?.0 == .exited)
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = lifecycle.terminate(.killedWithManage, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs)
+    }?.0 == .killed)
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = lifecycle.terminate(.crashed, terminationCode: 12, resources: lifecycleResources(), jobs: &jobs)
+    }?.0 == .crashed)
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = lifecycle.terminate(.jetsam, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs)
+    }?.0 == .outOfMemory)
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = jobs.kill(2)
+      _ = lifecycle.terminate(.jobKilled, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs)
+    }?.0 == .jobKilled)
+
+  // A voluntary last-thread exit derives `.exited` with that thread's exact
+  // code even though no external claimant ever ran.
+  #expect(
+    try reasonAfterClaim { lifecycle, jobs in
+      _ = start(&lifecycle, lifecycle.mainThread)
+      _ = lifecycle.threadExited(lifecycle.mainThread, code: 5, resources: lifecycleResources(), jobs: &jobs)
+    }?.1 == 5)
+
+  // The first claimant owns cause and code; a later racing claimant is refused
+  // and rewrites nothing.
+  let firstClaimantWins = try reasonAfterClaim { lifecycle, jobs in
+    _ = lifecycle.terminate(.killedWithManage, terminationCode: 0, resources: lifecycleResources(), jobs: &jobs)
+    #expect(
+      lifecycle.terminate(.crashed, terminationCode: 99, resources: lifecycleResources(), jobs: &jobs)
+        == .alreadyTerminated)
+  }
+  #expect(firstClaimantWins?.0 == .killed && firstClaimantWins?.1 == 0)
+
+  // A kill without Manage authority never becomes a claimant at all.
+  var unauthorizedRefused = false
+  let unauthorizedOutcome = try reasonAfterClaim { lifecycle, jobs in
+    let outcome = lifecycle.terminate(
+      .killedWithManage, terminationCode: 0, authorizedWithManage: false,
+      resources: lifecycleResources(), jobs: &jobs)
+    unauthorizedRefused = outcome == .unauthorized
+  }
+  #expect(unauthorizedRefused)
+  #expect(unauthorizedOutcome?.0 == nil)
+}
+
+@Test func processLaunchISACannotDivergeAtConstructionOrThreadAdmission() throws {
+  func construct(
+    launch: ProcessLaunchContract, contractISA: TaskISA, runtimeISA: TaskISA
+  ) -> Bool {
+    var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 2)
+    var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+    return jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+      var jobs = JobTable(storage: jobBuffer)
+      guard jobs.createRoot(id: 1, policy: lifecyclePolicy(maxThreads: 2)),
+        jobs.createJob(parent: 1, id: 2, policy: lifecyclePolicy(maxThreads: 2))
+      else { return false }
+      guard let contract = Optional(lifecycleThread(contractISA, id: 1)),
+        let runtime = Optional(lifecycleRuntime(runtimeISA, id: 1))
+      else { return false }
+      return threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+        guard let lifecycle = ProcessExecutionLifecycle(
+          threadStorage: threadBuffer,
+          launch: launch,
+          job: 2,
+          jobs: jobs,
+          startTime: 1,
+          initialResidentBytes: 1,
+          initialMappedBytes: 1,
+          mainThreadID: 1,
+          mainThreadContract: contract,
+          mainThreadRuntime: runtime)
+        else { return false }
+        return lifecycle.liveThreadCount == 1
+      }
+    }
+  }
+
+  let aarch64Launch = lifecycleLaunch(.aarch64)
+  #expect(construct(launch: aarch64Launch, contractISA: .aarch64, runtimeISA: .aarch64))
+  #expect(!construct(launch: aarch64Launch, contractISA: .x64, runtimeISA: .x64))
+  #expect(!construct(launch: aarch64Launch, contractISA: .aarch64, runtimeISA: .x64))
+  #expect(!construct(launch: aarch64Launch, contractISA: .x64, runtimeISA: .aarch64))
+
+  // The same divergence is refused at additional-thread admission in the same
+  // serialized edge, before process membership or execution backing is consumed.
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      #expect(
+        lifecycle.admitThread(
+          id: 2, contract: lifecycleThread(.x64, id: 2), runtime: lifecycleRuntime(.x64, id: 2),
+          jobs: &jobs) == .inconsistentMachineState)
+      #expect(
+        lifecycle.admitThread(
+          id: 2, contract: lifecycleThread(.rv64, id: 2), runtime: lifecycleRuntime(.rv64, id: 2),
+          jobs: &jobs) == .inconsistentMachineState)
+      #expect(lifecycle.liveThreadCount == 1 && lifecycle.activeThreadCount == 1)
+    }
+  }
+}
+
+@Test func invalidMainThreadQoSFailsConstructionBeforePublication() {
+  // A class outside LibTessera's zero-through-five classes is malformed input:
+  // the launch contract itself cannot exist, so no lifecycle edge ever sees it.
+  #expect(
+    ProcessLaunchContract(
+      isa: .aarch64,
+      identity: ProcessIdentity(
+        application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+        isMain: true),
+      entitlements: 0, entitlementCeiling: .max, keys: lifecycleKeys(),
+      memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
+      shadowStackConfiguration: ProcessShadowStackConfiguration(
+        isa: .aarch64, hardwareShadowStackPresent: true)!,
+      syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
+      bootstrapChannel: 9, startupHandles: 0, launchResource: 10,
+      addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14,
+      initialMainThreadQoS: 6) == nil)
+
+  // A structurally valid class above the inherited ceiling fails construction
+  // atomically: no execution backing, process membership or half-published
+  // main thread can escape the refused edge.
+  func construct(mainQoS: UInt8, ceiling: UInt8) -> Bool {
+    var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 1)
+    var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+    return jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+      var jobs = JobTable(storage: jobBuffer)
+      guard jobs.createRoot(id: 1, policy: lifecyclePolicy(maxThreads: 1, qosCeiling: ceiling)),
+        jobs.createJob(parent: 1, id: 2, policy: lifecyclePolicy(maxThreads: 1, qosCeiling: ceiling))
+      else { return false }
+      return threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+        guard let lifecycle = ProcessExecutionLifecycle(
+          threadStorage: threadBuffer,
+          launch: lifecycleLaunch(.aarch64, initialMainThreadQoS: mainQoS),
+          job: 2,
+          jobs: jobs,
+          startTime: 1,
+          initialResidentBytes: 1,
+          initialMappedBytes: 1,
+          mainThreadID: 1,
+          mainThreadContract: lifecycleThread(id: 1),
+          mainThreadRuntime: lifecycleRuntime(id: 1))
+        else { return false }
+        return lifecycle.liveThreadCount == 1
+      }
+    }
+  }
+  #expect(!construct(mainQoS: 5, ceiling: 4))
+  #expect(!construct(mainQoS: 1, ceiling: 0))
+  #expect(construct(mainQoS: 4, ceiling: 4))
+  #expect(construct(mainQoS: 0, ceiling: 0))
+}
+
+@Test func threadInformationProjectsTheExactGenerationAndImmutableProcessIdentity() throws {
+  try withLifecycle(capacity: 1, mainQoS: 4) { lifecycle in
+    #expect(
+      lifecycle.threadInformation(of: lifecycle.mainThread)
+        == ThreadInformation(
+          threadId: 1, processId: 44, state: .created, qos: 4, exitCode: 0, cpuTime: 0))
+  }
+}
+
+@Test func threadInformationFollowsTheSameTerminalExecutionEdge() throws {
+  try withLifecycle(capacity: 1) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      #expect(start(&lifecycle, lifecycle.mainThread))
+      guard case .ended = lifecycle.threadExited(
+        lifecycle.mainThread, code: -31, resources: lifecycleResources(), jobs: &jobs)
+      else {
+        Issue.record("main-thread exit was not ended")
+        return
+      }
+      #expect(
+        lifecycle.threadInformation(of: lifecycle.mainThread)
+          == ThreadInformation(
+            threadId: 1, processId: 44, state: .terminated, qos: 2, exitCode: -31, cpuTime: 0))
+    }
+  }
+}
+
+@Test func threadAdmissionRequiresExactInitialUserMemoryOwnership() throws {
+  try withLifecycle(capacity: 3) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      let contract = lifecycleThread(id: 2)
+      let runtime = lifecycleRuntime(id: 2)
+      #expect(lifecycle.admitThreadWithMemoryOwnership(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs,
+        memoryOwnsGuardedUserStack: { _, _, _ in false },
+        memoryOwnsWritableControlBlock: { _ in true }
+      ) == .unownedMemory)
+      #expect(lifecycle.admitThreadWithMemoryOwnership(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs,
+        memoryOwnsGuardedUserStack: { _, _, _ in true },
+        memoryOwnsWritableControlBlock: { _ in false }
+      ) == .unownedMemory)
+      #expect(lifecycle.liveThreadCount == 1)
+      #expect(lifecycle.activeThreadCount == 1)
+
+      guard case .admitted = lifecycle.admitThreadWithMemoryOwnership(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs,
+        memoryOwnsGuardedUserStack: { _, _, _ in true },
+        memoryOwnsWritableControlBlock: { _ in true }
+      ) else {
+        Issue.record("proved initial user memory was refused")
+        return
+      }
+      #expect(lifecycle.liveThreadCount == 2)
+      #expect(lifecycle.activeThreadCount == 2)
+    }
+  }
+}
+
+@Test func spawnMemoryProofUsesTheExactContractGeometryBeforePublication() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      let contract = lifecycleThread(id: 2)
+      let runtime = lifecycleRuntime(id: 2)
+      var stackProofs: [(base: UInt64, bytes: UInt64, guardBytes: UInt64)] = []
+      var controlProofs: [UInt64] = []
+      var publications = 0
+      guard case .spawned(let token, _) = lifecycle.spawnThreadWithMemoryOwnership(
+        id: 2, contract: contract, runtime: runtime, jobs: &jobs,
+        memoryOwnsGuardedUserStack: { base, bytes, guardBytes in
+          stackProofs.append((base, bytes, guardBytes))
+          return true
+        },
+        memoryOwnsWritableControlBlock: { control in
+          controlProofs.append(control)
+          return true
+        },
+        publishBeforeStart: { _ in
+          publications += 1
+          return true
+        })
+      else {
+        Issue.record("proved spawn was refused")
+        return
+      }
+      #expect(token.id == 2)
+      #expect(stackProofs.count == 1)
+      #expect(stackProofs.first?.base == contract.userStackBase)
+      #expect(stackProofs.first?.bytes == contract.userStackBytes)
+      #expect(stackProofs.first?.guardBytes == contract.userGuardBytes)
+      #expect(controlProofs == [contract.tcb])
+      #expect(publications == 1)
+      #expect(lifecycle.activeThreadCount == 2)
+    }
+  }
+}
+
+@Test func unownedInitialThreadMemoryValidationStaysBoundedAtScale() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      var refusals = 0
+      measureKernelOperations {
+        for id in 2...UInt64(1_025) {
+          if lifecycle.admitThreadWithMemoryOwnership(
+            id: id, contract: lifecycleThread(id: id), runtime: lifecycleRuntime(id: id), jobs: &jobs,
+            memoryOwnsGuardedUserStack: { _, _, _ in false },
+            memoryOwnsWritableControlBlock: { _ in true }
+          ) == .unownedMemory {
+            refusals += 1
+          }
+        }
+      }
+      #expect(refusals == 10_240)
+      #expect(lifecycle.liveThreadCount == 1)
+      #expect(lifecycle.activeThreadCount == 1)
     }
   }
 }

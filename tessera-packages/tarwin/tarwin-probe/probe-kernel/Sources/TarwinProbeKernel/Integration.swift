@@ -125,6 +125,18 @@ public struct ProbeKernelMachine<Base: ProbeCallMachine> {
   ) -> ProbeImageStanding {
     unsafe base.probeImageStanding(image: image, signature: signature)
   }
+  /// Preserve the base machine's verified admission implementation through
+  /// the lifecycle-routing adapter. Without this forward the extension's
+  /// legacy standing-plus-parse fallback would be selected here even when the
+  /// production machine authenticates and parses in one fixed workspace.
+  public func probeImageAdmission(
+    image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion
+  ) -> ProbeImageAdmission {
+    unsafe base.probeImageAdmission(
+      image: image, signature: signature, architecture: architecture,
+      hardening: hardening, train: train)
+  }
   public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
     unsafe base.sealProbeText(text)
   }

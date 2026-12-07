@@ -182,6 +182,19 @@ private func expectTransportFailure(
   #expect(messages[0].plaintext == newPlaintext)
 }
 
+@Test func malformedTransportPrefixFailsBeforeAWholeHeaderArrives() throws {
+  var (_, _, destination) = try confidentialPeers()
+  expectTransportFailure(destination.acceptInput(Array("not ".utf8)), .malformed)
+  #expect(destination.inputIsFailed)
+
+  var (_, _, unsupported) = try confidentialPeers()
+  // "TVMS" followed by revision zero is already impossible evidence after
+  // six bytes; waiting for the rest of the header would only buffer hostile
+  // input whose refusal is already certain.
+  expectTransportFailure(unsupported.acceptInput([0x54, 0x56, 0x4d, 0x53, 0, 0]), .unsupportedVersion)
+  #expect(unsupported.inputIsFailed)
+}
+
 @Test func malformedHeadersOversizedLengthsAndTruncationFailClosed() throws {
   var (_, source, destination) = try confidentialPeers()
   let frame = try source.protect(Array("bounded plaintext".utf8)).get()

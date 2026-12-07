@@ -1,5 +1,13 @@
 #if os(macOS) || os(Linux)
+import Foundation
+import Synchronization
 import Testing
+
+#if os(Linux)
+import Glibc
+#elseif os(macOS)
+import Darwin
+#endif
 
 @testable import TVMM
 @testable import TVMMLinux
@@ -57,6 +65,10 @@ private func loopbackPair() throws -> (
   }
   #expect(heard == first + second)
 
+  // A rejected read size consumes no descriptor-operation ownership: the
+  // same stream still reads and close later cannot wait on a phantom pin.
+  #expect(pair.client.readSome(maximum: 0) == .failure)
+
   // The reverse direction is independent full-duplex stream state.
   let reply = Array("authenticated-ciphertext".utf8)
   #expect(pair.server.writeAll(reply))
@@ -69,6 +81,9 @@ private func loopbackPair() throws -> (
     switch pair.server.readSome(maximum: 4096) {
     case .bytes: continue
     case .end: return
+    case .wouldBlock:
+      Issue.record("blocking read reported nonblocking zero progress")
+      return
     case .failure:
       Issue.record("clean peer close became a socket failure")
       return
@@ -92,6 +107,12 @@ private func loopbackPair() throws -> (
 
   #expect(server.wait(for: .readable, timeoutMilliseconds: 0) == [])
   #expect(server.wait(for: .writable, timeoutMilliseconds: 0)?.contains(.writable) == true)
+  guard server.setNonblocking(true) else {
+    Issue.record("accepted stream did not accept a host scheduling mode change")
+    return
+  }
+  #expect(server.readSome(maximum: 1) == .wouldBlock)
+  #expect(server.setNonblocking(false))
   #expect(client.writeAll(Array("ready".utf8)))
   #expect(server.wait(for: .readable, timeoutMilliseconds: 1000)?.contains(.readable) == true)
   #expect(readExactly(server, count: 5) == Array("ready".utf8))
@@ -138,6 +159,9 @@ private func loopbackPair() throws -> (
       }
     case .end:
       sawEnd = true
+    case .wouldBlock:
+      Issue.record("blocking read reported nonblocking zero progress")
+      return
     case .failure:
       Issue.record("network read failed before the protected record")
       return
@@ -156,6 +180,9 @@ private func loopbackPair() throws -> (
         return
       }
     case .end: sawEnd = true
+    case .wouldBlock:
+      Issue.record("blocking read reported nonblocking zero progress")
+      return
     case .failure:
       Issue.record("network read failed after the protected record")
       return
@@ -215,6 +242,70 @@ private func loopbackPair() throws -> (
   print(
     "migration network: \(blocks * blockBytes) bytes in \(blocks) application writes over loopback TCP in \(ContinuousClock.now - started)"
   )
+}
+
+@Test func migrationNetworkCloseOwnsTheDescriptorAcrossAConcurrentReader() throws {
+  let pair = try loopbackPair()
+  defer {
+    _ = pair.client.close()
+    _ = pair.server.close()
+    _ = pair.listener.close()
+  }
+
+  let server = pair.server
+  let outcome = Mutex<MigrationNetworkRead?>(nil)
+  let finished = DispatchSemaphore(value: 0)
+  let reader = Thread {
+    outcome.withLock { $0 = server.readSome(maximum: 1) }
+    finished.signal()
+  }
+  reader.start()
+  // Give the reader time to enter recv(2); the close itself is the proof that
+  // shutdown wakes that operation rather than closing a reused descriptor under it.
+  usleep(20_000)
+  #expect(server.close())
+  #expect(finished.wait(timeout: .now() + .seconds(5)) == .success)
+  #expect(!server.close())
+  if case .bytes = outcome.withLock({ $0 }) {
+    Issue.record("a close with no byte written produced input")
+  }
+}
+
+@Test func migrationNetworkCloseReleasesAConcurrentAcceptExactlyOnce() throws {
+  let listener = try #require(MigrationNetworkListener.listen(host: "127.0.0.1", service: "0"))
+  let outcome = Mutex<Result<MigrationNetworkStream?, Never>?>(nil)
+  let finished = DispatchSemaphore(value: 0)
+  let accepting = Thread {
+    outcome.withLock { $0 = .success(listener.accept()) }
+    finished.signal()
+  }
+  accepting.start()
+  usleep(20_000)
+  #expect(listener.close())
+  #expect(finished.wait(timeout: .now() + .seconds(5)) == .success)
+  #expect(!listener.close())
+  guard case .some(.success(.none)) = outcome.withLock({ $0 }) else {
+    Issue.record("closing an empty listener did not end its pending accept without a stream")
+    return
+  }
+}
+
+@Test func migrationNetworkCloseReleasesAnIndefiniteListenerWait() throws {
+  let listener = try #require(MigrationNetworkListener.listen(host: "127.0.0.1", service: "0"))
+  let outcome = Mutex<(completed: Bool, events: MigrationNetworkEvents?)>((false, nil))
+  let finished = DispatchSemaphore(value: 0)
+  let waiting = Thread {
+    let events = listener.wait(timeoutMilliseconds: -1)
+    outcome.withLock { $0 = (true, events) }
+    finished.signal()
+  }
+  waiting.start()
+  usleep(20_000)
+  #expect(listener.close())
+  #expect(finished.wait(timeout: .now() + .seconds(5)) == .success)
+  let result = outcome.withLock { $0 }
+  #expect(result.completed)
+  #expect(result.events == nil)
 }
 
 @Test func migrationNetworkRefusesAnUnopenedServiceWithoutBlockingForever() throws {

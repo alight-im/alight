@@ -21,6 +21,10 @@
 /* MTE and prediction-restriction encodings are conditional at execution time. */
 .arch_extension memtag
 .arch_extension predres2
+/* SVCR is conditional at execution time.  Its encoding is part of SME, but
+ * the instruction stream executes it only after the machine's own feature
+ * field says the architectural control exists. */
+.arch_extension sme2
 
 .section .text.tarwin_soft_reboot,"ax"
 .balign 16
@@ -366,7 +370,94 @@ tarwin_soft_reboot_trampoline:
      * Tarwin; EnRCTX is RES0 where FEAT_SPECRES is absent, so clearing it is
      * inert there. */
     msr ssbs, #1
-    mrs x4, sctlr_el2
+    /* Branch records are explicit architectural execution history, separate
+     * from predictor state overwritten below.  Where ID_AA64DFR0_EL1.BRBE
+     * (bits [55:52]) enumerates FEAT_BRBE, pause the buffer before changing
+     * either recording control so no branch executed while the boundary is
+     * being rewritten can be attributed under mixed policy.  Clear the host
+     * and dormant non-host BRBCR words: in the EL2&0 regime direct BRBCR_EL1
+     * access is host-redirected, so the encodings are deliberately BRBCR_EL2
+     * and BRBCR_EL12.  Erase timestamp composition, synchronize those
+     * controls, execute the architectural BRB IALL invalidation and
+     * synchronize again.  PAUSED remains set in BRBFCR as fail-closed state;
+     * the entered kernel publishes its complete filter/bank composition
+     * before unpausing any recording it owns. */
+    mrs x4, id_aa64dfr0_el1
+    ubfx x4, x4, #52, #4           /* BRBE */
+    cbz x4, 87f
+    mov x5, #(1 << 7)              /* PAUSED */
+    msr s2_1_c9_c0_1, x5           /* BRBFCR_EL1 */
+    msr s2_4_c9_c0_0, xzr          /* BRBCR_EL2 */
+    msr s2_5_c9_c0_0, xzr          /* BRBCR_EL12 */
+    msr s2_1_c9_c0_2, xzr          /* BRBTS_EL1 */
+    isb
+    .inst 0xd509729f               /* BRB IALL */
+    isb
+87: /* Trace-buffer ownership is the same memory-safety boundary as SPE but
+     * stronger: TRBE is a hardware engine which writes execution trace into a
+     * kernel memory ring.  Where ID_AA64DFR0_EL1.TraceBuffer (bits [47:44])
+     * enumerates it, close the buffer while translation is still live,
+     * synchronize the close, execute TSB CSYNC and DSB NSH so accepted trace
+     * reaches the outgoing kernel's memory before that memory changes owner,
+     * then erase pointer/base/status and dormant memory-attribute/trigger
+     * composition.  TRBMPAM_EL1 exists only when TRBIDR_EL1.MPAM is nonzero.
+     * With the buffer closed these are fail-closed dormant composition words,
+     * not a live trace configuration. */
+    mrs x4, id_aa64dfr0_el1
+    ubfx x4, x4, #44, #4           /* TraceBuffer */
+    cbz x4, 88f
+    msr s3_0_c9_c11_0, xzr         /* TRBLIMITR_EL1 */
+    isb
+    .inst 0xd503225f               /* TSB CSYNC */
+    dsb nsh
+    msr s3_0_c9_c11_1, xzr         /* TRBPTR_EL1 */
+    msr s3_0_c9_c11_2, xzr         /* TRBBASER_EL1 */
+    msr s3_0_c9_c11_3, xzr         /* TRBSR_EL1 */
+    msr s3_0_c9_c11_4, xzr         /* TRBMAR_EL1 */
+    msr s3_0_c9_c11_6, xzr         /* TRBTRG_EL1 */
+    mrs x5, s3_0_c9_c11_7          /* TRBIDR_EL1 */
+    ubfx x5, x5, #12, #4           /* MPAM */
+    cbz x5, 89f
+    msr s3_0_c9_c11_5, xzr         /* TRBMPAM_EL1 */
+89: isb
+88: /* Statistical profiling is asynchronous memory-writing execution state,
+     * not merely another performance monitor.  Where ID_AA64DFR0_EL1.PMSVer
+     * (bits [35:32]) says FEAT_SPE exists, disable host EL2 and host-user
+     * sample generation while stage-one translation is still live.  An ISB
+     * keeps later trampoline instructions from being sampled, PSB/DSB drains
+     * every accepted record into the old kernel's buffer, and a second ISB
+     * after closing that buffer ends hardware ownership of its writes.  Only
+     * after that drain may its pointer and limit be erased: doing so earlier
+     * could turn records already in flight into faults or loss rather than
+     * completing the ownership boundary.  PMBSR's architectural sticky
+     * service state is write-zero-to-clear.  The count,
+     * interval and filter words are then erased because they are the
+     * replaced kernel's profiling composition, not tarboot handoff state.
+     * Conditional access is essential: an SPE register encoding does not
+     * exist at all when PMSVer is zero. */
+    mrs x4, id_aa64dfr0_el1
+    ubfx x4, x4, #32, #4           /* PMSVer */
+    cbz x4, 84f
+    msr s3_4_c9_c9_0, xzr          /* PMSCR_EL2: E2SPE/E0HSPE closed */
+    isb                            /* no later instruction is sampled */
+    hint #17                       /* PSB CSYNC */
+    dsb nsh
+    msr s3_0_c9_c10_0, xzr         /* PMBLIMITR_EL1 */
+    isb                            /* buffer hardware no longer owns writes */
+    msr s3_0_c9_c10_1, xzr         /* PMBPTR_EL1 */
+    msr s3_0_c9_c10_3, xzr         /* PMBSR_EL1: clear sticky service state */
+    msr s3_0_c9_c9_2, xzr          /* PMSICR_EL1 */
+    msr s3_0_c9_c9_3, xzr          /* PMSIRR_EL1 */
+    msr s3_0_c9_c9_4, xzr          /* PMSFCR_EL1 */
+    msr s3_0_c9_c9_5, xzr          /* PMSEVFR_EL1 */
+    msr s3_0_c9_c9_6, xzr          /* PMSLATFR_EL1 */
+    mrs x5, s3_0_c9_c9_7           /* PMSIDR_EL1 */
+    tbz x5, #26, 85f               /* EFT: extended event filter absent */
+    msr s3_0_c9_c9_1, xzr          /* PMSNEVFR_EL1 */
+85: tbz x5, #7, 86f                /* FDS: data-source filter absent */
+    msr s3_0_c9_c10_4, xzr         /* PMSDSFR_EL1 */
+86: isb
+84: mrs x4, sctlr_el2
     bic x4, x4, #1                /* M: stage-one translation off */
     bic x4, x4, #4                /* C: no data caching until the kernel says so */
     bic x4, x4, #(1 << 26)        /* EnDB */
@@ -388,17 +479,142 @@ tarwin_soft_reboot_trampoline:
      * composition state.  Tarwin's architectural mode is not neutral zero:
      * it is the fixed EL2&0 host regime, HCR_EL2.E2H/RW/TGE with every
      * optional trap, routing and guest control clear.  Once E2H is written,
-     * CPTR_EL2 has its CPACR-form host layout.  FPEN 0b11 is the baseline
-     * needed by kernel exception-frame machinery; SVE, SME and every other
-     * trap control start closed until the entered kernel republishes them
-     * from machine-wide evidence.  CPACR_EL1 receives the same baseline for
-     * lower exception levels.  Translation is already off, so rewriting the
-     * regime cannot reinterpret live host mappings. */
+     * CPTR_EL2 has its CPACR-form host layout.  Translation is already off,
+     * so rewriting the regime cannot reinterpret live host mappings.
+     *
+     * The first vector-control write is deliberately permissive on this one
+     * executing lane: an inherited ZEN or SMEN trap encoding must not make
+     * the streaming-mode and vector-length controls impossible to neutralize.
+     * No user or lower-exception execution remains, and the exact ordinary
+     * floating-point baseline is written again immediately after the residue
+     * is removed. */
     mov x4, #(1 << 27)            /* TGE */
     orr x4, x4, #(1 << 31)        /* RW */
     orr x4, x4, #(1 << 34)        /* E2H */
     msr hcr_el2, x4
     isb
+    /* Host stage-one translation composition is dormant-machine residue of
+     * the same kind as the stage-two composition below.  Translation is off
+     * and the exact EL2&0 regime has just been re-established, so these four
+     * writes are behind the architecture's break-before-make boundary and
+     * both TTBR registers exist.  Zero is not a useful translation
+     * configuration; it is the fail-closed absence of the replaced kernel's
+     * roots, ASIDs, input geometry, walk cacheability and memory-attribute
+     * meanings.  The entered kernel constructs its complete tuple from
+     * machine-wide evidence before enabling translation again.  TTBR1_EL2 is
+     * encoded numerically because the baseline assembler does not know that
+     * VHE alias in every toolchain revision. */
+    msr ttbr0_el2, xzr
+    msr s3_4_c2_c0_1, xzr         /* TTBR1_EL2 */
+    msr tcr_el2, xzr
+    msr mair_el2, xzr
+    /* Optional translation extensions are residue for the same reason.  The
+     * fields are ID_AA64MMFR3_EL1.TCR2, S1PIE and S1POE, each with encoding
+     * one for implementation.  Access only the register whose own feature is
+     * enumerated: an unconditional write to a nonexistent optional register
+     * would turn the trampoline itself into the exception it is trying to
+     * make fail closed.  Zero TCR2 closes every extension control.  Zero
+     * PIR/PIRE0 and POR policy is deliberately fail closed rather than the
+     * unrestricted index-zero value: the entered kernel publishes its own
+     * complete permission composition before enabling either mechanism.
+     * POR_EL0 is included because the thread whose user-writable overlay it
+     * carried did not survive the kernel replacement. */
+    mrs x4, id_aa64mmfr3_el1
+    and x5, x4, #0xf              /* TCR2 */
+    cmp x5, #1
+    b.ne 81f
+    msr s3_4_c2_c0_3, xzr         /* TCR2_EL2 */
+81: ubfx x5, x4, #8, #4           /* S1PIE */
+    cmp x5, #1
+    b.ne 82f
+    msr s3_4_c10_c2_3, xzr        /* PIR_EL2 */
+    msr s3_4_c10_c2_2, xzr        /* PIRE0_EL2 */
+82: ubfx x5, x4, #16, #4          /* S1POE */
+    cmp x5, #1
+    b.ne 83f
+    msr s3_4_c10_c2_4, xzr        /* POR_EL2 */
+    msr s3_3_c10_c2_4, xzr        /* POR_EL0 */
+83: isb
+    /* The exact HCR value closes stage-two translation but does not erase
+     * the dormant machine that would become live when the entered kernel
+     * first publishes a virtual machine.  Invalidate the outgoing VM
+     * context's guest translations before replacing its root/VMID, and
+     * invalidate the zero VMID now installed.  Then write VTCR_EL2's architectural RES1
+     * baseline and clear the root, system-register and auxiliary trap controls.  HSTR_EL2 and HACR_EL2
+     * are architectural in the admitted EL2/VHE profile.  Per-guest EL1
+     * register banks are not machine-wide control and ended with hypervisor
+     * quiesce, so they are outside this boundary. */
+    tlbi vmalls12e1is              /* outgoing VM context */
+    msr vttbr_el2, xzr
+    tlbi vmalls12e1is              /* the zero VMID now installed */
+    mov x4, #(1 << 31)            /* VTCR_EL2's architectural RES1 baseline */
+    msr vtcr_el2, x4
+    msr hstr_el2, xzr
+    msr hacr_el2, xzr
+    msr cntvoff_el2, xzr
+    dsb sy
+    isb
+    /* Active performance-monitor state is execution-control residue of the
+     * same kind as the countdown timers: an enabled counter whose overflow
+     * interrupt remains armed, or a sticky overflow left pending, can fire
+     * into the entered kernel before its watchdog composition exists.  Only
+     * architected PMUv3 evidence enters this contract; a machine without the
+     * PMU contributes zero padding and an implementation-defined PMU is not
+     * an admitted Tarwin machine.  The writes use the clear registers because
+     * PMCNTENSET/PMINTENSET ignore zero bits.  PMCR zero closes the master
+     * enable and baseline control policy together; counter values and event
+     * filters are inert once every enable is closed. */
+    mrs x4, id_aa64dfr0_el1
+    ubfx x4, x4, #8, #4             /* PMUVer */
+    mov x5, #0x3f2                  /* versions 1 and 4 through 9 */
+    lsr x5, x5, x4
+    tbz x5, #0, 80f
+    msr pmcr_el0, xzr
+    msr pmuserenr_el0, xzr
+    mov x5, #-1
+    msr pmcntenclr_el0, x5
+    msr pmintenclr_el1, x5
+    msr pmovsclr_el0, x5
+    isb
+80: mov x4, #(3 << 20)            /* FPEN */
+    orr x4, x4, #(3 << 16)        /* ZEN */
+    orr x4, x4, #(3 << 24)        /* SMEN */
+    msr cptr_el2, x4
+    msr cpacr_el1, x4
+    isb
+    /* Scalable-vector state is execution-control residue even though the
+     * traps are about to be closed.  Streaming mode changes the semantics of
+     * the vector lane itself, active ZA storage is the replaced kernel's
+     * matrix composition, and the length fields decide what a later first
+     * use means before the entered kernel has republished vector ownership.
+     * Where SVE exists clear ZCR_EL2.LEN to the 128-bit minimum while
+     * preserving implementation-defined upper state.  Where SME exists clear
+     * SVCR's SM/ZA mode bits and give SMCR_EL2 Tarwin's exact streaming
+     * baseline: minimum length, FA64 closed, and EZT0 present only for the
+     * SME2 profile whose ZT0 state Tarwin exposes.  ZCR_EL2 and SMCR_EL2 are
+     * encoded numerically because the baseline assembler target deliberately
+     * does not enable their optional instruction namespaces. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #32, #4          /* SVE */
+    cbz x4, 70f
+    mrs x5, s3_4_c1_c2_0          /* ZCR_EL2 */
+    bic x5, x5, #0xf              /* LEN: 128 bits */
+    msr s3_4_c1_c2_0, x5          /* ZCR_EL2 */
+70: mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #24, #4          /* SME */
+    cbz x4, 73f
+    mov x5, xzr
+    msr svcr, x5                  /* streaming mode and ZA both inactive */
+    mrs x5, s3_4_c1_c2_6          /* SMCR_EL2 */
+    bic x5, x5, #0xf              /* LEN: 128 bits */
+    bic x5, x5, #(1 << 31)        /* FA64 closed */
+    cmp x4, #2                    /* FEAT_SME2 and later */
+    b.lo 71f
+    orr x5, x5, #(1 << 30)        /* EZT0: ZT0 is part of Tarwin's SME2 state */
+    b 72f
+71: bic x5, x5, #(1 << 30)        /* no admitted ZT0 composition */
+72: msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
+73: isb
     mov x4, #(3 << 20)            /* FPEN: ordinary FP/vector only */
     msr cptr_el2, x4
     msr cpacr_el1, x4

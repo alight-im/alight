@@ -377,7 +377,7 @@ private final class BlockBackend: VirtioPCIBackend {
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
   func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
+    guard retainedCommands.isEmpty, stoppedMasterMatches(master, function: function) else { return nil }
     return encodeQueues((0..<queueCount).map { pumps[$0] }, master: master)
   }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {

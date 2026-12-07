@@ -11,7 +11,7 @@ import TarwinSecurity
 //       --output <text file> <source.swift>
 //
 //   tarwin-probe-build ... --hook-identifier <n> --train <yy.m.w>
-//       --hardening <word> --device-seed <32-byte file>
+//       --hardening <word|minimum> --device-seed <32-byte file>
 //       --signed-output <image+signature file> [--artifact-output <file>]
 //       [--public-keys-output <file>] --output <text file> <source.swift>
 //
@@ -46,7 +46,7 @@ var source: String?
 var maps: [ProbeMapShape] = []
 var hookIdentifier: UInt64?
 var trainText: String?
-var hardening: UInt64?
+var hardeningText: String?
 var deviceSeedPath: String?
 var signedOutput: String?
 var artifactOutput: String?
@@ -92,9 +92,7 @@ while let argument = arguments.next() {
     guard let parsed = integer(value()), parsed != 0 else { fail("bad hook identifier") }
     hookIdentifier = parsed
   case "--train": trainText = value()
-  case "--hardening":
-    guard let parsed = integer(value()) else { fail("bad hardening word") }
-    hardening = parsed
+  case "--hardening": hardeningText = value()
   case "--map":
     let text = value()
     let parts = text.split(separator: ":")
@@ -141,11 +139,23 @@ func reportFailure(_ failure: ProbeBuildFailure) -> Never {
 
 if signedOutput != nil || artifactOutput != nil || publicKeysOutput != nil {
   guard let signedOutput, let deviceSeedPath, let hookIdentifier, let trainText,
-    let train = train(trainText), let hardening
+    let train = train(trainText), let hardeningText
   else {
     fail(
       "signing needs --signed-output, --device-seed, --hook-identifier, --train and --hardening"
     )
+  }
+  let hardening: UInt64
+  if hardeningText == "minimum" {
+    // The compile service owns target hardening policy. `minimum` resolves
+    // the mandatory word in the package rather than letting an operator copy
+    // a number that can drift away from the compiler's enforcement surface.
+    hardening = ProbeHardeningPolicy.minimumWord(for: architecture)
+  } else {
+    guard let parsed = integer(hardeningText),
+      ProbeHardeningPolicy.validWord(parsed, architecture: architecture)
+    else { fail("bad hardening word") }
+    hardening = parsed
   }
   guard var seedData = try? Data(contentsOf: URL(fileURLWithPath: deviceSeedPath)),
     seedData.count == 32

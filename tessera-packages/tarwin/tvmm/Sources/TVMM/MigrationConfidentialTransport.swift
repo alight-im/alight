@@ -284,6 +284,35 @@ private struct MigrationConfidentialFrameParser {
     buffered.append(contentsOf: chunk)
     var frames: [MigrationRawFrame] = []
 
+    // Reject malformed fixed fields as soon as their bytes exist. Waiting
+    // for a whole header first would let hostile plaintext remain merely
+    // buffered even though its first bytes already prove it is not TVMS.
+    let available = buffered.count - start
+    if available >= 4 {
+      let at = start
+      guard buffered[at] == 0x54, buffered[at + 1] == 0x56,
+        buffered[at + 2] == 0x4d, buffered[at + 3] == 0x53
+      else { return reject(.malformed) }
+    }
+    if available >= 6 {
+      guard migrationTransportWord(buffered, start + 4, 2) == 1 else {
+        return reject(.unsupportedVersion)
+      }
+    }
+    if available >= 8 {
+      let directionWord = migrationTransportWord(buffered, start + 6, 2)
+      guard directionWord == 1 || directionWord == 2 else { return reject(.malformed) }
+    }
+    if available >= 36 {
+      let length = migrationTransportWord(buffered, start + 32, 4)
+      guard length != 0, length <= UInt64(MigrationConfidentialTransportLimit.plaintextBytes)
+      else { return reject(.malformed) }
+    }
+    if available >= 40 {
+      guard migrationTransportWord(buffered, start + 36, 4) == 0
+      else { return reject(.malformed) }
+    }
+
     while buffered.count - start >= MigrationConfidentialTransportLimit.headerBytes {
       let at = start
       guard buffered[at] == 0x54, buffered[at + 1] == 0x56,

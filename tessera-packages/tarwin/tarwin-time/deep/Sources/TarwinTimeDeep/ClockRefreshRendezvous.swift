@@ -198,6 +198,11 @@ public enum DeepClockEpochRefreshStart: Equatable, Sendable {
   /// refreshed against that clock, so the machine must not publish the
   /// transition as machine-wide evidence.
   case initiatingCPUUnproven
+  /// The initiating CPU is epoch-proven but currently withheld from refresh
+  /// participation. A withheld CPU cannot refresh its own lane, so allowing
+  /// it to publish a machine transition would manufacture completion evidence
+  /// for a lane that was not repaired.
+  case initiatingCPUUnavailable
 }
 
 /// Outcome of starting an irreversible clock refresh from exact clock-epoch
@@ -214,6 +219,10 @@ public enum DeepClockEpochIrreversibleRefreshStart: Equatable, Sendable {
   /// The initiating CPU is not admitted to the epoch it is attempting to
   /// transition.
   case initiatingCPUUnproven
+  /// The initiating CPU is admitted but currently withheld from refresh
+  /// participation and therefore cannot perform the local lane repair this
+  /// irreversible transition requires.
+  case initiatingCPUUnavailable
 }
 
 /// Outcome of explicitly abandoning a published clock-refresh generation.
@@ -382,15 +391,19 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     case captured(Int)
     case admissionMailboxMismatch
     case initiatingCPUUnproven
+    case initiatingCPUUnavailable
   }
 
-  /// Capture every CPU admitted to the machine clock epoch directly into
-  /// the rendezvous's pinned generation scratch. The admission table is the
-  /// ownership evidence; callers never supply a parallel list that could
-  /// disagree with it. Equality of the two fixed CPU-index spaces is required
-  /// rather than sampling only currently admitted indexes: otherwise a CPU
-  /// admitted later would have no mailbox and the capture contract would
-  /// depend on mutation order.
+  /// Capture every admitted CPU currently participating in machine clock
+  /// refresh directly into the rendezvous's pinned generation scratch. The
+  /// admission table is the ownership evidence; callers never supply a
+  /// parallel list that could disagree with it. Equality of the two fixed
+  /// CPU-index spaces is required rather than sampling only currently admitted
+  /// indexes: otherwise a CPU admitted later would have no mailbox and the
+  /// capture contract would depend on mutation order. Withheld CPUs retain
+  /// epoch proof but are not captured, because they cannot execute lane repair
+  /// while offline; withholding never rewrites a generation that was already
+  /// captured.
   // Invariant: as the rendezvous initializer. `admission` is externally
   // serialized with this coordinator exactly as the machine clock transition
   // lock already serializes CPU-online admission and clock publication.
@@ -401,7 +414,9 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     let cpuCount = unsafe cpus.count
     guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
     guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
-    let selection = unsafe admission.admittedCPUs(into: targetScratch)
+    guard admission.refreshParticipation(forCPU: initiatingCpu) == .participating
+    else { return .initiatingCPUUnavailable }
+    let selection = unsafe admission.refreshParticipantCPUs(into: targetScratch)
     let count = selection.written
     // Equal capacities make truncation impossible: every CPU identity in the
     // admission table is a valid index in the scratch-sized mailbox table.
@@ -410,15 +425,16 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     for position in 0..<count where unsafe targetScratch[position] == initiatingCpu {
       return .captured(count)
     }
-    return .initiatingCPUUnproven
+    return .initiatingCPUUnavailable
   }
 
-  /// Start a repairable machine clock transition against exactly the CPUs
-  /// admitted to the current counter epoch. This is the preferred clock-
-  /// refresh composition: unproven and refused CPUs can never be placed in
-  /// the target list by mistake, while every admitted CPU is captured before
-  /// publication in the ordinary rendezvous order. The publication, local
-  /// refresh and kick closures have the same contracts as
+  /// Start a repairable machine clock transition against exactly the admitted
+  /// CPUs currently participating in the current counter epoch. This is the
+  /// preferred clock-refresh composition: unproven and refused CPUs can never
+  /// be placed in the target list by mistake, withheld offline CPUs are not
+  /// asked to perform repairs they cannot execute, and every participating
+  /// CPU is captured before publication in the ordinary rendezvous order. The
+  /// publication, local refresh and kick closures have the same contracts as
   /// `beginAfterPublication`.
   ///
   /// The admission table and mailbox table must cover the same dense CPU
@@ -438,6 +454,8 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     let cpuCount = unsafe cpus.count
     guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
     guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
+    guard admission.refreshParticipation(forCPU: initiatingCpu) == .participating
+    else { return .initiatingCPUUnavailable }
     let ticket: UInt64
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
@@ -454,16 +472,20 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     case .initiatingCPUUnproven:
       abandonUnpublished(ticket)
       return .initiatingCPUUnproven
+    case .initiatingCPUUnavailable:
+      abandonUnpublished(ticket)
+      return .initiatingCPUUnavailable
     }
     return .started(unsafe continueAfterPublication(
       ticket: ticket, targetCount: count, initiatingCpu: initiatingCpu,
       publish: publish, refreshLocal: refreshLocal, kick: kick))
   }
 
-  /// Start an irreversible machine clock transition against exactly the CPUs
-  /// admitted to the current counter epoch. Target ownership and consistency
-  /// rules are those of `beginClockEpochRefreshAfterPublication`; publication
-  /// and delivery ordering are those of `beginIrreversibleAfterPublication`.
+  /// Start an irreversible machine clock transition against exactly the
+  /// admitted CPUs currently participating in the current counter epoch.
+  /// Target ownership and consistency rules are those of
+  /// `beginClockEpochRefreshAfterPublication`; publication and delivery
+  /// ordering are those of `beginIrreversibleAfterPublication`.
   @_semantics("tarwin.context.any")
   @unsafe public borrowing func beginIrreversibleClockEpochRefreshAfterPublication(
     admission: borrowing DeepMachineClockAdmission,
@@ -475,6 +497,8 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     let cpuCount = unsafe cpus.count
     guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
     guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
+    guard admission.refreshParticipation(forCPU: initiatingCpu) == .participating
+    else { return .initiatingCPUUnavailable }
     let ticket: UInt64
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
@@ -491,6 +515,9 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     case .initiatingCPUUnproven:
       abandonUnpublished(ticket)
       return .initiatingCPUUnproven
+    case .initiatingCPUUnavailable:
+      abandonUnpublished(ticket)
+      return .initiatingCPUUnavailable
     }
     return .started(unsafe continueIrreversibleAfterPublication(
       ticket: ticket, targetCount: count, initiatingCpu: initiatingCpu,

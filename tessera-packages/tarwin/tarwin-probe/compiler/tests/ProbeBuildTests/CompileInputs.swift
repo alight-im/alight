@@ -38,7 +38,7 @@ private func temporaryFolder(_ name: String) throws -> URL {
   #expect(probeCompileInputUnchanged(installed.kit))
 }
 
-@Test func compileInputSnapshotDetectsReplacementBeforeSecondCompilation() throws {
+@Test func compileInputSnapshotDetectsReplacementAfterCompilation() throws {
   let folder = try temporaryFolder("mutation")
   defer { try? FileManager.default.removeItem(at: folder) }
   let inputFolder = folder.appendingPathComponent("input")

@@ -110,6 +110,68 @@ func busyWait(nanoseconds wait: UInt64) {
         sctlrEL2: probe_evidence(1), ssbs: probe_evidence(130))
       && SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
         hcrEL2: probe_evidence(50), cptrEL2: probe_evidence(51), cpacrEL1: probe_evidence(52))
+      // The old kernel's own MAIR/TCR/TTBR0 tuple is necessarily nonzero
+      // while it runs. TTBR0, TTBR1, TCR and MAIR must nevertheless all be
+      // zero at entry: translation being off does not erase the dormant
+      // composition a later first translation enable would otherwise inherit.
+      && SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
+        ttbr0EL2: probe_evidence(146), ttbr1EL2: probe_evidence(147),
+        tcrEL2: probe_evidence(148), mairEL2: probe_evidence(149))
+      // Permission indirection and overlay tables are dormant policy even
+      // while TCR2's enable bits are closed. The probe poisons only those
+      // inert tables; a machine lacking a feature supplies zero padding
+      // because the optional register cannot architecturally exist there.
+      && SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
+        tcr2EL2: probe_evidence(150), pirEL2: probe_evidence(151),
+        pire0EL2: probe_evidence(152), porEL2: probe_evidence(153),
+        porEL0: probe_evidence(154))
+      // SPE is asynchronous memory-writing profiling machinery. The probe
+      // arms nonzero host-enable, interval/filter and buffer composition with
+      // the buffer itself disabled; absence leaves architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
+        pmscrEL2: probe_evidence(155), pmsicrEL1: probe_evidence(156),
+        pmsirrEL1: probe_evidence(157), pmsfcrEL1: probe_evidence(158),
+        pmsevfrEL1: probe_evidence(159), pmslatfrEL1: probe_evidence(160),
+        pmsnevfrEL1: probe_evidence(161), pmsdsfrEL1: probe_evidence(162),
+        pmblimitrEL1: probe_evidence(163), pmbptrEL1: probe_evidence(164),
+        pmbsrEL1: probe_evidence(165))
+      // BRBE records explicit control-flow history rather than merely
+      // perturbing prediction. The probe arms live host recording where the
+      // machine enumerates it; absence leaves control and evidence zero.
+      && SoftRebootTrampolineEntryControl.aarch64BranchRecordControlNeutral(
+        brbcrEL2: probe_evidence(166), brbcrEL12: probe_evidence(167),
+        brbfcrEL1: probe_evidence(168), brbtsEL1: probe_evidence(169),
+        brbeEvidence: probe_evidence(170))
+      // TRBE is a hardware memory-writing engine. The positive ring is kept
+      // disabled before the jump, but all ownership words are nonzero; the
+      // drain/erase ordering is therefore exercised without depending on an
+      // ETM implementation generating trace in the small probe.
+      && SoftRebootTrampolineEntryControl.aarch64TraceBufferNeutral(
+        trblimitrEL1: probe_evidence(171), trbptrEL1: probe_evidence(172),
+        trbbaserEL1: probe_evidence(173), trbsrEL1: probe_evidence(174),
+        trbmarEL1: probe_evidence(175), trbtrgEL1: probe_evidence(176),
+        trbmpamEL1: probe_evidence(177), trbeEvidence: probe_evidence(178))
+      // SVCR, ZCR_EL2 and SMCR_EL2 are scalable-vector execution-control
+      // residue. Zero padding represents mechanisms the machine does not
+      // implement; the normalized SME2 evidence decides whether EZT0 is
+      // required in the exact streaming profile rather than being absent.
+      && SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
+        svcr: probe_evidence(131), zcrEL2: probe_evidence(132), smcrEL2: probe_evidence(133),
+        sme2Evidence: probe_evidence(134))
+      // Stage-two translation control and the baseline hypervisor trap
+      // registers are dormant machine composition, not erased merely because
+      // HCR_EL2.VM is clear in the exact host baseline.
+      && SoftRebootTrampolineEntryControl.aarch64HypervisorControlNeutral(
+        vtcrEL2: probe_evidence(135), vttbrEL2: probe_evidence(136),
+        hstrEL2: probe_evidence(137), hacrEL2: probe_evidence(138),
+        cntvoffEL2: probe_evidence(145))
+      // A PMU counter or sticky overflow need not be running user code to be
+      // execution-control residue: it can interrupt the first kernel that
+      // unmasks or republishes the performance-monitor interrupt.
+      && SoftRebootTrampolineEntryControl.aarch64PerformanceMonitorNeutral(
+        pmcrEL0: probe_evidence(139), counterEnable: probe_evidence(140),
+        interruptEnable: probe_evidence(141), overflowStatus: probe_evidence(142),
+        userEnable: probe_evidence(143), pmuEvidence: probe_evidence(144))
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),
@@ -261,7 +323,8 @@ func busyWait(nanoseconds wait: UInt64) {
       // CET, FRED event delivery, pointer masking, segment-control access,
       // the protection-key, supervisor access and write-enforcement controls,
       // LA57, PCIDE and PGE are the security, mode and translation-caching
-      // state the trampoline clears; CR3 must carry only the root address.
+      // state the trampoline clears; CR0's cache-control bits are the memory
+      // controls of the same boundary and CR3 must carry only the root address.
       && SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
         efer: probe_evidence(4), rflags: probe_evidence(5))
@@ -275,6 +338,13 @@ func busyWait(nanoseconds wait: UInt64) {
       // The TSC-deadline word is the replaced kernel's countdown execution
       // control; a machine without the mode contributes zero padding.
       && SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: probe_evidence(43))
+      // TSC_ADJUST is the same logical processor's machine-visible time-base
+      // residue; a machine without the mechanism contributes zero padding.
+      && SoftRebootTrampolineEntryControl.x64TscAdjustNeutral(adjust: probe_evidence(64))
+      // TSC_AUX is the replaced kernel's RDTSCP/RDPID-visible
+      // processor-identity composition rather than reset-independent machine
+      // information.
+      && SoftRebootTrampolineEntryControl.x64TscAuxNeutral(aux: probe_evidence(65))
       // IDTR controls synchronous exceptions and NMI even while ordinary
       // interrupts are masked. Its null base and limit are fail-closed proof
       // that control cannot continue through a table of the released kernel.
@@ -289,12 +359,36 @@ func busyWait(nanoseconds wait: UInt64) {
         fsBase: probe_evidence(48), gsBase: probe_evidence(49), kernelGSBase: probe_evidence(50))
       && SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(
         star: probe_evidence(51), lstar: probe_evidence(52), sfmask: probe_evidence(54))
+      // CSTAR is AMD's compatibility-SYSCALL target and SYSENTER is Intel's
+      // independent long-mode user-entry file. SCE covers neither mechanism;
+      // words outside the executing vendor's live surface are zero padding in
+      // the same first-instruction ownership proof.
+      && SoftRebootTrampolineEntryControl.x64SystemEntryControlNeutral(
+        cstar: probe_evidence(53), sysenterCS: probe_evidence(61),
+        sysenterESP: probe_evidence(62), sysenterEIP: probe_evidence(63))
       // Branch-prediction control is fail-closed residue of the opposite
       // polarity: the stationary barriers enumerated by the machine are on,
       // with no other SPEC_CTRL policy or missing Automatic IBRS state.
       && SoftRebootTrampolineEntryControl.x64SpeculationControlNeutral(
         specCtrl: probe_evidence(55), capabilities: probe_evidence(56),
         efer: probe_evidence(4))
+      // XCR0 is exact boot state, not zero residue: only x87 is enabled at
+      // architectural reset, while SSE/AVX and every optional component are
+      // published by the entered kernel's own vector composition. IA32_XSS
+      // independently controls supervisor components and must be zero.
+      && SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: probe_evidence(57))
+      && SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(
+        xss: probe_evidence(58))
+      && SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(
+        xfd: probe_evidence(59))
+      // IA32_PKRS is dormant supervisor-page access policy: inactive while
+      // PKS is clear, but live again if the entered kernel republishes PKS.
+      && SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: probe_evidence(60))
+      // IA32_PAT is the memory-type composition behind every page-table
+      // memory-type index. CPUID evidence decides whether zero is absent-
+      // feature padding; with PAT present the sample is exactly reset state.
+      && SoftRebootTrampolineEntryControl.x64MemoryTypeControlNeutral(
+        pat: probe_evidence(67), patEvidence: probe_evidence(66))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

@@ -54,6 +54,12 @@ public struct TvmmDeviceTreeBootImage {
   /// x64 only: the machine-owned extent that receives the descriptor table
   /// and identity-map page tables of the section 6.6 entry state.
   public let entryTables: GuestAperture?
+  /// A machine-owned TCG event-log extent for firmware forms that cannot
+  /// carry the log inside their table bytes. When present the installer owns
+  /// publication of its address and byte count in the handoff; x64's ACPI
+  /// embedding instead keeps those facts in `template` as it always has.
+  public let eventLog: GuestAperture?
+  public let eventLogBytes: [UInt8]
   public let additionalReservations: [PhysicalRegion]
   public let template: BootInfo
   public let hart: UInt64
@@ -71,6 +77,8 @@ public struct TvmmDeviceTreeBootImage {
     bootSetBytes: [UInt8],
     handoff: GuestAperture,
     entryTables: GuestAperture? = nil,
+    eventLog: GuestAperture? = nil,
+    eventLogBytes: [UInt8] = [],
     additionalReservations: [PhysicalRegion] = [],
     template: BootInfo,
     hart: UInt64 = 0,
@@ -87,6 +95,8 @@ public struct TvmmDeviceTreeBootImage {
     self.bootSetBytes = bootSetBytes
     self.handoff = handoff
     self.entryTables = entryTables
+    self.eventLog = eventLog
+    self.eventLogBytes = eventLogBytes
     self.additionalReservations = additionalReservations
     self.template = template
     self.hart = hart
@@ -122,6 +132,10 @@ public enum TvmmDirectBootInstallError: Error, Equatable, Sendable {
   /// The entry-table extent cannot hold the identity map of the loaded
   /// extents, or an extent lies where four-level tables cannot map it.
   case entryTablesUnusable
+  /// The event-log extent is absent with bytes or present inconsistently:
+  /// empty, outside RAM, unable to hold its bytes, or the template already
+  /// publishes a log the installer would have to replace.
+  case invalidEventLog
   /// The boot-information/memory-map composition rejected the machine.
   case invalidBootComposition
   /// A guest-memory write did not commit. The machine did not boot.
@@ -204,10 +218,19 @@ public enum TvmmDirectBootInstaller {
 
     var extents = [image.kernel, image.deviceTree, image.bootSet, image.handoff]
     if let tables = image.entryTables { extents.append(tables) }
+    if let eventLog = image.eventLog { extents.append(eventLog) }
     for extent in extents {
       guard directBootExtentValid(extent) else { return .refused(.invalidLoadedExtent) }
       guard containsSpan(image.ram, extent.base, extent.length)
       else { return .refused(.imageOutsideRam) }
+    }
+    if let eventLog = image.eventLog {
+      guard !image.eventLogBytes.isEmpty,
+        UInt64(image.eventLogBytes.count) <= eventLog.length,
+        image.template.logAddress == 0, image.template.logSize == 0
+      else { return .refused(.invalidEventLog) }
+    } else {
+      guard image.eventLogBytes.isEmpty else { return .refused(.invalidEventLog) }
     }
     guard directBootImageFits(image.kernelBytes, in: image.kernel),
       directBootImageFits(image.deviceTreeBytes, in: image.deviceTree),
@@ -242,12 +265,18 @@ public enum TvmmDirectBootInstaller {
         base: image.deviceTree.base, length: image.deviceTree.length,
         // ACPI tables are reclaimable once the kernel has read them.
         kind: image.firmware == .acpi ? 4 : 1, attributes: 0))
+    if let eventLog = image.eventLog {
+      reservations.append(
+        PhysicalRegion(base: eventLog.base, length: eventLog.length, kind: 1, attributes: 0))
+    }
 
     var environment: TvmmX64BootEnvironment?
     if let tables = image.entryTables {
+      var identity = [image.kernel, image.deviceTree, image.bootSet, image.handoff]
+      if let eventLog = image.eventLog { identity.append(eventLog) }
       guard let composed = TvmmX64BootEnvironment.compose(
         tables: tables,
-        identity: [image.kernel, image.deviceTree, image.bootSet, image.handoff],
+        identity: identity,
         vectorState: true)
       else { return .refused(.entryTablesUnusable) }
       environment = composed
@@ -257,6 +286,10 @@ public enum TvmmDirectBootInstaller {
 
     var template = image.template
     template.kernelPhysical = image.kernel.base
+    if let eventLog = image.eventLog {
+      template.logAddress = eventLog.base
+      template.logSize = UInt64(image.eventLogBytes.count)
+    }
     switch image.firmware {
     case .deviceTree: template.deviceTree = image.deviceTree.base
     case .acpi: template.rsdp = image.deviceTree.base
@@ -286,6 +319,10 @@ public enum TvmmDirectBootInstaller {
     else { return .refused(.memoryWriteFailed) }
     if let tables = image.entryTables, let environment {
       guard writer.writeBytes(guestAddress: tables.base, bytes: environment.tableBytes)
+      else { return .refused(.memoryWriteFailed) }
+    }
+    if let eventLog = image.eventLog {
+      guard writer.writeBytes(guestAddress: eventLog.base, bytes: image.eventLogBytes)
       else { return .refused(.memoryWriteFailed) }
     }
 

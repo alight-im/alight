@@ -63,6 +63,10 @@ public enum NinePL {
   public static let qidSymlink: UInt8 = 0x02
   /// `setattr` valid bit for size.
   public static let setSize: UInt32 = 0x8
+  /// Linux open flag bits as they appear in 9P2000.L `Tlopen`/`Tlcreate`.
+  /// They are protocol constants, not values read from the hosting kernel.
+  public static let openTruncate: UInt32 = 0o1000
+  public static let openAppend: UInt32 = 0o2000
   /// Linux errno values needed to preserve truthful A.5 statuses. These are
   /// protocol constants of 9P2000.L, not host platform errno values.
   public static let eperm: UInt32 = 1

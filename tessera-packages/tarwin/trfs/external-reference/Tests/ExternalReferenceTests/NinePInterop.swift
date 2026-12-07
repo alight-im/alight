@@ -73,8 +73,9 @@ final class NinePInteropTests: XCTestCase {
     let directory = try mounted.create(parent: mounted.root, name: Array("dir".utf8), directory: true)
     let file = try mounted.create(parent: directory, name: Array("file".utf8), directory: false)
     XCTAssertEqual(try mounted.write(file, offset: 0, bytes: Array("interop".utf8)), 7)
-    XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("interop".utf8))
-    XCTAssertEqual(try mounted.attributes(file).size, 7)
+    XCTAssertEqual(try mounted.write(file, offset: .max, bytes: Array("!".utf8)), 1)
+    XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("interop!".utf8))
+    XCTAssertEqual(try mounted.attributes(file).size, 8)
 
     let target = Array("dir/file".utf8)
     let link = try mounted.symbolicLink(parent: mounted.root, name: Array("sym".utf8), target: target)
@@ -85,7 +86,7 @@ final class NinePInteropTests: XCTestCase {
     XCTAssertEqual(try mounted.lookup(parent: mounted.root, name: Array("hard".utf8)), file)
     try mounted.remove(parent: mounted.root, name: Array("hard".utf8))
     XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("hard".utf8)))
-    XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("interop".utf8))
+    XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("interop!".utf8))
     try mounted.link(file, into: mounted.root, name: Array("hard".utf8))
     try mounted.rename(
       parent: mounted.root, name: Array("hard".utf8), to: mounted.root,
@@ -127,7 +128,8 @@ final class NinePInteropTests: XCTestCase {
   /// client falls back to base 9P2000 exactly once and the volume keeps its
   /// smaller truthful surface: create, positional I/O, stat-record
   /// enumeration and same-directory wstat rename/resize are real, while
-  /// statfs, sync, links and xattrs are unsupported rather than emulated.
+  /// atomic append, statfs, sync, links and xattrs are unsupported rather
+  /// than emulated.
   func testBaseDialectAgainstIndependentServer() throws {
     let transport = try NinePProcessTransport(python: python(), script: script, arguments: ["--base-only"])
     let client = NinePClient(transport: transport)
@@ -144,6 +146,9 @@ final class NinePInteropTests: XCTestCase {
     let directory = try mounted.create(parent: mounted.root, name: Array("dir".utf8), directory: true)
     let file = try mounted.create(parent: directory, name: Array("file".utf8), directory: false)
     XCTAssertEqual(try mounted.write(file, offset: 0, bytes: Array("base".utf8)), 4)
+    XCTAssertThrowsError(try mounted.write(file, offset: .max, bytes: Array("!".utf8))) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .unsupported)
+    }
     XCTAssertEqual(try mounted.read(file, offset: 0, count: 16), Array("base".utf8))
 
     try mounted.resize(file, to: 2)

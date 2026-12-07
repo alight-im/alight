@@ -169,6 +169,15 @@ final class VirtioFSTransportTests: XCTestCase {
     let config = VirtioFSDevice.configuration(generation: { 7 }, read: { bytes[$0] })
     XCTAssertEqual(config?.tag, Array("tag".utf8))
     XCTAssertEqual(config?.requestQueues, 1)
+
+    // A tag using all 36 bytes is architecturally complete without a NUL
+    // terminator; padding exists only for shorter tags.
+    let fullTag = [UInt8](repeating: 120, count: 36)
+    bytes.replaceSubrange(0..<36, with: fullTag)
+    XCTAssertEqual(
+      VirtioFSDevice.configuration(generation: { 7 }, read: { bytes[$0] })?.tag,
+      fullTag)
+
     bytes[1] = 0
     XCTAssertNil(VirtioFSDevice.configuration(generation: { 7 }, read: { bytes[$0] }))
   }

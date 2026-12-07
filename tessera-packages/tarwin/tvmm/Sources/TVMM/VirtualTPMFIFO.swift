@@ -144,6 +144,13 @@ public struct VirtualTPMFIFO {
     outputAt = 0
   }
 
+  /// The machine reset boundary of the whole TPM function: transport state is
+  /// abandoned and the core TPM becomes uninitialized for the next Startup.
+  public mutating func machineReset() {
+    detachTransport()
+    tpm.machineReset()
+  }
+
   /// A command from the machine's monitor in the place of platform firmware
   /// (the measurements of a direct boot): run whole, outside the guest's
   /// transport, whose state it leaves alone.

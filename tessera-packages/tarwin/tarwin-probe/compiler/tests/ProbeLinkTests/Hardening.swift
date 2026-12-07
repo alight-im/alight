@@ -315,3 +315,78 @@ private let aarch64Leaf: [UInt32] = [btic, ret]
     refusal(linkProbeObject(builder.build(), architecture: .aarch64))
       == .returnSigning(section: ".text.g", offset: 8))
 }
+
+private func rv64Bytes(_ words: [UInt32]) -> [UInt8] {
+  words.flatMap { word in (0..<4).map { UInt8((word >> (UInt32($0) * 8)) & 255) } }
+}
+
+private func rv64Object(
+  _ bytes: [UInt8], configure: (inout ObjectBuilder) -> Void = { _ in }
+) -> [UInt8] {
+  var builder = ObjectBuilder()
+  builder.machine = 243
+  builder.parts.append(.init(name: ".text.entry", bytes: bytes))
+  builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  configure(&builder)
+  return builder.build()
+}
+
+/// The object compatibility note is required backward-edge evidence: x64 CET
+/// shadow-stack operation is a processor mode that ordinary `ret` bytes do
+/// not disclose, while rv64's note binds the shadow stack to the unlabeled
+/// Zicfilp scheme. A probe object missing either architecture's bit pair is
+/// refused before any of its instructions are trusted.
+@Test func theControlFlowCompatibilityNoteRequiresBothShadowStackModes() {
+  var branchOnly = ObjectBuilder()
+  branchOnly.controlFlowPropertyBits = 1
+  branchOnly.parts.append(.init(name: ".text.entry", bytes: ObjectBuilder.returning(1)))
+  branchOnly.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  #expect(
+    refusal(linkProbeObject(branchOnly.build(), architecture: .x64)) == .controlFlowProperty)
+
+  var absent = ObjectBuilder()
+  absent.emitsControlFlowProperty = false
+  absent.parts.append(.init(name: ".text.entry", bytes: ObjectBuilder.returning(1)))
+  absent.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  #expect(
+    refusal(linkProbeObject(absent.build(), architecture: .x64)) == .controlFlowProperty)
+
+  let rvLeaf = rv64Object(rv64Bytes([0x0000_0017, 0x0000_8067]))
+  #expect(linked(linkProbeObject(rvLeaf, architecture: .rv64)) != nil)
+  let rvWrong = rv64Object(rv64Bytes([0x0000_0017, 0x0000_8067])) {
+    $0.controlFlowPropertyBits = 1
+  }
+  #expect(
+    refusal(linkProbeObject(rvWrong, architecture: .rv64)) == .controlFlowProperty)
+}
+
+/// rv64 Zicfiss is machine-code evidence as well as a note: every caller's
+/// prologue pushes the link register to the shadow stack and every return is
+/// immediately preceded by the explicit pop-check. The self-call below never
+/// executes; it exists only to make the entry a caller in exactly the shape
+/// LLVM's frame lowering emits.
+@Test func anRv64CallerMustPushAndCheckItsShadowReturnAddress() {
+  let lpad: UInt32 = 0x0000_0017
+  let sspushX1: UInt32 = 0xce10_4073
+  let jalX1Zero: UInt32 = 0x0000_00ef
+  let sspopchkX1: UInt32 = 0xcdc0_c073
+  let ret: UInt32 = 0x0000_8067
+
+  let complete = rv64Object(rv64Bytes([lpad, sspushX1, jalX1Zero, sspopchkX1, ret]))
+  #expect(linked(linkProbeObject(complete, architecture: .rv64)) != nil)
+
+  let noPush = rv64Object(rv64Bytes([lpad, jalX1Zero, sspopchkX1, ret]))
+  #expect(
+    refusal(linkProbeObject(noPush, architecture: .rv64))
+      == .returnSigning(section: ".text.entry", offset: 0))
+
+  let noCheck = rv64Object(rv64Bytes([lpad, sspushX1, jalX1Zero, ret]))
+  #expect(
+    refusal(linkProbeObject(noCheck, architecture: .rv64))
+      == .returnSigning(section: ".text.entry", offset: 12))
+
+  // A leaf has no return address live across other code, so it is correctly
+  // compiled with no software-assistance operations at all.
+  let leaf = rv64Object(rv64Bytes([lpad, ret]))
+  #expect(linked(linkProbeObject(leaf, architecture: .rv64)) != nil)
+}

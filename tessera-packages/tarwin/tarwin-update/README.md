@@ -30,8 +30,8 @@ is a generic protocol.
 | `Sources/TarwinUpdate/TrainSwitch.swift` | §29: the switch to an installed train. `switchToInstalledTrain` takes what the installation reported and makes the soft reboot, the restart through firmware (after applications saved state) or, when a failed soft reboot left measurements ahead of what runs and the restart in order is refused, the machine reset (UP-050). `TrainSwitchPlatform` adds the two ways through firmware to `SoftRebootPlatform`; the hosted machine conforms in `TarwinUpdateHosted`. |
 | `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
 | `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to (one PDPT page per 512 GiB across the four-level identity half). |
-| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, pointer-masking, supervisor-access, write-enforcement, hardware-virtualization, countdown-timer, hardware-debug, CET/FRED control-file, trap-vector/interrupt-enable, x64 entry/descriptor, x64 fail-closed branch-prediction, rv64 behavioral predictor-overwrite, cross-ISA counter-access, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088, UP-089, UP-090, UP-091, UP-092, UP-093, UP-095, UP-096, UP-097, UP-098, UP-099, UP-100, UP-101, UP-102, UP-103, UP-104, UP-105, UP-106). |
-| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper and self-contained reverse-LA57 mode transition, neutralisation of inherited control-flow-integrity, protection-key, pointer-masking, supervisor-access-control, write-enforcement, hardware-debug, trap-vector/interrupt-enable, x64 entry/descriptor and fail-closed branch-prediction state, and rv64 hypervisor-control state and register hygiene, counter-access control state in the live aarch64 host register and its dormant non-host counterpart, x64 timestamp access and rv64 supervisor grants, aarch64 prediction restriction/speculative-store-bypass closure, rv64 branch-history and return-stack overwrite, and the countdown-timer control state of the kernel being replaced, and the routine that copies it to its page. |
+| `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, pointer-masking, supervisor-access, write-enforcement, hardware-virtualization, countdown-timer, time-base and processor-identity, hardware-debug, CET/FRED control-file, trap-vector/interrupt-enable, x64 entry/descriptor and vendor-exact compatibility-SYSCALL/SYSENTER control, x64 fail-closed branch-prediction, x64 exact vector/XSAVE boot control, rv64 behavioral predictor-overwrite, cross-ISA counter-access, aarch64 host mandatory/optional extended stage-one translation composition and statistical-profiling machinery, trace-buffer ownership and branch-record history, x64 performance-counter/Key Locker/user-interrupt activation, dormant supervisor protection-key policy, x64 cache and page-attribute memory-type control, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088, UP-089, UP-090, UP-091, UP-092, UP-093, UP-095, UP-096, UP-097, UP-098, UP-099, UP-100, UP-101, UP-102, UP-103, UP-104, UP-105, UP-106, UP-107, UP-108, UP-109, UP-110, UP-111, UP-112, UP-113, UP-114, UP-115, UP-116, UP-117, UP-118, UP-119, UP-120, UP-121, UP-122). |
+| `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper and self-contained reverse-LA57 mode transition, neutralisation of inherited control-flow-integrity, protection-key, pointer-masking, supervisor-access-control, write-enforcement, hardware-debug, trap-vector/interrupt-enable, x64 entry/descriptor and vendor-exact compatibility-SYSCALL/SYSENTER control, fail-closed branch-prediction and exact vector/XSAVE boot-control state, and rv64 hypervisor-control state and register hygiene, counter-access control state in the live aarch64 host register and its dormant non-host counterpart, aarch64 host mandatory and optional extended stage-one translation roots/control/attributes and permission policy plus statistical-profiling, trace-buffer and branch-record ownership, x64 timestamp and performance-counter access, Key Locker, user-interrupt and dormant protection-key control, x64 cache-control writeback/invalidation and exact PAT memory-type restoration, rv64 supervisor grants, aarch64 prediction restriction/speculative-store-bypass closure and scalable-vector mode/length control, rv64 branch-history and return-stack overwrite, the countdown-timer, timestamp-adjustment and timestamp-auxiliary control state of the kernel being replaced, exact x64 supervisor/lazy extended-state and rv64 floating-point/vector enable boot state, and the routine that copies it to its page. |
 | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
@@ -50,7 +50,7 @@ is a generic protocol.
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
 | `Sources/tarwin-probe-train` | Hosted: packs and signs the train the soft-reboot probe reboots into (UP-033). |
 | `tests/KernelImageFixture` | Hosted: a kernel image linked by `tarwin-image` and signed with a train signing identity, for the tests and the benchmark of UP-047. |
-| `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it and its kernel image with the platform authority, measures it, installs the kernel image relocated at fresh bases and enters it, and that kernel (a linked, signed, position-independent kernel image) checks how it was entered, what it was relocated for and whether control-flow, access-control, write-enforcement, pointer-masking, host/virtualization, hardware-debug, trap-vector/interrupt-enable, x64 entry/descriptor, aarch64 speculative-control and integer-register state is neutral (UP-049, UP-083, UP-088, UP-089, UP-090, UP-091, UP-092, UP-095, UP-096, UP-100, UP-101, UP-105); before that it parks the other processor and releases it again (UP-048). |
+| `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it and its kernel image with the platform authority, measures it, installs the kernel image relocated at fresh bases and enters it, and that kernel (a linked, signed, position-independent kernel image) checks how it was entered, what it was relocated for and whether control-flow, access-control, write-enforcement, pointer-masking, host/virtualization, hardware-debug, trap-vector/interrupt-enable, x64 entry/descriptor, aarch64 speculative-control and integer-register state is neutral (UP-049, UP-083, UP-088, UP-089, UP-090, UP-091, UP-092, UP-095, UP-096, UP-100, UP-101, UP-105, UP-108, UP-109, UP-113, UP-114, UP-115, UP-116); before that it parks the other processor and releases it again (UP-048). |
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
@@ -90,24 +90,29 @@ kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`
 and the QEMU system emulators on `PATH`). Its kernel image, boot set and
 manifest are signed by `tarwin-probe-train` and verified on the machine by
 `PlatformTrainAuthority` (UP-033, UP-049). It records and validates the
-control-flow and supervisor-access state the trampoline leaves (PAN and GCS
-where implemented, aarch64 BT0/EPAN/MTE controls and all ten PAC-key words,
-aarch64 MDSCR controls, MDCR_EL2, both OS debug locks and every implemented
-indexed breakpoint/watchpoint control and address word (with absent or
-unusable implementation counts failing closed), x64
-CET/FRED/LASS/LAM_SUP/PKS/PKE/SMEP/SMAP/UMIP/FSGSBASE/PCIDE/PGE/LA57,
-CR0.WP, RFLAGS.AC, a control-bit-free replacement CR3, the sixteen CET/FRED
-control, event-stack and shadow-stack words and the five hardware-debug
-addresses and writable control bits, and rv64 `senvcfg` PMM/LPE/SSE with
-`sstatus.SUM` and exact hypervisor-control baselines, plus the aarch64 physical/virtual and
-hypervisor countdown timers and the x64 TSC-deadline countdown) through the shared
-UP-083/UP-084/UP-085/UP-086/UP-087/UP-088/UP-089/UP-090/UP-091/UP-092/UP-093/
-UP-095/UP-096/UP-097/UP-098/UP-099/UP-100/UP-101/UP-102/UP-103/UP-104/UP-105
-predicates. That includes trap-vector, counter-access,
-x64 entry/descriptor and stationary branch-prediction state, aarch64
-prediction-restriction/speculative-store-bypass closure, and rv64
-retired-instruction evidence that the bounded branch-history and return-stack
-overwrite loops executed under `-icount`. Its x64 old kernel enters
+control state the trampoline leaves through the shared UP-083/UP-084/UP-085/
+UP-086/UP-087/UP-088/UP-089/UP-090/UP-091/UP-092/UP-093/UP-095/UP-096/UP-097/
+UP-098/UP-099/UP-100/UP-101/UP-102/UP-103/UP-104/UP-105/UP-109/UP-113/UP-114/
+UP-115/UP-116/UP-117/UP-118/UP-119/UP-120/UP-121/UP-122 predicates. On aarch64 that evidence covers
+PAN and GCS where implemented, BT0/EPAN/MTE controls, all ten PAC-key words,
+MDSCR controls, MDCR_EL2, both OS debug locks, every implemented indexed
+breakpoint/watchpoint control and address word (with absent or unusable
+implementation counts failing closed), exact streaming-vector control polarity,
+hypervisor translation/trap/time-offset control, mandatory and optional host
+translation composition, statistical-profiling, trace-buffer and branch-record ownership, counter access,
+prediction restrictions, speculative-store-bypass closure and active
+performance-monitor state. x64 evidence covers CET/FRED/LASS/LAM_SUP/PKS/PKE/
+SMEP/SMAP/UMIP/FSGSBASE/PCIDE/PGE/LA57, CR0.WP/CD/NW, exact IA32_PAT
+memory-type composition, RFLAGS.AC, a control-bit-free replacement CR3, the sixteen CET/FRED control, event-stack and shadow-stack
+words, hardware-debug addresses and writable control bits, entry/descriptor
+state, stationary branch prediction, vector/XSAVE composition, timestamp and
+performance-counter access, Key Locker, user interrupts and protection-key
+policy. rv64 evidence covers `senvcfg` PMM/LPE/SSE, `sstatus.SUM`, exact
+hypervisor-control baselines, counter access, trap control and
+retired-instruction proof that the bounded branch-history and return-stack
+overwrite loops executed under `-icount`. Its rv64 old kernel clears the eager
+FS/VS boot fields and its x64 old kernel arms supervisor-XSAVE and lazy-XFD
+residue where the machine has them before jumping; the x64 kernel enters
 five-level paging where the machine implements LA57, so the probe exercises
 the reverse transition of UP-094.
 Its TPM and slot variable are models in machine memory and its interval ends

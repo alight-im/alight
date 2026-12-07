@@ -474,6 +474,51 @@ private func attributeGroup(_ line: ArraySlice<UInt8>) -> (Int, IRAttributeGroup
   return (number, group)
 }
 
+
+/// Control-flow module flags referenced by the module's one
+/// `!llvm.module.flags` tuple. The IR printer emits every flag definition on
+/// one top-level numbered-metadata line; only those referenced identifiers
+/// are semantic, so a stray metadata node or a byte sequence inside a global
+/// string cannot satisfy the evidence.
+private func trimmedASCII(_ text: Substring) -> Substring {
+  var result = text
+  while let first = result.first, first == " " || first == "\t" { result = result.dropFirst() }
+  while let last = result.last, last == " " || last == "\t" { result = result.dropLast() }
+  return result
+}
+
+private func readControlFlowModuleFlags(_ lines: [ArraySlice<UInt8>], into module: inout IRModule) {
+  var referenced: Set<Substring> = []
+  for bytes in lines {
+    let whole = String(decoding: bytes, as: UTF8.self)
+    let line = trimmedASCII(whole[...])
+    guard line.hasPrefix("!llvm.module.flags"), let open = line.firstIndex(of: "{"),
+      let close = line.lastIndex(of: "}")
+    else { continue }
+    for piece in line[line.index(after: open)..<close].split(separator: ",") {
+      let reference = trimmedASCII(piece)
+      if reference.hasPrefix("!"), reference.dropFirst().allSatisfy(\.isNumber) {
+        referenced.insert(reference)
+      }
+    }
+  }
+  guard !referenced.isEmpty else { return }
+  for bytes in lines {
+    let whole = String(decoding: bytes, as: UTF8.self)
+    let line = trimmedASCII(whole[...])
+    guard line.hasPrefix("!"), let open = line.firstIndex(of: "{") else { continue }
+    let header = line[..<open]
+    guard header.hasSuffix(" = !") else { continue }
+    let name = header.dropLast(4)
+    guard referenced.contains(name) else { continue }
+    if line.contains("!\"cf-protection-branch\", i32 1") { module.controlFlowBranch = true }
+    if line.contains("!\"cf-protection-return\", i32 1") { module.controlFlowReturn = true }
+    if line.contains("!\"cf-branch-label-scheme\", !\"unlabeled\"") {
+      module.controlFlowBranchLabelScheme = "unlabeled"
+    }
+  }
+}
+
 func parseProbeModule(_ text: [UInt8]) -> Result<IRModule, ProbeModuleSyntaxError> {
   var module = IRModule()
   var lines: [ArraySlice<UInt8>] = []
@@ -487,6 +532,8 @@ func parseProbeModule(_ text: [UInt8]) -> Result<IRModule, ProbeModuleSyntaxErro
     index += 1
   }
   if start < text.count { lines.append(text[start...]) }
+
+  readControlFlowModuleFlags(lines, into: &module)
 
   // Types and globals first: a function may name a type declared after it.
   var number = 0

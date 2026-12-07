@@ -9,6 +9,9 @@ import Synchronization
 //   64    u64 producer head: records published since the ring was created
 //   128   u64 consumer tail: records the service has taken
 //   192   u64 events lost on this ring (full, or the ring was being written)
+//   256   u64 waiting: the trace service stores 1 before it sleeps; the
+//         kernel clears it when it publishes an event so the composition
+//         can wake the service
 //   4096  capacity records of `KernelTraceWireLayout.recordBytes` bytes
 //
 // Head and tail increase without wrapping and are reduced modulo the
@@ -24,6 +27,7 @@ public enum KernelTraceRingLayout {
   public static let headOffset: UInt64 = 64
   public static let tailOffset: UInt64 = 128
   public static let lostOffset: UInt64 = 192
+  public static let waitingOffset: UInt64 = 256
   public static let recordsOffset: UInt64 = 4096
 
   /// §32 ring geometry.
@@ -85,6 +89,7 @@ public struct KernelTraceRingMemory: @unchecked Sendable {
     ringWord(base, KernelTraceRingLayout.headOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(base, KernelTraceRingLayout.tailOffset).initialize(to: Atomic<UInt64>(0))
     ringWord(base, KernelTraceRingLayout.lostOffset).initialize(to: Atomic<UInt64>(0))
+    ringWord(base, KernelTraceRingLayout.waitingOffset).initialize(to: Atomic<UInt64>(0))
     self.base = base
     self.capacity = capacity
     self.cpu = cpu
@@ -109,9 +114,16 @@ public struct KernelTraceRingMemory: @unchecked Sendable {
   }
 
   /// Publish the producer head once a record's bytes are all present.
+  /// The result is true for the single publication that consumes the
+  /// service's waiting indication; the wake itself belongs to the kernel
+  /// composition, never to this shared-memory writer.
+  @discardableResult
   @inlinable
-  public func publish(_ head: UInt64) {
+  public func publish(_ head: UInt64) -> Bool {
     ringWord(base, KernelTraceRingLayout.headOffset).pointee.store(head, ordering: .releasing)
+    let word = ringWord(base, KernelTraceRingLayout.waitingOffset)
+    guard word.pointee.load(ordering: .sequentiallyConsistent) != 0 else { return false }
+    return word.pointee.exchange(0, ordering: .sequentiallyConsistent) != 0
   }
 
   /// Take every record before `consumed` on the kernel's side, for a ring
@@ -193,6 +205,21 @@ public struct KernelTraceRingView: @unchecked Sendable {
   /// Events the kernel could not record on this ring.
   public var lost: UInt64 {
     ringWord(base, KernelTraceRingLayout.lostOffset).pointee.load(ordering: .relaxed)
+  }
+
+  /// Say that the trace service is about to sleep. The service performs this
+  /// store before one final empty scan; a publication after it clears the
+  /// word and makes exactly one kernel-side wake indication.
+  public func announceWaiting() {
+    ringWord(base, KernelTraceRingLayout.waitingOffset).pointee.store(
+      1, ordering: .sequentiallyConsistent)
+  }
+
+  /// Whether the service's waiting indication remains published. This is
+  /// scheduling state only, never part of trace-record ordering.
+  public var waiting: Bool {
+    ringWord(base, KernelTraceRingLayout.waitingOffset).pointee.load(
+      ordering: .sequentiallyConsistent) != 0
   }
 }
 
@@ -290,6 +317,20 @@ struct KernelTraceCPU: ~Copyable {
   init(producer: consuming KernelTraceProducer, ring: KernelTraceRingMemory) {
     self.producer = producer
     self.ring = ring
+  }
+}
+
+/// The complete scheduling-relevant result of one kernel trace emission.
+/// `wakeReader` is true only when a stored record consumed the service's
+/// waiting indication. The kernel composition turns that bit into its one
+/// trace-reader wake; transport admission and record order are unaffected.
+public struct KernelTraceEmit: Equatable, Sendable {
+  public let result: KernelTraceEmitResult
+  public let wakeReader: Bool
+
+  public init(_ result: KernelTraceEmitResult, wakeReader: Bool = false) {
+    self.result = result
+    self.wakeReader = wakeReader
   }
 }
 
@@ -391,15 +432,32 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
   public borrowing func emit(
     _ kind: TraceKind, cpu: UInt64, at: () -> UInt64, event: () -> KernelEvent
   ) -> KernelTraceEmitResult {
-    if !gate.enabled(kind) { return .disabled }
-    return record(kind, cpu: cpu, at: at, event: event)
+    emitDetailed(kind, cpu: cpu, at: at, event: event).result
+  }
+
+  /// The emit site with the reader-wake fact a service composition needs.
+  /// A disabled or unrecorded event never consumes waiting state; a stored
+  /// event consumes it atomically, so a burst of events makes one wake.
+  @inlinable @inline(__always)
+  public borrowing func emitDetailed(
+    _ kind: TraceKind, cpu: UInt64, at: () -> UInt64, event: () -> KernelEvent
+  ) -> KernelTraceEmit {
+    if !gate.enabled(kind) { return KernelTraceEmit(.disabled) }
+    return recordDetailed(kind, cpu: cpu, at: at, event: event)
   }
 
   @usableFromInline
   borrowing func record(
     _ kind: TraceKind, cpu: UInt64, at: () -> UInt64, event: () -> KernelEvent
   ) -> KernelTraceEmitResult {
-    guard cpu < cpuCount else { return .wrongCPU }
+    recordDetailed(kind, cpu: cpu, at: at, event: event).result
+  }
+
+  @usableFromInline
+  borrowing func recordDetailed(
+    _ kind: TraceKind, cpu: UInt64, at: () -> UInt64, event: () -> KernelEvent
+  ) -> KernelTraceEmit {
+    guard cpu < cpuCount else { return KernelTraceEmit(.wrongCPU) }
     let state = cpus + Int(cpu)
     let ring = state.pointee.ring
     guard
@@ -408,7 +466,7 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
       ).exchanged
     else {
       ring.countLost()
-      return .reentered
+      return KernelTraceEmit(.reentered)
     }
     // A site's own clock reading can be slightly older than a record an
     // interrupt put on this ring after the reading was taken. The ring's
@@ -418,6 +476,7 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
     let unattended = state.pointee.unattended
     let produced = state.pointee.producer.produced
     let capacity = capacity
+    var wakeReader = false
     let result = state.pointee.producer.emit(
       kind, gate: gate, currentCpu: cpu, event: event,
       monotonic: {
@@ -437,9 +496,9 @@ public struct KernelTraceRings: ~Copyable, @unchecked Sendable {
         return oldest
       },
       writeByte: { ring.write($0, $1, $2) },
-      releaseHead: { ring.publish($0) })
+      releaseHead: { wakeReader = ring.publish($0) })
     if result == .full { ring.countLost() }
     state.pointee.busy.store(false, ordering: .releasing)
-    return result
+    return KernelTraceEmit(result, wakeReader: result == .stored && wakeReader)
   }
 }

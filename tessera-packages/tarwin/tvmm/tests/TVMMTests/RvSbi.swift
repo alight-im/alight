@@ -255,6 +255,122 @@ private func call(
   #expect(fixture.runtime.rvSbi?.terminalEvent == .shutdown)
 }
 
+/// Hot-added rv64 backing becomes visible exactly through HSM: before
+/// installation the hart is invalid firmware state; after installation it is
+/// present but stopped, and only HART_START enters its backend.
+@Test func sbiHotplugInstallPublishesOneStoppedHartWithBackendOwnership() throws {
+  let fixture = try SbiFixture(bootCount: 1, maximum: 2)
+  let boot = fixture.cpus[0]
+  let added = SbiCpu()
+  let exit = try sbiExit()
+
+  #expect(fixture.runtime.rvSbi?.hartIsPresent(1) == false)
+  call(boot, extensionID: 0x4853_4d, functionID: 2, 1)
+  #expect(fixture.runtime.service(exit: exit, cpuIndex: 0) == .resume)
+  #expect(boot.hypercallReturns.last == sbiError(3))
+
+  #expect(fixture.runtime.installCpu(index: 1, backend: added))
+  #expect(fixture.runtime.cpuIsInstalled(1))
+  #expect(fixture.runtime.rvSbi?.hartIsPresent(1) == true)
+  #expect(fixture.runtime.rvSbi?.hartIsStarted(1) == false)
+  #expect(!fixture.runtime.installCpu(index: 1, backend: SbiCpu()))
+  #expect(!fixture.runtime.installCpu(index: 1, backend: added))
+
+  let entry = fixture.ram.base + 0x3000
+  call(boot, extensionID: 0x4853_4d, functionID: 0, 1, entry, 0xbeef)
+  #expect(fixture.runtime.service(exit: exit, cpuIndex: 0) == .resume)
+  #expect(added.starts.count == 1)
+  #expect(added.starts[0].entry == entry && added.starts[0].context == 0xbeef)
+  #expect(boot.hypercallReturns.last == 0)
+  #expect(fixture.runtime.rvSbi?.hartIsStarted(1) == true)
+}
+
+@Test func sbiStoppedStateCarriesPresenceHsmAndTerminalTransitionExactly() throws {
+  let geometry = try #require(MachineCpuGeometry(sockets: 1, coresPerSocket: 4, threadsPerCore: 1))
+  let topology = try #require(
+    MachineCpuTopology(
+      architecture: .rv64, hostCount: 4, hostGeometry: geometry,
+      hostCommonFeatures: 0xff, geometry: geometry, bootCount: 1, selectedFeatures: 0xff))
+  var machine = try #require(
+    RvSbiMachine(topology: topology, executable: [GuestAperture(base: 0x8000_0000, length: 4096)]))
+  let published2 = machine.publishHart(2)
+  let published3 = machine.publishHart(3)
+  #expect(published2)
+  #expect(published3)
+  let started = machine.call(
+    extensionID: 0x4853_4d, functionID: 0, cpu: 0, argument0: 2,
+    argument1: 0x8000_0000, argument2: 0x77, argument3: 0, argument4: 0, argument5: 0,
+    startHart: { _, _, _ in true }, stopHart: { _ in true })
+  #expect(started == .return(error: 0, value: 0))
+  let terminal = machine.call(
+    extensionID: 0x5352_5354, functionID: 0, cpu: 0, argument0: 2, argument1: 1,
+    argument2: 0, argument3: 0, argument4: 0, argument5: 0,
+    startHart: { _, _, _ in true }, stopHart: { _ in true })
+  #expect(terminal == .terminal(.reset(type: 2, reason: 1)))
+
+  let state = machine.stoppedState()
+  var restored = try #require(
+    RvSbiMachine(topology: topology, executable: [GuestAperture(base: 0x8000_0000, length: 4096)]))
+  let restoredState = restored.restoreStoppedState(state)
+  #expect(restoredState)
+  #expect(restored.present == machine.present)
+  #expect(restored.started == machine.started)
+  #expect(restored.terminalEvent == .reset(type: 2, reason: 1))
+  // The bytes are canonical: the restored machine produces the same record,
+  // not merely an equivalent interpretation of it.
+  #expect(restored.stoppedState() == state)
+
+  for mutation in [
+    Array(state.dropLast()),
+    state + [0],
+    { var copy = state; copy[0] = 2; return copy }(),
+    { var copy = state; copy[5] = 9; return copy }(),
+    { var copy = state; copy[14] &= 0xfe; return copy }(),
+  ] {
+    var refused = try #require(
+      RvSbiMachine(
+        topology: topology, executable: [GuestAperture(base: 0x8000_0000, length: 4096)]))
+    let before = refused.stoppedState()
+    let refusedRestore = refused.restoreStoppedState(mutation)
+    #expect(!refusedRestore)
+    #expect(refused.stoppedState() == before)
+  }
+}
+
+@Test func sbiStoppedStateRoundTripCostDoesNotGrowWithHistory() throws {
+  let geometry = try #require(MachineCpuGeometry(sockets: 1, coresPerSocket: 512, threadsPerCore: 1))
+  let topology = try #require(
+    MachineCpuTopology(
+      architecture: .rv64, hostCount: 512, hostGeometry: geometry,
+      hostCommonFeatures: 0xff, geometry: geometry, bootCount: 1, selectedFeatures: 0xff))
+  var machine = try #require(
+    RvSbiMachine(
+      topology: topology, executable: [GuestAperture(base: 0x8000_0000, length: 4096)]))
+  let publishedLimit = machine.publishHart(511)
+  #expect(publishedLimit)
+  let state = machine.stoppedState()
+
+  var times: [UInt64] = []
+  var checksum = 0
+  let batch = 100
+  var start = sbiNanoseconds()
+  for iteration in 0..<1_000 {
+    var copy = machine
+    if copy.restoreStoppedState(state), copy.stoppedState() == state { checksum += 1 }
+    if (iteration + 1) % batch == 0 {
+      let end = sbiNanoseconds()
+      times.append(end - start)
+      start = end
+    }
+  }
+  #expect(checksum == 1_000)
+  print("sbi stopped-state round-trip batch times (ns per \(batch)): \(times)")
+  let half = times.count / 2
+  let early = times[..<half].min() ?? .max
+  let late = times[half...].min() ?? .max
+  #expect(late <= max(early * 2, 2_000_000))
+}
+
 private func sbiNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
