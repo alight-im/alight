@@ -120,6 +120,128 @@ private func measure(capacity: UInt64, granule: UInt64, largestStep: UInt64 = 1 
   #expect(measurement.emptyAfterRelease)
 }
 
+@Test func reachingTheConfiguredStepCapStillCleansUpWithoutInventingAResult() {
+  final class UnboundedMechanism {
+    private(set) var population: UInt64 = 0
+    func admit(_ amount: UInt64) -> Bool {
+      population &+= amount
+      return true
+    }
+    func release(_ amount: UInt64) -> Bool {
+      guard amount <= population else { return false }
+      population &-= amount
+      return true
+    }
+  }
+  let mechanism = UnboundedMechanism()
+  let measurement = measureSolitaryLimit(
+    LimitShape(granule: 1, largestStep: 64), unboundedSteps: 3,
+    admit: { mechanism.admit($0) }, release: { mechanism.release($0) },
+    population: { mechanism.population })
+  #expect(!measurement.bounded)
+  #expect(measurement.accepted == 7)
+  #expect(measurement.rejected == 0)
+  #expect(!measurement.refusalLeftStateUnchanged)
+  #expect(measurement.released)
+  #expect(measurement.emptyAfterRelease)
+  #expect(mechanism.population == 0)
+}
+
+@Test func aSuccessfulAdmissionThatMovesNothingCannotManufactureABoundary() {
+  final class NoOpAdmission {
+    func admit(_ amount: UInt64) -> Bool {
+      // The operation claims success but never admits the amount. The search
+      // may report the mechanism as broken; it may not count the requested
+      // units as live evidence and print a boundary they never reached.
+      amount > 0
+    }
+    func release(_ amount: UInt64) -> Bool { amount == 0 }
+    func population() -> UInt64 { 0 }
+  }
+  let mechanism = NoOpAdmission()
+  let measurement = measureSolitaryLimit(
+    LimitShape(granule: 1, largestStep: 64), unboundedSteps: 8,
+    admit: { mechanism.admit($0) }, release: { mechanism.release($0) },
+    population: { mechanism.population() })
+  #expect(!measurement.bounded)
+  #expect(measurement.accepted == 0)
+  #expect(measurement.rejected == 0)
+  #expect(!measurement.admissionOperationsExact)
+  #expect(!measurement.refusalLeftStateUnchanged)
+  #expect(measurement.released)
+  #expect(measurement.emptyAfterRelease)
+}
+
+@Test func aPartialSuccessfulAdmissionReportsOnlyObservedLiveState() {
+  final class PartialSuccess {
+    private(set) var population: UInt64 = 0
+    let capacity: UInt64 = 10
+    func admit(_ amount: UInt64) -> Bool {
+      let room = capacity &- population
+      let moved = min(amount, room, 1)
+      population &+= moved
+      // Claim the whole operation succeeded even when only one unit moved.
+      return true
+    }
+    func release(_ amount: UInt64) -> Bool {
+      guard amount <= population else { return false }
+      population &-= amount
+      return true
+    }
+  }
+  let mechanism = PartialSuccess()
+  let measurement = measureSolitaryLimit(
+    LimitShape(granule: 1, largestStep: 64), unboundedSteps: 16,
+    admit: { mechanism.admit($0) }, release: { mechanism.release($0) },
+    population: { mechanism.population })
+  #expect(measurement.accepted == 2)
+  #expect(!measurement.bounded)
+  #expect(measurement.rejected == 0)
+  #expect(!measurement.admissionOperationsExact)
+  #expect(measurement.released)
+  #expect(measurement.emptyAfterRelease)
+  #expect(mechanism.population == 0)
+}
+
+@Test func partialAdmissionDuringIntervalClosingAlsoStopsTheBoundaryProof() {
+  final class PartialDuringClosing {
+    private(set) var population: UInt64 = 0
+    let capacity: UInt64 = 10
+    func admit(_ amount: UInt64) -> Bool {
+      let room = capacity &- population
+      if amount <= room {
+        population &+= amount
+        return true
+      }
+      // Growth reaches seven and then cleanly refuses eight. The first binary
+      // probe of four has only three units of room; consume them while reporting
+      // refusal, after the interval proof has started rather than during growth.
+      if population == 7 && amount == 4 {
+        population = capacity
+      }
+      return false
+    }
+    func release(_ amount: UInt64) -> Bool {
+      guard amount <= population else { return false }
+      population &-= amount
+      return true
+    }
+  }
+  let mechanism = PartialDuringClosing()
+  let measurement = measureSolitaryLimit(
+    LimitShape(granule: 1, largestStep: 64), unboundedSteps: 1 << 20,
+    admit: { mechanism.admit($0) }, release: { mechanism.release($0) },
+    population: { mechanism.population })
+  #expect(measurement.bounded)
+  #expect(measurement.accepted == 10)
+  #expect(measurement.rejected == 0)
+  #expect(!measurement.admissionOperationsExact)
+  #expect(!measurement.refusalLeftStateUnchanged)
+  #expect(measurement.released)
+  #expect(measurement.emptyAfterRelease)
+  #expect(mechanism.population == 0)
+}
+
 @Test func partialAdmissionFailureIsEvidenceButDoesNotLeakIntoLaterCases() {
   final class PartialMechanism {
     private(set) var population: UInt64 = 0
@@ -148,6 +270,8 @@ private func measure(capacity: UInt64, granule: UInt64, largestStep: UInt64 = 1 
     admit: { mechanism.admit($0) }, release: { mechanism.release($0) },
     population: { mechanism.population })
   #expect(measurement.bounded)
+  #expect(measurement.accepted == 10)
+  #expect(measurement.rejected == 0)
   #expect(!measurement.admissionOperationsExact)
   #expect(!measurement.refusalLeftStateUnchanged)
   #expect(measurement.released)

@@ -148,6 +148,26 @@ enum ConformanceGuest {
         NUMA nodes have no case yet: no kernel package holds a mechanism that
         enforces them.
 
+        The Hypervisor mechanism frames now cover the generic lifecycle, register,
+        interrupt-routing, translation-shootdown and exit-decoding population that
+        can execute without a virtual-machine boot. Besides MMIO, hypercall,
+        system-register, wait and shutdown/reset decoding, `hv.exit.port-io` drives
+        the VMX qualification and SVM EXITINFO decoders, `hv.timer-offset` exercises
+        guest-clock scaling and level-triggered comparator retries,
+        `hv.guest.pv-clock` and `hv.guest.steal-time` exercise the guest-visible
+        clock and steal-time records, `hv.guest.detect` and `hv.guest.spin-yield`
+        exercise hypervisor detection and paravirtual contention hints, and
+        `hv.tsc-offset-scale` exercises exact fixed-point ratios, offsets and
+        deadline rounding, while
+        `hv.exit.exception` and `hv.exit.debug` drive the production SVM exception
+        classifier and fixed exit wire: #DE and #PF carry their architectural exception data, #DB/#BP alone
+        become debug exits, machine check remains a host event, unclassifiable
+        aarch64/rv64 synchronous traps stay in the architecture exception path, and
+        neither exception nor debug evidence may mint target-register, port or
+        hypercall metadata. These frames prove the production state machines in the
+        freestanding image; they are not guest OS execution or physical-reference
+        acceptance.
+
         `boot.ab-fallback` runs the §6.5 slot rules of `TarwinBoot` on the machine:
         the selection tarboot makes before every boot, the confirmation init gives
         once the services are up, the update service's arming of the inactive slot

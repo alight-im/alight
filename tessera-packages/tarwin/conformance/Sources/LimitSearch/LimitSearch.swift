@@ -53,24 +53,30 @@ public func limitReleaseAmount(left: UInt64, granule: UInt64, largestStep: UInt6
 /// Whether one admission operation had exactly its reported effect. A true
 /// result must move the population by the whole amount and a refusal must not
 /// move it at all. The solitary actor owns the mechanism, so any other delta
-/// is observable partial success rather than interpretation guesswork.
+/// is observable partial success rather than interpretation guesswork. The
+/// observed population travels with the result: once an operation is inexact
+/// the search must not keep treating the amount it merely requested as live
+/// state and manufacture a boundary the mechanism never reached.
 private func limitAdmissionExact(
   _ amount: UInt64, admit: (UInt64) -> Bool, population: () -> UInt64
-) -> (admitted: Bool, exact: Bool) {
+) -> (admitted: Bool, exact: Bool, after: UInt64) {
   let before = population()
   let admitted = admit(amount)
   let after = population()
-  guard after >= before else { return (admitted, false) }
+  guard after >= before else { return (admitted, false, after) }
   let delta = after &- before
-  if admitted { return (true, delta == amount) }
-  return (false, delta == 0)
+  if admitted { return (true, delta == amount, after) }
+  return (false, delta == 0, after)
 }
 
 /// The single-actor half of a limit measurement. This type carries only
 /// observable facts; it does not know the normative boundary, which remains
 /// sealed in the controller's definitions rather than embedded in the guest.
 public struct SolitaryLimitMeasurement: Equatable, Sendable {
-  /// Largest total population the mechanism admitted.
+  /// Largest population observed in the measurement. For an exact admission
+  /// sequence this is the largest total population the mechanism admitted; if
+  /// an operation violates exactness, it remains the mechanism's observed live
+  /// population and is not upgraded into a proven exact boundary.
   public var accepted: UInt64 = 0
   /// First total population the mechanism rejected, normally `accepted + 1`.
   public var rejected: UInt64 = 0
@@ -106,6 +112,16 @@ public struct SolitaryLimitMeasurement: Equatable, Sendable {
 /// reported as eight merely because growth committed 1+2+4 before eight was
 /// first refused.
 ///
+/// Exactness is part of the boundary proof rather than an annotation attached
+/// after it. If an admission reports success but does not move the population
+/// by its whole amount, or reports refusal while moving it, the search stops
+/// constructing the exact interval at the population the mechanism actually
+/// reports. It still records boundedness when a refusal occurred and always
+/// cleans up from the mechanism's own population, including when the growth
+/// phase reaches its configured step cap without a refusal. An inconclusive
+/// growth phase therefore cannot leak live population into the next case, but
+/// it also cannot manufacture a one-beyond rejection that was never observed.
+///
 /// The function never carries the expected answer. It returns what the
 /// mechanism did; conformance scoring compares the measured boundary with
 /// the sealed requirement.
@@ -125,16 +141,28 @@ public func measureSolitaryLimit(
   var step = mechanism.granule
   var steps: UInt64 = 0
   var refusedStep: UInt64? = nil
+  var boundaryProofIncomplete = false
   while steps < unboundedSteps {
     steps &+= 1
     let observed = limitAdmissionExact(step, admit: admit, population: population)
-    if !observed.exact { result.admissionOperationsExact = false }
+    if !observed.exact {
+      result.admissionOperationsExact = false
+      // An inexact operation has already broken the admission contract. Keep
+      // only the population the mechanism actually reports and stop the
+      // boundary proof here rather than treating the requested amount as
+      // committed state. Even a dirty refusal remains evidence that the
+      // mechanism is bounded, but it cannot identify an exact boundary.
+      total = observed.after
+      if !observed.admitted { result.bounded = true }
+      boundaryProofIncomplete = true
+      break
+    }
     if observed.admitted {
       let (next, overflow) = total.addingReportingOverflow(step)
       // A mechanism cannot be judged against a population the host integer
       // representation cannot even name. Treat representation overflow as an
       // inconclusive run rather than wrapping into a false small boundary.
-      guard !overflow else { return result }
+      guard !overflow else { boundaryProofIncomplete = true; break }
       total = next
       if step < largestStep {
         let doubled = step.multipliedReportingOverflow(by: 2)
@@ -147,55 +175,64 @@ public func measureSolitaryLimit(
       break
     }
   }
-  guard let firstRefused = refusedStep else { return result }
 
-  // Close the interval exactly. `high` is always an increment whose addition
-  // to the committed population is beyond the mechanism's capacity. Successful
-  // probes are committed and subtracted from that increment; failed probes
-  // narrow it directly. Every iteration reduces `high`, so the loop terminates
-  // even for adversarial mechanism implementations.
-  var high = firstRefused
-  while high > mechanism.granule {
-    let probe = max(
-      mechanism.granule, (high / 2) / mechanism.granule * mechanism.granule)
-    let observed = limitAdmissionExact(probe, admit: admit, population: population)
-    if !observed.exact { result.admissionOperationsExact = false }
-    if observed.admitted {
-      let (next, overflow) = total.addingReportingOverflow(probe)
-      guard !overflow else { return result }
-      total = next
-      high &-= probe
-    } else {
-      high = probe
+  var boundaryFound = false
+  if !boundaryProofIncomplete, let firstRefused = refusedStep {
+    result.bounded = true
+    // Close the interval exactly. `high` is always an increment whose addition
+    // to the committed population is beyond the mechanism's capacity. Successful
+    // probes are committed and subtracted from that increment; failed probes
+    // narrow it directly. Every iteration reduces `high`, so the loop terminates
+    // even for adversarial mechanism implementations.
+    var high = firstRefused
+    while high > mechanism.granule {
+      let probe = max(
+        mechanism.granule, (high / 2) / mechanism.granule * mechanism.granule)
+      let observed = limitAdmissionExact(probe, admit: admit, population: population)
+      if !observed.exact {
+        result.admissionOperationsExact = false
+        total = observed.after
+        boundaryProofIncomplete = true
+        break
+      }
+      if observed.admitted {
+        let (next, overflow) = total.addingReportingOverflow(probe)
+        guard !overflow else { boundaryProofIncomplete = true; break }
+        total = next
+        high &-= probe
+      } else {
+        high = probe
+      }
     }
+    boundaryFound = !boundaryProofIncomplete
   }
-
-  result.bounded = true
   result.accepted = total
-  // One unit beyond, and one granule beyond, are both refused and neither
-  // changes what is admitted. The one-unit probe is deliberately not aligned:
-  // the evidence row names the first integer population beyond the boundary,
-  // while the aligned probe shows that the mechanism did not merely enforce a
-  // coarse bucket.
-  let observedUnit = limitAdmissionExact(1, admit: admit, population: population)
-  let observedGranule = limitAdmissionExact(
-    mechanism.granule, admit: admit, population: population)
-  if !observedUnit.exact || !observedGranule.exact {
-    result.admissionOperationsExact = false
+
+  if boundaryFound {
+    // One unit beyond, and one granule beyond, are both refused and neither
+    // changes what is admitted. The one-unit probe is deliberately not aligned:
+    // the evidence row names the first integer population beyond the boundary,
+    // while the aligned probe shows that the mechanism did not merely enforce a
+    // coarse bucket.
+    let observedUnit = limitAdmissionExact(1, admit: admit, population: population)
+    let observedGranule = limitAdmissionExact(
+      mechanism.granule, admit: admit, population: population)
+    if !observedUnit.exact || !observedGranule.exact {
+      result.admissionOperationsExact = false
+    }
+    let beyondUnit = observedUnit.admitted
+    let beyondGranule = observedGranule.admitted
+    if !beyondUnit { result.rejected = total &+ 1 }
+    result.refusalLeftStateUnchanged =
+      !beyondUnit && !beyondGranule && population() == total
   }
-  let beyondUnit = observedUnit.admitted
-  let beyondGranule = observedGranule.admitted
-  if !beyondUnit { result.rejected = total &+ 1 }
-  result.refusalLeftStateUnchanged =
-    !beyondUnit && !beyondGranule && population() == total
 
   // Even a failing mechanism must be cleaned up honestly. Partial success in
-  // an admission is itself nonconforming, but it can make the tracked total
-  // smaller than the real population; using that total here would leak the
-  // difference into later cases. The solitary actor owns the mechanism, so
-  // release what the mechanism actually reports, observe each release's real
-  // progress and continue after partial progress even though the measurement
-  // is already a failure.
+  // an admission is itself nonconforming, and boundary arithmetic is never a
+  // substitute for the live population during teardown. The solitary actor
+  // owns the mechanism, so release what the mechanism actually reports,
+  // observe each release's real progress and continue after partial progress
+  // even though the measurement is already a failure.
   var releasedAll = true
   while true {
     let left = population()

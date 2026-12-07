@@ -211,6 +211,20 @@ struct DaemonVerdictTests {
         machineHome: false) == .keep)
   }
 
+  @Test func aDevelopmentCairnCannotRestartTheInstalledDaemon() {
+    let installed = ping(["binary": .string("/apps/Cairn.app/Contents/MacOS/cairnd")])
+    #expect(
+      Control.restartRefusal(
+        ping: installed, sibling: ("/scratch/build/cairnd", 1_000), machineHome: true) != nil)
+    #expect(
+      Control.restartRefusal(
+        ping: installed, sibling: ("/apps/Cairn.app/Contents/MacOS/cairnd", 1_000),
+        machineHome: true) == nil)
+    #expect(
+      Control.restartRefusal(
+        ping: installed, sibling: ("/scratch/build/cairnd", 1_000), machineHome: false) == nil)
+  }
+
   @Test func aDaemonSignedInWithAnotherTokenIsReplaced() {
     guard case .replace = Control.verdict(
       ping: ping(["token": .string(Control.fingerprint("other"))]), config: config, sibling: nil)

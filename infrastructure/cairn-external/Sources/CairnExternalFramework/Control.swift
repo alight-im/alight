@@ -251,6 +251,21 @@ public enum Control {
       URL(fileURLWithPath: user).appendingPathComponent(".cairn", isDirectory: true).path)
   }
 
+  /// Why `cairn daemon restart` must not replace the daemon that answered
+  /// `ping`, or nil when it may: on the machine's home, an installed app's
+  /// daemon is restarted only by that app's own `cairn`, never by a
+  /// development build's.
+  static func restartRefusal(
+    ping: JSONValue, sibling: (path: String, modified: Double)?, machineHome: Bool
+  ) -> String? {
+    guard machineHome, let running = ping["binary"]?.string,
+      running.contains(".app/Contents/"), running != sibling?.path
+    else { return nil }
+    return "the machine's workspace daemon runs \(running); this cairn is from another install "
+      + "(\(sibling?.path ?? "unknown")) and will not replace it. Restart it with the installed "
+      + "cairn, or set CAIRN_HOME to a separate home for this build"
+  }
+
   /// The `cairnd` beside this executable and when it was last modified.
   static func siblingDaemon() -> (path: String, modified: Double)? {
     do {
@@ -328,6 +343,12 @@ public enum Control {
         ping = nil
       }
       if let ping {
+        if let refusal = restartRefusal(
+          ping: ping, sibling: siblingDaemon(),
+          machineHome: isMachineHome(ProcessInfo.processInfo.environment))
+        {
+          throw ClientError(refusal)
+        }
         try await stop(info, ping: ping)
       }
     }
