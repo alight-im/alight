@@ -1,10 +1,51 @@
+/// The memory-health decision for one physical page.
+///
 /// Dispositions are consumed under the allocator/reverse-map lock.
 /// Retirement prevents reuse, not access through an existing mapping.
 public enum PageErrorAction: Equatable {
-  case notManaged, counted, retiredFree, evacuate, alreadyPoisoned, terminateUserMappings, kernelPanic
+  /// The reporting inventory does not manage this physical page.
+  case notManaged
+  /// A corrected report was counted below the retirement threshold.
+  case counted
+  /// The page crossed retirement policy while free, so no backing had to move.
+  case retiredFree
+  /// The occupied page must be evacuated before physical retirement.
+  case evacuate
+  /// A corrected report arrived after uncorrectable poisoning; copying is forbidden.
+  case alreadyPoisoned
+  /// An uncorrectable error affects memory owned only by user mappings.
+  case terminateUserMappings
+  /// An uncorrectable error affects kernel, mixed or unknown memory.
+  case kernelPanic
 }
 
-public enum FrameUse { case userMappingsOnly, kernelOrUnknown }
+/// Ownership classification of one physical page for fatal memory-error policy.
+public enum FrameUse {
+  /// Every authoritative owner is user-visible object backing.
+  case userMappingsOnly
+  /// Kernel memory, device memory, unknown memory or inconsistent ownership.
+  case kernelOrUnknown
+}
+
+/// Correctable-error accounting for one 64-page buddy leaf.
+///
+/// The state is deliberately separate from `PageArena`: allocation hot paths
+/// copy and inspect the small arena record, while memory-error accounting is
+/// cold and must scale to every leaf without making those copies large. The
+/// buddy set indexes one state by the same exact physical-address lookup it
+/// uses for free, so a report costs the hash-chain probes of its leaf and
+/// never a scan of machine memory. Both fields are initialized to zero by
+/// `installMemoryErrorStates`; the storage itself is caller-pinned for the
+/// life of the kernel, as every other fixed memory-management table is.
+public struct MemoryErrorLeafState {
+  /// Saturating corrected-report count of each page in the leaf.
+  var corrected = InlineArray<64, UInt32>(repeating: 0)
+  /// Pages an uncorrectable report has poisoned. A correctable report after
+  /// this bit is never allowed to become a data-copying evacuation.
+  var poisoned: UInt64 = 0
+
+  public init() {}
+}
 
 /// Own one physical leaf and its 64 private, initialized counter slots for
 /// the lifetime of that RAM. The caller serializes reports, mapping changes

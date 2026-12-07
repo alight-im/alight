@@ -50,10 +50,14 @@ if [ "$status" -ne 0 ]; then
   echo "qemu guest-entry probe exited with status $status" >&2
   exit 1
 fi
+if grep -Fq 'RV64-HYPERVISOR-CONTROL-NOT-RUN' "$out/qemu.log"; then
+  echo "rv64 hypervisor-control execution NOT RUN: required control or state-enable CSR unavailable"
+  exit 0
+fi
 if grep -Fq 'RV64-GUEST-ENTRY-FAILED' "$out/qemu.log"; then
   echo "rv64 guest-entry probe reported failure" >&2
   exit 1
 fi
 grep -Fx 'RV64-GUEST-ENTRY-EXACT' "$out/qemu.log" >/dev/null
 
-echo "rv64 guest entry: synchronous and asynchronous exits, register exchange and host state passed"
+echo "rv64 guest entry: control publication, synchronous and asynchronous exits, register exchange and host state passed"

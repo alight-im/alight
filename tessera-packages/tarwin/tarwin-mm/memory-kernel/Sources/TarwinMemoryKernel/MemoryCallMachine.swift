@@ -29,6 +29,18 @@ public protocol MemoryCallMachine: CallMachine {
   @_semantics("tarwin.context.sleepable")
   func releaseFileBacking(_ backing: MemoryFileBacking)
 
+  /// Whether user memory of `process` carries architecturally meaningful
+  /// allocation tags whose logical state the memory owner must validate
+  /// before a kernel copy (Tarwin section 13.11). The machine answers true
+  /// only when the process's tag-check mode is active on memory-tagging
+  /// hardware; x64, rv64 and aarch64 without MTE answer false. The memory
+  /// composition then checks every touched granule against the backing
+  /// object's preserved tag state before any byte of that copy is moved.
+  /// This logical prevalidation is in addition to, never a substitute for,
+  /// the architecture's own tag-checking controls.
+  @_semantics("tarwin.context.any")
+  func userMemoryTaggingActive(for process: UnsafeMutablePointer<ProcessCallState>) -> Bool
+
   /// The published translations of this kernel's address spaces
   /// (`KernelTranslationSpace` over the ISA's table format, or
   /// `NoAddressTranslations` where no processor walks a table).
@@ -73,6 +85,15 @@ public protocol MemoryCallMachine: CallMachine {
 }
 
 extension MemoryCallMachine {
+  /// Machines without active memory tagging keep the historical untagged
+  /// copy behavior. Compositions with MTE override this hook; no tag state is
+  /// guessed from the architecture enumeration alone because MTE is optional
+  /// hardware and process-class policy.
+  @_semantics("tarwin.context.any")
+  public func userMemoryTaggingActive(for process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    false
+  }
+
   /// A machine with no footprint ledger keeps none; the memory space still
   /// answers `footprintBytes(ofAddressSpace:)`.
   @_semantics("tarwin.context.any")

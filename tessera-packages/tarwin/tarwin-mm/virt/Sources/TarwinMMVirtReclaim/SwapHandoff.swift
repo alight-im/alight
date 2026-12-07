@@ -292,6 +292,87 @@ public func executeVirtSwapBatch(
   return report
 }
 
+/// Execute one victim-ordered swap rung through both swap-file growth policy
+/// and the virtual-memory backing-transfer composition. This is the complete
+/// write-out edge: file capacity is measured and extended before the ladder's
+/// assignment is committed, while every conversion inside the resulting batch
+/// still proves compressed consumers revoked and closes exactly its ownership
+/// transfer. The two policies must meet here rather than in separate callers:
+/// growth before revocation would be harmless but wasted, while growth after
+/// victim selection would let a batch commit to slots the file does not yet
+/// publish. Growth refusal caps only unwritten future capacity; already
+/// published free slots remain usable exactly as the governed unjoined rung
+/// requires.
+public func executeGovernedVirtSwapVictimRung(
+  governor: inout SwapFileGovernor,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  swapOutput: SwapFrameSink,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool,
+  extendFile: (UInt64, UInt64) -> Bool
+) -> GovernedSwapVictimRungReport {
+  // Prepare first and close the ledger access before victim execution. The
+  // batch step below needs the same ledger for conversion, so routing through
+  // a runner that itself holds `ledger` inout for its whole call would be
+  // overlapping access rather than merely awkward layering.
+  let plan = planGovernedSwapVictimWrite(
+    governor: &governor, ledger: &ledger, pages: pages, extendFile: extendFile)
+  var empty = SwapVictimRungReport()
+  empty.assigned = pages
+  guard !plan.geometryBlocked, plan.fileLimitedPages != 0 else {
+    return GovernedSwapVictimRungReport(
+      preparation: plan.preparation, freeSlots: plan.freeSlots,
+      geometryBlocked: plan.geometryBlocked, rung: empty)
+  }
+
+  // As in `executeVirtSwapVictimRung`, these ports are non-escaping in fact:
+  // they are handed through the victim-step composition only for the duration
+  // of this serialized call and are never stored.
+  return withoutActuallyEscaping(invalidate) { invalidate in
+    unsafe withoutActuallyEscaping(swapOutput) { swapOutput in
+      var rung = executeSwapVictimRung(
+        directory: &directory, thresholds: thresholds, pages: plan.fileLimitedPages
+      ) { victim, coldThreshold, budget in
+        var evidence: SwapVictimBatchEvidence? = nil
+        let accessed = withPoolSegment(victim) { segment in
+          let batch = unsafe executeVirtSwapBatch(
+            space: space, pool: &segment, coldThreshold: coldThreshold, blocks: budget,
+            ledger: &ledger, key: key, compressedScratch: compressedScratch,
+            swapOutput: swapOutput, nonceScratch: nonceScratch,
+            director: director, revocationCursor: &revocationCursor,
+            invalidate: invalidate)
+          let used = segment.usedBytes
+          let coldest = compressedSegmentColdestAge(segment)
+          evidence = SwapVictimBatchEvidence(
+            report: batch.base,
+            liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
+            pageCount: compressedSegmentPageCount(segment),
+            coldestAge: coldest,
+            blocked: batch.blocked,
+            transferFinishRefusals: batch.transferFinishRefusals,
+            incompleteTransferCancellations: batch.incompleteTransferCancellations,
+            cancellationRefusals: batch.cancellationRefusals)
+        }
+        guard accessed else { return nil }
+        return evidence
+      }
+      rung.assigned = pages
+      return GovernedSwapVictimRungReport(
+        preparation: plan.preparation, freeSlots: plan.freeSlots,
+        geometryBlocked: false, rung: rung)
+    }
+  }
+}
+
 /// Execute the victim-ordered swap rung with translation revocation and
 /// backing ownership joined through the virtual-memory director. This is the
 /// production-shaped composition of the two owned mechanisms for section

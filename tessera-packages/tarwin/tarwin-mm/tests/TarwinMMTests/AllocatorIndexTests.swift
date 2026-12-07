@@ -1025,6 +1025,27 @@ func buddyAvailability(_ cpuCount: Int) -> UnsafeMutableBufferPointer<UInt64> {
             #expect(memoryIndex.lastVolatileObjectVisits == 1)
             #expect(memoryIndex.volatileObjectCount == 6)
 
+            // A pinned head is blocked means, not a license to scan the whole
+            // volatile class. One legacy step rotates it in constant time and
+            // reaches the next victim inside the fixed object quantum.
+            guard let pinnedHead = space.volatileReclaimCandidate() else {
+              Issue.record("volatile head missing")
+              return
+            }
+            let pinned = space.pin(pinnedHead, pageRange: 0..<1)
+            #expect(pinned)
+            let third = space.reclaimStep(
+              compressedPool: &pool, ledger: &ledger, key: key,
+              device: .laptop, coldThreshold: 0,
+              frameScratch: frameScratch, compressedScratch: compressedScratch,
+              swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+            #expect(third == .purgeVolatile)
+            #expect(memoryIndex.lastVolatileObjectVisits == 2)
+            #expect(memoryIndex.volatileObjectCount == 5)
+            #expect(space.residentReference(pinnedHead, page: 0) != nil)
+            let unpinned = space.unpin(pinnedHead, pageRange: 0..<1)
+            #expect(unpinned)
+
             for object in ordinary + emptyVolatile + volatileBacked {
               _ = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
             }

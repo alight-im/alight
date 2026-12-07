@@ -5,12 +5,18 @@
 
 /// Validation shared by the syscall composition and the rv64 user-copy
 /// assembly. A zero-length byte copy performs no access and therefore cannot
-/// fault, even when its address operand is zero.
+/// fault, even when its address operand is zero. When the calling thread has
+/// user pointer masking, `pointerMask` is that thread's exact mode: hardware
+/// does not apply the user mode's mask to a supervisor SUM copy, so the
+/// architectural ignore transformation is applied here before the low-half
+/// canonical-span proof.
 @_semantics("tarwin.context.any")
-public func rvUserByteSpanValid(address: UInt64, count: UInt64, in range: Range<UInt64>) -> Bool {
-  guard count != 0 else { return true }
-  guard address >= range.lowerBound, address < range.upperBound else { return false }
-  return count <= range.upperBound - address
+public func rvUserByteSpanValid(
+  address: UInt64, count: UInt64, in range: Range<UInt64>,
+  pointerMask: Rv64PointerMaskLength = .disabled
+) -> Bool {
+  rv64PointerMaskedUserByteSpanValid(
+    address: address, count: count, in: range, mask: pointerMask)
 }
 
 /// The assembly can use doubleword user accesses only when both sides can be
@@ -143,12 +149,14 @@ public struct RvExpectedUserCopyFaults: Equatable, Sendable {
 
 @_semantics("tarwin.context.any")
 private func rvUserWordSpan(
-  _ address: UInt64, _ range: Range<UInt64>, _ count: Int, sv57: Bool
+  _ address: UInt64, _ range: Range<UInt64>, _ count: Int, sv57: Bool,
+  pointerMask: Rv64PointerMaskLength
 ) -> Bool {
   let limit = UInt64(1) << (sv57 ? 56 : 47)
-  return count > 0 && address & 7 == 0 && range.lowerBound >= UInt64(1) << 32
-    && range.upperBound <= limit && range.contains(address)
-    && UInt64(count) <= (range.upperBound - address) / 8
+  let transformed = rv64UserPointerForKernelAccess(address, mask: pointerMask)
+  return count > 0 && transformed & 7 == 0 && range.lowerBound >= UInt64(1) << 32
+    && range.upperBound <= limit && range.contains(transformed)
+    && UInt64(count) <= (range.upperBound - transformed) / 8
 }
 
 /// Read `words.count` aligned user words inside `range`.  A fault anywhere
@@ -160,6 +168,7 @@ private func rvUserWordSpan(
 @_semantics("tarwin.context.any")
 @unsafe public func copyRvUserWords(
   from address: UInt64, range: Range<UInt64>, sv57: Bool = false,
+  pointerMask: Rv64PointerMaskLength = .disabled,
   into words: UnsafeMutableBufferPointer<UInt64>,
   load: (UInt64, UnsafeMutablePointer<UInt64>) -> Bool
 ) -> Bool {
@@ -167,10 +176,12 @@ private func rvUserWordSpan(
   // exactly like the byte-copy contract, even when its address operand is
   // invalid or outside the user range.
   if words.isEmpty { return true }
-  guard let out = words.baseAddress, rvUserWordSpan(address, range, words.count, sv57: sv57)
+  guard let out = words.baseAddress,
+    rvUserWordSpan(address, range, words.count, sv57: sv57, pointerMask: pointerMask)
   else { return false }
+  let transformed = rv64UserPointerForKernelAccess(address, mask: pointerMask)
   for index in words.indices {
-    if unsafe !load(address + UInt64(index) * 8, out + index) {
+    if unsafe !load(transformed + UInt64(index) * 8, out + index) {
       for zero in words.indices { unsafe out[zero] = 0 }
       return false
     }
@@ -186,16 +197,19 @@ private func rvUserWordSpan(
 @_semantics("tarwin.context.any")
 @unsafe public func writeRvUserWords(
   to address: UInt64, range: Range<UInt64>, sv57: Bool = false,
+  pointerMask: Rv64PointerMaskLength = .disabled,
   from words: UnsafeBufferPointer<UInt64>,
   store: (UInt64, UInt64) -> Bool
 ) -> Bool {
   // No word is written for an empty input, so the user address is never
   // evaluated. This is the same architectural no-access case as copyin.
   if words.isEmpty { return true }
-  guard unsafe words.baseAddress != nil, rvUserWordSpan(address, range, words.count, sv57: sv57)
+  guard unsafe words.baseAddress != nil,
+    rvUserWordSpan(address, range, words.count, sv57: sv57, pointerMask: pointerMask)
   else { return false }
+  let transformed = rv64UserPointerForKernelAccess(address, mask: pointerMask)
   for index in words.indices {
-    guard unsafe store(address + UInt64(index) * 8, words[index]) else { return false }
+    guard unsafe store(transformed + UInt64(index) * 8, words[index]) else { return false }
   }
   return true
 }
@@ -259,12 +273,17 @@ private func rvUserWordSpan(
   /// false result means the whole destination is unspecified to the caller.
   @_semantics("tarwin.context.any")
   @unsafe public func rvCopyFromUser(
-    userSource: UInt64, range: Range<UInt64>, into destination: UnsafeMutableRawBufferPointer
+    userSource: UInt64, range: Range<UInt64>,
+    pointerMask: Rv64PointerMaskLength = .disabled,
+    into destination: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard let base = destination.baseAddress else { return destination.count == 0 }
     let count = UInt64(destination.count)
-    guard rvUserByteSpanValid(address: userSource, count: count, in: range) else { return false }
-    return rvCopyinAssembly(UInt64(UInt(bitPattern: base)), userSource, count) == 1
+    guard rvUserByteSpanValid(
+      address: userSource, count: count, in: range, pointerMask: pointerMask)
+    else { return false }
+    let transformed = rv64UserPointerForKernelAccess(userSource, mask: pointerMask)
+    return rvCopyinAssembly(UInt64(UInt(bitPattern: base)), transformed, count) == 1
   }
 
   /// Copy bytes from pinned kernel memory to the current process through user
@@ -272,11 +291,16 @@ private func rvUserWordSpan(
   /// reports InvalidArgument and must not treat the user buffer as complete.
   @_semantics("tarwin.context.any")
   @unsafe public func rvCopyToUser(
-    userDestination: UInt64, range: Range<UInt64>, from source: UnsafeRawBufferPointer
+    userDestination: UInt64, range: Range<UInt64>,
+    pointerMask: Rv64PointerMaskLength = .disabled,
+    from source: UnsafeRawBufferPointer
   ) -> Bool {
     guard let base = source.baseAddress else { return source.count == 0 }
     let count = UInt64(source.count)
-    guard rvUserByteSpanValid(address: userDestination, count: count, in: range) else { return false }
-    return rvCopyoutAssembly(userDestination, UInt64(UInt(bitPattern: base)), count) == 1
+    guard rvUserByteSpanValid(
+      address: userDestination, count: count, in: range, pointerMask: pointerMask)
+    else { return false }
+    let transformed = rv64UserPointerForKernelAccess(userDestination, mask: pointerMask)
+    return rvCopyoutAssembly(transformed, UInt64(UInt(bitPattern: base)), count) == 1
   }
 #endif

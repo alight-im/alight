@@ -6,7 +6,7 @@ public func rvGuestVMIDValid(_ vmid: UInt16) -> Bool {
   vmid < 16_384
 }
 
-/// HFENCE.GVMA operands for Tarwin's Sv48x4 guest-physical stage. A nonzero
+/// HFENCE.GVMA operands for one translated x4 guest-physical stage. A nonzero
 /// architectural rs1 value is the guest-physical address shifted right by
 /// two bits, the encoding that carries the x4 modes' wider addresses in one
 /// register. `gpa` zero is the all-guest-address form rather than page zero:
@@ -14,13 +14,23 @@ public func rvGuestVMIDValid(_ vmid: UInt16) -> Bool {
 /// has no single-page HFENCE.GVMA representation. `vmid` zero is likewise
 /// every VMID. The assembly primitive chooses the x0 forms from these zero
 /// values; a general register that merely contains zero would instead name
-/// page zero or VMID zero. Fence ordering and cross-hart shootdown
-/// coordination are composition work, never implied by constructing operands.
+/// page zero or VMID zero. `mode` is architectural evidence, not formatting:
+/// Sv39x4, Sv48x4 and Sv57x4 admit different nonzero address widths, while
+/// Bare has no G-stage walker to invalidate. Fence ordering and cross-hart
+/// shootdown coordination are composition work, never implied by constructing operands.
 @_semantics("tarwin.context.any")
-public func rvHfenceGvmaOperands(gpa: UInt64, vmid: UInt16) -> (rs1: UInt64, rs2: UInt64)? {
+public func rvHfenceGvmaOperands(
+  gpa: UInt64,
+  vmid: UInt16,
+  mode: Rv64GuestTranslationMode = .sv48x4
+) -> (rs1: UInt64, rs2: UInt64)? {
   guard rvGuestVMIDValid(vmid) else { return nil }
   if gpa == 0 { return (0, UInt64(vmid)) }
-  guard gpa & 4095 == 0, gpa < (UInt64(1) << 50) else { return nil }
+  guard let limit = Rv64GuestTranslationGeometry.guestPhysicalLimit(mode),
+    gpa & 4095 == 0,
+    rv64GuestPhysicalRangeValid(gpa, bytes: 1, mode: mode),
+    gpa < limit
+  else { return nil }
   return (gpa >> 2, UInt64(vmid))
 }
 

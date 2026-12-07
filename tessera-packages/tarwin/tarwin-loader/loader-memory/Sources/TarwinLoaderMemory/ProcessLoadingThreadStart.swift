@@ -87,16 +87,26 @@ extension ProcessImageMemoryInstaller {
     guard open.launched != nil, let machine = open.machine else {
       return .executableNotLaunched
     }
+    // The handoff value being checked is untrusted input, so it cannot also
+    // be the source of the bootstrap argument whose successful admission is
+    // recognized. When preparation never reached a complete entry admission,
+    // though, admission must still be run so process creation reports its
+    // real unfinished state (not a fabricated facts mismatch); an admission
+    // that unexpectedly succeeds without installer-owned bootstrap evidence
+    // is not recognized as a handoff.
+    let bootstrap = initialThreadBootstrap ?? initial.entry.argument
 
     switch process.admitInitialProcessEntry(
       executable: index, image: open.image, file: open.resources.file,
       machine: machine, finalProtections: UnsafeBufferPointer(open.resources.plan),
-      bootstrapChannel: initial.entry.argument)
+      bootstrapChannel: bootstrap)
     {
     case .refused(let refusal):
       return .entryRefused(refusal)
     case .admitted(let entry):
-      guard entry == initial.entry else { return .initialThreadFactsMismatch }
+      guard initialThreadBootstrap != nil, entry == initial.entry else {
+        return .initialThreadFactsMismatch
+      }
       guard context == .processMainThread else { return .alreadyStarted }
       context = .loadingThread
       return .started

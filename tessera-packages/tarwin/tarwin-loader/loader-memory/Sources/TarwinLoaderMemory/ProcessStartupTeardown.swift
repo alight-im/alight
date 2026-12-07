@@ -61,6 +61,11 @@ extension ProcessImageMemoryInstaller {
     let stackDone = ProcessMainThreadStack.discard(space: space, stack: stack, machine: &machine)
     let areaDone = ProcessMainThreadArea.discard(space: space, area: area, machine: &machine)
     process.unloadAll(installer: &self)
+    // The executable and startup memory this evidence described are being
+    // withdrawn. Even a partial discard is terminal process evidence, so a
+    // later caller cannot reuse a stale bootstrap argument for a fresh image
+    // that happens to occupy the same installer slot.
+    initialThreadBootstrap = nil
     return ProcessInitialThreadTeardown(
       stackDiscarded: stackDone, areaDiscarded: areaDone, imagesUnloaded: process.count == 0)
   }

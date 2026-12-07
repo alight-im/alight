@@ -198,6 +198,11 @@ public struct MemoryObjectPage {
   fileprivate var leaseWritable = false
   /// A private file page explicitly reset to zero rather than the file.
   fileprivate var privateZero = false
+  /// Backing retired after an uncorrectable memory error. The logical entry
+  /// remains so object shape, pins and shared-window ownership stay exact,
+  /// but no fault, read, write or reclamation operation may reinterpret the
+  /// hole left behind as demand-zero or file data.
+  fileprivate var backingFailed = false
   /// Pin count belonging to this object entry. For a shared-slice alias the
   /// count belongs to the slice; the backing lease or frame carries the total.
   fileprivate var filePins: UInt64 = 0
@@ -432,9 +437,11 @@ public struct MemoryObjectSpaceIndex {
   /// Root of the contiguous-reserve free-run AVL; nodes are run-head page
   /// slots. -1 means no reserve run is free.
   public fileprivate(set) var contiguousFreeRoot = -1
-  /// Head and cardinality of live unsealed volatile objects. Reclaim scans
-  /// this exact class rather than every object in the space.
+  /// Head, tail and cardinality of live unsealed volatile objects. Reclaim
+  /// scans this exact class rather than every object in the space; the tail
+  /// makes rotation of a refused victim constant-time.
   public fileprivate(set) var volatileObjectHead = -1
+  public fileprivate(set) var volatileObjectTail = -1
   public fileprivate(set) var volatileObjectCount = 0
   /// Number of volatile-list objects inspected by the last candidate or
   /// reclaim-step scan. This is conformance evidence, not reclaimed state.
@@ -507,6 +514,13 @@ public struct MemoryObjectSpaceIndex {
   public fileprivate(set) var footprintPendingCount = 0
   public init() {}
 }
+
+/// Maximum volatile objects one legacy reclaim step or purge batch may
+/// select. The bound belongs to the memory owner because it is also the
+/// rotation discipline of the intrusive volatile class: every mechanism using
+/// that class agrees on the same fixed object quantum rather than scanning a
+/// machine-scale population while holding memory serialization.
+public func volatileReclaimObjectQuantum() -> UInt32 { 32 }
 
 /// Copy-on-write memory-object storage over caller-owned physical page slots.
 /// Object records, per-object page entries and page bytes are separate, so a
@@ -695,7 +709,11 @@ public struct MemoryObjectSpace: ~Copyable {
     let old = index.pointee.volatileObjectHead
     objects[object].volatilePrevious = -1
     objects[object].volatileNext = old
-    if old >= 0 { objects[old].volatilePrevious = object }
+    if old >= 0 {
+      objects[old].volatilePrevious = object
+    } else {
+      index.pointee.volatileObjectTail = object
+    }
     index.pointee.volatileObjectHead = object
     index.pointee.volatileObjectCount += 1
     objects[object].volatileLinked = true
@@ -710,7 +728,15 @@ public struct MemoryObjectSpace: ~Copyable {
     } else {
       index.pointee.volatileObjectHead = next
     }
-    if next >= 0 { objects[next].volatilePrevious = previous }
+    if next >= 0 {
+      objects[next].volatilePrevious = previous
+    } else {
+      index.pointee.volatileObjectTail = previous
+    }
+    if index.pointee.volatileObjectCount == 1 {
+      index.pointee.volatileObjectHead = -1
+      index.pointee.volatileObjectTail = -1
+    }
     objects[object].volatilePrevious = -1
     objects[object].volatileNext = -1
     objects[object].volatileLinked = false
@@ -1106,7 +1132,8 @@ public struct MemoryObjectSpace: ~Copyable {
   private func compressionCandidateEligible(_ index: Int) -> Bool {
     guard entries.indices.contains(index), entries[index].aliasObject < 0 else { return false }
     let frame = entries[index].page
-    guard frame >= 0, pages.indices.contains(frame), entries[index].compressed == nil,
+    guard frame >= 0, pages.indices.contains(frame), !entries[index].backingFailed,
+      entries[index].compressed == nil,
       entries[index].swapSlot < 0, pages[frame].references == 1, pages[frame].pins == 0
     else { return false }
     let object = index / pageCapacity
@@ -1254,7 +1281,7 @@ public struct MemoryObjectSpace: ~Copyable {
   /// backing entry does.
   private func footprintState(_ index: Int) -> (resident: Bool, compressedBytes: UInt32) {
     let entry = entries[index]
-    guard entry.aliasObject < 0 else { return (false, 0) }
+    guard entry.aliasObject < 0, !entry.backingFailed else { return (false, 0) }
     if let compressed = entry.compressed {
       return (false, UInt32(min(compressed.storedBytes, UInt64(UInt32.max))))
     }
@@ -1527,7 +1554,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private func linkResidentAge(_ page: Int) {
     guard pages.indices.contains(page) else { return }
     unlinkResidentAge(page)
-    guard pages[page].references != 0 else { return }
+    guard pages[page].references != 0, !pages[page].healthRetired else { return }
     let bucket = Int(pages[page].accessAge)
     let old = index.pointee.residentAgeHeads[bucket]
     pages[page].residentAgePrevious = -1
@@ -2106,7 +2133,7 @@ public struct MemoryObjectSpace: ~Copyable {
     var start = page
     var length = 1
     if page > 0, pages[page - 1].references == 0, pageReserved(page - 1),
-      !pagePhysical(page - 1) {
+      !pagePhysical(page - 1), !pages[page - 1].healthRetired {
       let leftLength = pages[page - 1].contiguousRunLength
       guard leftLength > 0, leftLength <= page,
         let removedLeft = removeContiguousRun(start: page - leftLength)
@@ -2115,7 +2142,7 @@ public struct MemoryObjectSpace: ~Copyable {
       length += removedLeft
     }
     if page + 1 < pages.count, pages[page + 1].references == 0, pageReserved(page + 1),
-      !pagePhysical(page + 1) {
+      !pagePhysical(page + 1), !pages[page + 1].healthRetired {
       let rightStart = page + 1
       let rightLength = pages[rightStart].contiguousRunLength
       guard rightLength > 0, rightStart <= pages.count - rightLength,
@@ -2222,6 +2249,10 @@ public struct MemoryObjectSpace: ~Copyable {
       unlinkResidentAge(page)
       pages[page].pins = 0
       pages[page].dirty = false
+      // A frame retired for memory health never returns to any allocator,
+      // even when the last object reference is later destroyed. It remains
+      // outside buddy blocks, large-page reservations and contiguous runs.
+      if pages[page].healthRetired { return }
       if pageOrdinary(page) {
         index.pointee.ordinaryFreeCount += 1
         index.pointee.lastFrameListSteps = 0
@@ -2769,6 +2800,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let location = backingLocation(object, page: page) else { return nil }
     let backingObject = location.object
     let entry = location.index
+    guard !entries[entry].backingFailed else { return nil }
     let old = entries[entry].page
     if old < 0 {
       guard entries[entry].compressed == nil, entries[entry].swapSlot < 0 else { return nil }
@@ -3266,7 +3298,7 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     let entry = entryIndex(object, page: page)
     let resident = entries[entry].page
-    guard resident >= 0, entries[entry].compressed == nil,
+    guard resident >= 0, !entries[entry].backingFailed, entries[entry].compressed == nil,
       pages[resident].references == 1, pages[resident].pins == 0,
       tagged || tagsZero(resident)
     else { return false }
@@ -3643,35 +3675,55 @@ public struct MemoryObjectSpace: ~Copyable {
     return false
   }
 
-  /// First object with volatile pages eligible for reclamation. The purge
-  /// step of §13.10 runs before compression, so the reclaim scan finds any
-  /// volatile object that still holds memory in any backing state. Only the
-  /// intrusive volatile class is enumerated; nonvolatile object history is
-  /// never part of the scan.
+
+  /// Head of the exact volatile reclaim class. Membership is maintained when
+  /// backing and volatile state change, so a nonempty list already proves that
+  /// the head owns backing in some state. Pin, write-seal and file-lease
+  /// blockers are deliberately not filtered here: filtering them would scan
+  /// pages and object history in every availability query, while the pressure
+  /// ladder needs constant-time means evidence. Bounded purge execution reports
+  /// and rotates blocked heads instead of scanning pages merely to choose a
+  /// victim.
   public borrowing func volatileReclaimCandidate() -> MemoryObjectHandle? {
-    var object = index.pointee.volatileObjectHead
-    var visits = 0
-    while object >= 0 {
-      visits += 1
-      let next = objects[object].volatileNext
-      if objects[object].kind != .empty && !objects[object].sealed
-        && objects[object].purge.isVolatile
-        && (fileBacked(object) || canDiscardWholeObject(object)) {
-        for page in 0..<objects[object].pages {
-          let entry = entries[entryIndex(object, page: page)]
-          if entry.writeSealReferences != 0 { continue }
-          if entry.page >= 0 && pages[entry.page].pins != 0 { continue }
-          if entry.fileLease != 0 && fileLeaseIsPinned(object, page: page) { continue }
-          if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0 {
-            index.pointee.lastVolatileObjectVisits = visits
-            return MemoryObjectHandle(slot: object, generation: objects[object].generation)
-          }
-        }
-      }
-      object = next
-    }
-    index.pointee.lastVolatileObjectVisits = visits
-    return nil
+    let object = index.pointee.volatileObjectHead
+    index.pointee.lastVolatileObjectVisits = object >= 0 ? 1 : 0
+    guard object >= 0 else { return nil }
+    return MemoryObjectHandle(slot: object, generation: objects[object].generation)
+  }
+
+  /// Number of indexed volatile objects that still own backing. This count is
+  /// exact means evidence for availability snapshots and is maintained with
+  /// backing, purge-state, seal and destruction transitions rather than by
+  /// scanning the object table.
+  public borrowing func volatileReclaimCandidateCount() -> Int {
+    index.pointee.volatileObjectCount
+  }
+
+  /// Rotate the volatile-list head behind every other indexed volatile object
+  /// in constant time. Reclaim uses this after a pinned, sealed-at-the-edges
+  /// or otherwise refused candidate so one blocked object cannot starve the
+  /// rest of the class, while the caller's fixed attempt quantum still bounds
+  /// the scan. Rotation changes only victim order; it does not make memory
+  /// volatile or discardable.
+  @discardableResult
+  public borrowing func rotateVolatileReclaimCandidate() -> Bool {
+    let head = index.pointee.volatileObjectHead
+    guard head >= 0, index.pointee.volatileObjectCount > 1,
+      objects.indices.contains(head), objects[head].volatileLinked
+    else { return false }
+    let next = objects[head].volatileNext
+    let tail = index.pointee.volatileObjectTail
+    guard next >= 0, tail >= 0, objects.indices.contains(next),
+      objects.indices.contains(tail), objects[tail].volatileLinked
+    else { return false }
+
+    objects[next].volatilePrevious = -1
+    objects[tail].volatileNext = head
+    objects[head].volatilePrevious = tail
+    objects[head].volatileNext = -1
+    index.pointee.volatileObjectHead = next
+    index.pointee.volatileObjectTail = head
+    return true
   }
 
   /// Coldest compressed page eligible for swap-out: compressed blocks whose
@@ -4095,9 +4147,11 @@ public struct MemoryObjectSpace: ~Copyable {
   /// first, evict a clean file-cache lease second, compress the coldest
   /// resident candidate third, then swap the coldest compressed candidate
   /// where the device class allows. A mechanism
-  /// whose operation fails — pinned volatile pages, a full compressed pool —
-  /// falls through to the next; the order is never skipped while an earlier
-  /// mechanism actually reclaims. `exhausted` is the exact precondition for
+  /// whose operation fails within its bounded indexed quantum — pinned
+  /// volatile pages, a full compressed pool — falls through to the next;
+  /// refused volatile victims rotate so later steps do not starve behind one
+  /// blocked object. The order is never skipped while an earlier mechanism
+  /// actually reclaims. `exhausted` is the exact precondition for
   /// jetsam escalation. Scratch buffers follow the backing operations;
   /// `frameScratch` must fit a full tagged logical frame.
   /// `revokeTranslations` is asked before a frame is taken from a page that
@@ -4145,22 +4199,26 @@ public struct MemoryObjectSpace: ~Copyable {
     unpinFilePage: FilePageUnpin? = nil,
     revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism {
-    var volatileObject = index.pointee.volatileObjectHead
     var volatileVisits = 0
-    while volatileObject >= 0 {
+    var volatileAttempts = index.pointee.volatileObjectCount
+    let volatileLimit = Int(volatileReclaimObjectQuantum())
+    if volatileAttempts > volatileLimit { volatileAttempts = volatileLimit }
+    while volatileAttempts > 0 {
+      volatileAttempts -= 1
+      guard let victim = volatileReclaimCandidate() else { break }
       volatileVisits += 1
-      let object = volatileObject
-      volatileObject = objects[object].volatileNext
-      let victim = MemoryObjectHandle(slot: object, generation: objects[object].generation)
       // A volatile object's frames are given away with their bytes: no
-      // translation may still name them.
-      if !revokeTranslations(victim, 0..<objects[object].pages) { continue }
-      if discardVolatile(
-        victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
+      // translation may still name them. A refusal rotates behind the rest of
+      // the exact class; the fixed object quantum bounds that starvation
+      // avoidance independently of the machine's volatile population.
+      if revokeTranslations(victim, 0..<objects[victim.slot].pages),
+        discardVolatile(
+          victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
       {
         index.pointee.lastVolatileObjectVisits = volatileVisits
         return .purgeVolatile
       }
+      if index.pointee.volatileObjectCount > 1, !rotateVolatileReclaimCandidate() { break }
     }
     index.pointee.lastVolatileObjectVisits = volatileVisits
     // Clean file-cache pages are the second rung (RC-001): dropping one costs
@@ -4372,6 +4430,7 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     guard let location = backingLocation(object, page: page) else { return nil }
     let entry = entries[location.index]
+    if entry.backingFailed { return nil }
     if entry.compressed != nil { return .compressed }
     if entry.swapSlot >= 0 { return .swapped }
     if entry.fileLease != 0 { return .resident }
@@ -4398,6 +4457,7 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     guard let location = backingLocation(object, page: page) else { return nil }
     let entry = entries[location.index]
+    if entry.backingFailed { return nil }
     if let compressed = entry.compressed {
       return MemoryBackingIdentity(
         storage: .compressedBlock, frame: -1, exclusive: false,
@@ -4502,7 +4562,10 @@ public struct MemoryObjectSpace: ~Copyable {
 
   /// Read object bytes without installing a user mapping. Missing pages read
   /// as zero. Compressed or swapped pages must be made resident by the fault
-  /// path before the kernel copy routine reaches this operation.
+  /// path before the kernel copy routine reaches this operation. Each extent
+  /// of backing is copied in bulk: the backing lookup cost follows page
+  /// transitions rather than bytes, so large object reads do not spend kernel
+  /// time on per-byte control flow.
   // Invariant: each buffer is the caller's, valid for its count for the
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
@@ -4515,19 +4578,27 @@ public struct MemoryObjectSpace: ~Copyable {
       !swappedInByteRange(object, offset: offset, count: output.count),
       !unrestoredFileHoleInByteRange(object, offset: offset, count: output.count)
     else { return false }
-    for index in output.indices {
+    var index = 0
+    while index < output.count {
       let position = offset + index
       let page = position / pageSize
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = entries[location.index]
+      if entry.backingFailed { return false }
+      let interior = position % pageSize
+      let amount = min(pageSize - interior, output.count - index)
+      let destination = unsafe output.baseAddress!.advanced(by: index)
       if entry.fileLease != 0 {
-        unsafe output[index] = leasePointer(entry.leasePhysical)
-          .load(fromByteOffset: position % pageSize, as: UInt8.self)
+        unsafe destination.copyMemory(
+          from: leasePointer(entry.leasePhysical).advanced(by: interior), byteCount: amount)
+      } else if entry.page >= 0 {
+        touch(entry.page)
+        unsafe destination.copyMemory(
+          from: pagePointer(entry.page).advanced(by: interior), byteCount: amount)
       } else {
-        if entry.page >= 0 { touch(entry.page) }
-        unsafe output[index] = entry.page < 0
-          ? 0 : pagePointer(entry.page).load(fromByteOffset: position % pageSize, as: UInt8.self)
+        unsafe destination.initializeMemory(as: UInt8.self, repeating: 0, count: amount)
       }
+      index += amount
     }
     return true
   }
@@ -4555,6 +4626,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let pageNumber = position / pageSize
       guard let location = backingLocation(object, page: pageNumber) else { return false }
       let entryIndex = location.index
+      guard !entries[entryIndex].backingFailed else { return false }
       let backingObject = location.object
       let backingPage = location.page
       let interior = position % pageSize
@@ -4654,6 +4726,92 @@ public struct MemoryObjectSpace: ~Copyable {
         upgradeFilePage: upgradeFilePage)
       else { return false }
     }
+    return unsafe write(handle, offset: offset, from: input)
+  }
+
+  /// Fully backing-transparent tagged kernel read. Compressed, swapped and
+  /// file backing in the byte range is restored first; only then are the
+  /// resident allocation tags checked. Every touched granule must match
+  /// before the first byte is copied, so a restoration failure or tag
+  /// mismatch copies nothing. Demand-zero holes have no resident allocation
+  /// tags and fail closed rather than being materialized merely to answer a
+  /// tagged read.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  public borrowing func readTagged(
+    _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
+    into output: UnsafeMutableRawBufferPointer,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: SwapFrameSource,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
+    else { return false }
+    if output.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + output.count - 1) / pageSize
+      guard unsafe resolveBackingPages(
+        object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
+        ledger: &ledger, key: key, swapInput: swapInput,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+        pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+        upgradeFilePage: upgradeFilePage)
+      else { return false }
+    }
+    guard memoryTagsValid(object, offset: offset, count: output.count, tag: tag)
+    else { return false }
+    return unsafe read(handle, offset: offset, into: output)
+  }
+
+  /// Fully backing-transparent tagged kernel write. Backing is restored with
+  /// write intent before copy-on-write materialization, then every touched
+  /// resident granule is checked before the first byte is written. A
+  /// permission failure, restoration failure or tag mismatch writes nothing;
+  /// file backing whose allocation tags are not logically resident fails
+  /// closed rather than inventing tag state for pager-owned cache frames.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  public borrowing func writeTagged(
+    _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
+    from input: UnsafeRawBufferPointer,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: SwapFrameSource,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
+    else { return false }
+    if input.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + input.count - 1) / pageSize
+      guard permitsWriting(handle, pageRange: first..<(last + 1)),
+        unsafe resolveBackingPages(
+          object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
+          ledger: &ledger, key: key, swapInput: swapInput,
+          compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+          writable: true, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
+          upgradeFilePage: upgradeFilePage)
+      else { return false }
+    }
+    guard memoryTagsValid(object, offset: offset, count: input.count, tag: tag)
+    else { return false }
     return unsafe write(handle, offset: offset, from: input)
   }
 
@@ -4883,7 +5041,9 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[location.index]
       // This entry point has no pool or swap provider with which to restore
       // nonresident data; claiming success would violate commit's guarantee.
-      guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
+      // Failed backing is not resident backing either: the uncorrectable
+      // memory error already destroyed the contents commit would guarantee.
+      guard !entry.backingFailed, entry.compressed == nil, entry.swapSlot < 0 else { return false }
       if fileBacked(location.object) && !entry.privateZero {
         guard entry.page >= 0 || entry.fileLease != 0 else { return false }
         continue
@@ -5222,6 +5382,10 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let ownerIndex = entryIndex(object, page: page)
       let entry = entries[location.index]
+      // A pin is a promise that a device may use the backing bytes. Failed
+      // backing cannot make that promise even though the retired frame slot
+      // remains pin metadata until the object is dismantled.
+      if entry.backingFailed { return false }
       if entry.fileLease != 0 {
         let alias = entries[ownerIndex].aliasObject >= 0
         guard entry.leaseWritable, entries[ownerIndex].filePins != .max,
@@ -5382,6 +5546,9 @@ public struct MemoryObjectSpace: ~Copyable {
         let entry = entries[entryIndex(owner, page: page)]
         if entry.fileLease != 0 || (entry.page >= 0 && pages[entry.page].pins != 0) { return false }
         guard entry.page >= 0, pages[entry.page].references > 1 else { continue }
+        // Cache-policy separation copies bytes, so failed backing cannot use
+        // it as another path for manufacturing valid contents.
+        guard !entry.backingFailed else { return false }
         guard objects[owner].kind != .contiguous, objects[owner].kind != .physical
         else { return false }
         copies += 1
@@ -5391,6 +5558,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = entryIndex(owner, page: page)
         let old = entries[index].page
         guard old >= 0, pages[old].references > 1 else { continue }
+        guard !entries[index].backingFailed else { return false }
         guard let copy = allocatePage(placing: framePlacement(nil, object: owner, page: page))
         else { return false }
         unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
@@ -5763,7 +5931,7 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return nil }
     guard let location = backingLocation(object, page: page) else { return nil }
     let slot = entries[location.index].page
-    guard slot >= 0 else { return nil }
+    guard slot >= 0, !entries[location.index].backingFailed else { return nil }
     let byte = pages[slot].tags[granule / 2]
     return granule % 2 == 0 ? byte & 15 : byte >> 4
   }
@@ -5818,8 +5986,153 @@ public struct MemoryObjectSpace: ~Copyable {
     return visited != 0 && visited == pages[frame].references
   }
 
-  /// Move every object reference owned by ordinary resident frame slot `frame`
-  /// (a slot in this space's frame array, not a physical address) to one
+  /// Mark every object reference owned by RAM frame slot `frame` failed after
+  /// an uncorrectable memory error, without moving or reusing the frame.
+  /// This is the memory-object half of section 18.5's user-page rule: the
+  /// logical entries keep their shape, pins and shared-window ownership so
+  /// teardown, unpinning and destruction remain exact, but every access class
+  /// that could interpret the bytes — faults, reads, writes, commits,
+  /// compression, pinning and translation publication — fails closed.
+  ///
+  /// Unlike correctable-error evacuation there is no data-preserving copy:
+  /// the bytes are already gone. The frame is therefore retired in place and
+  /// never returns to the ordinary buddy pool, a large-page reservation or a
+  /// contiguous reserve even after the last object entry is destroyed.
+  /// Reserved contiguous RAM is accepted because retirement does not move it;
+  /// physical/device-frame slots are refused because they are not failing RAM
+  /// owned by this memory health mechanism.
+  ///
+  /// `visitOwner` runs after ownership validation and before the first
+  /// revocation, once for every backing entry that names the frame. The
+  /// kernel composition uses it to enumerate exactly the processes mapping
+  /// those logical pages; it must not mutate memory state. Translation
+  /// revocation then follows the same all-consumer protocol as compression
+  /// or evacuation. A refusal leaves backing ownership unchanged, although
+  /// translations already revoked remain absent until a later fault.
+  ///
+  /// The operation is exactly proportional to the frame's owner count. It
+  /// never scans objects, pages or memory history.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage and addresses
+  // inside it. The frame byte range is never read or written here: the error
+  // means those bytes cannot be trusted or safely reinterpreted.
+  public borrowing func failResidentFrameForUncorrectableError(
+    _ frame: Int, revokeTranslations: PageTranslationRevoke,
+    visitOwner: (MemoryObjectHandle, Int) -> Void
+  ) -> ResidentFrameFailure {
+    guard pages.indices.contains(frame), !pagePhysical(frame), pages[frame].references != 0
+    else { return .notResident }
+
+    if pages[frame].healthRetired {
+      // A repeated report of a frame this operation has already retired is
+      // exact idempotent evidence only when every owner still carries the
+      // failed-backing bit. Anything else means the reverse ownership state
+      // is inconsistent and must fail closed rather than be treated as a
+      // successful second retirement.
+      var owners = 0
+      var failedOwners = 0
+      var share = pages[frame].frameShareHead
+      while share >= 0 {
+        guard owners < pages[frame].references,
+          entries.indices.contains(share), entries[share].page == frame,
+          entries[share].aliasObject < 0, entries[share].frameShareLinked
+        else { return .inconsistentOwnership }
+        owners += 1
+        if entries[share].backingFailed { failedOwners += 1 }
+        share = entries[share].frameShareNext
+      }
+      guard owners != 0, owners == pages[frame].references, failedOwners == owners
+      else { return .inconsistentOwnership }
+      return .alreadyFailed(owners: owners)
+    }
+
+    // Validate the complete reverse-ownership chain before any revocation or
+    // mutation. Unlike correctable evacuation, pins cannot refuse the
+    // operation: the memory has already failed, and retirement in place is
+    // the only way to keep the frame from reuse while pin teardown remains
+    // exact. Device owners observe their own DMA error or termination
+    // aftermath; the memory manager must not keep serving the page.
+    var owners = 0
+    var share = pages[frame].frameShareHead
+    while share >= 0 {
+      guard owners < pages[frame].references,
+        entries.indices.contains(share), entries[share].page == frame,
+        entries[share].aliasObject < 0, entries[share].frameShareLinked,
+        !entries[share].backingFailed
+      else { return .inconsistentOwnership }
+      let ownerObject = share / pageCapacity
+      let ownerPage = share % pageCapacity
+      guard objects.indices.contains(ownerObject), objects[ownerObject].kind != .empty,
+        ownerPage < objects[ownerObject].pages
+      else { return .inconsistentOwnership }
+      owners += 1
+      share = entries[share].frameShareNext
+    }
+    guard owners != 0, owners == pages[frame].references
+    else { return .inconsistentOwnership }
+
+    // Victim enumeration precedes revocation and mutation. This order is
+    // important: termination is for processes that mapped the page when the
+    // error was reported, not merely for processes that still have a live
+    // translation after the shootdown.
+    share = pages[frame].frameShareHead
+    while share >= 0 {
+      let ownerObject = share / pageCapacity
+      let ownerPage = share % pageCapacity
+      visitOwner(
+        MemoryObjectHandle(slot: ownerObject, generation: objects[ownerObject].generation),
+        ownerPage)
+      share = entries[share].frameShareNext
+    }
+
+    share = pages[frame].frameShareHead
+    while share >= 0 {
+      let ownerObject = share / pageCapacity
+      let ownerPage = share % pageCapacity
+      let handle = MemoryObjectHandle(
+        slot: ownerObject, generation: objects[ownerObject].generation)
+      guard revokeTranslations(handle, ownerPage..<(ownerPage + 1))
+      else { return .revocationRefused }
+      share = entries[share].frameShareNext
+    }
+
+    // An in-use frame of a partially populated large-page reservation is
+    // already outside the buddy lists. Break that reservation before placing
+    // the permanent retirement bit so no later reservation release path has
+    // to carry a hole for unusable memory.
+    if reservationContaining(frame) != nil {
+      precondition(breakReservation(containing: frame),
+        "failed frame could not leave its large-page reservation")
+    }
+
+    unlinkResidentAge(frame)
+    pages[frame].accessAge = 0
+    pages[frame].reclaimFirst = false
+    // A contiguous-reserve frame is a permanent hole, never mergeable free
+    // space. Keep its free-run metadata explicitly empty even though the
+    // health bit is the authoritative exclusion.
+    pages[frame].contiguousRunLength = 0
+    pages[frame].contiguousLeft = -1
+    pages[frame].contiguousRight = -1
+    pages[frame].contiguousHeight = 0
+    pages[frame].healthRetired = true
+    index.pointee.healthRetiredFrameCount += 1
+
+    share = pages[frame].frameShareHead
+    var failed = 0
+    while share >= 0 {
+      entries[share].backingFailed = true
+      unlinkCompressionCandidate(share)
+      noteFootprint(share)
+      failed += 1
+      share = entries[share].frameShareNext
+    }
+    precondition(failed == owners, "memory-error retirement lost exact reverse ownership")
+    return .failed(owners: owners)
+  }
+
+  /// Move every object reference owned by evacuable resident frame slot
+  /// `frame` (a slot in this space's frame array, not a physical address) to one
   /// replacement frame, preserving bytes, memory tags, dirty state,
   /// access age and frozen-reclaim priority. This is the memory-object half
   /// of correctable-memory-error evacuation: after it succeeds the health
@@ -5834,12 +6147,15 @@ public struct MemoryObjectSpace: ~Copyable {
   /// revoked remain absent and are restored only by later faults. The frame
   /// is also left unchanged when it is pinned for DMA, when its reverse
   /// ownership list is inconsistent, or when no ordinary replacement frame
-  /// exists. Reserved contiguous and physical/device frames are refused:
-  /// their position is externally meaningful and this operation would not be
-  /// a transparent evacuation.
+  /// exists. Physical/device frames are refused because their position is
+  /// externally meaningful. A contiguous-reserve frame still owned by its
+  /// contiguous object is refused for the same reason; once that object is
+  /// gone and only copy-on-write clones own the frame, position is no longer
+  /// part of the backing contract and the frame evacuates like ordinary RAM.
   ///
-  /// The operation costs exactly the frame's owner count plus one buddy
-  /// allocation. It never scans objects, pages or frame history.
+  /// The operation cost is a fixed number of walks over exactly the frame's
+  /// owner chain plus one buddy allocation. It never allocates proportionally
+  /// to that count or scans objects, pages or frame history.
   // Invariant: each buffer is the caller's, valid for its count for the
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
@@ -5847,14 +6163,19 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func evacuateResidentFrameForRetirement(
     _ frame: Int, revokeTranslations: PageTranslationRevoke
   ) -> ResidentFrameEvacuation {
-    guard pages.indices.contains(frame), pageOrdinary(frame), pages[frame].references != 0
+    guard pages.indices.contains(frame), !pagePhysical(frame), pages[frame].references != 0,
+      !pages[frame].healthRetired
     else { return .notResident }
     guard pages[frame].pins == 0 else { return .pinned }
 
-    // Validation is a complete pass before mutation. A cyclic or overlong
-    // reverse list is corruption evidence, never something evacuation may
-    // repair by moving only a prefix of the owners.
+    // Validation is a complete pass before revocation or mutation. A cyclic
+    // or overlong reverse list is corruption evidence, never something
+    // evacuation may repair by moving only a prefix of the owners. The same
+    // pass proves whether reserve memory still has a live contiguous owner:
+    // that owner makes physical position part of the backing contract, while
+    // copy-on-write clones left behind after its destruction do not.
     var owners = 0
+    var contiguousOwner = false
     var share = pages[frame].frameShareHead
     while share >= 0 {
       guard owners < pages[frame].references,
@@ -5867,15 +6188,34 @@ public struct MemoryObjectSpace: ~Copyable {
       guard objects.indices.contains(ownerObject), objects[ownerObject].kind != .empty,
         ownerPage < objects[ownerObject].pages
       else { return .inconsistentOwnership }
-      let handle = MemoryObjectHandle(
-        slot: ownerObject, generation: objects[ownerObject].generation)
-      guard revokeTranslations(handle, ownerPage..<(ownerPage + 1))
-      else { return .revocationRefused }
+      if objects[ownerObject].kind == .contiguous {
+        // Contiguous backing is reserve memory by construction. A contiguous
+        // owner of an ordinary frame is not an evacuation case; it is evidence
+        // that backing ownership has already been corrupted.
+        guard pageReserved(frame) else { return .inconsistentOwnership }
+        contiguousOwner = true
+      }
       owners += 1
       share = entries[share].frameShareNext
     }
     guard owners != 0, owners == pages[frame].references
     else { return .inconsistentOwnership }
+    if contiguousOwner { return .notResident }
+
+    // Only the exact validated owner set is asked to revoke. Keeping this as
+    // a second fixed walk avoids unbounded owner storage while ensuring a
+    // contiguous-placement refusal or corruption result never follows a
+    // partial shootdown of a frame the operation then refuses to move.
+    share = pages[frame].frameShareHead
+    while share >= 0 {
+      let ownerObject = share / pageCapacity
+      let ownerPage = share % pageCapacity
+      let handle = MemoryObjectHandle(
+        slot: ownerObject, generation: objects[ownerObject].generation)
+      guard revokeTranslations(handle, ownerPage..<(ownerPage + 1))
+      else { return .revocationRefused }
+      share = entries[share].frameShareNext
+    }
 
     guard let replacement = allocatePage() else { return .noMemory }
     unsafe pagePointer(replacement).copyMemory(from: pagePointer(frame), byteCount: pageSize)
@@ -5946,6 +6286,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let location = backingLocation(object, page: page)
     else { return nil }
     let entry = entries[location.index]
+    guard !entry.backingFailed else { return nil }
     if entry.fileLease != 0 {
       return TranslationFrame(location: .lease(physical: entry.leasePhysical), taggable: false)
     }
@@ -6003,12 +6344,36 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 }
 
-/// Result of evacuating one ordinary resident frame before health retirement.
+/// Result of failing one resident RAM frame after an uncorrectable memory
+/// error. `failed` and `alreadyFailed` both mean the frame is permanently
+/// retired; the first carries the exact backing-owner count changed by this
+/// operation, while the second is idempotent evidence of an earlier failure.
+public enum ResidentFrameFailure: Equatable, Sendable {
+  /// The slot is free, unknown, or physical/device memory rather than RAM
+  /// backing of this object space.
+  case notResident
+  /// Reverse frame ownership does not agree with the frame reference count,
+  /// or only part of it carries failed-backing evidence after retirement.
+  case inconsistentOwnership
+  /// Translation revocation refused before backing mutation. Ownership is
+  /// unchanged; already revoked translations fault again before publication.
+  case revocationRefused
+  /// Every owner was marked failed and the frame was permanently withdrawn
+  /// from reuse by this operation.
+  case failed(owners: Int)
+  /// A repeated report found the complete owner set already failed. No
+  /// process victim is reported twice by this result.
+  case alreadyFailed(owners: Int)
+}
+
+/// Result of evacuating one resident RAM frame before health retirement.
 /// `moved` names the replacement frame slot and the exact number of object
 /// references retargeted; every refusal leaves object backing ownership as it
 /// was, although translations already revoked remain fault-restorable.
 public enum ResidentFrameEvacuation: Equatable, Sendable {
-  /// The frame slot is free, unknown, reserved or physical/device memory.
+  /// The frame slot is free, unknown, physical/device memory, or contiguous
+  /// reserve memory whose live contiguous owner still makes its position
+  /// externally meaningful.
   case notResident
   /// DMA wiring still owns the frame, so moving it would desynchronize a
   /// device-visible physical address.

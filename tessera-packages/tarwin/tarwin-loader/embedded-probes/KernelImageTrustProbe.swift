@@ -35,7 +35,7 @@ func kernelImageTrustProbe(
   {
     total += 1
   }
-  if case .changed = trust.pointee.withdraw(root: bytes, advancing: &catalog.pointee) { total += 1 }
+  if case .changed = trust.pointee.withdraw(root: bytes, advancing: &catalog.pointee, memory: &memory.pointee) { total += 1 }
   if case .admitted? = trust.pointee.judgeShared(
     bytes, finalization: nil, memory: &memory.pointee)
   { total += 1 }

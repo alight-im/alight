@@ -62,6 +62,7 @@
 .equ PERCPU_SPECULATION, 88
 .equ USER_PASS_CALL, 0x5454
 .equ USER_FAIL_CALL, 0x5555
+.equ USER_ENABLE_PMM_CALL, 0x5656
 .equ POINTER_MASK_FAULT_MAGIC, 0x504d5f4641554c54
 
 /* RvInitialState's first-entry sstatus: user mode, SPIE set, FS/VS Initial,
@@ -131,9 +132,10 @@ tarwin_kernel_bootstrap:
        which its machine-mode readback evidence must confirm. Otherwise a hart
        whose WARL field was always zero would make the architectural tagged-
        access proof vacuous. The architecture entry must have forced and
-       proven the disabled state before running this composition: Tarwin's
-       canonical user/kernel-half validation is not defined on pointer-masked
-       effective addresses. */
+       proven the disabled state before running this composition: firmware
+       state is not an application policy. Later in the probe composition
+       explicitly publishes PMLEN=7 and user mode proves the active ignore
+       transformation, so neither half of the Supm contract is vacuous. */
     li t1, 0x300000000
     la t2, firmware_pmm_state
     ld t3, 0(t2)
@@ -411,7 +413,7 @@ user_first_ecall:
     li t0, 0x1999
     sd t0, USER_STORE_FCSR(sp)
     li t1, 1
-    slli t1, t1, 48                 /* inside the sixteen-bit ignore field */
+    slli t1, t1, 57                 /* inside the seven-bit ignore field */
     add t2, sp, t1
 .balign 4
 user_tagged_load:
@@ -420,6 +422,20 @@ user_tagged_load:
     ld t1, 0(t0)
     li t2, POINTER_MASK_FAULT_MAGIC
     bne t1, t2, user_verify_failed
+
+    /* Ask composition to publish the RVA23 mandatory PMLEN=7 user mode
+       through the architecture's exact senvcfg read/modify/write/readback
+       primitive. After the return edge, the same tagged address must resolve
+       to the same object and produce the stored value, proving active user
+       pointer masking rather than only proving the secure disabled reset. */
+    li a7, USER_ENABLE_PMM_CALL
+    ecall
+    li t1, 1
+    slli t1, t1, 57
+    add t2, sp, t1
+    ld t3, USER_STORE_FCSR(t2)
+    li t0, 0x1999
+    bne t3, t0, user_verify_failed
 
     li a7, USER_PASS_CALL
     ecall
@@ -480,7 +496,7 @@ tarwin_rv64_exception_dispatch:
     ld t4, 0(t3)
     addi t5, t4, 1
     sd t5, 0(t3)
-    bnez t4, outcome_call
+    bnez t4, nonfirst_call
 
     ld t0, FRAME_SEPC(a0)
     la t1, user_first_ecall
@@ -549,8 +565,41 @@ pointer_mask_fault:
     addi sp, sp, 16
     ret
 
-/* The second user ecall carries only the verification verdict; the run ends
- * here rather than returning into code after the outcome report. */
+/* The second user ecall publishes PMLEN=7 through the exact architecture
+ * primitive and returns to user mode. The third carries only the verification
+ * verdict; the run ends there rather than returning into code after the
+ * outcome report. */
+.balign 4
+nonfirst_call:
+    li t1, 1
+    beq t4, t1, enable_pointer_mask
+    j outcome_call
+
+.balign 4
+enable_pointer_mask:
+    ld t0, FRAME_A7(a0)
+    li t1, USER_ENABLE_PMM_CALL
+    bne t0, t1, fail
+    mv s0, a0                       /* CSR results use a0; keep the frame base */
+    call tarwin_rv64_read_senvcfg
+    li t1, 0x300000000
+    not t2, t1
+    and a0, a0, t2
+    li t2, 0x200000000              /* PMM=10: PMLEN=7 */
+    or a0, a0, t2
+    call tarwin_rv64_write_senvcfg
+    call tarwin_rv64_read_senvcfg
+    li t1, 0x300000000
+    and t0, a0, t1
+    li t1, 0x200000000
+    bne t0, t1, fail
+    ld t0, FRAME_SEPC(s0)
+    addi t0, t0, 4
+    sd t0, FRAME_SEPC(s0)
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+
 .balign 4
 outcome_call:
     ld t0, FRAME_A7(a0)

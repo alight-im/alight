@@ -85,6 +85,9 @@ import Testing
   var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 2)
   slotStorage.withUnsafeMutableBufferPointer { slots in
     var ledger = SwapLedger(slots: slots)
+    #expect(ledger.slotCapacity() == 2)
+    #expect(ledger.activeSlotCount() == 0)
+    #expect(ledger.inactiveSlotCount() == 2)
     guard let first = ledger.publish(compressedBytes: 100, logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim),
       let nonceValue = ledger.nonce(first)
     else {
@@ -92,6 +95,8 @@ import Testing
       return
     }
     #expect(nonceValue == 1)
+    #expect(ledger.activeSlotCount() == 1)
+    #expect(ledger.inactiveSlotCount() == 1)
     let metadata = ledger.metadata(first)
     #expect(metadata?.compressedBytes == 100)
     #expect(metadata?.logicalBytes == 4096 + 128)
@@ -99,13 +104,43 @@ import Testing
     #expect(metadata?.codec == .lz4Reclaim)
     let retained = ledger.retainSlot(first)
     #expect(retained)
+    #expect(ledger.activeSlotCount() == 1)
     let firstRetire = ledger.retire(first)
     let stillActiveAfterSharedDrop = ledger.metadata(first) != nil
     #expect(firstRetire && stillActiveAfterSharedDrop)
+    #expect(ledger.activeSlotCount() == 1)
     let retired = ledger.retire(first)
     #expect(retired)
+    #expect(ledger.activeSlotCount() == 0)
+    #expect(ledger.inactiveSlotCount() == 2)
     let secondRetire = ledger.retire(first)
     #expect(!secondRetire)
+  }
+
+  var windowStorage = [SwapSlot](repeating: SwapSlot(), count: 4)
+  windowStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots, publishedSlots: 2)
+    #expect(ledger.slotCapacity() == 4)
+    #expect(ledger.publishedSlotCount() == 2)
+    let firstWindowSlot = ledger.publish(
+      compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim)
+    #expect(firstWindowSlot != nil)
+    let secondWindowSlot = ledger.publish(
+      compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim)
+    #expect(secondWindowSlot != nil)
+    // Unpublished ceiling metadata is not writable file space before growth.
+    let unpublishedSlot = ledger.publish(
+      compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim)
+    #expect(unpublishedSlot == nil)
+    let oversizedGrowth = ledger.growPublishedSlots(to: 5)
+    #expect(!oversizedGrowth)
+    let growth = ledger.growPublishedSlots(to: 4)
+    #expect(growth)
+    #expect(ledger.publishedSlotCount() == 4)
+    guard let grown = ledger.publish(
+      compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim)
+    else { Issue.record("publish after growth"); return }
+    #expect(grown >= 2)
   }
 
   let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)

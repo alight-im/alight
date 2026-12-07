@@ -63,10 +63,22 @@ public enum Rv64PMU {
   /// Hardware general event 10: reference cycles while the CPU is not halted.
   public static let referenceCPUCyclesEvent: UInt64 = 10
 
+  /// SBI PMU configure flag bit 3: inhibit counting in virtual-user mode.
+  public static let configInhibitVirtualUser: UInt64 = 1 << 3
+  /// SBI PMU configure flag bit 4: inhibit counting in virtual-supervisor mode.
+  public static let configInhibitVirtualSupervisor: UInt64 = 1 << 4
+  /// SBI PMU configure flag bit 5: inhibit counting in user mode.
+  public static let configInhibitUser: UInt64 = 1 << 5
+  /// SBI PMU configure flag bit 6: inhibit counting in supervisor mode.
+  public static let configInhibitSupervisor: UInt64 = 1 << 6
+  /// SBI PMU configure flag bit 7: inhibit counting in machine mode.
+  public static let configInhibitMachine: UInt64 = 1 << 7
+
   /// Count in supervisor mode only: inhibit VU, VS, U and M modes. The kernel
   /// lockup being detected is supervisor execution; user execution cannot hold
   /// supervisor interrupts off across a return to user mode.
-  public static let supervisorOnlyConfigFlags: UInt64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7)
+  public static let supervisorOnlyConfigFlags: UInt64 = configInhibitVirtualUser
+    | configInhibitVirtualSupervisor | configInhibitUser | configInhibitMachine
   /// sbi_pmu_counter_start flag: load initial_value as counting starts.
   public static let startSetInitialValue: UInt64 = 1
   /// sbi_pmu_counter_stop flag: forget the counter's event mapping.
@@ -137,8 +149,10 @@ public struct Rv64LockupCounter: Equatable, Sendable {
   public var counterMask: UInt64 { width == 64 ? .max : (UInt64(1) << UInt64(width)) - 1 }
   /// The longest period the counter can be given: it is loaded with the
   /// period's negation, whose top implemented bit stays set until overflow.
+  /// Exactly half the modulus is valid; at that period the initial value is
+  /// precisely the top-bit pattern and overflow clears it after half a wrap.
   @_semantics("tarwin.context.any")
-  public var longestPeriod: UInt64 { (UInt64(1) << UInt64(width - 1)) - 1 }
+  public var longestPeriod: UInt64 { UInt64(1) << UInt64(width - 1) }
 }
 
 /// Which cycle event the counter was configured to count. Reference cycles

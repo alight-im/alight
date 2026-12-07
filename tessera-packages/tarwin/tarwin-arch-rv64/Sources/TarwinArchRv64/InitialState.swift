@@ -25,7 +25,7 @@ public struct RvInitialState {
 
   /// The leaf that translates one user page whether the memory composition
   /// published it as a base page, a replicated Svnapot translation or a
-  /// transparent 2 MiB/1 GiB leaf. RISC-V uses the same R/W/X/U permission
+  /// transparent large leaf. RISC-V uses the same R/W/X/U permission
   /// positions at every leaf level, so the caller validates rights after this
   /// lookup rather than accidentally requiring base-page backing.
   @_semantics("tarwin.context.any")

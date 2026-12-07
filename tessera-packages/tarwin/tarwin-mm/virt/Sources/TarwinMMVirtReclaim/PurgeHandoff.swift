@@ -324,8 +324,9 @@ public struct VirtVolatilePurgeBatchReport: Equatable, Sendable {
 /// virtual-memory director. The candidate walk, stopping discipline and
 /// compressed-pool accounting match the unjoined batch exactly: selection is
 /// tarwin-mm's intrusive volatile class, a successful discard unlinks the
-/// object when its backing is gone, and a refusal or blocked head ends the
-/// batch rather than reselecting the same evidence.
+/// object when its backing is gone, and a refusal rotates the blocked head
+/// inside a fixed object quantum rather than rescanning or starving the rest
+/// of the class.
 ///
 /// For every selected object the composition runs three exact phases:
 ///
@@ -339,8 +340,8 @@ public struct VirtVolatilePurgeBatchReport: Equatable, Sendable {
 ///    that does not exist. Any page still draining means the object cannot
 ///    be discarded in this quantum; because purge is opportunistic pressure
 ///    work, the transfers prepared for that object are cancelled before the
-///    batch stops, reopening admission while completed revocations remain
-///    real progress;
+///    victim rotates behind the class, reopening admission while completed
+///    revocations remain real progress;
 /// 2. only when every backing page of the object is `readyForMutation` does
 ///    tarwin-mm's object-granular volatile discard run, with the compressed
 ///    pool and swap ledger present so volatile objects in every backing
@@ -372,7 +373,13 @@ public func executeVirtVolatilePurgeBatch(
   invalidate: (VirtShareEntry) -> Bool
 ) -> VirtVolatilePurgeBatchReport {
   var report = VirtVolatilePurgeBatchReport()
-  while report.pagesDiscarded < pages {
+  let indexedObjects = UInt64(space.volatileReclaimCandidateCount())
+  let mechanismLimit = UInt64(volatilePurgeBatchExecutionLimit())
+  let objectLimit = indexedObjects < mechanismLimit ? indexedObjects : mechanismLimit
+  report.exhaustedCandidates = indexedObjects == 0
+  var invariantFailure = false
+  var terminalCoordinationFailure = false
+  while report.pagesDiscarded < pages && report.objectsAttempted < objectLimit {
     guard let candidate = space.volatileReclaimCandidate() else {
       report.exhaustedCandidates = true
       break
@@ -383,13 +390,18 @@ public func executeVirtVolatilePurgeBatch(
       // handle here is an object-index invariant failure. It is still a
       // batch boundary: retrying would select the same head forever.
       report.discardRefusals += 1
-      report.blocked = true
+      invariantFailure = true
       break
     }
     guard info.pages <= backingScratch.count else {
       report.oversizedObjects += 1
-      report.blocked = true
-      break
+      if space.volatileReclaimCandidateCount() > 1,
+        !space.rotateVolatileReclaimCandidate()
+      {
+        invariantFailure = true
+        break
+      }
+      continue
     }
 
     var allReady = true
@@ -420,10 +432,22 @@ public func executeVirtVolatilePurgeBatch(
         director: director)
       report.incompleteTransferCancellations += cancellation.cancelled
       report.transferRefusals += cancellation.refusals
-      if refused { report.transferRefusals += 1 }
-      if !refused { report.objectsBlocked += 1 }
-      report.blocked = true
-      break
+      if refused {
+        // A transfer request or cancellation refusal is coordination evidence
+        // rather than ordinary victim ineligibility. Rotating to another object
+        // would hide a ledger/ownership invariant failure behind more work.
+        report.transferRefusals += 1
+        terminalCoordinationFailure = true
+        break
+      }
+      report.objectsBlocked += 1
+      if space.volatileReclaimCandidateCount() > 1,
+        !space.rotateVolatileReclaimCandidate()
+      {
+        invariantFailure = true
+        break
+      }
+      continue
     }
 
     let discarded = space.discardVolatile(
@@ -456,13 +480,27 @@ public func executeVirtVolatilePurgeBatch(
 
     guard discarded != 0 else {
       report.discardRefusals += 1
-      report.blocked = true
-      break
+      if space.volatileReclaimCandidateCount() > 1,
+        !space.rotateVolatileReclaimCandidate()
+      {
+        invariantFailure = true
+        break
+      }
+      continue
     }
     report.objectsDiscarded += 1
     report.pagesDiscarded += UInt64(discarded)
-    if finishRefused { break }
+    if finishRefused {
+      terminalCoordinationFailure = true
+      break
+    }
   }
+  report.exhaustedCandidates = report.exhaustedCandidates
+    || (report.objectsDiscarded != 0 && space.volatileReclaimCandidate() == nil)
+  report.blocked = invariantFailure || terminalCoordinationFailure
+    || (report.objectsDiscarded == 0
+      && (report.transferRefusals != 0 || report.discardRefusals != 0
+        || report.objectsBlocked != 0 || report.oversizedObjects != 0))
   _ = noteCompressedSegmentAccounting(
     directory: &directory, segmentIndex: poolSegment, segment: pool)
   return report

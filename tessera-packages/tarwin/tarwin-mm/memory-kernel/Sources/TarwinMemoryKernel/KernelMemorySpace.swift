@@ -70,6 +70,10 @@ public struct AddressSpaceRecord: ~Copyable {
   /// since it was last reported.
   var footprintChanged = false
   var footprintChangedNext = -1
+  /// Stamp of the memory-error victim collection that already contains this
+  /// address space. It is pass state under the memory lock, not backing or
+  /// process state; deduplication never scans the victim output list.
+  var memoryErrorStamp: UInt64 = 0
   /// Membership in the chain aging scans: live address spaces, and dying
   /// ones whose teardown is still memory work to do. Aging follows this
   /// chain, so an epoch never inspects free or retired capacity.
@@ -110,6 +114,36 @@ public struct DeviceFaultServiceAttempt {
     self.resolution = resolution
     self.waitForMemory = waitForMemory
   }
+}
+
+/// Result of retiring one user-memory frame after an uncorrectable memory
+/// error and terminating the processes that mapped it. Victim counts are
+/// unique generation-qualified address spaces, not translation aliases:
+/// every alias of the same process is still one termination and one crash
+/// report for the retired physical page.
+public enum KernelMemoryErrorRetirement: Equatable, Sendable {
+  /// The caller did not supply one victim slot per address-space slot. The
+  /// operation refused before revocation or backing mutation because it
+  /// could not prove exact victim collection without allocation.
+  case insufficientVictimStorage
+  /// The frame is free, unknown, or physical/device memory rather than RAM
+  /// owned as user memory by the object space. The machine-check owner must
+  /// classify that kind itself; unknown or kernel ownership panics.
+  case notUserMemory
+  /// Reverse frame ownership does not agree with backing state. This is
+  /// kernel-memory corruption evidence, not a user-memory termination.
+  case inconsistentOwnership
+  /// A processor or device translation revocation refused before backing
+  /// mutation. Object ownership is unchanged; already revoked translations
+  /// are absent and may be restored only by later faults.
+  case revocationRefused
+  /// The frame had already been failed and retired. Victims are deliberately
+  /// not reported again: a repeated machine-check report must not produce a
+  /// second termination or crash report for the same ownership edge.
+  case alreadyRetired
+  /// Backing was failed, the frame permanently retired, translations revoked
+  /// and `victims` unique address spaces handed to the termination operation.
+  case retired(owners: Int, victims: Int)
 }
 
 /// The kernel's Memory objects and user address spaces (Tarwin sections 12.2
@@ -177,6 +211,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   // Both under the memory lock.
   private let footprintStamp = Atomic<UInt64>(0)
   private let footprintChangedHead = Atomic<Int>(-1)
+  /// Monotonic stamp of uncorrectable-memory victim collections. It advances
+  /// only under the memory lock, so exact address-space deduplication costs
+  /// one stored word rather than a quadratic scan of the victim list.
+  private let memoryErrorPass = Atomic<UInt64>(0)
 
   /// The shared-virtual-addressing binding storage (section 13.12): one
   /// record for each (device, PASID) pair bound to a process's page tables
@@ -824,6 +862,68 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     }
   }
 
+  // MARK: User-copy memory tags
+
+  /// Validate the logical memory tags of every user granule `[pointer,
+  /// pointer + length)` touches before a kernel copy moves any byte. The
+  /// virtual lookup uses the architecturally untagged address; the expected
+  /// allocation tag is the low four bits of the pointer's top byte, matching
+  /// aarch64's logical tag field. Every mapping crossed by the copy is
+  /// resolved through complete backing ownership first, so a compressed,
+  /// swapped or demand-zero page is validated against its restored resident
+  /// tag metadata rather than being failed merely because its backing was
+  /// cold. The scan is exact: partial granules validate their backing
+  /// granule, a hole or wrong permission fails, and file backing whose tags
+  /// are not logically present fails closed. The work is the copy's pages.
+  ///
+  /// `write` is true for a kernel-to-user copy and false for user-to-kernel;
+  /// it both enforces the mapping permission and makes resolution provide a
+  /// private writable frame where copy-on-write requires one. False also
+  /// covers an absent or torn-down address space and unwired backing
+  /// ownership. This entry serializes itself, so it may be called from a
+  /// machine copy primitive as well as inside a memory call's existing
+  /// serialization.
+  @_semantics("tarwin.context.sleepable")
+  public func userCopyTagsValid(
+    slot: Int, pointer: UInt64, length: Int, write: Bool
+  ) -> Bool {
+    guard length >= 0 else { return false }
+    if length == 0 { return true }
+    let valid: Bool? = serialized {
+      guard slot >= 0, slot < spaceRecords.count else { return false }
+      gate.lock()
+      let live = spaceRecords[slot].state == AddressSpaceRecord.live
+      gate.unlock()
+      guard live else { return false }
+
+      let pageBytes = UInt64(memory.objects.pageSize)
+      guard pageBytes != 0 else { return false }
+      // Backing cannot change inside this serialization, so resolution is
+      // once for each object page rather than once for every 16-byte granule.
+      var resolvedObject: MemoryObjectHandle? = nil
+      var resolvedPage = -1
+      return TarwinMM.userCopyTagsValid(pointer: UInt(pointer), length: length) { granule in
+        guard let mapping = spaces[slot].lookup(granule, write: write, execute: false)
+        else { return nil }
+        let objectPageWide = mapping.objectOffset / pageBytes
+        let granuleWide = (mapping.objectOffset % pageBytes) / UInt64(HeapTags.granuleBytes)
+        guard objectPageWide <= UInt64(Int.max), granuleWide <= UInt64(Int.max)
+        else { return nil }
+        let objectPage = Int(objectPageWide)
+        if mapping.object != resolvedObject || objectPage != resolvedPage {
+          guard let resolution = memory.resolveFault(
+            mapping.object, page: objectPage, writable: write
+          ), resolution != .exception else { return nil }
+          resolvedObject = mapping.object
+          resolvedPage = objectPage
+        }
+        return memory.objects.memoryTag(
+          mapping.object, page: objectPage, granule: Int(granuleWide))
+      }
+    }
+    return valid ?? false
+  }
+
   // MARK: Translations
 
   /// Collect every live address space's hardware access evidence into the
@@ -1034,6 +1134,12 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead)
+      // The fault path resolves through the address-space layer directly, so
+      // republish the pool's constant-time absolute accounting here rather
+      // than letting restoration be the one compressed-pool mutation the
+      // directory never hears about. Publication is harmless when the fault
+      // did not touch compressed backing.
+      unsafe composition.pointee.republishCompressedPoolAccounting()
       let disposition = unsafe translations.settle(slot: slot, outcome, objects: composition.pointee.objects)
       // Publishing this fault may have allocated intermediate tables even
       // when the backing was already resident or shared, a change no
@@ -1091,7 +1197,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   /// Evacuate one ordinary resident object-space frame slot (not a physical
   /// address; the platform memory owner performs that conversion) for
-  /// memory-health retirement (section 13.14). The memory object layer copies
+  /// memory-health retirement (section 18.5). The memory object layer copies
   /// bytes, tags and backing metadata exactly once; this composition supplies the required proof that
   /// neither a processor nor a device can still translate the old frame by
   /// applying the same all-consumer, object-sharer revocation protocol used
@@ -1120,6 +1226,119 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       }
     }
     return result ?? nil
+  }
+
+  /// Add every live address space mapping `page` of `owner` to the victim
+  /// list of one memory-error pass. `owner` is a backing object entry that
+  /// names the failed frame; shared slices over it are windows of the same
+  /// backing and must count as mappings too. The object-share index bounds
+  /// the walk to objects sharing this frame and the address spaces mapping
+  /// those objects; victim deduplication is the per-pass stamp, never a scan
+  /// of victims already collected. Inside `serialized`.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock; victim storage is caller-owned and has
+  // one slot per address-space slot, proved by the public operation.
+  @_semantics("tarwin.context.any")
+  private func noteMemoryErrorVictims(
+    of owner: MemoryObjectHandle, page: Int, stamp: UInt64,
+    victims: UnsafeMutableBufferPointer<UInt64>, count: inout Int
+  ) {
+    let size = UInt64(unsafe composition.pointee.objects.pageSize)
+    unsafe composition.pointee.objects.forEachFrameSharer(of: owner, pageRange: page..<page + 1) {
+      sharer, pages in
+      var at = objectHeads[objectBucket(sharer)]
+      while at != -1 {
+        let space = shares[at].space
+        if shares[at].object == sharer,
+          space >= 0, space < spaceRecords.count,
+          spaceRecords[space].memoryErrorStamp != stamp,
+          spaces[space].objectRangeIsMapped(
+            sharer, offset: UInt64(pages.lowerBound) * size, length: UInt64(pages.count) * size)
+        {
+          gate.lock()
+          let live = spaceRecords[space].state == AddressSpaceRecord.live
+          let generation = spaceRecords[space].generation
+          gate.unlock()
+          if live, count < victims.count {
+            spaceRecords[space].memoryErrorStamp = stamp
+            unsafe victims[count] = UInt64(generation) << 32 | UInt64(space + 1)
+            count += 1
+          }
+        }
+        at = shares[at].objectNext
+      }
+    }
+  }
+
+  /// Retire one user RAM frame after an uncorrectable memory error and
+  /// terminate every process that mapped it (Tarwin section 18.5). `frame`
+  /// is the object-space frame slot and `physicalPage` the physical address
+  /// of that slot; the platform memory owner supplies both halves of the
+  /// same conversion. `victims` must have one slot for every address-space
+  /// slot of this memory space. Requiring that fixed capacity up front is
+  /// deliberate: victim collection cannot allocate, and an operation that
+  /// cannot name every process it must terminate must not begin.
+  ///
+  /// The memory lock first collects the exact mapping victims, revokes every
+  /// processor and device translation of every backing owner, marks the
+  /// backing failed and permanently retires the frame. Only after that lock
+  /// is released does this operation call `terminateVictim` once for each
+  /// generation-qualified address-space name. Termination therefore cannot
+  /// invert memory and process lifetime locks. The callback answers false
+  /// when the exact process generation has already ended or is already
+  /// terminating; it owns the `Crashed` termination and the section 28.4
+  /// crash report whose cause is `MemoryError` and whose evidence names
+  /// `physicalPage`.
+  ///
+  /// Nil means the caller cannot enter the memory lock. Refusals before
+  /// `.retired` do not invoke the termination callback. `.alreadyRetired`
+  /// suppresses repeat victim reports for the same failure edge. A process
+  /// that maps the already failed object later is not retroactively killed
+  /// by this operation; its access fails as backing failure rather than
+  /// receiving fabricated zero, file or stale bytes.
+  // Invariant: as for `evacuateResidentFrameForRetirement`; victim storage
+  // is the caller's for the whole operation and is written only inside its
+  // count capacity.
+  @_semantics("tarwin.context.sleepable")
+  public func retireUncorrectableUserFrame<T: KernelAddressTranslations>(
+    _ frame: Int, physicalPage: UInt64,
+    victims: UnsafeMutableBufferPointer<UInt64>, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    terminateVictim: (UInt64, UInt64) -> Bool
+  ) -> KernelMemoryErrorRetirement? {
+    guard victims.count >= spaceRecords.count else { return .insufficientVictimStorage }
+    var victimCount = 0
+    let result: ResidentFrameFailure? = serialized {
+      var stamp = memoryErrorPass.wrappingAdd(1, ordering: .relaxed).newValue
+      if stamp == 0 { stamp = memoryErrorPass.wrappingAdd(1, ordering: .relaxed).newValue }
+      return unsafe composition.pointee.objects.failResidentFrameForUncorrectableError(
+        frame,
+        revokeTranslations: { object, pages in
+          revokeTranslations(
+            .all, of: object, pageRange: pages, translations: translations,
+            invalidateDevice: invalidateDevice)
+        },
+        visitOwner: { object, page in
+          unsafe noteMemoryErrorVictims(
+            of: object, page: page, stamp: stamp, victims: victims, count: &victimCount)
+        })
+    }
+    guard let failure = result else { return nil }
+    switch failure {
+    case .notResident:
+      return .notUserMemory
+    case .inconsistentOwnership:
+      return .inconsistentOwnership
+    case .revocationRefused:
+      return .revocationRefused
+    case .alreadyFailed(_):
+      return .alreadyRetired
+    case .failed(let owners):
+      for index in 0..<victimCount {
+        _ = terminateVictim(unsafe victims[index], physicalPage)
+      }
+      return .retired(owners: owners, victims: victimCount)
+    }
   }
 
   /// The object and page behind `address` in the address space `map`
@@ -1290,6 +1509,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead)
+      // Device-fault service uses the same direct address-space backing path
+      // as a processor fault. Republish absolute compressed-pool accounting
+      // after restoration or copy-on-write materialization, whether or not
+      // this particular request touched compressed storage.
+      unsafe composition.pointee.republishCompressedPoolAccounting()
       let noFreeFrames = unsafe composition.pointee.objects.freeOrdinaryPages() == 0
       return DeviceFaultServiceAttempt(
         resolution: resolution,

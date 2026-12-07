@@ -59,6 +59,16 @@ public struct SwapFileGeometry: Equatable, Sendable {
     let (value, overflow) = slots.multipliedReportingOverflow(by: stride)
     return overflow ? UInt64.max : value
   }
+
+  /// Adopt newly extended backing. The TRFS owner calls this only after the
+  /// file already covers `target` slots durably enough for encrypted
+  /// write-out; growth never relocates existing slots and never shrinks
+  /// beneath them. False changes nothing.
+  public mutating func adoptGrowth(to target: UInt64) -> Bool {
+    guard target >= slots, target <= ceiling else { return false }
+    slots = target
+    return true
+  }
 }
 
 /// The boot sizing of the swap file (decision RC-009): slots for one
@@ -85,7 +95,12 @@ public func swapFileSizing(totalPages: UInt64) -> (initialSlots: UInt64, ceiling
 /// of slots still exists. Doubling keeps the growth logarithmic in the
 /// machine's pressure history rather than proportional to it.
 public func swapGrowthTarget(geometry: SwapFileGeometry, freeSlots: UInt64) -> UInt64 {
-  if freeSlots * 8 >= geometry.slots { return geometry.slots }
+  // `freeSlots * 8 < slots` is the policy ratio, but the multiplication can
+  // overflow for very large boot configurations. Comparing against
+  // ceil(slots / 8) is the same strict inequality in overflow-free integer
+  // arithmetic, so scale changes the input magnitude rather than correctness.
+  let growthFloor = geometry.slots / 8 + (geometry.slots % 8 == 0 ? 0 : 1)
+  if freeSlots >= growthFloor { return geometry.slots }
   var target = geometry.slots
   if target <= geometry.ceiling / 2 {
     target *= 2

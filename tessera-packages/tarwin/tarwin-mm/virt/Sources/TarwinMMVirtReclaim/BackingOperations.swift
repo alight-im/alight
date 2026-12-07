@@ -136,8 +136,6 @@ public func executeVirtBackingOperationCompletion(
     return .resolvedUnchanged
   }
 
-  guard let providers = composition.backingProviders else { return .failed }
-
   // Replacement-producing operations consume one free ordinary frame.
   // Checking before resolution is what lets the director distinguish
   // reclamation pressure from corruption: the memory owner's resolution
@@ -149,20 +147,10 @@ public func executeVirtBackingOperationCompletion(
     break
   }
 
-  let resolution = unsafe composition.objects.resolveFault(
+  guard let resolution = composition.resolveFault(
     object, page: page, writable: writable,
-    frameScratch: providers.frameScratch,
-    compressedPool: &providers.compressedPool.pointee,
-    ledger: &providers.swapLedger.pointee,
-    key: providers.swapKey.pointee,
-    swapInput: providers.swapInput,
-    compressedScratch: providers.compressedScratch,
-    nonceScratch: providers.nonceScratch,
-    pinFilePage: providers.pinFilePage,
-    unpinFilePage: providers.unpinFilePage,
-    upgradeFilePage: providers.upgradeFilePage,
-    fileReadAhead: fileReadAhead,
-    placement: placement)
+    fileReadAhead: fileReadAhead, placement: placement)
+  else { return .failed }
   guard resolution != .exception else { return .failed }
 
   guard let after = composition.objects.backingIdentity(of: object, page: page)

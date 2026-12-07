@@ -83,6 +83,13 @@ private final class CompileMemoryWorld {
 private final class CompileMachine: CompileServiceCodeMachine {
   let objects: UnsafePointer<MemoryObjectSpace>
   var failReads = false
+  var failDeviceKeyCopy = false
+  var trustedDevicePublicKey: [UInt8]?
+  var spaceOwners: [UInt: UInt64] = [:]
+  var spaceTrains: [UInt: TarwinTrainVersion] = [:]
+  var signedMask: UInt64 = 0
+  var jobCeiling: UInt64 = 0
+  let testTrain = TarwinTrainVersion(year: 26, month: 11, week: 1)!
   var chunkLengths: [Int] = []
   var revoked: [(base: UInt64, size: UInt64)] = []
   var destroyed: [MemoryObjectHandle] = []
@@ -105,6 +112,40 @@ private final class CompileMachine: CompileServiceCodeMachine {
     revoked.append((base: base, size: size))
   }
 
+  func copyLocalDevicePublicKey(into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard !failDeviceKeyCopy, let trustedDevicePublicKey,
+      trustedDevicePublicKey.count == output.count
+    else { return false }
+    return trustedDevicePublicKey.withUnsafeBytes { key in
+      output.copyMemory(from: key)
+      return true
+    }
+  }
+
+  func own(space: UnsafeMutablePointer<UserAddressSpace>, process: UInt64) {
+    spaceOwners[UInt(bitPattern: space)] = process
+  }
+
+  func spaceIsCompileServiceCreator(
+    _ space: UnsafePointer<UserAddressSpace>, process: UInt64
+  ) -> Bool {
+    spaceOwners[UInt(bitPattern: space)] == process
+  }
+
+  func setTrain(space: UnsafeMutablePointer<UserAddressSpace>, train: TarwinTrainVersion) {
+    spaceTrains[UInt(bitPattern: space)] = train
+  }
+
+  func train(in space: UnsafePointer<UserAddressSpace>) -> TarwinTrainVersion? {
+    spaceTrains[UInt(bitPattern: space)]
+  }
+
+  func effectiveEntitlements(
+    in space: UnsafePointer<UserAddressSpace>
+  ) -> CompileServiceTargetEntitlements {
+    CompileServiceTargetEntitlements(signedMask: signedMask, jobCeiling: jobCeiling)
+  }
+
   func destroyCodeObject(_ object: MemoryObjectHandle) {
     destroyed.append(object)
   }
@@ -117,10 +158,10 @@ private final class CompileDeviceKeys {
   var keyring: KernelKeyring
   let pair: DeviceSigningKeyPair
 
-  init() throws {
+  init(seed: UInt8 = 0) throws {
     storage = .allocate(capacity: 8)
     guard var keyring = KernelKeyring(storage: storage) else { throw CancellationError() }
-    var byte: UInt8 = 0
+    var byte = seed
     guard
       let pair = keyring.generateDeviceSigningKeys(fill: { output in
         byte &+= 1
@@ -184,6 +225,8 @@ private func makeCode(
   pages: UInt64 = 2, role: CompileServiceRole, proof: CompileServiceRoleProof,
   machine: CompileMachine
 ) throws -> CompileServiceCodeMemory<CompileMachine> {
+  machine.own(space: world.space, process: proof.process)
+  machine.setTrain(space: world.space, train: machine.testTrain)
   guard
     let code = CompileServiceCodeMemory(
       id: 91, kind: kind, architecture: .x64, pageCount: pages,
@@ -233,26 +276,25 @@ private func sealCode(
   _ code: inout CompileServiceCodeMemory<CompileMachine>,
   world: CompileMemoryWorld, role: CompileServiceRole,
   proof: CompileServiceRoleProof, keys: CompileDeviceKeys,
-  corruptSignature: Bool = false
+  machine: CompileMachine, corruptSignature: Bool = false
 ) throws -> CompileServiceCodeMemorySealResult {
   let digest = try XCTUnwrap(code.measuredDigest)
   var signed = try XCTUnwrap(
     keys.sign(
       kind: code.security.kind, architecture: code.security.architecture,
-      train: TarwinTrainVersion(year: 26, month: 11, week: 1)!,
+      train: machine.testTrain,
       pageBytes: code.security.pageBytes, pageCount: code.security.pageCount,
       digest: digest))
   if corruptSignature { signed.signature[17] ^= 1 }
+  machine.trustedDevicePublicKey = signed.publicKey
   var work = [Int32](repeating: 0, count: 2048)
-  return signed.publicKey.withUnsafeBytes { publicKey in
-    signed.signature.withUnsafeBytes { signature in
-      work.withUnsafeMutableBufferPointer { work in
-        code.sealWithDeviceSignature(
-          by: proof, role: role,
-          train: TarwinTrainVersion(year: 26, month: 11, week: 1)!,
-          publicKey: publicKey, signature: signature, work: work,
-          objects: UnsafePointer(world.objects))
-      }
+  return signed.signature.withUnsafeBytes { signature in
+    work.withUnsafeMutableBufferPointer { work in
+      code.sealWithDeviceSignature(
+        by: proof, role: role,
+        train: machine.testTrain,
+        signature: signature, work: work,
+        objects: UnsafePointer(world.objects))
     }
   }
 }
@@ -359,7 +401,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     let keys = try CompileDeviceKeys()
     XCTAssertEqual(
       try sealCode(
-        &code, world: world, role: role, proof: proof, keys: keys), .sealed)
+        &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
     XCTAssertEqual(world.objects.pointee.info(code.backing)?.sealed, true)
     XCTAssertEqual(code.security.state, .sealed)
     let byte: [UInt8] = [1]
@@ -374,8 +416,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
       code.mapExecutable(
         in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
         fixedBase: nil, dynamicBase: (1 << 40) + 17,
-        wanted: MappingRights(writable: false, executable: true, user: true),
-        localDevice: true, targetSignedMask: 0, targetJobCeiling: 0),
+        wanted: MappingRights(writable: false, executable: true, user: true)),
       .placementFailed)
     XCTAssertEqual(code.security.executableMappings, 0)
 
@@ -383,8 +424,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     let result = code.mapExecutable(
       in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
       fixedBase: nil, dynamicBase: base,
-      wanted: MappingRights(writable: false, executable: true, user: true),
-      localDevice: true, targetSignedMask: 0, targetJobCeiling: 0)
+      wanted: MappingRights(writable: false, executable: true, user: true))
     XCTAssertEqual(result, .mapped(at: base))
     XCTAssertNotNil(world.space.pointee.lookup(base, write: false, execute: true))
     XCTAssertNil(world.space.pointee.lookup(base, write: true, execute: false))
@@ -405,24 +445,144 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     let keys = try CompileDeviceKeys()
     XCTAssertEqual(
       try sealCode(
-        &code, world: world, role: role, proof: proof, keys: keys), .sealed)
+        &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
 
     let rights = MappingRights(writable: false, executable: true, user: true)
     let base: UInt64 = 1 << 40
+    machine.signedMask = 1
     XCTAssertEqual(
       code.mapExecutable(
         in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
         fixedBase: nil, dynamicBase: base,
-        wanted: rights, localDevice: true, targetSignedMask: 1, targetJobCeiling: 0),
+        wanted: rights),
       .entitlementMissing)
     XCTAssertNil(world.space.pointee.lookup(base, write: false, execute: true))
     XCTAssertEqual(code.security.executableMappings, 0)
+    machine.jobCeiling = 1
     XCTAssertEqual(
       code.mapExecutable(
         in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
         fixedBase: nil, dynamicBase: base,
-        wanted: rights, localDevice: true, targetSignedMask: 1, targetJobCeiling: 1),
+        wanted: rights),
       .mapped(at: base))
+  }
+
+  func testAnExecutableMappingCannotReplaySealedBytesAsAnotherTrain() throws {
+    let world = try CompileMemoryWorld()
+    let (role, proof) = try compileRole()
+    let machine = CompileMachine(objects: UnsafePointer(world.objects))
+    var code = try makeCode(in: world, pages: 1, role: role, proof: proof, machine: machine)
+    _ = try fillCode(&code, world: world, role: role, proof: proof)
+    _ = try measureCode(&code, role: role, proof: proof)
+    let keys = try CompileDeviceKeys()
+    XCTAssertEqual(
+      try sealCode(
+        &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
+
+    let base: UInt64 = 1 << 40
+    let rights = MappingRights(writable: false, executable: true, user: true)
+    machine.setTrain(
+      space: world.space,
+      train: try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 2)))
+    XCTAssertEqual(
+      code.mapExecutable(
+        in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
+        fixedBase: nil, dynamicBase: base,
+        wanted: rights),
+      .trainMismatched)
+    XCTAssertNil(world.space.pointee.lookup(base, write: false, execute: true))
+    XCTAssertEqual(code.security.executableMappings, 0)
+
+    machine.setTrain(space: world.space, train: machine.testTrain)
+    XCTAssertEqual(
+      code.mapExecutable(
+        in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
+        fixedBase: nil, dynamicBase: base,
+        wanted: rights),
+      .mapped(at: base))
+  }
+
+  func testAWritableMappingInAnotherProcessSpaceIsNotCreatorEvidence() throws {
+    let world = try CompileMemoryWorld()
+    let foreignWorld = try CompileMemoryWorld()
+    let (role, proof) = try compileRole()
+    let machine = CompileMachine(objects: UnsafePointer(world.objects))
+    var code = try makeCode(in: world, role: role, proof: proof, machine: machine)
+    machine.own(space: foreignWorld.space, process: proof.process + 1)
+
+    let base: UInt64 = 1 << 40
+    XCTAssertNil(
+      code.mapWritable(
+        in: UnsafePointer(foreignWorld.space), objects: UnsafePointer(world.objects),
+        fixedBase: nil, dynamicBase: base, by: proof, role: role))
+    XCTAssertNil(foreignWorld.space.pointee.lookup(base, write: true, execute: false))
+    XCTAssertEqual(code.security.writableMappings, 0)
+
+    XCTAssertEqual(
+      code.mapWritable(
+        in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
+        fixedBase: nil, dynamicBase: base, by: proof, role: role), base)
+    XCTAssertEqual(code.security.writableMappings, 1)
+  }
+
+  func testUnavailableDeviceIdentitySealsNothingAndTheSealCanBeRetried() throws {
+    let world = try CompileMemoryWorld()
+    let (role, proof) = try compileRole()
+    let machine = CompileMachine(objects: UnsafePointer(world.objects))
+    var code = try makeCode(in: world, pages: 1, role: role, proof: proof, machine: machine)
+    _ = try fillCode(&code, world: world, role: role, proof: proof)
+    _ = try measureCode(&code, role: role, proof: proof)
+    let keys = try CompileDeviceKeys()
+    machine.failDeviceKeyCopy = true
+
+    XCTAssertEqual(
+      try sealCode(&code, world: world, role: role, proof: proof, keys: keys, machine: machine),
+      .deviceIdentityUnavailable)
+    XCTAssertEqual(world.objects.pointee.info(code.backing)?.sealed, false)
+    XCTAssertEqual(code.security.state, .frozen)
+
+    machine.failDeviceKeyCopy = false
+    XCTAssertEqual(
+      try sealCode(&code, world: world, role: role, proof: proof, keys: keys, machine: machine),
+      .sealed)
+    XCTAssertEqual(world.objects.pointee.info(code.backing)?.sealed, true)
+    XCTAssertEqual(code.security.state, .sealed)
+  }
+
+  func testAValidSignatureUnderAProducerChosenKeyIsNotDeviceEvidence() throws {
+    let world = try CompileMemoryWorld()
+    let (role, proof) = try compileRole()
+    let machine = CompileMachine(objects: UnsafePointer(world.objects))
+    var code = try makeCode(in: world, pages: 1, role: role, proof: proof, machine: machine)
+    _ = try fillCode(&code, world: world, role: role, proof: proof)
+    _ = try measureCode(&code, role: role, proof: proof)
+    let deviceKeys = try CompileDeviceKeys()
+    let attackerKeys = try CompileDeviceKeys(seed: 91)
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let digest = try XCTUnwrap(code.measuredDigest)
+    let deviceSigned = try XCTUnwrap(
+      deviceKeys.sign(
+        kind: code.security.kind, architecture: code.security.architecture,
+        train: train, pageBytes: code.security.pageBytes,
+        pageCount: code.security.pageCount, digest: digest))
+    let attackerSigned = try XCTUnwrap(
+      attackerKeys.sign(
+        kind: code.security.kind, architecture: code.security.architecture,
+        train: train, pageBytes: code.security.pageBytes,
+        pageCount: code.security.pageCount, digest: digest))
+    machine.trustedDevicePublicKey = deviceSigned.publicKey
+
+    var work = [Int32](repeating: 0, count: 2048)
+    let result = attackerSigned.signature.withUnsafeBytes { signature in
+      work.withUnsafeMutableBufferPointer { work in
+        code.sealWithDeviceSignature(
+          by: proof, role: role, train: train, signature: signature, work: work,
+          objects: UnsafePointer(world.objects))
+      }
+    }
+    XCTAssertEqual(result, .signatureInvalid)
+    XCTAssertEqual(code.security.state, .invalid)
+    XCTAssertEqual(world.objects.pointee.info(code.backing)?.sealed, true)
   }
 
   func testABadDeviceSignatureInvalidatesSecurityWhileBackingFailsClosed() throws {
@@ -436,7 +596,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     XCTAssertEqual(
       try sealCode(
         &code, world: world, role: role, proof: proof, keys: keys,
-        corruptSignature: true), .signatureInvalid)
+        machine: machine, corruptSignature: true), .signatureInvalid)
     XCTAssertEqual(code.security.state, .invalid)
     XCTAssertEqual(world.objects.pointee.info(code.backing)?.sealed, true)
     let byte: [UInt8] = [1]
@@ -450,8 +610,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
       code.mapExecutable(
         in: UnsafePointer(world.space), objects: UnsafePointer(world.objects),
         fixedBase: nil, dynamicBase: 1 << 40,
-        wanted: MappingRights(writable: false, executable: true, user: true),
-        localDevice: true, targetSignedMask: 0, targetJobCeiling: 0),
+        wanted: MappingRights(writable: false, executable: true, user: true)),
       .notSealed)
   }
 
@@ -495,7 +654,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     let keys = try CompileDeviceKeys()
     XCTAssertEqual(
       try sealCode(
-        &code, world: world, role: role, proof: proof, keys: keys), .sealed)
+        &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
 
     let page = CompileMemoryWorld.page
     var frame = Array(content[0..<page])
@@ -535,7 +694,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
     let keys = try CompileDeviceKeys()
     XCTAssertEqual(
       try sealCode(
-        &code, world: world, role: role, proof: proof, keys: keys), .sealed)
+        &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
 
     let storage = UnsafeMutableRawBufferPointer.allocate(
       byteCount: CompileMemoryWorld.page + 128, alignment: CompileMemoryWorld.page)
@@ -569,7 +728,7 @@ final class CompileServiceCodeMemoryTests: XCTestCase {
       let keys = try CompileDeviceKeys()
       XCTAssertEqual(
         try sealCode(
-          &code, world: world, role: role, proof: proof, keys: keys), .sealed)
+          &code, world: world, role: role, proof: proof, keys: keys, machine: machine), .sealed)
       let page = CompileMemoryWorld.page
       var frame = Array(content[0..<page])
       var witnesses = [UInt8](repeating: 0, count: 4096)

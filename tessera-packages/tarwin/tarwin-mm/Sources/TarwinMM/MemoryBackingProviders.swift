@@ -10,6 +10,16 @@ public enum BackgroundCompactionOutcome: UInt8, Equatable, Sendable {
   case failed = 3
 }
 
+/// Publish one compressed pool's maintained absolute accounting after a
+/// backing mutation. Arguments are the stable segment identity, live
+/// compressed bytes and live compressed-block cardinality. The callback runs
+/// inside the memory owner's serialization and must be bounded; it is for
+/// fixed directory or watermark accounting, never for allocation, I/O or a
+/// scan of compressed-block history.
+public typealias CompressedPoolAccounting = (
+  _ segment: UInt64, _ liveBytes: UInt64, _ liveBlocks: UInt64
+) -> Void
+
 /// Caller-owned backing-provider wiring for one serialized memory
 /// composition. Every pointer and buffer must remain pinned and exclusively
 /// owned by that composition for the composition's lifetime. The providers
@@ -35,6 +45,13 @@ public struct MemoryBackingProviders {
   public let pinFilePage: FilePagePin?
   public let unpinFilePage: FilePageUnpin?
   public let upgradeFilePage: FilePageUpgrade?
+  /// Optional serialized accounting consumer. It is invoked only after an
+  /// operation that can add, move, restore or drop compressed backing, with
+  /// the segment's own maintained totals. Keeping this edge at the provider
+  /// boundary prevents faults, writes and object destruction from silently
+  /// desynchronizing a pool directory that only compression maintenance
+  /// updates.
+  public let compressedPoolAccounting: CompressedPoolAccounting?
 
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
@@ -53,7 +70,8 @@ public struct MemoryBackingProviders {
     zstdWorkspace: UnsafeMutablePointer<ZstdWorkspace>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    compressedPoolAccounting: CompressedPoolAccounting? = nil
   ) {
     // Invariant: the caller keeps this storage allocated while the providers
     // are used; it is only stored here.
@@ -88,10 +106,34 @@ public struct MemoryBackingProviders {
     self.pinFilePage = pinFilePage
     self.unpinFilePage = unpinFilePage
     self.upgradeFilePage = upgradeFilePage
+    self.compressedPoolAccounting = compressedPoolAccounting
   }
 }
 
 extension MemoryComposition {
+  /// Republish the compressed pool's maintained totals after a mutation
+  /// window. There is deliberately no dirty bit: the publication is constant
+  /// time and absolute, so repeating unchanged evidence is harmless while
+  /// trying to infer dirtiness per operation would recreate the fragile
+  /// accounting edge this hook exists to close.
+  private func noteCompressedPoolAccounting(_ providers: MemoryBackingProviders) {
+    guard let accounting = providers.compressedPoolAccounting else { return }
+    let pool = unsafe providers.compressedPool
+    accounting(
+      unsafe pool.pointee.identity,
+      UInt64(unsafe pool.pointee.usedBytes),
+      UInt64(unsafe pool.pointee.liveBlockCount))
+  }
+
+  /// Republish maintained compressed-pool totals for callers whose exact
+  /// ownership composition reaches the object or address-space layer directly.
+  /// The publication is constant time and absolute; callers do not need to
+  /// know whether a particular fault, unmap or teardown fragment changed the
+  /// pool. nil backing ownership has no compressed pool to publish.
+  public func republishCompressedPoolAccounting() {
+    guard let providers = backingProviders else { return }
+    noteCompressedPoolAccounting(providers)
+  }
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
   // for this call by its contract, or this structure's own storage and
   // addresses inside it. They are formed, compared or handed on here, with
@@ -101,7 +143,8 @@ extension MemoryComposition {
     _ providers: MemoryBackingProviders, _ object: MemoryObjectHandle, offset: Int,
     into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    unsafe objects.read(
+    defer { noteCompressedPoolAccounting(providers) }
+    return unsafe objects.read(
       object, offset: offset, into: output, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
@@ -146,6 +189,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func resizeObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
     guard let providers = backingProviders else { return objects.resize(object, pages: pages) }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.resize(
       object, pages: pages, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
@@ -158,6 +202,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func destroyObject(_ object: MemoryObjectHandle) -> Bool {
     guard let providers = backingProviders else { return objects.destroy(object) }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.destroy(
       object, compressedPool: &providers.compressedPool.pointee,
       swapLedger: &providers.swapLedger.pointee, unpinFilePage: providers.unpinFilePage)
@@ -170,6 +215,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func commitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.commit(object, pageRange: pageRange) }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.commit(
       object, pageRange: pageRange, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
@@ -200,6 +246,7 @@ extension MemoryComposition {
     _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
     guard let providers = backingProviders else { return unsafe objects.write(object, offset: offset, from: input) }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.write(
       object, offset: offset, from: input, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
@@ -216,6 +263,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func decommitObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.decommit(object, pageRange: pageRange) }
+    defer { noteCompressedPoolAccounting(providers) }
     if let pinFilePage = providers.pinFilePage, let unpinFilePage = providers.unpinFilePage,
       let upgradeFilePage = providers.upgradeFilePage
     {
@@ -230,7 +278,10 @@ extension MemoryComposition {
   }
 
   /// Resolve one object fault through the composition's complete backing
-  /// ownership. nil means backing ownership was never wired; unlike
+  /// ownership. `placement` is the transparent large-page extent evidence of
+  /// the faulting mapping and constrains any replacement frame allocation;
+  /// it is not a widening of the faulted page's ownership operation. nil
+  /// means backing ownership was never wired; unlike
   /// ObjectFaultResolution.exception it describes a composition error rather
   /// than a caller fault.
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
@@ -240,9 +291,11 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func resolveFault(
     _ object: MemoryObjectHandle, page: Int, writable: Bool,
-    fileReadAhead: FileReadAheadContext? = nil
+    fileReadAhead: FileReadAheadContext? = nil,
+    placement: LargePagePlacement? = nil
   ) -> ObjectFaultResolution? {
     guard let providers = backingProviders else { return nil }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.resolveFault(
       object, page: page, writable: writable, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
@@ -250,11 +303,65 @@ extension MemoryComposition {
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-      fileReadAhead: fileReadAhead)
+      fileReadAhead: fileReadAhead, placement: placement)
+  }
+
+  /// Copy object bytes after validating their logical allocation tags,
+  /// restoring any compressed, swapped or file backing through the complete
+  /// backing ownership first. No byte is copied when restoration or any
+  /// touched granule's tag validation fails.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  public func readTaggedObject(
+    _ object: MemoryObjectHandle, offset: Int, tag: UInt8,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let providers = backingProviders else {
+      return unsafe objects.readTagged(object, offset: offset, tag: tag, into: output)
+    }
+    defer { noteCompressedPoolAccounting(providers) }
+    return unsafe objects.readTagged(
+      object, offset: offset, tag: tag, into: output, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+  }
+
+  /// Copy into object bytes after validating their logical allocation tags,
+  /// restoring and privately materializing backing as needed before the
+  /// first byte is written. No byte is written when permission, backing
+  /// restoration or tag validation fails.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract, or this structure's own storage and
+  // addresses inside it. They are formed, compared or handed on here, with
+  // any count attached no larger than the storage it describes; the callees
+  // answer for their own accesses.
+  public func writeTaggedObject(
+    _ object: MemoryObjectHandle, offset: Int, tag: UInt8,
+    from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard let providers = backingProviders else {
+      return unsafe objects.writeTagged(object, offset: offset, tag: tag, from: input)
+    }
+    defer { noteCompressedPoolAccounting(providers) }
+    return unsafe objects.writeTagged(
+      object, offset: offset, tag: tag, from: input, frameScratch: providers.frameScratch,
+      compressedPool: &providers.compressedPool.pointee,
+      ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+      swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+      nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+      unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
   }
 
   /// Pin pages for device access after restoring and privately materializing
   /// any compressed, swapped or file backing through composition ownership.
+  /// DMA may write, so shared file leases are upgraded and private file
+  /// backing copied before the pin becomes visible.
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
   // for this call by its contract, or this structure's own storage and
   // addresses inside it. They are formed, compared or handed on here, with
@@ -262,6 +369,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func pinObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let providers = backingProviders else { return objects.pin(object, pageRange: pageRange) }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.pin(
       object, pageRange: pageRange, frameScratch: providers.frameScratch,
       compressedPool: &providers.compressedPool.pointee,
@@ -297,6 +405,7 @@ extension MemoryComposition {
     _ object: MemoryObjectHandle, page: Int
   ) -> Bool {
     guard let providers = backingProviders else { return false }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.recompressCompressedPage(
       object, page: page, pool: &providers.compressedPool.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee,
@@ -330,6 +439,7 @@ extension MemoryComposition {
   // answer for their own accesses.
   public func backgroundCompactionStep(coldThreshold: UInt8) -> BackgroundCompactionOutcome {
     guard let providers = backingProviders else { return .noComposition }
+    defer { noteCompressedPoolAccounting(providers) }
     guard let candidate = unsafe objects.zstdRecompressionCandidate(
       pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
     else { return .noCandidate }
@@ -390,6 +500,7 @@ extension MemoryComposition {
     revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism? {
     guard let providers = backingProviders else { return nil }
+    defer { noteCompressedPoolAccounting(providers) }
     return unsafe objects.reclaimStep(
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,

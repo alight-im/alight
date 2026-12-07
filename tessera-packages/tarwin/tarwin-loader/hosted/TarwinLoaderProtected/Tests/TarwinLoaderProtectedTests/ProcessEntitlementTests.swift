@@ -14,9 +14,12 @@ final class ProcessEntitlementTests: XCTestCase {
     let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
     let layout = try XCTUnwrap(
       ResourceRightsDirectoryLayout(slotCount: 8, kindCount: 4, maximumRights: 0xff))
+    // Backing slot zero of each protected record table is the sacrificial
+    // speculation target, so usable capacity is one less than the backing
+    // the capacity arguments allocate.
     return try XCTUnwrap(
       HostedProtectedData(
-        machine: machine, imageCapacity: 1, processCapacity: processes, resources: layout))
+        machine: machine, imageCapacity: 2, processCapacity: processes + 1, resources: layout))
   }
 
   private func bit(_ entitlement: KernelEntitlement) -> UInt64 { 1 << UInt64(entitlement.rawValue) }

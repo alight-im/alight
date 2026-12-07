@@ -81,6 +81,9 @@ public enum ProcessImageRegister: Equatable {
   /// The registration carries a system-call interval and the process has
   /// one already, or the interval is not inside the image.
   case systemCallRange
+  /// The registration's retained signed bytes overlap the table's mutable
+  /// registration records, so they cannot remain immutable evidence.
+  case imageMemoryOverlaps
 }
 
 public struct ProcessImageTables: ~Copyable {
@@ -133,7 +136,9 @@ public struct ProcessImageTables: ~Copyable {
   }
 
   /// Register what the installer returned for the image bound at
-  /// `placement`. Anything but `.registered` changes nothing.
+  /// `placement`. The registration retains signed bytes for later trap
+  /// lookup, so its backing must be outside this table's mutable records.
+  /// Anything but `.registered` changes nothing.
   public mutating func register(
     _ registration: ImageLoadRegistration, placement: ImagePlacementReservation
   ) -> ProcessImageRegister {
@@ -142,6 +147,9 @@ public struct ProcessImageTables: ~Copyable {
     let at = firstEnding(above: range.lowerBound)
     if at < count, records[at].range.lowerBound < range.upperBound { return .overlaps }
     guard count < records.count else { return .full }
+    guard registration.exceptionTables.trap?.memoryDisjoint(from: pinnedBufferExtent(records))
+      ?? true
+    else { return .imageMemoryOverlaps }
 
     let tables = registration.exceptionTables
     let (index, indexFits) = Self.place(tables.unwindIndex, in: range)

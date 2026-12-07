@@ -31,7 +31,9 @@ final class Pressure: @unchecked Sendable {
     _ host: Host, processes: Int = 8, events eventCount: Int = 8, warning: UInt64 = 2,
     critical: UInt64 = 1, relief: UInt64 = 1, device: SwapDeviceClass = .phone,
     compressionColdness: UInt8 = .max, recompressionColdness: UInt8 = .max,
-    swapColdness: UInt8 = .max, agingWatermarks: ReclaimWatermarks? = nil
+    swapColdness: UInt8 = .max, agingWatermarks: ReclaimWatermarks? = nil,
+    reclaimOwnership: UnsafePointer<KernelMemoryReclaimOwnership>? = nil,
+    productionEntry: Bool = false
   ) {
     self.host = host
     records = .allocate(capacity: processes)
@@ -47,12 +49,24 @@ final class Pressure: @unchecked Sendable {
           warning: warning * size, critical: critical * size, relief: relief * size)!,
         victimSlots: victims, events: events))
     pointer = .allocate(capacity: 1)
-    pointer.initialize(
-      to: KernelMemoryPressure(
-        memory: host.memory, state: state, records: records, device: device,
-        compressionColdThreshold: compressionColdness, recompressionColdThreshold: recompressionColdness,
-        swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers),
-        agingWatermarks: agingWatermarks)!)
+    if productionEntry {
+      guard let agingWatermarks, let reclaimOwnership,
+        recompressionColdness == swapColdness,
+        let coldness = ColdnessThresholds(cold: compressionColdness, coldest: swapColdness)
+      else { fatalError("invalid production pressure fixture") }
+      pointer.initialize(
+        to: KernelMemoryPressure(
+          memory: host.memory, state: state, records: records, device: device,
+          coldness: coldness, backend: HostLock(sleepers: host.sleepers),
+          agingWatermarks: agingWatermarks, reclaimOwnership: reclaimOwnership)!)
+    } else {
+      pointer.initialize(
+        to: KernelMemoryPressure(
+          memory: host.memory, state: state, records: records, device: device,
+          compressionColdThreshold: compressionColdness, recompressionColdThreshold: recompressionColdness,
+          swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers),
+          agingWatermarks: agingWatermarks, reclaimOwnership: reclaimOwnership)!)
+    }
   }
 
   deinit {
@@ -375,6 +389,116 @@ final class PressureTests: XCTestCase {
 
   // MARK: Compressed-memory aging and background compaction (section 13.6)
 
+  private final class CompressedAccountingLog {
+    var rows: [(segment: UInt64, bytes: UInt64, blocks: UInt64)] = []
+  }
+
+  /// Compress the one mapped page at `base` through the production pressure
+  /// reclaim edge. Repeated steps are aging evidence, not a hidden scan.
+  private func compressMappedPage(_ host: Host, _ client: Client) -> Bool {
+    for _ in 0..<8 where host.translation(client.process, base) != nil {
+      guard
+        let step = host.memory.pointee.reclaimStep(
+          device: .laptop, coldThreshold: .max, translations: host.translations,
+          invalidateDevice: { device, pasid, base, size in
+            host.machine().invalidateDeviceTranslations(
+              device: device, pasid: pasid, base: base, size: size)
+          }),
+        step != .exhausted
+      else { return false }
+    }
+    return host.translation(client.process, base) == nil
+  }
+
+  /// Compression and fault restoration both mutate compressed-pool ownership
+  /// outside the maintenance pass. The provider accounting edge must publish
+  /// the segment's maintained absolute totals at both edges, or a pool
+  /// directory would remain correct only for reclaim-time compression.
+  func testCompressedPoolAccountingFollowsCompressionAndFaultRestoration() {
+    let log = CompressedAccountingLog()
+    let host = Host(
+      compressedPoolAccounting: { segment, bytes, blocks in
+        log.rows.append((segment: segment, bytes: bytes, blocks: blocks))
+      })
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [0x5150]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+
+    XCTAssertTrue(compressMappedPage(host, client))
+    guard let compressed = log.rows.last else {
+      return XCTFail("compression published no pool accounting")
+    }
+    XCTAssertEqual(compressed.segment, 41)
+    XCTAssertEqual(compressed.blocks, 1)
+    XCTAssertGreaterThan(compressed.bytes, 0)
+
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    guard let restored = log.rows.last else {
+      return XCTFail("fault restoration published no pool accounting")
+    }
+    XCTAssertEqual(restored.segment, 41)
+    XCTAssertEqual(restored.blocks, 0)
+    XCTAssertEqual(restored.bytes, 0)
+    XCTAssertEqual(client.read(object, count: 1), [0x5150])
+  }
+
+  /// Owner-aware background recompression is also a compressed-pool mutation:
+  /// zstd output replaces the block's byte extent while preserving its logical
+  /// identity. The kernel maintenance edge must republish absolute accounting
+  /// even though the batch executor runs below the composition wrapper.
+  func testBackgroundRecompressionPublishesCompressedPoolAccounting() {
+    let records = UnsafeMutableBufferPointer<SegmentRecord>.allocate(capacity: 1)
+    records.initialize(repeating: SegmentRecord())
+    var directory = CompressedPoolDirectory(records: records)
+    guard let directorySegment = directory.register(capacity: 4096) else {
+      return XCTFail("directory registration refused")
+    }
+    let directoryPointer = UnsafeMutablePointer<CompressedPoolDirectory>.allocate(capacity: 1)
+    directoryPointer.initialize(to: consume directory)
+    defer {
+      directoryPointer.deinitialize(count: 1)
+      directoryPointer.deallocate()
+      records.deinitialize()
+      records.deallocate()
+    }
+    let log = CompressedAccountingLog()
+    let directoryMirror = compressedPoolDirectoryAccounting(
+      directory: directoryPointer, directorySegment: directorySegment, segmentIdentity: 41)
+    let host = Host(
+      compressedPoolAccounting: { segment, bytes, blocks in
+        log.rows.append((segment: segment, bytes: bytes, blocks: blocks))
+        directoryMirror(segment, bytes, blocks)
+      })
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, offset: 0, [0x5150]), 0)
+
+    XCTAssertEqual(pressure.step().pressure.work, .reclaimed(.compress))
+    let compressedBytes = directoryPointer.pointee.record(directorySegment)?.liveBytes
+    XCTAssertEqual(directoryPointer.pointee.record(directorySegment)?.pageCount, 1)
+    XCTAssertGreaterThan(compressedBytes ?? 0, 0)
+    let publicationsAfterCompression = log.rows.count
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .recompressed)
+    XCTAssertGreaterThan(log.rows.count, publicationsAfterCompression)
+    guard let providers = unsafe host.composition.pointee.backingProviders else {
+      return XCTFail("backing providers missing")
+    }
+    let liveBytes = unsafe providers.compressedPool.pointee.usedBytes
+    let published = directoryPointer.pointee.record(directorySegment)
+    XCTAssertEqual(published?.pageCount, 1)
+    XCTAssertEqual(published?.liveBytes, UInt32(liveBytes))
+    XCTAssertEqual(directoryPointer.pointee.totalPages, 1)
+    XCTAssertEqual(directoryPointer.pointee.totalLiveBytes, UInt64(liveBytes))
+    XCTAssertEqual(client.read(object, offset: 0, count: 1), [0x5150])
+  }
+
   func testPressurePassAgingClockOpensTheFirstEpochAndUsesTheRelaxedCadence() {
     let host = Host()
     let watermarks = ReclaimWatermarks(critical: 1, warning: 2, target: 4)!
@@ -548,14 +672,24 @@ final class PressureTests: XCTestCase {
       return []
     }
     let sparse = PressureTestBytes(data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
-    var references: [CompressedPage] = []
     // Evacuation deliberately targets occupied shards: moving into an empty
     // shard would only exchange which shard is empty and reclaim nothing.
-    // Keep one tiny sentinel in shard 0 while gathering the victim blocks in
-    // shard 1, so the fixture exercises real compaction rather than asking
-    // for an impossible target set.
+    // Keep shard 0 occupied above the low-utilization victim threshold while
+    // gathering smaller victim blocks in shard 1. The deterministic
+    // incompressible prefix makes the sentinel a valid best-fit target without
+    // making it a better victim than the shard the fixture is exercising.
+    var sentinelData = Array(repeating: UInt8(0), count: Int(Host.pageSize))
+    var randomState: UInt64 = 0x9e37_79b9_7f4a_7c15
+    for index in 0..<min(2600, sentinelData.count) {
+      randomState ^= randomState << 13
+      randomState ^= randomState >> 7
+      randomState ^= randomState << 17
+      sentinelData[index] = UInt8(truncatingIfNeeded: randomState)
+    }
+    let sentinelBytes = PressureTestBytes(data: sentinelData, size: Host.pageSize)
+    var references: [CompressedPage] = []
     guard let sentinel = unsafe providers.compressedPool.pointee.store(
-      sparse, tagged: false, table: &providers.matchTable.pointee)
+      sentinelBytes, tagged: false, table: &providers.matchTable.pointee)
     else {
       XCTFail("sparse sentinel")
       return []

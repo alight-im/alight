@@ -98,10 +98,13 @@ extension ProcessImageMemoryInstaller {
   /// TLS, stack, initializer and entry facts rather than reconstructing them
   /// independently. Once the thread machine has accepted those facts,
   /// `startLoadingThreadImages` reproves the same handoff before later images
-  /// use loading-thread TLS and initializer semantics. Preparation performs
-  /// no allocation; its cost is the one-time TLS template copy plus one
-  /// constant-time step per initializer.
-  public func prepareInitialThread(
+  /// use loading-thread TLS and initializer semantics. A complete preparation
+  /// also retains `bootstrapChannel` inside the installer as process-creation
+  /// evidence; the later transition reproves admission against that retained
+  /// fact rather than trusting the handoff value being checked. Preparation
+  /// performs no allocation; its cost is the one-time TLS template copy plus
+  /// one constant-time step per initializer.
+  public mutating func prepareInitialThread(
     process: inout ProcessImageSet<Self>,
     executable index: Int,
     imageScratch: UnsafeMutableBufferPointer<ProcessTLSImage>,
@@ -170,6 +173,7 @@ extension ProcessImageMemoryInstaller {
       bootstrapChannel: bootstrapChannel)
     {
     case .admitted(let entry):
+      initialThreadBootstrap = bootstrapChannel
       return .prepared(
         ProcessInitialThread(
           threadPointer: threadPointer, stack: stackRange, guardRange: guardRange, entry: entry))

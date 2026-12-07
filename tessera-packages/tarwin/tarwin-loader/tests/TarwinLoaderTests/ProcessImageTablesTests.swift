@@ -248,6 +248,25 @@ final class ProcessImageTablesTests: XCTestCase {
     }
   }
 
+  func testRegistrationBytesOverlappingTableStorageAreRefusedBeforeRegistration() {
+    let fixture = trapSiteFixture(sites: 2)
+    let records = UnsafeMutableBufferPointer<ProcessImageRecord>.allocate(capacity: 200)
+    records.initialize(repeating: ProcessImageRecord())
+    defer { records.deallocate() }
+    let byteCount = records.count * MemoryLayout<ProcessImageRecord>.stride
+    precondition(byteCount >= fixture.file.count)
+    let storage = UnsafeMutableRawBufferPointer(start: records.baseAddress, count: byteCount)
+    storage.copyBytes(from: fixture.file)
+    let overlappingFile = UnsafeRawBufferPointer(
+      start: storage.baseAddress, count: fixture.file.count)
+    var tables = ProcessImageTables(records: records)
+    guard let registration = trapSiteRegistration(file: overlappingFile, table: fixture.table)
+    else { return XCTFail("overlapping fixture was not a valid registration") }
+    XCTAssertEqual(
+      tables.register(registration, placement: placed(0x5_0000_0000)), .imageMemoryOverlaps)
+    XCTAssertEqual(tables.count, 0)
+  }
+
   func testTrapLookupAgreesWithTheTableReadInOrder() {
     // Parity: every entry the cursor yields in order is what the lookup
     // answers, and offsets between entries answer nothing.

@@ -19,6 +19,7 @@ import Testing
   #expect(Rv64MachineContextLayout.fixedHeaderBytes == 448)
   #expect(Rv64MachineContextLayout.vectorRegisterBytes(vlenb: 0) == nil)
   #expect(Rv64MachineContextLayout.vectorRegisterBytes(vlenb: 3) == nil)
+  #expect(Rv64MachineContextLayout.vectorRegisterBytes(vlenb: 16_384) == nil)
   #expect(Rv64MachineContextLayout.vectorRegisterBytes(vlenb: 16) == 512)
   #expect(Rv64MachineContextLayout.size(vlenb: 16) == 960)
   #expect(Rv64MachineContextLayout.size(vlenb: 128) == 4544)

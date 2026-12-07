@@ -64,6 +64,7 @@ private func admitSwapTranslation(
 /// compressed pool, swap ledger, geometry and scratch storage. The body runs
 /// inside every buffer's lifetime exactly as the serialized composition does.
 private func withColdCompressedFixture(
+  initialPublishedSwapSlots: Int? = nil,
   _ body: (
     borrowing MemoryObjectSpace, inout CompressedSegment, inout SwapLedger,
     MemoryObjectHandle, borrowing BootSwapKey,
@@ -95,7 +96,8 @@ private func withColdCompressedFixture(
               guard var pool = CompressedSegment(
                 identity: 1401, storage: poolStorage, slots: compressedSlotBuffer)
               else { XCTFail("pool"); return }
-              var ledger = SwapLedger(slots: swapSlotBuffer)
+              var ledger = SwapLedger(
+                slots: swapSlotBuffer, publishedSlots: initialPublishedSwapSlots)
               guard let object = space.create(kind: .anonymous, pages: 1)
               else { XCTFail("create"); return }
 
@@ -443,6 +445,78 @@ final class VirtSwapHandoffTests: XCTestCase {
           XCTAssertEqual(invalidated, 33)
           XCTAssertEqual(space.pageSwapped(object, page: 0), true)
           XCTAssertNil(director.handoffs.snapshot(of: identity))
+        }
+      }
+    }
+  }
+
+  /// The governed virt rung grows the file before committing write-out when
+  /// every published slot is occupied, then uses only the newly published
+  /// capacity while preserving the same ownership-transfer completion as the
+  /// ungoverned virt rung.
+  func testGovernedVirtSwapVictimRungExtendsFileBeforeWriteOut() {
+    withColdCompressedFixture(initialPublishedSwapSlots: 1) {
+      space, pool, ledger, object, key, scratch, nonceScratch in
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+        var directory = CompressedPoolDirectory(records: directoryBuffer)
+        guard let poolIndex = directory.register(capacity: 4096)
+        else { return XCTFail("register") }
+        let used = pool.usedBytes
+        directory.noteStored(
+          poolIndex, liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
+          pageCount: compressedSegmentPageCount(pool))
+        directory.noteColdestAge(poolIndex, age: compressedSegmentColdestAge(pool))
+
+        // Fill the one published slot so correct occupancy is no free space.
+        // The publication itself is only occupancy evidence here; it is never
+        // read back or retired by this fixture.
+        XCTAssertNotNil(ledger.publish(
+          compressedBytes: 16, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim))
+        guard let geometry = SwapFileGeometry(stride: 4096, slots: 1, ceiling: 2),
+          var governor = SwapFileGovernor(device: .server, geometry: geometry)
+        else { return XCTFail("governor") }
+
+        withVirtSwapDirector { director in
+          var image = [UInt8](repeating: 0, count: 8192)
+          var cursor = VirtTranslationRevocationCursor()
+          var growth: [(slots: UInt64, bytes: UInt64)] = []
+          var fileGeometry = geometry
+          let report = image.withUnsafeMutableBufferPointer { imageBuffer in
+            executeGovernedVirtSwapVictimRung(
+              governor: &governor,
+              space: space, directory: &directory,
+              thresholds: machineColdnessThresholds(), pages: 1,
+              ledger: &ledger, key: key, compressedScratch: scratch,
+              swapOutput: { slot in
+                swapSlotWriteWindow(backing: imageBuffer, geometry: fileGeometry, slot: UInt64(slot))
+              },
+              nonceScratch: nonceScratch,
+              withPoolSegment: { index, body in
+                guard index == poolIndex else { return false }
+                body(&pool)
+                return true
+              },
+              director: director, revocationCursor: &cursor,
+              invalidate: { _ in true },
+              extendFile: { slots, bytes in
+                growth.append((slots, bytes))
+                guard slots == 2 && bytes == 8192 else { return false }
+                return fileGeometry.adoptGrowth(to: slots)
+              })
+          }
+          XCTAssertEqual(growth.count, 1)
+          guard case .grew(_, from: 1, to: 2) = report.preparation
+          else { return XCTFail("expected file growth") }
+          XCTAssertEqual(report.freeSlots, 1)
+          XCTAssertFalse(report.geometryBlocked)
+          XCTAssertEqual(report.rung.swapped, 1)
+          XCTAssertEqual(report.rung.failed, 0)
+          XCTAssertEqual(report.rung.transferFinishRefusals, 0)
+          XCTAssertTrue(report.rung.complete)
+          XCTAssertEqual(space.pageSwapped(object, page: 0), true)
+          XCTAssertEqual(ledger.publishedSlotCount(), 2)
+          XCTAssertEqual(governor.geometry.slots, 2)
         }
       }
     }

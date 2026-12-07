@@ -4,9 +4,9 @@
 /// entry status and trap result. The hypervisor still owes the hart an exact
 /// control environment before that entry: G-stage translation in `hgatp`,
 /// exception and interrupt delegation, virtual counter admission, environment
-/// configuration, virtual-interrupt injection and guest-external-interrupt
-/// routing. This file owns the architectural encodings and fail-closed
-/// validation of that environment.
+/// configuration, state-enable control, virtual-interrupt injection and
+/// guest-external-interrupt routing. This file owns the architectural
+/// encodings and fail-closed validation of that environment.
 /// It does not choose Tarwin's delegation policy: a composition decides which
 /// legal exceptions are guest-owned, while malformed reserved state can never
 /// be admitted as a control word.
@@ -28,6 +28,10 @@ public struct Rv64HypervisorExecutionCapabilities: Equatable, Sendable {
   /// GEILEN: the number of implemented guest external interrupt bits.
   /// Implemented bits are 1...GEILEN; bit zero is always reserved.
   public let guestExternalInterrupts: UInt8
+  /// Whether every hart exposes Sv39x4 for G-stage translation.
+  public let sv39x4: Bool
+  /// Whether every hart exposes Sv48x4 for G-stage translation.
+  public let sv48x4: Bool
   /// Whether every hart exposes Sv57x4 for G-stage translation.
   public let sv57x4: Bool
   /// Whether every hart implements Svadu hardware A/D updates.
@@ -45,6 +49,8 @@ public struct Rv64HypervisorExecutionCapabilities: Equatable, Sendable {
     physicalAddressBits: UInt8,
     vmidBits: UInt8,
     guestExternalInterrupts: UInt8,
+    sv39x4: Bool,
+    sv48x4: Bool,
     sv57x4: Bool,
     svadu: Bool = false,
     doubleTrap: Bool = false,
@@ -56,6 +62,8 @@ public struct Rv64HypervisorExecutionCapabilities: Equatable, Sendable {
     self.physicalAddressBits = physicalAddressBits
     self.vmidBits = vmidBits
     self.guestExternalInterrupts = guestExternalInterrupts
+    self.sv39x4 = sv39x4
+    self.sv48x4 = sv48x4
     self.sv57x4 = sv57x4
     self.svadu = svadu
     self.doubleTrap = doubleTrap
@@ -81,10 +89,13 @@ public func rv64GuestTranslationMode(_ value: UInt64) -> Rv64GuestTranslationMod
 }
 
 /// Construct one exact `hgatp` word. A translated root is the physical base
-/// of the machine's G-stage top-level table, aligned to one 4 KiB page and
-/// representable in the machine's implemented physical-address width. Bare
-/// has no translation context, so the architecture requires VMID and PPN to
-/// be zero rather than inheriting unspecified behavior.
+/// of the machine's G-stage top-level table, aligned to the architectural
+/// 16 KiB x4 root-table boundary and representable in the machine's implemented
+/// physical-address width. Tarwin reserves VMID zero because that operand is
+/// the HFENCE.GVMA all-VMID wildcard rather than unambiguous scoped evidence,
+/// so every translated mode requires a nonzero VMID. Bare has no translation
+/// context, so the architecture requires VMID and PPN to be zero rather than
+/// inheriting unspecified behavior.
 @_semantics("tarwin.context.any")
 public func rv64HGATPValue(
   mode: Rv64GuestTranslationMode,
@@ -98,13 +109,15 @@ public func rv64HGATPValue(
   switch mode {
   case .bare:
     guard rootPhysical == 0, vmid == 0 else { return nil }
-  case .sv39x4, .sv48x4:
-    break
+  case .sv39x4:
+    guard vmid != 0, capabilities.sv39x4 else { return nil }
+  case .sv48x4:
+    guard vmid != 0, capabilities.sv48x4 else { return nil }
   case .sv57x4:
-    guard capabilities.sv57x4 else { return nil }
+    guard vmid != 0, capabilities.sv57x4 else { return nil }
   }
   if mode != .bare {
-    guard rootPhysical & 4095 == 0,
+    guard rootPhysical & 16_383 == 0,
       rootPhysical >> UInt64(capabilities.physicalAddressBits) == 0,
       rootPhysical >> 12 < UInt64(1) << 44
     else { return nil }
@@ -313,8 +326,9 @@ public func rv64HypervisorEnvironmentValid(
 /// run-path composition. `hie` and `hvip` are per-vCPU interrupt control,
 /// while `hip` is deliberately absent because it is read-only summary
 /// evidence. `htimedelta` is included because it is a per-vCPU
-/// virtual clock control rather than machine policy; the VS CSRs themselves
-/// remain in `Rv64GuestSystemState`.
+/// virtual clock control rather than machine policy; `hstateen0...3` are the
+/// guest's exact Smstateen access boundary; the VS CSRs themselves remain in
+/// `Rv64GuestSystemState`.
 public enum Rv64HypervisorControlLayout {
   public static let hstatus = 0
   public static let hedeleg = 1
@@ -326,13 +340,17 @@ public enum Rv64HypervisorControlLayout {
   public static let hgeie = 7
   public static let hgatp = 8
   public static let htimedelta = 9
-  public static let wordCount = 10
+  public static let hstateen0 = 10
+  public static let hstateen1 = 11
+  public static let hstateen2 = 12
+  public static let hstateen3 = 13
+  public static let wordCount = 14
 }
 
 /// Validated host hypervisor-control state belonging to one stopped or
 /// entering rv64 vCPU on one machine shape.
 public struct Rv64HypervisorControlState: Equatable, Sendable {
-  public let words: InlineArray<10, UInt64>
+  public let words: InlineArray<14, UInt64>
 
   @_semantics("tarwin.context.any")
   public static func == (left: Self, right: Self) -> Bool {
@@ -348,7 +366,7 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
   /// exact for the machine capabilities.
   @_semantics("tarwin.context.any")
   public init?(
-    words candidate: InlineArray<10, UInt64>,
+    words candidate: InlineArray<14, UInt64>,
     capabilities: Rv64HypervisorExecutionCapabilities
   ) {
     guard Self.valid(candidate, capabilities: capabilities) else { return nil }
@@ -376,12 +394,16 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
       && rv64HypervisorEnvironmentValid(unsafe words[Rv64HypervisorControlLayout.henvcfg], capabilities: capabilities)
       && rv64HypervisorGuestExternalEnableValid(unsafe words[Rv64HypervisorControlLayout.hgeie], capabilities: capabilities)
       && rv64HGATPValid(unsafe words[Rv64HypervisorControlLayout.hgatp], capabilities: capabilities)
+      && rv64HypervisorStateEnableValid(unsafe words[Rv64HypervisorControlLayout.hstateen0], index: 0)
+      && rv64HypervisorStateEnableValid(unsafe words[Rv64HypervisorControlLayout.hstateen1], index: 1)
+      && rv64HypervisorStateEnableValid(unsafe words[Rv64HypervisorControlLayout.hstateen2], index: 2)
+      && rv64HypervisorStateEnableValid(unsafe words[Rv64HypervisorControlLayout.hstateen3], index: 3)
   }
 
   /// Validate the value form of the control image.
   @_semantics("tarwin.context.any")
   public static func valid(
-    _ words: InlineArray<10, UInt64>,
+    _ words: InlineArray<14, UInt64>,
     capabilities: Rv64HypervisorExecutionCapabilities
   ) -> Bool {
     rv64HStatusValid(words[Rv64HypervisorControlLayout.hstatus], capabilities: capabilities)
@@ -397,6 +419,10 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
       && rv64HypervisorEnvironmentValid(words[Rv64HypervisorControlLayout.henvcfg], capabilities: capabilities)
       && rv64HypervisorGuestExternalEnableValid(words[Rv64HypervisorControlLayout.hgeie], capabilities: capabilities)
       && rv64HGATPValid(words[Rv64HypervisorControlLayout.hgatp], capabilities: capabilities)
+      && rv64HypervisorStateEnableValid(words[Rv64HypervisorControlLayout.hstateen0], index: 0)
+      && rv64HypervisorStateEnableValid(words[Rv64HypervisorControlLayout.hstateen1], index: 1)
+      && rv64HypervisorStateEnableValid(words[Rv64HypervisorControlLayout.hstateen2], index: 2)
+      && rv64HypervisorStateEnableValid(words[Rv64HypervisorControlLayout.hstateen3], index: 3)
   }
 
   /// Whether this state is sufficient for the assembly guest-entry boundary.
@@ -409,7 +435,7 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
       words[Rv64HypervisorControlLayout.hstatus], capabilities: capabilities)
   }
 
-  /// Copy the canonical eight words into caller-owned transfer storage.
+  /// Copy the canonical fourteen words into caller-owned transfer storage.
   /// False for the wrong count; nothing is written in that case.
   @_semantics("tarwin.context.any")
   @discardableResult
@@ -435,12 +461,13 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
   ///
   /// The caller owns the hart, has interrupts disabled and has ensured no
   /// guest is running in the slot being reprogrammed. This primitive performs
-  /// no partial publication: the value type exists only after all eight words
-  /// passed machine-shape validation. Writing `hgatp` is followed by a full
-  /// architectural G-stage fence because a control transition can retire one
-  /// VMID while activating another.
+  /// no partial publication: the value type exists only after all fourteen words
+  /// passed machine-shape validation. Writing `hgatp` is followed by full
+  /// architectural G-stage and VS-stage fences because a control transition can
+  /// retire one VMID while activating another or change stage-one table
+  /// interpretation.
   ///
-  /// False means the memory was not eight-word aligned or did not contain the
+  /// False means the memory was not word aligned or did not contain the
   /// exact validated image. In that case no CSR is touched.
   @_semantics("tarwin.context.any")
   @unsafe public func publishRv64HypervisorControl(
@@ -472,7 +499,7 @@ public struct Rv64HypervisorControlState: Equatable, Sendable {
       UInt(UInt(bitPattern: base)) & 7 == 0
     else { return nil }
     readHypervisorControlAssembly(UInt64(UInt(bitPattern: base)))
-    var words = InlineArray<10, UInt64>(repeating: 0)
+    var words = InlineArray<14, UInt64>(repeating: 0)
     for index in 0..<Rv64HypervisorControlLayout.wordCount {
       words[index] = unsafe output[index]
     }

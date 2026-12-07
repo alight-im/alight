@@ -22,10 +22,12 @@ public enum Rv64MachineContextLayout {
 
   /// Bytes occupied by all 32 architectural vector registers. `vlenb` is the
   /// architectural byte length of one register and is power-of-two by the
-  /// vector specification; zero or a non-power-of-two discovery is malformed.
+  /// vector specification. The ratified architecture also caps VLEN at
+  /// 65,536 bits (`vlenb` 8,192); zero, a non-power-of-two discovery or a
+  /// larger width is malformed machine evidence.
   @_semantics("tarwin.context.any")
   public static func vectorRegisterBytes(vlenb: UInt64) -> UInt64? {
-    guard vlenb != 0, vlenb & (vlenb - 1) == 0, vlenb <= UInt64.max / 32 else { return nil }
+    guard vlenb != 0, vlenb & (vlenb - 1) == 0, vlenb <= 8_192 else { return nil }
     return vlenb * 32
   }
 

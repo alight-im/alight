@@ -37,7 +37,7 @@ enum TarwinMemoryReclaimPressureGuide {
         DocText("Directed execution of the rungs").docHeading(1).tocID("directed-rungs")
 
         DocText(#"""
-        The measured pass is not a policy sketch beside the memory owner: `executeVirtPressurePass` joins the reclamation skeleton to the real object space, compressed-pool directory, swap ledger and fault director in one serialized pass. Availability comes from the incremental clean-file, compression-candidate and compressed-age cardinalities. Volatile purge is reported as means evidence rather than a dishonest exact page count because volatile discard is object-granular and pin or seal state is per page; the planner still caps the rung by the pass goal exactly as it caps the exact cardinalities.
+        The measured pass is not a policy sketch beside the memory owner: `executeVirtPressurePass` joins the reclamation skeleton to the real object space, compressed-pool directory, swap ledger and fault director in one serialized pass. Availability comes from the incremental volatile-class, clean-file, compression-candidate and compressed-age cardinalities. Volatile purge is reported as means evidence rather than a dishonest exact page count because volatile discard is object-granular and pin or seal state is per page; selecting its means is still constant-time because the object space maintains the exact volatile list head. The planner caps the rung by the pass goal exactly as it caps the exact cardinalities.
         """#)
 
         DocText(#"""
@@ -46,6 +46,16 @@ enum TarwinMemoryReclaimPressureGuide {
 
         DocText(#"""
         `executeVirtPressureMaintenancePass` unifies that ladder with background maintenance. One physical aging epoch is shared by availability, recompression victim selection and shard-evacuation evidence; continuing a full conversion quantum never ages memory again merely because the fixed budget was spent. Recompression runs after the reclaim deficit has had its bounded chance and before evacuation, and evacuation receives only the remaining operations of the same quantum. The same aging report is therefore evidence for three decisions without three inconsistent snapshots of memory coldness.
+        """#)
+
+        DocText("The kernel pressure thread runs the pass, not a mechanism rotation").docHeading(1).tocID("kernel-wiring")
+
+        DocText(#"""
+        Production kernel composition wires `KernelMemoryReclaimOwnership` into `KernelMemoryPressure`: the pinned compressed-pool directory, the pass's own aging clock and maintenance continuation, the purge backing scratch and the same fault director the composition's directed faults publish translations through. The production coldness initializer requires that ownership together with the machine watermarks, so a kernel cannot accidentally choose the production aging cadence while silently retaining the compatibility mechanism rotation. Each pressure-thread step then executes one measured pass inside the memory owner's serialization before the pressure service reads free memory, so aging, the ordered ladder and background maintenance share exactly one physical epoch in one step. Because the pass executor mutates compressed pool and object storage directly, exact compressed-pool accounting is republished before that same serialization ends rather than after another memory mutation may already have begun. The service's reclaim port no longer mutates memory at all: it reads the pass's exact outcome evidence, which is the first productive rung in cost order when memory was freed, the first rung still holding candidates when production was blocked rather than absent, or exhaustion exactly when no rung can produce memory. Blocked memory is therefore retried and never escalated past, while a genuinely empty machine reaches jetsam in the same step.
+        """#)
+
+        DocText(#"""
+        Epoch ownership is exclusive by construction. When the ownership is wired, the legacy pass-count clock and the hand-rolled recompression and evacuation quanta never run beside the pass: there is exactly one aging owner, so memory can never be cooled twice in one epoch or aged after availability was already measured. Explicit aging notices remain consumable compatibility evidence but cannot inject an epoch beside the pass clock. Processor access evidence is collected into the memory owner before the pass begins; a failed collection skips the pass rather than aging hot memory blind, and a skipped pass is never reclamation exhaustion, so jetsam cannot escalate on a collection failure. A composition that publishes watermarks without wiring the pass ownership keeps the legacy mechanism step entire, because half-wiring two aging owners is worse than either one alone.
         """#)
 
         DocText("Evidence for waiters and jetsam").docHeading(1).tocID("evidence")
@@ -61,7 +71,7 @@ enum TarwinMemoryReclaimPressureGuide {
         DocText("Scale boundaries").docHeading(1).tocID("scale")
 
         DocText(#"""
-        No part of a pressure pass scans arbitrary process, object or compressed-pool history. Changed processes enter a detached chain; victim selection uses fixed band trees; recompression uses the object and compressed-age indexes; victim shards come from the compressed pool's utilization index; allocation tickets use generations and counters. Work that cannot finish in the fixed quantum leaves explicit continuation state so the next pass resumes it instead of either holding memory serialization for unbounded time or forgetting the work.
+        No part of a pressure pass scans arbitrary process, object or compressed-pool history. Changed processes enter a detached chain; victim selection uses fixed band trees; volatile purge selects and rotates victims through the memory object's intrusive class inside a fixed object quantum; recompression uses the object and compressed-age indexes; victim shards come from the compressed pool's utilization index; allocation tickets use generations and counters. Work that cannot finish in the fixed quantum leaves explicit continuation state so the next pass resumes it instead of either holding memory serialization for unbounded time or forgetting the work.
         """#)
     }
 }

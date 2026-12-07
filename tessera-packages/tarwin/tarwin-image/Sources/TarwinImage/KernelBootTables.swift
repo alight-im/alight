@@ -74,6 +74,13 @@ public protocol KernelTableEncoding {
 /// way such a table is ever written. Nothing is ever remapped: an occupied
 /// slot, a refused encoding or an exhausted supply of table pages fails the
 /// operation, and the caller must not activate a root after a failure.
+///
+/// The type is a safe owner of the unsafe memory contract established by its
+/// annotated initializers and `reachFrames`: construction proves pool
+/// alignment, extent and ownership shape, while every later index is derived
+/// from tables this builder itself linked or from caller frames required to
+/// lie inside the named direct map.
+@safe
 public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
   public let encoding: Encoding
   private let storage: UnsafeMutablePointer<UInt64>
@@ -96,10 +103,10 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       UInt(bitPattern: base) & 7 == 0, physical <= UInt64.max - UInt64(storage.count)
     else { return nil }
     self.encoding = encoding
-    self.storage = base.bindMemory(to: UInt64.self, capacity: storage.count / 8)
+    unsafe self.storage = base.bindMemory(to: UInt64.self, capacity: storage.count / 8)
     self.physical = physical
     pageCount = storage.count / Int(page)
-    for i in 0..<storage.count / 8 { self.storage[i] = 0 }
+    for i in 0..<storage.count / 8 { unsafe self.storage[i] = 0 }
   }
 
   /// Continue with a pool an earlier builder filled: `usedPages` of it hold
@@ -117,22 +124,22 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       usedPages >= 0, usedPages <= storage.count / Int(page)
     else { return nil }
     self.encoding = encoding
-    self.storage = base.bindMemory(to: UInt64.self, capacity: storage.count / 8)
+    unsafe self.storage = base.bindMemory(to: UInt64.self, capacity: storage.count / 8)
     self.physical = physical
     pageCount = storage.count / Int(page)
     self.usedPages = usedPages
   }
 
-  private func words(_ table: UInt64) -> UnsafeMutablePointer<UInt64>? {
+  @unsafe private func words(_ table: UInt64) -> UnsafeMutablePointer<UInt64>? {
     let page = encoding.format.pageBytes
     guard table & (page - 1) == 0 else { return nil }
     if table >= physical, (table - physical) >> encoding.format.pageShift < UInt64(pageCount) {
       guard (table - physical) >> encoding.format.pageShift < UInt64(usedPages) else { return nil }
-      return storage + Int((table - physical) / 8)
+      return unsafe storage + Int((table - physical) / 8)
     }
     // A table in a supplied frame, through the direct map.
     guard table != 0, directBytes >= page, table <= directBytes - page else { return nil }
-    return UnsafeMutablePointer<UInt64>(bitPattern: UInt(directBase + table))
+    return unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(directBase + table))
   }
 
   /// A fresh empty table page, usable as a root.
@@ -170,9 +177,9 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       // starts after the pool or ends before it.
       address >= physical + UInt64(pageCount) << encoding.format.pageShift
         || address + page <= physical,
-      let slots = words(address)
+      let slots = unsafe words(address)
     else { return nil }
-    for index in 0..<encoding.format.entriesPerTable { slots[index] = 0 }
+    for index in 0..<encoding.format.entriesPerTable { unsafe slots[index] = 0 }
     return address
   }
 
@@ -239,14 +246,14 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     var table = root
     var at = format.levels - 1
     while at > level {
-      guard let slots = words(table) else { return false }
+      guard let slots = unsafe words(table) else { return false }
       let index = format.index(virtual, level: at)
-      let entry = slots[index]
+      let entry = unsafe slots[index]
       if entry == 0 {
         guard let next = nextTable(tableFrame) else { return false }
         let encoded = encoding.table(next)
         guard encoded != 0 else { return false }
-        slots[index] = encoded
+        unsafe slots[index] = encoded
         table = next
       } else {
         guard let next = encoding.child(entry, level: at) else { return false }
@@ -254,11 +261,11 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       }
       at -= 1
     }
-    guard let slots = words(table) else { return false }
+    guard let slots = unsafe words(table) else { return false }
     let index = format.index(virtual, level: level)
     let encoded = encoding.leaf(target, level: level, protection: protection)
-    guard slots[index] == 0, encoded != 0 else { return false }
-    slots[index] = encoded
+    guard unsafe slots[index] == 0, encoded != 0 else { return false }
+    unsafe slots[index] = encoded
     return true
   }
 
@@ -285,12 +292,12 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
   /// invalidates the stale translations.
   public mutating func clearRoot(_ root: UInt64, covering virtual: UInt64, bytes: UInt64) -> Bool {
     let top = encoding.format.levels - 1
-    guard bytes != 0, virtual <= UInt64.max - (bytes - 1), let slots = words(root)
+    guard bytes != 0, virtual <= UInt64.max - (bytes - 1), let slots = unsafe words(root)
     else { return false }
     let first = encoding.format.index(virtual, level: top)
     let last = encoding.format.index(virtual + (bytes - 1), level: top)
     guard first <= last else { return false }
-    for index in first...last { slots[index] = 0 }
+    for index in first...last { unsafe slots[index] = 0 }
     return true
   }
 
@@ -300,8 +307,8 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     var table = root
     var at = encoding.format.levels - 1
     while true {
-      guard let slots = words(table) else { return nil }
-      let entry = slots[encoding.format.index(virtual, level: at)]
+      guard let slots = unsafe words(table) else { return nil }
+      let entry = unsafe slots[encoding.format.index(virtual, level: at)]
       guard entry != 0 else { return nil }
       guard at > 0, let next = encoding.child(entry, level: at) else { return (entry, at) }
       table = next

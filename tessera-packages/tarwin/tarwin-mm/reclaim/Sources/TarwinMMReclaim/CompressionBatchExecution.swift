@@ -84,19 +84,14 @@ public func compressionBatchWorkRemains(
   return report.attempted == effective && !report.exhaustedCandidates
 }
 
-/// The number of live compressed blocks in one segment, summed from its fixed
-/// shard occupancy records. The walk is over the segment's shard geometry,
-/// never over compressed blocks or free slots; a shard's occupancy count is
-/// maintained incrementally by the segment itself.
+/// The number of live compressed blocks in one segment. The segment maintains
+/// this cardinality incrementally with store and final-reference discard, so
+/// directory accounting is constant time even as compressed-pool shard
+/// geometry grows; it never scans compressed blocks, free slots or shards.
 public func compressedSegmentPageCount(
   _ segment: borrowing CompressedSegment
 ) -> UInt32 {
-  var total: UInt64 = 0
-  var shard = 0
-  while let count = segment.shardOccupancyCount(shard) {
-    total += UInt64(count)
-    shard += 1
-  }
+  let total = UInt64(segment.liveBlockCount)
   let maximum = UInt64(UInt32.max)
   return UInt32(total < maximum ? total : maximum)
 }

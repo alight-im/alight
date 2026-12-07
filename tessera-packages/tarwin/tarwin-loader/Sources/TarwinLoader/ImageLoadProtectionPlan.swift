@@ -56,8 +56,7 @@ public func planImageLoadProtections(
 ) -> Bool {
   let sharingRange = protectionExtent(UnsafeRawPointer(sharingPlan.baseAddress), sharingPlan.count)
   let relroRange = protectionExtent(UnsafeRawPointer(relroPlan.baseAddress), relroPlan.count)
-  let coverageRange = protectionExtent(
-    UnsafeRawPointer(coverage.baseAddress), coverage.count * MemoryLayout<UInt16>.stride)
+  let coverageRange = pinnedBufferExtent(coverage)
   let outputRange = protectionExtent(UnsafeRawPointer(output.baseAddress), output.count)
   guard protectionSeparate(sharingRange, relroRange),
     protectionSeparate(sharingRange, coverageRange), protectionSeparate(sharingRange, outputRange),

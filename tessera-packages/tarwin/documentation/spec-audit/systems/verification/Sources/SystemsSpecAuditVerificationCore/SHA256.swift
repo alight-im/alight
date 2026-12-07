@@ -1,5 +1,3 @@
-import Foundation
-
 /// Dependency-free SHA-256 implementation for source-span provenance digests.
 ///
 /// The verifier is host tooling, but keeping the digest primitive portable
@@ -30,11 +28,19 @@ enum SHA256 {
   ]
 
   static func hexDigest(bytes: [UInt8]) -> String {
-    hash(bytes: bytes).map { String(format: "%02x", $0) }.joined()
+    let digits = Array("0123456789abcdef".utf8)
+    var encoded: [UInt8] = []
+    encoded.reserveCapacity(64)
+    for byte in hash(bytes: bytes) {
+      encoded.append(digits[Int(byte >> 4)])
+      encoded.append(digits[Int(byte & 0x0f)])
+    }
+    return String(decoding: encoded, as: UTF8.self)
   }
 
   static func hash(bytes input: [UInt8]) -> [UInt8] {
     var message = input
+    message.reserveCapacity(input.count + 72)
     let bitLength = UInt64(input.count) &* 8
     message.append(0x80)
     while message.count % 64 != 56 {
@@ -45,9 +51,10 @@ enum SHA256 {
     }
 
     var state = initialState
+    var schedule = [UInt32](repeating: 0, count: 64)
     var blockOffset = 0
     while blockOffset < message.count {
-      compress(block: Array(message[blockOffset..<(blockOffset + 64)]), state: &state)
+      compress(message: message, blockOffset: blockOffset, schedule: &schedule, state: &state)
       blockOffset += 64
     }
 
@@ -62,74 +69,97 @@ enum SHA256 {
     return digest
   }
 
-  private static func compress(block: [UInt8], state: inout [UInt32]) {
-    var schedule = [UInt32](repeating: 0, count: 64)
-    for index in 0..<16 {
-      let base = index * 4
-      schedule[index] =
-        (UInt32(block[base]) << 24)
-        | (UInt32(block[base + 1]) << 16)
-        | (UInt32(block[base + 2]) << 8)
-        | UInt32(block[base + 3])
-    }
-    for index in 16..<64 {
-      let s0 = smallSigma0(schedule[index - 15])
-      let s1 = smallSigma1(schedule[index - 2])
-      schedule[index] = schedule[index - 16] &+ s0 &+ schedule[index - 7] &+ s1
-    }
+  /// Compress one padded block. The fixed-size loop uses buffer pointers
+  /// because the verifier is normally debug-built, where repeated checked
+  /// array subscripts dominated documentation-scale digest calculation.
+  private static func compress(
+    message: [UInt8],
+    blockOffset: Int,
+    schedule: inout [UInt32],
+    state: inout [UInt32]
+  ) {
+    message.withUnsafeBufferPointer { messageBuffer in
+      schedule.withUnsafeMutableBufferPointer { scheduleBuffer in
+        state.withUnsafeMutableBufferPointer { stateBuffer in
+          guard let messageBytes = messageBuffer.baseAddress,
+                let scheduleWords = scheduleBuffer.baseAddress,
+                let stateWords = stateBuffer.baseAddress else { return }
+          let blockBytes = messageBytes.advanced(by: blockOffset)
 
-    var a = state[0]
-    var b = state[1]
-    var c = state[2]
-    var d = state[3]
-    var e = state[4]
-    var f = state[5]
-    var g = state[6]
-    var h = state[7]
+          for index in 0..<16 {
+            let base = index * 4
+            scheduleWords[index] =
+              (UInt32(blockBytes[base]) << 24)
+              | (UInt32(blockBytes[base + 1]) << 16)
+              | (UInt32(blockBytes[base + 2]) << 8)
+              | UInt32(blockBytes[base + 3])
+          }
+          for index in 16..<64 {
+            let s0 = smallSigma0(scheduleWords[index - 15])
+            let s1 = smallSigma1(scheduleWords[index - 2])
+            scheduleWords[index] = scheduleWords[index - 16] &+ s0 &+ scheduleWords[index - 7] &+ s1
+          }
 
-    for index in 0..<64 {
-      let bigS1 = bigSigma1(e)
-      let choose = (e & f) ^ ((~e) & g)
-      let temporary1 = h &+ bigS1 &+ choose &+ roundConstants[index] &+ schedule[index]
-      let bigS0 = bigSigma0(a)
-      let majority = (a & b) ^ (a & c) ^ (b & c)
-      let temporary2 = bigS0 &+ majority
-      h = g
-      g = f
-      f = e
-      e = d &+ temporary1
-      d = c
-      c = b
-      b = a
-      a = temporary1 &+ temporary2
+          var a = stateWords[0]
+          var b = stateWords[1]
+          var c = stateWords[2]
+          var d = stateWords[3]
+          var e = stateWords[4]
+          var f = stateWords[5]
+          var g = stateWords[6]
+          var h = stateWords[7]
+
+          for index in 0..<64 {
+            let bigS1 = bigSigma1(e)
+            let choose = (e & f) ^ ((~e) & g)
+            let temporary1 = h &+ bigS1 &+ choose &+ roundConstants[index] &+ scheduleWords[index]
+            let bigS0 = bigSigma0(a)
+            let majority = (a & b) ^ (a & c) ^ (b & c)
+            let temporary2 = bigS0 &+ majority
+            h = g
+            g = f
+            f = e
+            e = d &+ temporary1
+            d = c
+            c = b
+            b = a
+            a = temporary1 &+ temporary2
+          }
+
+          stateWords[0] = stateWords[0] &+ a
+          stateWords[1] = stateWords[1] &+ b
+          stateWords[2] = stateWords[2] &+ c
+          stateWords[3] = stateWords[3] &+ d
+          stateWords[4] = stateWords[4] &+ e
+          stateWords[5] = stateWords[5] &+ f
+          stateWords[6] = stateWords[6] &+ g
+          stateWords[7] = stateWords[7] &+ h
+        }
+      }
     }
-
-    state[0] = state[0] &+ a
-    state[1] = state[1] &+ b
-    state[2] = state[2] &+ c
-    state[3] = state[3] &+ d
-    state[4] = state[4] &+ e
-    state[5] = state[5] &+ f
-    state[6] = state[6] &+ g
-    state[7] = state[7] &+ h
   }
 
+  @inline(__always)
   private static func rotateRight(_ value: UInt32, _ count: UInt32) -> UInt32 {
     (value >> count) | (value << (32 - count))
   }
 
+  @inline(__always)
   private static func bigSigma0(_ value: UInt32) -> UInt32 {
     rotateRight(value, 2) ^ rotateRight(value, 13) ^ rotateRight(value, 22)
   }
 
+  @inline(__always)
   private static func bigSigma1(_ value: UInt32) -> UInt32 {
     rotateRight(value, 6) ^ rotateRight(value, 11) ^ rotateRight(value, 25)
   }
 
+  @inline(__always)
   private static func smallSigma0(_ value: UInt32) -> UInt32 {
     rotateRight(value, 7) ^ rotateRight(value, 18) ^ (value >> 3)
   }
 
+  @inline(__always)
   private static func smallSigma1(_ value: UInt32) -> UInt32 {
     rotateRight(value, 17) ^ rotateRight(value, 19) ^ (value >> 10)
   }

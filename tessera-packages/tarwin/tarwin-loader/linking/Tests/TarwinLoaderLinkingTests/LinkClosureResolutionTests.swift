@@ -420,12 +420,14 @@ final class LinkClosureResolutionTests: XCTestCase {
     firstStart: UInt64 = 0,
     overlapStartsWithWords: Bool = false,
     overlapModuleRecordsWithWords: Bool = false,
+    foreignModuleRecords: Bool = false,
     startsOverride: [UInt64]? = nil
   ) -> (LinkClosureResolution, [[UInt64]]) {
     let detailed = resolveDetailed(
       images: images, modules: modules, steps: explicitSteps, markCount: markCount,
       firstStart: firstStart, overlapStartsWithWords: overlapStartsWithWords,
       overlapModuleRecordsWithWords: overlapModuleRecordsWithWords,
+      foreignModuleRecords: foreignModuleRecords,
       startsOverride: startsOverride)
     return (detailed.result, detailed.lists)
   }
@@ -441,6 +443,8 @@ final class LinkClosureResolutionTests: XCTestCase {
     firstStart: UInt64 = 0,
     overlapStartsWithWords: Bool = false,
     overlapModuleRecordsWithWords: Bool = false,
+    foreignModuleRecords: Bool = false,
+    recordWitness: UnsafeMutableBufferPointer<ImageModuleRecord>? = nil,
     startsOverride: [UInt64]? = nil
   ) -> (
     result: LinkClosureResolution, lists: [[UInt64]], handles: [ImageModuleHandle?],
@@ -501,6 +505,20 @@ final class LinkClosureResolutionTests: XCTestCase {
     var handleStorage = [ImageModuleHandle?](repeating: nil, count: elements.count)
     var marks = [UInt32](repeating: 0, count: markCount ?? elements.count)
     var result: LinkClosureResolution = .invalid
+    let foreignRecords: UnsafeMutableBufferPointer<ImageModuleRecord>?
+    if foreignModuleRecords {
+      let made = UnsafeMutableBufferPointer<ImageModuleRecord>.allocate(capacity: modules.records.count)
+      made.initialize(repeating: ImageModuleRecord())
+      foreignRecords = made
+    } else {
+      foreignRecords = nil
+    }
+    defer {
+      if let foreignRecords {
+        foreignRecords.deinitialize()
+        foreignRecords.deallocate()
+      }
+    }
     func invokeResolution(starts startBuffer: UnsafeBufferPointer<UInt64>) {
       elements.withUnsafeBufferPointer { imageBuffer in
         steps.withUnsafeBufferPointer { stepBuffer in
@@ -511,6 +529,10 @@ final class LinkClosureResolutionTests: XCTestCase {
                 recordEvidence = UnsafeMutableBufferPointer(
                   start: UnsafeMutableRawPointer(base).assumingMemoryBound(
                     to: ImageModuleRecord.self), count: 1)
+              } else if let recordWitness {
+                recordEvidence = recordWitness
+              } else if let foreignRecords {
+                recordEvidence = foreignRecords
               } else {
                 recordEvidence = modules.records
               }
@@ -881,6 +903,108 @@ final class LinkClosureResolutionTests: XCTestCase {
       overlapModuleRecordsWithWords: true)
     XCTAssertEqual(result, .invalid)
     XCTAssertEqual(modules.table.count, 0)
+  }
+
+  func testForeignModuleRecordStorageIsInvalidBeforeResolution() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules, foreignModuleRecords: true)
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(modules.table.count, 0)
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("foreign backing evidence bound a module")
+    }
+  }
+
+  func testAPrefixOfTheModuleBackingIsNotItsExactWitness() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    XCTAssertGreaterThan(modules.records.count, 1)
+    let prefix = UnsafeMutableBufferPointer<ImageModuleRecord>(
+      start: modules.records.baseAddress, count: modules.records.count - 1)
+
+    let result = resolveDetailed(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules, recordWitness: prefix)
+    XCTAssertEqual(result.result, .invalid)
+    XCTAssertEqual(modules.table.count, 0)
+  }
+
+  func testForeignModuleRecordStorageCannotDriveInstallRollback() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let resolved = resolveDetailed(
+      images: [(framework, "framework", 0x4000_0000, false)], modules: modules)
+    XCTAssertEqual(resolved.result, .resolved)
+    let foreign = UnsafeMutableBufferPointer<ImageModuleRecord>.allocate(capacity: modules.records.count)
+    foreign.initialize(repeating: ImageModuleRecord())
+    defer {
+      foreign.deinitialize()
+      foreign.deallocate()
+    }
+
+    var handles = resolved.handles
+    let prefix = UnsafeMutableBufferPointer<ImageModuleRecord>(
+      start: modules.records.baseAddress, count: modules.records.count - 1)
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      resolved.steps.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, moduleRecords: prefix, modules: &modules.table)
+      }
+    }
+    XCTAssertNotNil(handles[0])
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      resolved.steps.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, moduleRecords: foreign, modules: &modules.table)
+      }
+    }
+    XCTAssertNotNil(handles[0])
+    if case .loaded = modules.state("framework") {} else {
+      XCTFail("foreign rollback evidence withdrew the live binding")
+    }
+
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      resolved.steps.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, moduleRecords: modules.records,
+          modules: &modules.table)
+      }
+    }
+    XCTAssertNil(handles[0])
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("the exact backing witness did not withdraw the binding")
+    }
   }
 
   func testEmptyClosureIsInvalid() {

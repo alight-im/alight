@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import TarwinArchRv64
 
@@ -5,6 +6,8 @@ private func capabilities(
   physicalAddressBits: UInt8 = 44,
   vmidBits: UInt8 = 7,
   guestExternalInterrupts: UInt8 = 16,
+  sv39x4: Bool = true,
+  sv48x4: Bool = true,
   sv57x4: Bool = false,
   svadu: Bool = true,
   doubleTrap: Bool = false
@@ -13,6 +16,8 @@ private func capabilities(
     physicalAddressBits: physicalAddressBits,
     vmidBits: vmidBits,
     guestExternalInterrupts: guestExternalInterrupts,
+    sv39x4: sv39x4,
+    sv48x4: sv48x4,
     sv57x4: sv57x4,
     svadu: svadu,
     doubleTrap: doubleTrap)
@@ -36,17 +41,22 @@ private func capabilities(
   #expect(rv64HGATPValue(mode: .bare, capabilities: machine) == 0)
   #expect(rv64HGATPValue(mode: .bare, rootPhysical: 4096, capabilities: machine) == nil)
   #expect(rv64HGATPValue(mode: .bare, vmid: 1, capabilities: machine) == nil)
-  #expect(rv64HGATPValue(mode: .sv57x4, rootPhysical: 4096, capabilities: machine) == nil)
-  #expect(rv64HGATPValue(mode: .sv57x4, rootPhysical: 4096, capabilities: capabilities(sv57x4: true)) != nil)
-  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 4097, capabilities: machine) == nil)
-  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: UInt64(1) << 44, capabilities: machine) == nil)
-  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 4096, vmid: 128, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 16_384, vmid: 0, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv39x4, rootPhysical: 16_384, vmid: 1, capabilities: capabilities(sv39x4: false)) == nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 16_384, vmid: 1, capabilities: capabilities(sv48x4: false)) == nil)
+  #expect(rv64HGATPValue(mode: .sv57x4, rootPhysical: 4096, vmid: 1, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv57x4, rootPhysical: 16_384, vmid: 1, capabilities: capabilities(sv57x4: true)) != nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 4096, vmid: 1, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 4097, vmid: 1, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: UInt64(1) << 44, vmid: 1, capabilities: machine) == nil)
+  #expect(rv64HGATPValue(mode: .sv48x4, rootPhysical: 16_384, vmid: 128, capabilities: machine) == nil)
 }
 
 @Test func hgatpValidationRejectsReservedModesAndAliasing() {
   let machine = capabilities()
-  let valid = rv64HGATPValue(mode: .sv39x4, rootPhysical: 0x1000, vmid: 2, capabilities: machine)!
+  let valid = rv64HGATPValue(mode: .sv39x4, rootPhysical: 0x4000, vmid: 2, capabilities: machine)!
   #expect(rv64HGATPValid(valid, capabilities: machine))
+  #expect(!rv64HGATPValid(valid & ~(UInt64(0x3fff) << 44), capabilities: machine))
   #expect(!rv64HGATPValid(UInt64(11) << 60, capabilities: machine))
   #expect(!rv64HGATPValid(valid | UInt64(1) << 58, capabilities: machine))
   #expect(!rv64HGATPValid(valid, capabilities: capabilities(vmidBits: 1)))
@@ -149,8 +159,42 @@ private func capabilities(
     capabilities: capabilities(doubleTrap: true)))
 }
 
-private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> InlineArray<10, UInt64> {
-  var words = InlineArray<10, UInt64>(repeating: 0)
+
+@Test func hypervisorStateEnableValidationUsesTheExactArchitecturalMasks() {
+  let rich = Rv64StateEnable0.custom | Rv64StateEnable0.floatingPointCSR
+    | Rv64StateEnable0.jumpVectorTable | Rv64StateEnable0.controlTransferRecords
+    | Rv64StateEnable0.debugTriggerContext | Rv64StateEnable0.interruptFile
+    | Rv64StateEnable0.advancedInterruptArchitecture | Rv64StateEnable0.indirectCSR
+    | Rv64StateEnable0.environmentConfiguration | Rv64StateEnable0.stateEnable
+  #expect(rv64HypervisorStateEnableValid(rich, index: 0))
+  #expect(!rv64HypervisorStateEnableValid(rich | UInt64(1) << 3, index: 0))
+  #expect(!rv64HypervisorStateEnableValid(rich | UInt64(1) << 55, index: 0))
+  #expect(!rv64HypervisorStateEnableValid(rich | UInt64(1) << 56, index: 0))
+  #expect(!rv64HypervisorStateEnableValid(rich | UInt64(1) << 61, index: 0))
+  for index: UInt8 in [1, 2, 3] {
+    #expect(rv64HypervisorStateEnableValid(0, index: index))
+    #expect(rv64HypervisorStateEnableValid(Rv64StateEnable0.stateEnable, index: index))
+    #expect(!rv64HypervisorStateEnableValid(Rv64StateEnable0.interruptFile, index: index))
+  }
+  #expect(!rv64HypervisorStateEnableValid(0, index: 4))
+  var tuple = InlineArray<4, UInt64>(repeating: 0)
+  tuple[0] = Rv64StateEnable0.advancedInterruptArchitecture | Rv64StateEnable0.interruptFile
+  tuple[1] = Rv64StateEnable0.stateEnable
+  #expect(rv64HypervisorStateEnablesValid(tuple))
+  tuple[2] = UInt64(1)
+  #expect(!rv64HypervisorStateEnablesValid(tuple))
+}
+
+@Test func supervisorStateEnableResetIsExactlyZeroOnEveryRegister() {
+  for index: UInt8 in [0, 1, 2, 3] {
+    #expect(rv64SupervisorStateEnableResetValid(0, index: index))
+    #expect(!rv64SupervisorStateEnableResetValid(Rv64StateEnable0.custom, index: index))
+  }
+  #expect(!rv64SupervisorStateEnableResetValid(0, index: 4))
+}
+
+private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> InlineArray<14, UInt64> {
+  var words = InlineArray<14, UInt64>(repeating: 0)
   words[Rv64HypervisorControlLayout.hstatus] = Rv64HStatus.vsxl64 | Rv64HStatus.spv
   words[Rv64HypervisorControlLayout.hedeleg] = UInt64(1) << 1 | UInt64(1) << 8
   words[Rv64HypervisorControlLayout.hideleg] = UInt64(1) << 2 | UInt64(1) << 6 | UInt64(1) << 10
@@ -163,6 +207,12 @@ private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> 
   words[Rv64HypervisorControlLayout.hgatp] = rv64HGATPValue(
     mode: .sv48x4, rootPhysical: 0x8000_0000, vmid: 3, capabilities: machine)!
   words[Rv64HypervisorControlLayout.htimedelta] = UInt64(bitPattern: -4096)
+  words[Rv64HypervisorControlLayout.hstateen0] = Rv64StateEnable0.advancedInterruptArchitecture
+    | Rv64StateEnable0.interruptFile | Rv64StateEnable0.indirectCSR
+    | Rv64StateEnable0.environmentConfiguration
+  words[Rv64HypervisorControlLayout.hstateen1] = 0
+  words[Rv64HypervisorControlLayout.hstateen2] = 0
+  words[Rv64HypervisorControlLayout.hstateen3] = 0
   return words
 }
 
@@ -182,13 +232,13 @@ private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> 
       #expect(Rv64HypervisorControlState(words: damaged, capabilities: machine) == nil)
     }
   }
-  var copied = InlineArray<10, UInt64>(repeating: 0)
+  var copied = InlineArray<14, UInt64>(repeating: 0)
   let copiedCount = withUnsafeMutableBytes(of: &copied) { bytes in
     let buffer = UnsafeMutableBufferPointer<UInt64>(
-      start: bytes.baseAddress?.assumingMemoryBound(to: UInt64.self), count: 10)
-    return state.copyWords(into: buffer) ? 10 : 0
+      start: bytes.baseAddress?.assumingMemoryBound(to: UInt64.self), count: Rv64HypervisorControlLayout.wordCount)
+    return state.copyWords(into: buffer) ? Rv64HypervisorControlLayout.wordCount : 0
   }
-  #expect(copiedCount == 10)
+  #expect(copiedCount == Rv64HypervisorControlLayout.wordCount)
   for index in 0..<Rv64HypervisorControlLayout.wordCount {
     #expect(copied[index] == words[index])
   }
@@ -205,10 +255,10 @@ private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> 
   var checksum: UInt64 = 0
   let elapsed = clock.measure {
     for round in 0..<100_000 {
-      var copy = InlineArray<10, UInt64>(repeating: 0)
+      var copy = InlineArray<14, UInt64>(repeating: 0)
       let written = withUnsafeMutableBytes(of: &copy) { bytes in
         let buffer = UnsafeMutableBufferPointer<UInt64>(
-          start: bytes.baseAddress?.assumingMemoryBound(to: UInt64.self), count: 10)
+          start: bytes.baseAddress?.assumingMemoryBound(to: UInt64.self), count: Rv64HypervisorControlLayout.wordCount)
         return state.copyWords(into: buffer)
       }
       #expect(written)
@@ -220,4 +270,27 @@ private func validControlWords(machine: Rv64HypervisorExecutionCapabilities) -> 
   }
   #expect(checksum != 0)
   print("rv64 hypervisor control validation and copy: 100000 states in \(elapsed)")
+}
+
+/// The control image's byte offsets and the state-enable CSR numbers are one
+/// contract with `Entry.S`: a drift there would publish or capture the wrong
+/// architectural register even though every hosted validator still passed.
+@Test func hypervisorControlAssemblyCarriesStateEnableInTheCanonicalLayout() throws {
+  let source = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .appendingPathComponent("Sources/TarwinArchRv64Asm/Entry.S")
+  let text = try String(contentsOf: source, encoding: .utf8)
+  for (offset, csr) in [(80, "0x60c"), (88, "0x60d"), (96, "0x60e"), (104, "0x60f")] {
+    #expect(text.contains("ld t0, \(offset)(a0)"))
+    #expect(text.contains("csrw \(csr), t0"))
+    #expect(text.contains("csrr t0, \(csr)"))
+    #expect(text.contains("sd t0, \(offset)(a0)"))
+  }
+  // Every hart entry initializes and proves sstateen0...3 before user or
+  // guest execution can be published.
+  #expect(text.contains(".macro TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES"))
+  for csr in ["0x10c", "0x10d", "0x10e", "0x10f"] {
+    #expect(text.contains("csrw \(csr), zero"))
+    #expect(text.contains("csrr t1, \(csr)") || text.contains("csrr t0, \(csr)"))
+  }
 }

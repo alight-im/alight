@@ -289,15 +289,24 @@ public enum ProcessMainThreadArea {
   }
 
   /// The process was not made, or has ended: its main-thread area goes.
-  /// True when there is none afterwards.
+  /// True when there is none afterwards. Because removal of an already empty
+  /// address interval is idempotent in the address space, this operation first
+  /// proves that the exact object and extent startup published are still the
+  /// live mapping; if that ownership fact is absent it answers false and
+  /// leaves the pinned area record as explicit partial-teardown evidence.
   public static func discard<Machine: ImageDataMachine>(
     space: UnsafePointer<UserAddressSpace>, area: UnsafeMutablePointer<ProcessThreadArea>,
     machine: inout Machine
   ) -> Bool {
     guard let object = area.pointee.object else { return true }
-    guard space.pointee.unmapRange(base: area.pointee.base, size: area.pointee.bytes) else {
-      return false
-    }
+    // As with the initial stack, an already absent mapping is not proof that
+    // this object was withdrawn. Keep the pinned record and report partial
+    // teardown unless the exact startup mapping is still present.
+    guard let mapping = space.pointee.queryMapping(area.pointee.base),
+      mapping.base == area.pointee.base, mapping.size == area.pointee.bytes,
+      mapping.object == object, mapping.objectOffset == 0,
+      space.pointee.unmapRange(base: area.pointee.base, size: area.pointee.bytes)
+    else { return false }
     machine.revokeTranslations(space: space, base: area.pointee.base, size: area.pointee.bytes)
     machine.destroyDataObject(object)
     area.pointee = ProcessThreadArea()

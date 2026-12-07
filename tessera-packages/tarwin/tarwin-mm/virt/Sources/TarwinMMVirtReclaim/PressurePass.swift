@@ -34,16 +34,17 @@ import TarwinMMVirt
 /// escalated past, exactly the RC-013 distinction between memory the means
 /// can free and memory whose means are momentarily blocked.
 ///
-/// The volatile existence check is the object space's own volatile-class
-/// scan, bounded by volatile object cardinality rather than memory history;
-/// compression, eviction and swap candidacy are constant-time counter reads.
+/// The volatile existence check is the object space's exact volatile-class
+/// head, a constant-time indexed read; compression, eviction and swap
+/// candidacy are constant-time counter reads as well. Availability therefore
+/// never scans pages or volatile-object history.
 public func virtReclaimAvailability(
   space: borrowing MemoryObjectSpace,
   directory: borrowing CompressedPoolDirectory,
   thresholds: ColdnessThresholds,
   swapEnabled: Bool
 ) -> ReclaimAvailability {
-  let volatilePresent = space.volatileReclaimCandidate() != nil
+  let volatilePresent = space.volatileReclaimCandidateCount() != 0
   return ReclaimAvailability(
     purgeVolatile: RungState(candidates: volatilePresent ? UInt64.max : 0),
     evictCleanFile: RungState(candidates: UInt64(space.cleanFileReclaimCandidateCount())),
@@ -105,6 +106,8 @@ private func executeVirtPressurePassCore<H: MatchTable>(
   director: borrowing VirtFaultDirector,
   invalidate: (VirtShareEntry) -> Bool,
   consumeAgingEpoch: (PoolCompressedAgingReport) -> Void,
+  swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
+  extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   var revocationCursor = VirtTranslationRevocationCursor()
@@ -155,6 +158,19 @@ private func executeVirtPressurePassCore<H: MatchTable>(
               invalidate: invalidate)
             return RungStepResult(produced: rungReport.compressed)
           case .swapCompressed:
+            if let swapFileGovernor = unsafe swapFileGovernor, let extendSwapFile {
+              let governed = unsafe executeGovernedVirtSwapVictimRung(
+                governor: &swapFileGovernor.pointee,
+                space: space, directory: &directory,
+                thresholds: thresholds, pages: pages,
+                ledger: &ledger, key: key,
+                compressedScratch: compressedScratch,
+                swapOutput: swapOutput, nonceScratch: nonceScratch,
+                withPoolSegment: withPoolSegment,
+                director: director, revocationCursor: &revocationCursor,
+                invalidate: invalidate, extendFile: extendSwapFile)
+              return RungStepResult(produced: governed.rung.swapped)
+            }
             let rungReport = unsafe executeVirtSwapVictimRung(
               space: space, directory: &directory,
               thresholds: thresholds, pages: pages,
@@ -177,6 +193,14 @@ private func executeVirtPressurePassCore<H: MatchTable>(
 /// background codec and shard-evacuation maintenance use
 /// `executeVirtPressureMaintenancePass` so all consumers share one physical
 /// aging epoch and one fixed maintenance quantum.
+///
+/// When `swapFileGovernor` and `extendSwapFile` are both supplied they name
+/// pinned swap-file ownership for the duration of the pass: occupancy is
+/// measured and the TRFS-backed file is extended before any victim batch is
+/// committed, while conversion still uses the same revocation and backing-
+/// transfer edges. Supplying neither preserves the ungoverned form for
+/// compositions whose swap backing is fixed at initialization; supplying only
+/// one is incomplete configuration and is ignored rather than half-applied.
 public func executeVirtPressurePass<H: MatchTable>(
   clock: inout AgingClock,
   freePages: UInt64,
@@ -199,9 +223,11 @@ public func executeVirtPressurePass<H: MatchTable>(
   withPoolSegment: PoolSegmentAccess,
   director: borrowing VirtFaultDirector,
   invalidate: (VirtShareEntry) -> Bool,
+  swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
+  extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
-  executeVirtPressurePassCore(
+  unsafe executeVirtPressurePassCore(
     clock: &clock, freePages: freePages, watermarks: watermarks,
     swapEnabled: swapEnabled, space: space, directory: &directory,
     thresholds: thresholds, frameScratch: frameScratch,
@@ -212,6 +238,7 @@ public func executeVirtPressurePass<H: MatchTable>(
     withPoolSegment: withPoolSegment, director: director,
     invalidate: invalidate,
     consumeAgingEpoch: { _ in },
+    swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
     measureFreePages: measureFreePages)
 }
 
@@ -297,6 +324,11 @@ public struct VirtPressureMaintenanceReport {
 /// turn, so background movement cannot hide or amplify an ownership invariant
 /// failure. Every quantum remains bounded and no step sleeps, allocates or
 /// re-enters the memory owner.
+///
+/// `swapFileGovernor` and `extendSwapFile` have the same pinned-owner contract
+/// as in `executeVirtPressurePass`: when both are present the swap rung
+/// performs measured file growth before victim conversion, without changing
+/// the aging or background-maintenance ordering described above.
 public func executeVirtPressureMaintenancePass<H: MatchTable>(
   state: inout VirtPressureMaintenanceState,
   freePages: UInt64,
@@ -322,6 +354,8 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
   invalidate: (VirtShareEntry) -> Bool,
   recompressionWorkspace: inout ZstdWorkspace,
   recompressionBlocks: UInt32 = compactorPassBudget(),
+  swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
+  extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
   measureFreePages: () -> UInt64
 ) -> VirtPressureMaintenanceReport {
   // Work on local copies of the state's two halves while their non-escaping
@@ -333,7 +367,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
   var recompressionState = state.recompression
   var evacuationState = state.evacuation
   var sharedAging: PoolCompressedAgingReport? = nil
-  let reclaim = executeVirtPressurePassCore(
+  let reclaim = unsafe executeVirtPressurePassCore(
     clock: &clock, freePages: freePages, watermarks: watermarks,
     swapEnabled: swapEnabled, space: space, directory: &directory,
     thresholds: thresholds, frameScratch: frameScratch,
@@ -347,9 +381,10 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
       recompressionState.noteAgingEpoch()
       sharedAging = aging
     },
+    swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
     measureFreePages: measureFreePages)
 
-  let recompression = executeVirtRecompressionMaintenanceWithAging(
+  let recompression = unsafe executeVirtRecompressionMaintenanceWithAging(
     state: &recompressionState, space: space, directory: &directory,
     thresholds: thresholds, blocks: recompressionBlocks,
     scratch: frameScratch, table: &table, workspace: &recompressionWorkspace,

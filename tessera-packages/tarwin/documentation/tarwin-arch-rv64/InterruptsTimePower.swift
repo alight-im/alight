@@ -53,6 +53,20 @@ enum TarwinArchRv64InterruptsTimePower {
         The hard-lockup detector uses a machine-discovered overflow-capable performance counter. Counter choice, width, exact period arithmetic, ownership claiming, re-arming and refusal after disarm are validated on the host. The live probe goes further: a spike machine with Sscofpmf programs the counter through SBI PMU evidence, starts it, receives the local counter-overflow interrupt in the supervisor, re-arms and disarms it. That probe is evidence of interrupt delivery, not merely evidence that arithmetic produced a plausible count.
         """#)
 
+        DocText("Shared counter-overflow routing").docHeading(1).tocID("counter-overflow-routing")
+
+        DocText(#"""
+        hpmcounter overflow ownership is exact and per hart because Sscofpmf exposes one scountovf bit per counter but only one shared sip.LCOFIP pending bit. Tarwin has independent watchdog, instruction-meter and profiling owners. The architecture owns a fixed three-mask ownership value rather than an allocating table: the watchdog and meter reservations are singular lifetime facts, while profiling bits may be acquired and released as sessions are scheduled. Overlap is refused rather than masked away, and neither lifetime owner can be released through the profiling operation.
+        """#)
+
+        DocText(#"""
+        Interrupt routing starts with one snapshot of raw sip and scountovf taken before any owner is invoked. The snapshot is fail-closed: bits outside hpmcounter3...31 or outside the register's 32-bit width are malformed machine evidence, not noise. Valid overflow bits are then split disjointly into watchdog, profiling, instruction-meter and foreign classes. Instruction-meter and foreign bits are never sold to a profiling session as samples. A pending interrupt with no valid counter bit is spurious evidence; valid bits without LCOFIP are quiescent sticky state rather than a new interrupt.
+        """#)
+
+        DocText(#"""
+        Ordering is architectural even though composition performs the writes. If the watchdog bit is present, the hard-lockup claim runs first because it must stop its still-overflowing counter before acknowledging and re-arming; the pre-claim snapshot preserves simultaneous profiling bits. The profiling owner then drains exactly those bits in the same interrupt invocation. When no watchdog bit is present, the profiling owner owns the shared acknowledge after stopping its overflowing counters and before restarting them. The mask iterator consumes only set bits in ascending order, so hot-path cost scales with simultaneous overflows rather than with the architectural counter namespace.
+        """#)
+
         DocText("Probe instruction meter").docHeading(1).tocID("probe-instruction-meter")
 
         DocText(#"""

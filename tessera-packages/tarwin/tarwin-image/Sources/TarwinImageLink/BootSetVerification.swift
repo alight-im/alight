@@ -81,10 +81,6 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// A non-kernel native image member's embedded proof does not authenticate
   /// against the independent enrollment evidence supplied for a signed boot set.
   case imageAuthentication(member: String, rejection: NativeImageSignatureVerificationRejection)
-  /// The configuration asks for a kernel effect that exists only on a debug
-  /// image while withholding the debug-image flag, so the handoff it asks
-  /// for cannot be admitted by the kernel.
-  case debugKernelOptionsWithoutDebugImage
   /// Section 6.3 admits only unfinalized native code in a boot set. A member
   /// carrying note 6 is valid image-format evidence elsewhere, but not as a
   /// boot-set member.
@@ -98,6 +94,10 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// is tarboot's exact admission outcome and is always one of its refusal
   /// cases; successful `.normal` and `.recovery` outcomes do not throw.
   case bootConfigurationAdmission(BootConfigurationAdmission)
+  /// The policy-named LibTessera member is valid system-framework image
+  /// evidence but lacks the singular executable interval section 10.1
+  /// requires every process to register for system calls.
+  case invalidLibTesseraSystemCallInterval
 }
 
 /// The enrolled signer class established for a non-kernel native image. This
@@ -193,10 +193,6 @@ public struct BootSetBootAdmissionEvidence: Equatable, Sendable {
     self.securityFloor = securityFloor
   }
 }
-
-private let debugImageOnlyKernelOptionsMask =
-  (UInt64(1) << BootCommandOptionBit.keepEarlyConsole.rawValue)
-  | (UInt64(1) << BootCommandOptionBit.verboseBootstrapLog.rawValue)
 
 /// Copy one already inventory-bounded byte-source extent into the contiguous
 /// storage native-image inspection requires. Only authenticated member extents
@@ -308,10 +304,6 @@ public func verifyBootSetArtifact<S: ByteSource>(
   case .refused(let refusal): throw .inventory(refusal)
   }
 
-  guard bootSet.configuration.flags & debugImageBootFlag != 0
-    || bootSet.configuration.kernelOptions & debugImageOnlyKernelOptionsMask == 0
-  else { throw .debugKernelOptionsWithoutDebugImage }
-
   if let bootAdmissionEvidence {
     let admission = admitBootConfiguration(
       bootSet.configuration,
@@ -408,6 +400,14 @@ public func verifyBootSetArtifact<S: ByteSource>(
   let libTesseraVerification = try image(
     inventory.libTessera, "LibTessera", role: .systemFramework,
     machineRole: .libTessera)
+  // Section 10.1 is part of this member's boot-set contract even though ELF
+  // bytes never self-identify as LibTessera: once the fixed archive path has
+  // established that identity, the image must carry exactly the singular
+  // executable interval the process loader can register. Discovering the
+  // opposite at process creation would make a verified boot set unbootable.
+  guard libTesseraVerification.singularExecutableInterval != nil else {
+    throw .invalidLibTesseraSystemCallInterval
+  }
 
   var drivers: [ImageVerification] = []
   drivers.reserveCapacity(inventory.driverCount)

@@ -228,6 +228,10 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
 
   /// The provider of one process. `reservations` is pinned for the
   /// process's lifetime and bounds the images it can have placed at once.
+  /// Every placement reproves that this mutable table is disjoint from the
+  /// resource header, immutable image evidence and pinned loader memory of
+  /// the image being placed; overlap refuses before the address space or the
+  /// table is mutated.
   public init(
     kernel: Kernel, space: UnsafePointer<UserAddressSpace>,
     reservations: UnsafeMutableBufferPointer<Range<UInt64>>, processVScale: UInt8?
@@ -240,6 +244,15 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
 
   /// Image reservations the process holds.
   public var placedCount: Int { count }
+
+  /// Whether the process's mutable placement table is disjoint from another
+  /// lifetime extent. Placement insertion and withdrawal write this table;
+  /// a process composition must therefore never pin it where an installer
+  /// slot, TLS layout, loader frame or process-image table can be rewritten
+  /// by those writes.
+  public func pinnedMemorySeparate(from extent: Range<UInt>) -> Bool {
+    loaderMemorySeparate(loaderMemoryTypedExtent(occupied), extent)
+  }
 
   // MARK: Shared state
 
@@ -597,6 +610,53 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
     kernel.release(hold)
   }
 
+  /// Whether writing this process's reservation table cannot rewrite any
+  /// memory pinned with `resources` or the provider's own resource header.
+  /// Placement insertion is a write through `occupied`; image bytes, export
+  /// evidence, binder scratch, staging, protection plans and the process data
+  /// record are all authoritative later in the same load, so even immutable
+  /// inputs must be outside that mutable table.
+  private func resourcesSeparateFromReservations(
+    _ resources: ProcessImageResources<Machine>, header: UnsafeMutablePointer<CatalogPinHeader>
+  ) -> Bool {
+    guard let occupiedExtent = loaderMemoryTypedExtent(occupied),
+      let headerExtent = loaderMemoryPointerExtent(UnsafePointer(header)),
+      let fileExtent = loaderMemoryExtent(resources.file.baseAddress, resources.file.count),
+      let nameExtent = loaderMemoryExtent(resources.name.baseAddress, resources.name.count),
+      let importsExtent = loaderMemoryTypedExtent(resources.importAddresses),
+      let planExtent = loaderMemoryTypedExtent(resources.plan),
+      let sharingExtent = loaderMemoryTypedExtent(resources.protection.sharingPlan),
+      let relroExtent = loaderMemoryTypedExtent(resources.protection.relroPlan),
+      let coverageExtent = loaderMemoryTypedExtent(resources.protection.coverage),
+      let outputExtent = loaderMemoryTypedExtent(resources.protection.output),
+      let stagingExtent = loaderMemoryExtent(resources.staging.baseAddress, resources.staging.count),
+      let dataExtent = loaderMemoryPointerExtent(UnsafePointer(resources.data)),
+      let nodesExtent = loaderMemoryTypedExtent(resources.pageNodes)
+    else { return false }
+
+    func separate(_ extent: Range<UInt>?) -> Bool {
+      loaderMemorySeparate(extent, occupiedExtent)
+    }
+    var separateFromTable = separate(headerExtent) && separate(fileExtent) && separate(nameExtent)
+      && separate(importsExtent) && separate(planExtent) && separate(sharingExtent)
+      && separate(relroExtent) && separate(coverageExtent) && separate(outputExtent)
+      && separate(stagingExtent) && separate(dataExtent) && separate(nodesExtent)
+    if let exports = resources.exports {
+      separateFromTable = separateFromTable && exports.memoryDisjoint(from: occupiedExtent)
+    }
+    if let validated = resources.validatedLink {
+      guard
+        let validatedFileExtent = loaderMemoryExtent(
+          validated.file.baseAddress, validated.file.count),
+        let validatedSectionExtent = loaderMemoryExtent(
+          validated.section.baseAddress, validated.section.count)
+      else { return false }
+      separateFromTable = separateFromTable && separate(validatedFileExtent)
+        && separate(validatedSectionExtent)
+    }
+    return separateFromTable
+  }
+
   public mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool {
     kernel.initializeLateTLS(image: image, layout: layout)
   }
@@ -610,6 +670,7 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       lastShortage = .reservations
       return nil
     }
+    guard resourcesSeparateFromReservations(resources, header: header) else { return nil }
     guard
       let positions = ImagePlacementSpace(
         machine: kernel.machine, span: bytes, alignment: header.pointee.alignment,

@@ -240,6 +240,10 @@ typealias HostTranslations = KernelTranslationSpace<PlainFormat, HostTables>
 /// flat buffer standing for every process's user memory.
 final class Host: @unchecked Sendable {
   static let userBase: UInt64 = 0x1_0000
+  /// The lowest address of tarwin-mm's ordinary user mapping region. The
+  /// flat host bytes below are also indexed from here so tests can exercise
+  /// architecturally valid user mappings rather than the null/image aperture.
+  static let mappingBase: UInt64 = 0x800_0000_0000
   static let pageSize: UInt64 = 4096
   let words: UnsafeMutablePointer<UInt64>
   let wordCount: Int
@@ -288,6 +292,11 @@ final class Host: @unchecked Sendable {
   let pressureLog = PressureLog()
   var entitlements: UInt64 = 0
   var entropySeeded = true
+  /// The fixture's process-wide answer to active user memory tagging. The
+  /// copy primitive below ignores the logical tag bits just as tagged-memory
+  /// hardware does for address translation, while the memory owner validates
+  /// those bits against object backing before a kernel copy moves bytes.
+  var memoryTaggingActive = false
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -306,7 +315,8 @@ final class Host: @unchecked Sendable {
     objects objectCount: Int = 8, pages: Int = 32, pagesPerObject: Int = 8, processes: Int = 4,
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
-    compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1
+    compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
+    compressedPoolAccounting: CompressedPoolAccounting? = nil
   ) {
     tableFrames = TableFrames(frames: tableFrameCount)
     self.publishes = publishes
@@ -372,7 +382,8 @@ final class Host: @unchecked Sendable {
         objects: objects, bindings: slab(MemoryComposition.Binding.self, objectCount * 2),
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
         backingProviders: backingProviders(
-          compressedSlots: compressedSlotCount, compressedShards: compressedShardCount)))
+          compressedSlots: compressedSlotCount, compressedShards: compressedShardCount,
+          compressedPoolAccounting: compressedPoolAccounting)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
       format: PlainFormat(), frameBase: Host.frameBase, records: translationRecords,
@@ -407,7 +418,8 @@ final class Host: @unchecked Sendable {
   /// The compressed pool, swap ledger and scratch a fault resolves through:
   /// the production components over host memory.
   private func backingProviders(
-    compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int
+    compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int,
+    compressedPoolAccounting: CompressedPoolAccounting?
   ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
@@ -473,7 +485,8 @@ final class Host: @unchecked Sendable {
         guard slot >= 0, slot < swapPages else { return nil }
         return UnsafeMutableBufferPointer(start: image.baseAddress! + slot * page, count: page)
       },
-      matchTable: table.baseAddress!, zstdWorkspace: workspace.baseAddress!)
+      matchTable: table.baseAddress!, zstdWorkspace: workspace.baseAddress!,
+      compressedPoolAccounting: compressedPoolAccounting)
   }
 
   /// A page fault of a thread of `process`, as its trap handler takes it.
@@ -617,9 +630,11 @@ final class Host: @unchecked Sendable {
   struct Copy: UserCopyPrimitive {
     let host: Host
     private func index(_ address: UInt64, _ bytes: UInt64) -> Int? {
-      guard address >= Host.userBase, address - Host.userBase + bytes <= UInt64(host.wordCount * 8)
+      let linear = UInt64(HeapTags.untag(UInt(address)))
+      let base = linear >= Host.mappingBase ? Host.mappingBase : Host.userBase
+      guard linear >= base, linear - base + bytes <= UInt64(host.wordCount * 8)
       else { return nil }
-      return Int(address - Host.userBase)
+      return Int(linear - base)
     }
     func loadUserByte(from address: UInt64) -> UInt8? {
       index(address, 1).map { UnsafeRawPointer(host.words).load(fromByteOffset: $0, as: UInt8.self) }
@@ -664,7 +679,9 @@ final class Host: @unchecked Sendable {
     let threadSlot: Int
     let cpuSlot: Int
     var copy: Copy { Copy(host: host) }
-    var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
+    var userRange: Range<UInt64> {
+      0x1000..<(Host.mappingBase + UInt64(host.wordCount * 8))
+    }
     func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
       let word = Word(copy: copy, address: address, width: width)
       guard word.load() != nil else { return nil }
@@ -710,6 +727,9 @@ final class Host: @unchecked Sendable {
 
     func entitlements(of process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
       host.entitlements
+    }
+    func userMemoryTaggingActive(for process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+      host.memoryTaggingActive
     }
     func placementEntropy() -> UInt64? { host.entropy() }
     func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }

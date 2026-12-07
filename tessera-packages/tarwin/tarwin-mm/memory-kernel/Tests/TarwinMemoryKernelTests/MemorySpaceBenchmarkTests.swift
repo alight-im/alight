@@ -401,22 +401,34 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
       }
     }
     let map = client.process.pointee.initialMap ?? 0
+    let slot = host.memory.pointee.slot(ofAddressSpace: map) ?? -1
+    // Large-page promotion and splitting change the page-table term at the
+    // same backing transitions this measures. Subtract that separately
+    // accounted term so the assertion isolates the resident-page charge.
     func footprint() -> UInt64 {
-      (host.memory.pointee.serialized { host.memory.pointee.footprintBytes(ofAddressSpace: map) }
+      let total =
+        (host.memory.pointee.serialized { host.memory.pointee.footprintBytes(ofAddressSpace: map) }
         ?? nil) ?? 0
+      return slot >= 0 ? total - host.translations.tableBytes(slot: slot) : total
     }
     let standing = footprint()
     let rounds = 200
     var best = UInt64.max
     for _ in 0..<12 {
       let start = Self.nanoseconds()
-      for _ in 0..<rounds {
-        guard host.fault(client.process, base, .write) == .resume,
-          footprint() == standing + 4096,
-          client.memory.call(TarwinCall.memoryDecommit, [base, 4096]).status == 0,
-          footprint() == standing
+      for round in 0..<rounds {
+        let fault = host.fault(client.process, base, .write)
+        let afterFault = footprint()
+        let decommit = client.memory.call(TarwinCall.memoryDecommit, [base, 4096])
+        let afterDecommit = footprint()
+        guard fault == .resume,
+          afterFault == standing + 4096,
+          decommit.status == 0,
+          afterDecommit == standing
         else {
-          XCTFail("the footprint did not follow the page")
+          XCTFail(
+            "the footprint did not follow the page in round \(round): standing \(standing), "
+              + "fault \(fault) then \(afterFault), decommit \(decommit.status) then \(afterDecommit)")
           return .infinity
         }
       }
@@ -463,5 +475,74 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     host.tick()
     XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
     XCTAssertEqual(host.memory.pointee.lastAccessCollectionSlotProbes, 1)
+  }
+}
+
+extension MemorySpaceBenchmarkTests {
+  /// Nanoseconds for one fixed-length tagged kernel copy into an object of
+  /// `objectPages` pages. Only the copy's own granules may be scanned; the
+  /// object's distant pages are arrangement, not work.
+  private func measureTaggedSmallCopy(objectPages: Int) -> Double {
+    let host = Host(
+      objects: 1, pages: objectPages, pagesPerObject: objectPages, processes: 2,
+      userWords: 2048)
+    var client = Client(host)
+    let made = client.create(pages: UInt64(objectPages))
+    guard made.status == 0,
+      client.map(made.first, pages: UInt64(objectPages), at: Host.mappingBase).status == 0
+    else {
+      XCTFail("the tagged scale object could not be made")
+      return .infinity
+    }
+    var object: MemoryObjectHandle? = nil
+    _ = client.calls.withObject(named: made.first, need: 0) { header in
+      object = host.memory.pointee.memory.object(forKoid: header.pointee.koid)
+    }
+    guard let object else {
+      XCTFail("the tagged scale object has no identity")
+      return .infinity
+    }
+    let zero = [UInt8(0)]
+    guard zero.withUnsafeBytes({ host.memory.pointee.memory.writeObject(object, offset: 0, from: $0) })
+    else {
+      XCTFail("the tagged scale object's first page could not be materialized")
+      return .infinity
+    }
+    let granules = Int(Host.pageSize) / 16
+    for granule in 0..<granules {
+      guard host.memory.pointee.memory.objects.setMemoryTag(
+        object, page: 0, granule: granule, tag: 7)
+      else {
+        XCTFail("the tagged scale object's tags could not be arranged")
+        return .infinity
+      }
+    }
+    host.memoryTaggingActive = true
+    for index in 0..<32 { host.words[index] = UInt64(index) }
+    let tagged = Host.mappingBase | UInt64(7) << 56
+    let batches = 10
+    let rounds = 400
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard client.memory.call(TarwinCall.memoryWrite, [made.first, 0, tagged, 256]).status == 0
+        else {
+          XCTFail("the tagged copy failed")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    print("object pages \(objectPages): tagged 256-byte write \(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testATaggedCopyScansItsOwnGranulesNotTheObjectsSize() {
+    let few = measureTaggedSmallCopy(objectPages: 4)
+    let many = measureTaggedSmallCopy(objectPages: 256)
+    // The copy length is identical in both measurements. Larger object
+    // metadata may cost cache misses, never a multiple of the copy's work.
+    XCTAssertLessThan(many, few * 4 + 1000)
   }
 }

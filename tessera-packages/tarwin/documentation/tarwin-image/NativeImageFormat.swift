@@ -62,13 +62,19 @@ enum NativeImageFormatGuide {
         """#)
 
         DocText(#"""
-        Import, runtime-entry, dispatch, TLS, GPU, feature and dispatch-field tables are validated as interconnected operands. Dispatch fields name dispatch slots and initially hold the exact featureless fallback entry. TLS symbols must lie in the one PT_TLS template. A producer or verifier that accepts one table without the others has not validated the image: the linkage consumer checks the complete write set as disjoint, inside the reservation and inside authenticated writable file bytes before any run-time write.
+        Import, runtime-entry, dispatch, TLS, GPU, feature and dispatch-field tables are validated as interconnected operands. Dispatch fields name dispatch slots and initially hold the exact featureless fallback entry. TLS symbols must lie in the one PT_TLS template, and their destination slots must remain RELRO at the same image displacement after relocation sealing. A producer or verifier that accepts one table without the others has not validated the image: signed artifact verification composes the linkage consumer's production proof that the complete write set is disjoint, inside the reservation and inside authenticated writable file bytes before any run-time write. Unsigned interchange input is not a loader `InspectedImage`, so the verifier reports that deeper executable boundary as not applicable rather than weakening the type separation that keeps unsigned interchange bytes out of the signed process-image type flow.
         """#)
 
         DocText("Initializer metadata").docHeading(1).tocID("initializer-metadata")
 
         DocText(#"""
-        `.tirinit` is signed metadata, never memory mapped as part of a protection class. Its records are canonical and priority ordered, with typed native entry points. The linker validates the complete table against the output image's executable bytes because after signing the consumer can only refuse a malformed table, not sort or repair it. This is one example of the format's rule that signed metadata is exact producer evidence.
+        `.tirinit` is signed metadata, never memory mapped as part of a protection class. Its records are canonical and priority ordered, with typed native entry points. Conversion validates the complete table against the output image's executable bytes, and independent verification repeats the proof over the artifact's general ELF file/RVA correspondence, because after signing the consumer can only refuse a malformed table, not sort or repair it. This is one example of the format's rule that signed metadata is exact producer evidence.
+        """#)
+
+        DocText("Native export table").docHeading(1).tocID("native-export-table")
+
+        DocText(#"""
+        `.dynsym` and `.dynstr` are not the dynamic loader's resolution apparatus in a Tessera image. Together they are TVISA's optional native export contract: a zero first symbol followed only by global default-visibility function or object definitions. A function export must name a typed landing pad of the image architecture in executable storage. An object export must name process-wide storage of the correct class; thread-local storage has no single process address and cannot be exported. Names are exact byte strings and one name may have only one export. Conversion retargets every section index to the output image, while independent verification reproduces the complete target and uniqueness proof over signed bytes. The kernel role carries no such interface at all.
         """#)
 
         DocText("Trap-site table").docHeading(1).tocID("trap-site-table")
@@ -80,7 +86,7 @@ enum NativeImageFormatGuide {
         DocText("Unwind-table structure").docHeading(1).tocID("unwind-table-structure")
 
         DocText(#"""
-        `.eh_frame_hdr` and `.eh_frame` are one optional pair, never independent section-name decorations. A present pair occupies read-only loaded bytes; the frame section is a complete sequence of length-prefixed records whose CIEs are version 1 and whose FDEs link backward to validated CIEs, and the header decodes exactly as a sorted binary-search table using defined GNU exception-header encodings. Conversion and independent verification enforce that structural contract before the image can be produced or reported. The deeper CFI-instruction, personality and LSDA semantics remain the loader's registration proof rather than being paraphrased incompletely here.
+        `.eh_frame_hdr` and `.eh_frame` are one optional pair, never independent section-name decorations. A present pair occupies read-only loaded bytes; the frame section is a complete sequence of length-prefixed records whose CIEs are version 1 and whose FDEs link backward to validated CIEs, and the header decodes exactly as a sorted binary-search table using defined GNU exception-header encodings. Conversion and independent verification enforce that structural contract before the image can be produced or reported. They also apply the registration consumer's semantic depth: CFI streams must decode and advance inside the containing function range, personality targets must be executable, resolvable LSDA references must form valid landing/action/type/filter tables, executable search keys must name executable memory, every resolvable FDE target must be the start of a real frame record and those rows must index every validated frame record exactly once.
         """#)
 
         DocText("Section-table discipline").docHeading(1).tocID("section-table-discipline")
@@ -96,7 +102,7 @@ enum NativeImageFormatGuide {
         DocText("Roles").docHeading(1).tocID("roles")
 
         DocText(#"""
-        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts. Role validation is narrower than note comparison for the kernel: even when note 7 honestly says kernel and note 1 has been recomputed, verification refuses PT_TLS, `.tdata`, `.tbss`, unwind-table sections and allocated `.tirimport`/`.tirfeat` native-binding storage because IM-002, IM-057 and sections 7.5 and 8.1 do not admit that machinery in kernel images.
+        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts. Role validation is narrower than note comparison for the kernel: even when note 7 honestly says kernel and note 1 has been recomputed, verification refuses PT_TLS, `.tdata`, `.tbss`, unwind-table sections, a native export pair and allocated `.tirimport`/`.tirfeat` native-binding storage because IM-002, IM-057 and sections 7.5 and 8.1 do not admit that machinery in kernel images.
         """#)
 
         DocText(#"""

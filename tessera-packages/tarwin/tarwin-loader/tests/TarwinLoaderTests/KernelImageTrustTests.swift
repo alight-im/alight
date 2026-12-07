@@ -22,6 +22,41 @@ private struct JudgementHeap: ImageJudgementMemory {
   }
 }
 
+/// Pinned memory whose allocations are deliberately larger than requested.
+/// It records whether withdrawal returns exactly the allocated extent, not
+/// merely the certificate bytes copied into its front.
+private struct PaddedHeap: ImageJudgementMemory {
+  var live = 0
+  var lastAllocatedCount = 0
+  var lastFreedCount = 0
+
+  mutating func allocate(byteCount: Int) -> UnsafeMutableRawBufferPointer? {
+    live += 1
+    lastAllocatedCount = byteCount + 64
+    return .allocate(byteCount: lastAllocatedCount, alignment: 16)
+  }
+
+  mutating func free(_ memory: UnsafeMutableRawBufferPointer) {
+    live -= 1
+    lastFreedCount = memory.count
+    memory.deallocate()
+  }
+}
+
+/// Allocation evidence for pinned enrolment whose memory overlaps the trust
+/// store itself. `free` does not deallocate: the target belongs to the test's
+/// store, and the production contract must refuse before writing it.
+private struct StoreOverlappingHeap: ImageJudgementMemory {
+  let target: UnsafeMutableRawBufferPointer
+  var freed = false
+
+  mutating func allocate(byteCount: Int) -> UnsafeMutableRawBufferPointer? {
+    UnsafeMutableRawBufferPointer(start: target.baseAddress, count: byteCount)
+  }
+
+  mutating func free(_ memory: UnsafeMutableRawBufferPointer) { freed = true }
+}
+
 private let fixtureTime: Int64 = 1_795_243_200
 
 /// The really signed W1 `tessera.init`, the root it presents, and pinned
@@ -195,6 +230,50 @@ private func admitted(_ admission: LoaderExecutionAdmission?) -> Bool {
 }
 
 final class KernelImageTrustTests: XCTestCase {
+  func testPolicyBytesOverlappingTrustStorageMakeNoTrustState() throws {
+    let fixture = try TrustFixture()
+    let overlapping = UnsafeRawBufferPointer(start: fixture.roots.baseAddress, count: 8)
+    let validFeatures = UnsafeRawBufferPointer(fixture.features)
+    let validGrants = UnsafeRawBufferPointer(fixture.grants)
+    let validRevocations = fixture.keep(authenticationRevocationWire())
+
+    func makesTrust(
+      features: UnsafeRawBufferPointer, grants: UnsafeRawBufferPointer,
+      revocations: UnsafeRawBufferPointer
+    ) -> Bool {
+      guard let store = ImageTrustStore(roots: fixture.roots, buckets: fixture.buckets)
+      else { return false }
+      guard let trust = KernelImageTrust(
+        machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+        trustedFeatures: features, architectureBaselineSupported: true,
+        authorizedEntitlements: grants, installationKind: .standard,
+        train: loaderRevocationTrain(), revocations: revocations, developerMode: false,
+        now: fixtureTime, store: store)
+      else { return false }
+      return trust.machine == ElfMachine.aarch64
+    }
+
+    XCTAssertFalse(makesTrust(features: overlapping, grants: validGrants, revocations: validRevocations))
+    XCTAssertFalse(makesTrust(features: validFeatures, grants: overlapping, revocations: validRevocations))
+  }
+
+  func testOverlappingTrustStorageIsRefusedBeforeItsFirstWrite() {
+    let bytes = max(MemoryLayout<ImageTrustRoot>.stride, MemoryLayout<Int32>.stride)
+    let shared = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
+    shared.initializeMemory(as: UInt8.self, repeating: 0xaa, count: bytes)
+    defer { shared.deallocate() }
+    let roots = UnsafeMutableBufferPointer<ImageTrustRoot>(
+      start: shared.assumingMemoryBound(to: ImageTrustRoot.self), count: 1)
+    let buckets = UnsafeMutableBufferPointer<Int32>(
+      start: shared.assumingMemoryBound(to: Int32.self), count: 1)
+
+    if let invalid = ImageTrustStore(roots: roots, buckets: buckets) {
+      XCTFail("overlapping trust storage made a store")
+      _ = invalid.count
+    }
+    XCTAssertEqual(shared.load(as: UInt8.self), 0xaa)
+  }
+
   private func judge(
     _ trust: borrowing KernelImageTrust, _ fixture: TrustFixture, vscale: UInt8? = 1,
     file: UnsafeRawBufferPointer? = nil
@@ -205,6 +284,29 @@ final class KernelImageTrustTests: XCTestCase {
       memory: &heap)
     XCTAssertEqual(heap.live, 0, "a judgement kept its workspace")
     return answer
+  }
+
+  func testRootBytesOverlappingTrustStorageAreInvalidBeforeAnyWrite() throws {
+    let roots = UnsafeMutableBufferPointer<ImageTrustRoot>.allocate(capacity: 1)
+    let buckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 1)
+    defer {
+      roots.deallocate()
+      buckets.deallocate()
+    }
+    guard var store = ImageTrustStore(roots: roots, buckets: buckets) else {
+      throw TrustFixtureError.refused
+    }
+    let overlapping = UnsafeRawBufferPointer(start: roots.baseAddress, count: 8)
+    let overlappingBucket = UnsafeRawBufferPointer(start: buckets.baseAddress, count: 4)
+    let before = (0..<overlapping.count).map { overlapping[$0] }
+    let beforeBucket = (0..<overlappingBucket.count).map { overlappingBucket[$0] }
+
+    XCTAssertEqual(store.enroll(overlapping, as: .developer), .invalid)
+    XCTAssertEqual(store.enroll(overlappingBucket, as: .developer), .invalid)
+    XCTAssertEqual(store.count, 0)
+    XCTAssertNil(store.signerClass(ofRoot: overlapping))
+    XCTAssertEqual((0..<overlapping.count).map { overlapping[$0] }, before)
+    XCTAssertEqual((0..<overlappingBucket.count).map { overlappingBucket[$0] }, beforeBucket)
   }
 
   func testAnImageSignedUnderAnEnrolledRootIsAdmitted() throws {
@@ -313,10 +415,36 @@ final class KernelImageTrustTests: XCTestCase {
     XCTAssertNotNil(refusal(judge(trust, fixture)))
   }
 
+  func testRevocationBytesOverlappingTrustOrCatalogStorageAreRefusedBeforeInstall() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust()
+    let wire = authenticationRevocationWire()
+    let epoch = catalog.epoch
+
+    // The member is canonical and would otherwise install. What refuses it
+    // is memory ownership: future judgements read these exact bytes while
+    // trust and catalog records remain mutable kernel state.
+    UnsafeMutableRawPointer(fixture.roots.baseAddress!).copyMemory(from: wire, byteCount: wire.count)
+    let overlappingTrust = UnsafeRawBufferPointer(
+      start: fixture.roots.baseAddress, count: wire.count)
+    XCTAssertEqual(
+      trust.install(revocations: overlappingTrust, advancing: &catalog), .refused)
+    XCTAssertEqual(catalog.epoch, epoch)
+
+    UnsafeMutableRawPointer(fixture.records.baseAddress!).copyMemory(from: wire, byteCount: wire.count)
+    let overlappingCatalog = UnsafeRawBufferPointer(
+      start: fixture.records.baseAddress, count: wire.count)
+    XCTAssertEqual(
+      trust.install(revocations: overlappingCatalog, advancing: &catalog), .refused)
+    XCTAssertEqual(catalog.epoch, epoch)
+  }
+
   func testChangesThatCanChangeAnAnswerAdvanceTheCatalogAndOthersDoNot() throws {
     let fixture = try TrustFixture()
     var catalog = try fixture.catalog()
     var trust = try fixture.trust(enrolled: .developer)
+    var heap = JudgementHeap()
     var epoch = catalog.epoch
 
     XCTAssertEqual(trust.setDeveloperMode(false, advancing: &catalog), .unchanged)
@@ -342,20 +470,61 @@ final class KernelImageTrustTests: XCTestCase {
       .duplicate)
     XCTAssertEqual(catalog.epoch, epoch)
     XCTAssertEqual(
-      trust.withdraw(root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog), .changed)
+      trust.withdraw(
+        root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog, memory: &heap),
+      .changed)
     XCTAssertNotEqual(catalog.epoch, epoch)
     epoch = catalog.epoch
     XCTAssertNotNil(refusal(judge(trust, fixture)))
     XCTAssertEqual(
-      trust.withdraw(root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog), .unchanged)
+      trust.withdraw(
+        root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog, memory: &heap),
+      .unchanged)
     XCTAssertEqual(catalog.epoch, epoch)
+  }
+
+  func testRootBytesOverlappingCatalogStorageAreInvalidBeforeEnrolment() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    let overlapping = UnsafeRawBufferPointer(start: fixture.records.baseAddress, count: 8)
+    let before = (0..<overlapping.count).map { overlapping[$0] }
+    let epoch = catalog.epoch
+
+    XCTAssertEqual(trust.enroll(root: overlapping, as: .developer, advancing: &catalog), .invalid)
+    XCTAssertEqual(trust.store.count, 0)
+    XCTAssertEqual(catalog.epoch, epoch)
+    XCTAssertTrue(catalog.validate())
+    XCTAssertEqual((0..<overlapping.count).map { overlapping[$0] }, before)
+  }
+
+  func testPinnedEnrolmentRefusesCopyMemoryOverlappingTheCatalogBeforeWriting() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    let target = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(fixture.records.baseAddress!), count: 8)
+    var heap = StoreOverlappingHeap(target: target)
+    let before = (0..<target.count).map { target[$0] }
+    let root = [UInt8](repeating: 0x33, count: target.count)
+    let epoch = catalog.epoch
+
+    XCTAssertEqual(
+      root.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .developer, copyingWith: &heap, advancing: &catalog)
+      }, .memory)
+    XCTAssertTrue(heap.freed)
+    XCTAssertEqual(trust.store.count, 0)
+    XCTAssertEqual(catalog.epoch, epoch)
+    XCTAssertTrue(catalog.validate())
+    XCTAssertEqual((0..<target.count).map { target[$0] }, before)
   }
 
   func testABootRootIsCopiedIntoPinnedTrustStorage() throws {
     let fixture = try TrustFixture()
     var catalog = try fixture.catalog()
     var trust = try fixture.trust(enrolled: nil)
-    var heap = JudgementHeap()
+    var heap = PaddedHeap()
     var handoff = Array(fixture.root)
     let epoch = catalog.epoch
     XCTAssertEqual(
@@ -370,6 +539,51 @@ final class KernelImageTrustTests: XCTestCase {
     // store means: judgement still finds the exact release root it copied.
     handoff[handoff.count - 1] ^= 1
     XCTAssertTrue(admitted(judge(trust, fixture)))
+
+    // Withdrawal returns that pinned copy through the same allocator. Root
+    // rotation can repeat without accumulating copies of roots that no longer
+    // decide trust; externally pinned certificate memory is never freed here.
+    for round in 0..<4 {
+      if round != 0 {
+        XCTAssertEqual(
+          fixture.root.withUnsafeBytes {
+            trust.enrollPinnedRoot(
+              root: $0, as: .tesseraRelease, copyingWith: &heap, advancing: &catalog)
+          }, .enrolled)
+      }
+      XCTAssertEqual(heap.live, 1)
+      XCTAssertEqual(
+        trust.withdraw(
+          root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog, memory: &heap),
+        .changed)
+      XCTAssertEqual(heap.live, 0)
+      XCTAssertEqual(heap.lastFreedCount, heap.lastAllocatedCount)
+    }
+    XCTAssertEqual(
+      trust.withdraw(
+        root: UnsafeRawBufferPointer(fixture.root), advancing: &catalog, memory: &heap),
+      .unchanged)
+  }
+
+  func testPinnedEnrolmentRefusesCopyMemoryOverlappingTheStoreBeforeWriting() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    let target = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(fixture.roots.baseAddress!), count: 8)
+    var heap = StoreOverlappingHeap(target: target)
+    let before = (0..<target.count).map { target[$0] }
+    let root = [UInt8](repeating: 0x5a, count: target.count)
+    let epoch = catalog.epoch
+
+    XCTAssertEqual(
+      root.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .developer, copyingWith: &heap, advancing: &catalog)
+      }, .memory)
+    XCTAssertTrue(heap.freed)
+    XCTAssertEqual(trust.store.count, 0)
+    XCTAssertEqual(catalog.epoch, epoch)
+    XCTAssertEqual((0..<target.count).map { target[$0] }, before)
   }
 
   func testPinnedEnrolmentFailuresCopyNothingAndDoNotAdvanceTheEpoch() throws {
@@ -520,9 +734,10 @@ final class KernelImageTrustTests: XCTestCase {
       prefix.removeLast()
       XCTAssertNil(prefix.withUnsafeBytes { store.signerClass(ofRoot: $0) })
     }
+    var heap = JudgementHeap()
     for index in stride(from: 0, to: count, by: 2) {
-      XCTAssertTrue(store.withdraw(UnsafeRawBufferPointer(pinned[index])))
-      XCTAssertFalse(store.withdraw(UnsafeRawBufferPointer(pinned[index])))
+      XCTAssertTrue(store.withdraw(UnsafeRawBufferPointer(pinned[index]), memory: &heap))
+      XCTAssertFalse(store.withdraw(UnsafeRawBufferPointer(pinned[index]), memory: &heap))
     }
     XCTAssertEqual(store.count, count / 2)
     for index in 0..<count {

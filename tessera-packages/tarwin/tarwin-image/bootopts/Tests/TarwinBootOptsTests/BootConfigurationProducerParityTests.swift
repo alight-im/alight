@@ -1,6 +1,7 @@
 import Tarboot
 import TarwinBootOpts
 import TarwinImageLink
+import TarwinSecurity
 import Testing
 
 @Suite struct BootConfigurationProducerParityTests {
@@ -33,6 +34,43 @@ import Testing
       }
     }
     #expect(admittedSubsets == subsetCount)
+  }
+
+  /// A bit produced into canonical boot configuration must become the
+  /// kernel-side startup coverage it names, without hand-decoding the word a
+  /// second time in composition code.
+  @Test func producedExtendedOptionBecomesExactStartupCoverage() throws {
+    let extendedBit = UInt64(1) << KernelCommandOptionBit.extendedStartupChecks.rawValue
+    for word in [UInt64(0), extendedBit] {
+      let produced = try produceBootConfiguration(
+        slot: .a, flags: [], kernelOptions: word, securityVersion: 1,
+        signer: .tesseraRelease)
+      let parsed = produced.bytes.withUnsafeBytes { raw in
+        parseBootConfiguration(
+          raw,
+          allowedKernelOptions: allowedBootKernelOptions(signer: .tesseraRelease),
+          flagBit: { bootFlagBit($0, signer: .tesseraRelease) })
+      }
+      guard let parsed,
+        case .success(let decoded) = decodeKernelBootOptions(
+          parsed.kernelOptions, debugImage: false)
+      else {
+        Issue.record("a produced release-safe option word did not survive consumer decode")
+        continue
+      }
+      let security = BootSecurityState(
+        secureBoot: true, debugImage: false, developerMode: false,
+        installationKind: .certified, softReboot: false)
+      let policy = try #require(KernelBootPolicy(slot: .a, security: security, options: decoded))
+      let plan = policy.startupSelfChecks
+      let expectsExtended = word == extendedBit
+      #expect(plan.extended == expectsExtended)
+      #expect(
+        plan.extendedSlowPassIncluded(in: .compositionHeap) == expectsExtended
+          && plan.extendedSlowPassIncluded(in: .memory) == expectsExtended
+          && plan.extendedSlowPassIncluded(in: .scheduler) == expectsExtended
+          && plan.extendedSlowPassIncluded(in: .objects) == expectsExtended)
+    }
   }
 
   /// The unsigned evidence level has no signer allowance, but the zero

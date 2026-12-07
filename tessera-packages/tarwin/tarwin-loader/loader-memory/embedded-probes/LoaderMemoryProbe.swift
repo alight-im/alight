@@ -14,13 +14,31 @@ import TarwinMM
 import TarwinSecurity
 import TarwinSecurityKernel
 
-struct LoaderMemoryProbeMachine: ImageDataMachine {
+struct LoaderMemoryProbeMachine: ImageDataMachine, CompileServiceCodeMachine {
   mutating func readImagePage(
     fileOffset: UInt64, into frame: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool { false }
   mutating func revokeTranslations(
     space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64
   ) {}
+  mutating func readFrozenCodeChunk(
+    object: MemoryObjectHandle, chunk: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  mutating func copyLocalDevicePublicKey(into output: UnsafeMutableRawBufferPointer) -> Bool {
+    false
+  }
+  func spaceIsCompileServiceCreator(
+    _ space: UnsafePointer<UserAddressSpace>, process: UInt64
+  ) -> Bool { false }
+  func train(in space: UnsafePointer<UserAddressSpace>) -> TarwinTrainVersion? {
+    TarwinTrainVersion(year: 26, month: 11, week: 1)
+  }
+  func effectiveEntitlements(
+    in space: UnsafePointer<UserAddressSpace>
+  ) -> CompileServiceTargetEntitlements {
+    CompileServiceTargetEntitlements(signedMask: 0, jobCeiling: 0)
+  }
   mutating func destroyCodeObject(_ object: MemoryObjectHandle) {}
   mutating func destroyDataObject(_ object: MemoryObjectHandle) {}
 }
@@ -52,7 +70,7 @@ struct LoaderMemoryProbePort: ProtectedMemoryPort {
   func closeAlias() -> Bool { false }
 }
 
-struct LoaderMemoryProbeKernel: ImageLoadKernel {
+struct LoaderMemoryProbeKernel: ImageLoadKernel, KernelImageLoadPlatform {
   typealias Machine = LoaderMemoryProbeMachine
   typealias Binder = PlainImageBinder<LoaderMemoryProbeFeatureProvider>
 
@@ -62,6 +80,14 @@ struct LoaderMemoryProbeKernel: ImageLoadKernel {
     UnsafeMutablePointer<ImageCatalog>(bitPattern: 0x1000)!
   }
   mutating func unlockCatalog() {}
+  mutating func acquireCatalogLock() {}
+  mutating func releaseCatalogLock() {}
+  mutating func acquireTrustSharedLock() {}
+  mutating func releaseTrustSharedLock() {}
+  mutating func acquireTrustExclusiveLock() {}
+  mutating func releaseTrustExclusiveLock() {}
+  mutating func acquireImageCacheLock() {}
+  mutating func releaseImageCacheLock() {}
   mutating func judge(_ file: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer)
     -> LoaderExecutionAdmission?
   { nil }
@@ -373,6 +399,53 @@ func tlsProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   return completed
 }
 
+/// The kernel-owned shared trust/catalog/cache state behind catalog
+/// providers. The probe uses wild memory like the others: its purpose is to
+/// specialize every lifecycle and `ImageLoadKernel` edge for the embedded
+/// allocation gate, never to run.
+@_cdecl("tarwin_loadermemory_probe_kernel_image_state")
+func kernelImageStateProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  let trust = probeMutable(KernelImageTrust.self, 0x4a000)
+  let catalog = probeMutable(ImageCatalog.self, 0x4b000)
+  let cache = probeMutable(ImageInstanceCache.self, 0x4c000)
+  guard
+    var state = KernelImageLoadState(
+      platform: LoaderMemoryProbeKernel(), trust: trust, catalog: catalog,
+      cache: cache, finalization: nil)
+  else { return 0 }
+  let bytes = probeConstRawBuffer(0x4000, count: 1)
+  let name = probeConstRawBuffer(0x36000, count: 1)
+  let code = probeValue(NativeExecutableSegment.self, 0x3000)
+  _ = state.installFramework(name: name, file: bytes)
+  _ = state.installRevocations(bytes)
+  _ = state.enrollPinnedRoot(bytes, as: .tesseraRelease)
+  _ = state.enrollBootRoot(bytes, as: .tesseraRelease)
+  _ = state.withdrawRoot(bytes)
+  _ = state.setDeveloperMode(false)
+  _ = state.setTime(0)
+  _ = state.judge(bytes, name: name)
+  _ = state.judgeExecutable(bytes, processVScale: nil)
+  if case .held(let hold) = state.acquire(code) {
+    _ = state.release(hold)
+  }
+  _ = state.lockCatalog()
+  state.unlockCatalog()
+  _ = state.reclaimIdleFramework()
+  _ = state.removeFramework(name: name)
+  _ = state.snapshot()
+
+  // The production use of the state is as a process provider's kernel. Use
+  // it generically here as well so the embedded gate checks that composition,
+  // not only the state's own methods.
+  let space = UnsafePointer(probeMutable(UserAddressSpace.self, 0x6000))
+  let reservations = probeBuffer(Range<UInt64>.self, 0x35000, count: 1)
+  var provider = CatalogImageProvider(
+    kernel: state, space: space, reservations: reservations, processVScale: nil)
+  if case .found = provider.find(module: name) { return 2 }
+  if case .found = provider.findExecutable(bytes) { return 3 }
+  return 1
+}
+
 /// The catalog provider and the process installer over it.
 @_cdecl("tarwin_loadermemory_probe_installer")
 func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
@@ -469,15 +542,55 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   // batch specialization above already pinned `moduleRecords` to its own
   // table, and two tables never share one backing store.
   let processModuleRecords = probeBuffer(ImageModuleRecord.self, 0x48000, count: 1)
-  var process = ProcessImageSet<ProcessImageMemoryInstaller<LoaderMemoryProbePort, ProbeProvider>>(
-    entries: processEntries, frames: processFrames, modules: processModuleRecords,
-    registrations: processRegistrations)
+  guard
+    var process = ProcessImageSet<ProcessImageMemoryInstaller<LoaderMemoryProbePort, ProbeProvider>>(
+      entries: processEntries, frames: processFrames, modules: processModuleRecords,
+      registrations: processRegistrations)
+  else { return completed }
   if case .published = installer.installAndAdoptLinkClosure(
     process: &process, images: closureImages, slots: closureSlots, order: closureOrder,
     addresses: LinkClosureImportAddresses(words: closureWords, starts: closureStarts),
     handles: closureHandles, orderMarks: closureMarks, moduleRecords: processModuleRecords,
     installed: closureInstalled, closureRecords: publicationRecords,
     context: .processMainThread)
+  {
+    completed += 1
+  }
+
+  // The whole discover-plan-install-publish operation is production kernel
+  // control flow as well. Give every scratch role its own pinned extent and
+  // specialize it once; the wild input is never executed, but the embedded
+  // gate proves the operation remains allocation-free end to end.
+  let discoveryEntries = probeBuffer(LinkClosureDiscoveryEntry.self, 0x50000, count: 1)
+  let discoveryBuckets = probeBuffer(UInt32.self, 0x51000, count: 1)
+  let discoveryChains = probeBuffer(UInt32.self, 0x52000, count: 1)
+  let discoverySorted = probeBuffer(UInt32.self, 0x53000, count: 1)
+  let discoveryImages = probeBuffer(LinkClosureImage.self, 0x54000, count: 1)
+  let discoverySlots = probeBuffer(Int.self, 0x55000, count: 1)
+  let discoveryModuleImages = probeBuffer(LinkModuleImage.self, 0x56000, count: 1)
+  let discoveryStarts = probeBuffer(UInt64.self, 0x57000, count: 2)
+  let planEdges = probeBuffer(LoaderDependencyEdge.self, 0x58000, count: 1)
+  let planNodes = probeBuffer(LoaderDependencyNode.self, 0x59000, count: 1)
+  let planOrder = probeBuffer(LoaderImageLoadStep.self, 0x5a000, count: 1)
+  let planIndegree = probeBuffer(UInt32.self, 0x5b000, count: 1)
+  let planQueue = probeBuffer(UInt32.self, 0x5c000, count: 1)
+  let planEdgeStarts = probeBuffer(UInt32.self, 0x5d000, count: 2)
+  let loadWords = probeBuffer(UInt64.self, 0x5e000, count: 1)
+  let loadHandles = probeBuffer(Optional<ImageModuleHandle>.self, 0x5f000, count: 1)
+  let loadMarks = probeBuffer(UInt32.self, 0x60000, count: 1)
+  let loadInstalled = probeBuffer(Optional<ProcessImageInstalled>.self, 0x61000, count: 1)
+  let loadPublicationRecords = probeBuffer(ProcessImageRecords.self, 0x62000, count: 1)
+  let loadStorage = LinkClosureLoadStorage(
+    discovery: LinkClosureDiscoveryStorage(
+      entries: discoveryEntries, buckets: discoveryBuckets, chains: discoveryChains,
+      sorted: discoverySorted, images: discoveryImages, slots: discoverySlots,
+      moduleImages: discoveryModuleImages, importStarts: discoveryStarts),
+    edges: planEdges, nodes: planNodes, order: planOrder, indegree: planIndegree,
+    queue: planQueue, edgeStarts: planEdgeStarts, importWords: loadWords,
+    handles: loadHandles, orderMarks: loadMarks, installed: loadInstalled,
+    closureRecords: loadPublicationRecords)
+  if case .published = installer.loadLinkClosure(
+    root: 0, process: &process, storage: loadStorage, moduleRecords: processModuleRecords)
   {
     completed += 1
   }
@@ -492,8 +605,84 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   if case .prepared = installer.prepareInitialThread(
     process: &process, executable: 0, imageScratch: startupImages, base: 0,
     area: startupArea, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: 0,
-    stack: startupStack, scratch: startupScratch, bootstrapChannel: 0
-  ) { _ in false } {
+    stack: startupStack, scratch: startupScratch, bootstrapChannel: 0,
+    invoke: { _ in false })
+  {
+    completed += 1
+  }
+  return completed
+}
+
+/// The compile-service code-memory composition: paired creation, filling,
+/// creator-only writable mapping, frozen measurement, device sealing,
+/// executable mapping and verified restored-frame page-in.
+@_cdecl("tarwin_loadermemory_probe_compile_service_code")
+func compileServiceCodeProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var role = CompileServiceRole()
+  guard
+    role.assign(
+      process: 1, launchAuthority: true, signer: .release, systemProfile: true,
+      certifiedInstallation: true, signerRevoked: false) == .assigned,
+    let proof = role.proof(for: 1),
+    let train = TarwinTrainVersion(year: 26, month: 11, week: 1)
+  else { return 0 }
+
+  let machine = LoaderMemoryProbeMachine()
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let space = UnsafePointer(probeMutable(UserAddressSpace.self, 0x6000))
+  guard
+    var code = CompileServiceCodeMemory(
+      id: 1, kind: .dynamicTIR, architecture: .x64, pageCount: 1,
+      creator: proof, role: role, objects: objects, machine: machine)
+  else { return 0 }
+
+  var completed = 0
+  let input = probeConstRawBuffer(0x4d000, count: 1)
+  if code.write(at: 0, from: input, by: proof, role: role, objects: objects) {
+    completed += 1
+  }
+  if code.mapWritable(
+    in: space, objects: objects, fixedBase: nil, dynamicBase: 0,
+    by: proof, role: role) != nil
+  {
+    completed += 1
+  }
+  _ = code.unmapWritable(in: space, base: 0)
+
+  let nodes = probeBuffer(BlakeCv.self, 0x4e000, count: 7)
+  let measureScratch = probeRawBuffer(0x4f000, count: 1024)
+  if code.freezeAndMeasure(by: proof, role: role, nodes: nodes, scratch: measureScratch)
+    == .measured
+  {
+    completed += 1
+  }
+  if code.mapReadOnly(in: space, objects: objects, fixedBase: nil, dynamicBase: 0) != nil {
+    completed += 1
+  }
+  _ = code.unmapReadOnly(in: space, base: 0)
+
+  let signature = probeConstRawBuffer(0x50000, count: deviceSignatureByteCount)
+  let work = probeBuffer(Int32.self, 0x51000, count: 2048)
+  if code.sealWithDeviceSignature(
+    by: proof, role: role, train: train, signature: signature, work: work,
+    objects: objects) == .sealed
+  {
+    completed += 1
+  }
+  if case .mapped = code.mapExecutable(
+    in: space, objects: objects, fixedBase: nil, dynamicBase: 0,
+    wanted: MappingRights(writable: false, executable: true, user: true))
+  {
+    completed += 1
+  }
+  _ = code.unmapExecutable(in: space, base: 0)
+
+  let frame = probeBuffer(UInt8.self, 0x52000, count: 4096)
+  let witnesses = probeRawBuffer(0x53000, count: 4096)
+  if code.verifyFrameForPageIn(
+    page: 0, frame: frame, nodes: UnsafeBufferPointer(nodes), witnessScratch: witnesses)
+    != nil
+  {
     completed += 1
   }
   return completed

@@ -1,7 +1,7 @@
 import KCore
 
-/// Storage for an unpublished 4 KiB Sv48/Sv57 root. No large pages, no
-/// replacement or live PTE edits. Never alias or activate a root in build.
+/// Storage for an unpublished Sv48/Sv57 root. No replacement or live PTE
+/// edits. Never alias or activate a root in build.
 @safe
 private struct RvPrivateRoot: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
@@ -135,8 +135,8 @@ private struct RvPrivateRoot: ~Copyable {
   var freeTablePages: Int { unsafe words.count / 512 - usedPages }
 
   /// Allocate or follow the table chain down to the parent of `targetLevel`.
-  /// Zero is the final 4 KiB level; one and two are the architectural 2 MiB
-  /// and 1 GiB leaf levels. A non-pointer leaf above the target is corruption
+  /// Zero is the final 4 KiB level; nonzero levels are the architectural
+  /// large-leaf levels. A non-pointer leaf above the target is corruption
   /// for this unpublished builder and rejects the insertion.
   // Invariant: `table` is 0, a `childIndex` result (below `usedPages`) or the
   // page just taken after checking `usedPages < words.count / 512`; a walk
@@ -413,7 +413,7 @@ public struct RvUserTranslation: ~Copyable {
       virtual: virtual, physical: physical, cachePolicy: .writeBack)
   }
 
-  /// Insert one transparent 2 MiB or 1 GiB user leaf.  The target slot must
+  /// Insert one transparent non-NAPOT large user leaf.  The target slot must
   /// be empty; the builder never silently replaces either base-page tables or
   /// an existing large leaf during memory-object split/merge policy.
   @_semantics("tarwin.context.any")
@@ -471,7 +471,7 @@ public struct RvUserTranslation: ~Copyable {
       cachePolicy: .writeBack)
   }
 
-  /// Read a 2 MiB or 1 GiB leaf through the walk for composition audit.  The
+  /// Read a large leaf through the walk for composition audit.  The
   /// entry must be a leaf (R set) rather than a table pointer; nil means
   /// absent, corrupt or not a large leaf.
   @_semantics("tarwin.context.any")
@@ -581,7 +581,7 @@ public struct RvKernelTranslation: ~Copyable {
       cachePolicy: .writeBack, global: global)
   }
 
-  /// Insert one kernel 2 MiB or 1 GiB leaf with natural alignment and no
+  /// Insert one kernel non-NAPOT large leaf with natural alignment and no
   /// implicit replacement. Svnapot is not used for kernel mappings: it is a
   /// final-level user large-page form in Tarwin's memory policy.
   @_semantics("tarwin.context.any")
@@ -735,7 +735,7 @@ public struct RvKernelTranslation: ~Copyable {
     return root.leafValue(va)
   }
 
-  /// Read a kernel 2 MiB or 1 GiB leaf at its architectural parent level.
+  /// Read a kernel large leaf at its architectural parent level.
   /// The entry must be a leaf (R set) rather than a table pointer.
   @_semantics("tarwin.context.any")
   public func largeLeaf(_ va: UInt64, level: RvLargePageLevel) -> UInt64? {

@@ -57,7 +57,6 @@ private func geometry(bytes: UInt64 = 8192, alignment: UInt64 = 4096) -> KernelI
     let socBanks = bootBanks.map { SoCMemorySpan(base: $0.base, length: $0.length) }
     let socExclusions = bootExclusions.map { SoCMemorySpan(base: $0.base, length: $0.length) }
     let empty: [SoCMemorySpan] = []
-    var cuts = [UInt64](repeating: 0, count: 2 * (socExclusions.count + 1))
     let geometry = geometry(bytes: 4096, alignment: 8192)
 
     for word in UInt64(0)..<32 {
@@ -68,12 +67,10 @@ private func geometry(bytes: UInt64 = 8192, alignment: UInt64 = 4096) -> KernelI
       let tarbootSide = socBanks.withUnsafeBufferPointer { banks in
         socExclusions.withUnsafeBufferPointer { reservations in
           empty.withUnsafeBufferPointer { pinned in
-            cuts.withUnsafeMutableBufferPointer { scratch in
-              chooseSoCPhysicalPlacement(
-                memoryBanks: banks, reservations: reservations, pinned: pinned,
-                pageSize: 4096, bytes: geometry.bytes, alignment: geometry.alignment,
-                randomWord: word, cuts: scratch)
-            }
+            chooseSoCPhysicalPlacement(
+              memoryBanks: banks, reservations: reservations, pinned: pinned,
+              pageSize: 4096, bytes: geometry.bytes, alignment: geometry.alignment,
+              randomWord: word)
           }
         }
       }

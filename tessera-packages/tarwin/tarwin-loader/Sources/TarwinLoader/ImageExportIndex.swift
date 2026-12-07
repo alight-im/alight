@@ -225,9 +225,7 @@ public struct ImageExportIndex {
       profile.lowerBound >= 0, profile.upperBound <= file.count,
       file[profile.lowerBound + 1] == 1,
       let fileExtent = relocationExtent(file.baseAddress, file.count),
-      let recordExtent = relocationExtent(
-        UnsafeRawPointer(storage.records.baseAddress),
-        storage.records.count * MemoryLayout<ImageExportRecord>.stride),
+      let recordExtent = pinnedBufferExtent(storage.records),
       let nameExtent = relocationExtent(storage.names.baseAddress, storage.names.count),
       let metadataExtent = relocationExtent(storage.metadata.baseAddress, storage.metadata.count),
       !fileExtent.overlaps(recordExtent), !fileExtent.overlaps(nameExtent),
@@ -346,6 +344,20 @@ public struct ImageExportIndex {
       if x != y { return x < y ? -1 : 1 }
     }
     return 0
+  }
+
+  /// Whether the index's immutable record, name and metadata storage is
+  /// entirely outside `extent`. Loading operations use this before writing
+  /// memory pinned for another role: overlap is symmetric, so proving one
+  /// write extent outside all three index extents keeps a loader write from
+  /// rewriting the export evidence later resolution depends on.
+  public func memoryDisjoint(from extent: Range<UInt>?) -> Bool {
+    guard let extent, let recordExtent = pinnedBufferExtent(records),
+      let nameExtent = relocationExtent(names.baseAddress, names.count),
+      let metadataExtent = relocationExtent(metadata.baseAddress, metadata.count)
+    else { return false }
+    return !extent.overlaps(recordExtent) && !extent.overlaps(nameExtent)
+      && !extent.overlaps(metadataExtent)
   }
 
   /// The export named exactly `symbol`, by one binary search over

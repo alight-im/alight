@@ -125,18 +125,27 @@ public enum ProcessMainThreadStack {
   }
 
   /// The process was not made, or has ended: unmap and destroy its initial
-  /// stack. True when no stack object remains afterwards. Translation
-  /// revocation and object destruction go through the same image-data machine
-  /// boundary as process image data, so a hosted or machine-specific memory
-  /// owner cannot keep a writable alias after the mapping is gone.
+  /// stack. True when no stack object remains afterwards. The exact object and
+  /// extent startup published must still be the live mapping: an empty interval
+  /// is not withdrawal evidence, so the operation then answers false and keeps
+  /// the pinned record for retry. Translation revocation and object destruction
+  /// go through the same image-data machine boundary as process image data, so
+  /// a hosted or machine-specific memory owner cannot keep a writable alias
+  /// after the mapping is gone.
   public static func discard<Machine: ImageDataMachine>(
     space: UnsafePointer<UserAddressSpace>, stack: UnsafeMutablePointer<ProcessThreadStack>,
     machine: inout Machine
   ) -> Bool {
     guard let object = stack.pointee.object else { return true }
-    guard space.pointee.unmapRange(base: stack.pointee.base, size: stack.pointee.bytes) else {
-      return false
-    }
+    // `unmapRange` is idempotent over an empty interval. Teardown needs the
+    // stronger ownership fact that the exact object mapping startup published
+    // is still there to withdraw; otherwise the pinned record must survive
+    // as explicit partial-teardown evidence.
+    guard let mapping = space.pointee.queryMapping(stack.pointee.base),
+      mapping.base == stack.pointee.base, mapping.size == stack.pointee.bytes,
+      mapping.object == object, mapping.objectOffset == 0,
+      space.pointee.unmapRange(base: stack.pointee.base, size: stack.pointee.bytes)
+    else { return false }
     machine.revokeTranslations(space: space, base: stack.pointee.base, size: stack.pointee.bytes)
     machine.destroyDataObject(object)
     stack.pointee = ProcessThreadStack()

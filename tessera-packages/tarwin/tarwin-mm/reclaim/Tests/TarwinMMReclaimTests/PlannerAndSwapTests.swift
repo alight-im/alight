@@ -94,6 +94,16 @@ private func availability(
   guard let atCeiling = SwapFileGeometry(stride: 4096, slots: 2048, ceiling: 2048)
   else { Issue.record(); return }
   #expect(swapGrowthTarget(geometry: atCeiling, freeSlots: 0) == 2048)
+  // Huge-machine scale must not wrap the ratio multiplication into a false
+  // "enough slack" answer: one slot below the exact eighth threshold grows.
+  guard let huge = SwapFileGeometry(
+    stride: 4096, slots: UInt64(1) << 61, ceiling: UInt64(1) << 62)
+  else { Issue.record(); return }
+  #expect(
+    swapGrowthTarget(geometry: huge, freeSlots: (UInt64(1) << 58) - 1)
+      == UInt64(1) << 62)
+  #expect(
+    swapGrowthTarget(geometry: huge, freeSlots: UInt64(1) << 58) == UInt64(1) << 61)
 }
 
 @Test func swapBatchingIsBoundedBySegment() {
@@ -109,6 +119,100 @@ private func availability(
   #expect(swapConfigured(device: .server, geometry: geometry) == true)
   #expect(swapConfigured(device: .phone, geometry: geometry) == false)
   #expect(swapConfigured(device: .server, geometry: nil) == false)
+}
+
+@Test func swapGovernorGrowsBeforeWriteoutAndAccountsSlotOwnershipExactly() {
+  guard let geometry = SwapFileGeometry(stride: 4096 + 128, slots: 4, ceiling: 8)
+  else { Issue.record(); return }
+  guard var governor = SwapFileGovernor(device: .server, geometry: geometry)
+  else { Issue.record(); return }
+  var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 8)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots, publishedSlots: 4)
+    #expect(governor.occupancy(ledger: ledger) == SwapOccupancy(usedSlots: 0, freeSlots: 4))
+    #expect(governor.writeBatchSize(owedPages: 10, segmentPages: 64, ledger: ledger) == 4)
+
+    for _ in 0..<4 {
+      guard ledger.publish(
+        compressedBytes: 128, logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim) != nil
+      else { Issue.record(); return }
+    }
+    #expect(governor.occupancy(ledger: ledger) == SwapOccupancy(usedSlots: 4, freeSlots: 0))
+
+    // The fourth fixed slot is ledger capacity but not file capacity before
+    // growth; a provider sink built from this governor cannot write it yet.
+    var fileBacking = [UInt8](repeating: 0, count: 8 * (4096 + 128))
+    fileBacking.withUnsafeMutableBufferPointer { backing in
+      #expect(governor.writeWindow(backing: backing, slot: 4) == nil)
+      #expect(governor.writeWindow(backing: backing, slot: 3) != nil)
+    }
+
+    var extensionRequests: [(slots: UInt64, bytes: UInt64)] = []
+    let preparation = governor.prepareWrite(ledger: &ledger) { targetSlots, targetBytes in
+      extensionRequests.append((targetSlots, targetBytes))
+      return true
+    }
+    guard case .grew(let grown, from: let oldSlots, to: let newSlots) = preparation else {
+      Issue.record("expected successful growth"); return
+    }
+    #expect(oldSlots == 4)
+    #expect(newSlots == 8)
+    #expect(grown == SwapOccupancy(usedSlots: 4, freeSlots: 4))
+    #expect(extensionRequests.count == 1)
+    #expect(extensionRequests.first?.slots == 8)
+    #expect(extensionRequests.first?.bytes == 8 * (4096 + 128))
+    #expect(governor.geometry.slots == 8)
+    fileBacking.withUnsafeMutableBufferPointer { backing in
+      #expect(governor.writeWindow(backing: backing, slot: 4) != nil)
+    }
+
+    guard let fifth = ledger.publish(
+      compressedBytes: 128, logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim)
+    else { Issue.record(); return }
+    #expect(fifth >= 4)
+    #expect(governor.publishes(slot: fifth))
+    #expect(governor.occupancy(ledger: ledger) == SwapOccupancy(usedSlots: 5, freeSlots: 3))
+    #expect(governor.writeBatchSize(owedPages: 10, segmentPages: 2, ledger: ledger) == 2)
+
+    // Clone references retain ciphertext but do not consume another file
+    // slot: occupancy changes only when the final reference retires.
+    let retainedFifth = ledger.retainSlot(fifth)
+    #expect(retainedFifth)
+    let sharedRetire = ledger.retire(fifth)
+    #expect(sharedRetire)
+    #expect(governor.occupancy(ledger: ledger) == SwapOccupancy(usedSlots: 5, freeSlots: 3))
+    let finalRetire = ledger.retire(fifth)
+    #expect(finalRetire)
+    #expect(governor.occupancy(ledger: ledger) == SwapOccupancy(usedSlots: 4, freeSlots: 4))
+  }
+}
+
+@Test func swapGovernorRefusesUnsafeGeometryAndFailedGrowth() {
+  guard let geometry = SwapFileGeometry(stride: 4096, slots: 4, ceiling: 8)
+  else { Issue.record(); return }
+  #expect(SwapFileGovernor(device: .phone, geometry: geometry) == nil)
+  guard var governor = SwapFileGovernor(device: .laptop, geometry: geometry)
+  else { Issue.record(); return }
+
+  var shortStorage = [SwapSlot](repeating: SwapSlot(), count: 4)
+  shortStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots)
+    #expect(governor.occupancy(ledger: ledger) == nil)
+    #expect(governor.prepareWrite(ledger: &ledger) { _, _ in true } == .inconsistentGeometry)
+  }
+
+  var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 8)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    var ledger = SwapLedger(slots: slots, publishedSlots: 4)
+    for _ in 0..<4 {
+      guard ledger.publish(
+        compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim) != nil
+      else { Issue.record(); return }
+    }
+    let before = governor.geometry
+    #expect(governor.prepareWrite(ledger: &ledger) { _, _ in false } == .growthRefused(targetSlots: 8))
+    #expect(governor.geometry == before)
+  }
 }
 
 @Test func compactorPrefersRecompressionThenCompactionThenIdle() {

@@ -1422,4 +1422,181 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Measure the governed victim runner with a constant-time victim batch
+  /// port. Geometry preparation and ledger occupancy are the new work under
+  /// test; the conversion port is deliberately unchanged so growth in cost
+  /// would come from the governor or runner composition itself.
+  private func measureGovernedSwapVictimRungDrain(assignment: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      var slots = [SwapSlot](repeating: SwapSlot(), count: assignment)
+      var elapsed: UInt64?
+      var passCount: UInt64 = 0
+      var complete = false
+      records.withUnsafeMutableBufferPointer { recordBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          var directory = CompressedPoolDirectory(records: recordBuffer)
+          var ledger = SwapLedger(slots: slotBuffer)
+          guard let geometry = SwapFileGeometry(
+            stride: 4096, slots: UInt64(assignment), ceiling: UInt64(assignment)),
+            var governor = SwapFileGovernor(device: .server, geometry: geometry)
+          else {
+            XCTFail("governed swap scale fixture refused geometry")
+            return
+          }
+          let iterations = 128
+          var remaining = UInt32(assignment * iterations)
+          guard let victim = directory.register(capacity: remaining * 128) else {
+            XCTFail("governed swap victim rung directory refused registration")
+            return
+          }
+          directory.noteStored(victim, liveBytes: remaining * 128, pageCount: remaining)
+          directory.noteColdestAge(victim, age: 0)
+          let start = Self.nanoseconds()
+          for _ in 0..<iterations {
+            let report = executeGovernedSwapVictimRung(
+              governor: &governor, ledger: &ledger, directory: &directory,
+              thresholds: machineColdnessThresholds(), pages: UInt64(assignment),
+              extendFile: { _, _ in false },
+              step: { _, _, budget in
+                let converted = min(budget, remaining)
+                remaining -= converted
+                var batch = ObjectSwapBatchReport()
+                batch.attempted = converted
+                batch.swapped = converted
+                batch.exhaustedCandidates = remaining == 0
+                return SwapVictimBatchEvidence(
+                  report: batch, liveBytes: remaining * 128, pageCount: remaining,
+                  coldestAge: remaining == 0 ? 255 : 0)
+              })
+            passCount += report.rung.passes
+            if !report.rung.complete || report.rung.failed != 0
+              || report.rung.victimRepeated || report.rung.victimMissing
+              || report.geometryBlocked
+            {
+              XCTFail("governed swap victim rung stopped before producing its assignment")
+              return
+            }
+          }
+          elapsed = Self.nanoseconds() - start
+          complete = true
+        }
+      }
+      guard let elapsed, passCount != 0, complete else { return .infinity }
+      best = min(best, elapsed / passCount)
+    }
+    return Double(best)
+  }
+
+  func testGovernedSwapVictimRungPassCostDoesNotGrowWithAssignmentSize() {
+    _ = measureGovernedSwapVictimRungDrain(assignment: 96)
+    let small = measureGovernedSwapVictimRungDrain(assignment: 96)
+    let large = measureGovernedSwapVictimRungDrain(assignment: 768)
+    print(
+      "governed swap victim rung pass of 32 pages: \(small) ns for assignment 96, "
+        + "\(large) ns for assignment 768")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  /// Measure one volatile purge batch beside increasingly long volatile
+  /// history. Object creation and backing writes are outside the timed region;
+  /// the batch must cost only its fixed object quantum, never the number of
+  /// volatile objects that happen to exist behind the candidates it selects.
+  private func measureVolatilePurgeBatch(population: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: population)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: population)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: population)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(
+        byteCount: population * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var attempted: UInt64 = 0
+      var discarded: UInt64 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(
+              start: backingMemory, count: population * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else {
+              XCTFail("volatile purge scale object space")
+              return
+            }
+            var populated = true
+            for index in 0..<population {
+              guard let object = space.create(kind: .anonymous, pages: 1) else {
+                XCTFail("volatile purge scale object creation")
+                populated = false
+                break
+              }
+              var byte = UInt8(truncatingIfNeeded: index)
+              let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+              let marked = space.markPurgeable(object, volatile: true)
+              guard written, marked == true else {
+                XCTFail("volatile purge scale backing population")
+                populated = false
+                break
+              }
+            }
+            guard populated else { return }
+
+            var compressedBytes = [UInt8](repeating: 0, count: 4096)
+            var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 64)
+            var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+            var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 4)
+            compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+              compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+                directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                  swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+                    guard var pool = CompressedSegment(
+                      identity: 12900 + UInt64(population), storage: poolStorage,
+                      slots: compressedSlotBuffer)
+                    else {
+                      XCTFail("volatile purge scale compressed pool")
+                      return
+                    }
+                    var directory = CompressedPoolDirectory(records: directoryBuffer)
+                    guard let poolSegment = directory.register(capacity: 4096) else {
+                      XCTFail("volatile purge scale pool registration")
+                      return
+                    }
+                    var ledger = SwapLedger(slots: swapSlotBuffer)
+                    let start = Self.nanoseconds()
+                    let report = executeVolatilePurgeBatch(
+                      space: space, pages: UInt64(population * 2), pool: &pool,
+                      poolSegment: poolSegment, directory: &directory, ledger: &ledger,
+                      unpinFilePage: nil) { _, _ in true }
+                    elapsed = Self.nanoseconds() - start
+                    attempted = report.objectsAttempted
+                    discarded = report.pagesDiscarded
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      let quantum = UInt64(volatilePurgeBatchExecutionLimit())
+      guard let elapsed, attempted == quantum, discarded == quantum else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testVolatilePurgeBatchCostDoesNotGrowWithVolatilePopulation() {
+    _ = measureVolatilePurgeBatch(population: 128)
+    let small = measureVolatilePurgeBatch(population: 128)
+    let large = measureVolatilePurgeBatch(population: 1024)
+    print(
+      "volatile purge batch object quantum: \(small) ns beside 128 volatile objects, "
+        + "\(large) ns beside 1024")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 }

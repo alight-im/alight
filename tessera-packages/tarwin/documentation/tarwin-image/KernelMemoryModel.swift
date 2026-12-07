@@ -55,6 +55,10 @@ enum KernelMemoryModelGuide {
         """#)
 
         DocText(#"""
+        `TarwinImage` is compiled with strict memory safety because these tables run before the kernel has any fault isolation to catch a mistake. The raw table memory enters only through the explicitly unsafe construction, adoption and direct-map boundaries; after those boundaries are established, allocation, mapping, clearing and walking are safe operations over the builder's checked ownership invariants. That matches the rest of the model: unsafe memory capability is admitted once as evidence, then every subsequent operation re-proves the extent it touches instead of exposing pointer arithmetic as the kernel composition's normal vocabulary.
+        """#)
+
+        DocText(#"""
         The image's own pool is deliberately finite, and the builder continues past it in frames the kernel's page allocator supplies, reached through the direct map (IM-019). This is what lets the table construction cover the image, the direct map and the startup ranges without either over-reserving image pages for the worst machine or depending on heap allocation the kernel does not yet have. Mappings are installed with exact leaf sizes: large blocks where an aligned extent fills them, small pages at the edges, so no hole or unrelated memory is rounded into the kernel's translation.
         """#)
 

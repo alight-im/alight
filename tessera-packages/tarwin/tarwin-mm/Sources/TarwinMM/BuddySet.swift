@@ -81,6 +81,14 @@ public struct PerCPUBuddySet: ~Copyable {
   /// Bit `w` of entry `c` is set exactly while word `w` of class `c` is
   /// nonzero. 4,096 CPUs are 64 words, so one summary word per class.
   private var availabilitySummary = InlineArray<14, UInt64>(repeating: 0)
+  /// Per-leaf memory-error accounting installed by the composition. Kept out
+  /// of `PageArena` so allocation's hot copies stay small; one record still
+  /// exists for every leaf, so error reports neither allocate nor scan memory.
+  private var memoryErrorStates: RecordTable<MemoryErrorLeafState>?
+  /// Exact-address hash-chain nodes inspected by the latest memory-error
+  /// report lookup. This is the same scale evidence as `lastFreeLookupProbes`,
+  /// kept separate so a health report cannot erase evidence of a free.
+  public private(set) var lastMemoryErrorLookupProbes = 0
   /// Diagnostic counts used by conformance evidence. A successful indexed
   /// allocation inspects one leaf; exact-address free inspection counts only
   /// hash-chain collisions for the queried exact 256 KiB slot bucket.
@@ -566,6 +574,115 @@ public struct PerCPUBuddySet: ~Copyable {
     }
     lastFreeLookupProbes = probes
     return nil
+  }
+
+  /// Install one memory-error record per arena. The buffer is caller-pinned
+  /// for the life of the kernel and initialized here so no stale bytes can
+  /// become error evidence. False when the table does not exactly cover the
+  /// arenas or monitoring was already installed; repeated installation is
+  /// refused because reconstructing health state would erase the retirement
+  /// history that makes an old frame permanently unavailable.
+  @discardableResult
+  public mutating func installMemoryErrorStates(
+    _ states: UnsafeMutableBufferPointer<MemoryErrorLeafState>
+  ) -> Bool {
+    guard states.count == arenas.count, memoryErrorStates == nil else { return false }
+    for index in states.indices { unsafe states[index] = MemoryErrorLeafState() }
+    memoryErrorStates = unsafe RecordTable(states)
+    return true
+  }
+
+  /// Page index of `physical` inside `arena`, or nil when the address names
+  /// an unusable hole of the leaf. The machine-check address need not be page
+  /// aligned: the error is attributed to the whole containing page, as
+  /// section 18.5 counts and retires pages rather than bytes.
+  private func memoryErrorPageIndex(arena: Int, physical: UInt64) -> Int? {
+    let leaf = arenas[arena]
+    guard physical >= leaf.base else { return nil }
+    let index = (physical - leaf.base) / leaf.pageSize
+    guard index < 64 else { return nil }
+    let bit = UInt64(1) << index
+    guard leaf.usable & bit != 0 else { return nil }
+    return Int(index)
+  }
+
+  /// Resolve one report to its arena and page through the exact fixed hash
+  /// table. Memory-error state absent means the physical memory is unmanaged
+  /// for health purposes; composition must install the table before enabling
+  /// machine-check or corrected-error interrupt delivery.
+  private mutating func memoryErrorLocation(physical: UInt64) -> (arena: Int, page: Int)? {
+    guard memoryErrorStates != nil else {
+      lastMemoryErrorLookupProbes = 0
+      return nil
+    }
+    guard let arena = lookupArenaCounting(address: physical) else {
+      lastMemoryErrorLookupProbes = lastFreeLookupProbes
+      return nil
+    }
+    lastMemoryErrorLookupProbes = lastFreeLookupProbes
+    guard let page = memoryErrorPageIndex(arena: arena, physical: physical) else { return nil }
+    return (arena, page)
+  }
+
+  /// The saturating corrected-error count of the page containing `physical`,
+  /// or nil when the page is outside the validated allocator inventory or is
+  /// an unusable hole. This lookup is indexed exactly like allocation free:
+  /// however much memory the machine has, it follows one hash chain rather
+  /// than walking leaves or pages.
+  public mutating func correctedMemoryErrorCount(at physical: UInt64) -> UInt32? {
+    guard let location = memoryErrorLocation(physical: physical),
+      let states = memoryErrorStates
+    else { return nil }
+    return states[location.arena].corrected[location.page]
+  }
+
+  /// Account one corrected memory error in the page containing `physical`.
+  /// Crossing `threshold` retires the page permanently before answering:
+  /// a free page is `.retiredFree`, while an occupied page is `.evacuate` so
+  /// the memory-object owner can move its backing. The retirement bit is not
+  /// rolled back if that evacuation refuses; reuse would otherwise race the
+  /// error owner. A corrected report after fatal poisoning is evidence only,
+  /// never permission to copy bytes that were already declared invalid.
+  ///
+  /// The caller serializes this with buddy allocation, object evacuation and
+  /// physical retirement. Work is one exact-address lookup and one leaf; it
+  /// does not scale with memory size, allocations or prior error history.
+  public mutating func correctedMemoryError(at physical: UInt64, threshold: UInt32) -> PageErrorAction {
+    guard let location = memoryErrorLocation(physical: physical),
+      let states = memoryErrorStates
+    else { return .notManaged }
+    let bit = UInt64(1) << UInt64(location.page)
+    if states[location.arena].corrected[location.page] < .max {
+      states[location.arena].corrected[location.page] += 1
+    }
+    if states[location.arena].poisoned & bit != 0 { return .alreadyPoisoned }
+    let count = states[location.arena].corrected[location.page]
+    guard count > threshold || arenas[location.arena].retired & bit != 0 else { return .counted }
+    arenas[location.arena].retired |= bit
+    refreshArena(location.arena)
+    return arenas[location.arena].occupied & bit == 0 ? .retiredFree : .evacuate
+  }
+
+  /// Account one uncorrectable memory error in the page containing
+  /// `physical`. The page is poisoned and retired before classification, so
+  /// even a caller that mishandles the result cannot reallocate it. `use` is
+  /// the authoritative reverse-ownership classifier and receives the aligned
+  /// physical page address; only `.userMappingsOnly` may enter the user-
+  /// termination path. Unknown, mixed or kernel ownership remains panic
+  /// evidence exactly as section 18.5 requires.
+  public mutating func uncorrectableMemoryError(
+    at physical: UInt64, use: (UInt64) -> FrameUse
+  ) -> PageErrorAction {
+    guard let location = memoryErrorLocation(physical: physical),
+      let states = memoryErrorStates
+    else { return .notManaged }
+    let bit = UInt64(1) << UInt64(location.page)
+    states[location.arena].poisoned |= bit
+    arenas[location.arena].retired |= bit
+    refreshArena(location.arena)
+    guard arenas[location.arena].occupied & bit != 0 else { return .retiredFree }
+    let pageAddress = arenas[location.arena].base + UInt64(location.page) * arenas[location.arena].pageSize
+    return use(pageAddress) == .userMappingsOnly ? .terminateUserMappings : .kernelPanic
   }
 }
 

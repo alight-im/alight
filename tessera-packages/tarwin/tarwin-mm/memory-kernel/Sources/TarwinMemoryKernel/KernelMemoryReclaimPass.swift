@@ -1,0 +1,249 @@
+import TarwinMM
+import TarwinMMReclaim
+import TarwinMMVirt
+import TarwinMMVirtReclaim
+
+// The measured pressure pass wired to the kernel memory space in depth.
+// tarwin-mm's legacy `reclaimStep` answers which single mechanism produced
+// memory in one step; TarwinMMVirtReclaim's measured pass is the section
+// 13.10.3 ladder itself: pass-count aging, exact availability, planning,
+// revocation-first rung execution, escalation evidence and the shared-epoch
+// recompression/evacuation quantum. This file is the kernel composition of
+// that pass over the real object space, translation tables and compressed
+// pool, so the pressure thread's one reclaim port is the measured pass
+// rather than a mechanism rotation beside it.
+
+/// Pinned ownership the kernel composition supplies for the measured
+/// pressure-maintenance pass. Every pointer names storage the caller keeps
+/// allocated and initialized for the life of the kernel and reaches through
+/// nothing outside the memory owner's serialization, exactly as the pinned
+/// backing providers require.
+///
+/// `directory` is the compressed-pool directory the provider accounting edge
+/// (`compressedPoolDirectoryAccounting`) mirrors the pool's maintained totals
+/// into after every mutation; `poolSegment` is that segment's record index in
+/// the directory and `poolIdentity` its stable `CompressedSegment` identity.
+/// The kernel composition of this train owns one compressed pool segment, so
+/// the pool access closure admits exactly that segment and refuses any other
+/// index rather than aliasing foreign compressed storage.
+///
+/// `state` is the pass's own aging clock and maintenance continuation. It is
+/// pinned because epoch ownership and victim continuation span steps, and it
+/// is never advanced outside the serialized pass: no caller can inject an
+/// aging epoch that would run after availability was already measured.
+///
+/// `director` must be the same director ownership the composition's fault
+/// paths publish translations through. The pass revokes the exact relations
+/// publication registered; a director over different share or handoff storage
+/// would make reclamation believe translations were gone while consumers
+/// still walked them.
+///
+/// `backingScratch` is per-page backing snapshot storage for the largest
+/// volatile object the pass may select, as the virt purge batch requires.
+/// `swapFileGovernor` and `extendSwapFile` are the optional TRFS-backed
+/// swap-file ownership of decision RC-009: when both are present the swap
+/// rung measures occupancy and grows the file before victim conversion;
+/// supplying only one is incomplete composition and the pass ignores the
+/// pair exactly as the virt contract states.
+@safe
+public struct KernelMemoryReclaimOwnership {
+  public let directory: UnsafeMutablePointer<CompressedPoolDirectory>
+  public let poolSegment: Int
+  public let poolIdentity: UInt64
+  public let backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>
+  public let state: UnsafeMutablePointer<VirtPressureMaintenanceState>
+  public let director: UnsafePointer<VirtFaultDirector>
+  public let swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>?
+  public let extendSwapFile: ((UInt64, UInt64) -> Bool)?
+
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while the
+  // pass is wired (the initializer's contract). It is kept as given.
+  public init(
+    directory: UnsafeMutablePointer<CompressedPoolDirectory>,
+    poolSegment: Int,
+    poolIdentity: UInt64,
+    backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
+    state: UnsafeMutablePointer<VirtPressureMaintenanceState>,
+    director: UnsafePointer<VirtFaultDirector>,
+    swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
+    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil
+  ) {
+    unsafe self.directory = directory
+    self.poolSegment = poolSegment
+    self.poolIdentity = poolIdentity
+    unsafe self.backingScratch = backingScratch
+    unsafe self.state = state
+    unsafe self.director = director
+    unsafe self.swapFileGovernor = swapFileGovernor
+    self.extendSwapFile = extendSwapFile
+  }
+}
+
+/// The pressure-thread-readable summary of one measured pass, copied out of
+/// the virt report so the step's sendable evidence never borrows the
+/// serialized pass state. Production counts are pages each rung freed,
+/// compressed or wrote out inside the pass's own bounded assignments.
+public struct KernelMemoryMeasuredPassReport: Equatable, Sendable {
+  /// Whether the pass clock opened an epoch and the pool-wide aging join
+  /// ran before availability was measured.
+  public let ranAgingEpoch: Bool
+  /// The planner's page goal for this pass; zero is an idle pass.
+  public let goal: UInt64
+  public let purged: UInt64
+  public let evicted: UInt64
+  public let compressed: UInt64
+  public let swapped: UInt64
+  /// Free pages measured after the bounded work.
+  public let freePagesAfter: UInt64
+  /// Whether conversion continuation or victim-shard evacuation continuation
+  /// is owed to a later step. Either keeps the pressure thread from resting
+  /// because the work is bounded maintenance, not a new deficit.
+  public let recompressionContinuationPending: Bool
+  public let evacuationContinuationPending: Bool
+
+  public init(
+    ranAgingEpoch: Bool, goal: UInt64, purged: UInt64, evicted: UInt64,
+    compressed: UInt64, swapped: UInt64, freePagesAfter: UInt64,
+    recompressionContinuationPending: Bool, evacuationContinuationPending: Bool
+  ) {
+    self.ranAgingEpoch = ranAgingEpoch
+    self.goal = goal
+    self.purged = purged
+    self.evicted = evicted
+    self.compressed = compressed
+    self.swapped = swapped
+    self.freePagesAfter = freePagesAfter
+    self.recompressionContinuationPending = recompressionContinuationPending
+    self.evacuationContinuationPending = evacuationContinuationPending
+  }
+
+  /// Total pages the pass produced across every rung.
+  public var produced: UInt64 { purged + evicted + compressed + swapped }
+
+  /// The ladder's first productive mechanism in this pass, in the
+  /// specification's cost order, or nil when the pass produced nothing.
+  /// This is evidence for the pressure service's escalation logic, never a
+  /// re-ordering: the pass itself already executed every rung it planned.
+  public var firstProductiveMechanism: ReclaimMechanism? {
+    if purged != 0 { return .purgeVolatile }
+    if evicted != 0 { return .evictCleanFile }
+    if compressed != 0 { return .compress }
+    if swapped != 0 { return .swap }
+    return nil
+  }
+}
+
+extension KernelMemorySpace {
+  /// Execute one measured pressure-maintenance pass over this memory space
+  /// (Tarwin section 13.10.3, decision RC-023): pass-count aging, exact
+  /// availability, the ordered purge/evict/compress/swap ladder with
+  /// revocation-first backing transfer through the fault director, and the
+  /// shared-epoch recompression/evacuation maintenance quantum, all inside
+  /// this space's memory serialization. Compressed-pool accounting is
+  /// republished before that serialization ends because the pass executor
+  /// mutates pool and object storage directly rather than through the
+  /// composition's per-operation publication hooks.
+  ///
+  /// `ownership` is the composition's pinned pass ownership; its director
+  /// must be the one the composition's fault paths publish through.
+  /// `watermarks` are the machine's free-page reclaim watermarks the
+  /// pass-count aging clock and the planner share. `thresholds` carries the
+  /// exact coldness boundaries: resident pages at or below `cold` compress,
+  /// compressed blocks at or below `coldest` swap.
+  ///
+  /// The pass is bounded in every mechanism and never sleeps, allocates or
+  /// re-enters the memory owner. Free memory is measured live inside the
+  /// serialization both before and after the work, so the escalation
+  /// evidence is the memory owner's own count rather than a stale reading
+  /// taken outside the lock.
+  ///
+  /// Nil means the composition owns no backing or the caller is not a thread
+  /// that may sleep; neither is reclamation exhaustion.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock; `ownership` storage is the caller's for
+  // the life of the kernel by its own contract.
+  @_semantics("tarwin.context.sleepable")
+  public func virtPressureMaintenancePass<T: KernelAddressTranslations>(
+    ownership: borrowing KernelMemoryReclaimOwnership,
+    watermarks: ReclaimWatermarks,
+    swapEnabled: Bool,
+    thresholds: ColdnessThresholds,
+    translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> VirtPressureMaintenanceReport? {
+    let report: VirtPressureMaintenanceReport?? = serialized {
+      guard let providers = unsafe composition.pointee.backingProviders else { return nil }
+      let pageSize = UInt64(unsafe composition.pointee.objects.pageSize)
+      var cursor = VirtTranslationRevocationCursor()
+      let executed = unsafe executeVirtPressureMaintenancePass(
+        state: &ownership.state.pointee,
+        freePages: compositionFreeOrdinaryPages(),
+        watermarks: watermarks,
+        swapEnabled: swapEnabled,
+        space: unsafe composition.pointee.objects,
+        directory: &ownership.directory.pointee,
+        thresholds: thresholds,
+        frameScratch: providers.frameScratch,
+        compressedScratch: providers.compressedScratch,
+        nonceScratch: providers.nonceScratch,
+        table: &providers.matchTable.pointee,
+        ledger: &providers.swapLedger.pointee,
+        key: providers.swapKey.pointee,
+        swapOutput: providers.swapOutput,
+        purgePool: &providers.compressedPool.pointee,
+        purgePoolSegment: ownership.poolSegment,
+        backingScratch: ownership.backingScratch,
+        unpinFilePage: providers.unpinFilePage,
+        withPoolSegment: { index, body in
+          // This composition owns exactly one compressed pool segment. The
+          // directory index and the pool identity are wired together at
+          // construction, so admitting any other index here would alias
+          // compressed storage the composition does not own.
+          guard index == ownership.poolSegment,
+            unsafe providers.compressedPool.pointee.identity == ownership.poolIdentity
+          else { return false }
+          unsafe body(&providers.compressedPool.pointee)
+          return true
+        },
+        director: ownership.director.pointee,
+        revocationCursor: &cursor,
+        invalidate: { entry in
+          switch entry.consumer.kind {
+          case .cpu:
+            guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
+            let done = translations.remove(
+              slot: slot, base: entry.virtualAddress, size: pageSize)
+            syncTranslationTableMemory(slot: slot, translations: translations)
+            return done
+          case .devicePageRequest, .deviceTranslatedAccess:
+            return invalidateDevice(
+              entry.consumer.device, entry.consumer.pasid,
+              entry.virtualAddress, pageSize)
+          }
+        },
+        recompressionWorkspace: &providers.zstdWorkspace.pointee,
+        swapFileGovernor: ownership.swapFileGovernor,
+        extendSwapFile: ownership.extendSwapFile,
+        measureFreePages: { compositionFreeOrdinaryPages() })
+      // The pass executor mutates the pool and object space directly. Its
+      // compression, purge and swap mechanisms cannot use the composition
+      // methods whose deferred accounting hook would publish the result, so
+      // publish the exact maintained totals before this same memory-owner
+      // serialization ends.
+      unsafe composition.pointee.republishCompressedPoolAccounting()
+      return executed
+    }
+    return report ?? nil
+  }
+
+  /// Free ordinary pages of the object space, inside `serialized`. Kept as a
+  /// method rather than a closure body so the pass's measure edge captures
+  /// only the borrowing self, never the noncopyable composition value.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.any")
+  private func compositionFreeOrdinaryPages() -> UInt64 {
+    unsafe UInt64(composition.pointee.objects.freeOrdinaryPages())
+  }
+}

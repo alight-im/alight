@@ -13,7 +13,8 @@ public struct SystemsSpecAuditVerifier {
   /// Create a verifier with no accumulated failures.
   public init() {}
 
-  static let sectionFiles: [Int: String] = [
+  /// Canonical file names for the seventeen systems audit sections.
+  public static let sectionFiles: [Int: String] = [
     19: "Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift",
     20: "Section20StorageAudit.swift",
     21: "Section21NetworkingAudit.swift",
@@ -34,6 +35,11 @@ public struct SystemsSpecAuditVerifier {
   ]
 
   static let bulletLevels: Set<Int> = [0, 1, 2]
+  static let docMarkdownOpeningPrefix = Array("        DocMarkdown(".utf8)
+  static let rawStringQuotes = Array("\"\"\"".utf8)
+  static let listItemPrefix = Array(".docListItem(".utf8)
+  static let attributePrefix = Array(".docAttribute(\"".utf8)
+  static let attributeSeparator = Array("\", \"".utf8)
 
   struct Failure {
     var check: String
@@ -61,10 +67,18 @@ public struct SystemsSpecAuditVerifier {
     var sourceStart: Int?
     var sourceEnd: Int?
     var lines: [String]
+    var listLevelAttributeCounts: [Int: Int] = [:]
+    var typedListItemCounts: [Int: Int] = [:]
+    var listLevelAttributeOccurrences = 0
+    var typedListItemOccurrences = 0
+    var continuationAttributeCount = 0
+    var nodeIndexAttributeCount = 0
+    var nodeSourceLinesAttributeCount = 0
   }
 
   struct SectionCheckResult {
     var markdownNodes: [MarkdownNode]
+    var payloadNodes: [PayloadNode]
     var title: String?
     var docPath: String?
     var status: String?
@@ -77,6 +91,14 @@ public struct SystemsSpecAuditVerifier {
   }
 
   var failures: [Failure] = []
+
+  /// Human-readable conversion and verification failures accumulated so far.
+  ///
+  /// Executable companion targets use these summaries rather than depending
+  /// on the checker's internal failure representation.
+  public var failureSummaries: [String] {
+    failures.map { "[\($0.check)] \($0.message)" }
+  }
 
   mutating func fail(_ check: String, _ message: String) {
     failures.append(Failure(check: check, message: message))
@@ -109,6 +131,23 @@ public struct SystemsSpecAuditVerifier {
   func isASCIIAlphanumericScalar(_ scalar: UnicodeScalar) -> Bool {
     (scalar.value >= 48 && scalar.value <= 57)
       || (scalar.value >= 97 && scalar.value <= 122)
+  }
+
+  /// Escape the two characters that terminate or alter an ordinary Swift
+  /// string literal. Generated headings are one line, so newline escaping is
+  /// not needed; any other Unicode scalar remains exact source text.
+  func swiftStringLiteralContent(_ value: String) -> String {
+    var escaped = ""
+    for character in value {
+      if character == "\\" {
+        escaped += "\\\\"
+      } else if character == "\"" {
+        escaped += "\\\""
+      } else {
+        escaped.append(character)
+      }
+    }
+    return escaped
   }
 
   /// Extract the shard index's machine-readable status-to-section census.
@@ -365,14 +404,13 @@ public struct SystemsSpecAuditVerifier {
     return SHA256.hexDigest(bytes: Array(canonical.utf8))
   }
 
-  /// Map section number to one-based inclusive source spans. A span starts at
-  /// its `### §N` heading and ends at the final nonblank row before the next
-  /// section heading.
-  func sectionSpans(_ markdownLines: [String]) -> [Int: (start: Int, end: Int)] {
+  /// Locate the inclusive one-based markdown spans of systems sections §19–§35.
+  /// A span starts at its `### §N` heading and ends at the final nonblank row
+  /// before the next section heading.
+  public func sectionSpans(_ markdownLines: [String]) -> [Int: (start: Int, end: Int)] {
     var heads: [(number: Int, lineIndex: Int)] = []
     for (index, line) in markdownLines.enumerated() {
-      if let match = firstMatch(pattern: ##"^### §([0-9]+) "##, in: line),
-         let number = Int(capture(match, 1, in: line)) {
+      if let number = sectionHeadingNumber(line) {
         heads.append((number, index))
       }
     }
@@ -389,38 +427,148 @@ public struct SystemsSpecAuditVerifier {
     return spans
   }
 
+  func sectionHeadingNumber(_ line: String) -> Int? {
+    guard line.hasPrefix("### §") else { return nil }
+    let rest = line.dropFirst("### §".count)
+    var digits = ""
+    for character in rest {
+      if character == " " {
+        break
+      }
+      guard character.isASCII, character.isNumber else { return nil }
+      digits.append(character)
+    }
+    guard !digits.isEmpty, digits.count < rest.count else { return nil }
+    return Int(digits)
+  }
+
   /// Extract every `DocMarkdown` payload block and its structural and provenance metadata.
+  ///
+  /// The conversion corpus is large enough that compiling several regular
+  /// expressions for every payload node dominated verification. This scanner
+  /// recognises exactly the flat source shape those expressions matched, but
+  /// walks the UTF-8 bytes once and parses each modifier as it is consumed.
   func extractSwiftBlocks(_ text: String) -> [PayloadNode] {
-    let pattern = ##"DocMarkdown\(#"""\n(.*?)\n[ \t]*"""#\)((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)"##
+    let bytes = Array(text.utf8)
     var blocks: [PayloadNode] = []
-    for match in allMatches(pattern: pattern, in: text, options: [.dotMatchesLineSeparators]) {
-      let content = capture(match, 1, in: text)
-      let modifiers = capture(match, 2, in: text)
+    var searchOffset = 0
+
+    while let opening = findDocMarkdownOpening(in: bytes, from: searchOffset) {
+      let contentStart = opening.contentStart
+      let closing = opening.closing
+      var closeLineStart: Int?
+      var afterClosing: Int?
+      var lineStart = contentStart
+      while lineStart < bytes.count {
+        let lineEnd = byteLineEnd(in: bytes, from: lineStart)
+        var delimiterStart = lineStart
+        while delimiterStart < lineEnd
+          && (bytes[delimiterStart] == UInt8(ascii: " ") || bytes[delimiterStart] == UInt8(ascii: "\t")) {
+          delimiterStart += 1
+        }
+        if hasBytes(closing, in: bytes, at: delimiterStart),
+           delimiterStart + closing.count == lineEnd {
+          closeLineStart = lineStart
+          afterClosing = delimiterStart + closing.count
+          break
+        }
+        guard lineEnd < bytes.count else { break }
+        lineStart = lineEnd + 1
+      }
+
+      guard let closeLineStart, let afterClosing, closeLineStart > contentStart else {
+        searchOffset = opening.markerStart + 1
+        continue
+      }
+
+      let contentEnd = closeLineStart - 1
+      let content = String(decoding: bytes[contentStart..<contentEnd], as: UTF8.self)
       let lines = content.components(separatedBy: "\n").map { line in
         line.hasPrefix("        ") ? String(line.dropFirst(8)) : line
       }
 
       var level: Int?
-      if let levelMatch = firstMatch(pattern: ##"docAttribute\("audit-list-level", "([0-9])"\)"##, in: modifiers) {
-        level = Int(capture(levelMatch, 1, in: modifiers))
-      }
       var typedLevel: Int?
-      if let typedMatch = firstMatch(pattern: ##"docListItem\(level: ([0-9]+)\)"##, in: modifiers) {
-        typedLevel = Int(capture(typedMatch, 1, in: modifiers))
-      }
       var continuationLevel: Int?
-      if let continuationMatch = firstMatch(pattern: ##"docAttribute\("audit-continuation-level", "([0-9])"\)"##, in: modifiers) {
-        continuationLevel = Int(capture(continuationMatch, 1, in: modifiers))
-      }
       var nodeIndex: Int?
-      if let nodeIndexMatch = firstMatch(pattern: ##"docAttribute\("audit-node-index", "([0-9]+)"\)"##, in: modifiers) {
-        nodeIndex = Int(capture(nodeIndexMatch, 1, in: modifiers))
-      }
       var sourceStart: Int?
       var sourceEnd: Int?
-      if let sourceLinesMatch = firstMatch(pattern: ##"docAttribute\("audit-node-source-lines", "([0-9]+)-([0-9]+)"\)"##, in: modifiers) {
-        sourceStart = Int(capture(sourceLinesMatch, 1, in: modifiers))
-        sourceEnd = Int(capture(sourceLinesMatch, 2, in: modifiers))
+      var listLevelAttributeCounts: [Int: Int] = [:]
+      var typedListItemCounts: [Int: Int] = [:]
+      var listLevelAttributeOccurrences = 0
+      var typedListItemOccurrences = 0
+      var continuationAttributeCount = 0
+      var nodeIndexAttributeCount = 0
+      var nodeSourceLinesAttributeCount = 0
+      var modifierEnd = afterClosing
+
+      while modifierEnd < bytes.count, bytes[modifierEnd] == UInt8(ascii: "\n") {
+        let modifierLineStart = modifierEnd + 1
+        let modifierLineEnd = byteLineEnd(in: bytes, from: modifierLineStart)
+        if let listItem = parseListItemModifier(bytes, start: modifierLineStart, end: modifierLineEnd) {
+          typedListItemOccurrences += 1
+          if listItem.text.hasPrefix("level: ") {
+            let value = listItem.text.dropFirst("level: ".count)
+            if !value.isEmpty,
+               value.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+               let parsedLevel = Int(value) {
+              typedListItemCounts[parsedLevel, default: 0] += 1
+              if typedLevel == nil {
+                typedLevel = parsedLevel
+              }
+            }
+          }
+          modifierEnd = modifierLineStart + listItem.length
+          continue
+        }
+        if let attribute = parseAttributeModifier(bytes, start: modifierLineStart, end: modifierLineEnd) {
+          switch attribute.name {
+          case "audit-list-level":
+            listLevelAttributeOccurrences += 1
+            if attribute.value.utf8.count == 1,
+               attribute.value.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+               let parsedLevel = Int(attribute.value) {
+              listLevelAttributeCounts[parsedLevel, default: 0] += 1
+              if level == nil {
+                level = parsedLevel
+              }
+            }
+          case "audit-continuation-level":
+            continuationAttributeCount += 1
+            if attribute.value.utf8.count == 1,
+               attribute.value.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) {
+              if continuationLevel == nil {
+                continuationLevel = Int(attribute.value)
+              }
+            }
+          case "audit-node-index":
+            nodeIndexAttributeCount += 1
+            if !attribute.value.isEmpty,
+               attribute.value.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) {
+              if nodeIndex == nil {
+                nodeIndex = Int(attribute.value)
+              }
+            }
+          case "audit-node-source-lines":
+            nodeSourceLinesAttributeCount += 1
+            let parts = attribute.value.split(separator: "-", omittingEmptySubsequences: false)
+            if parts.count == 2,
+               let start = Int(parts[0]),
+               let end = Int(parts[1]),
+               parts[0].utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+               parts[1].utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) {
+              if sourceStart == nil, sourceEnd == nil {
+                sourceStart = start
+                sourceEnd = end
+              }
+            }
+          default:
+            break
+          }
+          modifierEnd = modifierLineStart + attribute.length
+          continue
+        }
+        break
       }
 
       blocks.append(PayloadNode(
@@ -430,10 +578,277 @@ public struct SystemsSpecAuditVerifier {
         nodeIndex: nodeIndex,
         sourceStart: sourceStart,
         sourceEnd: sourceEnd,
-        lines: lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        lines: lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty },
+        listLevelAttributeCounts: listLevelAttributeCounts,
+        typedListItemCounts: typedListItemCounts,
+        listLevelAttributeOccurrences: listLevelAttributeOccurrences,
+        typedListItemOccurrences: typedListItemOccurrences,
+        continuationAttributeCount: continuationAttributeCount,
+        nodeIndexAttributeCount: nodeIndexAttributeCount,
+        nodeSourceLinesAttributeCount: nodeSourceLinesAttributeCount
       ))
+      searchOffset = max(modifierEnd, afterClosing)
     }
     return blocks
+  }
+
+  func byteLineEnd(in bytes: [UInt8], from start: Int) -> Int {
+    var position = start
+    while position < bytes.count, bytes[position] != UInt8(ascii: "\n") {
+      position += 1
+    }
+    return position
+  }
+
+  func hasBytes(_ needle: [UInt8], in bytes: [UInt8], at index: Int) -> Bool {
+    guard index >= 0, index + needle.count <= bytes.count else { return false }
+    for offset in needle.indices where bytes[index + offset] != needle[offset] {
+      return false
+    }
+    return true
+  }
+
+  func findBytes(_ needle: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
+    guard !needle.isEmpty, start >= 0, start + needle.count <= bytes.count else { return nil }
+    var position = start
+    while position + needle.count <= bytes.count {
+      if bytes[position] == needle[0], hasBytes(needle, in: bytes, at: position) {
+        return position
+      }
+      position += 1
+    }
+    return nil
+  }
+
+  /// Find the next canonical `DocMarkdown` raw-string opening. The conversion
+  /// normally uses one raw-string pound, but the renderer widens the delimiter
+  /// when ledger payload itself contains a closing delimiter. Extraction must
+  /// therefore recognise the matching width rather than hard-coding `#\"\"\"`.
+  func findDocMarkdownOpening(
+    in bytes: [UInt8],
+    from start: Int
+  ) -> (markerStart: Int, contentStart: Int, closing: [UInt8])? {
+    let prefix = Self.docMarkdownOpeningPrefix
+    var searchOffset = start
+    while let markerStart = findBytes(prefix, in: bytes, from: searchOffset) {
+      guard markerStart == 0 || bytes[markerStart - 1] == UInt8(ascii: "\n") else {
+        searchOffset = markerStart + 1
+        continue
+      }
+
+      var position = markerStart + prefix.count
+      var poundCount = 0
+      while position < bytes.count, bytes[position] == UInt8(ascii: "#") {
+        poundCount += 1
+        position += 1
+      }
+      guard poundCount > 0,
+            hasBytes(Self.rawStringQuotes, in: bytes, at: position) else {
+        searchOffset = markerStart + 1
+        continue
+      }
+      let openingEnd = position + Self.rawStringQuotes.count
+      guard openingEnd < bytes.count, bytes[openingEnd] == UInt8(ascii: "\n") else {
+        searchOffset = markerStart + 1
+        continue
+      }
+
+      var closing = Self.rawStringQuotes
+      for _ in 0..<poundCount {
+        closing.append(UInt8(ascii: "#"))
+      }
+      closing.append(UInt8(ascii: ")"))
+      return (markerStart: markerStart, contentStart: openingEnd + 1, closing: closing)
+    }
+    return nil
+  }
+
+  func parseListItemModifier(
+    _ bytes: [UInt8],
+    start: Int,
+    end: Int
+  ) -> (text: String, length: Int)? {
+    var position = start
+    while position < end
+      && (bytes[position] == UInt8(ascii: " ") || bytes[position] == UInt8(ascii: "\t")) {
+      position += 1
+    }
+    let prefix = Self.listItemPrefix
+    guard hasBytes(prefix, in: bytes, at: position) else { return nil }
+    position += prefix.count
+    let textStart = position
+    while position < end, bytes[position] != UInt8(ascii: ")") {
+      position += 1
+    }
+    guard position < end else { return nil }
+    return (
+      text: String(decoding: bytes[textStart..<position], as: UTF8.self),
+      length: position + 1 - start
+    )
+  }
+
+  func parseAttributeModifier(
+    _ bytes: [UInt8],
+    start: Int,
+    end: Int
+  ) -> (name: String, value: String, length: Int)? {
+    var position = start
+    while position < end
+      && (bytes[position] == UInt8(ascii: " ") || bytes[position] == UInt8(ascii: "\t")) {
+      position += 1
+    }
+    let prefix = Self.attributePrefix
+    guard hasBytes(prefix, in: bytes, at: position) else { return nil }
+    position += prefix.count
+
+    let nameStart = position
+    while position < end, bytes[position] != UInt8(ascii: "\"") {
+      position += 1
+    }
+    guard position > nameStart, position < end else { return nil }
+    let name = String(decoding: bytes[nameStart..<position], as: UTF8.self)
+
+    let separator = Self.attributeSeparator
+    guard hasBytes(separator, in: bytes, at: position) else { return nil }
+    position += separator.count
+
+    let valueStart = position
+    while position < end, bytes[position] != UInt8(ascii: "\"") {
+      position += 1
+    }
+    guard position + 1 < end else { return nil }
+    let value = String(decoding: bytes[valueStart..<position], as: UTF8.self)
+    guard bytes[position] == UInt8(ascii: "\""), bytes[position + 1] == UInt8(ascii: ")") else { return nil }
+    return (name: name, value: value, length: position + 2 - start)
+  }
+
+  func hasVisibleSubstituteBulletMarker(_ line: String) -> Bool {
+    var index = line.startIndex
+    while index < line.endIndex, line[index].isWhitespace {
+      index = line.index(after: index)
+    }
+    guard index < line.endIndex else { return false }
+    guard line[index] == "•" || line[index] == "◦" || line[index] == "▪" else { return false }
+    let afterMarker = line.index(after: index)
+    return afterMarker < line.endIndex && line[afterMarker] == " "
+  }
+
+  /// Return the narrowest Swift raw-string delimiter width that cannot occur
+  /// as a closing delimiter inside any payload line. The scan is deliberately
+  /// conservative: a delimiter sequence need not be at the start of a line to
+  /// widen the generated delimiter, so later Swift grammar clarifications
+  /// cannot make embedded delimiter text ambiguous.
+  func rawStringPoundCount(lines: [String]) -> Int {
+    var maximumPounds = 0
+    let quote = UInt8(ascii: "\"")
+    let pound = UInt8(ascii: "#")
+    for line in lines {
+      var line = line
+      line.withUTF8 { bytes in
+        var index = 0
+        while index + 2 < bytes.count {
+          if bytes[index] == quote, bytes[index + 1] == quote, bytes[index + 2] == quote {
+            var poundIndex = index + 3
+            var pounds = 0
+            while poundIndex < bytes.count, bytes[poundIndex] == pound {
+              pounds += 1
+              poundIndex += 1
+            }
+            maximumPounds = max(maximumPounds, pounds)
+          }
+          index += 1
+        }
+      }
+    }
+    return maximumPounds + 1
+  }
+
+  /// Render one section page in the shard's canonical generated form.
+  ///
+  /// The renderer uses the same markdown transformation as the fidelity
+  /// checker, so regeneration cannot use a different interpretation of list
+  /// structure, continuation indentation or source provenance. The exact
+  /// scaffolding remains deterministic generated output; the verifier's
+  /// fidelity contract still compares payload content rather than requiring a
+  /// byte-for-byte scaffolding match.
+  public mutating func renderSectionPage(
+    _ number: Int,
+    markdownLines: [String],
+    span: (start: Int, end: Int)
+  ) -> String? {
+    guard let fileName = Self.sectionFiles[number] else { return nil }
+    let (start, end) = span
+    guard start >= 1, end >= start, end <= markdownLines.count else {
+      fail("render", "§\(number): invalid source span \(start)-\(end)")
+      return nil
+    }
+
+    let heading = markdownLines[start - 1]
+    guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
+      fail("render", "§\(number): unparseable markdown heading \(debug(heading))")
+      return nil
+    }
+    let titlePart = capture(headingMatch, 1, in: heading)
+    let status = capture(headingMatch, 2, in: heading)
+    let body = Array(markdownLines[start..<end])
+    let nodes = transformBody(body, firstSourceLine: start + 1)
+    for node in nodes where node.level == -1 {
+      fail("render", "§\(number): cannot render structurally invalid unbulleted ledger rows")
+    }
+
+    let digest = sourceSpanDigest(markdownLines: markdownLines, start: start, end: end)
+    let enumName = String(fileName.dropLast(".swift".count))
+    let title = "§\(number) \(titlePart) — \(status)"
+    let escapedTitle = swiftStringLiteralContent(title)
+    let escapedStatus = swiftStringLiteralContent(status)
+    let path = canonicalDocPath(sectionNumber: number, titlePart: titlePart)
+    let lowerStatus = status.lowercased()
+
+    var output = [
+      "import DocKit",
+      "",
+      "/// Specification audit for §\(number), \(titlePart). Status: \(status).",
+      "///",
+      "/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines \(start)–\(end).",
+      "/// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.",
+      "@DocPage(title: \"\(escapedTitle)\", path: \"\(path)\")",
+      "enum \(enumName) {",
+      "    static let content: [DocNode] = DocContentBuilder.build {",
+      "        DocText(\"Status: \(escapedStatus)\")",
+      "            .docAttribute(\"audit-status\", \"\(lowerStatus)\")",
+      "",
+      "        DocText(#\"\"\"",
+      "        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines \(start)–\(end). The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.",
+      "        \"\"\"#)",
+      "            .docAttribute(\"audit-source-path\", \"tessera-packages/tarwin/docs/spec-audit.md\")",
+      "            .docAttribute(\"audit-source-lines\", \"\(start)-\(end)\")",
+      "            .docAttribute(\"audit-source-sha256\", \"\(digest)\")",
+      "",
+      "        DocText(\"Requirement and evidence ledger\").docHeading(1).tocID(\"requirement-and-evidence-ledger\")",
+      "",
+    ]
+
+    for (index, node) in nodes.enumerated() {
+      let pounds = String(repeating: "#", count: rawStringPoundCount(lines: node.lines))
+      output.append("        DocMarkdown(\(pounds)\"\"\"")
+      for line in node.lines {
+        output.append("        " + line)
+      }
+      output.append("        \"\"\"\(pounds))")
+      if let level = node.level {
+        output.append("            .docListItem(level: \(level + 1))")
+        output.append("            .docAttribute(\"audit-list-level\", \"\(level)\")")
+      } else if let continuationLevel = node.continuationLevel {
+        output.append("            .docAttribute(\"audit-continuation-level\", \"\(continuationLevel)\")")
+      }
+      output.append("            .docAttribute(\"audit-node-index\", \"\(index + 1)\")")
+      output.append("            .docAttribute(\"audit-node-source-lines\", \"\(node.sourceStart)-\(node.sourceEnd)\")")
+      output.append("")
+    }
+
+    output.append("    }")
+    output.append("}")
+    return output.joined(separator: "\n") + "\n"
   }
 
   mutating func checkSection(
@@ -518,8 +933,7 @@ public struct SystemsSpecAuditVerifier {
     // as list markers. Continuation nodes are unlisted by construction; the
     // typed-level comparison above rejects list metadata on them.
     for (index, node) in payload.enumerated() {
-      if let first = node.lines.first,
-         firstMatch(pattern: ##"^\s*[•◦▪] "##, in: first) != nil {
+      if let first = node.lines.first, hasVisibleSubstituteBulletMarker(first) {
         fail("list-structure", "§\(number) node \(index): visible substitute bullet residue: \(debug(first))")
       }
       if let level = node.level, !Self.bulletLevels.contains(level) {
@@ -530,6 +944,41 @@ public struct SystemsSpecAuditVerifier {
       }
       if node.level != nil && node.continuationLevel != nil {
         fail("list-structure", "§\(number) node \(index): bullet node unexpectedly carries continuation metadata")
+      }
+
+      if let level = node.level {
+        let typedLevel = level + 1
+        if node.typedListItemOccurrences != 1 || (node.typedListItemCounts[typedLevel] ?? 0) != 1 {
+          fail(
+            "list-structure",
+            "§\(number) node \(index): typed list items \(node.typedListItemOccurrences), correct level entries \(node.typedListItemCounts[typedLevel] ?? 0) != exactly one level \(typedLevel) item"
+          )
+        }
+        if node.listLevelAttributeOccurrences != 1 || (node.listLevelAttributeCounts[level] ?? 0) != 1 {
+          fail(
+            "list-structure",
+            "§\(number) node \(index): audit-list-level attributes \(node.listLevelAttributeOccurrences), correct level entries \(node.listLevelAttributeCounts[level] ?? 0) != exactly one level \(level) attribute"
+          )
+        }
+        if node.continuationAttributeCount != 0 {
+          fail("list-structure", "§\(number) node \(index): bullet node carries \(node.continuationAttributeCount) continuation attributes")
+        }
+      } else {
+        if node.typedListItemOccurrences != 0 {
+          fail("list-structure", "§\(number) node \(index): continuation node carries \(node.typedListItemOccurrences) typed list items")
+        }
+        if node.listLevelAttributeOccurrences != 0 {
+          fail("list-structure", "§\(number) node \(index): continuation node carries \(node.listLevelAttributeOccurrences) audit-list-level attributes")
+        }
+        if node.continuationAttributeCount != 1 {
+          fail("list-structure", "§\(number) node \(index): continuation attribute count \(node.continuationAttributeCount) != 1")
+        }
+      }
+      if node.nodeIndexAttributeCount != 1 {
+        fail("node-provenance", "§\(number) node \(index): audit-node-index attribute count \(node.nodeIndexAttributeCount) != 1")
+      }
+      if node.nodeSourceLinesAttributeCount != 1 {
+        fail("node-provenance", "§\(number) node \(index): audit-node-source-lines attribute count \(node.nodeSourceLinesAttributeCount) != 1")
       }
     }
 
@@ -564,7 +1013,7 @@ public struct SystemsSpecAuditVerifier {
     let heading = markdownLines[start - 1]
     guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
       fail("provenance", "§\(number): unparseable markdown heading \(debug(heading))")
-      return SectionCheckResult(markdownNodes: markdownNodes, title: nil, docPath: nil, status: nil)
+      return SectionCheckResult(markdownNodes: markdownNodes, payloadNodes: payload, title: nil, docPath: nil, status: nil)
     }
     let titlePart = capture(headingMatch, 1, in: heading)
     let status = capture(headingMatch, 2, in: heading)
@@ -608,6 +1057,7 @@ public struct SystemsSpecAuditVerifier {
 
     return SectionCheckResult(
       markdownNodes: markdownNodes,
+      payloadNodes: payload,
       title: pageMatch.map { capture($0, 1, in: text) },
       docPath: pageMatch.map { capture($0, 2, in: text) },
       status: status
@@ -635,17 +1085,20 @@ public struct SystemsSpecAuditVerifier {
     var expectingItem = true
 
     func hasLiteral(_ literal: String, at index: Int) -> Bool {
-      let literalBytes = Array(literal.utf8)
-      guard index + literalBytes.count <= bytes.count else { return false }
-      return Array(bytes[index..<(index + literalBytes.count)]) == literalBytes
+      var position = index
+      for byte in literal.utf8 {
+        guard position < bytes.count, bytes[position] == byte else { return false }
+        position += 1
+      }
+      return true
     }
 
     func findLiteral(_ literal: String, from index: Int) -> Int? {
-      let literalBytes = Array(literal.utf8)
-      guard !literalBytes.isEmpty, index < bytes.count else { return nil }
+      let literalLength = literal.utf8.count
+      guard literalLength > 0, index < bytes.count else { return nil }
       var position = index
-      while position + literalBytes.count <= bytes.count {
-        if Array(bytes[position..<(position + literalBytes.count)]) == literalBytes {
+      while position + literalLength <= bytes.count {
+        if hasLiteral(literal, at: position) {
           return position
         }
         position += 1
@@ -776,6 +1229,11 @@ public struct SystemsSpecAuditVerifier {
       var totalNodes = 0
       var totalLines = 0
       var continuationCount = 0
+      var payloadAttributeCensus = [0: 0, 1: 0, 2: 0]
+      var payloadTypedCensus = [1: 0, 2: 0, 3: 0]
+      var continuationAttributeCount = 0
+      var nodeIndexAttributeCount = 0
+      var nodeSourceLinesAttributeCount = 0
       var perSection: [Int: (topLevelEntries: Int, lines: Int, nodes: Int)] = [:]
       var pageMetadata: [Int: (title: String?, docPath: String?, status: String?)] = [:]
 
@@ -801,6 +1259,17 @@ public struct SystemsSpecAuditVerifier {
             levelCensus[level, default: 0] += 1
           }
         }
+        for node in result.payloadNodes {
+          for (level, count) in node.listLevelAttributeCounts {
+            payloadAttributeCensus[level, default: 0] += count
+          }
+          for (level, count) in node.typedListItemCounts {
+            payloadTypedCensus[level, default: 0] += count
+          }
+          continuationAttributeCount += node.continuationAttributeCount
+          nodeIndexAttributeCount += node.nodeIndexAttributeCount
+          nodeSourceLinesAttributeCount += node.nodeSourceLinesAttributeCount
+        }
       }
 
       checkShardIndex(
@@ -809,10 +1278,14 @@ public struct SystemsSpecAuditVerifier {
       )
 
       let typedCensus = checkListCensuses(
-        shardDirectory: shardDirectory,
         levelCensus: levelCensus,
         continuationCount: continuationCount,
-        totalNodes: totalNodes
+        totalNodes: totalNodes,
+        attributeCensus: payloadAttributeCensus,
+        typedCensus: payloadTypedCensus,
+        continuationAttributeCount: continuationAttributeCount,
+        nodeIndexAttributeCount: nodeIndexAttributeCount,
+        nodeSourceLinesAttributeCount: nodeSourceLinesAttributeCount
       )
 
       checkVerificationCensus(
@@ -890,44 +1363,15 @@ public struct SystemsSpecAuditVerifier {
   }
 
   mutating func checkListCensuses(
-    shardDirectory: String,
     levelCensus: [Int: Int],
     continuationCount: Int,
-    totalNodes: Int
+    totalNodes: Int,
+    attributeCensus: [Int: Int],
+    typedCensus: [Int: Int],
+    continuationAttributeCount: Int,
+    nodeIndexAttributeCount: Int,
+    nodeSourceLinesAttributeCount: Int
   ) -> [Int: Int] {
-    var attributeCensus = [0: 0, 1: 0, 2: 0]
-    var typedCensus = [1: 0, 2: 0, 3: 0]
-    var continuationAttributeCount = 0
-    var nodeIndexAttributeCount = 0
-    var nodeSourceLinesAttributeCount = 0
-
-    for number in Self.sectionFiles.keys.sorted() {
-      guard let fileName = Self.sectionFiles[number] else { continue }
-      let path = (shardDirectory as NSString).appendingPathComponent(fileName)
-      guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
-      for match in allMatches(pattern: ##"docAttribute\("audit-list-level", "([0-9])"\)"##, in: text) {
-        if let level = Int(capture(match, 1, in: text)) {
-          attributeCensus[level, default: 0] += 1
-        }
-      }
-      for match in allMatches(pattern: ##"docListItem\(level: ([0-9]+)\)"##, in: text) {
-        if let level = Int(capture(match, 1, in: text)) {
-          typedCensus[level, default: 0] += 1
-        }
-      }
-      continuationAttributeCount += allMatches(
-        pattern: ##"docAttribute\("audit-continuation-level", "[0-9]"\)"##,
-        in: text
-      ).count
-      nodeIndexAttributeCount += allMatches(
-        pattern: ##"docAttribute\("audit-node-index", "[0-9]+"\)"##,
-        in: text
-      ).count
-      nodeSourceLinesAttributeCount += allMatches(
-        pattern: ##"docAttribute\("audit-node-source-lines", "[0-9]+-[0-9]+"\)"##,
-        in: text
-      ).count
-    }
 
     if nodeIndexAttributeCount != totalNodes || nodeSourceLinesAttributeCount != totalNodes {
       fail(
@@ -1161,7 +1605,8 @@ public struct SystemsSpecAuditVerifier {
     return (nil, "could not infer repository root; pass --repo")
   }
 
-  func inferRepositoryRoot(from path: String) -> String? {
+  /// Infer the repository root by walking upward to the rolling audit ledger.
+  public func inferRepositoryRoot(from path: String) -> String? {
     var url = URL(fileURLWithPath: path).standardizedFileURL
     let marker = "tessera-packages/tarwin/docs/spec-audit.md"
     while true {

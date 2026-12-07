@@ -33,20 +33,25 @@ public func rvUserPage(_ pa: UInt64, write: Bool, execute: Bool) -> UInt64 {
   rvUserPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack)
 }
 
-/// Architectural non-NAPOT large-page levels in an Sv48/Sv57 walk.  One is
-/// a 2 MiB level-one leaf and two a 1 GiB level-two leaf.
+/// Architectural non-NAPOT large-page levels in an Sv48/Sv57 walk. One and
+/// two exist in both formats; three and four are admitted only by an Sv57
+/// root, whose walk has those levels.
 public enum RvLargePageLevel: UInt8, Equatable, Sendable {
   case page2MiB = 1
   case page1GiB = 2
+  case page512GiB = 3
+  case page256TiB = 4
 
   @_semantics("tarwin.context.any")
   public var bytes: UInt64 { UInt64(1) << (12 + UInt64(rawValue) * 9) }
 }
 
-/// A user 2 MiB or 1 GiB leaf.  RISC-V has no separate page-size bit: a
-/// non-zero R/W/X encoding at a non-final level is the architectural large
-/// leaf, while N remains clear because Svnapot applies only to 64 KiB
-/// final-level translations.
+/// A user non-NAPOT large leaf at one of the levels of
+/// `RvLargePageLevel`. RISC-V has no separate page-size bit: a nonzero
+/// R/W/X encoding at a non-final level is the architectural large leaf,
+/// while N remains clear because Svnapot applies only to 64 KiB final-level
+/// translations. The encoder carries the format-independent bits; the root
+/// builder is what admits or refuses level three/four for Sv48/Sv57.
 @_semantics("tarwin.context.any")
 public func rvUserLargePageCached(
   _ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
@@ -154,7 +159,7 @@ public func rvKernelPage(_ pa: UInt64, write: Bool, execute: Bool, global: Bool 
   rvKernelPageCached(pa, write: write, execute: execute, cachePolicy: .writeBack, global: global)
 }
 
-/// A kernel 2 MiB or 1 GiB leaf. RISC-V identifies it by R/W/X at a
+/// A kernel non-NAPOT large leaf. RISC-V identifies it by R/W/X at a
 /// non-final level; there is no page-size bit. User is clear and W^X is
 /// enforced exactly as for base pages.
 @_semantics("tarwin.context.any")

@@ -1116,8 +1116,10 @@ public func probeMain(
         libraryExports: exportIndex, librarySpan: librarySpan, machine: ownMachine,
         exceptionScratch: exceptionScratch, importWords: importWords, events: events,
         occupied: occupied)
-      var process = ProcessImageSet<ProbeClosureInstaller>(
-        entries: entries, frames: frames, modules: modules, registrations: registrations)
+      guard
+        var process = ProcessImageSet<ProbeClosureInstaller>(
+          entries: entries, frames: frames, modules: modules, registrations: registrations)
+      else { return probe.failures + 1 }
 
       installer.libraryAvailable = false
       let missing = process.load(

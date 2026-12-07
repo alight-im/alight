@@ -43,7 +43,15 @@ enum TarwinArchRv64IOMMU {
         """#)
 
         DocText(#"""
-        The architecture package does not choose interrupt identities or IMSIC file placement. Device composition allocates a contiguous IMSIC identity run and supplies the exact interrupt-file address; the IOMMU surface proves whether an MSI write belongs to a selected virtual interrupt-file page and which MSI-table entry controls it. A unit without flat MSI tables can still appear in capability evidence, but it does not admit Tarwin device assignment when assignment requires interrupt remapping.
+        The flat table implementation is dense and allocation-free. At most nine wildcard bits are admitted, matching Tarwin's 512-vCPU machine bound, and every index is produced directly by parallel bit extraction rather than by searching entries. The table root must be naturally aligned when the dense table exceeds one page because the architecture forms an entry address with a bitwise OR; insufficient alignment would let two interrupt-file numbers alias one entry. Table memory starts completely invalid, so firmware or previous-owner bytes cannot raise an interrupt before a vector owner publishes an entry.
+        """#)
+
+        DocText(#"""
+        An edit is architecture-visible only as ordered writes followed by cache maintenance. Installation writes the MRIF information word before the valid PTE word. Replacement first clears validity, then writes the new information word and only then publishes the new valid PTE, so a concurrent IOMMU walk can see the complete old pair, the invalid transition or the complete new pair but never a torn mixture. The exact scoped invalidation is IOTINVAL.GVMA with both GV and AV set, the MSI write's guest page and the device context's GSCID; when the exact page is unknown the composition must pay the wider GSCID invalidation. Retirement is not vector-release permission until the invalidation has completed and an IOFENCE.C with write ordering has drained already processed MSI writes.
+        """#)
+
+        DocText(#"""
+        A DMA device context cannot combine a flat MSI table with a Bare second-stage mode because the architecture itself requires `msiptp` Off there. This shapes host assignment as well as virtual-machine assignment: a production host slot keeps the driver's first-stage domain but also carries a Tarwin-controlled non-Bare x4 stage, so the first-stage product is a guest-physical MSI-file page that can be remapped before ordinary nested translation. The rv64 constructors refuse the contradictory Bare composition before the device directory is programmed. The architecture package does not choose interrupt identities or IMSIC file placement: device composition allocates a contiguous IMSIC identity run and supplies the exact interrupt-file address, while this surface proves the selected virtual interrupt-file page, entry payload, write order, invalidation scope and device-context words. A unit without flat MSI tables can still appear in capability evidence, but it does not admit Tarwin device assignment when assignment requires interrupt remapping.
         """#)
 
         DocText("Queues, faults and completion").docHeading(1).tocID("queues-faults")

@@ -11,11 +11,16 @@ let package = Package(
   name: "SystemsSpecAuditVerification",
   products: [
     .executable(name: "verify-systems-spec-audit", targets: ["SystemsSpecAuditVerification"]),
+    .executable(name: "convert-systems-spec-audit", targets: ["SystemsSpecAuditConversion"]),
   ],
   targets: [
     .target(name: "SystemsSpecAuditVerificationCore"),
     .executableTarget(
       name: "SystemsSpecAuditVerification",
+      dependencies: ["SystemsSpecAuditVerificationCore"]
+    ),
+    .executableTarget(
+      name: "SystemsSpecAuditConversion",
       dependencies: ["SystemsSpecAuditVerificationCore"]
     ),
     .testTarget(

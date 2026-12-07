@@ -467,11 +467,11 @@ final class TranslationTests: XCTestCase {
 
     guard
       let result = host.memory.pointee.evacuateResidentFrameForRetirement(
-        sourceFrame, translations: host.translations
-      ) { device, pasid, base, size in
-        host.machine().invalidateDeviceTranslations(
-          device: device, pasid: pasid, base: base, size: size)
-      }
+        sourceFrame, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        })
     else { return XCTFail("the composition cannot evacuate backing") }
     guard case .moved(let replacement, let owners) = result else {
       return XCTFail("evacuation did not move the frame")
@@ -491,4 +491,124 @@ final class TranslationTests: XCTestCase {
       Int((replacementLeaf.physical - Host.frameBase) / Host.pageSize), replacement)
     XCTAssertEqual(host.load(replacementLeaf), 5)
   }
+
+  func testUncorrectableMemoryErrorRetiresBackingAndTerminatesEveryMappingProcess() {
+    let host = Host(processes: 6)
+    var first = Client(host)
+    var second = Client(host)
+    var third = Client(host)
+    var fourth = Client(host)
+    var fifth = Client(host)
+    let object = first.create(pages: 1).first
+    let secondObject = second.receive(object, from: &first)
+    let thirdObject = third.receive(object, from: &first)
+    XCTAssertEqual(first.write(object, [5]), 0)
+    XCTAssertEqual(first.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(second.map(secondObject, pages: 1, at: base + 16 * page).status, 0)
+    // A shared slice is another object-shaped window of the same backing;
+    // mapping it is victim evidence too. Holding the original handle without
+    // mapping it is not.
+    let thirdSlice = slice(&third, thirdObject, pages: 1, snapshot: false)
+    XCTAssertEqual(third.map(thirdSlice, pages: 1, at: base + 32 * page).status, 0)
+    let fourthObject = fourth.receive(object, from: &first)
+    XCTAssertEqual(fourth.read(fourthObject, count: 1)?.first, 5)
+    let fifthObject = fifth.receive(object, from: &first)
+    let fifthSnapshot = slice(&fifth, fifthObject, pages: 1, snapshot: true)
+    XCTAssertEqual(fifth.map(fifthSnapshot, pages: 1, at: base + 48 * page).status, 0)
+    XCTAssertEqual(host.fault(first.process, base), .resume)
+    XCTAssertEqual(host.fault(second.process, base + 16 * page), .resume)
+    XCTAssertEqual(host.fault(third.process, base + 32 * page), .resume)
+    XCTAssertEqual(host.fault(fifth.process, base + 48 * page), .resume)
+    guard let firstLeaf = host.translation(first.process, base),
+      let secondLeaf = host.translation(second.process, base + 16 * page),
+      let thirdLeaf = host.translation(third.process, base + 32 * page),
+      let fifthLeaf = host.translation(fifth.process, base + 48 * page)
+    else { return XCTFail("the shared mappings did not publish") }
+    XCTAssertEqual(firstLeaf.physical, secondLeaf.physical)
+    XCTAssertEqual(firstLeaf.physical, thirdLeaf.physical)
+    XCTAssertEqual(firstLeaf.physical, fifthLeaf.physical)
+    let sourceFrame = Int((firstLeaf.physical - Host.frameBase) / Host.pageSize)
+
+    var victimStorage = [UInt64](repeating: 0, count: 6)
+    var terminated: [(addressSpace: UInt64, physicalPage: UInt64)] = []
+    var insufficientStorage = [UInt64]()
+    let refusedForCapacity = insufficientStorage.withUnsafeMutableBufferPointer { victims in
+      host.memory.pointee.retireUncorrectableUserFrame(
+        sourceFrame, physicalPage: firstLeaf.physical,
+        victims: victims, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        },
+        terminateVictim: { addressSpace, physicalPage in
+          terminated.append((addressSpace, physicalPage))
+          return true
+        })
+    }
+    XCTAssertEqual(refusedForCapacity, .insufficientVictimStorage)
+    XCTAssertNotNil(host.translation(first.process, base))
+    XCTAssertTrue(terminated.isEmpty)
+    let retirement = victimStorage.withUnsafeMutableBufferPointer { victims in
+      host.memory.pointee.retireUncorrectableUserFrame(
+        sourceFrame, physicalPage: firstLeaf.physical,
+        victims: victims, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        },
+        terminateVictim: { addressSpace, physicalPage in
+          terminated.append((addressSpace, physicalPage))
+          return true
+        })
+    }
+    guard case .retired(let owners, let victims)? = retirement else {
+      return XCTFail("uncorrectable user frame was not retired")
+    }
+    XCTAssertEqual(owners, 2)
+    XCTAssertEqual(victims, 4)
+    XCTAssertEqual(terminated.count, 4)
+    XCTAssertTrue(terminated.allSatisfy { $0.physicalPage == firstLeaf.physical })
+    XCTAssertTrue(terminated.contains { $0.addressSpace == (first.process.pointee.initialMap ?? 0) })
+    XCTAssertTrue(terminated.contains { $0.addressSpace == (second.process.pointee.initialMap ?? 0) })
+    XCTAssertTrue(terminated.contains { $0.addressSpace == (third.process.pointee.initialMap ?? 0) })
+    XCTAssertTrue(terminated.contains { $0.addressSpace == (fifth.process.pointee.initialMap ?? 0) })
+    XCTAssertFalse(terminated.contains { $0.addressSpace == (fourth.process.pointee.initialMap ?? 0) })
+
+    // Revocation is complete before termination and backing mutation: no
+    // processor can keep reading the poisoned frame through either alias.
+    XCTAssertNil(host.translation(first.process, base))
+    XCTAssertNil(host.translation(second.process, base + 16 * page))
+    XCTAssertEqual(host.composition.pointee.objects.healthRetiredFrames(), 1)
+    XCTAssertNil(first.read(object, count: 1))
+    guard case .exception = host.fault(first.process, base) else {
+      return XCTFail("failed backing faulted in again")
+    }
+    guard case .exception = host.fault(second.process, base + 16 * page) else {
+      return XCTFail("failed backing faulted in through the second process")
+    }
+    guard case .exception = host.fault(third.process, base + 32 * page) else {
+      return XCTFail("failed backing faulted in through the shared slice")
+    }
+    guard case .exception = host.fault(fifth.process, base + 48 * page) else {
+      return XCTFail("failed backing faulted in through the snapshot clone")
+    }
+
+    let repeatedTerminations = terminated.count
+    let repeated = victimStorage.withUnsafeMutableBufferPointer { victims in
+      host.memory.pointee.retireUncorrectableUserFrame(
+        sourceFrame, physicalPage: firstLeaf.physical,
+        victims: victims, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        },
+        terminateVictim: { addressSpace, physicalPage in
+          terminated.append((addressSpace, physicalPage))
+          return true
+        })
+    }
+    XCTAssertEqual(repeated, .alreadyRetired)
+    XCTAssertEqual(terminated.count, repeatedTerminations)
+  }
+
 }

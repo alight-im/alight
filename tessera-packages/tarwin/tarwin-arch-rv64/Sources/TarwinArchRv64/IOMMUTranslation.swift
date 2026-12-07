@@ -235,7 +235,9 @@ public struct RvIOMMUTranslation: ~Copyable {
   /// must never be mapped writable into a device domain.
   @_semantics("tarwin.context.any")
   public init?(backing: UnsafeMutableRawBufferPointer, physical: UInt64, sv57: Bool = false) {
-    guard let root = RvIOMMUPrivateRoot(backing: backing, physical: physical, sv57: sv57)
+    // Invariant: the caller pins and exclusively owns backing for the lifetime
+    // of the translation object; the root stores no additional memory outside it.
+    guard let root = unsafe RvIOMMUPrivateRoot(backing: backing, physical: physical, sv57: sv57)
     else { return nil }
     self.root = root
     self.sv57 = sv57

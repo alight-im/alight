@@ -64,6 +64,17 @@ public struct ImageTrapCursor {
     return nil
   }
 
+  /// Whether the immutable signed bytes this cursor rereads are entirely
+  /// outside `extent`. Registration storage is mutable kernel memory, so a
+  /// trap cursor retained over overlapping bytes is not immutable evidence.
+  /// The comparison is deliberately over the authenticated file backing as a
+  /// whole: that backing is the pinned input the loader holds for the image.
+  func memoryDisjoint(from extent: Range<UInt>?) -> Bool {
+    guard let extent, let fileExtent = relocationExtent(file.baseAddress, file.count)
+    else { return false }
+    return !extent.overlaps(fileExtent)
+  }
+
   /// Return entries in sorted image-offset order, or nil at the end.
   public mutating func next() -> ImageTrapEntry? {
     guard nextEntry < end else { return nil }

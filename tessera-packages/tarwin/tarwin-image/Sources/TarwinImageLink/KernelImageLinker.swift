@@ -1081,11 +1081,18 @@ public func linkKernelImage(
       validImageTLSHeaders(raw),
       metadata.role != .kernel || !kernelProfileFormatViolation(raw),
       // The producer is also the first registration-side consumer of the
-      // optional trap table and semantic unwind machinery it carried. Apply
-      // the same exact proofs independent verification uses so malformed
-      // exception evidence never becomes a successfully linked native image.
+      // optional trap table, semantic unwind machinery and native export
+      // contract it carried. Apply the same exact proofs independent
+      // verification uses so malformed exception or binding evidence never
+      // becomes a successfully linked native image.
       validNativeUnwindStructure(raw, architecture: architecture),
-      verifiedNativeTrapEntryCount(raw, architecture: architecture) != nil
+      verifiedNativeTrapEntryCount(raw, architecture: architecture) != nil,
+      verifiedNativeExportCount(raw, architecture: architecture, role: metadata.role) != nil,
+      // A system executable is process-entry evidence, not just executable
+      // ELF content: its entry must already be the startup ABI's fixed-tag
+      // landing pad in the immutable bytes the producer emits.
+      metadata.role != .systemExecutable
+        || validNativeSystemExecutableEntry(raw, architecture: architecture)
     else { return }
     var writeScratch = [LoaderWriteDestination](
       repeating: LoaderWriteDestination(start: 0, bytes: 0), count: writeCount)

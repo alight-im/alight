@@ -193,6 +193,50 @@ final class VirtPurgeHandoffTests: XCTestCase {
     }
   }
 
+  /// A pinned volatile head is blocked means, not a reason to scan object
+  /// history or starve the rest of the class. The virt-joined quantum cancels
+  /// that object's prepared ownership transfer, rotates it through the memory
+  /// owner's intrusive volatile list and reclaims the next unpinned object in
+  /// the same fixed object budget.
+  func testPurgeBatchRotatesPinnedHeadAndDiscardsNextVolatileObject() {
+    withVolatilePurgeFixture { space, pool, poolSegment, directory, ledger in
+      guard let first = space.create(kind: .anonymous, pages: 1),
+        let second = space.create(kind: .anonymous, pages: 1)
+      else { return XCTFail("create") }
+      var byte: UInt8 = 0x6b
+      XCTAssertTrue(withUnsafeBytes(of: &byte) { space.write(first, offset: 0, from: $0) })
+      XCTAssertTrue(withUnsafeBytes(of: &byte) { space.write(second, offset: 0, from: $0) })
+      XCTAssertTrue(space.markPurgeable(first, volatile: true) == true)
+      XCTAssertTrue(space.markPurgeable(second, volatile: true) == true)
+      XCTAssertTrue(space.pin(second, pageRange: 0..<1))
+      XCTAssertEqual(space.volatileReclaimCandidate(), second)
+      guard let pinnedBacking = space.backingIdentity(of: second, page: 0)
+      else { return XCTFail("pinned backing") }
+      let pinnedIdentity = virtBackingIdentity(of: pinnedBacking, object: second, page: 0)
+
+      withVirtPurgeDirector { director in
+        var cursor = VirtTranslationRevocationCursor()
+        let report = runPurgeQuantum(
+          space: space, pages: 2, pool: &pool, poolSegment: poolSegment,
+          directory: &directory, ledger: &ledger, director: director, cursor: &cursor,
+          invalidate: { _ in true })
+        XCTAssertEqual(report.objectsAttempted, 2)
+        XCTAssertEqual(report.discardRefusals, 1)
+        XCTAssertEqual(report.objectsDiscarded, 1)
+        XCTAssertEqual(report.pagesDiscarded, 1)
+        XCTAssertEqual(report.transferRefusals, 0)
+        XCTAssertEqual(report.transferFinishRefusals, 0)
+        XCTAssertFalse(report.blocked)
+        XCTAssertFalse(report.exhaustedCandidates)
+        XCTAssertNil(space.residentReference(first, page: 0))
+        XCTAssertNotNil(space.residentReference(second, page: 0))
+        XCTAssertEqual(space.volatileReclaimCandidate(), second)
+        XCTAssertNil(director.handoffs.snapshot(of: pinnedIdentity))
+        XCTAssertTrue(space.unpin(second, pageRange: 0..<1))
+      }
+    }
+  }
+
   /// A thirty-three-consumer fan-out on the object's one resident page is too
   /// large for one revocation quantum: the first batch drains exactly 32
   /// consumers, blocks truthfully, discards nothing and cancels the

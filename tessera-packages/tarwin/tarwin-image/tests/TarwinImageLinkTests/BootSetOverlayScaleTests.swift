@@ -77,7 +77,7 @@ private func overlayMemberOffset(in archive: [UInt8], index: Int) -> Int? {
         OverlayArchiveBytes(bytes: raw), name: OverlayArchiveBytes(bytes: name))
     }
   }
-  guard let member, member.size > 0 else { return nil }
+  guard member.found, member.size > 0 else { return nil }
   return Int(member.offset)
 }
 
@@ -140,7 +140,7 @@ private struct OverlayArchiveBytes: ByteSource {
   /// archive, exactly as tarboot refuses it.
   @Test func seventeenOverlaysRefuseTheWholeArchive() throws {
     let (members, driverNames) = try overlayBootSet(overlayCount: 17)
-    let archive = try packCompleteBootSetArchive(members, driverNames: driverNames)
+    let archive = try packBootSetArchive(members)
     #expect(throws: BootSetVerificationRejection.inventory(.tooManyDeviceTreeOverlays)) {
       try verifyBootSetArtifact(archive, architecture: .aarch64, driverNames: driverNames)
     }

@@ -157,7 +157,7 @@ public func withdrawLinkClosureBindings(
   moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
   modules: inout ImageModuleTable
 ) {
-  guard
+  guard modules.usesBacking(moduleRecords),
     let handlesExtent = resolutionMutableTypedExtent(handles),
     let orderExtent = resolutionTypedExtent(order),
     let recordsExtent = resolutionMutableTypedExtent(moduleRecords),
@@ -243,7 +243,8 @@ public func resolveLinkClosure(
   guard count != 0, count <= Int(UInt32.max), order.count == count,
     handles.count == count, orderMarks.count == count,
     addresses.starts.count == count + 1, addresses.starts[0] == 0,
-    addresses.starts[count] == UInt64(addresses.words.count)
+    addresses.starts[count] == UInt64(addresses.words.count),
+    modules.usesBacking(moduleRecords)
   else { return .invalid }
   for at in 0..<count {
     guard addresses.starts[at] <= addresses.starts[at + 1] else { return .invalid }
@@ -369,7 +370,7 @@ public func resolveLinkClosure(
         _ = modules.withdraw(handle)
         withdrawBound()
         return .malformedImage(image: step.image)
-      case .unknown:
+      case .unknown, .invalid:
         _ = modules.withdraw(handle)
         withdrawBound()
         return .invalid

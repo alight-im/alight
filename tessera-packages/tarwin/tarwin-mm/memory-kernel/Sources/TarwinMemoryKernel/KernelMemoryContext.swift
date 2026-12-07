@@ -60,16 +60,35 @@ extension KernelMemoryContext: MemoryCallContext {
   }
 
   // Invariant: `output` is the provider's kernel storage; the user address
-  // goes only to the machine's fault-recoverable accessors.
+  // goes only to the machine's fault-recoverable accessors after its logical
+  // tag field has been removed, because range validation and the primitive
+  // operate on architectural virtual addresses. Logical tag prevalidation
+  // runs while this call already owns the memory serialization; backing
+  // restoration never leaves that ownership.
   public func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    let count = output.count
+    if count != 0, unsafe calls.machine.userMemoryTaggingActive(for: calls.process) {
+      guard unsafe space.pointee.userCopyTagsValid(
+        slot: map, pointer: address, length: count, write: false)
+      else { return false }
+    }
     var calls = calls
-    return unsafe calls.readBytes(from: address, into: output)
+    let accessAddress = UInt64(HeapTags.untag(UInt(address)))
+    return unsafe calls.readBytes(from: accessAddress, into: output)
   }
 
-  // Invariant: As for `copyIn`.
+  // Invariant: As for `copyIn`; validation uses the write permission because
+  // the machine primitive stores into user memory.
   public func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool {
+    let count = input.count
+    if count != 0, unsafe calls.machine.userMemoryTaggingActive(for: calls.process) {
+      guard unsafe space.pointee.userCopyTagsValid(
+        slot: map, pointer: address, length: count, write: true)
+      else { return false }
+    }
     var calls = calls
-    return unsafe calls.writeBytes(to: address, from: input)
+    let accessAddress = UInt64(HeapTags.untag(UInt(address)))
+    return unsafe calls.writeBytes(to: accessAddress, from: input)
   }
 
   // Invariant: `space` and `calls.process` are pinned storage the

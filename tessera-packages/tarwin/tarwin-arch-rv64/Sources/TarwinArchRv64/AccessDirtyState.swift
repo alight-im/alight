@@ -326,7 +326,7 @@ public func rvUserDirtyTrackedPage(_ pa: UInt64, sv57: Bool) -> UInt64 {
   rvUserDirtyTrackedPageCached(pa, cachePolicy: .writeBack, sv57: sv57)
 }
 
-/// A dirty-tracked writable 2 MiB or 1 GiB user leaf. Dirty evidence is
+/// A dirty-tracked writable non-NAPOT large user leaf. Dirty evidence is
 /// per large translation while it exists; the memory manager must not
 /// extrapolate it to constituent base pages after a split.
 @_semantics("tarwin.context.any")

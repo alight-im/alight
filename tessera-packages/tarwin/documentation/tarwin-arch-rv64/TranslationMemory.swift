@@ -67,6 +67,28 @@ enum TarwinArchRv64Translation {
         Permission is checked before accounting. A write to a read-only leaf, a read of non-readable memory and a fetch of non-executable memory remain permission faults even if A or D is clear. The access-dirty transition helper refuses them, so fault repair cannot widen rights. Device memory, executable memory, global leaves and Zicfiss shadow-stack pages are outside dirty data ownership even though their entries architecturally carry A/D bits. Sealing a writable page read-only clears W but preserves D, because revoking writes must not erase evidence that writeback is still owed. Once a sealed leaf is clean, a separate release transition removes the RSW ownership marker without touching the translation.
         """#)
 
+        DocText("Guest-physical stage two").docHeading(1).tocID("guest-stage-two")
+
+        DocText(#"""
+        G-stage translation is architecturally related to Sv translation but is not reusable user translation with a different mode number. Sv39x4, Sv48x4 and Sv57x4 widen the root table: every x4 root is a naturally aligned 16 KiB object with 2,048 entries, while lower tables remain ordinary 4 KiB arrays of 512 entries. The extra two root index bits produce the 41-, 50- and 59-bit guest-physical widths. The rv64 guest-translation builder carries the selected mode through every index calculation so an address valid under Sv57x4 cannot silently wrap into a narrower VM shape.
+        """#)
+
+        DocText(#"""
+        G-stage leaves deliberately carry U because second-stage accesses are architecturally checked as user-mode accesses. They deliberately never carry G: VMID assignment is the isolation epoch and a global translation would outlive the VMID that owns it. Write-without-read remains architecturally reserved, but read-write-execute is not refused as a guest permission combination. The host kernel's W^X invariant protects host kernel memory; guest memory permissions are the virtual machine contract supplied by the hypervisor composition.
+        """#)
+
+        DocText(#"""
+        Construction uses the same ownership rule as stage one, with x4-specific geometry. The caller pins contiguous coherent backing, proves its physical base and mode evidence, and the first sixteen KiB become the private root. Insertion preflights overlap and missing-table capacity before any store, encodes contiguous ordinary and device ranges once per run rather than as independent accidents, and represents 4 KiB, naturally aligned large leaves and Svnapot 64 KiB translations exactly. Host physical backing that overlaps the translation-table arena is refused before allocation. A finished builder yields only physical root facts; VMID allocation, exact `hgatp` publication, walker quiescence and HFENCE ordering remain hypervisor composition rather than implicit side effects of table construction.
+        """#)
+
+        DocText(#"""
+        Dirty logging is represented as G-stage data ownership rather than as a generic bit toggle. A tracked writable leaf starts accessed, clean and marked in Tarwin's low RSW ownership bit; write evidence sets D exactly once, consumption clears only D after the composition has copied the evidence, and sealing read-only preserves D until writeback is complete. Enabling tracking on an already writable leaf adopts it conservatively: existing D remains dirty evidence rather than being laundered into clean state. Device memory, executable memory and malformed leaves are outside this ownership even when their architectural entries contain A/D bits. Large-leaf depth remains composition metadata because the same architectural leaf shape cannot recover the level at which it was published.
+        """#)
+
+        DocText(#"""
+        Live G-stage edits have their own ordered sequence rather than reusing the SFENCE-oriented stage-one types. Rights, accessed, dirty and software-bit changes that preserve frame, memory type and NAPOT identity are stored and then covered by HFENCE.GVMA; frame, PBMT or NAPOT identity changes are break-before-make so two host frames cannot be live for one guest address at once. Branch changes and page zero use the whole-guest-address form of a VMID fence because their precise coverage is not representable. Svvptc evidence can remove only the trailing fence needed to make a store over an empty entry visible; it never licenses skipping invalidation of stale positive translations.
+        """#)
+
         DocText("Invalidation").docHeading(1).tocID("invalidation")
 
         DocText(#"""
@@ -90,7 +112,7 @@ enum TarwinArchRv64Translation {
         DocText("Test and probe contract").docHeading(1).tocID("test-probe-contract")
 
         DocText(#"""
-        Portable tests cover index extraction, canonical-address boundaries, leaf encodings, PBMT matching, accessed/dirty publication and transitions, missing-table preflight arithmetic, insertion refusal, replicated NAPOT behavior, direct-map splitting and SATP encoding. Live probes cover translation activation, written-instruction republishing, cache maintenance, cache zeroing and invalidation. When adding a translation feature, land both sides together whenever real walker or cache behavior is involved; a correct integer encoding alone is not sufficient evidence of memory behavior.
+        Portable tests cover index extraction, canonical-address boundaries, leaf encodings, PBMT matching, accessed/dirty publication and transitions, missing-table preflight arithmetic, insertion and detach refusal, contiguous population at scale, replicated NAPOT behavior, x4 root geometry, guest live-edit ordering, direct-map splitting and SATP/HGATP encoding. Live probes cover translation activation, written-instruction republishing, cache maintenance, cache zeroing and invalidation. When adding a translation feature, land both sides together whenever real walker or cache behavior is involved; a correct integer encoding alone is not sufficient evidence of memory behavior.
         """#)
     }
 }

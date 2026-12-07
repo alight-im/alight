@@ -57,6 +57,18 @@ public struct ImageInitializerPlan {
 
   public var complete: Bool { nextIndex == count }
 
+  /// Whether the immutable signed bytes this plan rereads are entirely
+  /// outside `extent`. Process image entries are mutable kernel memory, so a
+  /// plan retained over overlapping bytes is not immutable evidence. The
+  /// comparison is over the authenticated file backing as a whole: that
+  /// backing is the pinned input the loader holds for the image.
+  func memoryDisjoint(from extent: Range<UInt>?) -> Bool {
+    guard let file else { return true }
+    guard let extent, let fileExtent = relocationExtent(file.baseAddress, file.count)
+    else { return false }
+    return !extent.overlaps(fileExtent)
+  }
+
   /// Mark the load fully assembled and protected. This is intentionally
   /// one-way: a later image mutation or failed load cannot reuse a plan whose
   /// initializers were made runnable.

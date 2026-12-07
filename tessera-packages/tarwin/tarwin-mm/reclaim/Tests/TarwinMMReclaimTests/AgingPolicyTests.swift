@@ -84,7 +84,8 @@ import Testing
   _ = clock.advance(freePages: 1000, watermarks: marks)
   _ = clock.advance(freePages: 1000, watermarks: marks)
 
-  #expect(clock.advance(freePages: 50, watermarks: marks))
+  let criticalEpoch = clock.advance(freePages: 50, watermarks: marks)
+  #expect(criticalEpoch)
 }
 
 @Test func agingClockDoesNotRestartAgingWhenPressureRelaxes() {

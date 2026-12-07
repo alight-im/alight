@@ -68,9 +68,10 @@ private struct VerificationArchiveBytes: ByteSource {
 
 private func verificationBaselineFeatures() throws -> [UInt8] {
   var features = [UInt8](
-    repeating: 0, count: baselineCPUFeatureSetByteCount(KernelImageArchitecture.aarch64.machine))
+    repeating: 0,
+    count: Tarboot.baselineCPUFeatureSetByteCount(KernelImageArchitecture.aarch64.machine))
   let written = features.withUnsafeMutableBytes {
-    writeBaselineCPUFeatureSet(KernelImageArchitecture.aarch64.machine, into: $0)
+    Tarboot.writeBaselineCPUFeatureSet(KernelImageArchitecture.aarch64.machine, into: $0)
   }
   try #require(written == features.count)
   return features
@@ -84,13 +85,14 @@ private func verificationMachineEvidence(
   if let currentTrain {
     train = currentTrain
   } else {
-    train = try #require(Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 1))
+    train = Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 1)!
   }
   return BootSetMachineEvidence(
     currentTrain: train,
     architectureBaselineSupported: architectureBaselineSupported,
     trustedFeatures: try verificationBaselineFeatures(),
-    processVScale: processVScale ?? bootVectorScale(machine: KernelImageArchitecture.aarch64.machine))
+    processVScale: processVScale
+      ?? Tarboot.bootVectorScale(machine: KernelImageArchitecture.aarch64.machine))
 }
 
 private func authenticateVerificationBootSet(_ bytes: [UInt8]) -> AuthenticatedBootSet? {
@@ -176,7 +178,8 @@ func verificationBootSet(
   deviceKitManager deviceKitOverride: [UInt8]? = nil,
   libTessera libTesseraOverride: [UInt8]? = nil,
   extraMembers: [BootSetMember] = [],
-  signed: Bool = false
+  signed: Bool = false,
+  unvalidatedArchive: Bool = false
 ) throws -> (archive: [UInt8], kernel: [UInt8]) {
   func member(_ override: [UInt8]?, _ role: ImageRole) throws -> [UInt8] {
     let unsigned = try override ?? bootSetImage(role)
@@ -187,8 +190,8 @@ func verificationBootSet(
   let deviceKitImage = try member(deviceKitOverride, .systemExecutable)
   let libTesseraImage = try member(libTesseraOverride, .systemFramework)
   let driverImage = try member(driver, .driver)
-  let archive = try packCompleteBootSetArchive(
-    [
+  let members = [
+
       BootSetMember(path: "kernel", bytes: kernel),
       BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
       BootSetMember(path: "tessera.init", bytes: initImage),
@@ -196,7 +199,10 @@ func verificationBootSet(
       BootSetMember(path: "LibTessera", bytes: libTesseraImage),
       BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
       BootSetMember(path: bootDriverPath, bytes: driverImage),
-    ] + extraMembers, driverNames: [bootDriverPath])
+    ] + extraMembers
+  let archive = unvalidatedArchive
+    ? try packBootSetArchive(members)
+    : try packCompleteBootSetArchive(members, driverNames: [bootDriverPath])
   return (archive, kernel)
 }
 
@@ -307,8 +313,11 @@ func verificationBootSet(
   @Test func debugOnlyKernelOptionsNeedTheDebugImageFlag() throws {
     let configuration =
       "{\"flags\":[],\"kernelOptions\":[2],\"securityVersion\":3,\"slot\":\"A\"}"
-    let archive = try verificationBootSet(configuration: configuration).archive
-    #expect(throws: BootSetVerificationRejection.debugKernelOptionsWithoutDebugImage) {
+    let archive = try verificationBootSet(
+      configuration: configuration, unvalidatedArchive: true).archive
+    #expect(
+      throws: BootSetVerificationRejection.inventory(.debugOnlyKernelOptionsOnNonDebugImage)
+    ) {
       try verifyBootSetArtifact(archive, architecture: .aarch64, driverNames: [bootDriverPath])
     }
   }
@@ -419,7 +428,7 @@ func verificationBootSet(
   /// kernel TIR version.
   @Test func kernelFromAnotherTrainIsRefusedByMachineAdmission() throws {
     let fixture = try verificationBootSet(signed: true)
-    let laterTrain = try #require(Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 2))
+    let laterTrain = Tarboot.LoaderTrainVersion(year: 26, month: 11, week: 2)!
     let evidence = try verificationMachineEvidence(currentTrain: laterTrain)
     #expect(
       throws: BootSetVerificationRejection.machineAdmission(
@@ -571,6 +580,112 @@ func verificationBootSet(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
         bootAdmissionEvidence: BootSetBootAdmissionEvidence(
           selection: .slot(.a), securityFloor: nil))
+    }
+  }
+
+  /// The archive path supplies LibTessera's policy identity, while the image
+  /// supplies the singular executable interval section 10.1 later registers.
+  /// Verification composes those two facts and reports a nonempty zero-based
+  /// interval inside the same reservation extent the image proof measured.
+  @Test func libTesseraCarriesTheSingularSystemCallInterval() throws {
+    let fixture = try verificationBootSet()
+    let verified = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    let interval = try #require(verified.libTessera.singularExecutableInterval)
+    #expect(
+      !interval.isEmpty && interval.upperBound <= verified.libTessera.imageExtentBytes)
+  }
+
+  /// Removing execute permission from LibTessera's only executable segment
+  /// leaves a structurally plausible framework but destroys the system-call
+  /// interval. The boot-set proof must refuse that exact member contract even
+  /// when every archive digest and the generic image inspection still match.
+  @Test func libTesseraWithoutAnExecutableIntervalIsNotBootSetEvidence() throws {
+    let libTessera = try bootSetImage(.systemFramework)
+    let invalid = try #require(
+      restampUnsignedImageForValidationTests(libTessera) { bytes in
+        func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
+        func u32(_ at: Int) -> Int {
+          var value = 0
+          for index in 0..<4 { value |= Int(bytes[at + index]) << (index * 8) }
+          return value
+        }
+        func u64(_ at: Int) -> Int {
+          var value = 0
+          for index in 0..<8 { value |= Int(bytes[at + index]) << (index * 8) }
+          return value
+        }
+        let programsAt = u64(32)
+        for index in 0..<u16(56) {
+          let at = programsAt + index * 56
+          guard at + 56 <= bytes.count, u32(at) == 1, u32(at + 4) & 1 != 0 else { continue }
+          bytes[at + 4] = 4
+          bytes[at + 5] = 0
+          bytes[at + 6] = 0
+          bytes[at + 7] = 0
+          break
+        }
+      })
+    let fixture = try verificationBootSet(libTesseraOverride: invalid)
+    #expect(throws: BootSetVerificationRejection.invalidLibTesseraSystemCallInterval) {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+
+  /// A system executable's startup ABI entry is artifact evidence: the fixed
+  /// tag is checked before signature or boot-set composition, not discovered
+  /// only after process installation. Corrupting that tag while honestly
+  /// restamping note 1 makes the whole image fail independent verification.
+  @Test func systemExecutableEntryMustBeTheStartupABITypeTag() throws {
+    let executable = try bootSetImage(.systemExecutable)
+    #expect(throws: Never.self) {
+      try verifyImageArtifact(executable, architecture: .aarch64, role: .systemExecutable)
+    }
+    let invalid = try #require(
+      restampUnsignedImageForValidationTests(executable) { bytes in
+        var entry = 0
+        for index in 0..<8 { entry |= Int(bytes[24 + index]) << (index * 8) }
+        guard entry >= 4, entry < bytes.count else { return }
+        bytes[entry - 4] ^= 1
+      })
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(invalid, architecture: .aarch64, role: .systemExecutable)
+    }
+  }
+
+  /// The producer applies the same startup-entry proof before stamping a
+  /// system executable. Corrupt source code therefore never becomes a
+  /// well-formed artifact that independent verification would later reject.
+  @Test func systemExecutableWithoutStartupPadNeverLeavesTheProducer() throws {
+    var input = StaticLink(architecture: .aarch64).bytes()
+    func inputU16(_ at: Int) -> Int { Int(input[at]) | Int(input[at + 1]) << 8 }
+    func inputU64(_ at: Int) -> Int {
+      var value = 0
+      for index in 0..<8 { value |= Int(input[at + index]) << (index * 8) }
+      return value
+    }
+    let inputEntry = inputU64(24)
+    let sectionsAt = inputU64(40)
+    for index in 0..<inputU16(60) {
+      let section = sectionsAt + index * 64
+      guard section + 64 <= input.count else { continue }
+      let flags = inputU64(section + 8)
+      guard flags & 4 != 0 else { continue }
+      let address = inputU64(section + 16)
+      let offset = inputU64(section + 24)
+      guard inputEntry >= address + 4 else { continue }
+      let tagAt = offset + (inputEntry - address) - 4
+      guard tagAt < input.count else { continue }
+      input[tagAt] ^= 1
+      break
+    }
+    var metadata = KernelImageMetadata.baseline(
+      .aarch64, buildTrain: bootSetTrain, tirVersion: bootSetTrain,
+      expiryTrain: bootSetTrain)!
+    metadata.role = .systemExecutable
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      try linkKernelImage(input, architecture: .aarch64, metadata: metadata)
     }
   }
 }

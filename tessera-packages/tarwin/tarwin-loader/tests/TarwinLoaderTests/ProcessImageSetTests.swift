@@ -111,6 +111,7 @@ final class SetInstaller: ProcessImageInstaller {
     var section: UnsafeMutableRawBufferPointer
     var name: UnsafeMutableRawBufferPointer
     var initializerFile: UnsafeMutableRawBufferPointer
+    var initializerFileOwned = true
     var addresses: UnsafeMutableBufferPointer<UInt64>
   }
 
@@ -130,7 +131,7 @@ final class SetInstaller: ProcessImageInstaller {
     for image in images {
       image.section.deallocate()
       image.name.deallocate()
-      image.initializerFile.deallocate()
+      if image.initializerFileOwned { image.initializerFile.deallocate() }
       image.addresses.deallocate()
     }
   }
@@ -148,6 +149,18 @@ final class SetInstaller: ProcessImageInstaller {
         initializerFile: pin(initializerImage(image.initializers)), addresses: addresses))
     byName[image.name] = images.count - 1
     return images.count - 1
+  }
+
+  /// Move the image's initializer backing into caller-supplied memory whose
+  /// lifetime the installer does not own. Tests use this only to prove that
+  /// publication refuses backing overlapping process-owned records.
+  func placeInitializerFile(_ image: Int, in target: UnsafeMutableRawBufferPointer) {
+    let bytes = initializerImage(images[image].described.initializers)
+    precondition(target.count == bytes.count)
+    target.copyBytes(from: bytes)
+    if images[image].initializerFileOwned { images[image].initializerFile.deallocate() }
+    images[image].initializerFile = target
+    images[image].initializerFileOwned = false
   }
 
   func records(_ image: Int) -> ProcessImageRecords {
@@ -237,8 +250,11 @@ final class SetProcess {
     modules.initialize(repeating: ImageModuleRecord())
     registrations = .allocate(capacity: registrationsCapacity ?? images)
     registrations.initialize(repeating: ProcessImageRecord())
-    loaded = ProcessImageSet(
-      entries: entries, frames: frames, modules: modules, registrations: registrations)
+    guard
+      let made = ProcessImageSet<SetInstaller>(
+        entries: entries, frames: frames, modules: modules, registrations: registrations)
+    else { fatalError("test process storage overlaps") }
+    loaded = made
   }
 
   deinit {
@@ -292,6 +308,85 @@ private func call(_ module: String, _ symbol: String, tag: UInt32 = 0x0abc_0001)
 }
 
 final class ProcessImageSetTests: XCTestCase {
+  func testOverlappingPinnedStorageIsNotAProcessImageSet() {
+    let bytes = max(
+      MemoryLayout<ProcessImageEntry<Int>?>.stride, MemoryLayout<ImageModuleRecord>.stride)
+    let shared = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
+    shared.initializeMemory(as: UInt8.self, repeating: 0xaa, count: bytes)
+    defer { shared.deallocate() }
+    let entries = UnsafeMutableBufferPointer<ProcessImageEntry<Int>?>(
+      start: shared.assumingMemoryBound(to: ProcessImageEntry<Int>?.self), count: 1)
+    let modules = UnsafeMutableBufferPointer<ImageModuleRecord>(
+      start: shared.assumingMemoryBound(to: ImageModuleRecord.self), count: 1)
+    let frames = UnsafeMutableBufferPointer<ProcessImageFrame<Int>?>.allocate(capacity: 1)
+    let registrations = UnsafeMutableBufferPointer<ProcessImageRecord>.allocate(capacity: 1)
+    registrations.initialize(repeating: ProcessImageRecord())
+    defer {
+      frames.deallocate()
+      registrations.deinitialize()
+      registrations.deallocate()
+    }
+
+    if let invalid = ProcessImageSet<SetInstaller>(
+      entries: entries, frames: frames, modules: modules, registrations: registrations)
+    {
+      XCTFail("overlapping pinned process storage made an image set")
+      _ = invalid.count
+    }
+    XCTAssertEqual(shared.load(as: UInt8.self), 0xaa)
+  }
+
+  func testOpenedRecordsOverlappingProcessStorageAreInvalidBeforeTheFirstFrame() {
+    let process = SetProcess()
+    var installer = process.installer
+    installer.add(SetImage(name: "app", executable: true))
+    let image = installer.index("app")
+
+    // A valid empty `.tirload`, held where the process's entry records live.
+    // Before the ownership proof this can be walked and published even though
+    // that publication rewrites the bytes the scan borrowed.
+    let wire = importSection([])
+    let byteCount = process.entries.count * MemoryLayout<ProcessImageEntry<Int>?>.stride
+    XCTAssertGreaterThanOrEqual(byteCount, wire.count)
+    let storage = UnsafeMutableRawBufferPointer(
+      start: process.entries.baseAddress, count: byteCount)
+    storage.copyBytes(from: wire)
+    let section = UnsafeRawBufferPointer(start: storage.baseAddress, count: wire.count)
+    guard let directory = inspectLoaderRecords(section, addressLimit: 1 << 32) else {
+      return XCTFail("overlapping records were malformed")
+    }
+    let records = ProcessImageRecords(
+      directory: directory, section: section, name: UnsafeRawBufferPointer(start: nil, count: 0))
+    XCTAssertEqual(
+      process.loaded.load(
+        image, records: records, context: .processMainThread, installer: &installer),
+      .refused(.invalid))
+    XCTAssertEqual(installer.calls("close"), ["app"])
+    XCTAssertTrue(process.isEmpty)
+  }
+
+  func testInitializerBackingOverlappingProcessStorageIsInvalidBeforePublication() {
+    let process = SetProcess(images: 400)
+    var installer = process.installer
+    installer.add(SetImage(
+      name: "app", initializers: [(entry: 0x10, priority: 1, index: 0)], executable: true))
+    let image = installer.index("app")
+    let bytes = initializerImage([(entry: 0x10, priority: 1, index: 0)])
+    let byteCount = process.entries.count * MemoryLayout<ProcessImageEntry<Int>?>.stride
+    precondition(byteCount >= bytes.count)
+    let backing = UnsafeMutableRawBufferPointer(
+      start: process.entries.baseAddress, count: bytes.count)
+    installer.placeInitializerFile(image, in: backing)
+    XCTAssertEqual(
+      process.loaded.load(
+        image, records: installer.records(image), context: .processMainThread,
+        installer: &installer),
+      .refused(.invalid))
+    XCTAssertEqual(installer.calls("remove"), ["app"])
+    XCTAssertEqual(installer.calls("close"), ["app"])
+    XCTAssertTrue(process.isEmpty)
+  }
+
   func testAFrameworkIsLoadedBeforeTheImageThatImportsItAndBoundAtItsAddress() {
     let process = SetProcess()
     let installer = process.installer
@@ -831,6 +926,26 @@ final class ProcessImageSetClosureAdoptionTests: XCTestCase {
     }
   }
 
+  func testBatchAdoptionRefusesInitializerBackingOverlappingProcessStorage() {
+    let process = SetProcess(images: 400)
+    let installer = process.installer
+    installer.add(SetImage(
+      name: "app", initializers: [(entry: 0x10, priority: 1, index: 0)], executable: true))
+    let image = installer.index("app")
+    let bytes = initializerImage([(entry: 0x10, priority: 1, index: 0)])
+    let byteCount = process.entries.count * MemoryLayout<ProcessImageEntry<Int>?>.stride
+    precondition(byteCount >= bytes.count)
+    let backing = UnsafeMutableRawBufferPointer(
+      start: process.entries.baseAddress, count: bytes.count)
+    installer.placeInitializerFile(image, in: backing)
+    let batch = installBatch(process, names: ["app"], executable: "app")
+    XCTAssertEqual(
+      adopt(process, batch, order: [LoaderImageLoadStep(image: 0, reuseExisting: false)]),
+      .refused(.invalid))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
   func testBatchInstalledClosureIsRegisteredSealedAndEmittedInDependencyOrder() {
     let process = SetProcess()
     let installer = process.installer
@@ -885,6 +1000,68 @@ final class ProcessImageSetClosureAdoptionTests: XCTestCase {
     XCTAssertEqual(process.loaded.count, 3)
     let emitted = process.initializers(on: .loadingThread)
     XCTAssertEqual(emitted.run, ["plugin:30"])
+  }
+
+  func testAdoptionReusesAModuleCommittedByAnEarlierBatch() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    installer.add(SetImage(name: "plugin", exports: [function("run")], initializers: [(0x20, 30, 0)]))
+    let coreImage = installer.index("core")
+    let coreBatch = installBatch(process, names: ["core"], executable: "none")
+    XCTAssertEqual(
+      adopt(process, coreBatch, order: [LoaderImageLoadStep(image: 0, reuseExisting: false)]),
+      .loaded(first: 0, count: 1))
+
+    installer.context = .loadingThread
+    let pluginBatch = installBatch(process, names: ["plugin"], executable: "none")
+    let reuse = Batch(
+      images: [coreImage] + pluginBatch.images,
+      records: [installer.records(coreImage)] + pluginBatch.records,
+      installed: [nil] + pluginBatch.installed,
+      handles: [nil] + pluginBatch.handles)
+
+    XCTAssertEqual(
+      adopt(process, reuse, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: true),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+      ], context: .loadingThread),
+      .loaded(first: 1, count: 1))
+    XCTAssertEqual(process.loaded.count, 2)
+    XCTAssertEqual(process.initializers(on: .loadingThread).run, ["plugin:30"])
+  }
+
+  func testAReuseStepForAModuleTheProcessDoesNotHaveIsInvalidBeforeRegistration() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    let image = installer.index("core")
+    let batch = Batch(
+      images: [image], records: [installer.records(image)], installed: [nil], handles: [nil])
+
+    XCTAssertEqual(
+      adopt(process, batch, order: [LoaderImageLoadStep(image: 0, reuseExisting: true)]),
+      .refused(.invalid))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+  func testAReuseStepForAModuleOnlyBoundByAnUnadoptedBatchIsInvalid() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    var batch = installBatch(process, names: ["core"], executable: "none")
+    // The memory batch may have bound the module, but until adoption no
+    // process entry owns its tables, initializers or unloading. A reuse plan
+    // must not treat that intermediate binding as an already loaded image.
+    batch.installed = [nil]
+    batch.handles = [nil]
+
+    XCTAssertEqual(
+      adopt(process, batch, order: [LoaderImageLoadStep(image: 0, reuseExisting: true)]),
+      .refused(.invalid))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
   }
 
   func testAStaleModuleHandleRefusesBeforeAnyRegistration() {

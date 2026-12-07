@@ -61,6 +61,11 @@ _start:
     csrw menvcfg, t0
     li t0, 7
     csrw mcounteren, t0
+    li t0, -1
+    csrw 0x30c, t0                /* mstateen0...3: implemented controls open */
+    csrw 0x30d, t0
+    csrw 0x30e, t0
+    csrw 0x30f, t0
     /* F and V usable, previous mode S, interrupts off. */
     li t0, 0x1800
     csrc mstatus, t0
@@ -220,6 +225,14 @@ firmware_trap:
     csrw 0x606, zero              /* hcounteren */
     csrw 0x607, zero              /* hgeie */
     csrw 0x60a, zero              /* henvcfg */
+    csrw 0x10c, t0                /* sstateen0...3 hold power-loss junk */
+    csrw 0x10d, t0
+    csrw 0x10e, t0
+    csrw 0x10f, t0
+    csrw 0x60c, zero              /* hstateen0...3 are gone too */
+    csrw 0x60d, zero
+    csrw 0x60e, zero
+    csrw 0x60f, zero
     /* The supervisor interrupt file. */
     li t1, 0x70
     csrw 0x150, t1

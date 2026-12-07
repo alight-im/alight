@@ -263,6 +263,148 @@ import Testing
   }
 }
 
+@Test func directMapValidationRejectsAnInteriorEmptyBlock() {
+  let gib = UInt64(1) << 30
+  let entries = [
+    PhysicalMemoryMapEntry(base: 4096, length: 4096, kind: .usable),
+    PhysicalMemoryMapEntry(base: 2 * gib, length: 4096, kind: .usable),
+  ]
+  let withEmptyInterior = [
+    KernelDirectMapBlock(physicalBase: 0, length: gib),
+    KernelDirectMapBlock(physicalBase: gib, length: gib),
+    KernelDirectMapBlock(physicalBase: 2 * gib, length: gib),
+  ]
+  entries.withUnsafeBufferPointer { map in
+    withEmptyInterior.withUnsafeBufferPointer { blocks in
+      // The middle block covers no owned byte. It must be rejected by proof,
+      // not skipped or allowed to make validation fail to advance.
+      #expect(!validKernelDirectMapBlocks(entries: map, blocks: blocks, architecture: .x64))
+    }
+  }
+}
+
+@Test func directMapPlannerEmitsExactlyTheValidatedPhysicalCoverage() {
+  let gib = UInt64(1) << 30
+  let entries = [
+    PhysicalMemoryMapEntry(base: 1024 * 1024, length: 2 * 1024 * 1024, kind: .usable),
+    PhysicalMemoryMapEntry(base: 8 * 1024 * 1024, length: 1024 * 1024, kind: .reserved),
+    PhysicalMemoryMapEntry(base: gib - 4096, length: 4096, kind: .bootInformation),
+    PhysicalMemoryMapEntry(base: gib, length: 4096, kind: .acpiReclaimable),
+    PhysicalMemoryMapEntry(base: gib + 4096, length: 4096, kind: .unusable),
+    PhysicalMemoryMapEntry(base: 3 * gib + 4096, length: 4096, kind: .firmwareRuntimeData),
+  ]
+  var output = [KernelDirectMapBlock](repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: 4)
+  entries.withUnsafeBufferPointer { map in
+    let planned = output.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .x64)
+    }
+    #expect(planned == 3)
+    #expect(output[0] == KernelDirectMapBlock(physicalBase: 0, length: gib))
+    #expect(output[1] == KernelDirectMapBlock(physicalBase: gib, length: gib))
+    #expect(output[2] == KernelDirectMapBlock(physicalBase: 3 * gib, length: gib))
+    #expect(output[3] == KernelDirectMapBlock(physicalBase: 0, length: 0))
+
+    output.withUnsafeBufferPointer { plannedBlocks in
+      let prefix = UnsafeBufferPointer(start: plannedBlocks.baseAddress, count: 3)
+      #expect(validKernelDirectMapBlocks(entries: map, blocks: prefix, architecture: .x64))
+    }
+
+    var short = [KernelDirectMapBlock](repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: 2)
+    let shortPlan = short.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .x64)
+    }
+    #expect(shortPlan == nil)
+    #expect(short.allSatisfy { $0 == KernelDirectMapBlock(physicalBase: 0, length: 0) })
+  }
+}
+
+@Test func directMapPlannerUsesTheArchitectureBlockForms() {
+  let small = largePageSize(.aarch64, kind: .aarch64Block32MiB)
+  let large = largePageSize(.aarch64, kind: .aarch64Direct64GiB)
+  let entries = [PhysicalMemoryMapEntry(base: 0, length: small, kind: .usable)]
+  var one = [KernelDirectMapBlock](repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: 1)
+  entries.withUnsafeBufferPointer { map in
+    let aarch64 = one.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .aarch64)
+    }
+    #expect(aarch64 == 1)
+    #expect(one[0] == KernelDirectMapBlock(physicalBase: 0, length: small))
+    one[0] = KernelDirectMapBlock(physicalBase: 0, length: 0)
+    let lpa2 = one.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .aarch64, aarch64LPA2: true)
+    }
+    #expect(lpa2 == 1)
+    // A sparse or partial 64 GiB window still uses the smaller aarch64 block;
+    // LPA2 does not widen ownership over memory the map did not give the kernel.
+    #expect(one[0] == KernelDirectMapBlock(physicalBase: 0, length: small))
+    let wrongArchitecture = one.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .x64, aarch64LPA2: true)
+    }
+    #expect(wrongArchitecture == nil)
+  }
+
+  let contiguousEntries = [
+    PhysicalMemoryMapEntry(base: 0, length: large + small, kind: .usable)
+  ]
+  var pair = [KernelDirectMapBlock](repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: 2)
+  contiguousEntries.withUnsafeBufferPointer { map in
+    let planned = pair.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .aarch64, aarch64LPA2: true)
+    }
+    #expect(planned == 2)
+    #expect(pair[0] == KernelDirectMapBlock(physicalBase: 0, length: large))
+    #expect(pair[1] == KernelDirectMapBlock(physicalBase: large, length: small))
+    pair.withUnsafeBufferPointer { blocks in
+      #expect(
+        validKernelDirectMapBlocks(
+          entries: map, blocks: blocks, architecture: .aarch64, aarch64LPA2: true))
+    }
+  }
+}
+
+@Test func directMapPlannerEmitsASharedSmallBlockOnceAcrossAHole() {
+  let small = largePageSize(.aarch64, kind: .aarch64Block32MiB)
+  let entries = [
+    PhysicalMemoryMapEntry(base: 0, length: 4096, kind: .usable),
+    PhysicalMemoryMapEntry(base: 4096, length: 4096, kind: .reserved),
+    PhysicalMemoryMapEntry(base: 8192, length: 4096, kind: .usable),
+    PhysicalMemoryMapEntry(base: small, length: 4096, kind: .usable),
+  ]
+  var output = [KernelDirectMapBlock](repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: 2)
+  entries.withUnsafeBufferPointer { map in
+    let planned = output.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .aarch64)
+    }
+    #expect(planned == 2)
+    #expect(output[0] == KernelDirectMapBlock(physicalBase: 0, length: small))
+    #expect(output[1] == KernelDirectMapBlock(physicalBase: small, length: small))
+    output.withUnsafeBufferPointer { blocks in
+      #expect(validKernelDirectMapBlocks(entries: map, blocks: blocks, architecture: .aarch64))
+    }
+  }
+}
+
+@Test func directMapPlannerScalesWithMapAndEmittedBlocks() {
+  let count = 512
+  let gib = UInt64(1) << 30
+  var entries: [PhysicalMemoryMapEntry] = []
+  for ordinal in 0..<count {
+    entries.append(PhysicalMemoryMapEntry(base: UInt64(ordinal) * gib, length: 4096, kind: .usable))
+  }
+  var output = [KernelDirectMapBlock](
+    repeating: KernelDirectMapBlock(physicalBase: 0, length: 0), count: count)
+  entries.withUnsafeBufferPointer { map in
+    let planned = output.withUnsafeMutableBufferPointer { blocks in
+      planKernelDirectMapBlocks(entries: map, into: blocks, architecture: .rv64)
+    }
+    #expect(planned == count)
+    #expect(output[count - 1] == KernelDirectMapBlock(physicalBase: UInt64(count - 1) * gib, length: gib))
+    output.withUnsafeBufferPointer { blocks in
+      #expect(validKernelDirectMapBlocks(entries: map, blocks: blocks, architecture: .rv64))
+    }
+  }
+}
+
 /// §13.2: the aarch64 direct map is built from 32 MiB blocks, and from
 /// 64 GiB blocks only where FEAT_LPA2 is in use.
 @Test func aarch64DirectMapUsesItsLargestBlockOnlyWithLPA2() {

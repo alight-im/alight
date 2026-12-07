@@ -106,3 +106,43 @@ import Testing
   #expect(!misalignedVirtual)
   #expect(!beyondUser)
 }
+
+@Test func rv512GiBAnd256TiBLargePagesFollowTheirTranslationFormats() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 6 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  guard var sv48 = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("sv48 init")
+    return
+  }
+  let va512: UInt64 = 1 << 39
+  let pa512: UInt64 = 1 << 39
+  let inserted512 = sv48.insertLarge(virtual: va512, physical: pa512, write: true, execute: false, level: .page512GiB)
+  #expect(inserted512)
+  #expect(sv48.usedPages == 1)
+  #expect(
+    sv48.largeLeaf(va512 + RvLargePageLevel.page512GiB.bytes - 4096, level: .page512GiB)
+      == rvUserLargePage(pa512, write: true, execute: false, level: .page512GiB))
+  #expect(sv48.largeLeaf(va512, level: .page1GiB) == nil)
+  let insertedWrongMode = sv48.insertLarge(virtual: 1 << 48, physical: 1 << 48, write: true, execute: false, level: .page256TiB)
+  #expect(!insertedWrongMode)
+
+  let storage57 = UnsafeMutableRawBufferPointer.allocate(byteCount: 6 * 4096, alignment: 16)
+  defer { storage57.deallocate() }
+  guard var sv57 = RvUserTranslation(backing: storage57, physical: 0x800000, sv57: true)
+  else {
+    Issue.record("sv57 init")
+    return
+  }
+  let va256: UInt64 = 1 << 48
+  let pa256: UInt64 = 1 << 48
+  let inserted256 = sv57.insertLarge(virtual: va256, physical: pa256, write: true, execute: false, level: .page256TiB)
+  #expect(inserted256)
+  #expect(sv57.usedPages == 1)
+  #expect(
+    sv57.largeLeaf(va256 + RvLargePageLevel.page256TiB.bytes - 4096, level: .page256TiB)
+      == rvUserLargePage(pa256, write: true, execute: false, level: .page256TiB))
+  #expect(sv57.largeLeaf(va256, level: .page512GiB) == nil)
+  let insertedMisaligned256 = sv57.insertLarge(virtual: va256 + 4096, physical: pa256, write: true, execute: false, level: .page256TiB)
+  #expect(!insertedMisaligned256)
+}

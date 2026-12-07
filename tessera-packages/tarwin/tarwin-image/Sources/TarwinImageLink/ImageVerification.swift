@@ -82,6 +82,21 @@ public struct ImageVerification: Equatable, Sendable {
   /// than the architecture's exact trap instruction makes the artifact fail
   /// verification instead of deferring discovery to process registration.
   public var trapEntryCount: Int
+  /// Number of validated native exports in the `.dynsym`/`.dynstr` pair.
+  /// Zero means the optional pair is absent; a malformed pair, duplicate
+  /// export name, non-image target or function target that is not a typed
+  /// landing pad makes the artifact fail verification instead of deferring
+  /// discovery to pinned export-index construction.
+  public var exportCount: Int
+  /// Number of destination ranges in the signed image's validated linkage
+  /// write set, or nil for an unsigned interchange artifact. Signed images
+  /// are executable evidence, so verification composes the loader-linking
+  /// production proof of every relocation destination, operand target, TLS
+  /// reference, dispatch fallback, write overlap and GPU count against the
+  /// same immutable bytes before reporting them. An unsigned intermediate is
+  /// deliberately not a loader `InspectedImage` and is outside the signed
+  /// process-image type flow, so that depth is not applicable to it.
+  public var signedLinkageWriteCount: Int?
   /// Note 1, the 32 bytes of the BLAKE3 build identifier. For a signed image
   /// these bytes are inside what the signature covers; for both forms the
   /// consumer inspections recompute the identifier over the file before any
@@ -102,6 +117,13 @@ public struct ImageVerification: Equatable, Sendable {
   /// Note 7's profile and kind bytes.
   public var profile: UInt8
   public var kind: UInt8
+  /// The zero-based memory extent of the artifact's singular executable
+  /// PT_LOAD when exactly one exists.
+  /// This is reporting over validated image structure. Boot-set verification
+  /// requires it for the policy-named LibTessera member because section 10.1
+  /// makes that member's system-call interval singular; other images may
+  /// legitimately have no such singular interval.
+  public var singularExecutableInterval: Range<UInt64>?
   /// Complete zero-based PT_LOAD image extent rounded up to the
   /// architecture page. This is the exact private reservation geometry of a
   /// kernel image, not the ELF file's byte length.
@@ -388,7 +410,9 @@ func inspectImageArtifact(
     if role == .kernel, kernelProfileFormatViolation(raw) { return .failure(.notAnImage) }
     guard validNativeUnwindStructure(raw, architecture: architecture),
       let initializerCount = verifiedNativeInitializerCount(raw, architecture: architecture),
-      let trapEntryCount = verifiedNativeTrapEntryCount(raw, architecture: architecture)
+      let trapEntryCount = verifiedNativeTrapEntryCount(raw, architecture: architecture),
+      let exportCount = verifiedNativeExportCount(raw, architecture: architecture, role: role),
+      role != .systemExecutable || validNativeSystemExecutableEntry(raw, architecture: architecture)
     else { return .failure(.notAnImage) }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
       let train = notes.train, let target = notes.target, let profile = notes.profile,
@@ -469,6 +493,29 @@ func inspectImageArtifact(
     guard zeroBasedImageEnd != 0, zeroBasedImageEnd <= UInt64.max - (page - 1)
     else { return .failure(.notAnImage) }
     let imageExtentBytes = (zeroBasedImageEnd + page - 1) & ~(page - 1)
+
+    // A signed artifact is executable evidence, not merely interchange
+    // structure. Before reporting it, derive the reservation through the
+    // loader's production placement requirement (including the process image
+    // window), require it to agree with the report's independent zero-based
+    // census, and prove the complete `.tirload` write contract through the
+    // loader-linking implementation the process loader itself uses.
+    // Verification intentionally does not forge an `InspectedImage` for the
+    // unsigned intermediate: the loader keeps that type distinction because
+    // an unsigned artifact is not a signed process-image candidate.
+    var signedLinkageWriteCount: Int?
+    if signed {
+      guard let signedImage,
+        let reservation = imageReservationRequirement(
+          signedImage, file: raw, machine: machine),
+        reservation.bytes == imageExtentBytes,
+        reservation.alignment == strictestLoadAlignment,
+        let linkageWrites = verifiedNativeLinkageWriteCount(
+          raw, image: signedImage, machine: machine, reservationBytes: reservation.bytes)
+      else { return .failure(.notAnImage) }
+      signedLinkageWriteCount = linkageWrites
+    }
+
     let segments = census.loads
     let entitlementArray = Array(raw[entitlements])
     func version(_ at: Int) -> KernelImageVersion {
@@ -482,12 +529,15 @@ func inspectImageArtifact(
           signed: signed, entry: entry, loadSegments: segments,
           segmentCensus: census, hasLoaderRecords: hasLoaderRecords,
           initializerCount: initializerCount, trapEntryCount: trapEntryCount,
+          exportCount: exportCount, signedLinkageWriteCount: signedLinkageWriteCount,
           buildID: Array(raw[buildID]),
           entitlementBytes: entitlementArray,
           entitlementCount: entitlementNameCount(entitlementArray),
           buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),
           target: targetNote.target, featureCount: targetNote.features,
           scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind,
+          singularExecutableInterval: libTesseraSystemCallImageInterval(
+            raw, architecture: architecture),
           imageExtentBytes: imageExtentBytes, strictestLoadAlignment: strictestLoadAlignment,
           finalized: finalized, finalizerTVISAHash: finalizerTVISAHash,
           finalizerBuildHash: finalizerBuildHash),

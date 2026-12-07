@@ -192,4 +192,30 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     }
     return leaseRangeRole(physicalAddress: physicalAddress, byteCount: byteCount, pageSize: pageSize)
   }
+
+  /// Classify one physical page for the memory-health monitor's fatal-error
+  /// boundary (section 18.5). Only memory whose exact reverse object owners
+  /// are user visible backing — ordinary anonymous/file/clone/contiguous data
+  /// or signed user image code — may enter the terminate-user-mappings path.
+  /// Device memory, protected kernel memory, page tables, guest RAM, unknown
+  /// extents and inconsistent ownership are all kernel-or-unknown evidence:
+  /// inferring user ownership from any of them would turn kernel corruption
+  /// into an ordinary process termination.
+  ///
+  /// The answer uses the same complete owner walk as the protected mapping
+  /// oracle and costs exactly that frame or lease's ownership chain, never a
+  /// scan of memory or objects.
+  @_semantics("tarwin.context.any")
+  public func memoryErrorUse(physicalAddress: UInt64) -> FrameUse {
+    let pageSize = UInt64(unsafe objects.pointee.pageSize)
+    guard let role = pageRole(physicalAddress: physicalAddress, byteCount: pageSize)
+    else { return .kernelOrUnknown }
+    switch role {
+    case .anonymous, .signedImageCode:
+      return .userMappingsOnly
+    case .sealedCompileCode, .kernelCode, .kernelData, .pageTable, .protectedRecord,
+      .guestRam, .deviceMemory:
+      return .kernelOrUnknown
+    }
+  }
 }

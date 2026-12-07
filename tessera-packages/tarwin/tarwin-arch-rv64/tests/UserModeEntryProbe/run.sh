@@ -3,15 +3,16 @@
 # object on a hart with Zicfilp and Zicfiss. The probe validates the user
 # trap frame, kernel/user tp and SSP transitions, exception-stack switch,
 # syscall sepc completion, exact integer, floating-point and vector state
-# preservation, and user pointer-mask disablement after firmware hands the
-# hart over with masking enabled.
+# preservation, secure user pointer-mask reset after firmware hands the hart
+# over with masking enabled, and active PMLEN=7 execution after exact senvcfg
+# publication.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
-cpu=rv64,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on,ssnpm=on
+cpu=rv64,smstateen=on,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on,ssnpm=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "rv64 user-mode entry: NOT RUN, no $qemu"
@@ -27,7 +28,7 @@ if kill -0 "$probe" 2>/dev/null; then
   wait "$probe" 2>/dev/null || true
 else
   wait "$probe" 2>/dev/null || true
-  echo "rv64 user-mode entry: NOT RUN, $("$qemu" --version | head -n 1) has no Zicfilp, Zicfiss or Ssnpm; set RV64_QEMU to one that does"
+  echo "rv64 user-mode entry: NOT RUN, $("$qemu" --version | head -n 1) has no Smstateen, Zicfilp, Zicfiss or Ssnpm; set RV64_QEMU to one that does"
   exit 0
 fi
 
@@ -74,4 +75,4 @@ if grep -Fq 'RV64-USER-MODE-ENTRY-FAIL' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 user-mode entry: syscall trap facts, tp/SSP transitions, exact integer, FP/vector state preservation and user pointer-mask disablement passed"
+echo "rv64 user-mode entry: syscall trap facts, tp/SSP transitions, exact integer, FP/vector state preservation, pointer-mask reset and active PMLEN=7 user execution passed"

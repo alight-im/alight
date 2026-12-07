@@ -18,7 +18,10 @@ import TarwinSecurity
 // or swapped backing is restored by the same machinery that owns it. The
 // memory object is sealed before the device signature is admitted, so a bad
 // signature fails closed with immutable backing rather than leaving a window
-// in which the bytes of a security-sealed object can still change. Executable
+// in which the bytes of a security-sealed object can still change. The device
+// public key is kernel provisioning evidence copied by the memory owner, not
+// input supplied beside the producer's signature. Writable mappings require
+// the owner's proof that their address space is the live creator's. Executable
 // mappings are admitted by the security object and then instantiated by the
 // memory manager in the same serialized operation.
 
@@ -45,8 +48,61 @@ public protocol CompileServiceCodeMachine {
   mutating func revokeTranslations(
     space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64)
 
+  /// Copy the provisioned local device's hybrid public signing identity.
+  ///
+  /// `output` is exactly `devicePublicKeyByteCount` bytes. This evidence comes
+  /// from the kernel's device keyring or equivalently protected provisioning
+  /// state. It is never a public key supplied with the compile service's seal
+  /// request: accepting that input would let the producer choose the identity
+  /// its own signature is checked against. False means no local device signing
+  /// identity is presently evidence.
+  mutating func copyLocalDevicePublicKey(into output: UnsafeMutableRawBufferPointer) -> Bool
+
+  /// Whether `space` is owned by the process whose compile-service proof
+  /// process number is `process`. User address spaces do not carry process
+  /// identity, so the memory owner answers this from the process composition
+  /// that created the space. Write mappings depend on this proof: only the
+  /// live compile-service process may have a mutable alias of generated code.
+  func spaceIsCompileServiceCreator(
+    _ space: UnsafePointer<UserAddressSpace>, process: UInt64
+  ) -> Bool
+
+  /// The exact train under which the process owning `space` executes, or nil
+  /// when the memory owner cannot prove that ownership.
+  ///
+  /// The device-seal transcript contains the train so generated code cannot
+  /// be replayed as code of another train. Sealing binds those bytes to that
+  /// fact only if executable publication compares it with kernel process-table
+  /// evidence here; accepting a train supplied beside the mapping request
+  /// would let the caller choose the replayed identity.
+  func train(in space: UnsafePointer<UserAddressSpace>) -> TarwinTrainVersion?
+
+  /// The target process's effective entitlement evidence for `space`.
+  ///
+  /// Like the train, these facts come from the memory owner's process table.
+  /// A caller-presented mask or job ceiling would be self-granted authority:
+  /// a process without `tessera.tir.dynamic` could merely name a ceiling that
+  /// includes it when asking for executable publication.
+  func effectiveEntitlements(
+    in space: UnsafePointer<UserAddressSpace>
+  ) -> CompileServiceTargetEntitlements
+
   /// `object` is unmapped and unnamed: destroy it and all backing it owns.
   mutating func destroyCodeObject(_ object: MemoryObjectHandle)
+}
+
+/// Effective entitlement evidence of the process owning a target address
+/// space, supplied by the memory owner rather than the mapping caller.
+public struct CompileServiceTargetEntitlements: Equatable, Sendable {
+  /// The target's signed-entitlement mask word.
+  public var signedMask: UInt64
+  /// The target's job-ceiling entitlement word.
+  public var jobCeiling: UInt64
+
+  public init(signedMask: UInt64, jobCeiling: UInt64) {
+    self.signedMask = signedMask
+    self.jobCeiling = jobCeiling
+  }
 }
 
 /// What freezing and measuring a compile-service object came to.
@@ -80,6 +136,10 @@ public enum CompileServiceCodeMemorySealResult: Equatable {
   case wrongState
   /// The object was frozen but the kernel has not completed its measurement.
   case unmeasured
+  /// The memory owner could not supply the local device signing identity.
+  /// Nothing was sealed, so the operation may be retried when the device key
+  /// is available.
+  case deviceIdentityUnavailable
   /// The backing could not be made immutable (for example a pinned page is
   /// still owned by another operation). The security object remains frozen.
   case memorySealFailed
@@ -108,6 +168,9 @@ public enum CompileServiceCodeMemoryMapResult: Equatable {
   case placementFailed
   /// The target address space is for another processor architecture.
   case architectureMismatched
+  /// The target process executes under another train, or its train cannot be
+  /// proved by the memory owner.
+  case trainMismatched
 }
 
 private func compileServiceMemoryArchitecture(
@@ -139,6 +202,11 @@ public struct CompileServiceCodeMemory<Machine: CompileServiceCodeMachine>: ~Cop
   public private(set) var machine: Machine
   private let creator: CompileServiceRoleProof
   private var measurement: SealedCodeIndex?
+  /// The train named in the successful device seal. It is retained because
+  /// signature verification proves the bytes were labelled with this train;
+  /// executable publication must compare that fact with process-table evidence
+  /// rather than trusting a mapping-time train claim.
+  private var sealedTrain: TarwinTrainVersion?
 
   /// Create the pair, or neither half.
   ///
@@ -171,6 +239,7 @@ public struct CompileServiceCodeMemory<Machine: CompileServiceCodeMachine>: ~Cop
     self.machine = machine
     self.creator = creator
     measurement = nil
+    sealedTrain = nil
   }
 
   /// The exact byte count of the object. This never overflows because object
@@ -254,28 +323,45 @@ public struct CompileServiceCodeMemory<Machine: CompileServiceCodeMachine>: ~Cop
 
   /// Seal both layers with the canonical device-signature evidence.
   ///
-  /// The memory object is sealed first, but only after this composition has
-  /// itself checked the exact creator proof, live role, frozen state and
-  /// completed measurement. Those prechecks mean the security transition
-  /// cannot then fail for caller authority or state. If the device signature
-  /// is wrong the security object invalidates while the backing remains
-  /// immutable: a failed seal destroys utility, never mutability.
+  /// `signature` is the producer's evidence, but the public key is not: the
+  /// trusted memory owner copies the provisioned local device identity into
+  /// fixed kernel stack storage here. Accepting a key beside the request
+  /// would let the producer choose the verifier's trust anchor. The memory
+  /// object is sealed first, but only after this composition has itself
+  /// checked the exact creator proof, live role, frozen state, completed
+  /// measurement and device identity. Those prechecks mean the security
+  /// transition cannot then fail for caller authority or state. If the device
+  /// signature is wrong the security object invalidates while the backing
+  /// remains immutable: a failed seal destroys utility, never mutability.
   public mutating func sealWithDeviceSignature(
     by proof: CompileServiceRoleProof, role: CompileServiceRole,
     train: TarwinTrainVersion,
-    publicKey: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    signature: UnsafeRawBufferPointer,
     work: UnsafeMutableBufferPointer<Int32>,
     objects: UnsafePointer<MemoryObjectSpace>
   ) -> CompileServiceCodeMemorySealResult {
     guard proof == creator, role.holds(proof) else { return .notRoleHolder }
     guard security.state == .frozen else { return .wrongState }
     guard let measurement else { return .unmeasured }
+
+    var machine = self.machine
+    var devicePublicKey = InlineArray<1984, UInt8>(repeating: 0)
+    let identityCopied = withUnsafeMutableBytes(of: &devicePublicKey) { keyBytes in
+      keyBytes.count == devicePublicKeyByteCount
+        && machine.copyLocalDevicePublicKey(into: keyBytes)
+    }
+    self.machine = machine
+    guard identityCopied else { return .deviceIdentityUnavailable }
     guard objects.pointee.seal(backing) else { return .memorySealFailed }
-    let result = security.sealWithDeviceSignature(
-      by: proof, role: role, train: train, digest: measurement.digest,
-      publicKey: publicKey, signature: signature, work: work)
+    let result = withUnsafeBytes(of: &devicePublicKey) { publicKey in
+      security.sealWithDeviceSignature(
+        by: proof, role: role, train: train, digest: measurement.digest,
+        publicKey: publicKey, signature: signature, work: work)
+    }
     switch result {
-    case .sealed: return .sealed
+    case .sealed:
+      sealedTrain = train
+      return .sealed
     case .signatureInvalid: return .signatureInvalid
     case .notRoleHolder: return .notRoleHolder
     case .wrongState: return .wrongState
@@ -293,6 +379,7 @@ public struct CompileServiceCodeMemory<Machine: CompileServiceCodeMachine>: ~Cop
     by proof: CompileServiceRoleProof, role: CompileServiceRole
   ) -> UInt64? {
     guard space.pointee.architecture == compileServiceMemoryArchitecture(security.architecture),
+      machine.spaceIsCompileServiceCreator(space, process: proof.process),
       security.writePermitted(by: proof, role: role),
       security.writableMappings != UInt32.max
     else { return nil }
@@ -372,21 +459,29 @@ public struct CompileServiceCodeMemory<Machine: CompileServiceCodeMachine>: ~Cop
 
   /// Admit and instantiate one whole-object user read-execute mapping.
   ///
-  /// `targetSignedMask` and `targetJobCeiling` are the target process's
-  /// effective entitlement evidence, interpreted only by `SealedCodeObject`.
-  /// Dynamic TIR is refused there without `tessera.tir.dynamic`; this layer
-  /// never substitutes process identity or a caller flag for that decision.
+  /// The target process's effective entitlement evidence is obtained from
+  /// the memory owner and interpreted only by `SealedCodeObject`. Dynamic TIR
+  /// is refused there without `tessera.tir.dynamic`; this layer never
+  /// substitutes process identity or a caller-presented mask for that decision.
+  /// The target's train comes from the memory owner, not the caller, and must
+  /// be exactly the train bound into the device seal before security mapping
+  /// accounting is touched. No `localDevice` claim exists at this boundary:
+  /// sealing succeeded only under the memory owner's provisioned local device
+  /// key, so a valid seal is itself the local-device evidence.
   public mutating func mapExecutable(
     in space: UnsafePointer<UserAddressSpace>, objects: UnsafePointer<MemoryObjectSpace>,
     fixedBase: UInt64?, dynamicBase: UInt64,
-    wanted: MappingRights, localDevice: Bool,
-    targetSignedMask: UInt64, targetJobCeiling: UInt64
+    wanted: MappingRights
   ) -> CompileServiceCodeMemoryMapResult {
     guard space.pointee.architecture == compileServiceMemoryArchitecture(security.architecture)
     else { return .architectureMismatched }
+    guard security.state == .sealed else { return .notSealed }
+    guard let sealedTrain, machine.train(in: space) == sealedTrain
+    else { return .trainMismatched }
+    let entitlements = machine.effectiveEntitlements(in: space)
     let admitted = security.mapExecutable(
-      wanted: wanted, localDevice: localDevice,
-      targetSignedMask: targetSignedMask, targetJobCeiling: targetJobCeiling)
+      wanted: wanted, localDevice: true,
+      targetSignedMask: entitlements.signedMask, targetJobCeiling: entitlements.jobCeiling)
     switch admitted {
     case .mapped: break
     case .notSealed: return .notSealed

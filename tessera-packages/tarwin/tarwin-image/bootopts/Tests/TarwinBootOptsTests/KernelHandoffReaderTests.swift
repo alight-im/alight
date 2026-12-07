@@ -150,8 +150,10 @@ private func admitWireFailure(
 
   @Test func checkedAdmissionPreservesExactWireFailureEvidence() {
     var (block, map) = wireHandoff(handoffInfo(), handoffRegions())
-    // Offset 216 begins the reserved tail of revision 1. The checked API
-    // reports the byte rather than collapsing the decode into a nil handoff.
+    // Offset 216 begins the reserved tail of revision 1. TarwinBoot's byte
+    // decoder validates one little-endian word when its eighth byte arrives,
+    // so the checked API preserves the exact detection byte rather than
+    // collapsing the decode into a nil handoff.
     block[216] = 1
     let history = [TarwinTrainVersion.current]
     let malformed = block.withUnsafeBytes { blockBytes in
@@ -165,7 +167,7 @@ private func admitWireFailure(
         }
       }
     }
-    #expect(admitWireFailure(malformed) == .wire(.malformedBootInformation(byteOffset: 216)))
+    #expect(admitWireFailure(malformed) == .wire(.malformedBootInformation(byteOffset: 223)))
 
     var foreignTrain = handoffInfo()
     foreignTrain.year = 25

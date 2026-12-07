@@ -192,6 +192,23 @@ private func withMemorySpace(
   }
 }
 
+@Test func memoryObjectReadCopiesUnalignedPageExtentsAndHolesExactly() {
+  withMemorySpace { space in
+    guard let object = space.create(kind: .anonymous, pages: 3) else {
+      Issue.record("create")
+      return
+    }
+    var input = [UInt8](repeating: 0, count: 8192)
+    for index in input.indices { input[index] = UInt8((index * 31 + 7) & 0xff) }
+    var output = [UInt8](repeating: 0xff, count: 8000)
+    let written = input.withUnsafeBytes { space.write(object, offset: 0, from: $0) }
+    let read = output.withUnsafeMutableBytes { space.read(object, offset: 4090, into: $0) }
+    var expected = Array(input[4090..<8192])
+    expected.append(contentsOf: repeatElement(0, count: 8000 - expected.count))
+    #expect(written && read && output == expected)
+  }
+}
+
 @Test func memoryObjectsCopyOnWritePinsAndSeal() {
   withMemorySpace { space in
     guard let parent = space.create(kind: .anonymous, pages: 3) else {
@@ -3439,7 +3456,8 @@ private func withMemorySpace(
     }
     for index in 0..<4096 { inputMemory[index] = UInt8((index * 31 + 7) & 0xff) }
     let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
-    #expect(space.write(parent, offset: 0, from: input))
+    let evacuationInputWritten = space.write(parent, offset: 0, from: input)
+    #expect(evacuationInputWritten)
     var clones: [MemoryObjectHandle] = []
     for _ in 0..<16 {
       guard let clone = space.clone(parent) else {
@@ -3488,7 +3506,8 @@ private func withMemorySpace(
       #expect(space.translationFrame(object, page: 0)?.location == .frame(replacement))
       for index in 0..<4096 { outputMemory[index] = 0 }
       let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 4096)
-      #expect(space.read(object, offset: 0, into: output))
+      let evacuationOutputRead = space.read(object, offset: 0, into: output)
+      #expect(evacuationOutputRead)
       var identical = true
       for index in 0..<4096 where outputMemory[index] != inputMemory[index] { identical = false }
       #expect(identical)
@@ -3511,6 +3530,38 @@ private func withMemorySpace(
   }
 }
 
+@Test func residentFrameEvacuationPreservesTagsDirtyStateAndReclaimPriority() {
+  withMemorySpace(objectCount: 3, pageCapacity: 1, pageSlots: 8, reserveCount: 1) { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("tagged evacuation object")
+      return
+    }
+    var byte: UInt8 = 0x64
+    let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+    #expect(written)
+    let tagSet = space.setMemoryTag(object, page: 0, granule: 3, tag: 11)
+    #expect(tagSet)
+    let prioritySet = space.setReclaimFirst(object, pageRange: 0..<1, true)
+    #expect(prioritySet == 1)
+    guard let before = space.backingIdentity(of: object, page: 0) else {
+      Issue.record("tagged evacuation backing")
+      return
+    }
+    let result = space.evacuateResidentFrameForRetirement(before.frame) { _, _ in true }
+    guard case .moved(let replacement, _) = result else {
+      Issue.record("tagged backing did not evacuate")
+      return
+    }
+    #expect(replacement != before.frame)
+    let tagAfterEvacuation = space.memoryTag(object, page: 0, granule: 3)
+    let dirtyAfterEvacuation = space.pageDebugState(object, page: 0)?.dirty
+    let priorityAfterEvacuation = space.isReclaimFirst(object, page: 0)
+    #expect(tagAfterEvacuation == 11)
+    #expect(dirtyAfterEvacuation == true)
+    #expect(priorityAfterEvacuation)
+  }
+}
+
 @Test func residentFrameEvacuationRefusalLeavesBackingUnchanged() {
   withMemorySpace(objectCount: 3, pageCapacity: 2, pageSlots: 8, reserveCount: 1) { space in
     guard let parent = space.create(kind: .anonymous, pages: 1) else {
@@ -3530,10 +3581,499 @@ private func withMemorySpace(
     #expect(space.freeOrdinaryPages() == freeBefore)
     #expect(space.healthRetiredFrames() == 0)
 
-    #expect(space.pin(parent, pageRange: 0..<1))
+    let refusalPinned = space.pin(parent, pageRange: 0..<1)
+    #expect(refusalPinned)
     let pinned = space.evacuateResidentFrameForRetirement(before.frame) { _, _ in true }
     #expect(pinned == .pinned)
     #expect(space.backingIdentity(of: parent, page: 0) == before)
-    #expect(space.unpin(parent, pageRange: 0..<1))
+    let refusalUnpinned = space.unpin(parent, pageRange: 0..<1)
+    #expect(refusalUnpinned)
+  }
+}
+
+@Test func residentFrameEvacuationMovesReserveBackingAfterContiguousOwnerLeaves() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .contiguous, pages: 1) else {
+      Issue.record("contiguous evacuation parent")
+      return
+    }
+    var byte: UInt8 = 0x72
+    #expect(withUnsafeBytes(of: &byte) { space.write(parent, offset: 0, from: $0) })
+    guard let clone = space.clone(parent), let secondClone = space.clone(parent) else {
+      Issue.record("contiguous evacuation clones")
+      return
+    }
+    let parentDestroyed = space.destroy(parent)
+    #expect(parentDestroyed)
+    guard let before = space.backingIdentity(of: clone, page: 0) else {
+      Issue.record("contiguous evacuation backing")
+      return
+    }
+    // The failed frame is still in the contiguous reserve, but the contiguous
+    // object that made position part of its contract is gone. The clone owns
+    // ordinary copy-on-write backing now, so correctable retirement can move
+    // it transparently to an ordinary replacement frame.
+    let result = space.evacuateResidentFrameForRetirement(before.frame) { object, pages in
+      #expect(object == clone || object == secondClone)
+      #expect(pages == 0..<1)
+      return true
+    }
+    guard case .moved(let replacement, let owners) = result else {
+      Issue.record("reserve backing did not evacuate after its contiguous owner left")
+      return
+    }
+    #expect(owners == 2)
+    #expect(replacement != before.frame)
+    #expect(space.backingIdentity(of: clone, page: 0)?.frame == replacement)
+    #expect(space.backingIdentity(of: secondClone, page: 0)?.frame == replacement)
+    var output: UInt8 = 0
+    #expect(withUnsafeMutableBytes(of: &output) { space.read(clone, offset: 0, into: $0) })
+    #expect(output == byte)
+    let cloneDestroyed = space.destroy(clone)
+    let secondCloneDestroyed = space.destroy(secondClone)
+    #expect(cloneDestroyed)
+    #expect(secondCloneDestroyed)
+  }
+}
+
+@Test func residentFrameEvacuationRefusesReserveBackingOwnedByLiveContiguousObject() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .contiguous, pages: 1) else {
+      Issue.record("live contiguous evacuation parent")
+      return
+    }
+    var byte: UInt8 = 0x39
+    #expect(withUnsafeBytes(of: &byte) { space.write(parent, offset: 0, from: $0) })
+    guard let clone = space.clone(parent) else {
+      Issue.record("live contiguous evacuation clone")
+      return
+    }
+    guard let backing = space.backingIdentity(of: parent, page: 0) else {
+      Issue.record("live contiguous evacuation backing")
+      return
+    }
+    var revoked = false
+    let result = space.evacuateResidentFrameForRetirement(backing.frame) { _, _ in
+      revoked = true
+      return true
+    }
+    #expect(result == .notResident)
+    #expect(!revoked)
+    #expect(space.backingIdentity(of: parent, page: 0)?.frame == backing.frame)
+    #expect(space.backingIdentity(of: clone, page: 0)?.frame == backing.frame)
+    let cloneDestroyed = space.destroy(clone)
+    let parentDestroyed = space.destroy(parent)
+    #expect(cloneDestroyed)
+    #expect(parentDestroyed)
+  }
+}
+
+@Test func uncorrectableMemoryErrorFailsBackingAndRetiresFrameForever() {
+  withMemorySpace(objectCount: 16, pageCapacity: 2, pageSlots: 10, reserveCount: 2) { space in
+    guard let parent = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("memory-error parent")
+      return
+    }
+    var byte: UInt8 = 0x5d
+    let initialWrite = withUnsafeBytes(of: &byte) { space.write(parent, offset: 0, from: $0) }
+    #expect(initialWrite)
+    guard let clone = space.clone(parent) else {
+      Issue.record("memory-error clone")
+      return
+    }
+    guard let before = space.backingIdentity(of: parent, page: 0), before.storage == .residentFrame
+    else {
+      Issue.record("memory-error source identity")
+      return
+    }
+    var visits = 0
+    var revocations = 0
+    var events: [UInt8] = []
+    let result = space.failResidentFrameForUncorrectableError(
+      before.frame,
+      revokeTranslations: { _, pages in
+        #expect(pages.count == 1)
+        events.append(2)
+        revocations += 1
+        return true
+      },
+      visitOwner: { _, _ in
+        events.append(1)
+        visits += 1
+      })
+    #expect(result == .failed(owners: 2))
+    #expect(visits == 2)
+    #expect(revocations == 2)
+    // Victim enumeration precedes the first revocation: termination is for
+    // the processes mapping the page when the machine check arrived.
+    #expect(events == [1, 1, 2, 2])
+    let retiredAfterFailure = space.healthRetiredFrames()
+    #expect(retiredAfterFailure == 1)
+
+    // The poisoned frame is never reinterpreted as resident, demand-zero or
+    // copyable backing. Pin teardown remains exact because the failure keeps
+    // shape metadata rather than corrupting the entry into a hole.
+    let parentIdentity = space.backingIdentity(of: parent, page: 0)
+    let cloneIdentity = space.backingIdentity(of: clone, page: 0)
+    let failedFaultBacking = space.faultBacking(parent, page: 0)
+    let failedTranslation = space.translationFrame(parent, page: 0)
+    let failedTag = space.memoryTag(parent, page: 0, granule: 0)
+    let tagSetAfterFailure = space.setMemoryTag(parent, page: 0, granule: 0, tag: 3)
+    let commitAfterFailure = space.commit(parent, pageRange: 0..<1)
+    let pinAfterFailure = space.pin(parent, pageRange: 0..<1)
+    let cachePolicyAfterFailure = space.setCachePolicy(parent, policy: .uncached)
+    #expect(parentIdentity == nil)
+    #expect(cloneIdentity == nil)
+    #expect(failedFaultBacking == nil)
+    #expect(failedTranslation == nil)
+    #expect(failedTag == nil)
+    #expect(!tagSetAfterFailure)
+    #expect(!commitAfterFailure)
+    #expect(!pinAfterFailure)
+    #expect(!cachePolicyAfterFailure)
+    var output: UInt8 = 0
+    let readAfterFailure = withUnsafeMutableBytes(of: &output) {
+      space.read(parent, offset: 0, into: $0)
+    }
+    let writeAfterFailure = withUnsafeBytes(of: &byte) {
+      space.write(parent, offset: 0, from: $0)
+    }
+    #expect(!readAfterFailure)
+    #expect(!writeAfterFailure)
+
+    visits = 0
+    revocations = 0
+    let repeated = space.failResidentFrameForUncorrectableError(
+      before.frame,
+      revokeTranslations: { _, _ in
+        revocations += 1
+        return true
+      },
+      visitOwner: { _, _ in visits += 1 })
+    #expect(repeated == .alreadyFailed(owners: 2))
+    #expect(visits == 0)
+    #expect(revocations == 0)
+    // Correctable evacuation is not a repair path for the same frame either:
+    // once uncorrectable failure owns retirement, nothing copies its bytes.
+    let correctableRetry = space.evacuateResidentFrameForRetirement(before.frame) { _, _ in
+      revocations += 1
+      return true
+    }
+    #expect(correctableRetry == .notResident)
+    #expect(revocations == 0)
+
+    let freeAfterFailure = space.freeOrdinaryPages()
+    let parentDestroyed = space.destroy(parent)
+    let cloneDestroyed = space.destroy(clone)
+    #expect(parentDestroyed)
+    #expect(cloneDestroyed)
+    // Destroying the last reference does not resurrect the retired frame as
+    // free memory. Every later allocation must come from another frame.
+    let freeAfterDestroy = space.freeOrdinaryPages()
+    #expect(freeAfterDestroy == freeAfterFailure)
+    var allocated: [MemoryObjectHandle] = []
+    while space.freeOrdinaryPages() != 0 {
+      guard let object = space.create(kind: .anonymous, pages: 1),
+        space.commit(object, pageRange: 0..<1)
+      else { break }
+      allocated.append(object)
+    }
+    #expect(!allocated.isEmpty)
+    for object in allocated {
+      let allocatedIdentity = space.backingIdentity(of: object, page: 0)
+      #expect(allocatedIdentity?.frame != before.frame)
+    }
+  }
+}
+
+@Test func uncorrectableMemoryErrorRevocationRefusalLeavesBackingLive() {
+  withMemorySpace(objectCount: 3, pageCapacity: 1, pageSlots: 6, reserveCount: 1) { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("memory-error refusal object")
+      return
+    }
+    var byte: UInt8 = 44
+    let refusalWrite = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+    #expect(refusalWrite)
+    guard let before = space.backingIdentity(of: object, page: 0) else {
+      Issue.record("memory-error refusal identity")
+      return
+    }
+    var visited = 0
+    let result = space.failResidentFrameForUncorrectableError(
+      before.frame,
+      revokeTranslations: { _, _ in false },
+      visitOwner: { _, _ in visited += 1 })
+    #expect(result == .revocationRefused)
+    #expect(visited == 1)
+    let retiredAfterRefusal = space.healthRetiredFrames()
+    let identityAfterRefusal = space.backingIdentity(of: object, page: 0)
+    let translationAfterRefusal = space.translationFrame(object, page: 0)
+    #expect(retiredAfterRefusal == 0)
+    #expect(identityAfterRefusal == before)
+    #expect(translationAfterRefusal?.location == .frame(before.frame))
+  }
+}
+
+@Test func uncorrectableMemoryErrorRetiresEveryCloneOwnerAtScale() {
+  withMemorySpace(objectCount: 80, pageCapacity: 1, pageSlots: 16, reserveCount: 1) { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("scale memory-error parent")
+      return
+    }
+    var byte: UInt8 = 0xc3
+    let written = withUnsafeBytes(of: &byte) { space.write(parent, offset: 0, from: $0) }
+    #expect(written)
+    var clones: [MemoryObjectHandle] = []
+    for _ in 0..<64 {
+      guard let clone = space.clone(parent) else {
+        Issue.record("scale memory-error clone")
+        return
+      }
+      clones.append(clone)
+    }
+    guard let backing = space.backingIdentity(of: parent, page: 0) else {
+      Issue.record("scale memory-error backing")
+      return
+    }
+    var visited = 0
+    var revoked = 0
+    let result = space.failResidentFrameForUncorrectableError(
+      backing.frame,
+      revokeTranslations: { _, pages in
+        if pages.count == 1 { revoked += 1 }
+        return true
+      },
+      visitOwner: { _, _ in visited += 1 })
+    let ownerCount = clones.count + 1
+    #expect(result == .failed(owners: ownerCount))
+    #expect(visited == ownerCount)
+    #expect(revoked == ownerCount)
+    let parentAfter = space.backingIdentity(of: parent, page: 0)
+    let lastCloneAfter = space.backingIdentity(of: clones[clones.count - 1], page: 0)
+    let retired = space.healthRetiredFrames()
+    #expect(parentAfter == nil)
+    #expect(lastCloneAfter == nil)
+    #expect(retired == 1)
+  }
+}
+
+@Test func uncorrectableMemoryErrorKeepsPinnedTeardownExact() {
+  withMemorySpace(objectCount: 2, pageCapacity: 1, pageSlots: 6, reserveCount: 1) { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("pinned memory-error object")
+      return
+    }
+    var byte: UInt8 = 0x91
+    let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+    #expect(written)
+    guard let backing = space.backingIdentity(of: object, page: 0) else {
+      Issue.record("pinned memory-error backing")
+      return
+    }
+    let pinnedBeforeFailure = space.pin(object, pageRange: 0..<1)
+    #expect(pinnedBeforeFailure)
+    let result = space.failResidentFrameForUncorrectableError(
+      backing.frame, revokeTranslations: { _, _ in true }, visitOwner: { _, _ in })
+    #expect(result == .failed(owners: 1))
+    // Failure is not a license to lose pin ownership. The pin can be torn
+    // down exactly once, while a new device pin is refused because no device
+    // may be promised failed bytes.
+    let unpinned = space.unpin(object, pageRange: 0..<1)
+    let repinned = space.pin(object, pageRange: 0..<1)
+    #expect(unpinned)
+    #expect(!repinned)
+    let destroyed = space.destroy(object)
+    #expect(destroyed)
+  }
+}
+
+@Test func uncorrectableMemoryErrorLeavesAPermanentContiguousReserveHole() {
+  withMemorySpace(objectCount: 8, pageCapacity: 1, pageSlots: 12, reserveCount: 4) { space in
+    guard let object = space.create(kind: .contiguous, pages: 1),
+      let base = space.info(object)?.physicalBase
+    else {
+      Issue.record("contiguous memory-error object")
+      return
+    }
+    let frame = Int(base / 4096)
+    var byte: UInt8 = 0x44
+    let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+    #expect(written)
+    let result = space.failResidentFrameForUncorrectableError(
+      frame, revokeTranslations: { _, _ in true }, visitOwner: { _, _ in })
+    #expect(result == .failed(owners: 1))
+    let destroyed = space.destroy(object)
+    #expect(destroyed)
+
+    // The hole splits the four-frame reserve wherever it stands. No later
+    // contiguous allocation may span or reuse the retired frame, even though
+    // enough individual reserve frames remain.
+    let whole = space.create(kind: .contiguous, pages: 4)
+    #expect(whole == nil)
+    var bases: [UInt64] = []
+    for _ in 0..<3 {
+      guard let reused = space.create(kind: .contiguous, pages: 1),
+        let reusedBase = space.info(reused)?.physicalBase
+      else { break }
+      bases.append(reusedBase)
+    }
+    #expect(bases.count == 3)
+    for reusedBase in bases { #expect(reusedBase != base) }
+  }
+}
+
+@Test func uncorrectableMemoryErrorBreaksContainingLargePageReservation() {
+  withMemorySpace(objectCount: 20, pageCapacity: 2, pageSlots: 16, reserveCount: 0) { space in
+    guard let object = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("reservation memory-error object")
+      return
+    }
+    var byte: UInt8 = 0x27
+    let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+    #expect(written)
+    guard let backing = space.backingIdentity(of: object, page: 0) else {
+      Issue.record("reservation memory-error backing")
+      return
+    }
+    // A two-page object's first materialization is placed in a transparent
+    // large-page reservation when the buddy pool can supply one. Retirement
+    // must dismantle that reservation rather than leave a hidden hole in it.
+    let result = space.failResidentFrameForUncorrectableError(
+      backing.frame, revokeTranslations: { _, _ in true }, visitOwner: { _, _ in })
+    #expect(result == .failed(owners: 1))
+    let destroyed = space.destroy(object)
+    #expect(destroyed)
+
+    var allocated: [MemoryObjectHandle] = []
+    while space.freeOrdinaryPages() != 0 {
+      guard let replacement = space.create(kind: .anonymous, pages: 1),
+        space.commit(replacement, pageRange: 0..<1)
+      else { break }
+      allocated.append(replacement)
+    }
+    #expect(!allocated.isEmpty)
+    for replacement in allocated {
+      let identity = space.backingIdentity(of: replacement, page: 0)
+      #expect(identity?.frame != backing.frame)
+    }
+  }
+}
+
+@Test func taggedObjectCopiesRestoreCompressedBackingBeforeValidation() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    var swapSlots = [SwapSlot](repeating: .init(), count: 1)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let compressedScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      compressedScratchMemory.deallocate()
+    }
+    for index in 0..<32 { keyMemory[index] = UInt8(index &+ 17) }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+    let compressedScratch = UnsafeMutableBufferPointer(start: compressedScratchMemory, count: 4224)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    let noSwapInput: SwapFrameSource = { _ in nil }
+
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(
+            identity: 61, storage: poolStorage, slots: compressedSlotBuffer)
+          else {
+            Issue.record("compressed pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          guard let object = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("tagged compressed object")
+            return
+          }
+          let initial = [UInt8](repeating: 0x61, count: 16)
+          let written = initial.withUnsafeBytes {
+            space.write(object, offset: 0, from: $0)
+          }
+          let tagSet = space.setMemoryTag(object, page: 0, granule: 0, tag: 6)
+          #expect(written && tagSet)
+          var table = TestTable()
+          let compressed = space.compressPage(
+            object, page: 0, tagged: true, scratch: frameScratch, pool: &pool, table: &table)
+          #expect(compressed)
+
+          var swapImage = [UInt8](repeating: 0, count: 4096)
+          let swappedOut = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: compressedScratch, swapOutput: { _ in image },
+              nonceScratch: nonceScratch)
+          }
+          #expect(swappedOut)
+          #expect(space.pageSwapped(object, page: 0) == true)
+
+          let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16)
+          defer { outputMemory.deallocate() }
+          for index in 0..<16 { outputMemory[index] = 0 }
+          let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 16)
+          let wrongRead = swapImage.withUnsafeBufferPointer { image in
+            space.readTagged(
+              object, offset: 0, tag: 7, into: output, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+          }
+          #expect(!wrongRead)
+          #expect(outputMemory[0] == 0)
+          // Even the failing validation had first restored the encrypted swap
+          // backing: cold backing is not mistaken for missing tag state, while
+          // the all-or-nothing copy still moved no bytes.
+          #expect(space.pageSwapped(object, page: 0) == false)
+          #expect(space.pageCompressed(object, page: 0) == false)
+          let correctRead = space.readTagged(
+            object, offset: 0, tag: 6, into: output, frameScratch: frameScratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey, swapInput: noSwapInput,
+            compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+          #expect(correctRead)
+          #expect(outputMemory[0] == 0x61)
+
+          let recompressed = space.compressPage(
+            object, page: 0, tagged: true, scratch: frameScratch, pool: &pool, table: &table)
+          #expect(recompressed)
+          let replacement = [UInt8](repeating: 0x62, count: 16)
+          let wrongWrite = replacement.withUnsafeBytes {
+            space.writeTagged(
+              object, offset: 0, tag: 7, from: $0, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey, swapInput: noSwapInput,
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+          }
+          #expect(!wrongWrite)
+          #expect(space.pageCompressed(object, page: 0) == false)
+          outputMemory[0] = 0
+          let afterWrongWrite = space.read(object, offset: 0, into: output)
+          #expect(afterWrongWrite && outputMemory[0] == 0x61)
+          let correctWrite = replacement.withUnsafeBytes {
+            space.writeTagged(
+              object, offset: 0, tag: 6, from: $0, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey, swapInput: noSwapInput,
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+          }
+          outputMemory[0] = 0
+          let afterCorrectWrite = space.read(object, offset: 0, into: output)
+          #expect(correctWrite && afterCorrectWrite && outputMemory[0] == 0x62)
+          let destroyed = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
+          #expect(destroyed)
+        }
+      }
+    }
   }
 }

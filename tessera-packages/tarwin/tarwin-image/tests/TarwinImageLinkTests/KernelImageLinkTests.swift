@@ -383,6 +383,51 @@ private func nativeBindingInput(
   return input
 }
 
+/// A minimal non-kernel input carrying one TLS-offset record. When
+/// `relroSlot` is true the destination is an otherwise unrelocated word of
+/// `.data.rel.ro`; when false it is a word of plain `.data`, which remains a
+/// writable file-backed destination but is not RELRO at the same image
+/// displacement. The consumer artifact inspection admits both shapes because
+/// its wire proof is not the complete linkage contract; signed-artifact
+/// verification must distinguish them through the production linkage proof.
+private func tlsLoaderRecordInput(relroSlot: Bool, relocatedSlots: Int = 600) -> StaticLink {
+  var input = StaticLink(architecture: .x64)
+  input.relocatedSlots = relocatedSlots
+  input.tlsDataBytes = 16
+  let slot = relroSlot ? input.relocatedAt + 3 * 8 : input.dataAt + 15 * 8
+  let dynamicRelocations = input.effectiveRelocations.filter { $0.offset != slot }
+  input.relocations = dynamicRelocations
+  let empty: (bytes: [UInt8], count: UInt32) = ([], 0)
+  input.metadataSections = [
+    (
+      ".tirload",
+      tld1Directory([
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        (wireLE(slot, 8) + wireLE(0, 8), 1),
+        (wireLE(0, 4), 1),
+        empty,
+      ])
+    )
+  ]
+  return input
+}
+
+/// Link and honestly sign one system-framework fixture. The signature is
+/// produced only after the unsigned artifact passes its consumer inspection,
+/// so a later verification refusal is evidence of the deeper executable
+/// linkage contract rather than a malformed signature envelope.
+private func signedNativeBindingFixture(_ input: StaticLink) throws -> [UInt8] {
+  let unsigned = try linkNativeBindingInput(input).bytes
+  let prepared = try prepareImageSignature(
+    unsigned, architecture: .x64, role: .systemFramework, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
+  return try completeImageSignature(prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+}
+
 @Suite struct KernelImageLinkTests {
   /// The early images of a boot set (section 6.3) link like the kernel and
   /// are what tarboot's inspection reads them as: the role's profile and
@@ -463,6 +508,65 @@ private func nativeBindingInput(
     #expect(
       recordsMatch && outputImport == (input.tirImportContent ?? [])
         && outputFeatures == (input.tirFeatureContent ?? []) && relro)
+  }
+
+  /// Signed artifact verification does not stop at the wire shape of TLD1.
+  /// It composes the production linkage proof over the same immutable bytes:
+  /// the RELRO TLS slot validates and the report carries the decoded write
+  /// set's size as evidence rather than a boolean hidden inside acceptance.
+  @Test func signedArtifactLinkageWriteSetIsValidated() throws {
+    let image = try signedNativeBindingFixture(tlsLoaderRecordInput(relroSlot: true))
+    let verification = try verifyImageArtifact(
+      image, architecture: .x64, role: .systemFramework)
+    let writes = try #require(verification.signedLinkageWriteCount)
+    #expect(writes > 0)
+  }
+
+  /// A TLS relocation slot in plain writable data passes the unsigned wire
+  /// inspection because it is file-backed writable memory. It is still not a
+  /// valid executable artifact: IMAGE-WIRE requires the same displacement to
+  /// be RELRO after relocation sealing. Honest signatures cannot launder the
+  /// malformed write contract into verified evidence.
+  @Test func signedArtifactWithNonRELROTLSWriteIsRefused() throws {
+    let image = try signedNativeBindingFixture(tlsLoaderRecordInput(relroSlot: false))
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(image, architecture: .x64, role: .systemFramework)
+    }
+  }
+
+  /// The reservation used for linkage validation is the process loader's
+  /// placement requirement, not merely the largest ELF virtual end. A signed
+  /// image whose zero-fill extent cannot fit the section 13.9 process image
+  /// window has no valid reservation in which its write set could execute;
+  /// verification refuses it even though the file itself is small and its
+  /// signature is honest.
+  @Test func signedArtifactBeyondTheProcessImageWindowIsRefused() throws {
+    var input = StaticLink(architecture: .x64)
+    input.zeroFillBytes = UInt64(imageWindow.count) + input.page
+    let image = try signedNativeBindingFixture(input)
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(image, architecture: .x64, role: .systemFramework)
+    }
+  }
+
+  /// Scale evidence for the verification half of linkage validation: many
+  /// decoded relative destinations plus the non-relative TLS record are
+  /// revalidated on every independent artifact verification, without caching
+  /// the first artifact's result.
+  @Test func signedLinkageValidationScalesWithTheWriteSet() throws {
+    let image = try signedNativeBindingFixture(
+      tlsLoaderRecordInput(relroSlot: true, relocatedSlots: 4096))
+    let started = ContinuousClock.now
+    var verified = 0
+    for _ in 0..<20 {
+      if try verifyImageArtifact(image, architecture: .x64, role: .systemFramework)
+        .signedLinkageWriteCount != nil
+      {
+        verified += 1
+      }
+    }
+    print("native-image linkage validation: 20 passes over a 4096-slot image in \(ContinuousClock.now - started)")
+    #expect(verified == 20)
   }
 
   /// A static linker's zero-addend DISPATCH64 source fixup is not copied as
@@ -610,6 +714,7 @@ private func nativeBindingInput(
     _ architecture: KernelImageArchitecture
   ) throws {
     var input = StaticLink(architecture: architecture)
+    input.code = initializerCode(architecture, tags: [0x0001_2222])
     let strings = dynamicStrings(["exportedFunction", "exportedObject"])
     input.dynamicStringBytes = strings.bytes
     input.dynamicSymbolBytes = dynamicSymbolTable([
@@ -734,6 +839,48 @@ private func nativeBindingInput(
     described.role = .systemFramework
     #expect(throws: KernelLinkError.metadata(".dynsym contains a symbol this image cannot export")) {
       try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    }
+  }
+
+  /// The producer is the first consumer of the export contract it emits. A
+  /// function export whose target is aligned code but not the exact typed
+  /// landing pad the pinned export index will read never leaves the linker.
+  @Test func untypedFunctionDynamicExportsNeverLeaveTheLinker() {
+    var input = StaticLink(architecture: .x64)
+    let strings = dynamicStrings(["notTyped"])
+    input.dynamicStringBytes = strings.bytes
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x12, section: 1,
+        value: input.codeAt + 16, size: 16),
+    ])
+    var described = metadata(.x64)
+    described.role = .systemFramework
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    }
+  }
+
+  /// Export lookup is one exact name per export. Duplicate names are not a
+  /// malformed input detail to drop or repair: the output would not admit the
+  /// pinned index, so conversion fails closed.
+  @Test func duplicateDynamicExportNamesNeverLeaveTheLinker() {
+    var input = StaticLink(architecture: .aarch64)
+    input.code = initializerCode(.aarch64, tags: [0x0001_2222])
+    let strings = dynamicStrings(["same", "same"])
+    input.dynamicStringBytes = strings.bytes
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x12, section: 1,
+        value: input.codeAt + 16, size: 16),
+      LinkTestDynamicSymbol(
+        name: strings.offsets[1], kind: 0x12, section: 1,
+        value: input.codeAt + 16, size: 16),
+    ])
+    var described = metadata(.aarch64)
+    described.role = .systemFramework
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      try linkKernelImage(input.bytes(), architecture: .aarch64, metadata: described)
     }
   }
 
@@ -1026,6 +1173,35 @@ private func nativeBindingInput(
     lsdaInput.extraSection = (".tirlsda", 2)
     lsdaInput.extraSectionAddress = lsdaInput.readOnlyAt + UInt64(lsdaInput.readOnlyBytes)
     _ = try linkKernelImage(lsdaInput.bytes(), architecture: .x64, metadata: system)
+  }
+
+  /// Conversion cannot carry a binary-search index that leaves one validated
+  /// frame record unreachable. Duplicating the first row's valid FDE target
+  /// keeps every row decodable and every target exact, but covers only one of
+  /// two frame records; the producer must refuse it before signature evidence
+  /// can make that partial index immutable.
+  @Test func conversionRejectsAnIncompleteUnwindIndex() throws {
+    var input = StaticLink(architecture: .x64)
+    let measuring = linkTestUnwindPair(fdeCount: 2, frameAddress: 0, executableStart: 0)
+    let headerAt = input.readOnlyAt + UInt64(input.readOnlyBytes)
+    let frameAt = headerAt + UInt64(measuring.header.count)
+    var pair = linkTestUnwindPair(
+      fdeCount: 2, frameAddress: frameAt, executableStart: input.codeAt + 16)
+    input.additionalAllocatedSections = [
+      .init(name: ".eh_frame_hdr", type: 1, flags: 2, address: headerAt, content: pair.header),
+      .init(name: ".eh_frame", type: 1, flags: 2, address: frameAt, content: pair.frame),
+    ]
+    var system = metadata(.x64)
+    system.role = .systemExecutable
+    #expect(throws: Never.self) {
+      _ = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    }
+
+    for byte in 0..<4 { pair.header[28 + byte] = pair.header[20 + byte] }
+    input.additionalAllocatedSections[0].content = pair.header
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      _ = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    }
   }
 
   /// Conversion is the first registration-side consumer of `.tirtrap`: a

@@ -216,19 +216,24 @@ final class CatalogProcess {
 
   init(
     _ state: CatalogKernelState, in protected: HostedProtectedData, images capacity: Int = 8,
-    reservations: Int? = nil, vscale: UInt8? = 1
+    reservations: Int? = nil, vscale: UInt8? = 1,
+    reservationStorage: UnsafeMutableBufferPointer<Range<UInt64>>? = nil
   ) throws {
     self.state = state
     process = try InstallProcessState(state.kernel, images: capacity)
     let layout = pins.pointer(
       try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.aarch64, threadPointerAlignment: 64)))
-    images = ProcessImageSet(
-      entries: .allocate(capacity: capacity), frames: .allocate(capacity: capacity),
-      modules: pins.buffer(capacity, ImageModuleRecord()),
-      registrations: pins.buffer(capacity, ProcessImageRecord()))
+    guard
+      let madeImages = ProcessImageSet<CatalogInstaller>(
+        entries: .allocate(capacity: capacity), frames: .allocate(capacity: capacity),
+        modules: pins.buffer(capacity, ImageModuleRecord()),
+        registrations: pins.buffer(capacity, ProcessImageRecord()))
+    else { throw XCTSkip("process image storage overlaps") }
+    images = madeImages
     let provider = CatalogImageProvider(
       kernel: CatalogKernel(state: state), space: process.space,
-      reservations: pins.buffer(reservations ?? capacity, 0..<0), processVScale: vscale)
+      reservations: reservationStorage ?? pins.buffer(reservations ?? capacity, 0..<0),
+      processVScale: vscale)
     installer = ProcessImageMemoryInstaller(
       protected: protected.kernel, provider: provider,
       slots: pins.buffer(capacity, ProcessImageSlot()), objects: state.kernel.objects,
@@ -552,6 +557,60 @@ final class CatalogImageProviderTests: XCTestCase {
       second.unload()
       XCTAssertTrue(first.isEmpty)
       for base in a { XCTAssertNil(first.process.space.pointee.queryReservation(base)) }
+    }
+  }
+
+  func testPlacementStorageOverlappingImageBytesIsRefusedBeforeAnyWrite() throws {
+    let state = try CatalogKernelState(InstallKernel())
+    let kit = try state.framework("Kit", variant: 1)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let fileStart = try XCTUnwrap(kit.file.baseAddress)
+      let overlapping = UnsafeMutableBufferPointer<Range<UInt64>>(
+        start: UnsafeMutableRawPointer(mutating: fileStart).assumingMemoryBound(
+          to: Range<UInt64>.self),
+        count: 1)
+      let process = try CatalogProcess(state, in: protected, reservationStorage: overlapping)
+      let before = (0..<min(MemoryLayout<Range<UInt64>>.stride, kit.file.count)).map {
+        kit.file[$0]
+      }
+
+      let opened = Array("Kit".utf8).withUnsafeBytes { process.installer.open(module: $0) }
+      guard case .opened(let image, _) = opened else {
+        return XCTFail("the image itself did not open")
+      }
+      XCTAssertFalse(process.installer.placeOpen(image))
+      XCTAssertEqual(process.installer.provider.placedCount, 0)
+      XCTAssertEqual(
+        (0..<min(MemoryLayout<Range<UInt64>>.stride, kit.file.count)).map { kit.file[$0] }, before)
+      process.installer.close(image)
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+
+  /// The composition-facing ownership query is about the provider's real
+  /// placement backing, not merely a boolean convenience. Exact overlap is
+  /// reported, while independently pinned storage is outside the boundary.
+  func testPlacementTableIsTheProvidersPersistentMemoryBoundary() throws {
+    let state = try CatalogKernelState(InstallKernel())
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let reservations = UnsafeMutableBufferPointer<Range<UInt64>>.allocate(capacity: 1)
+      reservations.initialize(repeating: 0..<0)
+      let process = try CatalogProcess(state, in: protected, reservationStorage: reservations)
+      let start = UInt(bitPattern: reservations.baseAddress)
+      let bytes = UInt(MemoryLayout<Range<UInt64>>.stride)
+      let same = start..<(start + bytes)
+      XCTAssertFalse(process.installer.provider.pinnedMemorySeparate(from: same))
+
+      let independent = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 16)
+      defer { independent.deallocate() }
+      let independentStart = UInt(bitPattern: independent.baseAddress)
+      XCTAssertTrue(
+        process.installer.provider.pinnedMemorySeparate(
+          from: independentStart..<(independentStart + 1)))
+      // The backing is process-lifetime memory. Like the rest of this
+      // fixture's pinned storage it remains valid until test-process exit.
     }
   }
 

@@ -53,9 +53,7 @@ public func executeVirtRestoreCompletion(
   operation: VirtBackingOperation,
   placement: LargePagePlacement? = nil
 ) -> VirtBackingCompletion {
-  guard operation == .decompress || operation == .swapIn,
-    let providers = composition.backingProviders
-  else { return .failed }
+  guard operation == .decompress || operation == .swapIn else { return .failed }
   guard let before = composition.objects.backingIdentity(of: object, page: page)
   else { return .failed }
   let beforeIdentity = virtBackingIdentity(of: before, object: object, page: page)
@@ -77,19 +75,9 @@ public func executeVirtRestoreCompletion(
   }
   guard composition.objects.freeOrdinaryPages() != 0 else { return .noMemory }
 
-  let resolution = unsafe composition.objects.resolveFault(
-    object, page: page, writable: false,
-    frameScratch: providers.frameScratch,
-    compressedPool: &providers.compressedPool.pointee,
-    ledger: &providers.swapLedger.pointee,
-    key: providers.swapKey.pointee,
-    swapInput: providers.swapInput,
-    compressedScratch: providers.compressedScratch,
-    nonceScratch: providers.nonceScratch,
-    pinFilePage: providers.pinFilePage,
-    unpinFilePage: providers.unpinFilePage,
-    upgradeFilePage: providers.upgradeFilePage,
-    placement: placement)
+  guard let resolution = composition.resolveFault(
+    object, page: page, writable: false, placement: placement)
+  else { return .failed }
   guard resolution != .exception else { return .failed }
 
   guard let after = composition.objects.backingIdentity(of: object, page: page),

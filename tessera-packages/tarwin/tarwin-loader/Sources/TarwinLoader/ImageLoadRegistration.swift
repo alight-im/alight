@@ -22,6 +22,15 @@ public struct ImageLoadRegistration {
     self.systemCallRange = systemCallRange
     self.gpuEntryCount = gpuEntryCount
   }
+
+  /// Whether every immutable signed backing this registration rereads is
+  /// entirely outside `extent`. Publication writes several independently
+  /// pinned process tables, so the evidence must be proved against each one,
+  /// not merely against the table that stores the registration record.
+  func memoryDisjoint(from extent: Range<UInt>?) -> Bool {
+    guard initializers.memoryDisjoint(from: extent) else { return false }
+    return exceptionTables.trap?.memoryDisjoint(from: extent) ?? true
+  }
 }
 
 /// Read the TLD1 GPU scalar from the same immutable section that produced

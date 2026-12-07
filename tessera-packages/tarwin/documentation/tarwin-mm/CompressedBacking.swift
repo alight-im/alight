@@ -47,6 +47,12 @@ enum TarwinMemoryCompressedBackingGuide {
         Pool capacity is fixed provisioned storage. Selection uses exact age buckets, shard utilization indexes and bounded victim evidence rather than scanning compressed-block history. When no shard can hold a block, compression fails honestly and the page remains resident; the reclaim planner can then choose another rung. Failure never leaves both a compressed and uncompressed owner of the same logical bytes.
         """#)
 
+        DocText("Pool accounting is absolute and incremental").docHeading(1).tocID("accounting")
+
+        DocText(#"""
+        The compressed-pool directory is the reclaim ladder's evidence of how much compressed storage can still be swapped or evacuated. That evidence must be absolute in pages and bytes, never a snapshot reconstructed by scanning slots whenever the pressure thread asks. A segment therefore maintains live compressed-block cardinality as it stores a block and as the final object reference discards it; retaining another owner of the same compressed storage does not count another block. Directory publication republishes those maintained totals after a mutation. Compression is not the only mutation edge: object writes, destruction, processor faults and device-fault service can restore or drop compressed backing outside maintenance, so the composition republishes the same constant-time totals at those edges too. Background recompression is also a mutation because zstd replacement changes the byte extent while preserving backing identity. Provider publications name a stable segment identity while directory records are fixed indices; the composition adapts that namespace explicitly and refuses mismatched or unrepresentable evidence rather than truncating it. As shard geometry and compressed history grow, the cost of asking how much memory the pool holds remains constant rather than becoming a hidden scan inside memory-pressure work.
+        """#)
+
         DocText("Encrypted swap is another representation change").docHeading(1).tocID("swap")
 
         DocText(#"""
@@ -55,6 +61,20 @@ enum TarwinMemoryCompressedBackingGuide {
 
         DocText(#"""
         Swap-in is the inverse ownership transition. The fault director admits the exact backing generation, revocation drains consumers that still name the compressed identity, the memory owner reads and authenticates the swap bytes, decompresses into replacement resident storage and only then publication may occur. Completion evidence distinguishes reclamation pressure from corrupt or stale backing; the former can wait, while the latter can never become zero-filled or partially repaired memory.
+        """#)
+
+        DocText("The swap file is a governed publication window").docHeading(1).tocID("swap-file-governor")
+
+        DocText(#"""
+        Swap backing has two distinct capacities. The kernel-owned ledger is provisioned once for the boot ceiling because its fixed slot records cannot grow under memory pressure. The TRFS file starts smaller and exposes only a prefix of those records as writable ciphertext slots. `SwapFileGovernor` is the serialized join between them: it requires the ledger capacity to equal the geometry ceiling, counts used slots independently of clone references, and answers occupancy in constant time. Treating ledger free records as file free space would be wrong before growth because some of those records describe capacity the file does not yet occupy.
+        """#)
+
+        DocText(#"""
+        Growth is prepared before a write-out batch is sized or executed. When free slots fall below the policy slack the backing owner is asked to extend the file to the exact target slot and byte count; the geometry adopts the larger window only after that operation succeeds. A refusal therefore leaves every existing slot readable and writable but never makes unbacked ceiling capacity visible to encryption. Growth is monotonic and never relocates ciphertext, so slot identity, nonces and authentication metadata remain stable across the extension. Devices that may not swap have no governor at all rather than a governor with a disabled flag.
+        """#)
+
+        DocText(#"""
+        The governor's write windows are the composition's sink contract. They publish only slots inside the current file window and return nil outside it, so a compression write-out cannot encrypt into ledger capacity that TRFS has not yet materialized. Read windows are sized by the publication's compressed byte count rather than the fixed stride tail. Occupancy used by batch sizing is exact slot cardinality: cloning a swapped page retains one slot, while retiring clone references releases it only after the final reference. As file size, object count and clone fan-out grow, these decisions do not scan slot, object or reference history.
         """#)
 
         DocText("Ordering with maintenance").docHeading(1).tocID("maintenance")

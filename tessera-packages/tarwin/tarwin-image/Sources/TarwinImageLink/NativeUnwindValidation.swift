@@ -6,8 +6,9 @@ import TarwinImage
 // as TarwinLoader's registration consumer: presence pairing, read-only
 // ownership, DWARF record framing, CIE versions and links, call-frame
 // instruction decoding, personality and LSDA references, and the
-// binary-search header's encodings, exact decode extent, ordering and target
-// membership. Validation borrows the immutable artifact; no byte of these
+// binary-search header's encodings, exact decode extent, ordering, target
+// membership and complete one-to-one frame coverage. Validation borrows the
+// immutable artifact; no byte of these
 // tables becomes registration evidence before the complete pass succeeds.
 
 private enum NativeUnwindSectionLookup {
@@ -663,6 +664,13 @@ private func validNativeUnwindFrameAndHeader(
     countEncoding, at: pointer.next, end: headerEnd,
     sectionStart: headerStart, imageAddress: headerSection.address, bytes: bytes)
   else { return false }
+  // An index that names only real FDE starts is still not the binary-search
+  // index of the frame section when it skips one or indexes another twice.
+  // When the count field is present, require exactly one reference to every
+  // validated FDE. The omitted-count form therefore remains valid only for a
+  // frame with no FDEs; it cannot be a partial index of unwindable functions.
+  guard count.value == UInt64(fdeStarts.count) else { return false }
+  var indexedFDEs = [Bool](repeating: false, count: fdeStarts.count)
   var pos = count.next
   var previous: (value: UInt64, signed: Bool)?
   for _ in 0..<count.value {
@@ -696,7 +704,7 @@ private func validNativeUnwindFrameAndHeader(
       if let frameTarget = targetResolved {
         var low = 0
         var high = fdeStarts.count
-        var found = false
+        var found: Int?
         while low < high {
           let middle = low + (high - low) / 2
           if fdeStarts[middle] < frameTarget {
@@ -704,18 +712,19 @@ private func validNativeUnwindFrameAndHeader(
           } else if fdeStarts[middle] > frameTarget {
             high = middle
           } else {
-            found = true
+            found = middle
             break
           }
         }
-        guard found else { return false }
+        guard let fdeIndex = found else { return false }
+        indexedFDEs[fdeIndex] = true
       }
     } else {
       return false
     }
     pos = target.next
   }
-  return pos == headerEnd
+  return pos == headerEnd && indexedFDEs.allSatisfy { $0 }
 }
 
 /// Validate the structural and semantic exception-table contract of an

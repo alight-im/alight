@@ -186,7 +186,7 @@ public func executeVirtRecompressionMaintenance<H: MatchTable>(
   revocationCursor: inout VirtTranslationRevocationCursor,
   invalidate: (VirtShareEntry) -> Bool
 ) -> VirtRecompressionMaintenanceReport? {
-  executeVirtRecompressionMaintenanceWithAging(
+  unsafe executeVirtRecompressionMaintenanceWithAging(
     state: &state, space: space, directory: &directory, thresholds: thresholds,
     blocks: blocks, scratch: scratch, table: &table, workspace: &workspace,
     withPoolSegment: withPoolSegment, director: director,

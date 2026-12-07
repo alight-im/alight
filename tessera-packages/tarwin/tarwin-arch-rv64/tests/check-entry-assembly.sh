@@ -50,6 +50,8 @@ for symbol in \
   tarwin_rv64_write_hypervisor_control \
   tarwin_rv64_read_hypervisor_control \
   tarwin_rv64_guest_run \
+  tarwin_rv64_guest_system_capture \
+  tarwin_rv64_guest_system_publish \
   tarwin_rv64_write_satp \
   tarwin_rv64_read_satp \
   tarwin_rv64_enter_translation \
@@ -63,6 +65,8 @@ for symbol in \
   tarwin_rv64_read_stimecmp \
   tarwin_rv64_read_scounteren \
   tarwin_rv64_write_scounteren \
+  tarwin_rv64_read_senvcfg \
+  tarwin_rv64_write_senvcfg \
   tarwin_rv64_fence_i \
   tarwin_rv64_mask_interrupts \
   tarwin_rv64_restore_interrupts \
@@ -180,17 +184,19 @@ write = body('tarwin_rv64_write_hypervisor_control')
 expected_write = ['lpad 0']
 for offset, csr in [
     (72, 'htimedelta'), (8, 'hedeleg'), (16, 'hideleg'), (24, 'hie'), (32, 'hvip'),
-    (40, 'hcounteren'), (48, 'henvcfg'), (56, 'hgeie'), (0, 'hstatus'), (64, 'hgatp'),
+    (40, 'hcounteren'), (48, 'henvcfg'), (56, 'hgeie'), (0, 'hstatus'),
+    (80, '0x60c'), (88, '0x60d'), (96, '0x60e'), (104, '0x60f'), (64, 'hgatp'),
 ]:
     expected_write += [f'ld t0, {offset}(a0)', f'csrw {csr}, t0']
-expected_write += ['hfence.gvma zero, zero', 'ret']
+expected_write += ['hfence.gvma zero, zero', 'hfence.vvma zero, zero', 'ret']
 if write != expected_write:
-    raise SystemExit('hypervisor-control publication is not the exact layout plus full G-stage fence')
+    raise SystemExit('hypervisor-control publication is not the exact layout plus both architectural fences')
 read = body('tarwin_rv64_read_hypervisor_control')
 expected_read = ['lpad 0']
 for offset, csr in [
     (0, 'hstatus'), (8, 'hedeleg'), (16, 'hideleg'), (24, 'hie'), (32, 'hvip'),
     (40, 'hcounteren'), (48, 'henvcfg'), (56, 'hgeie'), (64, 'hgatp'), (72, 'htimedelta'),
+    (80, '0x60c'), (88, '0x60d'), (96, '0x60e'), (104, '0x60f'),
 ]:
     expected_read += [f'csrr t0, {csr}', f'sd t0, {offset}(a0)']
 expected_read += ['ret']
@@ -449,6 +455,7 @@ test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 
 # is expanded in each. tests/ControlFlowProbe executes it,
 # and tests/FirmwareIdleProbe the resume entry's.
 test "$(grep -cx '    TARWIN_RV64_DISABLE_USER_POINTER_MASKING' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
+test "$(grep -cx '    TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -cx '    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 4
@@ -480,6 +487,29 @@ for entry in (
     if not disable < enable:
         raise SystemExit(entry + ' does not disable user pointer masking before CFI admission')
 PY
+# The same three entries initialize every supervisor state-enable register to
+# zero and prove exact readback, so no user thread can inherit custom, Zcmt or
+# future extension state the kernel does not context-switch.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PYAUDIT'
+import sys
+text = open(sys.argv[1]).read()
+macro = text[text.index('.macro TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES'):]
+macro = macro[:macro.index('.endm')]
+for csr in ('0x10c', '0x10d', '0x10e', '0x10f'):
+    if 'csrw ' + csr + ', zero' not in macro or csr not in macro:
+        raise SystemExit('rv64 user state-enable initialization is incomplete: ' + csr)
+for entry in (
+    'tarwin_rv64_kernel_entry:',
+    'tarwin_rv64_secondary_entry:',
+    'tarwin_rv64_suspend_resume_entry:',
+):
+    body = text[text.index(entry):]
+    pointer = body.index('TARWIN_RV64_DISABLE_USER_POINTER_MASKING')
+    stateen = body.index('TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES')
+    cfi = body.index('TARWIN_RV64_ENABLE_SUPERVISOR_CFI')
+    if not pointer < stateen < cfi:
+        raise SystemExit(entry + ' does not isolate user extension state before CFI admission')
+PYAUDIT
 # Every entry proves both supervisor CFI mechanisms after requesting them,
 # and the trap observer is state-transparent even though its proof
 # deliberately raises a software-check exception.
@@ -579,6 +609,45 @@ publisher = text[text.index('tarwin_rv64_populate_user_copy_faults:'):]
 publisher = publisher[:publisher.index('/* Translation and ordering primitives. */')]
 if publisher.count('sd t0,') != 14:
     raise SystemExit('rv64 user-copy fault publisher does not write exactly fourteen words')
+PY
+
+# Guest VS-system capture and publication are exact ordered register transfers:
+# capture follows the sixteen-word layout and zeroes all reserved words, while
+# publication installs timer/translation control first and finishes with
+# vsstatus so no partial image is a runnable guest context.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+def body(symbol):
+    start = text.index(symbol + ':') + len(symbol) + 1
+    ends = [i for i in [text.find('.globl ', start), text.find('.section ', start)] if i >= 0]
+    end = min(ends) if ends else len(text)
+    lines = []
+    for line in text[start:end].splitlines():
+        stripped = line.strip()
+        if stripped.startswith('/*') or stripped.startswith('*'):
+            continue
+        cleaned = ' '.join(line.split('/*')[0].split())
+        if cleaned and not cleaned.endswith(':') and not cleaned.startswith('.equ'):
+            lines.append(cleaned)
+        if cleaned == 'ret':
+            break
+    return lines
+capture = body('tarwin_rv64_guest_system_capture')
+csrs = ['vsstatus', 'vsie', 'vstvec', 'vsscratch', 'vsepc', 'vscause', 'vstval', 'vsip', 'vsatp', 'vstimecmp', 'htimedelta']
+expected = ['lpad 0']
+for index, csr in enumerate(csrs):
+    expected += ['csrr t0, ' + csr, 'sd t0, {}(a0)'.format(index * 8)]
+expected += ['sd zero, {}(a0)'.format(index * 8) for index in range(11, 16)] + ['ret']
+if capture != expected:
+    raise SystemExit('guest system capture order mismatch: ' + repr(capture))
+publish = body('tarwin_rv64_guest_system_publish')
+expected = ['lpad 0']
+for index, csr in reversed(list(enumerate(csrs))):
+    expected += ['ld t0, {}(a0)'.format(index * 8), 'csrw ' + csr + ', t0']
+expected += ['ret']
+if publish != expected:
+    raise SystemExit('guest system publication order mismatch: ' + repr(publish))
 PY
 
 echo "rv64 entry assembly: cross-assembled and link boundary checked"

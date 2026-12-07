@@ -179,6 +179,17 @@ private func configuredSource(
   #expect(Rv64LockupCounter(logicalIndex: 4, info: malformed) == nil)
 }
 
+@Test func anExactlyHalfWidthPeriodIsValidCounterEvidence() throws {
+  let width32 = UInt64(31) << 12
+  let info = Rv64PMUCounterInfo(rawValue: 0xc03 | width32)
+  let counter = try #require(Rv64LockupCounter(logicalIndex: 3, info: info))
+  #expect(counter.longestPeriod == (UInt64(1) << 31))
+  #expect(Rv64HardLockupSource(
+    counter: counter, event: .cpuCycles, period: UInt64(1) << 31) != nil)
+  #expect(Rv64HardLockupSource(
+    counter: counter, event: .cpuCycles, period: (UInt64(1) << 31) + 1) == nil)
+}
+
 @Test func aPeriodIsTheIntervalAtTheCountersRate() {
   #expect(Rv64HardLockupSource.period(nanoseconds: 4_500_000_000, countsPerSecond: 3_000_000_000) == 13_500_000_000)
   #expect(Rv64HardLockupSource.period(nanoseconds: 1_500_000_001, countsPerSecond: 2_999_999_999) == 4_500_000_001)

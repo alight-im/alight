@@ -1,4 +1,5 @@
 import TarwinImage
+import TarwinLoader
 
 /// A compact semantically valid unwind pair for link fixtures: version-1
 /// augmented CIEs, backward-linked FDEs covering one executable range, a
@@ -197,7 +198,11 @@ struct StaticLink {
     }
   }
   var codeAt: UInt64 { page }
-  var readOnlyAt: UInt64 { 2 * page }
+  /// Number of architecture pages reserved for executable content before
+  /// read-only content starts. The default preserves the compact fixture
+  /// geometry; large scale fixtures reserve the pages their code truly uses.
+  var executablePageCount: UInt64 = 1
+  var readOnlyAt: UInt64 { (1 + executablePageCount) * page }
   private var readOnlyContentEnd: UInt64 {
     func readOnlyEnd(address: UInt64?, count: Int, flags: UInt64, into end: inout UInt64) {
       guard flags & 0x7 == 2, let address else { return }
@@ -265,9 +270,32 @@ struct StaticLink {
           + le(entrySize))
       return headers.count - 1
     }
+    var defaultCode = (0..<codeBytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }
+    func put32(_ value: UInt32, into bytes: inout [UInt8], at: Int) {
+      guard at >= 0, at + 4 <= bytes.count else { return }
+      for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    }
+    // Native executables need a real tagged entry even in compact fixtures.
+    // Emitting the startup ABI pad by default keeps producer/consumer tests
+    // focused on the behavior they mutate rather than on an unrelated invalid
+    // entry encoding.
+    let entry = Int(entryOffset)
+    let tag = TarwinProcessEntry.typeTag
+    switch architecture {
+    case .aarch64:
+      put32(tag, into: &defaultCode, at: entry - 4)
+      put32(0xd503_245f, into: &defaultCode, at: entry)
+    case .x64:
+      if entry - 5 >= 0, entry - 5 < defaultCode.count { defaultCode[entry - 5] = 0xb8 }
+      put32(tag, into: &defaultCode, at: entry - 4)
+      put32(0xfa1e_0ff3, into: &defaultCode, at: entry)
+    case .rv64:
+      put32(tag, into: &defaultCode, at: entry - 4)
+      put32((tag << 12) | 0x17, into: &defaultCode, at: entry)
+    }
     add(
       ".text", type: 1, flags: codeFlags, address: codeAt,
-      content: code ?? (0..<codeBytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) })
+      content: code ?? defaultCode)
     add(
       ".rodata", type: 1, flags: 2, address: readOnlyAt,
       content: (0..<readOnlyBytes).map { UInt8(truncatingIfNeeded: $0 &* 3 &+ 5) })

@@ -5,9 +5,17 @@ import TarwinMM
 // number of pages to the purge rung. This executor turns that assignment into
 // a bounded walk of indexed volatile objects. Its stopping discipline is the
 // same as the other reclaim batches: a successful discard removes the object
-// from candidacy and is progress, while a revocation or discard refusal stops
-// the batch rather than reselecting one still-blocked object for the rest of
-// the pass.
+// from candidacy and is progress, while a revocation or discard refusal rotates
+// the blocked object behind the rest of the indexed class. Rotation is part of
+// the memory-object index and the batch caps selected objects, so starvation
+// avoidance never becomes a scan of the machine's volatile population.
+
+/// Maximum objects one volatile-purge quantum may select. Volatile loss is
+/// object-granular, so a page assignment alone cannot bound the number of
+/// object mutations when objects are small. The fixed object bound matches
+/// the other reclaim mechanisms: a pressure pass never holds serialized
+/// memory for work proportional to the machine's volatile-object population.
+public func volatilePurgeBatchExecutionLimit() -> UInt32 { volatileReclaimObjectQuantum() }
 
 /// What one volatile-purge batch did. Counts are exact mechanism outcomes:
 /// objects are the unit of selection because volatile contents survive or are
@@ -22,9 +30,9 @@ public struct VolatilePurgeBatchReport: Equatable, Sendable {
   /// volatile loss is object-granular, and a page range cannot be partly lost
   /// without violating the object's survival result.
   public var pagesDiscarded: UInt64 = 0
-  /// Selected objects whose translation revocation refused. Such a refusal is
-  /// a batch boundary because the public candidate interface has no cursor
-  /// past the same indexed head.
+  /// Selected objects whose translation revocation refused. The victim rotates
+  /// behind the rest of the indexed class; these are blocked means, not absent
+  /// means.
   public var revocationRefusals: UInt64 = 0
   /// Selected objects whose pinned, sealed or backing state refused discard
   /// after revocation. The object remains volatile and may become discardable
@@ -32,9 +40,9 @@ public struct VolatilePurgeBatchReport: Equatable, Sendable {
   public var discardRefusals: UInt64 = 0
   /// No indexed volatile object with reclaimable backing remained.
   public var exhaustedCandidates: Bool = false
-  /// Candidates existed, or may still exist, but the batch could not produce
-  /// from the selected head in this pass. Immediate repetition would reselect
-  /// the same evidence rather than reclaim different memory.
+  /// Candidates existed, but every object the bounded quantum could select
+  /// refused or the object index contradicted itself. No backing was produced,
+  /// so immediate repetition would measure the same blocked means.
   public var blocked: Bool = false
 
   public init() {}
@@ -51,9 +59,11 @@ public struct VolatilePurgeBatchReport: Equatable, Sendable {
 /// The batch never scans nonvolatile object history. `volatileReclaimCandidate`
 /// is tarwin-mm's intrusive volatile class; a successful discard unlinks the
 /// object when its backing is gone, so repeating selection is exact progress.
-/// Failure deliberately stops instead of rotating or reimplementing object
-/// policy here: candidate rotation is part of the memory object's index, and a
-/// duplicate policy in the executor would make the two disagree under pressure.
+/// Refused candidates rotate through the memory object's own intrusive list;
+/// the executor reimplements no eligibility policy and never scans pages merely
+/// to choose a victim. Because rotation is constant-time and the object quantum
+/// is fixed, one pinned or unavailable object cannot starve the rest of the
+/// class and the scan never costs the machine's volatile-object population.
 ///
 /// Compressed-pool accounting is republished as absolute totals after the
 /// batch. Volatile discard can retire compressed blocks as well as resident
@@ -71,7 +81,12 @@ public func executeVolatilePurgeBatch(
   revokeTranslations: PageTranslationRevoke
 ) -> VolatilePurgeBatchReport {
   var report = VolatilePurgeBatchReport()
-  while report.pagesDiscarded < pages {
+  let indexedObjects = UInt64(space.volatileReclaimCandidateCount())
+  let mechanismLimit = UInt64(volatilePurgeBatchExecutionLimit())
+  let objectLimit = indexedObjects < mechanismLimit ? indexedObjects : mechanismLimit
+  report.exhaustedCandidates = indexedObjects == 0
+  var invariantFailure = false
+  while report.pagesDiscarded < pages && report.objectsAttempted < objectLimit {
     guard let candidate = space.volatileReclaimCandidate() else {
       report.exhaustedCandidates = true
       break
@@ -79,28 +94,43 @@ public func executeVolatilePurgeBatch(
     report.objectsAttempted += 1
     guard let info = space.info(candidate) else {
       // A candidate handle is minted by the object space itself, so a stale
-      // handle here is an object-index invariant failure. It is still a
-      // batch boundary: retrying would select the same head forever.
+      // handle here is an object-index invariant failure. Rotation cannot
+      // repair that contradiction, so the batch stops at the boundary.
       report.discardRefusals += 1
-      report.blocked = true
+      invariantFailure = true
       break
     }
     guard revokeTranslations(candidate, 0..<info.pages) else {
       report.revocationRefusals += 1
-      report.blocked = true
-      break
+      if space.volatileReclaimCandidateCount() > 1,
+        !space.rotateVolatileReclaimCandidate()
+      {
+        invariantFailure = true
+        break
+      }
+      continue
     }
     let discarded = space.discardVolatile(
       candidate, compressedPool: &pool, swapLedger: &ledger,
       unpinFilePage: unpinFilePage)
     guard discarded != 0 else {
       report.discardRefusals += 1
-      report.blocked = true
-      break
+      if space.volatileReclaimCandidateCount() > 1,
+        !space.rotateVolatileReclaimCandidate()
+      {
+        invariantFailure = true
+        break
+      }
+      continue
     }
     report.objectsDiscarded += 1
     report.pagesDiscarded += UInt64(discarded)
   }
+  report.exhaustedCandidates = report.exhaustedCandidates
+    || (report.objectsDiscarded != 0 && space.volatileReclaimCandidate() == nil)
+  report.blocked = invariantFailure
+    || (report.objectsDiscarded == 0
+      && (report.revocationRefusals != 0 || report.discardRefusals != 0))
   _ = noteCompressedSegmentAccounting(
     directory: &directory, segmentIndex: poolSegment, segment: pool)
   return report
@@ -119,13 +149,14 @@ public func volatilePurgeStepResult(
 }
 
 /// True when another volatile-purge batch may immediately have useful work:
-/// this batch produced the whole assignment, did not stop at a refusal, and
-/// did not prove the indexed class empty. A blocked batch needs changed pin,
-/// translation or backing state before retrying; re-entering it now would
-/// select the same volatile head again.
+/// this batch produced the whole assignment or filled its object quantum, did
+/// not prove that every selected means was blocked, and did not prove the
+/// indexed class empty. A fully blocked batch needs changed pin, translation
+/// or backing state before retrying.
 public func volatilePurgeBatchWorkRemains(
   _ report: VolatilePurgeBatchReport, budget: UInt64
 ) -> Bool {
-  budget != 0 && report.pagesDiscarded >= budget && !report.blocked
+  let quantumFilled = report.objectsAttempted >= UInt64(volatilePurgeBatchExecutionLimit())
+  return budget != 0 && (report.pagesDiscarded >= budget || quantumFilled) && !report.blocked
     && !report.exhaustedCandidates
 }

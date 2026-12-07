@@ -19,14 +19,16 @@ let package = Package(
   dependencies: [
     .package(path: "../kcore"),
     .package(path: "../tarwin-loader"),
+    .package(name: "TarwinLoaderLinking", path: "../tarwin-loader/linking"),
     .package(path: "../tarboot"),
     .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-security"),
   ],
   targets: [
     // Kernel-linkable: no allocation, no Foundation. Compiled into the kernel
-    // image itself and into tarboot's placement composition.
-    .target(name: "TarwinImage"),
+    // image itself and into tarboot's placement composition. Tarwin section
+    // 8.1 rule 1: compiled with strict memory safety.
+    .target(name: "TarwinImage", swiftSettings: [.strictMemorySafety()]),
     // Hosted: turns a statically linked position-independent ELF into a
     // Tessera-profile kernel image.
     .target(
@@ -37,6 +39,7 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinLoaderLinking", package: "TarwinLoaderLinking"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),

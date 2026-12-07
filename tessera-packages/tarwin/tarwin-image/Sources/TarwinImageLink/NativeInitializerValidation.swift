@@ -15,7 +15,7 @@ import TarwinImage
 /// arbitrary conforming ELF file/RVA correspondence: unlike the producer-side
 /// check it does not assume that file offsets and image RVAs are numerically
 /// equal.
-private func validNativeInitializerEntry(
+func validNativeTypedLocalEntry(
   _ bytes: UnsafeRawBufferPointer, architecture: KernelImageArchitecture,
   programsAt: Int, programCount: Int, entry: UInt64, tag: UInt32
 ) -> Bool {
@@ -116,7 +116,7 @@ func verifiedNativeInitializerCount(
     let priority = NativeImageELFLayout.u16(bytes, at + 12)
     let functionIndex = NativeImageELFLayout.u32(bytes, at + 16)
     guard tag != 0, NativeImageELFLayout.u16(bytes, at + 14) == 0, functionIndex < 1 << 28,
-      validNativeInitializerEntry(
+      validNativeTypedLocalEntry(
         bytes, architecture: architecture, programsAt: programsAt,
         programCount: programCount, entry: entry, tag: tag)
     else { return nil }

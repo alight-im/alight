@@ -21,6 +21,14 @@
 //
 // The table is one per process, over records the kernel pins; calls run
 // under the process's exclusion for its images.
+//
+// Binding is necessary but not sufficient evidence that a module is an
+// image of the process: closure resolution binds a module before memory
+// installation and process publication. `ProcessImageSet` therefore writes
+// each live binding's inverse process-entry index when it publishes that
+// entry, and a later batch may reuse the module only through that committed
+// entry evidence, never through an unadopted binding of the batch still in
+// flight.
 
 /// One module of a process. Pinned storage; the table alone reads it.
 public struct ImageModuleRecord {
@@ -31,6 +39,9 @@ public struct ImageModuleRecord {
   var serial: UInt64 = 0
   /// The ABI the module's metadata was last proved to support.
   var supported: (UInt64, UInt64) = (0, 0)
+  /// The committed process-image entry owning this binding, or -1 while a
+  /// reservation or not-yet-adopted batch binding has no process entry.
+  var processEntry = -1
 
   public init() {}
 }
@@ -58,6 +69,9 @@ public enum ImageModuleBind: Equatable {
   case unknown
   /// The image is a RIDL module and its metadata names another module.
   case misnamed
+  /// The export index's immutable storage overlaps the module table's
+  /// mutable records, so binding it cannot be exact memory ownership.
+  case invalid
 }
 
 public enum ImageModuleState: Equatable {
@@ -161,9 +175,13 @@ public struct ImageModuleTable: ~Copyable {
   }
 
   /// Reserve `name` for a module about to be loaded. The bytes of `name`
-  /// stay pinned and unchanged until the reservation is withdrawn.
+  /// stay pinned and unchanged until the reservation is withdrawn. They must
+  /// be outside the table's records: reservation moves those records before
+  /// it writes the borrow, so overlapping bytes are not immutable evidence.
   public mutating func reserve(name: UnsafeRawBufferPointer) -> ImageModuleReserve {
-    guard !name.isEmpty, relocationExtent(name.baseAddress, name.count) != nil else {
+    guard !name.isEmpty, let nameExtent = relocationExtent(name.baseAddress, name.count),
+      let recordsExtent = pinnedBufferExtent(records), !nameExtent.overlaps(recordsExtent)
+    else {
       return .invalid
     }
     let hash = loaderNameHash(name)
@@ -192,6 +210,9 @@ public struct ImageModuleTable: ~Copyable {
   public mutating func bind(
     _ handle: ImageModuleHandle, exports: ImageExportIndex, base: UInt64
   ) -> ImageModuleBind {
+    guard let recordsExtent = pinnedBufferExtent(records),
+      exports.memoryDisjoint(from: recordsExtent)
+    else { return .invalid }
     guard let at = position(of: handle), records[at].exports == nil else { return .unknown }
     if exports.hasMetadata, !exports.isNamed(records[at].name) { return .misnamed }
     records[at].exports = exports
@@ -220,6 +241,39 @@ public struct ImageModuleTable: ~Copyable {
     let place = position(hash: loaderNameHash(name), name: name)
     guard place.found else { return .absent }
     return records[place.index].exports == nil ? .loading : .loaded(base: records[place.index].base)
+  }
+
+  /// Attach the live binding `handle` to the committed process-image entry
+  /// that owns it. False only when the handle is not a live binding, which
+  /// the process-image edge has already proved before publishing the entry.
+  mutating func attachProcessEntry(_ handle: ImageModuleHandle, at entry: Int) -> Bool {
+    guard entry >= 0, let at = position(of: handle), records[at].exports != nil else {
+      return false
+    }
+    records[at].processEntry = entry
+    return true
+  }
+
+  /// Detach a binding whose entry publication is being rolled back. The
+  /// entry itself remains caller evidence; this only removes the inverse
+  /// proof reuse validation consults.
+  mutating func detachProcessEntry(_ handle: ImageModuleHandle) {
+    guard let at = position(of: handle) else { return }
+    records[at].processEntry = -1
+  }
+
+  /// The committed process-image entry proved to own the binding of `name`,
+  /// or nil while the module is absent, still loading, or bound only by an
+  /// unadopted batch. This is an index lookup over the table's sorted names;
+  /// it does not scan the process's entries.
+  public func processEntry(of name: UnsafeRawBufferPointer) -> Int? {
+    guard !name.isEmpty, relocationExtent(name.baseAddress, name.count) != nil else {
+      return nil
+    }
+    let place = position(hash: loaderNameHash(name), name: name)
+    guard place.found, records[place.index].exports != nil else { return nil }
+    let entry = records[place.index].processEntry
+    return entry >= 0 ? entry : nil
   }
 
   /// Whether `handle` is the live binding of `name` at `base`. Batch

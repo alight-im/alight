@@ -494,9 +494,6 @@ public func runTarwinImageVerify(
       case .imageAuthentication(let member, let imageRejection):
         throw commandFailure(
           "boot-set member \(member) signature does not authenticate: \(imageRejection)")
-      case .debugKernelOptionsWithoutDebugImage:
-        throw commandFailure(
-          "boot-set configuration requests debug-only kernel options without the debug-image flag")
       case .finalizedNativeImage(let member):
         throw commandFailure("boot-set member \(member) is finalized, not unfinalized native code")
       case .machineAdmission(let member, let failure):
@@ -504,6 +501,8 @@ public func runTarwinImageVerify(
       case .bootConfigurationAdmission(let admission):
         throw commandFailure(
           "boot-set configuration is not admitted for the protected boot evidence: \(admission)")
+      case .invalidLibTesseraSystemCallInterval:
+        throw commandFailure("boot-set member LibTessera has no singular system-call interval")
       }
     }
     guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
@@ -564,6 +563,13 @@ public func runTarwinImageVerify(
       lines.append("\(name)-features=\(image.featureCount)")
       lines.append("\(name)-initializers=\(image.initializerCount)")
       lines.append("\(name)-trap-entries=\(image.trapEntryCount)")
+      lines.append("\(name)-exports=\(image.exportCount)")
+      if let linkageWrites = image.signedLinkageWriteCount {
+        lines.append("\(name)-linkage-validation=signed-write-set-proven")
+        lines.append("\(name)-linkage-writes=\(linkageWrites)")
+      } else {
+        lines.append("\(name)-linkage-validation=unsigned-interchange-not-applicable")
+      }
     }
     imageLines("kernel", verification.kernel)
     imageLines("init", verification.initProcess)
@@ -575,6 +581,11 @@ public func runTarwinImageVerify(
       lines.append("devicekit-manager-signer=\(signerName(signer))")
     }
     imageLines("libtessera", verification.libTessera)
+    if let interval = verification.libTessera.singularExecutableInterval {
+      lines.append(
+        "libtessera-system-call-interval=0x\(String(interval.lowerBound, radix: 16))"
+          + ":0x\(String(interval.upperBound, radix: 16))")
+    }
     if let signer = verification.authenticatedImageSigners["LibTessera"] {
       lines.append("libtessera-signer=\(signerName(signer))")
     }
@@ -829,6 +840,13 @@ public func runTarwinImageVerify(
   lines.append("loader-records=\(verification.hasLoaderRecords ? "yes" : "no")")
   lines.append("initializers=\(verification.initializerCount)")
   lines.append("trap-entries=\(verification.trapEntryCount)")
+  lines.append("exports=\(verification.exportCount)")
+  if let linkageWrites = verification.signedLinkageWriteCount {
+    lines.append("linkage-validation=signed-write-set-proven")
+    lines.append("linkage-writes=\(linkageWrites)")
+  } else {
+    lines.append("linkage-validation=unsigned-interchange-not-applicable")
+  }
   lines.append("train-build=\(version(verification.buildTrain))")
   lines.append("train-tir=\(version(verification.tirVersion))")
   lines.append("train-expiry=\(version(verification.expiryTrain))")

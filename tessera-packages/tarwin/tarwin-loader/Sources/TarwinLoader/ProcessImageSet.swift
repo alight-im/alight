@@ -21,7 +21,9 @@
 // Calls run under the process's exclusion for its images.
 
 /// What the set reads of an opened image. All of it is pinned and unchanged
-/// until the installer is told to close the image.
+/// until the installer is told to close the image. Because the walk and later
+/// publication mutate process-owned records while rereading these bytes, the
+/// borrowed section and name must be outside every pinned table of the process.
 public struct ProcessImageRecords {
   /// What `inspectLoaderRecords` made of `section`.
   public var directory: LoaderDirectory
@@ -37,6 +39,20 @@ public struct ProcessImageRecords {
     self.directory = directory
     self.section = section
     self.name = name
+  }
+}
+
+extension ProcessImageRecords {
+  /// Whether the immutable image bytes this value borrows are entirely
+  /// outside `extent`. Both the `.tirload` section and the module name are
+  /// reread while process tables are mutated, so either overlapping mutable
+  /// process storage is not immutable evidence.
+  func memoryDisjoint(from extent: Range<UInt>?) -> Bool {
+    guard let extent,
+      let sectionExtent = relocationExtent(section.baseAddress, section.count),
+      let nameExtent = relocationExtent(name.baseAddress, name.count)
+    else { return false }
+    return !sectionExtent.overlaps(extent) && !nameExtent.overlaps(extent)
   }
 }
 
@@ -206,21 +222,76 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
   public private(set) var tables: ProcessImageTables
   private let entries: UnsafeMutableBufferPointer<ProcessImageEntry<Image>?>
   private let frames: UnsafeMutableBufferPointer<ProcessImageFrame<Image>?>
+  private let entriesExtent: Range<UInt>
+  private let framesExtent: Range<UInt>
+  private let modulesExtent: Range<UInt>
+  private let registrationsExtent: Range<UInt>
   /// Images loaded: `entries[0..<count]`, each after everything it imports.
   public private(set) var count = 0
   /// The first image that may still have an initializer to give out.
   private var initializing = 0
 
+  private static func separate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+    guard let left, let right else { return false }
+    return !left.overlaps(right)
+  }
+
+
+  /// The opened records borrow `.tirload` and module-name bytes that the
+  /// walk and module table reread. They must be outside every pinned process
+  /// table, not only the table that first stores them: publication writes
+  /// entries, frames, module records and registration records independently.
+  private func recordsOutsideProcessStorage(_ records: ProcessImageRecords) -> Bool {
+    records.memoryDisjoint(from: entriesExtent) && records.memoryDisjoint(from: framesExtent)
+      && records.memoryDisjoint(from: modulesExtent)
+      && records.memoryDisjoint(from: registrationsExtent)
+  }
+
+  /// Installation evidence likewise stays immutable after publication: the
+  /// export index is reread for later imports, the initializer plan for
+  /// process startup and the trap backing for every fault report.
+  private func installedOutsideProcessStorage(_ evidence: ProcessImageInstalled) -> Bool {
+    guard evidence.registration.memoryDisjoint(from: entriesExtent),
+      evidence.registration.memoryDisjoint(from: framesExtent),
+      evidence.registration.memoryDisjoint(from: modulesExtent),
+      evidence.registration.memoryDisjoint(from: registrationsExtent)
+    else { return false }
+    guard let exports = evidence.exports else { return true }
+    return exports.memoryDisjoint(from: entriesExtent) && exports.memoryDisjoint(from: framesExtent)
+      && exports.memoryDisjoint(from: modulesExtent)
+      && exports.memoryDisjoint(from: registrationsExtent)
+  }
+
   /// The set over storage the caller pins for the process's lifetime and
   /// gives to nothing else. `entries`, `modules` and `registrations` each
   /// bound the process's images; `frames` bounds the length of a chain of
   /// imports. `entries` and `frames` need not be initialized.
-  public init(
+  ///
+  /// The four pinned extents are proved disjoint before the first write:
+  /// nil is returned for overlapping or unrepresentable storage rather than
+  /// letting initialization of one owner rewrite another owner's records.
+  public init?(
     entries: UnsafeMutableBufferPointer<ProcessImageEntry<Image>?>,
     frames: UnsafeMutableBufferPointer<ProcessImageFrame<Image>?>,
     modules: UnsafeMutableBufferPointer<ImageModuleRecord>,
     registrations: UnsafeMutableBufferPointer<ProcessImageRecord>
   ) {
+    let entriesExtent = pinnedBufferExtent(entries)
+    let framesExtent = pinnedBufferExtent(frames)
+    let modulesExtent = pinnedBufferExtent(modules)
+    let registrationsExtent = pinnedBufferExtent(registrations)
+    guard let entriesExtent, let framesExtent, let modulesExtent, let registrationsExtent,
+      Self.separate(entriesExtent, framesExtent),
+      Self.separate(entriesExtent, modulesExtent),
+      Self.separate(entriesExtent, registrationsExtent),
+      Self.separate(framesExtent, modulesExtent),
+      Self.separate(framesExtent, registrationsExtent),
+      Self.separate(modulesExtent, registrationsExtent)
+    else { return nil }
+    self.entriesExtent = entriesExtent
+    self.framesExtent = framesExtent
+    self.modulesExtent = modulesExtent
+    self.registrationsExtent = registrationsExtent
     entries.initialize(repeating: nil)
     frames.initialize(repeating: nil)
     self.entries = entries
@@ -294,6 +365,7 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     _ image: Image, _ records: ProcessImageRecords, depth: Int
   ) -> ProcessImageSetRefusal? {
     guard depth < frames.count else { return .tooDeep }
+    guard recordsOutsideProcessStorage(records) else { return .invalid }
     // Every frame becomes an entry.
     guard count + depth < entries.count else { return .full }
     guard let scan = ImageImportScan(records.directory, section: records.section) else {
@@ -351,6 +423,11 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
   /// runs the initializers of the images this call adds. The set closes
   /// the image through `installer` when it refuses the load, as it does at
   /// `unloadAll`: every image is closed exactly once.
+  ///
+  /// The opened records and every retained piece of installation evidence —
+  /// export index, initializer backing and trap-table backing — must be outside
+  /// the process's pinned entry, frame, module and registration storage. An
+  /// overlap is `.invalid` before the write that could rewrite the evidence.
   ///
   /// The cost is one pass over the import records of the images added, each
   /// import a hash of its names and two binary searches; images the process
@@ -412,17 +489,34 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
         guard
           let installed = installer.install(frame.image, imports: UnsafeBufferPointer(addresses))
         else { return fail(.install, depth, first, installer: &installer) }
+        guard installedOutsideProcessStorage(installed) else {
+          installer.remove(frame.image)
+          return fail(.invalid, depth, first, installer: &installer)
+        }
         let base = installed.placement.range.lowerBound
         guard installed.registration.initializers.context == context else {
           installer.remove(frame.image)
           return fail(.install, depth, first, installer: &installer)
         }
         if let module = frame.module {
-          guard let exports = installed.exports,
-            modules.bind(module, exports: exports, base: base) == .bound
-          else {
+          guard let exports = installed.exports else {
             installer.remove(frame.image)
             return fail(.misnamed, depth, first, installer: &installer)
+          }
+          switch modules.bind(module, exports: exports, base: base) {
+          case .bound: break
+          case .misnamed:
+            installer.remove(frame.image)
+            return fail(.misnamed, depth, first, installer: &installer)
+          case .unknown, .invalid:
+            installer.remove(frame.image)
+            return fail(.invalid, depth, first, installer: &installer)
+          }
+        }
+        if let module = frame.module {
+          guard modules.attachProcessEntry(module, at: count) else {
+            installer.remove(frame.image)
+            return fail(.invalid, depth, first, installer: &installer)
           }
         }
         let handle: ProcessImageHandle
@@ -561,14 +655,19 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
   /// process, appends the images to the process's load order and seals their
   /// initializer plans only after every registration has succeeded. It does
   /// not open, map, bind, close or unmap an image: those remain the batch
-  /// installer's exact ownership operations.
+  /// installer's exact ownership operations. Opened-record bytes and retained
+  /// installation evidence must satisfy the same non-overlap ownership proof
+  /// as the recursive load before the first registration or entry write.
   ///
   /// The closure arrays are parallel and indexed as the dependency planner's
   /// input was indexed. `order` is the planned order over those indexes.
-  /// Images a step marked `reuseExisting` are already process entries and
-  /// must have nil install evidence. Every other step must have install
-  /// evidence, an initializer plan for `context`, export evidence exactly
-  /// when its records carry a module name, and a live module-table binding
+  /// Images a step marked `reuseExisting` must already be committed entries
+  /// of this process and must have nil install evidence; adoption reproves
+  /// the module table's inverse entry evidence and exact live binding rather
+  /// than trusting the plan's mark or an unadopted batch binding. Every
+  /// other step must have install evidence, an initializer plan for
+  /// `context`, export evidence exactly when its records carry a module
+  /// name, and a live module-table binding
   /// for `handles` at the installed placement base. `orderMarks` is pinned
   /// scratch parallel to the closure and is unspecified after the call.
   ///
@@ -624,8 +723,14 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       let index = Int(step.image)
       guard index < closureCount, orderMarks[index] == 0 else { return .refused(.invalid) }
       orderMarks[index] = 1
+      guard recordsOutsideProcessStorage(records[index]) else { return .refused(.invalid) }
       if step.reuseExisting {
         guard installed[index] == nil, handles[index] == nil else { return .refused(.invalid) }
+        let name = records[index].name
+        guard let entryIndex = modules.processEntry(of: name), entryIndex < count,
+          let entry = entries[entryIndex], let module = entry.module,
+          modules.isBound(module, name: name, base: entry.base)
+        else { return .refused(.invalid) }
       } else {
         additions += 1
       }
@@ -642,7 +747,7 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     // withdraw the wrong or no module.
     for step in order where !step.reuseExisting {
       let index = Int(step.image)
-      guard let evidence = installed[index],
+      guard let evidence = installed[index], installedOutsideProcessStorage(evidence),
         evidence.registration.initializers.context == context
       else { return .refused(.invalid) }
       let name = records[index].name
@@ -665,6 +770,7 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       while staged > 0 {
         staged -= 1
         if let entry = entries[count + staged] {
+          if let module = entry.module { modules.detachProcessEntry(module) }
           _ = tables.withdraw(entry.tables)
         }
         entries[count + staged] = nil
@@ -690,6 +796,12 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
         initializers: evidence.registration.initializers,
         base: evidence.placement.range.lowerBound)
       staged += 1
+      if let module = handles[index] {
+        guard modules.attachProcessEntry(module, at: count + staged - 1) else {
+          rollbackRegistrations()
+          return .refused(.invalid)
+        }
+      }
     }
 
     // Every image is registered. Only now may its initializers be emitted:

@@ -178,7 +178,7 @@ private func writeVolatilePage(
     // accounting rather than a possibly drifting per-page delta.
     #expect(report.objectsDiscarded == 1)
     #expect(report.pagesDiscarded == 1)
-    #expect(!report.exhaustedCandidates)
+    #expect(report.exhaustedCandidates)
     #expect(directory.totalPages == 0)
     #expect(directory.totalLiveBytes == 0)
     #expect(directory.record(poolSegment)?.pageCount == 0)
@@ -247,5 +247,99 @@ private func writeVolatilePage(
     #expect(report.exhaustedCandidates)
     #expect(!report.blocked)
     #expect(space.residentReference(object, page: 0) != nil)
+  }
+}
+
+@Test func volatilePurgeBatchRotatesAPinnedHeadWithoutStarvingOtherVolatileObjects() {
+  withVolatileBatchFixture { space, pool, poolSegment, directory, ledger in
+    guard let first = space.create(kind: .anonymous, pages: 1),
+      let second = space.create(kind: .anonymous, pages: 1),
+      let third = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("create")
+      return
+    }
+    let firstWritten = writeVolatilePage(space, first, byte: 5)
+    let secondWritten = writeVolatilePage(space, second, byte: 6)
+    let thirdWritten = writeVolatilePage(space, third, byte: 7)
+    #expect(firstWritten)
+    #expect(secondWritten)
+    #expect(thirdWritten)
+    #expect(space.markPurgeable(first, volatile: true) == true)
+    #expect(space.markPurgeable(second, volatile: true) == true)
+    #expect(space.markPurgeable(third, volatile: true) == true)
+    let secondPinned = space.pin(second, pageRange: 0..<1)
+    let thirdPinned = space.pin(third, pageRange: 0..<1)
+    #expect(secondPinned)
+    #expect(thirdPinned)
+    #expect(space.volatileReclaimCandidate() == third)
+
+    var revocationCalls = 0
+    let report = executeVolatilePurgeBatch(
+      space: space, pages: 2, pool: &pool, poolSegment: poolSegment,
+      directory: &directory, ledger: &ledger, unpinFilePage: nil
+    ) { _, _ in
+      revocationCalls += 1
+      return true
+    }
+
+    // The pinned heads are real volatile memory whose means are blocked, but
+    // they must not starve the other indexed object. Selection itself is
+    // constant time; the batch rotates each refused head through the intrusive
+    // tail in the same bounded object quantum. Both pinned objects remain
+    // backed while the unpinned object is reclaimed.
+    #expect(revocationCalls == 3)
+    #expect(report.objectsAttempted == 3)
+    #expect(report.objectsDiscarded == 1)
+    #expect(report.discardRefusals == 2)
+    #expect(!report.blocked)
+    #expect(!report.exhaustedCandidates)
+    #expect(space.residentReference(first, page: 0) == nil)
+    #expect(space.residentReference(second, page: 0) != nil)
+    #expect(space.residentReference(third, page: 0) != nil)
+    #expect(space.volatileReclaimCandidate() == third)
+  }
+}
+
+@Test func volatilePurgeBatchObjectQuantumIsBoundedIndependentlyOfThePageAssignment() {
+  let objectLimit = Int(volatilePurgeBatchExecutionLimit())
+  let objectCount = objectLimit * 4
+  withVolatileBatchFixture(objectCount: objectCount, pageCapacity: 1, pageSlotCount: objectCount) {
+    space, pool, poolSegment, directory, ledger in
+    var objects: [MemoryObjectHandle] = []
+    for index in 0..<objectCount {
+      guard let object = space.create(kind: .anonymous, pages: 1) else {
+        Issue.record("create \(index)")
+        return
+      }
+      let written = writeVolatilePage(space, object, byte: UInt8(truncatingIfNeeded: index))
+      #expect(written)
+      #expect(space.markPurgeable(object, volatile: true) == true)
+      objects.append(object)
+    }
+
+    var revocationCalls = 0
+    let report = executeVolatilePurgeBatch(
+      space: space, pages: UInt64(objectCount * 2), pool: &pool, poolSegment: poolSegment,
+      directory: &directory, ledger: &ledger, unpinFilePage: nil
+    ) { _, _ in
+      revocationCalls += 1
+      return true
+    }
+
+    // Every object has one page and the assignment asks for more than the
+    // whole population, but one quantum still mutates only the fixed object
+    // budget. The remaining three quarters of the population are later-pass
+    // work, not a scan or mutation tail hidden inside this pass.
+    #expect(revocationCalls == Int(volatilePurgeBatchExecutionLimit()))
+    #expect(report.objectsAttempted == UInt64(volatilePurgeBatchExecutionLimit()))
+    #expect(report.objectsDiscarded == UInt64(volatilePurgeBatchExecutionLimit()))
+    #expect(report.pagesDiscarded == UInt64(volatilePurgeBatchExecutionLimit()))
+    #expect(!report.blocked)
+    #expect(!report.exhaustedCandidates)
+    #expect(volatilePurgeBatchWorkRemains(report, budget: UInt64(objectCount * 2)))
+    #expect(space.volatileReclaimCandidate() != nil)
+    let surviving = objects.prefix(objectCount - objectLimit)
+    #expect(surviving.allSatisfy { space.residentReference($0, page: 0) != nil })
   }
 }

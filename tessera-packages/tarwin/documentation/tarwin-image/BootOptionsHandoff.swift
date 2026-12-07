@@ -35,6 +35,10 @@ enum BootOptionsHandoffGuide {
         Admission does not leave the slot, security byte and options as three independent raw fields for later stages to reinterpret. `KernelHandoffAdmission` carries one `KernelBootPolicy`: the closed Appendix A.1 slot inventory (`a`, `b` or recovery), TarwinSecurity's canonical `BootSecurityState`, and the closed decoded option word. The policy makes behavior explicit. The early console exists only on a debug image and only when it is not suppressed; keeping it applies only after it was established, so suppressing and keeping together is coherent causal evidence rather than a hidden conflict. Recovery, soft reboot, developer mode, installation kind and secure-boot state remain facts rather than being collapsed into the option bits.
         """#)
 
+        DocText(#"""
+        Extended startup checks are coverage evidence rather than a vague request to “check more”. `KernelBootPolicy.startupSelfChecks` carries a `KernelStartupSelfCheckPlan`: one fixed-capacity checklist over the composition-heap, memory, scheduler and object domains. Every domain owes its required production pass on every boot; the option adds each domain's extended slow pass without replacing or weakening required coverage. `KernelStartupSelfCheckCompletion` records that exact checklist in a fixed bitset: foreign or duplicate passes are rejected, missing obligations remain enumerable and startup validation is complete only when every owed bit has been recorded once. The checklist deliberately does not impose subsystem execution order — kernel composition owns that causal order — and fixed inline storage keeps admission evidence allocation-free.
+        """#)
+
         DocText("Exact kernel placement").docHeading(1).tocID("exact-kernel-placement")
 
         DocText(#"""
@@ -85,7 +89,7 @@ enum BootOptionsHandoffGuide {
         """#)
 
         DocText(#"""
-        TarwinBoot's ownership admission and the kernel-side validator must agree on readable firmware backing for the same wire bytes. Tests exercise that agreement directly for accepted readable backing and for EFI read-protected backing, and exercise exact checked failure evidence for reserved-byte damage, producer-train refusal, uncovered boot-set ownership and kernel-only command-option depth rather than comparing source text or duplicating a list of numeric facts.
+        TarwinBoot's ownership admission and the kernel-side validator must agree on readable firmware backing for the same wire bytes. Tests exercise that agreement directly for accepted readable backing and for EFI read-protected backing, and exercise exact checked failure evidence for reserved-byte damage, producer-train refusal, uncovered boot-set ownership and kernel-only command-option depth rather than comparing source text or duplicating a list of numeric facts. In wire evidence, a malformed-block byte offset is the byte at which the checked little-endian word decoder proved the word malformed; because validation happens when an eight-byte word completes, damage in an earlier byte of that word is reported at the completing byte rather than collapsed into a nil handoff or guessed backward as provenance the decoder does not have.
         """#)
     }
 }

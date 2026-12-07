@@ -41,10 +41,10 @@ struct CodeImageFixture: @unchecked Sendable {
   static let authenticatedSlotRVA = writableDataRVA + 8
   static let featureByteRVA = writableDataRVA + 0x60
   static let relativeTargetRVA: UInt64 = 0x4010
-  static let authenticatedTargetRVA: UInt64 = 0x4020
+  static let authenticatedTargetRVA: UInt64 = 0x4040
 
   /// The first import's slot; each further import takes the next word.
-  static let importSlotRVA = writableDataRVA + 0x80
+  static let importSlotRVA = writableDataRVA + 0x90
   /// The word the first export names; each further export the next word.
   static let exportRVA = readOnlyDataRVA + 0x40
 
@@ -75,7 +75,7 @@ struct CodeImageFixture: @unchecked Sendable {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(tls ? 5 : data ? 4 : 2, 56, 2)
+    put(tls ? 6 : data ? 5 : 2, 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: UInt64,
       _ address: UInt64, _ bytes: UInt64)
     {
@@ -94,6 +94,10 @@ struct CodeImageFixture: @unchecked Sendable {
     // 0x4010 so the tag inside the same executable segment precedes it.
     put(UInt64(TarwinProcessEntry.typeTag), 0x400c, 4)
     put(0xd503_245f, 0x4010, 4)  // AArch64 `bti c`
+    // The authenticated relocation's target is itself a valid local landing
+    // pad whose stored tag is the record's tag, never arbitrary bytes.
+    put(0x1234_5678, 0x403c, 4)
+    put(0xd503_245f, 0x4040, 4)  // AArch64 `bti c`
     if initializers {
       // Two more fixed-tag local entries for `.tirinit` below. They are in
       // the same executable segment and use one nonzero TVISA type tag.
@@ -107,10 +111,20 @@ struct CodeImageFixture: @unchecked Sendable {
     if data {
       program(1, 1, 4, 0xc000, UInt64(Self.readOnlyDataRVA), UInt64(Self.dataFileBytes))
       program(2, 1, 6, 0x10000, UInt64(Self.writableDataRVA), UInt64(Self.dataFileBytes))
+      // The writable memory extends to the end of its page: the rest is
+      // zero-filled mutable memory RELRO sealing covers exactly.
+      put(0x4000, 64 + 2 * 56 + 40, 8)
       for i in 0..<Self.dataFileBytes {
         file[0xc000 + i] = UInt8(truncatingIfNeeded: i &* 7 &+ 1)
         file[0x10000 + i] = UInt8(truncatingIfNeeded: i &* 13 &+ 5)
       }
+    }
+    if data {
+      // PT_GNU_RELRO covers the writable segment's whole file-backed extent
+      // at the same file and image displacement.
+      let index = tls ? 5 : 4
+      program(index, 0x6474_e552, 4, 0x10000, UInt64(Self.writableDataRVA), UInt64(Self.dataFileBytes))
+      put(0x4000, 64 + index * 56 + 40, 8)
     }
     if tls {
       let at = 64 + 4 * 56
@@ -191,12 +205,19 @@ struct CodeImageFixture: @unchecked Sendable {
         position += table.count
       }
       for table in loaderTables { section += table }
+      // `.tirimport` at writableDataRVA + 0x80: the four count words of
+      // its header, then initially zero contiguous slots. These fixture
+      // imports are all data imports, so the function, runtime and dispatch
+      // counts are zero and the data slots begin at importSlotRVA.
+      let importHeaderAt = 0x10000 + 0x80
+      for i in 0..<16 + imports.count * 8 { file[importHeaderAt + i] = 0 }
+      put(UInt64(imports.count), importHeaderAt + 4, 4)
       let sectionAt = 0x15000
       file[sectionAt..<sectionAt + section.count] = section[...]
 
       let sectionTableAt = 0x15400
-      let namesAt = 0x15680
-      let baseSectionCount = framework ? 9 : 6
+      let namesAt = 0x15700
+      let baseSectionCount = framework ? 11 : 8
       put(UInt64(sectionTableAt), 40, 8)
       put(64, 58, 2)
       put(UInt64(baseSectionCount + (initializers ? 1 : 0)), 60, 2)
@@ -237,6 +258,14 @@ struct CodeImageFixture: @unchecked Sendable {
       sectionIndex += 1
       header(sectionIndex, ".tirtrap", 1, 2, address, UInt64(tables), 4)
       sectionIndex += 1
+      header(
+        sectionIndex, ".tirimport", 1, 3, UInt64(Self.writableDataRVA + 0x80),
+        UInt64(0x10080), UInt64(16 + imports.count * 8))
+      sectionIndex += 1
+      header(
+        sectionIndex, ".tirfeat", 1, 3, UInt64(Self.featureByteRVA),
+        UInt64(0x10060), 1)
+      sectionIndex += 1
       header(sectionIndex, ".tirload", 1, 0, 0, UInt64(sectionAt), UInt64(section.count))
       sectionIndex += 1
       let stringsIndex = sectionIndex
@@ -251,8 +280,8 @@ struct CodeImageFixture: @unchecked Sendable {
       if framework {
         let dynsymIndex = sectionIndex
         let dynstrIndex = sectionIndex + 1
-        let symbolsAt = 0x15700
-        let stringsAt = 0x15900
+        let symbolsAt = 0x15800
+        let stringsAt = 0x15a00
         var symbols = [UInt8](repeating: 0, count: 24)
         var strings: [UInt8] = [0]
         for (index, export) in exports.enumerated() {

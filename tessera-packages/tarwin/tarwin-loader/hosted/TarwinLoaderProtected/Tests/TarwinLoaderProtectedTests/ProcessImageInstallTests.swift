@@ -336,10 +336,13 @@ final class InstallProcess {
     state = try InstallProcessState(kernel, images: images)
     layout = pins.pointer(
       try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.aarch64, threadPointerAlignment: 64)))
-    self.images = ProcessImageSet(
-      entries: .allocate(capacity: images), frames: .allocate(capacity: images),
-      modules: pins.buffer(images, ImageModuleRecord()),
-      registrations: pins.buffer(images, ProcessImageRecord()))
+    guard
+      let madeImages = ProcessImageSet<InstallInstaller>(
+        entries: .allocate(capacity: images), frames: .allocate(capacity: images),
+        modules: pins.buffer(images, ImageModuleRecord()),
+        registrations: pins.buffer(images, ProcessImageRecord()))
+    else { throw XCTSkip("process image storage overlaps") }
+    self.images = madeImages
     installer = ProcessImageMemoryInstaller(
       protected: protected.kernel, provider: InstallProvider(state: state),
       slots: pins.buffer(images, ProcessImageSlot()), objects: kernel.objects,

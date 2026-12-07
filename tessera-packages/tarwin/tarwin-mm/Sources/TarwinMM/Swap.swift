@@ -476,23 +476,88 @@ public struct SwapSlot {
 public struct SwapLedger: ~Copyable {
   private let slots: RecordTable<SwapSlot>
   private var nextNonce: UInt64 = 1
+  /// Free slots inside the published file window. Retired slots join only
+  /// this list; unpublished ceiling slots never do, so allocation cannot
+  /// select backing the swap file has not grown into.
   private var freeHead = -1
+  /// Head of the never-allocated ceiling tail. Unpublished slots retain the
+  /// initializer's sequential chain, which lets growth publish a whole new
+  /// prefix in constant time rather than walking the slots being added.
+  private var unpublishedHead = -1
+  /// Slots currently writable by swap publication. This is backing geometry,
+  /// not occupancy: cloning or retiring references never changes it.
+  private var publishedSlots = 0
+  /// Slots whose ciphertext is owned by at least one memory object. Clone
+  /// references change reference counts, not this slot cardinality, so the
+  /// swap-file owner can read occupancy in constant time however large the
+  /// file or object population becomes.
+  private var activeSlots = 0
   /// Free-list candidates inspected by the last publication. A successful
   /// publication inspects exactly the head slot; it never scans active slots.
   public private(set) var lastPublishProbes = 0
 
+  /// Create a fixed ledger over caller-pinned slot records. `slots.count` is
+  /// the boot ceiling. `publishedSlots` is the initial file window; nil keeps
+  /// the historical all-ceiling behavior for compositions whose backing was
+  /// provisioned in full at boot. Values outside the count are clamped to
+  /// the empty/full boundary, never mirrored or faulted.
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
   // structure is used (the initializer's contract). It is kept as given, and
   // anything written to it here is at positions inside its own count.
-  public init(slots: UnsafeMutableBufferPointer<SwapSlot>) {
+  public init(slots: UnsafeMutableBufferPointer<SwapSlot>, publishedSlots: Int? = nil) {
+    let published = publishedSlots.map { max(0, min($0, slots.count)) } ?? slots.count
     for i in slots.indices {
       unsafe slots[i] = SwapSlot()
-      unsafe slots[i].freeNext = i + 1 == slots.count ? -1 : i + 1
+      let next = i + 1
+      // Two chains share the fixed records: `[0, published)` is allocatable
+      // file space, while `[published, count)` remains an untouched ceiling
+      // chain growth can splice in constant time. The boundary link is the
+      // whole partition; without it publication could allocate unbacked file
+      // capacity merely because its metadata exists.
+      unsafe slots[i].freeNext = next == slots.count || next == published ? -1 : next
     }
     self.slots = unsafe RecordTable(slots)
-    self.freeHead = slots.isEmpty ? -1 : 0
+    self.publishedSlots = published
+    self.freeHead = published == 0 ? -1 : 0
+    self.unpublishedHead = published == slots.count ? -1 : published
   }
+
+  /// Total fixed publication slots provisioned for this boot. This is the
+  /// swap file's ceiling capacity; a file that currently publishes fewer
+  /// slots enforces that smaller window in the ledger itself.
+  public borrowing func slotCapacity() -> Int { slots.count }
+
+  /// Slots the current swap file may publish. This prefix is a subset of the
+  /// fixed ceiling metadata and grows only monotonically during one boot.
+  public borrowing func publishedSlotCount() -> Int { publishedSlots }
+
+  /// Publish newly backed ceiling capacity. The caller is the swap-file
+  /// owner and invokes this only after the backing already covers `count`
+  /// slots. Because unpublished slots are still on their initializer's
+  /// sequential chain, moving the boundary is constant time however large
+  /// the growth increment or file ceiling is. False changes nothing.
+  public mutating func growPublishedSlots(to count: Int) -> Bool {
+    guard count >= publishedSlots, count <= slots.count else { return false }
+    guard count != publishedSlots else { return true }
+    guard unpublishedHead == publishedSlots else { return false }
+    let firstNew = publishedSlots
+    let lastNew = count - 1
+    slots[lastNew].freeNext = freeHead
+    freeHead = firstNew
+    publishedSlots = count
+    unpublishedHead = count == slots.count ? -1 : count
+    return true
+  }
+
+  /// Slots currently owning ciphertext. The count is exact even when one
+  /// slot backs many clone-shared pages.
+  public borrowing func activeSlotCount() -> Int { activeSlots }
+
+  /// Fixed slots without an active publication, including capacity a swap
+  /// file has not yet grown into. The swap-file governor subtracts geometry
+  /// before treating this as file free space.
+  public borrowing func inactiveSlotCount() -> Int { slots.count - activeSlots }
 
   /// Publication records the codec because raw LZ4 blocks carry neither a
   /// magic nor a logical size: restoration cannot identify or bounds-check a
@@ -507,6 +572,13 @@ public struct SwapLedger: ~Copyable {
       return nil
     }
     let slot = freeHead
+    // The free-list partition makes this true in correct operation. Keep the
+    // guard as an invariant check: a corrupt composition must fail closed
+    // rather than encrypt into backing outside the current file window.
+    guard slot < publishedSlots else {
+      lastPublishProbes = 0
+      return nil
+    }
     lastPublishProbes = 1
     freeHead = slots[slot].freeNext
     slots[slot].freeNext = -1
@@ -519,6 +591,7 @@ public struct SwapLedger: ~Copyable {
     slots[slot].codec = codec
     slots[slot].authenticated = false
     slots[slot].references = 1
+    activeSlots += 1
     nextNonce &+= 1
     return slot
   }
@@ -577,6 +650,7 @@ public struct SwapLedger: ~Copyable {
       slots[slot] = SwapSlot()
       slots[slot].freeNext = oldFreeHead
       freeHead = slot
+      activeSlots -= 1
     }
     return true
   }

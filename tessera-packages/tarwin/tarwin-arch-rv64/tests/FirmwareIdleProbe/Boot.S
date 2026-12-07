@@ -228,6 +228,14 @@ probe_seed_state:
     csrw 0x607, t0                /* hgeie: whatever the hart has */
     li t0, 1
     csrw 0x60a, t0                /* henvcfg.FIOM */
+    li t0, 1
+    slli t0, t0, 62
+    csrw 0x60c, t0                /* hstateen0.ENVCFG */
+    li t0, 1
+    slli t0, t0, 63
+    csrw 0x60d, t0                /* hstateen1.SE0 */
+    csrw 0x60e, t0                /* hstateen2.SE0 */
+    csrw 0x60f, t0                /* hstateen3.SE0 */
     li t0, 0x72
     csrw 0x150, t0
     li t0, 5
@@ -252,7 +260,7 @@ probe_seed_state:
     csrw 0x150, zero
     ret
 
-/* void probe_snapshot(uint64_t words[22]): the same registers, read. */
+/* void probe_snapshot(uint64_t words[26]): the same registers, read. */
 .globl probe_snapshot
 .type probe_snapshot,@function
 probe_snapshot:
@@ -288,6 +296,14 @@ probe_snapshot:
     sd t0, 112(a0)
     csrr t0, 0x607
     sd t0, 120(a0)
+    csrr t0, 0x60c
+    sd t0, 176(a0)
+    csrr t0, 0x60d
+    sd t0, 184(a0)
+    csrr t0, 0x60e
+    sd t0, 192(a0)
+    csrr t0, 0x60f
+    sd t0, 200(a0)
     csrr t3, 0x150
     li t0, 0x70
     csrw 0x150, t0

@@ -42,6 +42,14 @@ _start:
     csrw menvcfg, t0
     li t0, 7                      /* the probe reads instret */
     csrw mcounteren, t0
+    /* Firmware owns the machine enables and grants the supervisor every
+       implemented state-enable control; the kernel entry then chooses the
+       user boundary itself. */
+    li t0, -1
+    csrw 0x30c, t0                /* mstateen0 */
+    csrw 0x30d, t0                /* mstateen1 */
+    csrw 0x30e, t0                /* mstateen2 */
+    csrw 0x30f, t0                /* mstateen3 */
     /* Adversarial-but-legal handoff state: user pointer masking is on with
        the widest architectural tag where Ssnpm exists. The kernel entry is
        responsible for proving it off before any user execution; a hart

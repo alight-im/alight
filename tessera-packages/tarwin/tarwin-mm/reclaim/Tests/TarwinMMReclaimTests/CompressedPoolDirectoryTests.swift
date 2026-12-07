@@ -38,6 +38,52 @@ private func withDirectory(
   }
 }
 
+/// The backing provider publishes stable segment identities and absolute
+/// totals; the directory consumes fixed record indices. The production
+/// adapter must translate that namespace exactly and refuse evidence that
+/// would truncate or corrupt a record.
+@Test func providerAccountingMirrorsOnlyTheMatchingSegmentExactly() {
+  let records = UnsafeMutableBufferPointer<SegmentRecord>.allocate(capacity: 1)
+  records.initialize(repeating: SegmentRecord())
+  let directoryPointer = UnsafeMutablePointer<CompressedPoolDirectory>.allocate(capacity: 1)
+  var directory = CompressedPoolDirectory(records: records)
+  guard let index = directory.register(capacity: 4096) else {
+    Issue.record("directory registration refused")
+    records.deinitialize()
+    records.deallocate()
+    directoryPointer.deallocate()
+    return
+  }
+  directoryPointer.initialize(to: consume directory)
+  defer {
+    directoryPointer.deinitialize(count: 1)
+    directoryPointer.deallocate()
+    records.deinitialize()
+    records.deallocate()
+  }
+
+  let accounting = compressedPoolDirectoryAccounting(
+    directory: directoryPointer, directorySegment: index, segmentIdentity: 41)
+  accounting(41, 1200, 3)
+  #expect(directoryPointer.pointee.record(index)?.liveBytes == 1200)
+  #expect(directoryPointer.pointee.record(index)?.pageCount == 3)
+  #expect(directoryPointer.pointee.totalLiveBytes == 1200)
+  #expect(directoryPointer.pointee.totalPages == 3)
+
+  // Absolute reports replace rather than accumulate.
+  accounting(41, 800, 2)
+  #expect(directoryPointer.pointee.totalLiveBytes == 800)
+  #expect(directoryPointer.pointee.totalPages == 2)
+
+  // A different segment identity and unrepresentable totals are evidence
+  // for some other record or a corrupt publisher, never for truncation here.
+  accounting(42, 10, 1)
+  accounting(41, UInt64(UInt32.max) + 1, 2)
+  accounting(41, 800, UInt64(UInt32.max) + 1)
+  #expect(directoryPointer.pointee.record(index)?.liveBytes == 800)
+  #expect(directoryPointer.pointee.record(index)?.pageCount == 2)
+}
+
 @Test func storeSegmentIsBestFitWithinCapacity() {
   withDirectory(4) { directory in
     guard let small = directory.register(capacity: 4096),

@@ -82,6 +82,41 @@ private func remove(_ catalog: inout ImageCatalog, _ text: String) -> ImageCatal
 }
 
 final class ImageCatalogTests: XCTestCase {
+  func testOverlappingCatalogStorageIsRefusedBeforeItsFirstWrite() {
+    let bytes = max(MemoryLayout<ImageCatalogRecord>.stride, MemoryLayout<Int32>.stride)
+    let shared = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
+    shared.initializeMemory(as: UInt8.self, repeating: 0xaa, count: bytes)
+    defer { shared.deallocate() }
+    let records = UnsafeMutableBufferPointer<ImageCatalogRecord>(
+      start: shared.assumingMemoryBound(to: ImageCatalogRecord.self), count: 1)
+    let buckets = UnsafeMutableBufferPointer<Int32>(
+      start: shared.assumingMemoryBound(to: Int32.self), count: 1)
+
+    if let invalid = ImageCatalog(records: records, buckets: buckets) {
+      XCTFail("overlapping catalog storage made a catalog")
+      _ = invalid.count
+    }
+    XCTAssertEqual(shared.load(as: UInt8.self), 0xaa)
+  }
+
+  func testInstalledBytesOverlappingCatalogStorageAreInvalidBeforeAnyWrite() throws {
+    let fixture = try CatalogFixture(capacity: 1, buckets: 1)
+    var catalog = try fixture.catalog()
+    let validName = fixture.name("Kit")
+    let validFile = UnsafeRawBufferPointer(fixture.file)
+    let overlappingName = UnsafeRawBufferPointer(start: fixture.records.baseAddress, count: 8)
+    let overlappingFile = UnsafeRawBufferPointer(start: fixture.buckets.baseAddress, count: 4)
+    let beforeName = (0..<overlappingName.count).map { overlappingName[$0] }
+    let beforeFile = (0..<overlappingFile.count).map { overlappingFile[$0] }
+
+    XCTAssertEqual(catalog.insert(name: overlappingName, file: validFile), .invalid)
+    XCTAssertEqual(catalog.insert(name: validName, file: overlappingFile), .invalid)
+    XCTAssertEqual(catalog.count, 0)
+    XCTAssertTrue(catalog.validate())
+    XCTAssertEqual((0..<overlappingName.count).map { overlappingName[$0] }, beforeName)
+    XCTAssertEqual((0..<overlappingFile.count).map { overlappingFile[$0] }, beforeFile)
+  }
+
   func testAnImageIsJudgedOnceAndEveryLaterLoadSharesTheAnswer() throws {
     let fixture = try CatalogFixture(capacity: 4, buckets: 4)
     var catalog = try fixture.catalog()

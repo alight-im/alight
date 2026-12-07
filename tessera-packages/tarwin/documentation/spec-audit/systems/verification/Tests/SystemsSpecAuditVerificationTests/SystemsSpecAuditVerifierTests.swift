@@ -56,7 +56,7 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
 
   func testPayloadExtractionReadsStructuralAndProvenanceMetadata() {
     let source = ##"""
-        DocMarkdown(#"""
+            DocMarkdown(#"""
             first `code`
               second **strong**
         """#)
@@ -65,7 +65,7 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
             .docAttribute("audit-node-index", "7")
             .docAttribute("audit-node-source-lines", "20-22")
 
-        DocMarkdown(#"""
+            DocMarkdown(#"""
             parent continuation
         """#)
             .docAttribute("audit-continuation-level", "0")
@@ -82,12 +82,93 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(payload[0].nodeIndex, 7)
     XCTAssertEqual(payload[0].sourceStart, 20)
     XCTAssertEqual(payload[0].sourceEnd, 22)
+    XCTAssertEqual(payload[0].listLevelAttributeCounts, [1: 1])
+    XCTAssertEqual(payload[0].typedListItemCounts, [2: 1])
+    XCTAssertEqual(payload[0].nodeIndexAttributeCount, 1)
+    XCTAssertEqual(payload[0].nodeSourceLinesAttributeCount, 1)
     XCTAssertNil(payload[1].level)
     XCTAssertNil(payload[1].typedListLevel)
     XCTAssertEqual(payload[1].continuationLevel, 0)
+    XCTAssertEqual(payload[1].continuationAttributeCount, 1)
     XCTAssertEqual(payload[1].nodeIndex, 8)
     XCTAssertEqual(payload[1].sourceStart, 24)
     XCTAssertEqual(payload[1].sourceEnd, 24)
+  }
+
+  func testPayloadExtractionReadsWidenedRawStringDelimiters() {
+    let source = [
+      "        DocMarkdown(##\"\"\"",
+      "        payload contains \"\"\"# exactly",
+      "        \"\"\"##)",
+      "            .docListItem(level: 1)",
+      "            .docAttribute(\"audit-list-level\", \"0\")",
+      "            .docAttribute(\"audit-node-index\", \"1\")",
+      "            .docAttribute(\"audit-node-source-lines\", \"2-2\")",
+    ].joined(separator: "\n")
+
+    let payload = SystemsSpecAuditVerifier().extractSwiftBlocks(source)
+
+    XCTAssertEqual(payload.count, 1)
+    XCTAssertEqual(payload.first?.lines, ["payload contains \"\"\"# exactly"])
+    XCTAssertEqual(payload.first?.typedListLevel, 1)
+  }
+
+  func testPayloadExtractionRequiresExactClosingDelimiterLine() {
+    let source = [
+      "        DocMarkdown(#\"\"\"",
+      "        requirement",
+      "        \"\"\"#) trailing residue",
+      "            .docListItem(level: 1)",
+    ].joined(separator: "\n")
+
+    XCTAssertEqual(SystemsSpecAuditVerifier().extractSwiftBlocks(source).count, 0)
+  }
+
+  func testPayloadExtractionIgnoresMarkerTextOutsideFlatBuilderShape() {
+    let source = ##"""
+        DocText("prose mention DocMarkdown(#""" is not a payload opener")
+      DocMarkdown(#"""
+          wrong indentation
+      """#)
+            DocMarkdown(#"""
+            requirement
+        """#)
+            .docListItem(level: 1)
+            .docAttribute("audit-list-level", "0")
+    """##
+
+    let payload = SystemsSpecAuditVerifier().extractSwiftBlocks(source)
+
+    XCTAssertEqual(payload.count, 1)
+    XCTAssertEqual(payload.first?.lines, ["requirement"])
+  }
+
+  func testPayloadExtractionCountsDuplicateStructuralMetadata() {
+    let source = ##"""
+            DocMarkdown(#"""
+            requirement
+        """#)
+            .docListItem(level: 1)
+            .docListItem(level: 1)
+            .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "2-2")
+            .docAttribute("audit-node-source-lines", "2-2")
+    """##
+
+    let payload = SystemsSpecAuditVerifier().extractSwiftBlocks(source)
+
+    XCTAssertEqual(payload.count, 1)
+    XCTAssertEqual(payload.first?.typedListItemCounts, [1: 2])
+    XCTAssertEqual(payload.first?.listLevelAttributeCounts, [0: 2])
+    XCTAssertEqual(payload.first?.typedListItemOccurrences, 2)
+    XCTAssertEqual(payload.first?.listLevelAttributeOccurrences, 2)
+    XCTAssertEqual(payload.first?.nodeIndexAttributeCount, 2)
+    XCTAssertEqual(payload.first?.nodeSourceLinesAttributeCount, 2)
+    XCTAssertEqual(payload.first?.typedListLevel, 1)
+    XCTAssertEqual(payload.first?.level, 0)
   }
 
   func testMarkdownTransformationScalesAcrossDocumentationSizedLedger() {
@@ -133,6 +214,300 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     }
   }
 
+  func testFlatBuilderCountScalesAcrossDocumentationSizedPages() {
+    var source = "DocContentBuilder.build {\n"
+    for index in 0..<2_000 {
+      source += """
+          DocText(#\"\"\"
+          payload \(index) with ] [ ) ( } { punctuation
+          and a second hard-wrapped evidence row
+          \"\"\"#)
+              .docAttribute(\"audit-node-index\", \"\(index + 1)\")
+        """
+      source += "\n"
+    }
+    source += "}\n"
+
+    measure {
+      XCTAssertEqual(SystemsSpecAuditVerifier().countFlatBuilderItems(source), 2_000)
+    }
+  }
+
+  func testSectionRendererMatchesExactSyntheticConversion() {
+    let markdownLines = syntheticMarkdownLines()
+    let digest = SystemsSpecAuditVerifier().sourceSpanDigest(markdownLines: markdownLines, start: 1, end: 8)
+    var verifier = SystemsSpecAuditVerifier()
+
+    let page = verifier.renderSectionPage(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8)
+    )
+
+    XCTAssertEqual(page, syntheticSection35Page(digest: digest))
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testSectionRendererWidensRawStringDelimiterForPayload() {
+    var verifier = SystemsSpecAuditVerifier()
+
+    let page = verifier.renderSectionPage(
+      35,
+      markdownLines: [
+        "### §35 Diagnostics — Partial",
+        "- payload contains \"\"\"# and cannot use a one-pound raw string",
+      ],
+      span: (start: 1, end: 2)
+    )
+
+    XCTAssertTrue(
+      page?.contains("        DocMarkdown(##\"\"\"") == true
+        && page?.contains("        \"\"\"##)") == true
+        && page?.contains("        payload contains \"\"\"# and cannot use a one-pound raw string") == true
+        && verifier.failures.isEmpty,
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckAcceptsWidenedRawStringDelimiterConversion() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+    let markdownLines = [
+      "### §35 Diagnostics — Partial",
+      "- payload contains \"\"\"# exactly",
+    ]
+    var renderer = SystemsSpecAuditVerifier()
+    guard let page = renderer.renderSectionPage(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 2)
+    ) else {
+      XCTFail("renderer produced no page: \(failureText(renderer))")
+      return
+    }
+    try page.write(
+      toFile: (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift"),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    let result = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 2),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertEqual(result?.payloadNodes.first?.lines, ["payload contains \"\"\"# exactly"])
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testRawStringPoundCountUsesOneMoreThanEmbeddedDelimiterRun() {
+    let verifier = SystemsSpecAuditVerifier()
+
+    XCTAssertEqual(
+      [
+        verifier.rawStringPoundCount(lines: ["plain payload"]),
+        verifier.rawStringPoundCount(lines: ["payload contains \"\"\"#"]),
+        verifier.rawStringPoundCount(lines: ["payload contains \"\"\"##"]),
+        verifier.rawStringPoundCount(lines: ["payload contains \"\"\"\"#"]),
+        verifier.rawStringPoundCount(lines: ["plain triple \"\"\" quotes"]),
+      ],
+      [1, 2, 3, 2, 1]
+    )
+  }
+
+  func testSectionRendererEscapesOrdinarySwiftStringMetadata() {
+    var verifier = SystemsSpecAuditVerifier()
+
+    let page = verifier.renderSectionPage(
+      35,
+      markdownLines: [
+        ##"### §35 Diagnostics "quoted" \ suffix — Partial"##,
+        "- requirement",
+      ],
+      span: (start: 1, end: 2)
+    )
+
+    XCTAssertTrue(
+      page?.contains(##"@DocPage(title: "§35 Diagnostics \"quoted\" \\ suffix — Partial""##) == true,
+      "generated page did not escape Swift string metadata"
+    )
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testConverterProducesAllSectionsFromMinimalLedger() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    try writeMinimalSystemsLedger(repository: temporaryRoot)
+
+    let converted = try SystemsSpecAuditConverter().convert(repositoryOverride: temporaryRoot)
+
+    XCTAssertEqual(converted.count, 17)
+    XCTAssertTrue(
+      converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("requirement 19") == true
+        && converted["Section35DiagnosticsAudit.swift"]?.contains("requirement 35") == true
+        && converted["Section35DiagnosticsAudit.swift"]?.contains("@DocPage(title: \"§35 Systems section — Partial\"") == true
+    )
+  }
+
+  func testConverterWidensRawStringDelimiterWhenPayloadNeedsIt() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    try writeMinimalSystemsLedger(
+      repository: temporaryRoot,
+      sectionNineteenBody: "- payload contains \"\"\"# and cannot use a one-pound raw string"
+    )
+
+    let converted = try SystemsSpecAuditConverter().convert(repositoryOverride: temporaryRoot)
+
+    XCTAssertEqual(converted.count, 17)
+    XCTAssertTrue(
+      converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("        DocMarkdown(##\"\"\"") == true
+        && converted["Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"]?.contains("        \"\"\"##)") == true
+    )
+  }
+
+  func testConvertedPageWritingCreatesThenReusesCanonicalFiles() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    try writeMinimalSystemsLedger(repository: temporaryRoot)
+    let converter = SystemsSpecAuditConverter()
+    let converted = try converter.convert(repositoryOverride: temporaryRoot)
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent(
+      "tessera-packages/tarwin/documentation/spec-audit/systems"
+    )
+
+    let written = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
+    let rewritten = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
+
+    XCTAssertEqual(written.updated, 17)
+    XCTAssertEqual(written.unchanged, 0)
+    XCTAssertEqual(rewritten.updated, 0)
+    XCTAssertEqual(rewritten.unchanged, 17)
+    let section35Path = (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift")
+    XCTAssertEqual(
+      try? String(contentsOfFile: section35Path, encoding: .utf8),
+      converted["Section35DiagnosticsAudit.swift"]
+    )
+  }
+
+  func testConversionScalesAcrossDocumentationSizedLedger() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let entriesPerSection = 200
+    try writeScaledSystemsLedger(repository: temporaryRoot, entriesPerSection: entriesPerSection)
+    let converter = SystemsSpecAuditConverter()
+
+    measure {
+      do {
+        let converted = try converter.convert(repositoryOverride: temporaryRoot)
+        XCTAssertEqual(converted.count, 17)
+        XCTAssertTrue(
+          converted["Section35DiagnosticsAudit.swift"]?.contains(
+            "\"audit-node-index\", \"\(entriesPerSection)\""
+          ) == true
+        )
+      } catch {
+        XCTFail("conversion failed: \(error)")
+      }
+    }
+  }
+
+  func testConversionDifferencesReportChangedAndMissingFiles() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    try writeMinimalSystemsLedger(repository: temporaryRoot)
+    let converter = SystemsSpecAuditConverter()
+    let converted = try converter.convert(repositoryOverride: temporaryRoot)
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent(
+      "tessera-packages/tarwin/documentation/spec-audit/systems"
+    )
+    _ = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
+    let changedPath = (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift")
+    try "corrupted".write(toFile: changedPath, atomically: true, encoding: .utf8)
+    try FileManager.default.removeItem(
+      atPath: (shardDirectory as NSString).appendingPathComponent("Section32LimitsAudit.swift")
+    )
+
+    let differences = converter.conversionDifferences(converted, shardDirectory: shardDirectory)
+
+    XCTAssertEqual(differences.count, 2)
+    XCTAssertTrue(
+      differences.contains { $0.contains("Section35DiagnosticsAudit.swift") && $0.contains("differs") }
+        && differences.contains { $0.contains("Section32LimitsAudit.swift") && $0.contains("missing") }
+    )
+  }
+
+  func testConversionDifferencesCompareExactUTF8Bytes() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    try writeMinimalSystemsLedger(
+      repository: temporaryRoot,
+      sectionNineteenBody: "- requirement café"
+    )
+    let converter = SystemsSpecAuditConverter()
+    let converted = try converter.convert(repositoryOverride: temporaryRoot)
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent(
+      "tessera-packages/tarwin/documentation/spec-audit/systems"
+    )
+    _ = try converter.writeConvertedPages(converted, shardDirectory: shardDirectory)
+    let section19Path = (shardDirectory as NSString).appendingPathComponent(
+      "Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift"
+    )
+    let precomposed = try String(contentsOfFile: section19Path, encoding: .utf8)
+    try precomposed.replacingOccurrences(of: "é", with: "e\u{301}").write(
+      toFile: section19Path,
+      atomically: true,
+      encoding: .utf8
+    )
+
+    let differences = converter.conversionDifferences(converted, shardDirectory: shardDirectory)
+
+    XCTAssertTrue(
+      differences.contains { $0.contains("Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift") && $0.contains("differs") }
+    )
+  }
+
+  func testSectionRenderingScalesAcrossDocumentationSizedLedger() {
+    let entryCount = 3_000
+    let markdownLines = ["### §35 Diagnostics — Partial"] + (0..<entryCount).flatMap { index in
+      [
+        "- requirement \(index)",
+        "  continued evidence \(index)",
+        "  further evidence \(index)",
+        "  final evidence \(index)",
+      ]
+    }
+
+    measure {
+      var verifier = SystemsSpecAuditVerifier()
+      let page = verifier.renderSectionPage(
+        35,
+        markdownLines: markdownLines,
+        span: (start: 1, end: markdownLines.count)
+      )
+      XCTAssertTrue(page?.contains("\"audit-node-index\", \"\(entryCount)\"") == true)
+      XCTAssertTrue(page?.contains("\"audit-source-sha256\"") == true)
+      XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+    }
+  }
+
+  func testVisibleSubstituteBulletDetectionMatchesListResidueContract() {
+    let verifier = SystemsSpecAuditVerifier()
+
+    XCTAssertTrue(
+      verifier.hasVisibleSubstituteBulletMarker("  • requirement")
+        && verifier.hasVisibleSubstituteBulletMarker("◦ nested requirement")
+        && verifier.hasVisibleSubstituteBulletMarker("\t▪ nested requirement")
+        && !verifier.hasVisibleSubstituteBulletMarker("- markdown requirement")
+        && !verifier.hasVisibleSubstituteBulletMarker("•not-a-list-marker")
+    )
+  }
+
   func testSectionSpansEndAtFinalNonblankRowBeforeNextSection() {
     let spans = SystemsSpecAuditVerifier().sectionSpans([
       "intro",
@@ -151,11 +526,47 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(spans[20]?.end, 7)
   }
 
+  func testSectionHeadingNumberMatchesMarkdownHeadingContract() {
+    let verifier = SystemsSpecAuditVerifier()
+
+    XCTAssertEqual(verifier.sectionHeadingNumber("### §19 Device access — Partial"), 19)
+    XCTAssertNil(verifier.sectionHeadingNumber("### §19"))
+    XCTAssertNil(verifier.sectionHeadingNumber("### §19x Device access"))
+    XCTAssertNil(verifier.sectionHeadingNumber("## §19 Device access"))
+  }
+
+  func testSectionSpanExtractionScalesAcrossDocumentationSizedLedger() {
+    var lines = (0..<30_000).map { "- evidence \($0)" }
+    lines[100] = "### §19 Device access — Partial"
+    lines[20_000] = "### §20 Storage — Partial"
+    lines[29_999] = ""
+
+    measure {
+      let spans = SystemsSpecAuditVerifier().sectionSpans(lines)
+      XCTAssertEqual(spans[19]?.start, 101)
+      XCTAssertEqual(spans[19]?.end, 20_000)
+      XCTAssertEqual(spans[20]?.start, 20_001)
+      XCTAssertEqual(spans[20]?.end, 29_999)
+    }
+  }
+
   func testSHA256MatchesStandardWorkedExample() {
     XCTAssertEqual(
       SHA256.hexDigest(bytes: Array("abc".utf8)),
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     )
+  }
+
+  func testSHA256ScalesAcrossDocumentationSizedDigest() {
+    let block = Array(UInt8.min...UInt8.max)
+    let bytes = (0..<1_024).flatMap { _ in block }
+
+    measure {
+      XCTAssertEqual(
+        SHA256.hexDigest(bytes: bytes),
+        "2312394bd99545d9de131c24efb781e765ac1aec243f2ed9347597a793a415e9"
+      )
+    }
   }
 
   func testFlatBuilderCountIgnoresStringPunctuationAndModifierChains() {
@@ -474,6 +885,108 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     )
   }
 
+  func testSectionCheckRejectsMalformedExtraTypedListMetadata() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        page.replacingOccurrences(
+          of: #".docListItem(level: 1)"#,
+          with: ".docListItem(level: 1)\n                .docListItem(level: invalid)",
+          options: [],
+          range: page.range(of: #".docListItem(level: 1)"#)
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "list-structure" && $0.message.contains("typed list items 2") },
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckRejectsEmptyExtraListLevelMetadata() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        page.replacingOccurrences(
+          of: #"docAttribute("audit-list-level", "0")"#,
+          with: "docAttribute(\"audit-list-level\", \"0\")\n                .docAttribute(\"audit-list-level\", \"\")",
+          options: [],
+          range: page.range(of: #"docAttribute("audit-list-level", "0")"#)
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "list-structure" && $0.message.contains("audit-list-level attributes 2") },
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckRejectsDuplicateNodeProvenanceMetadata() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        page.replacingOccurrences(
+          of: #"docAttribute("audit-node-index", "1")"#,
+          with: "docAttribute(\"audit-node-index\", \"1\")\n                .docAttribute(\"audit-node-index\", \"1\")",
+          options: [],
+          range: page.range(of: #"docAttribute("audit-node-index", "1")"#)
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "node-provenance" && $0.message.contains("audit-node-index attribute count 2") },
+      failureText(verifier)
+    )
+  }
+
   func testSectionCheckRejectsNonCanonicalDocPath() throws {
     let temporaryRoot = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
@@ -594,6 +1107,52 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     )
   }
 
+  private func writeScaledSystemsLedger(repository: String, entriesPerSection: Int) throws {
+    let docsDirectory = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs")
+    try FileManager.default.createDirectory(atPath: docsDirectory, withIntermediateDirectories: true)
+
+    var markdownLines = ["fixture preface"]
+    for number in 19...35 {
+      markdownLines.append("### §\(number) Systems section — Partial")
+      for index in 0..<entriesPerSection {
+        markdownLines.append("- requirement \(number).\(index)")
+        markdownLines.append("  continued evidence \(index)")
+        markdownLines.append("  further evidence \(index)")
+        markdownLines.append("  final evidence \(index)")
+      }
+      markdownLines.append("")
+    }
+    try markdownLines.joined(separator: "\n").write(
+      toFile: (docsDirectory as NSString).appendingPathComponent("spec-audit.md"),
+      atomically: true,
+      encoding: .utf8
+    )
+  }
+
+  private func writeMinimalSystemsLedger(
+    repository: String,
+    sectionNineteenBody: String? = nil
+  ) throws {
+    let docsDirectory = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs")
+    try FileManager.default.createDirectory(atPath: docsDirectory, withIntermediateDirectories: true)
+
+    var markdownLines = ["fixture preface"]
+    for number in 19...35 {
+      markdownLines.append("### §\(number) Systems section — Partial")
+      if number == 19, let sectionNineteenBody {
+        markdownLines.append(sectionNineteenBody)
+      } else {
+        markdownLines.append("- requirement \(number)")
+      }
+      markdownLines.append("")
+    }
+    try markdownLines.joined(separator: "\n").write(
+      toFile: (docsDirectory as NSString).appendingPathComponent("spec-audit.md"),
+      atomically: true,
+      encoding: .utf8
+    )
+  }
+
   private func makeTemporaryDirectory() throws -> String {
     let path = URL(fileURLWithPath: NSTemporaryDirectory())
       .appendingPathComponent("systems-spec-audit-verifier-tests")
@@ -622,7 +1181,7 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
                 .docAttribute("audit-status", "partial")
 
             DocText(#"""
-            This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 1–8.
+            This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 1–8. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
             """#)
                 .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
                 .docAttribute("audit-source-lines", "1-8")
@@ -661,8 +1220,9 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
                 .docAttribute("audit-list-level", "0")
                 .docAttribute("audit-node-index", "4")
                 .docAttribute("audit-node-source-lines", "8-8")
+
         }
     }
-    """##.replacingOccurrences(of: "__DIGEST__", with: digest)
+    """##.replacingOccurrences(of: "__DIGEST__", with: digest) + "\n"
   }
 }

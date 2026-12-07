@@ -527,6 +527,46 @@ final class ImageImportBindingTests: XCTestCase {
     XCTAssertEqual(modules.table.count, 1)
   }
 
+  func testModuleNamesAndExportIndexesOverlappingTableRecordsAreInvalid() throws {
+    let modules = TestProcessModules(capacity: 20)
+    let overlappingName = UnsafeRawBufferPointer(start: modules.records.baseAddress, count: 8)
+    XCTAssertEqual(modules.table.reserve(name: overlappingName), .invalid)
+    XCTAssertEqual(modules.table.count, 0)
+
+    guard case .reserved(let handle) = modules.reserve("org.graphics") else {
+      return XCTFail("not reserved")
+    }
+    // Build a valid export index in the unused tail of the module table's
+    // record allocation. It overlaps mutable table storage without corrupting
+    // the live first reservation, so before the ownership check this binding
+    // succeeds; after it the binding is invalid and the reservation remains.
+    let framework = FrameworkImage(exports: [.init(name: "run", tag: 0x0111_2222)])
+    guard let inspected = framework.inspect(),
+      let need = framework.bytes.withUnsafeBytes({ imageExportRequirement(inspected, file: $0) })
+    else { return XCTFail("no export requirement") }
+    let tableStride = MemoryLayout<ImageModuleRecord>.stride
+    let storageStart = UnsafeMutableRawPointer(modules.records.baseAddress!.advanced(by: 3))
+    let storageBytes = (modules.records.count - 3) * tableStride
+    let exportRecordBytes = MemoryLayout<ImageExportRecord>.stride * max(need.exports, 1)
+    guard exportRecordBytes + need.nameBytes + need.metadataBytes <= storageBytes else {
+      return XCTFail("fixture storage is too small")
+    }
+    let exportRecords = UnsafeMutableBufferPointer<ImageExportRecord>(
+      start: storageStart.assumingMemoryBound(to: ImageExportRecord.self),
+      count: max(need.exports, 1))
+    exportRecords.initialize(repeating: ImageExportRecord())
+    let names = UnsafeMutableRawBufferPointer(
+      start: storageStart + exportRecordBytes, count: need.nameBytes)
+    let metadata = UnsafeMutableRawBufferPointer(
+      start: storageStart + exportRecordBytes + need.nameBytes, count: need.metadataBytes)
+    let storage = ImageExportStorage(records: exportRecords, names: names, metadata: metadata)
+    guard let overlappingExports = framework.bytes.withUnsafeBytes({
+      ImageExportIndex(inspected, file: $0, machine: framework.machine, storage: storage)
+    }) else { return XCTFail("overlapping export index was not valid") }
+    XCTAssertEqual(modules.table.bind(handle, exports: overlappingExports, base: 0x1000), .invalid)
+    XCTAssertEqual(modules.state("org.graphics"), .loading)
+  }
+
   func testScanNamesEachFrameworkToLoadInTurnAndDetectsACycle() throws {
     let imports: [TestImport] = [
       .init(module: "a", symbol: "f", tag: 0x0111_2222, uuid: nil),

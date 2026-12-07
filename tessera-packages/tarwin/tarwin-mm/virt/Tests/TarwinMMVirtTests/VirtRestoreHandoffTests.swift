@@ -3,6 +3,10 @@ import TarwinMMVirt
 import TarwinMMVirtReclaim
 import XCTest
 
+private final class CompressedPoolAccountingRecorder {
+  var publications: [(segment: UInt64, liveBytes: UInt64, liveBlocks: UInt64)] = []
+}
+
 /// Fixed production backing-provider storage for restoration tests. The swap
 /// image is test backing store bytes; compression, authentication, ledger
 /// generations and object restoration are the production components.
@@ -21,6 +25,7 @@ private final class RestoreBackingProviderHarness {
   let keyPointer = UnsafeMutablePointer<BootSwapKey>.allocate(capacity: 1)
   let tablePointer = UnsafeMutablePointer<PageMatchTable>.allocate(capacity: 1)
   let workspacePointer = UnsafeMutablePointer<ZstdWorkspace>.allocate(capacity: 1)
+  let accounting: CompressedPoolAccountingRecorder
   let providers: MemoryBackingProviders
 
   init?() {
@@ -48,6 +53,8 @@ private final class RestoreBackingProviderHarness {
     let ledger = ledgerPointer
     let image = swapImage
     let stride = 4096
+    let recorder = CompressedPoolAccountingRecorder()
+    accounting = recorder
     providers = MemoryBackingProviders(
       compressedPool: poolPointer, swapLedger: ledgerPointer,
       swapKey: UnsafePointer(keyPointer),
@@ -65,7 +72,10 @@ private final class RestoreBackingProviderHarness {
         return UnsafeMutableBufferPointer(
           start: (base + slot * stride).assumingMemoryBound(to: UInt8.self), count: stride)
       },
-      matchTable: tablePointer, zstdWorkspace: workspacePointer)
+      matchTable: tablePointer, zstdWorkspace: workspacePointer,
+      compressedPoolAccounting: { segment, liveBytes, liveBlocks in
+        recorder.publications.append((segment: segment, liveBytes: liveBytes, liveBlocks: liveBlocks))
+      })
   }
 
   deinit {
@@ -231,6 +241,15 @@ final class VirtRestoreHandoffTests: XCTestCase {
     XCTAssertEqual(replacement.object, expected.object)
     XCTAssertEqual(replacement.page, expected.page)
     assertRestoredByte(fixture.memory, object: object)
+    // Restoration went through composition ownership, so the compressed-pool
+    // accounting edge observed the block leaving the pool instead of keeping
+    // a stale live-block total for reclaim victim selection.
+    guard let publication = fixture.backing.accounting.publications.last else {
+      return XCTFail("restoration never republished compressed-pool accounting")
+    }
+    XCTAssertEqual(publication.segment, 41)
+    XCTAssertEqual(publication.liveBlocks, 0)
+    XCTAssertEqual(publication.liveBytes, 0)
   }
 
   func testDirectorRestorationCompletesTheCompressedBackingEpoch() {

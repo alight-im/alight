@@ -270,6 +270,36 @@ final class PhysicalPageRoleTests: XCTestCase {
     XCTAssertEqual(outcome?.3, true)
   }
 
+  func testMemoryErrorUseAdmitsOnlyExactlyUserOwnedBacking() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> Bool in
+      guard let anonymous = space.create(kind: .anonymous, pages: 1),
+        let code = space.create(kind: .code, pages: 1)
+      else { return false }
+      var byte: UInt8 = 3
+      guard withUnsafeBytes(of: &byte, { space.write(anonymous, offset: 0, from: $0) }),
+        withUnsafeBytes(of: &byte, { space.write(code, offset: 0, from: $0) }),
+        let anonymousTranslation = space.translationFrame(anonymous, page: 0),
+        case .frame(let anonymousFrame) = anonymousTranslation.location,
+        let codeTranslation = space.translationFrame(code, page: 0),
+        case .frame(let codeFrame) = codeTranslation.location
+      else { return false }
+      return withUnsafePointer(to: space) { pointer in
+        guard let roles = MemoryObjectPageRoles(
+          objects: pointer, frameBase: 0x1000_0000,
+          tableRegionBase: 0x2000_0000, tableRegionBytes: 0x1000)
+        else { return false }
+        let anonymousAddress = 0x1000_0000 + UInt64(anonymousFrame) * 4096
+        let codeAddress = 0x1000_0000 + UInt64(codeFrame) * 4096
+        return roles.memoryErrorUse(physicalAddress: anonymousAddress) == .userMappingsOnly
+          && roles.memoryErrorUse(physicalAddress: codeAddress) == .userMappingsOnly
+          && roles.memoryErrorUse(physicalAddress: 0x2000_0000) == .kernelOrUnknown
+          && roles.memoryErrorUse(physicalAddress: 0x1800_0000) == .kernelOrUnknown
+      }
+    }
+    XCTAssertEqual(outcome, true)
+  }
+
   func testSharedCodeFrameKeepsCodeRoleThroughCopyOnWriteClone() {
     let storage = SpaceStorage()
     let outcome = storage.withSpace { space -> Bool in

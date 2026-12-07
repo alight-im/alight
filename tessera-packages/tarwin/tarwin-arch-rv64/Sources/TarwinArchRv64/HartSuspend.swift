@@ -89,6 +89,12 @@ public enum RvSuspendContextLayout {
   public static let enableWords = 48
   /// First word the routine owns.
   public static let registers = 56
+  /// Saved hypervisor state-enable registers inside the hypervisor bank. They
+  /// occupy the four words after the largest interrupt-file enable image.
+  public static let hstateen0 = 600
+  public static let hstateen1 = 608
+  public static let hstateen2 = 616
+  public static let hstateen3 = 624
   public static let size = 640
   /// The block starts on a cache line.
   public static let alignment = 64

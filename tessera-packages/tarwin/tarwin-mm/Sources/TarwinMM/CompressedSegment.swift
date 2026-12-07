@@ -149,6 +149,11 @@ public struct CompressedSegment: ~Copyable {
   private let slotsPerShard: Int
   private var singleShard = CompressedSegmentShard()
   public private(set) var usedBytes = 0
+  /// Live immutable compressed blocks in the segment. This is cardinality,
+  /// not object-owner references: a clone-shared block counts once because it
+  /// costs one piece of compressed storage. Pool-directory accounting republishes
+  /// it after every mutation instead of scanning slot history.
+  public private(set) var liveBlockCount = 0
   /// Shard candidates inspected by the most recent evacuation-target choice.
   /// Exact bucket-indexed selection inspects at most the one head it returns;
   /// compatibility instances without index storage inspect shard geometry.
@@ -165,6 +170,12 @@ public struct CompressedSegment: ~Copyable {
   /// walking compressed-block history.
   private var allAgeCounts = InlineArray<256, Int>(repeating: 0)
   private var lz4AgeCounts = InlineArray<256, Int>(repeating: 0)
+
+  /// Stable identity of this compressed-storage segment. Compositions use it
+  /// to join the segment's maintained absolute accounting with the matching
+  /// compressed-pool directory record without exposing the pool's mutable
+  /// internals or scanning directory history.
+  public var identity: UInt64 { id }
 
   /// Original one-shard form. It remains the smallest compressed pool: one
   /// wired base page and one caller-owned slot array of at most 64 entries.
@@ -791,6 +802,7 @@ public struct CompressedSegment: ~Copyable {
     linkOccupancy(slot, shardIndex: shardIndex)
     linkLiveSlot(slot, codec: codec)
     usedBytes += Int(result.count)
+    liveBlockCount += 1
     return CompressedPage(segment: id, serial: serial, slot: slot, storedBytes: result.count)
   }
 
@@ -1345,6 +1357,7 @@ public struct CompressedSegment: ~Copyable {
     writeShard(ownerShardIndex, ownerShard)
     repairShardHeap(ownerShardIndex)
     usedBytes -= s.size
+    liveBlockCount -= 1
     return true
   }
 }

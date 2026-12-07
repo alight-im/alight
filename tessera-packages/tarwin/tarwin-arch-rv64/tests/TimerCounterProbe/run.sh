@@ -11,7 +11,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
-cpu=rv64,v=on,sstc=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
+cpu=rv64,smstateen=on,v=on,sstc=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "rv64 timer-counter: NOT RUN, no $qemu"
@@ -27,7 +27,7 @@ if kill -0 "$probe" 2>/dev/null; then
   wait "$probe" 2>/dev/null || true
 else
   wait "$probe" 2>/dev/null || true
-  echo "rv64 timer-counter: NOT RUN, $("$qemu" --version | head -n 1) has no Sstc, Zicfilp and Zicfiss; set RV64_QEMU to one that does"
+  echo "rv64 timer-counter: NOT RUN, $("$qemu" --version | head -n 1) has no Smstateen, Sstc, Zicfilp and Zicfiss; set RV64_QEMU to one that does"
   exit 0
 fi
 

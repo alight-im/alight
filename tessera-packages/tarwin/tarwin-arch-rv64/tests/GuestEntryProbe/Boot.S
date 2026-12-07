@@ -32,6 +32,7 @@
 .equ CSR_VSATP, 0x280
 .equ HSTATUS_SPV, 1 << 7
 .equ HSTATUS_SPVP, 1 << 8
+.equ HSTATUS_VSXL64, 2 << 32
 .equ SSTATUS_SPP, 1 << 8
 .equ ROUND_TRIP_BOUND, 256
 
@@ -99,6 +100,38 @@ _start:
     csrw CSR_VSATP, zero
     csrw CSR_HEDELEG, zero
     csrw CSR_HIDELEG, zero
+
+    /* Hypervisor-control publication is architectural evidence of its own:
+       the production writer must publish every control before hgatp, execute
+       the full fences and read back exactly the validated image on hardware
+       whose WARL implementation admits it. Most of the image is zero; word
+       zero is the minimum little-endian RV64 hstatus that admits guest entry
+       and hgatp remains the architectural Bare zero form. A trap in this
+       controlled sequence means the emulated hart lacks required state-enable
+       or hypervisor-control implementation evidence, which is missing machine
+       evidence rather than a successful control-flow probe. */
+    la t0, control_trap
+    csrw stvec, t0
+    la a0, control_image
+    li t0, HSTATUS_SPV | HSTATUS_VSXL64
+    sd t0, 0(a0)
+    call tarwin_rv64_write_hypervisor_control
+    la a0, control_capture
+    call tarwin_rv64_read_hypervisor_control
+    la a0, control_image
+    la a1, control_capture
+    li t1, 0
+1:  slli t2, t1, 3
+    add t3, a0, t2
+    ld t4, 0(t3)
+    add t3, a1, t2
+    ld t5, 0(t3)
+    FAIL_UNLESS_EQ t4, t5, 50
+    addi t1, t1, 1
+    li t0, 14
+    bne t1, t0, 1b
+    la t0, host_trap
+    csrw stvec, t0
 
     la a0, state
     li t1, 1
@@ -258,6 +291,13 @@ fail:
     j shutdown
 
 .balign 4
+control_trap:
+    la sp, stack_top
+    la a0, control_trap_message
+    call write_uart
+    j shutdown
+
+.balign 4
 host_trap:
     la sp, stack_top
     la a0, trap_message
@@ -311,11 +351,14 @@ tarwin_rv64_exception_dispatch:
 pass_message: .asciz "RV64-GUEST-ENTRY-EXACT\n"
 failure_message: .asciz "RV64-GUEST-ENTRY-FAILED check "
 trap_message: .asciz "RV64-GUEST-ENTRY-FAILED unexpected trap\n"
+control_trap_message: .asciz "RV64-HYPERVISOR-CONTROL-NOT-RUN required control or state-enable CSR unavailable\n"
 cost_message: .asciz "guest round trip instructions: "
 newline: .asciz "\n"
 
 .section .bss,"aw",@nobits
 .balign 16
+control_image: .zero 14 * 8
+control_capture: .zero 14 * 8
 state: .zero 39 * 8
 saved_sp: .zero 24
 round_trip: .zero 8

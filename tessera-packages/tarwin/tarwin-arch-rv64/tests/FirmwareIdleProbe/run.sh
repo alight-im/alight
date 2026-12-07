@@ -6,15 +6,16 @@
 # The hart must have what the suspend block holds and what the kernel runs
 # with: the Sstc timer comparator, an AIA interrupt file, the hypervisor
 # extension, landing pads and shadow stacks. QEMU has all of them from 9.2.
-# RV64_QEMU names the emulator to use (default: qemu-system-riscv64 on
-# PATH); one without them cannot run any of this, which is reported as not
-# run and is not a pass.
+# The CPU is explicitly asked for Smstateen because the production entry owns
+# the supervisor state-enable boundary. RV64_QEMU names the emulator to use
+# (default: qemu-system-riscv64 on PATH); one without them cannot run any of
+# this, which is reported as not run and is not a pass.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
 machine=virt,aia=aplic-imsic
-cpu=rv64,h=on,v=on,sstc=on,smaia=on,ssaia=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
+cpu=rv64,smstateen=on,h=on,v=on,sstc=on,smaia=on,ssaia=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "rv64 firmware idle: NOT RUN, no $qemu"
@@ -30,7 +31,7 @@ if kill -0 "$probe" 2>/dev/null; then
   wait "$probe" 2>/dev/null || true
 else
   wait "$probe" 2>/dev/null || true
-  echo "rv64 firmware idle: NOT RUN, $("$qemu" --version | head -n 1) has no hart with Sstc, AIA, Zicfilp and Zicfiss; set RV64_QEMU to one that does (9.2 or later)"
+  echo "rv64 firmware idle: NOT RUN, $("$qemu" --version | head -n 1) has no hart with Smstateen, H, Sstc, AIA, Zicfilp and Zicfiss; set RV64_QEMU to one that does (9.2 or later)"
   exit 0
 fi
 

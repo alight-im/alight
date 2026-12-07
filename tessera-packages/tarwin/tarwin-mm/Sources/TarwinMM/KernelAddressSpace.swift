@@ -385,7 +385,8 @@ public func validKernelDirectMapBlocks(
     previousEnd = block.physicalBase + block.length
   }
 
-  var currentBlock = -1
+  var blockIndex = 0
+  var blockUsed = false
   var requiredAny = false
   for unsafe entry in unsafe entries {
     guard let kind = entry.kind(), directMapRequiredKind(kind) else { continue }
@@ -393,24 +394,198 @@ public func validKernelDirectMapBlocks(
     let entryEnd = entry.base + entry.length
     var position = entry.base
     while position < entryEnd {
-      if unsafe currentBlock < 0
-        || position >= blocks[currentBlock].physicalBase + blocks[currentBlock].length
-      {
-        currentBlock += 1
-        guard currentBlock < blocks.count else { return false }
+      // Retire every block wholly before the required position. Because the
+      // end test is strict equality too, a block that ends exactly here can
+      // never hold the byte. Retiring rather than treating equality as
+      // coverage both rejects an empty interior block and makes the advance
+      // below strictly positive.
+      while blockIndex < blocks.count {
+        let retired = unsafe blocks[blockIndex]
+        guard position < retired.physicalBase + retired.length else {
+          guard blockUsed else { return false }
+          blockIndex += 1
+          blockUsed = false
+          continue
+        }
+        break
       }
-      let block = unsafe blocks[currentBlock]
+      guard blockIndex < blocks.count else { return false }
+      let block = unsafe blocks[blockIndex]
       let blockEnd = block.physicalBase + block.length
       // Sorted disjoint blocks make this a complete coverage proof: if this
       // block does not contain the required position, it was either an
       // unrelated extra block or coverage has a gap no later block can fill.
       guard block.physicalBase <= position, position < blockEnd else { return false }
+      blockUsed = true
       position = min(entryEnd, blockEnd)
     }
   }
   // Every supplied block must have contributed. A trailing block that covers
-  // no memory-map byte is not part of the physical-memory direct map.
-  return requiredAny && currentBlock == blocks.count - 1
+  // no memory-map byte is not part of the physical-memory direct map, and an
+  // interior empty block was rejected while being retired above.
+  return requiredAny && blockUsed && blockIndex == blocks.count - 1
+}
+
+/// Emit aligned small blocks over one byte range, or a large block for each
+/// aligned large window the contiguous range fills completely. The caller has
+/// already proved nonnegative power-of-two lengths and `start < end`; the
+/// arithmetic cannot wrap because memory-map extents are below §32's limit.
+private func emitDirectMapBlocksCovering(
+  start: UInt64, end: UInt64, smallLength: UInt64, largeLength: UInt64?,
+  emit: (UInt64, UInt64) -> Bool
+) -> Bool {
+  var position = start
+  while position < end {
+    guard let largeLength else {
+      var block = position / smallLength
+      let last = (end - 1) / smallLength
+      while true {
+        guard emit(block * smallLength, smallLength) else { return false }
+        guard block < last else { break }
+        block += 1
+      }
+      return true
+    }
+
+    let largeBase = position & ~(largeLength - 1)
+    let largeEnd = largeBase + largeLength
+    let chunkEnd = min(end, largeEnd)
+    if position == largeBase, chunkEnd == largeEnd {
+      // A large block is canonical only when the contiguous required run
+      // fills every byte it would alias. Sparse or edge memory takes the
+      // smaller form instead of widening ownership over unrelated holes.
+      guard emit(largeBase, largeLength) else { return false }
+    } else {
+      var block = position / smallLength
+      let last = (chunkEnd - 1) / smallLength
+      while true {
+        guard emit(block * smallLength, smallLength) else { return false }
+        guard block < last else { break }
+        block += 1
+      }
+    }
+    position = chunkEnd
+  }
+  return true
+}
+
+/// Visit the canonical direct-map plan once in ascending physical order.
+/// Uniform modes emit their one aligned block form wherever it contains a
+/// required byte. With aarch64 FEAT_LPA2, contiguous required memory that
+/// exactly fills aligned 64 GiB windows emits those windows as large blocks;
+/// memory at their edges or in holes emits only the contributing aligned
+/// 32 MiB blocks. Empty aligned blocks are absent and duplicates arising when
+/// two required runs share one small block are emitted once, exactly as
+/// `validKernelDirectMapBlocks` requires.
+// Invariant: each buffer is the caller's, valid for its count for the
+// duration of the call. Every emitted base is derived from validated map
+// extents below the section 32 physical-memory ceiling.
+private func forEachPlannedKernelDirectMapBlock(
+  entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>, smallLength: UInt64,
+  largeLength: UInt64?, emit: (UInt64, UInt64) -> Bool
+) -> Bool {
+  guard smallLength != 0, smallLength & (smallLength - 1) == 0,
+    unsafe validPhysicalMemoryMap(entries)
+  else { return false }
+  if let largeLength {
+    guard largeLength & (largeLength - 1) == 0, largeLength >= smallLength else { return false }
+  }
+
+  var havePrevious = false
+  var previousBase = UInt64.max
+  var previousLength = UInt64.max
+  func emitOnce(_ base: UInt64, _ length: UInt64) -> Bool {
+    if havePrevious, previousBase == base, previousLength == length { return true }
+    guard emit(base, length) else { return false }
+    previousBase = base
+    previousLength = length
+    havePrevious = true
+    return true
+  }
+
+  var requiredAny = false
+  var runOpen = false
+  var runStart: UInt64 = 0
+  var runEnd: UInt64 = 0
+  func flushRun() -> Bool {
+    guard runOpen else { return true }
+    let emitted = emitDirectMapBlocksCovering(
+      start: runStart, end: runEnd, smallLength: smallLength, largeLength: largeLength,
+      emit: emitOnce)
+    runOpen = false
+    return emitted
+  }
+
+  for unsafe entry in unsafe entries {
+    guard let kind = entry.kind() else { return false }
+    guard directMapRequiredKind(kind) else {
+      guard flushRun() else { return false }
+      continue
+    }
+    requiredAny = true
+    let entryEnd = entry.base + entry.length
+    if runOpen, entry.base == runEnd {
+      runEnd = entryEnd
+    } else {
+      guard flushRun() else { return false }
+      runOpen = true
+      runStart = entry.base
+      runEnd = entryEnd
+    }
+  }
+  guard flushRun() else { return false }
+  return requiredAny
+}
+
+/// Plan the physical half of the section 13.14 direct map into caller-owned
+/// fixed storage. The canonical kernel plan uses 32 MiB blocks on aarch64
+/// without FEAT_LPA2 and 1 GiB blocks on x64 and rv64. With aarch64 LPA2 it
+/// emits a 64 GiB block only for an aligned window contiguous required memory
+/// fills completely, and 32 MiB blocks for edge or sparse memory beside it.
+/// Every emitted block contributes at least one owned memory-map byte, blocks
+/// appear once in ascending order, and empty blocks are not emitted.
+///
+/// The function first counts the exact plan and publishes nothing when the
+/// output capacity is insufficient or the memory map is invalid. The second
+/// pass then writes the complete plan. It allocates nothing and costs one
+/// pass over memory-map descriptors plus emitted blocks in each phase.
+/// Returns the number of blocks written, or nil for invalid input or
+/// insufficient output capacity.
+// Invariant: `blocks` is the caller's fixed output storage, initialized for
+// its count during the call. No partial plan is published: the counting pass
+// proves capacity before the first output write.
+public func planKernelDirectMapBlocks(
+  entries: UnsafeBufferPointer<PhysicalMemoryMapEntry>,
+  into blocks: UnsafeMutableBufferPointer<KernelDirectMapBlock>,
+  architecture: MemoryArchitecture, aarch64LPA2: Bool = false
+) -> Int? {
+  let length = kernelDirectMapBlockLength(architecture, aarch64LPA2: aarch64LPA2)
+  guard length != 0 else { return nil }
+  let smallLength = architecture == .aarch64 ? UInt64(1) << 25 : length
+  let largeLength = architecture == .aarch64 && aarch64LPA2 ? length : nil
+  var required = 0
+  guard
+    unsafe forEachPlannedKernelDirectMapBlock(
+      entries: entries, smallLength: smallLength, largeLength: largeLength
+    ) { _, _ in
+      guard required < Int.max else { return false }
+      required += 1
+      return true
+    }, required <= blocks.count
+  else { return nil }
+
+  var written = 0
+  guard
+    unsafe forEachPlannedKernelDirectMapBlock(
+      entries: entries, smallLength: smallLength, largeLength: largeLength
+    ) { base, emittedLength in
+      guard written < blocks.count else { return false }
+      unsafe blocks[written] = KernelDirectMapBlock(physicalBase: base, length: emittedLength)
+      written += 1
+      return true
+    }, written == required
+  else { return nil }
+  return written
 }
 
 /// Boot-time validation of the landing-pad index. The ISA/build composition

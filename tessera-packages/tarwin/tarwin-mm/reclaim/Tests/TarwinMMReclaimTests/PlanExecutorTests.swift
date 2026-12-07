@@ -74,7 +74,7 @@ private func availability(
     // The first volatile object genuinely released twelve pages even though
     // the rung's page ask was six. Object-granular discard cannot split that
     // terminal unit, so the excess is certified rather than overreported.
-    RungStepResult(produced: rung == .purgeVolatile ? 12 : pages, atomicOvershoot: 6)
+    return RungStepResult(produced: rung == .purgeVolatile ? 12 : pages, atomicOvershoot: 6)
   }
   #expect(calls.count == 1)
   #expect(calls[0].0 == .purgeVolatile)

@@ -2,6 +2,7 @@ import KCore
 import Synchronization
 import TarwinMM
 import TarwinMMReclaim
+import TarwinMMVirtReclaim
 import TarwinSync
 
 /// What the memory-pressure thread needs of the machine beyond what the
@@ -106,6 +107,21 @@ public struct KernelMemoryPressureState: ~Copyable {
   /// selecting a newer low-utilization shard and never emptying either one.
   var evacuationWorkPending = false
   var evacuationVictim = -1
+  /// Evidence of the measured virt pressure-maintenance pass of the step
+  /// currently running, valid only under the pressure thread's turn and only
+  /// in compositions that wire `KernelMemoryReclaimOwnership`. The pass runs
+  /// before the service step so aging, reclamation and maintenance share one
+  /// physical epoch; the service's reclaim port then reads this stored
+  /// outcome rather than executing a second, independent memory mutation in
+  /// the same step. nil in a step means the pass did not run, which is never
+  /// reclamation exhaustion.
+  var measuredPass: KernelMemoryMeasuredPassReport?
+  /// The mechanism the service is told this step's pass produced: the first
+  /// productive rung in cost order when memory was freed, the first rung
+  /// that still has candidates when production was blocked rather than
+  /// absent (retried, never escalated past, decision RC-013), or `.exhausted`
+  /// exactly when no rung can produce memory.
+  var measuredMechanism: ReclaimMechanism?
 
   /// `victimSlots` holds one slot for each process record handed to
   /// `KernelMemoryPressure`; `events` is the jetsam evidence kept until its
@@ -193,6 +209,14 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// treated as immediately repeatable work.
   public let evacuationWorkRemains: Bool
 
+  /// Exact evidence of this step's measured virt pressure-maintenance pass in
+  /// a composition wiring `KernelMemoryReclaimOwnership`: aging, planning,
+  /// per-rung production and continuation, in one pass whose serialized epoch
+  /// the reclamation ladder and background maintenance shared. nil in the
+  /// compatibility composition or when backing ownership was absent, in which
+  /// case the legacy batch fields above carry the step's maintenance evidence.
+  public let measuredPass: KernelMemoryMeasuredPassReport?
+
   /// Whether the thread has nothing to do until it is woken. A step that only
   /// aged or compacted rests; one that left aging epochs, compaction quanta or
   /// footprint-limit terminations pending does not.
@@ -263,6 +287,10 @@ private func compressedPoolEvacuationVictim(
 public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @unchecked Sendable {
   let memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>
   let state: UnsafeMutablePointer<KernelMemoryPressureState>
+  /// The object space's immutable page size, captured before this pressure
+  /// value is published. Aging needs it on every legacy-clock pass and must
+  /// not take the memory lock merely to reread immutable geometry.
+  let memoryPageSize: UInt64
   let device: SwapDeviceClass
   let compressionColdThreshold: UInt8
   let recompressionColdThreshold: UInt8
@@ -273,6 +301,14 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   /// uses for reclaim planning so increasing pressure accelerates aging
   /// exactly as RC-026 requires.
   let agingWatermarks: ReclaimWatermarks?
+  /// The pinned ownership of the measured virt pressure-maintenance pass, or
+  /// nil in the compatibility composition whose reclamation is the legacy
+  /// one-mechanism `reclaimStep` and whose aging and maintenance are the
+  /// hand-rolled quanta below. Production composition wires this together
+  /// with `agingWatermarks`: the pass then owns aging, the ordered ladder
+  /// and background maintenance in one serialized epoch, and the legacy
+  /// aging and maintenance blocks of the step never run beside it.
+  let reclaimOwnership: UnsafePointer<KernelMemoryReclaimOwnership>?
 
   private let backend: Lock
   private let turn: KCore.KernelMutex<Lock>
@@ -307,16 +343,22 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     records: UnsafeMutableBufferPointer<PressureProcessRecord>,
     device: SwapDeviceClass, compressionColdThreshold: UInt8,
     recompressionColdThreshold: UInt8, swapColdThreshold: UInt8, backend: Lock,
-    agingWatermarks: ReclaimWatermarks? = nil
+    agingWatermarks: ReclaimWatermarks? = nil,
+    reclaimOwnership: UnsafePointer<KernelMemoryReclaimOwnership>? = nil
   ) {
     guard let slab = unsafe MemorySlab(records) else { return nil }
     unsafe self.memory = memory
     unsafe self.state = state
+    // The memory space is pinned but not yet published through this pressure
+    // value, so its immutable object-space geometry can be captured once here
+    // without competing with memory-owner mutation.
+    memoryPageSize = unsafe UInt64(memory.pointee.memory.objects.pageSize)
     self.device = device
     self.compressionColdThreshold = compressionColdThreshold
     self.recompressionColdThreshold = recompressionColdThreshold
     self.swapColdThreshold = swapColdThreshold
     self.agingWatermarks = agingWatermarks
+    unsafe self.reclaimOwnership = reclaimOwnership
     self.backend = backend
     turn = KCore.KernelMutex(backend: backend)
     self.records = slab
@@ -347,25 +389,32 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       swapColdThreshold: coldThreshold, backend: backend)
   }
 
-  /// The pressure thread's production coldness and aging policy: `cold`
-  /// gates resident compression, `coldest` gates both zstd recompression and
-  /// swap, and `agingWatermarks` is the free-page watermark triple of the
-  /// machine's reclaim ladder. Requiring the watermarks in this production
-  /// form makes the RC-026 pass-count clock part of composition rather than
-  /// an optional timer integration that can be forgotten.
-  // Invariant: as for the exact-threshold initializer above.
+  /// The pressure thread's production coldness, aging and measured-pass
+  /// policy: `cold` gates resident compression, `coldest` gates both zstd
+  /// recompression and swap, `agingWatermarks` is the free-page watermark
+  /// triple of the machine's reclaim ladder, and `reclaimOwnership` is the
+  /// pinned virt-pass ownership of `KernelMemoryReclaimOwnership`. Requiring
+  /// the watermarks and ownership together in this production form makes the
+  /// measured pass part of composition rather than an optional integration
+  /// that can be forgotten while the compatibility mechanism step silently
+  /// remains in use.
+  // Invariant: as for the exact-threshold initializer above; additionally
+  // `reclaimOwnership` is pinned for the life of the kernel and names storage
+  // reached only inside the memory owner's serialization.
   @_semantics("tarwin.context.any")
   public init?(
     memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
     state: UnsafeMutablePointer<KernelMemoryPressureState>,
     records: UnsafeMutableBufferPointer<PressureProcessRecord>,
     device: SwapDeviceClass, coldness: ColdnessThresholds, backend: Lock,
-    agingWatermarks: ReclaimWatermarks
+    agingWatermarks: ReclaimWatermarks,
+    reclaimOwnership: UnsafePointer<KernelMemoryReclaimOwnership>
   ) {
     unsafe self.init(
       memory: memory, state: state, records: records, device: device,
       compressionColdThreshold: coldness.cold, recompressionColdThreshold: coldness.coldest,
-      swapColdThreshold: coldness.coldest, backend: backend, agingWatermarks: agingWatermarks)
+      swapColdThreshold: coldness.coldest, backend: backend, agingWatermarks: agingWatermarks,
+      reclaimOwnership: reclaimOwnership)
   }
 
   /// Processes admitted and not yet retired.
@@ -863,17 +912,96 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     let loweredLimit = enforceLoweredFootprintLimit(host: host)
     overLimit += loweredLimit.terminated
 
+    // A composition with wired virt pass ownership runs the measured
+    // pressure-maintenance pass as this step's memory work: pass-count aging,
+    // the ordered reclamation ladder and the shared-epoch maintenance quantum
+    // in one serialized composition, before the service reads free memory and
+    // asks its reclaim port. The legacy aging clock and hand-rolled
+    // maintenance below then never run beside it: `takeEpoch` stays false and
+    // the continuation state the legacy quanta consume is never published.
+    let wiredOwnership = unsafe reclaimOwnership
+    let wiredPass = unsafe wiredOwnership != nil && agingWatermarks != nil
+    var measuredSummary: KernelMemoryMeasuredPassReport? = nil
+    if wiredPass, let ownership = unsafe wiredOwnership, let watermarks = agingWatermarks,
+      let thresholds = ColdnessThresholds(cold: compressionColdThreshold, coldest: swapColdThreshold)
+    {
+      // Access evidence must be inside the memory owner before the pass's
+      // aging join reads it: a failed collection skips the whole pass rather
+      // than letting one epoch age hot memory blind. Skipping is never
+      // reclamation exhaustion, so jetsam cannot escalate on a collection
+      // failure.
+      let collected = unsafe memory.pointee.serialized { host.collectMemoryAccesses() } ?? false
+      if !collected {
+        unsafe state.pointee.measuredPass = nil
+        unsafe state.pointee.measuredMechanism = nil
+      } else if let pass = unsafe memory.pointee.virtPressureMaintenancePass(
+        ownership: ownership.pointee, watermarks: watermarks,
+        swapEnabled: swapAllowed(device), thresholds: thresholds,
+        translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+        }
+      ) {
+        let outcome = pass.reclaim.outcome
+        let stateRecompressionContinuation = unsafe ownership.pointee.state.pointee
+          .recompressionContinuationPending
+        let stateEvacuationContinuation = unsafe ownership.pointee.state.pointee
+          .evacuationContinuationPending
+        let summary = KernelMemoryMeasuredPassReport(
+          ranAgingEpoch: pass.reclaim.ranAgingEpoch, goal: pass.reclaim.plan.goal,
+          purged: outcome.purged, evicted: outcome.evicted,
+          compressed: outcome.compressed, swapped: outcome.swapped,
+          freePagesAfter: pass.reclaim.freePagesAfter,
+          recompressionContinuationPending: pass.recompression?.continuationPending
+            ?? stateRecompressionContinuation,
+          evacuationContinuationPending: stateEvacuationContinuation)
+        measuredSummary = summary
+        let mechanism: ReclaimMechanism?
+        if let productive = summary.firstProductiveMechanism {
+          mechanism = productive
+        } else {
+          // Nothing was produced. Whether that is exhaustion or merely
+          // blocked memory is the exact candidate evidence of the same
+          // serialization (decision RC-013): a rung that still has
+          // candidates is retried by reporting it, never escalated past,
+          // while only a machine with no candidacy at all is exhausted.
+          mechanism = unsafe memory.pointee.serialized {
+            let availability = unsafe virtReclaimAvailability(
+              space: memory.pointee.memory.objects,
+              directory: ownership.pointee.directory.pointee,
+              thresholds: thresholds, swapEnabled: swapAllowed(device))
+            if availability.purgeVolatile.candidates != 0 { return .purgeVolatile }
+            if availability.evictCleanFile.candidates != 0 { return .evictCleanFile }
+            if availability.compressAnonymous.candidates != 0 { return .compress }
+            if swapAllowed(device), availability.swapCompressed.candidates != 0 { return .swap }
+            return .exhausted
+          } ?? nil
+        }
+        unsafe state.pointee.measuredPass = summary
+        unsafe state.pointee.measuredMechanism = mechanism
+        // Compression, purge and swap inside the pass changed the footprint
+        // of every process mapping the pages. Pool accounting itself was
+        // republished before the pass released the memory-owner serialization.
+        unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in
+          host.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)
+        }
+      } else {
+        unsafe state.pointee.measuredPass = nil
+        unsafe state.pointee.measuredMechanism = nil
+      }
+    }
+
     // RC-026's aging clock counts pressure-thread passes, not wall-clock
     // timer events. Advance it before the availability snapshot and reclaim
     // so the epoch's cooling is visible to compression candidacy in this very
     // pass. The first pass opens an epoch; thereafter critical memory ages on
     // every pass, warning memory every second pass and relaxed memory every
     // fourth pass. A compatibility composition without watermarks keeps the
-    // purely manual `kickAgingEpoch` clock.
+    // purely manual `kickAgingEpoch` clock. In the wired composition the
+    // pass's own clock is the only aging owner and this clock never advances.
     var automaticEpoch = false
-    if let agingWatermarks {
-      let pageSize = unsafe UInt64(memory.pointee.memory.objects.pageSize)
-      let freePages = pageSize == 0 ? 0 : freeMemory() / pageSize
+    if !wiredPass, let agingWatermarks {
+      let freePages = memoryPageSize == 0 ? 0 : freeMemory() / memoryPageSize
       automaticEpoch = unsafe state.pointee.agingClock.advance(
         freePages: freePages, watermarks: agingWatermarks)
     }
@@ -888,15 +1016,19 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       guard pending != 0 else { break }
       consumedNotice = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
     }
-    let takeEpoch = automaticEpoch || consumedNotice
+    // In the wired composition the pass clock is the only aging owner: an
+    // explicit notice is consumed so the counter cannot accumulate, but it
+    // cannot inject an epoch beside the pass.
+    let takeEpoch = !wiredPass && (automaticEpoch || consumedNotice)
 
     // Aging itself is also before reclaim. Cooling only in post-pass
     // maintenance would make the compression rung read stale hot ages and
     // could send a just-compressed block into background maintenance in the
     // same pass. Access-evidence collection is deliberately inside the same
     // memory-owner serialization as the halving: a failed collection skips
-    // the epoch rather than aging blind.
-    var aged = false
+    // the epoch rather than aging blind. The wired pass already aged inside
+    // its own serialized epoch when its clock opened one.
+    var aged = measuredSummary?.ranAgingEpoch ?? false
     if takeEpoch {
       aged = unsafe memory.pointee.serialized {
         guard host.collectMemoryAccesses() else { return false }
@@ -1010,6 +1142,14 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
               && moved.failed == 0
           }
         }
+        // Owner-aware recompression runs against the object space and pool
+        // directly so it can use the batch executor's exact victim ordering.
+        // That bypasses the composition methods whose deferred publication
+        // keeps pool-directory accounting synchronized, so republish the
+        // maintained absolute totals before this serialized maintenance edge
+        // ends. Evacuation does not change live bytes or block cardinality,
+        // but the republication is constant-time and harmless after movement.
+        unsafe memory.pointee.memory.republishCompressedPoolAccounting()
         return (
           aged: didAge, outcome: outcome, report: batchReport, workPending: workPending,
           evacuation: evacuationReport, evacuationVictim: evacuationVictim,
@@ -1037,6 +1177,14 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         }
       }
     }
+    if let measuredSummary {
+      // In the wired composition the pass's own continuation evidence decides
+      // whether bounded maintenance is owed a later quantum. The legacy
+      // batch fields stay nil because no hand-rolled quantum ran beside the
+      // pass; the summary carries the exact pass counts instead.
+      compactionWorkRemains = measuredSummary.recompressionContinuationPending
+      evacuationWorkRemains = measuredSummary.evacuationContinuationPending
+    }
     return KernelMemoryPressureStep(
       settled: settled, overLimit: overLimit, pressure: report,
       aged: aged, compaction: compaction, compactionReport: compactionReport,
@@ -1044,7 +1192,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       footprintLimitScanPending: loweredLimit.pending,
       compactionWorkRemains: compactionWorkRemains,
       evacuation: evacuation, evacuationVictim: evacuationVictim,
-      evacuationWorkRemains: evacuationWorkRemains)
+      evacuationWorkRemains: evacuationWorkRemains,
+      measuredPass: measuredSummary)
   }
 
   /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in
@@ -1087,6 +1236,14 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   @_semantics("tarwin.context.sleepable")
   fileprivate func reclaim<Host: MemoryPressureHost>(host: Host) -> ReclaimMechanism?
   where Host.MemoryLock == Lock {
+    // In the wired composition this step's measured pass already ran before
+    // the service step: aging, the ordered ladder and maintenance are one
+    // serialized epoch, and this port is the pass's exact outcome evidence
+    // rather than a second memory mutation. nil means the pass itself could
+    // not run, which the service must never read as exhaustion.
+    if unsafe reclaimOwnership != nil && agingWatermarks != nil {
+      return unsafe state.pointee.measuredMechanism
+    }
     let step = unsafe memory.pointee.reclaimStep(
       device: device, compressionColdThreshold: compressionColdThreshold,
       swapColdThreshold: swapColdThreshold, translations: host.translations

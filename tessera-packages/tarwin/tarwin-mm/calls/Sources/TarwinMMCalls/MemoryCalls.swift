@@ -21,9 +21,15 @@ public protocol MemoryCallContext {
   /// The caller's effective entitlement bits (TarwinEntitlement.effective).
   func callerEntitlements() -> UInt64
   /// Copy bytes in from user memory into caller-owned kernel storage; false
-  /// on fault. The fixed destination is the complete requested extent.
+  /// on fault. The fixed destination is the complete requested extent. Where
+  /// the caller's process has active user memory tagging, implementations
+  /// validate every touched granule's logical allocation tag before moving
+  /// the first byte of this copy, so a mismatch has the same all-or-nothing
+  /// boundary as a memory fault.
   func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool
-  /// Copy bytes out to user memory from caller-owned kernel storage; false on fault.
+  /// Copy bytes out to user memory from caller-owned kernel storage; false on
+  /// fault. Active user memory tagging validates destination granules with
+  /// write permission before the first byte is stored.
   func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool
   /// Mint a memory kernel object and install a handle for the caller; nil when
   /// the object allocator or caller's handle table is full.

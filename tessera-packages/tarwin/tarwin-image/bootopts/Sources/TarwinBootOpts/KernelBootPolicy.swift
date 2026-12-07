@@ -100,4 +100,12 @@ public struct KernelBootPolicy: Equatable, Sendable {
 
   /// Whether the kernel runs the extended startup self-check form.
   public var extendedStartupChecks: Bool { options.extendedStartupChecks }
+
+  /// The exact startup self-check coverage owed under this policy. Exposing
+  /// the plan here keeps compositions from independently rediscovering which
+  /// domains the train's one extended-check bit expands; construction is
+  /// fixed-size and allocation-free.
+  public var startupSelfChecks: KernelStartupSelfCheckPlan {
+    KernelStartupSelfCheckPlan(policy: self)
+  }
 }

@@ -2,6 +2,7 @@ import Foundation
 import Tarboot
 import TarbootSet
 import TarwinBoot
+import TarwinImage
 import TarwinImageLink
 import TarwinImageStage
 import Testing

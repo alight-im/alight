@@ -141,7 +141,8 @@ extension ProcessImageMemoryInstaller {
     guard count > 0, count <= Int(UInt32.max), slots.count == count, order.count == count,
       installed.count == count, handles.count == count, orderMarks.count == count,
       addresses.starts.count == count + 1, addresses.starts[0] == 0,
-      addresses.starts[count] == UInt64(addresses.words.count)
+      addresses.starts[count] == UInt64(addresses.words.count),
+      modules.usesBacking(moduleRecords)
     else { return .invalid }
     for at in 0..<count {
       guard addresses.starts[at] <= addresses.starts[at + 1] else { return .invalid }

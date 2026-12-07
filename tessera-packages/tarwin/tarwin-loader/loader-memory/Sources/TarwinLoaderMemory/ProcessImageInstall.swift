@@ -164,6 +164,22 @@ public protocol ProcessImageProvider {
   /// answers false when any block cannot be initialized; the installer then
   /// unloads the image and leaves the layout unpublished.
   mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool
+
+  /// Whether every persistent mutable extent the provider itself writes is
+  /// disjoint from `extent`. This is the ownership surface a process
+  /// composition uses when the provider is pinned beside an installer and a
+  /// process image set. `CatalogImageProvider` implements it for the
+  /// process's image-placement table; providers with no pinned mutable table
+  /// use the default true answer. Memory vended with one image remains the
+  /// resources contract of `find` and is checked separately for the image's
+  /// whole open lifetime.
+  func pinnedMemorySeparate(from extent: Range<UInt>) -> Bool
+}
+
+extension ProcessImageProvider {
+  /// Providers without persistent mutable lookup or placement storage have
+  /// no provider-owned extent that can overlap another process object.
+  public func pinnedMemorySeparate(from _: Range<UInt>) -> Bool { true }
 }
 
 /// The process an executable is launched as (section 11.2 step 1).
@@ -259,6 +275,11 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// composition evidence: later loads must not be retroactively treated as
   /// initial images when the main-thread area is made.
   var initialImageCount: Int?
+  /// The bootstrap-channel argument of the last complete initial-thread
+  /// preparation. This is installer-owned process-creation evidence; a
+  /// caller retrying or substituting the handoff never supplies the argument
+  /// against which admission is reproved.
+  var initialThreadBootstrap: UInt64?
 
   // Internal, never public: startup composition must read the exact open-image
   // evidence the installer owns. Callers outside the module cannot substitute
@@ -340,7 +361,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// Whether every byte extent pinned with an opened image is owned exactly.
   /// Provider memory is authoritative input for the whole open/install/close
   /// lifetime. Each mutable role must be disjoint from every other mutable
-  /// role and from the immutable file, module name, linkage evidence and
+  /// role and from the immutable file, module name, export evidence, linkage evidence and
   /// page-index evidence: resolution writes import words before binding,
   /// staging and protection plans are written during the load, and rollback
   /// reads the same evidence while it undoes those writes. Immutable inputs
@@ -419,6 +440,18 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       immutableIsSeparate(fromWrites: nameExtent),
       immutableIsSeparate(fromWrites: nodesExtent)
     else { return false }
+
+    if let exports = resources.exports {
+      guard let pinned = processImageInstallerPinnedMemoryExtents(
+        slots: slots, layout: layout, frame: frame),
+        exports.memoryDisjoint(from: pinned.slots), exports.memoryDisjoint(from: pinned.layout),
+        exports.memoryDisjoint(from: pinned.frame),
+        exports.memoryDisjoint(from: importsExtent), exports.memoryDisjoint(from: planExtent),
+        exports.memoryDisjoint(from: sharingExtent), exports.memoryDisjoint(from: relroExtent),
+        exports.memoryDisjoint(from: coverageExtent), exports.memoryDisjoint(from: outputExtent),
+        exports.memoryDisjoint(from: stagingExtent), exports.memoryDisjoint(from: dataExtent)
+      else { return false }
+    }
 
     if let validated = resources.validatedLink {
       guard

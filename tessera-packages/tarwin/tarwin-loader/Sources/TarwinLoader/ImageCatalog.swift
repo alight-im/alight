@@ -179,13 +179,17 @@ public struct ImageCatalog: ~Copyable {
 
   /// A catalog over storage pinned for its lifetime. `buckets` is a power
   /// of two of elements, at least one; `records` bounds the frameworks
-  /// installed or still held.
+  /// installed or still held. The two extents are proved disjoint before the
+  /// first write so index initialization cannot rewrite catalog records, or
+  /// the reverse.
   public init?(
     records: UnsafeMutableBufferPointer<ImageCatalogRecord>,
     buckets: UnsafeMutableBufferPointer<Int32>
   ) {
     guard !buckets.isEmpty, buckets.count.nonzeroBitCount == 1,
-      records.count <= Int(Int32.max)
+      records.count <= Int(Int32.max),
+      let recordsExtent = pinnedBufferExtent(records), let bucketsExtent = pinnedBufferExtent(buckets),
+      !recordsExtent.overlaps(bucketsExtent)
     else { return nil }
     self.records = records
     self.buckets = buckets
@@ -272,6 +276,17 @@ public struct ImageCatalog: ~Copyable {
       && records[hold.slot].state != .free && records[hold.slot].opens > 0
   }
 
+  /// Whether immutable input bytes are outside the catalog's two mutable
+  /// pinned extents. Insertion writes records and buckets, so borrowed name
+  /// or file bytes overlapping either extent would be rewritten by the very
+  /// operation meant to borrow them.
+  func inputDisjoint(_ input: UnsafeRawBufferPointer) -> Bool {
+    guard let inputExtent = relocationExtent(input.baseAddress, input.count),
+      let recordsExtent = pinnedBufferExtent(records), let bucketsExtent = pinnedBufferExtent(buckets)
+    else { return false }
+    return !inputExtent.overlaps(recordsExtent) && !inputExtent.overlaps(bucketsExtent)
+  }
+
   private func shared(_ slot: Int) -> ImageCatalogImage? {
     guard let image = records[slot].image, let built = records[slot].built else { return nil }
     return ImageCatalogImage(
@@ -284,7 +299,8 @@ public struct ImageCatalog: ~Copyable {
   public mutating func insert(name: UnsafeRawBufferPointer, file: UnsafeRawBufferPointer)
     -> ImageCatalogInsert
   {
-    guard !name.isEmpty, !file.isEmpty else { return .invalid }
+    guard !name.isEmpty, !file.isEmpty, inputDisjoint(name), inputDisjoint(file)
+    else { return .invalid }
     let hash = Self.hash(name)
     guard find(name, hash) < 0 else { return .duplicate }
     let slot = free

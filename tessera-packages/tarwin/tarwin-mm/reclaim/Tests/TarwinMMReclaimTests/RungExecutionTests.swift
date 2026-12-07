@@ -233,3 +233,121 @@ private func makeSwapRungDirectory(
     #expect(!report.complete)
   }
 }
+
+/// File policy runs before victim conversion: a full initial file is grown
+/// synchronously, the enlarged free-slot count caps conversion, and the
+/// original ladder assignment remains honestly incomplete when capacity is
+/// still smaller than the debt.
+@Test func governedSwapVictimRungGrowsThenCapsConversionToPublishedSlots() {
+  guard let geometry = SwapFileGeometry(stride: 4096, slots: 4, ceiling: 8),
+    var governor = SwapFileGovernor(device: .desktop, geometry: geometry)
+  else { Issue.record("governor"); return }
+  var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+  var slotRecords = [SwapSlot](repeating: SwapSlot(), count: 8)
+  records.withUnsafeMutableBufferPointer { recordBuffer in
+    slotRecords.withUnsafeMutableBufferPointer { slotBuffer in
+      guard var directory = makeSwapRungDirectory(records: recordBuffer, coldPages: 40)
+      else { Issue.record("directory"); return }
+      var ledger = SwapLedger(slots: slotBuffer, publishedSlots: 4)
+      for _ in 0..<4 {
+        guard ledger.publish(
+          compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim) != nil
+        else { Issue.record("publish"); return }
+      }
+
+      var extensions = 0
+      var budgets: [UInt32] = []
+      let governed = executeGovernedSwapVictimRung(
+        governor: &governor, ledger: &ledger, directory: &directory,
+        thresholds: machineColdnessThresholds(), pages: 8,
+        extendFile: { slots, bytes in
+          #expect(slots == 8)
+          #expect(bytes == 8 * 4096)
+          extensions += 1
+          return true
+        },
+        step: { _, _, budget in
+          budgets.append(budget)
+          var batch = ObjectSwapBatchReport()
+          batch.attempted = budget
+          batch.swapped = budget
+          batch.exhaustedCandidates = true
+          return SwapVictimBatchEvidence(
+            report: batch, liveBytes: 0, pageCount: 0, coldestAge: 255)
+        })
+
+      #expect(extensions == 1)
+      #expect(budgets == [4])
+      #expect(governor.geometry.slots == 8)
+      #expect(governed.freeSlots == 4)
+      #expect(!governed.geometryBlocked)
+      #expect(governed.rung.assigned == 8)
+      #expect(governed.rung.swapped == 4)
+      #expect(!governed.rung.complete)
+      if case .grew = governed.preparation {} else { Issue.record("growth evidence") }
+    }
+  }
+}
+
+/// Refused growth is not corruption and does not waste already published
+/// slots, but it cannot lend future capacity to the rung. Geometry mismatch,
+/// by contrast, blocks conversion before any victim revocation or encryption
+/// work is spent beside corrupt ownership evidence.
+@Test func governedSwapVictimRungDistinguishesCapacityRefusalFromGeometryFailure() {
+  guard let geometry = SwapFileGeometry(stride: 4096, slots: 16, ceiling: 32),
+    var governor = SwapFileGovernor(device: .server, geometry: geometry)
+  else { Issue.record("governor"); return }
+  var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+  var slotRecords = [SwapSlot](repeating: SwapSlot(), count: 32)
+  records.withUnsafeMutableBufferPointer { recordBuffer in
+    slotRecords.withUnsafeMutableBufferPointer { slotBuffer in
+      guard var directory = makeSwapRungDirectory(records: recordBuffer, coldPages: 40)
+      else { Issue.record("directory"); return }
+      var ledger = SwapLedger(slots: slotBuffer, publishedSlots: 16)
+      for _ in 0..<15 {
+        guard ledger.publish(
+          compressedBytes: 100, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim) != nil
+        else { Issue.record("publish"); return }
+      }
+
+      var calls = 0
+      let refused = executeGovernedSwapVictimRung(
+        governor: &governor, ledger: &ledger, directory: &directory,
+        thresholds: machineColdnessThresholds(), pages: 8,
+        extendFile: { _, _ in false },
+        step: { _, _, budget in
+          calls += 1
+          var batch = ObjectSwapBatchReport()
+          batch.attempted = budget
+          batch.swapped = budget
+          batch.exhaustedCandidates = true
+          return SwapVictimBatchEvidence(
+            report: batch, liveBytes: 0, pageCount: 0, coldestAge: 255)
+        })
+      #expect(calls == 1)
+      #expect(refused.preparation == .growthRefused(targetSlots: 32))
+      #expect(refused.freeSlots == 1)
+      #expect(refused.rung.swapped == 1)
+      #expect(!refused.geometryBlocked)
+
+        var shortRecords = [SwapSlot](repeating: SwapSlot(), count: 16)
+        shortRecords.withUnsafeMutableBufferPointer { shortBuffer in
+          var shortLedger = SwapLedger(slots: shortBuffer)
+          calls = 0
+          let blocked = executeGovernedSwapVictimRung(
+            governor: &governor, ledger: &shortLedger, directory: &directory,
+            thresholds: machineColdnessThresholds(), pages: 8,
+            extendFile: { _, _ in true },
+            step: { _, _, _ in
+              calls += 1
+              return SwapVictimBatchEvidence(
+                report: ObjectSwapBatchReport(), liveBytes: 0, pageCount: 0, coldestAge: 255)
+            })
+          #expect(calls == 0)
+          #expect(blocked.preparation == .inconsistentGeometry)
+          #expect(blocked.geometryBlocked)
+          #expect(blocked.rung.passes == 0)
+        }
+    }
+  }
+}

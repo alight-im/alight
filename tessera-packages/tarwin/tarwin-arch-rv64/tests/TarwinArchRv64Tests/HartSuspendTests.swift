@@ -98,6 +98,10 @@ import Testing
   #expect(try assembly("TRANSITION") == RvSuspendContextLayout.transition)
   #expect(try assembly("BANKS") == RvSuspendContextLayout.banks)
   #expect(try assembly("ENABLE_WORDS") == RvSuspendContextLayout.enableWords)
+  #expect(try assembly("HSTATEEN0") == RvSuspendContextLayout.hstateen0)
+  #expect(try assembly("HSTATEEN1") == RvSuspendContextLayout.hstateen1)
+  #expect(try assembly("HSTATEEN2") == RvSuspendContextLayout.hstateen2)
+  #expect(try assembly("HSTATEEN3") == RvSuspendContextLayout.hstateen3)
   #expect(try assembly("VIRTUAL") == RvSuspendContextLayout.registers)
   #expect(try assembly("SIZE") == RvSuspendContextLayout.size)
   // The enable registers the block can hold end inside it.

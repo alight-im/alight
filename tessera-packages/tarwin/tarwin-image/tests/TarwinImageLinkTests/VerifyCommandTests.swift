@@ -238,8 +238,11 @@ private func makeCLIAuthenticationFixture(
     let report = try runTarwinImageVerify(arguments: ["aarch64", fixture.image])
     let imageBytes = Array(try Data(contentsOf: URL(fileURLWithPath: fixture.image)))
     let verification = try verifyImageArtifact(imageBytes, architecture: .aarch64, role: .kernel)
+    let linkageWrites = try #require(verification.signedLinkageWriteCount)
     #expect(
-      report.contains("image-extent-bytes=\(verification.imageExtentBytes)\n")
+      report.contains("linkage-validation=signed-write-set-proven\n")
+        && report.contains("linkage-writes=\(linkageWrites)\n")
+        && report.contains("image-extent-bytes=\(verification.imageExtentBytes)\n")
         && report.contains("load-alignment=\(verification.strictestLoadAlignment)\n")
         && report.contains("segment-census-program-headers=")
         && report.contains("segment-census-loads=")
@@ -251,7 +254,8 @@ private func makeCLIAuthenticationFixture(
         && report.contains("segment-census-relro=")
         && report.contains("segment-census-note=")
         && report.contains("segment-census-other=")
-        && report.contains("trap-entries=\(verification.trapEntryCount)\n"))
+        && report.contains("trap-entries=\(verification.trapEntryCount)\n")
+        && report.contains("exports=\(verification.exportCount)\n"))
   }
 
   /// The command consumes independent finalization evidence as hexadecimal
@@ -531,8 +535,15 @@ private func makeCLIAuthenticationFixture(
         && lines.contains("devicekit-manager-signer=release")
         && lines.contains("libtessera-signer=release")
         && lines.contains("driver.0-signer=release")
+        && lines.contains("kernel-linkage-validation=signed-write-set-proven")
+        && lines.contains("init-linkage-validation=signed-write-set-proven")
+        && lines.contains("driver.0-linkage-validation=signed-write-set-proven")
         && lines.contains("kernel-trap-entries=\(proven.kernel.trapEntryCount)")
         && lines.contains("init-trap-entries=\(proven.initProcess.trapEntryCount)")
+        && lines.contains("kernel-exports=\(proven.kernel.exportCount)")
+        && lines.contains("libtessera-exports=\(proven.libTessera.exportCount)")
+        && lines.contains(
+          "libtessera-system-call-interval=0x\(String(proven.libTessera.singularExecutableInterval!.lowerBound, radix: 16)):0x\(String(proven.libTessera.singularExecutableInterval!.upperBound, radix: 16))")
         && lines.contains("verification=inventory-and-native-image-proofs-valid"))
   }
 

@@ -9,7 +9,8 @@
 // `enterRvFirmwareIdle`: the hart waits until its timer comparator fires,
 // and after a non-retentive state, in which firmware rewrites every
 // register, the callee-saved registers, the supervisor and hypervisor
-// CSRs, the interrupt file and the shadow stack are what they were.
+// CSRs (including hstateen0...3), the interrupt file and the shadow stack
+// are what they were.
 //
 // A nonzero return is a failure number, printed by Boot.S as two letters
 // ('a' is 0): the high and low four bits of the number.
@@ -48,7 +49,7 @@ let supervisorTimer: UInt64 = 1 << 5
 let idleTicks: UInt64 = 100_000
 /// The interrupt file run.sh's machine gives a hart has 255 identities.
 let interruptIdentities: UInt32 = 255
-let snapshotWords = 22
+let snapshotWords = 26
 
 @_cdecl("probe_boot")
 public func probeBoot() -> UInt64 {
@@ -112,9 +113,9 @@ public func probeBoot() -> UInt64 {
 }
 
 /// The registers a suspend block can hold, as Boot.S reads them.
-func state() -> InlineArray<22, UInt64> {
-  var words = InlineArray<22, UInt64>(repeating: 0)
-  // Invariant: The span covers the 22 words Boot.S stores and lives for the
+func state() -> InlineArray<26, UInt64> {
+  var words = InlineArray<26, UInt64>(repeating: 0)
+  // Invariant: The span covers the 26 words Boot.S stores and lives for the
   // call.
   var span = words.mutableSpan
   span.withUnsafeMutableBufferPointer { buffer in
@@ -123,7 +124,7 @@ func state() -> InlineArray<22, UInt64> {
   return words
 }
 
-func same(_ a: InlineArray<22, UInt64>, _ b: InlineArray<22, UInt64>) -> Bool {
+func same(_ a: InlineArray<26, UInt64>, _ b: InlineArray<26, UInt64>) -> Bool {
   var index = 0
   while index < snapshotWords {
     if a[index] != b[index] { return false }

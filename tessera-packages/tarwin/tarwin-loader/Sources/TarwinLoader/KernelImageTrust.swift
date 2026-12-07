@@ -25,6 +25,13 @@ public struct ImageTrustRoot {
   var certificate = UnsafeRawBufferPointer(start: nil, count: 0)
   var hash: UInt64 = 0
   var signerClass = LoaderSignerClass.tesseraRelease
+  /// Whether `certificate` is the pinned copy made by copying enrolment and
+  /// therefore returns to the same kernel allocator at withdrawal. Externally
+  /// pinned roots remain their caller's memory both while enrolled and after.
+  var certificateIsOwnedCopy = false
+  /// The byte count of the allocation returned for an owned copy. Allocators
+  /// may round a request; withdrawal returns exactly the extent they made.
+  var certificateAllocationCount = 0
   /// The next root of the same bucket, or of the free list.
   var chain = -1
 
@@ -61,11 +68,15 @@ public struct ImageTrustStore: ~Copyable {
   public var capacity: Int { roots.count }
 
   /// A store over storage pinned for its lifetime. `buckets` is a power of
-  /// two of elements; `roots` bounds the roots enrolled.
+  /// two of elements; `roots` bounds the roots enrolled. The two extents are
+  /// proved disjoint before the first write so bucket initialization cannot
+  /// rewrite a root record, or the reverse.
   public init?(
     roots: UnsafeMutableBufferPointer<ImageTrustRoot>, buckets: UnsafeMutableBufferPointer<Int32>
   ) {
-    guard !buckets.isEmpty, buckets.count.nonzeroBitCount == 1, roots.count <= Int(Int32.max)
+    guard !buckets.isEmpty, buckets.count.nonzeroBitCount == 1, roots.count <= Int(Int32.max),
+      let rootsExtent = pinnedBufferExtent(roots), let bucketsExtent = pinnedBufferExtent(buckets),
+      !rootsExtent.overlaps(bucketsExtent)
     else { return nil }
     self.roots = roots
     self.buckets = buckets
@@ -101,12 +112,21 @@ public struct ImageTrustStore: ~Copyable {
     return -1
   }
 
-  /// Enroll the DER bytes of a root certificate as `signerClass`. The bytes
-  /// stay pinned and unchanged until the root is withdrawn.
-  public mutating func enroll(_ certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass)
-    -> ImageTrustEnroll
-  {
-    guard !certificate.isEmpty else { return .invalid }
+  /// Whether immutable certificate input is outside the store's mutable
+  /// pinned extents. Enrolment writes a root and a bucket; bytes overlapping
+  /// either cannot also be the immutable root those writes record.
+  func inputDisjoint(_ input: UnsafeRawBufferPointer) -> Bool {
+    guard let inputExtent = relocationExtent(input.baseAddress, input.count),
+      let rootsExtent = pinnedBufferExtent(roots), let bucketsExtent = pinnedBufferExtent(buckets)
+    else { return false }
+    return !inputExtent.overlaps(rootsExtent) && !inputExtent.overlaps(bucketsExtent)
+  }
+
+  private mutating func enroll(
+    _ certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass,
+    ownedCopy: Bool, allocationCount: Int = 0
+  ) -> ImageTrustEnroll {
+    guard !certificate.isEmpty, inputDisjoint(certificate) else { return .invalid }
     let hash = Self.hash(certificate)
     guard find(certificate, hash) < 0 else { return .duplicate }
     let slot = free
@@ -115,6 +135,8 @@ public struct ImageTrustStore: ~Copyable {
     roots[slot].certificate = certificate
     roots[slot].hash = hash
     roots[slot].signerClass = signerClass
+    roots[slot].certificateIsOwnedCopy = ownedCopy
+    roots[slot].certificateAllocationCount = allocationCount
     let head = bucket(hash)
     roots[slot].chain = Int(buckets[head])
     buckets[head] = Int32(slot)
@@ -122,11 +144,41 @@ public struct ImageTrustStore: ~Copyable {
     return .enrolled
   }
 
-  /// Withdraw the root with these bytes; false when it is not enrolled.
-  public mutating func withdraw(_ certificate: UnsafeRawBufferPointer) -> Bool {
+  /// Enroll the DER bytes of a root certificate as `signerClass`. The bytes
+  /// stay pinned and unchanged until the root is withdrawn; they remain the
+  /// caller's memory after withdrawal.
+  public mutating func enroll(_ certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass)
+    -> ImageTrustEnroll
+  {
+    enroll(certificate, as: signerClass, ownedCopy: false)
+  }
+
+  /// Enroll a root certificate copy whose pinned memory this store must
+  /// return through `withdraw(_:memory:)`. This is the store half of copying
+  /// enrolment; callers use `KernelImageTrust.enrollPinnedRoot` rather than
+  /// marking memory owned by hand.
+  mutating func enrollOwnedCopy(
+    _ certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass,
+    allocationCount: Int
+  ) -> ImageTrustEnroll {
+    enroll(certificate, as: signerClass, ownedCopy: true, allocationCount: allocationCount)
+  }
+
+  /// Withdraw the root with these bytes; false when it is not enrolled or
+  /// the lookup bytes overlap the mutable store being written. When the root
+  /// was enrolled as a pinned copy, its memory is returned through `memory`
+  /// in the same operation. `memory` must be the pinned allocator that made
+  /// the copy; externally pinned roots are never passed to it.
+  public mutating func withdraw<Memory: ImageJudgementMemory>(
+    _ certificate: UnsafeRawBufferPointer, memory: inout Memory
+  ) -> Bool {
+    guard inputDisjoint(certificate) else { return false }
     let hash = Self.hash(certificate)
     let slot = find(certificate, hash)
     guard slot >= 0 else { return false }
+    let held = roots[slot].certificate
+    let ownedCopy = roots[slot].certificateIsOwnedCopy
+    let allocationCount = roots[slot].certificateAllocationCount
     let head = bucket(hash)
     var at = Int(buckets[head])
     if at == slot {
@@ -139,6 +191,11 @@ public struct ImageTrustStore: ~Copyable {
     roots[slot].chain = free
     free = slot
     count -= 1
+    if ownedCopy, let base = held.baseAddress {
+      memory.free(
+        UnsafeMutableRawBufferPointer(
+          start: UnsafeMutableRawPointer(mutating: base), count: allocationCount))
+    }
     return true
   }
 
@@ -152,7 +209,9 @@ public struct ImageTrustStore: ~Copyable {
 }
 
 /// Where a judgement's workspace comes from: zeroed or not, aligned to 16
-/// bytes, pinned until `free`; nil when there is none.
+/// bytes, pinned until `free`; nil when there is none. An allocation may be
+/// larger than requested, but ownership is exact: `free` receives the same
+/// extent `allocate` returned, never a shortened slice of it.
 public protocol ImageJudgementMemory {
   mutating func allocate(byteCount: Int) -> UnsafeMutableRawBufferPointer?
   mutating func free(_ memory: UnsafeMutableRawBufferPointer)
@@ -193,8 +252,10 @@ public struct KernelImageTrust: ~Copyable {
   /// The kernel's UTC clock, in seconds, as last told.
   public private(set) var now: Int64
 
-  /// Nil when `revocations` is not a canonical revocation member. The
-  /// buffers stay pinned and unchanged while the state holds them.
+  /// Nil when `revocations` is not a canonical revocation member, or when
+  /// the immutable feature, entitlement or revocation bytes overlap the
+  /// store's mutable root/bucket backing. The buffers stay pinned and
+  /// unchanged while the state holds them.
   public init?(
     machine: UInt16, addressLimit: UInt64, trustedFeatures: UnsafeRawBufferPointer,
     architectureBaselineSupported: Bool,
@@ -202,7 +263,10 @@ public struct KernelImageTrust: ~Copyable {
     train: LoaderTrainVersion, revocations: UnsafeRawBufferPointer, developerMode: Bool,
     now: Int64, store: consuming ImageTrustStore
   ) {
-    guard let list = RevocationWireList(revocations) else { return nil }
+    guard let list = RevocationWireList(revocations),
+      store.inputDisjoint(trustedFeatures), store.inputDisjoint(authorizedEntitlements),
+      store.inputDisjoint(revocations)
+    else { return nil }
     self.machine = machine
     self.addressLimit = addressLimit
     self.trustedFeatures = trustedFeatures
@@ -242,11 +306,15 @@ public struct KernelImageTrust: ~Copyable {
 
   /// Install a later revocation member (section 25.3 rule 4). It is refused
   /// unless it is canonical, of the same or a later train, and revokes
-  /// everything the current one does: a list never forgets.
+  /// everything the current one does: a list never forgets. The member's
+  /// bytes become immutable trust input, so they must be outside both the
+  /// trust store's mutable records and the catalog records whose epoch the
+  /// installation advances.
   public mutating func install(
     revocations bytes: UnsafeRawBufferPointer, advancing catalog: inout ImageCatalog
   ) -> ImageTrustChange {
-    guard let update = RevocationWireList(bytes),
+    guard store.inputDisjoint(bytes), catalog.inputDisjoint(bytes),
+      let update = RevocationWireList(bytes),
       revocationWireUpdatePermitted(current: revocations, update: update)
     else { return .refused }
     revocations = update
@@ -283,21 +351,36 @@ public struct KernelImageTrust: ~Copyable {
   }
 
   /// Enroll a root (section 25.3 rule 3). A certified installation takes
-  /// no user-enrolled platform key (section 25.5 rule 1).
+  /// no user-enrolled platform key (section 25.5 rule 1). The borrowed root
+  /// bytes must be outside both mutable index owners whose state the epoch
+  /// edge covers: the trust store and the catalog advanced with it.
   public mutating func enroll(
     root certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass,
     advancing catalog: inout ImageCatalog
   ) -> ImageTrustEnroll {
-    guard signerClass != .userPlatform || installationKind == .standard else { return .invalid }
+    guard signerClass != .userPlatform || installationKind == .standard,
+      catalog.inputDisjoint(certificate)
+    else { return .invalid }
     let enrolled = store.enroll(certificate, as: signerClass)
     if enrolled == .enrolled { catalog.advanceEpoch() }
     return enrolled
   }
 
-  public mutating func withdraw(
-    root certificate: UnsafeRawBufferPointer, advancing catalog: inout ImageCatalog
+  /// Withdraw the exact enrolled root bytes. A change invalidates catalog
+  /// judgements; an unknown root is exactly `.unchanged`. Lookup input
+  /// overlapping either mutable index is refused because the withdrawal
+  /// writes both the store and the catalog epoch. If the root was enrolled
+  /// from boot transport, the pinned copy made at enrolment returns through
+  /// `memory` in the same state edge, so rotation cannot accumulate copies
+  /// of roots that no longer decide trust. `memory` must be the pinned
+  /// allocator whose `allocate` made that copy.
+  public mutating func withdraw<Memory: ImageJudgementMemory>(
+    root certificate: UnsafeRawBufferPointer, advancing catalog: inout ImageCatalog,
+    memory: inout Memory
   ) -> ImageTrustChange {
-    guard store.withdraw(certificate) else { return .unchanged }
+    guard store.inputDisjoint(certificate), catalog.inputDisjoint(certificate)
+    else { return .refused }
+    guard store.withdraw(certificate, memory: &memory) else { return .unchanged }
     catalog.advanceEpoch()
     return .changed
   }
@@ -305,9 +388,14 @@ public struct KernelImageTrust: ~Copyable {
   /// Enroll a root whose bytes came from the boot handoff. The handoff's
   /// memory is transport, not trust storage: the bytes are copied into one
   /// pinned kernel block before enrolment, so later reuse or corruption of
-  /// the handoff cannot change the root the store means. On success the copy
-  /// is the trust state's for the kernel's life; every failure leaves no
-  /// copy and does not advance the catalog's epoch.
+  /// the handoff cannot change the root the store means. The copy block is
+  /// proved disjoint from both the handoff and the store's root/bucket
+  /// storage before its first write. Because successful enrolment advances
+  /// the catalog whose opens borrow the same immutable root later, that copy
+  /// must also be outside the catalog's record/bucket storage. On success
+  /// the copy is trust memory exactly until withdrawal, which returns it
+  /// through the same allocator; every failure leaves no copy and does not
+  /// advance the catalog's epoch.
   public mutating func enrollPinnedRoot<Memory: ImageJudgementMemory>(
     root certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass,
     copyingWith memory: inout Memory, advancing catalog: inout ImageCatalog
@@ -323,10 +411,27 @@ public struct KernelImageTrust: ~Copyable {
       memory.free(block)
       return .memory
     }
-    block.copyMemory(from: certificate)
-    let pinned = UnsafeRawBufferPointer(start: start, count: certificate.count)
-    switch enroll(root: pinned, as: signerClass, advancing: &catalog) {
-    case .enrolled: return .enrolled
+    let pinnedBlock = UnsafeMutableRawBufferPointer(start: start, count: certificate.count)
+    let pinned = UnsafeRawBufferPointer(pinnedBlock)
+    // The copy itself is the first write of enrolment. The entire allocated
+    // extent is owned until withdrawal, including allocator padding after the
+    // certificate bytes, so all of it must be disjoint from the handoff it
+    // reads and the root/bucket/catalog state enrolment later writes.
+    let allocation = UnsafeRawBufferPointer(block)
+    guard disjointRelocationInput(certificate, memory: block), store.inputDisjoint(allocation),
+      catalog.inputDisjoint(allocation)
+    else {
+      memory.free(block)
+      return .memory
+    }
+    pinnedBlock.copyMemory(from: certificate)
+    // Enrollment is direct store insertion so the ownership bit is exact:
+    // externally pinned roots are never returned to this allocator, while
+    // this copy is returned exactly once if the root is later withdrawn.
+    switch store.enrollOwnedCopy(pinned, as: signerClass, allocationCount: block.count) {
+    case .enrolled:
+      catalog.advanceEpoch()
+      return .enrolled
     case .duplicate:
       memory.free(block)
       return .duplicate

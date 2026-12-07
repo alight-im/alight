@@ -84,7 +84,7 @@ private final class PressurePassHarness {
     _read { yield compositionPointer.pointee.objects }
   }
 
-  init?(poolShardCount: Int = 1) {
+  init?(poolShardCount: Int = 1, publishedSwapSlots: Int? = nil) {
     guard poolShardCount > 0, poolShardCount <= PressurePassHarness.maximumPoolShards
     else { return nil }
     objectRecords.initialize(repeating: MemoryObjectRecord())
@@ -142,7 +142,8 @@ private final class PressurePassHarness {
       else { return nil }
       poolPointer.initialize(to: consume pool)
     }
-    ledgerPointer.initialize(to: SwapLedger(slots: swapSlots))
+    ledgerPointer.initialize(to: SwapLedger(
+      slots: swapSlots, publishedSlots: publishedSwapSlots))
     keyPointer.initialize(to: consume key)
     tablePointer.initialize(to: table)
     workspacePointer.initialize(to: ZstdWorkspace())
@@ -280,7 +281,9 @@ private final class PressurePassHarness {
     clock: inout AgingClock,
     freePages: UInt64,
     watermarks: ReclaimWatermarks,
-    freePagesAfter: UInt64
+    freePagesAfter: UInt64,
+    swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
+    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil
   ) -> ReclaimPassReport {
     withDirectorResult { director in
       executeVirtPressurePass(
@@ -314,6 +317,8 @@ private final class PressurePassHarness {
         },
         director: director,
         invalidate: { _ in true },
+        swapFileGovernor: swapFileGovernor,
+        extendSwapFile: extendSwapFile,
         measureFreePages: { freePagesAfter })
     }
   }
@@ -523,6 +528,66 @@ final class VirtPressurePassTests: XCTestCase {
         harness.pageMatches(object, page: page, marker: UInt8(0x40 + page)),
         "page \(page) bytes must survive compression and swap exactly")
     }
+  }
+
+  /// The measured pressure pass composes swap-file growth with write-out in
+  /// the same rung: occupied initial capacity triggers extension before the
+  /// victim batch, and the newly published slots carry compressed pages whose
+  /// ownership still changes through the virt transfer edge.
+  func testPressurePassGrowsSwapFileBeforeInheritingIntoSwap() {
+    guard let harness = PressurePassHarness(publishedSwapSlots: 4),
+      let marks = passWatermarks(),
+      let geometry = SwapFileGeometry(stride: 4096, slots: 4, ceiling: 8),
+      var governor = SwapFileGovernor(device: .server, geometry: geometry)
+    else { return XCTFail("fixture") }
+    guard let object = harness.space.create(kind: .anonymous, pages: 4) else {
+      return XCTFail("create")
+    }
+    for page in 0..<4 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: UInt8(0x70 + page)))
+    }
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+
+    var clock = AgingClock()
+    let compression = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+    XCTAssertEqual(compression.outcome.compressed, 4)
+    for _ in 0..<7 {
+      _ = executePoolAgingEpoch(
+        space: harness.space, directory: &harness.directoryPointer.pointee,
+        withPoolSegment: { index, body in
+          guard index == harness.poolSegment else { return false }
+          body(&harness.poolPointer.pointee)
+          return true
+        })
+    }
+
+    // Every initially published slot is already backing other compressed
+    // memory. Growth therefore has to happen before this pass's write-out can
+    // produce anything, not after conversion has already selected slots.
+    for _ in 0..<4 {
+      XCTAssertNotNil(harness.ledgerPointer.pointee.publish(
+        compressedBytes: 16, logicalBytes: 4096, tagged: false, codec: .lz4Reclaim))
+    }
+    var growth: [(slots: UInt64, bytes: UInt64)] = []
+    let swap = withUnsafeMutablePointer(to: &governor) { governorPointer in
+      harness.runPass(
+        clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10,
+        swapFileGovernor: governorPointer,
+        extendSwapFile: { slots, bytes in
+          growth.append((slots, bytes))
+          return true
+        })
+    }
+    XCTAssertEqual(growth.count, 1)
+    XCTAssertEqual(growth.first?.slots, 8)
+    XCTAssertEqual(swap.outcome.compressed, 0)
+    XCTAssertEqual(swap.outcome.swapped, 4)
+    for page in 0..<4 {
+      XCTAssertEqual(harness.space.faultBacking(object, page: page), .swapped)
+    }
+    XCTAssertEqual(harness.ledgerPointer.pointee.publishedSlotCount(), 8)
+    XCTAssertEqual(governor.geometry.slots, 8)
   }
 
   /// Reclamation and background recompression are both aging consumers, but

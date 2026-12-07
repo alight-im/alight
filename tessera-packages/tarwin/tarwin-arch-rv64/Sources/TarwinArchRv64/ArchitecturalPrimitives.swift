@@ -310,10 +310,17 @@
   /// Invalidate G-stage translations of one guest-physical page, every such
   /// page of one VMID, or every VM when both inputs are zero. The caller owns
   /// VMID selection and cross-hart coordination; this is the architected
-  /// fence on the executing hart only.
+  /// fence on the executing hart only. `mode` is the VM's x4 translation
+  /// mode because the same guest-physical address is outside the operand's
+  /// architectural width on narrower modes.
   @_semantics("tarwin.context.any")
-  @unsafe public func invalidateRv64GuestPhysicalTranslations(gpa: UInt64, vmid: UInt16) -> Bool {
-    guard let operands = rvHfenceGvmaOperands(gpa: gpa, vmid: vmid) else { return false }
+  @unsafe public func invalidateRv64GuestPhysicalTranslations(
+    gpa: UInt64,
+    vmid: UInt16,
+    mode: Rv64GuestTranslationMode = .sv48x4
+  ) -> Bool {
+    guard let operands = rvHfenceGvmaOperands(gpa: gpa, vmid: vmid, mode: mode)
+    else { return false }
     hfenceGvma(operands.rs1, operands.rs2)
     return true
   }

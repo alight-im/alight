@@ -1,12 +1,16 @@
 #!/bin/sh
-# Execute the rv64 hard-lockup counter source live: the package's Swift,
-# compiled as kernel code is, discovers, programs, starts, claims, re-arms
-# and disarms a hardware performance counter through the SBI PMU extension,
-# and the counter's overflow reaches the supervisor as the local
-# counter-overflow interrupt. The probe's own machine-mode firmware
+# Execute the rv64 hard-lockup and performance-session counter machines
+# live: the package's Swift, compiled as kernel code is, discovers, programs,
+# starts, claims, stops, re-arms, releases and disarms hardware performance
+# counters through the SBI PMU extension, and their overflow reaches the
+# supervisor as the shared local counter-overflow interrupt. The probe's own
+# machine-mode firmware
 # (Monitor.S, Monitor.swift) answers the SBI calls over the hart's real
 # machine counter registers; the overflow, scountovf and LCOFIP are the
-# hardware's. The hart must implement the counters and Sscofpmf, which QEMU
+# hardware's. The profiling half also exercises ownership attribution and
+# the stop, shared acknowledge and restart ordering of
+# `PerformanceCounters.swift`. The hart must implement the counters and
+# Sscofpmf, which QEMU
 # has from 8.1; the counter width must admit the probe's period. RV64_QEMU
 # names the emulator to use (default: qemu-system-riscv64 on PATH); one
 # without the counters cannot run any of this, which is reported as not
@@ -53,4 +57,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'RV64-HARD-LOCKUP' "$out/qemu.log" >/dev/null
 
-echo "rv64 hard lockup: counter discovery, overflow interrupt, claim ordering, re-arm and disarm passed"
+echo "rv64 hard lockup and profiling counters: discovery, shared overflow interrupts, claim ordering, profiling restart, re-arm, release and disarm passed"

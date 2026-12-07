@@ -52,7 +52,7 @@ private func tld1(imports: [(slot: UInt64, module: String, symbol: String)]) -> 
 struct ClosureImageFixture {
   static let base: UInt64 = 0x10000
   static let textAt = 512
-  static let textBytes = 16
+  static let textBytes = 32
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 4096
@@ -74,7 +74,7 @@ struct ClosureImageFixture {
 
   init(
     imports: [(slot: UInt64, module: String, symbol: String)], exports: [String],
-    tls: Bool = false
+    tls: Bool = false, processEntry: Bool = false
   ) throws {
     let records = tld1(imports: imports)
     var file = [UInt8](repeating: 0, count: Self.notesAt)
@@ -90,6 +90,17 @@ struct ClosureImageFixture {
     put(64, 52, 2)
     put(56, 54, 2)
     put(tls ? 6 : 5, 56, 2)
+    if processEntry {
+      // `_tarwin_process_start` on x64: the five bytes before the aligned
+      // ENDBR64 landing pad are `mov eax, <startup type tag>`. The tiny text
+      // segment is otherwise inert fixture content; installation proves the
+      // signed shape without executing it.
+      let entry = Self.base + UInt64(Self.textAt + 16)
+      put(entry, 24, 8)
+      file[Self.textAt + 11] = 0xb8
+      put(UInt64(TarwinProcessEntry.typeTag), Self.textAt + 12, 4)
+      put(0xfa1e_0ff3, Self.textAt + 16, 4)
+    }
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
@@ -279,7 +290,8 @@ final class ClosureImage {
   let fileCopy: UnsafeMutableRawBufferPointer
   let nameCopy: UnsafeMutableRawBufferPointer
   let validated: LinkValidatedImage
-  let exports: ImageExportIndex
+  let exports: ImageExportIndex?
+  let exportRecordStorage: UnsafeMutableBufferPointer<ImageExportRecord>
   let code: NativeExecutableSegment
   let pageNodes: UnsafeBufferPointer<BlakeCv>
   let admission: LoaderExecutionAdmission
@@ -343,9 +355,17 @@ final class ClosureImage {
       names: UnsafeMutableRawBufferPointer(start: exportNames.baseAddress, count: need.nameBytes),
       metadata: UnsafeMutableRawBufferPointer(
         start: exportMetadata.baseAddress, count: need.metadataBytes))
-    guard let exports = ImageExportIndex(inspected, file: file, machine: ElfMachine.x64, storage: storage)
-    else { return nil }
-    self.exports = exports
+    if inspected.entry == 0 {
+      guard let exports = ImageExportIndex(inspected, file: file, machine: ElfMachine.x64, storage: storage)
+      else { return nil }
+      self.exports = exports
+    } else {
+      // Executables have no export index: nothing imports the root, and its
+      // startup entry is exactly what the framework export indexer refuses.
+      self.exports = nil
+    }
+    exportRecordStorage = UnsafeMutableBufferPointer(
+      start: exportRecords.baseAddress, count: need.exports)
 
     guard let pageCapacity = NativePageIndex.capacity(fileBytes: file.count)
     else { return nil }
@@ -397,7 +417,7 @@ private struct NullFeatureProvider: CPUFeatureByteProvider {
 /// The batch provider: vends prebuilt resources by module name, reserves real
 /// placements in the test address space, fails placement after a set count and
 /// makes the production plain x64 binder. Every call is logged in order.
-private final class ClosureProvider: ProcessImageProvider {
+private final class ClosureProvider: ExecutableProcessImageProvider {
   typealias Machine = ClosureMachine
   typealias Binder = PlainImageBinder<NullFeatureProvider>
 
@@ -409,6 +429,7 @@ private final class ClosureProvider: ProcessImageProvider {
   }
 
   var images: [String: (LoaderExecutionAdmission, ProcessImageResources<ClosureMachine>)] = [:]
+  var executable: (LoaderExecutionAdmission, ProcessImageResources<ClosureMachine>)?
   var events: [Event] = []
   var nextBase: UInt64 = 1 << 43
   var placementsLeft = Int.max
@@ -419,6 +440,10 @@ private final class ClosureProvider: ProcessImageProvider {
   var lateTLSFailuresLeft = 0
   var space: UnsafePointer<UserAddressSpace>?
   var firstCodeState: UnsafeMutablePointer<ImageCodeState>?
+  /// Test-owned persistent mutable provider memory, when a composition test
+  /// deliberately gives the provider one. Production catalog providers use
+  /// their placement table here; the batch provider otherwise has none.
+  var pinnedMemory: UnsafeMutableRawBufferPointer?
 
   private func scratch(_ bytes: Int) -> UnsafeMutableRawBufferPointer {
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(bytes, 1), alignment: 16)
@@ -435,6 +460,12 @@ private final class ClosureProvider: ProcessImageProvider {
     let key = module.map { String(UnicodeScalar($0)) }.joined()
     guard let found = images[key] else { return .missing }
     images.removeValue(forKey: key)
+    return .found(found.0, found.1)
+  }
+
+  func findExecutable(_ file: UnsafeRawBufferPointer) -> ProcessImageExecutable<ClosureMachine> {
+    guard let found = executable else { return .refused(.invalid) }
+    executable = nil
     return .found(found.0, found.1)
   }
 
@@ -516,6 +547,12 @@ private final class ClosureProvider: ProcessImageProvider {
       return false
     }
     return true
+  }
+
+  func pinnedMemorySeparate(from extent: Range<UInt>) -> Bool {
+    guard let pinnedMemory else { return true }
+    return loaderMemorySeparate(
+      loaderMemoryExtent(pinnedMemory.baseAddress, pinnedMemory.count), extent)
   }
 }
 
@@ -642,14 +679,14 @@ final class ProcessImageClosureLoadTests: XCTestCase {
   /// Resources for one image, in memory the test owns.
   private func resources(
     for image: ClosureImage, token: UInt64, imports: Int,
-    objects: UnsafePointer<MemoryObjectSpace>
+    objects: UnsafePointer<MemoryObjectSpace>, exports: Bool = true
   ) -> ProcessImageResources<ClosureMachine> {
     let pages = Int(reservationBytes / 4096)
     return ProcessImageResources(
       file: UnsafeRawBufferPointer(image.fileCopy),
       code: image.code,
       name: UnsafeRawBufferPointer(start: image.nameCopy.baseAddress, count: image.name.utf8.count),
-      exports: image.exports,
+      exports: exports ? image.exports : nil,
       importAddresses: {
         let buffer = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: max(imports, 1))
         buffer.initialize(repeating: 0)
@@ -745,7 +782,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     installer: inout ProcessImageMemoryInstaller<ArrayPort, ClosureProvider>,
     closure: inout [LinkClosureImage], slots: [Int], order: [LoaderImageLoadStep],
     starts: [UInt64], moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
-    modules: inout ImageModuleTable, overlapModuleRecordsWithWords: Bool = false
+    modules: inout ImageModuleTable, overlapModuleRecordsWithWords: Bool = false,
+    foreignModuleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>? = nil
   ) -> (ProcessImageClosureInstall, [ProcessImageInstalled?], [UInt64], [ImageModuleHandle?]) {
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
     words.initialize(repeating: 0)
@@ -766,6 +804,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
                     recordEvidence = UnsafeMutableBufferPointer(
                       start: UnsafeMutableRawPointer(base).assumingMemoryBound(
                         to: ImageModuleRecord.self), count: 1)
+                  } else if let foreignModuleRecords {
+                    recordEvidence = foreignModuleRecords
                   } else {
                     recordEvidence = moduleRecords
                   }
@@ -855,6 +895,67 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
     XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
+  // Exact backing means both extent bounds, not merely the same first
+  // record. A prefix shares the table's base but is not the backing the
+  // table writes, so it is malformed before memory work begins.
+  func testAPrefixOfTheModuleBackingIsNotTheBatchWitness() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let prefix = UnsafeMutableBufferPointer<ImageModuleRecord>(
+      start: records.baseAddress, count: records.count - 1)
+
+    let (result, installed, _, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, moduleRecords: records, modules: &modules,
+      foreignModuleRecords: prefix)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(modules.count, 0)
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
+  // The raw memory batch has the same backing-witness boundary as the
+  // composed publication edge. A foreign record buffer is malformed input
+  // before the first placement or resolution write; ownership of the caller's
+  // opens has not moved, so they remain open exactly once.
+  func testAForeignModuleBackingWitnessIsInvalidBeforeMemoryBatchWork() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let foreign = moduleTable()
+    defer { foreign.deallocate() }
+
+    let (result, installed, _, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, moduleRecords: records, modules: &modules,
+      foreignModuleRecords: foreign)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(modules.count, 0)
     XCTAssertEqual(installer.openCount, 2)
     for slot in opened.slots { installer.close(slot) }
   }
@@ -952,6 +1053,37 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       return
     }
     XCTAssertEqual(harness.provider.events, [.giveBack(9)])
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  // Export records are immutable resolution evidence for the image's whole
+  // open lifetime. Import words are written before binding, so letting those
+  // writable words share export storage would let resolution rewrite the
+  // evidence it is resolving against. Adoption refuses before consuming a
+  // slot or cache hold.
+  func testOpenRefusesImportMemoryAliasingTheExportIndex() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let fixture = try? ClosureImageFixture(
+        imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["object"]),
+      let image = ClosureImage(fixture: fixture, name: "aaa", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixture does not build") }
+    var imageResources = resources(
+      for: image, token: 11, imports: 1, objects: UnsafePointer(harness.objects))
+    imageResources.importAddresses = UnsafeMutableBufferPointer<UInt64>(
+      start: UnsafeMutableRawPointer(image.exportRecordStorage.baseAddress!).assumingMemoryBound(
+        to: UInt64.self),
+      count: 1)
+    harness.provider.images["aaa"] = (image.admission, imageResources)
+
+    let opened = Array("aaa".utf8).withUnsafeBytes { installer.open(module: $0) }
+
+    guard case .refused(.invalid) = opened else {
+      XCTFail("import memory aliasing the export index was opened")
+      return
+    }
+    XCTAssertEqual(harness.provider.events, [.giveBack(11)])
     XCTAssertEqual(installer.openCount, 0)
   }
 
@@ -1770,9 +1902,12 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       moduleRecords.initialize(repeating: ImageModuleRecord())
       registrations = .allocate(capacity: registrationCount)
       registrations.initialize(repeating: ProcessImageRecord())
-      process = ProcessImageSet(
-        entries: entries, frames: frames, modules: moduleRecords,
-        registrations: registrations)
+      guard
+        let made = ProcessImageSet<Installer>(
+          entries: entries, frames: frames, modules: moduleRecords,
+          registrations: registrations)
+      else { fatalError("publication test storage overlaps") }
+      process = made
     }
 
     deinit {
@@ -1977,5 +2112,577 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(installer.openCount, 2)
     installer.close(opened.slots[0])
     installer.close(opened.slots[1])
+  }
+
+  // LD-142's cost contract applied to the batch memory installer: placing,
+  // resolving and installing a closure is work over the images the batch
+  // adds, never a scan of the modules the process already holds. The two
+  // scale points run the identical batch; they differ only in how many
+  // committed modules the process table carries before it starts. What may
+  // grow is the depth of the table's binary searches and the records moved
+  // to keep it sorted, not an inspection of the held images.
+  func testBatchMemoryInstallCostDoesNotGrowWithModulesAlreadyLoaded() throws {
+    func batchCost(held: Int) throws -> UInt64 {
+      var best: UInt64 = .max
+      for _ in 0..<3 {
+        guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+        var installer = harness.installer()
+        guard
+          let opened = openedClosure(harness, installer: &installer)
+        else { throw XCTSkip("closure fixtures do not build") }
+        var closure = opened.closure
+        let records = moduleTable(capacity: held + 4)
+        defer { records.deallocate() }
+        var modules = ImageModuleTable(records: records)
+
+        // Commit `held` unrelated modules the batch never imports. Their
+        // names are pinned for the run because the table borrows them; all
+        // share the fixture's metadataless export index, which any
+        // reservation may name.
+        var heldNames: [UnsafeMutableRawBufferPointer] = []
+        defer { for name in heldNames { name.deallocate() } }
+        for index in 0..<held {
+          let bytes = [UInt8]("held\(index)".utf8)
+          let copy = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: bytes.count, alignment: 1)
+          copy.initializeMemory(as: UInt8.self, repeating: 0)
+          copy.copyBytes(from: bytes)
+          heldNames.append(copy)
+          var committed = false
+          copy.withUnsafeBytes { name in
+            if case .reserved(let handle) = modules.reserve(name: name) {
+              committed = modules.bind(
+                handle, exports: opened.images[0].exports!,
+                base: UInt64(0x3000_0000 + index * 0x2_0000)) == .bound
+            }
+          }
+          guard committed else { throw XCTSkip("held module did not commit") }
+        }
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        let (result, _, _, _) = runBatch(
+          installer: &installer, closure: &closure, slots: opened.slots,
+          order: opened.order, starts: opened.starts, moduleRecords: records,
+          modules: &modules)
+        let cost = DispatchTime.now().uptimeNanoseconds - start
+        XCTAssertEqual(result, .installed)
+        best = min(best, cost)
+      }
+      return best
+    }
+
+    let few = try batchCost(held: 0)
+    let many = try batchCost(held: 192)
+    // Nearly two hundred committed modules against none: a resolution or
+    // install that reread the held set for each image or import would cost
+    // orders of magnitude more, while the measured growth is two binary
+    // searches deepened by eight bits and a few kilobytes of record moves.
+    XCTAssertLessThan(many, few * 8, "0 held: \(few) ns, 192 held: \(many) ns")
+  }
+
+  /// Discovery is the acquisition half of the same closure: duplicate imports
+  /// open one framework, transitive imports open its dependencies, and the
+  /// shaped output is sorted for the existing batch planner. Empty executable
+  /// identity sorts first, then `aaa`, then its dependent `bbb`.
+  func testDiscoveryOpensATransitiveClosureOnceAndShapesBatchInput() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let aaaFixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
+      let bbbFixture = try? ClosureImageFixture(
+        imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"]),
+      let rootFixture = try? ClosureImageFixture(
+        imports: [
+          (ClosureImageFixture.importSlot(0), "bbb", "other"),
+          (ClosureImageFixture.importSlot(1), "bbb", "other"),
+        ], exports: ["entryObject"]),
+      let aaa = ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes),
+      let bbb = ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes),
+      let root = ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixtures do not build") }
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 3, imports: 2, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 4, registrations: 3)
+
+    let entries = UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>.allocate(capacity: 4)
+    let buckets = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let chains = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let sorted = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let images = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: 4)
+    let slots = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
+    let moduleImages = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: 4)
+    let starts = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 5)
+    buckets.initialize(repeating: 0)
+    chains.initialize(repeating: 0)
+    sorted.initialize(repeating: 0)
+    slots.initialize(repeating: -1)
+    starts.initialize(repeating: 0)
+    defer {
+      starts.deallocate(); moduleImages.deallocate(); slots.deallocate(); images.deallocate()
+      sorted.deallocate(); chains.deallocate(); buckets.deallocate(); entries.deallocate()
+    }
+
+    let result = installer.discoverLinkClosure(
+      root: rootSlot, process: owner.process,
+      storage: LinkClosureDiscoveryStorage(
+        entries: entries, buckets: buckets, chains: chains, sorted: sorted,
+        images: images, slots: slots, moduleImages: moduleImages, importStarts: starts))
+
+    XCTAssertEqual(result, .discovered(count: 3))
+    XCTAssertEqual(installer.openCount, 3)
+    XCTAssertEqual((0..<3).map { slots[$0] }.filter { $0 >= 0 }.count, 3)
+    XCTAssertEqual((0..<4).map { starts[$0] }, [0, 2, 2, 3])
+    XCTAssertEqual(moduleImages[0].name.count, 0)
+    XCTAssertEqual(String(decoding: (0..<moduleImages[1].name.count).map { moduleImages[1].name[$0] }, as: UTF8.self), "aaa")
+    XCTAssertEqual(String(decoding: (0..<moduleImages[2].name.count).map { moduleImages[2].name[$0] }, as: UTF8.self), "bbb")
+
+    for index in 0..<3 where slots[index] >= 0 { installer.close(slots[index]) }
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// A missing dependency is a discovery refusal, not a partially owned
+  /// closure: dependency images opened before the failure are closed, while
+  /// the caller's root remains open because discovery never opened it.
+  func testMissingDiscoveryClosesOnlyImagesDiscoveryOpened() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let bbbFixture = try? ClosureImageFixture(
+        imports: [(ClosureImageFixture.importSlot(0), "absent", "object")], exports: ["other"]),
+      let rootFixture = try? ClosureImageFixture(
+        imports: [(ClosureImageFixture.importSlot(0), "bbb", "other")], exports: ["entryObject"]),
+      let bbb = ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes),
+      let root = ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixtures do not build") }
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 3, imports: 1, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 4, registrations: 3)
+    let entries = UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>.allocate(capacity: 4)
+    let buckets = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let chains = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let sorted = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+    let images = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: 4)
+    let slots = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
+    let moduleImages = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: 4)
+    let starts = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 5)
+    buckets.initialize(repeating: 0)
+    chains.initialize(repeating: 0)
+    sorted.initialize(repeating: 0)
+    slots.initialize(repeating: -1)
+    starts.initialize(repeating: 0)
+    defer {
+      starts.deallocate(); moduleImages.deallocate(); slots.deallocate(); images.deallocate()
+      sorted.deallocate(); chains.deallocate(); buckets.deallocate(); entries.deallocate()
+    }
+
+    let result = installer.discoverLinkClosure(
+      root: rootSlot, process: owner.process,
+      storage: LinkClosureDiscoveryStorage(
+        entries: entries, buckets: buckets, chains: chains, sorted: sorted,
+        images: images, slots: slots, moduleImages: moduleImages, importStarts: starts))
+
+    XCTAssertEqual(result, .missing)
+    XCTAssertEqual(installer.openCount, 1)
+    installer.close(rootSlot)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// Backing storage of one composed process-image loader. Unlike the
+  /// publication helper this fixture deliberately does not construct a second
+  /// `ProcessImageSet`: the composition under test is the sole owner of these
+  /// extents.
+  private final class ProcessCompositionStorage {
+    let entries: UnsafeMutableBufferPointer<ProcessImageEntry<Int>?>
+    let frames: UnsafeMutableBufferPointer<ProcessImageFrame<Int>?>
+    let moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>
+    let registrations: UnsafeMutableBufferPointer<ProcessImageRecord>
+
+    init(images: Int = 4, registrations registrationCount: Int = 3) {
+      entries = .allocate(capacity: images)
+      frames = .allocate(capacity: images)
+      moduleRecords = .allocate(capacity: images)
+      moduleRecords.initialize(repeating: ImageModuleRecord())
+      registrations = .allocate(capacity: registrationCount)
+      registrations.initialize(repeating: ProcessImageRecord())
+    }
+
+    deinit {
+      registrations.deallocate()
+      moduleRecords.deallocate()
+      frames.deallocate()
+      entries.deallocate()
+    }
+  }
+
+  private func makeComposition(
+    _ harness: Harness, storage: ProcessCompositionStorage,
+    context: ImageInitializerContext = .processMainThread
+  ) -> ProcessImageLoader<ArrayPort, ClosureProvider>? {
+    ProcessImageLoader(
+      protected: harness.protected, provider: harness.provider, slots: harness.slots,
+      objects: UnsafePointer(harness.objects), space: UnsafePointer(harness.space),
+      layout: harness.layout, frame: harness.frame, entries: storage.entries,
+      frames: storage.frames, modules: storage.moduleRecords,
+      registrations: storage.registrations, context: context)
+  }
+
+  /// Pinned storage for the complete discover-plan-install-publish edge.
+  /// The test owns every buffer explicitly, matching the kernel contract;
+  /// the operation itself allocates nothing.
+  private final class ClosureLoadStorageFixture {
+    let storage: LinkClosureLoadStorage
+    private var releases: [() -> Void] = []
+
+    init(capacity: Int = 4, edgeCapacity: Int = 8, importCapacity: Int = 8) {
+      var releaseBuffers: [() -> Void] = []
+      func allocate<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+        let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
+        releaseBuffers.append { buffer.deallocate() }
+        return buffer
+      }
+      let entries = allocate(LinkClosureDiscoveryEntry.self, capacity)
+      let buckets = allocate(UInt32.self, capacity)
+      let chains = allocate(UInt32.self, capacity)
+      let sorted = allocate(UInt32.self, capacity)
+      let images = allocate(LinkClosureImage.self, capacity)
+      let slots = allocate(Int.self, capacity)
+      let moduleImages = allocate(LinkModuleImage.self, capacity)
+      let starts = allocate(UInt64.self, capacity + 1)
+      let edges = allocate(LoaderDependencyEdge.self, edgeCapacity)
+      let nodes = allocate(LoaderDependencyNode.self, capacity)
+      let order = allocate(LoaderImageLoadStep.self, capacity)
+      let indegree = allocate(UInt32.self, capacity)
+      let queue = allocate(UInt32.self, capacity)
+      let edgeStarts = allocate(UInt32.self, capacity + 1)
+      let words = allocate(UInt64.self, importCapacity)
+      let handles = allocate(ImageModuleHandle?.self, capacity)
+      let orderMarks = allocate(UInt32.self, capacity)
+      let installed = allocate(ProcessImageInstalled?.self, capacity)
+      let closureRecords = allocate(ProcessImageRecords.self, capacity)
+      buckets.initialize(repeating: 0)
+      chains.initialize(repeating: 0)
+      sorted.initialize(repeating: 0)
+      slots.initialize(repeating: -1)
+      starts.initialize(repeating: 0)
+      indegree.initialize(repeating: 0)
+      queue.initialize(repeating: 0)
+      edgeStarts.initialize(repeating: 0)
+      words.initialize(repeating: 0)
+      handles.initialize(repeating: nil)
+      orderMarks.initialize(repeating: 0)
+      installed.initialize(repeating: nil)
+      storage = LinkClosureLoadStorage(
+        discovery: LinkClosureDiscoveryStorage(
+          entries: entries, buckets: buckets, chains: chains, sorted: sorted,
+          images: images, slots: slots, moduleImages: moduleImages, importStarts: starts),
+        edges: edges, nodes: nodes, order: order, indegree: indegree, queue: queue,
+        edgeStarts: edgeStarts, importWords: words, handles: handles,
+        orderMarks: orderMarks, installed: installed, closureRecords: closureRecords)
+      releases = releaseBuffers
+    }
+
+    deinit { for release in releases.reversed() { release() } }
+  }
+
+  /// The complete operation is not three separate pieces of loader policy:
+  /// discovery, dependency planning, memory installation and publication run
+  /// as one edge whose output is ordinary process state. The executable root
+  /// is launched through the executable path while both frameworks share the
+  /// batch's placement-first resolution.
+  func testCompleteClosureOperationPublishesExecutableAndFrameworks() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    let aaaFixture = try ClosureImageFixture(imports: [], exports: ["object"])
+    let bbbFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"])
+    let rootFixture = try ClosureImageFixture(
+      imports: [
+        (ClosureImageFixture.importSlot(0), "bbb", "other"),
+        (ClosureImageFixture.importSlot(1), "bbb", "other"),
+      ], exports: ["entryObject"], processEntry: true)
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let bbb = try XCTUnwrap(
+      ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes))
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 3, imports: 2, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 4, registrations: 3)
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = installer.loadLinkClosure(
+      root: rootSlot, process: &owner.process, storage: pinned.storage,
+      moduleRecords: owner.moduleRecords)
+
+    XCTAssertEqual(result, .published(first: 0, count: 3))
+    XCTAssertEqual(owner.process.count, 3)
+    XCTAssertEqual(installer.openCount, 3)
+    for name in ["aaa", "bbb"] {
+      guard case .loaded = owner.moduleState(name) else {
+        XCTFail("\(name) was not published as a loaded module")
+        return
+      }
+    }
+    XCTAssertTrue(harness.layout.pointee.hasSurplus)
+    owner.process.unloadAll(installer: &installer)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// A cycle is a linkage refusal before any placement or publication. The
+  /// composed edge still owns exactly what discovery opened: the two
+  /// frameworks close, while the caller's root remains open because batch
+  /// ownership never transferred.
+  func testCompleteClosureOperationCycleClosesDiscoveryButNotTheRoot() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    let aaaFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "bbb", "other")], exports: ["object"])
+    let bbbFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"])
+    let rootFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")],
+      exports: ["entryObject"], processEntry: true)
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let bbb = try XCTUnwrap(
+      ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes))
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 1, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 3, imports: 1, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 4, registrations: 3)
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = installer.loadLinkClosure(
+      root: rootSlot, process: &owner.process, storage: pinned.storage,
+      moduleRecords: owner.moduleRecords)
+
+    XCTAssertEqual(result, .cyclic)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertEqual(installer.openCount, 1)
+    installer.close(rootSlot)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// The process composition is the kernel-held edge the audit calls for:
+  /// one object owns the process image set and the installer, admits the
+  /// executable, discovers its transitive frameworks and publishes all three
+  /// as one atomic initial load. No caller assembles those pieces separately.
+  func testProcessImageLoaderStartsExecutableClosureAtomically() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let aaaFixture = try ClosureImageFixture(imports: [], exports: ["object"])
+    let bbbFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"])
+    let rootFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "bbb", "other")],
+      exports: ["entryObject"], processEntry: true)
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let bbb = try XCTUnwrap(
+      ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes))
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+    harness.provider.executable = (
+      root.admission,
+      resources(for: root, token: 3, imports: 1, objects: UnsafePointer(harness.objects), exports: false))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = composition.startExecutable(
+      file: UnsafeRawBufferPointer(root.fileCopy), owner: ProcessImageOwner(process: 7, jobCeiling: 0),
+      storage: pinned.storage, moduleRecords: processStorage.moduleRecords)
+
+    XCTAssertEqual(result, .published(first: 0, count: 3))
+    XCTAssertEqual(composition.images.count, 3)
+    XCTAssertEqual(composition.installer.openCount, 3)
+    for name in ["aaa", "bbb"] {
+      let state = Array(name.utf8).withUnsafeBytes { composition.images.modules.state(of: $0) }
+      guard case .loaded = state else {
+        XCTFail("\(name) was not published as a loaded module")
+        return
+      }
+    }
+    XCTAssertTrue(harness.layout.pointee.hasSurplus)
+
+    composition.unloadAllImages()
+    XCTAssertEqual(composition.images.count, 0)
+    XCTAssertEqual(composition.installer.openCount, 0)
+  }
+
+  /// The provider's own lifetime storage is part of the composition's
+  /// ownership proof, not invisible state behind the installer interface.
+  /// A placement table overlapping the process entry table would let a
+  /// randomized placement rewrite the very image visibility the load later
+  /// publishes, so no composition is made over that backing.
+  func testProcessImageLoaderRefusesProviderMemoryOverlappingProcessTables() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let processStorage = ProcessCompositionStorage()
+    let overlapping = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(processStorage.entries.baseAddress), count: 1)
+    harness.provider.pinnedMemory = overlapping
+
+    if case .some = makeComposition(harness, storage: processStorage) {
+      XCTFail("provider memory overlapping process storage still composed")
+    }
+    harness.provider.pinnedMemory = nil
+    if case .none = makeComposition(harness, storage: processStorage) {
+      XCTFail("independent provider memory did not compose")
+    }
+  }
+
+  /// A late framework load is the same graph edge with a different root.
+  /// The composition opens the requested framework itself, discovers the
+  /// transitive dependency underneath it and publishes the whole closure in
+  /// dependency order under loading-thread context; it is not an executable
+  /// load with the entry check merely skipped. TLS-capable images also prove
+  /// that every image in the batch goes through existing-thread TLS
+  /// initialization before the operation answers.
+  func testProcessImageLoaderLoadsLateFrameworkClosureAtomically() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let aaaFixture = try ClosureImageFixture(imports: [], exports: ["object"], tls: true)
+    let bbbFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"],
+      tls: true)
+    let cccFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "bbb", "other")], exports: ["rootObject"],
+      tls: true)
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let bbb = try XCTUnwrap(
+      ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes))
+    let ccc = try XCTUnwrap(
+      ClosureImage(fixture: cccFixture, name: "ccc", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["ccc"] = (
+      ccc.admission, resources(for: ccc, token: 3, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage, context: .loadingThread) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    XCTAssertTrue(harness.layout.pointee.reserveSurplus())
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = Array("ccc".utf8).withUnsafeBytes {
+      composition.loadFrameworkClosure(
+        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords)
+    }
+
+    XCTAssertEqual(result, .published(first: 0, count: 3))
+    XCTAssertEqual(composition.images.count, 3)
+    XCTAssertEqual(composition.installer.openCount, 3)
+    XCTAssertEqual(harness.provider.lateTLSCalls, 3)
+    for name in ["aaa", "bbb", "ccc"] {
+      let state = Array(name.utf8).withUnsafeBytes { composition.images.modules.state(of: $0) }
+      guard case .loaded = state else {
+        XCTFail("\(name) was not published as a loaded module")
+        return
+      }
+    }
+
+    composition.unloadAllImages()
+    XCTAssertEqual(composition.images.count, 0)
+    XCTAssertEqual(composition.installer.openCount, 0)
+  }
+
+  /// Atomicity includes the edge before batch ownership transfer. A missing
+  /// transitive import never reaches installation, but because the
+  /// composition itself opened the executable root it must close that root
+  /// rather than leaving a half-started process image behind.
+  func testProcessImageLoaderMissingImportClosesTheRootItOpened() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let rootFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "absent", "object")],
+      exports: ["entryObject"], processEntry: true)
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    harness.provider.executable = (
+      root.admission,
+      resources(for: root, token: 3, imports: 1, objects: UnsafePointer(harness.objects), exports: false))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = composition.startExecutable(
+      file: UnsafeRawBufferPointer(root.fileCopy), owner: ProcessImageOwner(process: 7, jobCeiling: 0),
+      storage: pinned.storage, moduleRecords: processStorage.moduleRecords)
+
+    XCTAssertEqual(result, .loadRefused(.missing))
+    XCTAssertEqual(composition.images.count, 0)
+    XCTAssertEqual(composition.installer.openCount, 0)
   }
 }

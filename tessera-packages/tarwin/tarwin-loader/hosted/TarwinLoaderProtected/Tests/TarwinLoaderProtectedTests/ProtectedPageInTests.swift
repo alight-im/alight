@@ -25,9 +25,13 @@ func protectedData(cpus: Int = 1, images: Int = 4) throws -> HostedProtectedData
   let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
   let layout = try XCTUnwrap(
     ResourceRightsDirectoryLayout(slotCount: 8, kindCount: 4, maximumRights: 0xff))
+  // The protected record tables reserve backing slot zero as the
+  // speculation-safe sacrificial record, so usable capacity is one less than
+  // the backing the capacity arguments allocate. Ask for one backing slot
+  // more than the records the test uses.
   return try XCTUnwrap(
     HostedProtectedData(
-      machine: machine, imageCapacity: images, processCapacity: 1, resources: layout))
+      machine: machine, imageCapacity: images + 1, processCapacity: 2, resources: layout))
 }
 
 func named(_ naming: CodeSigningNaming) throws -> CodeSigningReference {

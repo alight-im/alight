@@ -66,6 +66,10 @@ enum TarwinArchRv64Overview {
         Context switching owns the complete architectural thread state selected by the machine: integer registers, program counter, privilege status, floating-point state and vector state. Firmware idle states are explicit about context loss. A retentive state wakes with state intact; a non-retentive state reports context loss and the next thread switch reloads floating-point and vector state rather than pretending the sleeping hart preserved it.
         """#)
 
+        DocText(#"""
+        Stopped-vCPU state is equally explicit. The hypervisor assembly boundary captures and publishes the eleven architectural VS-system words in the fixed transfer order — vsstatus, vsie, vstvec, vsscratch, vsepc, vscause, vstval, vsip, vsatp, vstimecmp and htimedelta — with the five reserved transfer words zeroed. Swift admits the value only after UXL, dirty-summary, interrupt-delegation, vector-control, timer and machine-shape validation; publication is all-or-nothing at the register-set boundary and finishes with vsstatus so no partial image is treated as a runnable guest. Guest scalar floating-point and RVV state uses the same exact eager copy discipline as ordinary thread state, with whole-register moves made only after vstart is controlled and with heterogeneous VLEN refused rather than truncated.
+        """#)
+
         DocText("Native-probe architecture boundary").docHeading(1).tocID("native-probes")
 
         DocText(#"""
@@ -95,5 +99,20 @@ enum TarwinArchRv64Overview {
         DocText(#"""
         New architecture work lands with three pieces together: the exact implementation, host behavioral or parity tests for every portable edge, and probe evidence when the behavior depends on real privilege transitions or hardware ordering. Documentation belongs in this DocKit shard. A probe that cannot run prints missing-evidence output rather than success, and stale audit text is corrected only after checking the current implementation and probes rather than copied forward.
         """#)
+
+        DocLink(
+            title: "rv64 translation and guest-physical memory ownership — `tarwin/arch/rv64/translation`.",
+            destination: "doc:tarwin/arch/rv64/translation"
+        )
+
+        DocLink(
+            title: "rv64 performance counters — `tarwin/arch/rv64/performance-counters`.",
+            destination: "doc:tarwin/arch/rv64/performance-counters"
+        )
+
+        DocLink(
+            title: "rv64 supervisor-domain memory protection — `tarwin/arch/rv64/supervisor-domains`.",
+            destination: "doc:tarwin/arch/rv64/supervisor-domains"
+        )
     }
 }

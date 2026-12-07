@@ -134,15 +134,15 @@
 96:
 .endm
 
-/* Tarwin never runs user mode with pointer masking enabled: its user/kernel
-   address-half proofs, frame validation and copy predicates are exact
-   architectural canonical-address facts, not facts about addresses after
-   pointer masking's ignore transformation. senvcfg.PMM is otherwise
-   firmware-inherited state. Every hart entry therefore writes the
-   architecturally always legal disabled value and proves that the WARL field
-   accepted it before any user execution can be published. Bits 33...32 are
-   PMM: encoding 01 is reserved, 10 masks seven bits and 11 masks sixteen.
-   Zero is the only Tarwin state.
+/* User pointer masking starts disabled on every hart entry. senvcfg is
+   firmware-inherited state, so an arbitrary tag interpretation must never
+   become the first user ABI. This is initialization, not a refusal of Supm:
+   after boot composition publishes each thread's exact mode through the
+   senvcfg read/modify/write/readback primitive before that thread returns to
+   user mode. The copy boundary then applies the architectural ignore
+   transformation itself because supervisor SUM accesses do not use the user
+   mode's mask. Bits 33...32 are PMM: encoding 01 is reserved, 10 masks seven
+   bits and 11 masks sixteen. Zero is the only state this boot edge owns.
 
    Straight-line code: a0 and a1 are preserved. Clobbers t0 and t1. */
 .macro TARWIN_RV64_DISABLE_USER_POINTER_MASKING
@@ -151,6 +151,30 @@
     csrr t1, senvcfg
     and t1, t1, t0
     bnez t1, tarwin_rv64_bad_boot
+.endm
+
+/* Smstateen/Ssstateen: user mode starts with no access to extension state
+   outside the FS/VS contract. sstateen0...3 are written zero at every hart
+   entry and read back exactly. A read-only one bit means user mode can reach
+   custom, Zcmt or future extension state that Tarwin neither contexts nor
+   admits, so the hart is bad boot evidence rather than a weaker machine.
+   Numeric CSR addresses keep this contract independent of assembler extension
+   spelling: 0x10c...0x10f are sstateen0...sstateen3.
+
+   Straight-line code. Preserves a0/a1 and clobbers t0...t2. */
+.macro TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES
+    csrw 0x10c, zero
+    csrw 0x10d, zero
+    csrw 0x10e, zero
+    csrw 0x10f, zero
+    csrr t0, 0x10c
+    csrr t1, 0x10d
+    or t0, t0, t1
+    csrr t1, 0x10e
+    or t0, t0, t1
+    csrr t1, 0x10f
+    or t0, t0, t1
+    bnez t0, tarwin_rv64_bad_boot
 .endm
 
 /* Tarwin section 6.7: each hart turns its control-flow integrity on before
@@ -238,6 +262,7 @@ tarwin_rv64_kernel_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_DISABLE_USER_POINTER_MASKING
+    TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     /* With shadow stacks in force the hart has one before the first
@@ -300,6 +325,7 @@ tarwin_rv64_secondary_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_DISABLE_USER_POINTER_MASKING
+    TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp
@@ -1600,6 +1626,19 @@ tarwin_rv64_read_scounteren:
 tarwin_rv64_write_scounteren:
     csrw scounteren, a0
     ret
+/* senvcfg access for exact user pointer-mask publication. The portable
+   wrapper preserves every unrelated field, performs one CSR write and relies
+   on the architecture's immediate-effect rule rather than a translation
+   fence. The register is present because Ssnpm is mandatory admission
+   evidence; WARL acceptance is proven by the wrapper's readback. */
+.globl tarwin_rv64_read_senvcfg
+tarwin_rv64_read_senvcfg:
+    csrr a0, senvcfg
+    ret
+.globl tarwin_rv64_write_senvcfg
+tarwin_rv64_write_senvcfg:
+    csrw senvcfg, a0
+    ret
 /* Byte length of one architectural vector register on this hart. The boot
    composition reads it on every hart and requires one uniform value before
    SMP publication; machine contexts carry the value as migration evidence. */
@@ -1915,6 +1954,47 @@ tarwin_sbi_system_reset:
     ecall
     ret
 
+
+/* Generic SBI probe and exact six-argument call primitives used by optional
+ * extensions whose operation matrix is validated in Swift. probe_extension
+ * returns one only when firmware reports success and nonzero availability.
+ * tarwin_sbi_call6 consumes a ten-word caller-owned record: extension,
+ * packed function, a0...a5 inputs, then error/value outputs. s0 is saved
+ * because the SBI ECALL follows the platform calling convention and only
+ * a0/a1 are architecturally defined result registers. */
+.globl tarwin_sbi_probe_extension
+tarwin_sbi_probe_extension:
+    mv t0, a0
+    li a7, 16                     /* SBI base */
+    li a6, 3                      /* probe_extension */
+    mv a0, t0
+    ecall
+    seqz a0, a0
+    snez a1, a1
+    and a0, a0, a1
+    ret
+
+.globl tarwin_sbi_call6
+tarwin_sbi_call6:
+    addi sp, sp, -16
+    sd s0, 0(sp)
+    mv s0, a0
+    ld a7, 0(s0)
+    ld a6, 8(s0)
+    ld a0, 16(s0)
+    ld a1, 24(s0)
+    ld a2, 32(s0)
+    ld a3, 40(s0)
+    ld a4, 48(s0)
+    ld a5, 56(s0)
+    ecall
+    sd a0, 64(s0)
+    sd a1, 72(s0)
+    li a0, 1
+    ld s0, 0(sp)
+    addi sp, sp, 16
+    ret
+
 /* Firmware idle states (Tarwin sections 12.7 and 26.1; decision AR-061).
  *
  * SBI HSM hart_suspend puts the calling hart in a state the platform
@@ -1959,7 +2039,11 @@ tarwin_sbi_system_reset:
 .equ TARWIN_RV64_SUSPEND_HGEIE, 320
 .equ TARWIN_RV64_SUSPEND_EIDELIVERY, 328
 .equ TARWIN_RV64_SUSPEND_EITHRESHOLD, 336
-.equ TARWIN_RV64_SUSPEND_EIE, 344          /* up to 32 registers */
+.equ TARWIN_RV64_SUSPEND_EIE, 344          /* up to 32 registers, ending at 600 */
+.equ TARWIN_RV64_SUSPEND_HSTATEEN0, 600
+.equ TARWIN_RV64_SUSPEND_HSTATEEN1, 608
+.equ TARWIN_RV64_SUSPEND_HSTATEEN2, 616
+.equ TARWIN_RV64_SUSPEND_HSTATEEN3, 624
 .equ TARWIN_RV64_SUSPEND_SIZE, 640
 .equ TARWIN_RV64_SUSPEND_ARMED, 0x5441525749444c45
 
@@ -1979,8 +2063,8 @@ tarwin_sbi_system_reset:
  * A retentive type stores nothing but the result. A non-retentive one keeps
  * s0...s11, ra, sp, gp, tp, satp, stvec, sscratch, sie, sstatus, senvcfg,
  * scounteren, ssp when shadow stacks are in force, and the banks the block
- * names: stimecmp; hstatus, hedeleg, hideleg, hie, hcounteren, henvcfg and
- * hgeie; eidelivery, eithreshold and the eie registers of the hart's
+ * names: stimecmp; hstatus, hedeleg, hideleg, hie, hcounteren, henvcfg,
+ * hgeie and hstateen0...3; eidelivery, eithreshold and the eie registers of the hart's
  * supervisor interrupt file. The return address also goes on the shadow
  * stack and is checked against the block's when the hart wakes, so a
  * rewritten block cannot choose where the wake returns. */
@@ -2090,6 +2174,14 @@ tarwin_rv64_hart_suspend:
     sd t0, TARWIN_RV64_SUSPEND_HENVCFG(a5)
     csrr t0, hgeie
     sd t0, TARWIN_RV64_SUSPEND_HGEIE(a5)
+    csrr t0, 0x60c
+    sd t0, TARWIN_RV64_SUSPEND_HSTATEEN0(a5)
+    csrr t0, 0x60d
+    sd t0, TARWIN_RV64_SUSPEND_HSTATEEN1(a5)
+    csrr t0, 0x60e
+    sd t0, TARWIN_RV64_SUSPEND_HSTATEEN2(a5)
+    csrr t0, 0x60f
+    sd t0, TARWIN_RV64_SUSPEND_HSTATEEN3(a5)
 4:  andi t0, t3, 4
     beqz t0, 6f
     /* The interrupt file through siselect/sireg; interrupts are off, so
@@ -2160,6 +2252,7 @@ tarwin_rv64_suspend_resume_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_DISABLE_USER_POINTER_MASKING
+    TARWIN_RV64_INITIALIZE_USER_STATE_ENABLES
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp
@@ -2245,6 +2338,14 @@ tarwin_rv64_suspend_resume_upper:
     csrw henvcfg, t0
     ld t0, TARWIN_RV64_SUSPEND_HGEIE(a5)
     csrw hgeie, t0
+    ld t0, TARWIN_RV64_SUSPEND_HSTATEEN0(a5)
+    csrw 0x60c, t0
+    ld t0, TARWIN_RV64_SUSPEND_HSTATEEN1(a5)
+    csrw 0x60d, t0
+    ld t0, TARWIN_RV64_SUSPEND_HSTATEEN2(a5)
+    csrw 0x60e, t0
+    ld t0, TARWIN_RV64_SUSPEND_HSTATEEN3(a5)
+    csrw 0x60f, t0
 4:  andi t0, t3, 4
     beqz t0, 6f
     /* Enables and threshold before delivery, so the file never delivers an
@@ -2426,6 +2527,81 @@ tarwin_rv64_cbo_zero_blocks:
     addi a1, a1, -1
     bnez a1, 1b
 2:  fence iorw, iorw
+    ret
+
+/* Guest VS-system register capture and publication (Tarwin section 23).
+ *
+ * void tarwin_rv64_guest_system_capture(uint64_t *state)
+ * void tarwin_rv64_guest_system_publish(const uint64_t *state)
+ *
+ * The sixteen-word layout is Rv64GuestSystemStateLayout: the first eleven
+ * words are vsstatus, vsie, vstvec, vsscratch, vsepc, vscause, vstval, vsip,
+ * vsatp, vstimecmp and htimedelta; words eleven through fifteen are zeroed by
+ * capture and never interpreted by publication. The caller runs in HS-mode
+ * with interrupts disabled, owns the stopped vCPU exclusively, and has proved
+ * that the uniform machine contract includes the hypervisor extension and
+ * Sstc. These routines are exact register transfers, not policy: validation
+ * and WARL/machine-shape admission are the validated Swift state boundary.
+ */
+.globl tarwin_rv64_guest_system_capture
+.type tarwin_rv64_guest_system_capture,@function
+tarwin_rv64_guest_system_capture:
+    lpad 0
+    csrr t0, vsstatus
+    sd t0, 0(a0)
+    csrr t0, vsie
+    sd t0, 8(a0)
+    csrr t0, vstvec
+    sd t0, 16(a0)
+    csrr t0, vsscratch
+    sd t0, 24(a0)
+    csrr t0, vsepc
+    sd t0, 32(a0)
+    csrr t0, vscause
+    sd t0, 40(a0)
+    csrr t0, vstval
+    sd t0, 48(a0)
+    csrr t0, vsip
+    sd t0, 56(a0)
+    csrr t0, vsatp
+    sd t0, 64(a0)
+    csrr t0, vstimecmp
+    sd t0, 72(a0)
+    csrr t0, htimedelta
+    sd t0, 80(a0)
+    sd zero, 88(a0)
+    sd zero, 96(a0)
+    sd zero, 104(a0)
+    sd zero, 112(a0)
+    sd zero, 120(a0)
+    ret
+
+.globl tarwin_rv64_guest_system_publish
+.type tarwin_rv64_guest_system_publish,@function
+tarwin_rv64_guest_system_publish:
+    lpad 0
+    ld t0, 80(a0)
+    csrw htimedelta, t0
+    ld t0, 72(a0)
+    csrw vstimecmp, t0
+    ld t0, 64(a0)
+    csrw vsatp, t0
+    ld t0, 56(a0)
+    csrw vsip, t0
+    ld t0, 48(a0)
+    csrw vstval, t0
+    ld t0, 40(a0)
+    csrw vscause, t0
+    ld t0, 32(a0)
+    csrw vsepc, t0
+    ld t0, 24(a0)
+    csrw vsscratch, t0
+    ld t0, 16(a0)
+    csrw vstvec, t0
+    ld t0, 8(a0)
+    csrw vsie, t0
+    ld t0, 0(a0)
+    csrw vsstatus, t0
     ret
 
 /* Guest entry and exit (Tarwin section 23).
@@ -2639,13 +2815,15 @@ tarwin_rv64_guest_run:
 
 /* Hypervisor-control publication and capture.
  *
- * Both functions take a pointer to the ten-word Rv64HypervisorControlLayout
- * image. The writer publishes htimedelta, hstatus, delegation, counter,
- * environment and guest-external controls before hgatp, then executes a full
- * G-stage fence. The full fence is deliberate: changing hgatp may retire one
+ * Both functions take a pointer to the fourteen-word
+ * Rv64HypervisorControlLayout image. The writer publishes htimedelta,
+ * hstatus, delegation, counter, environment, state-enable and guest-external
+ * controls before hgatp, then executes full
+ * G-stage and VS-stage fences. The G-stage fence is deliberate: changing hgatp may retire one
  * VMID and activate another on the same hart, and no operand pair can name
- * both halves of that transition. It is an ownership transition, not a hot
- * invalidation path. The caller has interrupts disabled, owns the hart's
+ * both halves of that transition. The VS-stage fence is required because
+ * henvcfg.PBMTE/ADUE change interpretation of the active VMID's stage-one
+ * tables. This is an ownership transition, not a hot invalidation path. The caller has interrupts disabled, owns the hart's
  * current guest slot and has validated every word; malformed state must be
  * refused before reaching this primitive.
  *
@@ -2674,9 +2852,18 @@ tarwin_rv64_write_hypervisor_control:
     csrw hgeie, t0
     ld t0, 0(a0)               /* hstatus */
     csrw hstatus, t0
+    ld t0, 80(a0)              /* hstateen0 */
+    csrw 0x60c, t0
+    ld t0, 88(a0)              /* hstateen1 */
+    csrw 0x60d, t0
+    ld t0, 96(a0)              /* hstateen2 */
+    csrw 0x60e, t0
+    ld t0, 104(a0)             /* hstateen3 */
+    csrw 0x60f, t0
     ld t0, 64(a0)              /* hgatp */
     csrw hgatp, t0
     hfence.gvma zero, zero
+    hfence.vvma zero, zero
     ret
 
 .globl tarwin_rv64_read_hypervisor_control
@@ -2702,6 +2889,14 @@ tarwin_rv64_read_hypervisor_control:
     sd t0, 64(a0)
     csrr t0, htimedelta
     sd t0, 72(a0)
+    csrr t0, 0x60c
+    sd t0, 80(a0)
+    csrr t0, 0x60d
+    sd t0, 88(a0)
+    csrr t0, 0x60e
+    sd t0, 96(a0)
+    csrr t0, 0x60f
+    sd t0, 104(a0)
     ret
 
 .section .bss.tarwin_rv64_boot_stack,"aw",@nobits

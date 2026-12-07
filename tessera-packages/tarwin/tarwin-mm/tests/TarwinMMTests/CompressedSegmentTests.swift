@@ -15,8 +15,11 @@ import Testing
           let b = pool.store(tagged, tagged: true, table: &table) else { Issue.record(); return }
         #expect(pool.store(plain, tagged: false, table: &table) == nil)
         #expect(UInt64(pool.usedBytes) == a.storedBytes + b.storedBytes)
+        #expect(pool.liveBlockCount == 2)
         #expect(pool.discard(a) == true)
+        #expect(pool.liveBlockCount == 1)
         #expect(pool.discard(a) == false)
+        #expect(pool.liveBlockCount == 1)
         guard let c = pool.store(plain, tagged: false, table: &table) else { Issue.record(); return }
         #expect(pool.restore(a, into: &plain, tagged: false) == false)
         #expect(pool.restore(b, into: &plain, tagged: false) == false)
@@ -26,6 +29,7 @@ import Testing
         #expect(pool.discard(c) == true)
         #expect(pool.discard(b) == true)
         #expect(pool.usedBytes == 0)
+        #expect(pool.liveBlockCount == 0)
       }
     }
   }
@@ -221,11 +225,13 @@ import Testing
       let firstDrop = pool.discard(page)
       let stillValid = pool.codec(page)
       #expect(retained && firstDrop && stillValid == .lz4Reclaim)
+      #expect(pool.liveBlockCount == 1)
       let finalDrop = pool.discard(page)
       let invalid = pool.codec(page)
       let thirdDrop = pool.discard(page)
       #expect(finalDrop && invalid == nil && !thirdDrop)
       #expect(pool.usedBytes == 0)
+      #expect(pool.liveBlockCount == 0)
     }
   }
 }
