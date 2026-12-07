@@ -462,7 +462,14 @@ public actor ClientApi {
     guard PackEncoding.of(body) != .lzfse || Self.endsItsStream(body) else {
       throw BlobPackCutShort(receivedBytes: body.count)
     }
-    let raw = try Self.unpack(body, what: "blob pack")
+    let raw: Data
+    do {
+      raw = try Lzfse.decompress(body, upTo: Int.max)
+    } catch .notLzfse(found: .zstd) {
+      throw ClientError("the server answered the blob pack in zstd: update cairn-server to a release that packs LZFSE")
+    } catch {
+      throw BlobPackUndecodable(reason: error.description, bytes: body.count)
+    }
     var blobs: [Data] = []
     var offset = 0
     while offset < raw.count {

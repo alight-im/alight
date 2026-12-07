@@ -265,10 +265,11 @@ public actor BlobCache {
     return missing.count
   }
 
-  /// Puts one pack's blobs into the store. A pack the server stopped short
-  /// is asked for again as two halves, and so on down to single blobs, so a
-  /// server too busy for a large pack still serves the fetch a smaller
-  /// piece at a time.
+  /// Puts one pack's blobs into the store. A pack the server stopped short,
+  /// or one that would not unpack, is asked for again as two halves, and so
+  /// on down to single blobs, so a server too busy for a large pack still
+  /// serves the fetch a smaller piece at a time; a blob whose pack of one
+  /// still fails is downloaded unpacked.
   private func fetchPack(api: any WorkspaceApi, _ pack: [PackedBlob]) async throws {
     let ids = pack.map(\.id)
     let contents: [Data]?
@@ -277,8 +278,15 @@ public actor BlobCache {
         try Task.checkCancellation()
         return try await api.blobsPack(ids)
       }
-    } catch let cut as BlobPackCutShort {
-      guard pack.count > 1 else { throw cut }
+    } catch let failure where failure is BlobPackCutShort || failure is BlobPackUndecodable {
+      guard pack.count > 1 else {
+        // Alone it still fails: the blob comes down unpacked, and the log
+        // names it so the server's packing of it can be fixed.
+        FileHandle.standardError.write(Data(
+          "cairn: blob \(pack[0].id) fetched unpacked: \(failure)\n".utf8))
+        _ = try await get(api: api, id: pack[0].id)
+        return
+      }
       let half = pack.count / 2
       try await fetchPack(api: api, Array(pack[..<half]))
       try await fetchPack(api: api, Array(pack[half...]))

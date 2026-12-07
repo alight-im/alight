@@ -27,6 +27,13 @@ private actor MemoryBlobApi: WorkspaceApi {
     cutsPacksAbove = count
   }
 
+  /// A blob whose every pack comes back undecodable.
+  var undecodable: String?
+
+  func packUndecodably(_ id: String) {
+    undecodable = id
+  }
+
   func claim(_ sizes: [String: Int], delay: Duration) {
     claimedSizes = sizes
     packDelay = delay
@@ -55,6 +62,9 @@ private actor MemoryBlobApi: WorkspaceApi {
     packRequests += 1
     guard servesPacks else { return nil }
     guard ids.count <= cutsPacksAbove else { throw BlobPackCutShort(receivedBytes: 0) }
+    if let undecodable, ids.contains(undecodable) {
+      throw BlobPackUndecodable(reason: "the LZFSE stream is damaged", bytes: 0)
+    }
     let bytes = ids.reduce(0) { $0 + (claimedSizes[$1] ?? 0) }
     packBytes.append(bytes)
     inFlightBytes += bytes
@@ -178,6 +188,33 @@ struct ReadThroughTests {
       #expect(try await cache.get(api: api, id: id) == api.contents[id])
     }
     #expect(await api.singleRequests == 0)
+  }
+
+  /// A blob the server cannot pack readably is found by halving and then
+  /// downloaded alone, unpacked; every other blob still arrives in packs.
+  @Test func testPrefetchDownloadsABlobWhosePackNeverUnpacksAlone() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 100 {
+      ids.append(await api.put(Data("file \(index)".utf8)))
+    }
+    await api.packUndecodably(ids[37])
+    let cache = BlobCache(directory: scratch)
+    #expect(try await cache.prefetch(api: api, ids: ids) == 100)
+    #expect(await api.singleRequests == 1)
+    for id in ids {
+      #expect(try await cache.get(api: api, id: id) == api.contents[id])
+    }
+    #expect(await api.singleRequests == 1)
   }
 
   @Test func testPrefetchAsksForMissingBlobsInPacks() async throws {
