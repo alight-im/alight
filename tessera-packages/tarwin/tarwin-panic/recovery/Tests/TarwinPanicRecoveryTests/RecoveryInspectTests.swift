@@ -144,7 +144,7 @@ private func auditArtifact(_ events: [RecoveryAuditEvent], capacity entries: Int
   }
 
   @Test func measurementLogRenderingIsCanonicalAndKeepsBinaryPayloadsRaw() throws {
-    let log = measurementLog()
+    let log = Self.measurementLog()
     let expected = """
       measurement-log format=crypto-agile entries=2 first-event-offset=65
       event index=0 pcr=8 type=0x0000000d sha256=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f payload-bytes=15 payload=54617277696e20626f6f7420736574 payload-text="Tarwin boot set"
@@ -155,9 +155,9 @@ private func auditArtifact(_ events: [RecoveryAuditEvent], capacity entries: Int
   }
 
   @Test func measurementLogRenderingRefusesTrailingOrDamagedEvidence() throws {
-    var trailing = measurementLog()
+    var trailing = Self.measurementLog()
     trailing.append(0)
-    var damaged = measurementLog()
+    var damaged = Self.measurementLog()
     damaged[65] = 24
     #expect(
       trailing.withUnsafeBytes { renderMeasurementLogArtifact($0) } == nil

@@ -25,7 +25,8 @@ import Testing
     #expect(count == UInt64(recoveryLogHeaderBytes + 4 * recoveryLogEntryBytes))
     var artifact = [UInt8](repeating: 0, count: Int(count))
     artifact.withUnsafeMutableBytes { output in
-      #expect(log.read(at: 0, into: output))
+      let readOutcome = log.read(at: 0, into: output)
+      #expect(readOutcome)
     }
     artifact.withUnsafeBytes { bytes in
       #expect(validateRecoveryLogArtifact(bytes))
@@ -56,7 +57,8 @@ import Testing
     }
     var whole = [UInt8](repeating: 0, count: Int(count))
     whole.withUnsafeMutableBytes { output in
-      #expect(log.read(at: 0, into: output))
+      let readOutcome = log.read(at: 0, into: output)
+      #expect(readOutcome)
     }
     // Start inside the second retained entry and finish inside the third, so
     // the read crosses one ring boundary when the logical entries are copied.
@@ -64,12 +66,14 @@ import Testing
     let length = recoveryLogEntryBytes + 11
     var window = [UInt8](repeating: 0, count: length)
     window.withUnsafeMutableBytes { output in
-      #expect(log.read(at: UInt64(start), into: output))
+      let windowRead = log.read(at: UInt64(start), into: output)
+      #expect(windowRead)
     }
     #expect(window == Array(whole[start..<(start + length)]))
     var tooLong = [UInt8](repeating: 0, count: Int(count) + 1)
     tooLong.withUnsafeMutableBytes { output in
-      #expect(!log.read(at: 0, into: output))
+      let overlongRead = log.read(at: 0, into: output)
+      #expect(!overlongRead)
     }
   }
 }
@@ -85,7 +89,8 @@ import Testing
     guard let count = log.byteCount() else { return }
     var artifact = [UInt8](repeating: 0, count: Int(count))
     artifact.withUnsafeMutableBytes { output in
-      #expect(log.read(at: 0, into: output))
+      let readOutcome = log.read(at: 0, into: output)
+      #expect(readOutcome)
     }
     artifact.withUnsafeBytes { #expect(validateRecoveryLogArtifact($0)) }
 
@@ -118,7 +123,8 @@ import Testing
     guard let count = log.byteCount() else { return }
     var artifact = [UInt8](repeating: 0, count: Int(count))
     artifact.withUnsafeMutableBytes { output in
-      #expect(log.read(at: 0, into: output))
+      let readOutcome = log.read(at: 0, into: output)
+      #expect(readOutcome)
     }
     let secret: [UInt8] = [0xde, 0xad, 0xbe, 0xef]
     #expect(!artifact.windows(ofCount: secret.count).contains(secret))

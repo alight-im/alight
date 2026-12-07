@@ -133,19 +133,30 @@ private func withSecureElementEraseFixture(
     scratch.deallocate()
   }
   var element = try #require(SecureElementMailbox(registers: registers, scratch: scratch, pollLimit: 8))
-  let description = try #require(element.describe())
+  let described = element.describe()
+  let description = try #require(described)
   var keySlots = [KeyringSlot](repeating: KeyringSlot(), count: 4)
   var bindings = [SecureElementKeyBinding](repeating: SecureElementKeyBinding(), count: 3)
   try keySlots.withUnsafeMutableBufferPointer { keyStorage in
-    var keyring = try #require(KernelKeyring(storage: keyStorage))
+    guard var keyring = KernelKeyring(storage: keyStorage) else {
+      Issue.record("the keyring did not accept its storage")
+      return
+    }
     let firstKey = try #require(installEraseTestKey(&keyring, byte: 0x31))
     let secondKey = try #require(installEraseTestKey(&keyring, byte: 0x32))
     try bindings.withUnsafeMutableBufferPointer { bindingStorage in
-      var inventory = try #require(SecureElementKeyInventory(storage: bindingStorage))
-      let firstBinding = try #require(inventory.record(description: description, slot: 0))
-      let secondBinding = try #require(inventory.record(description: description, slot: 1))
-      #expect(inventory.bindKeyringCopy(firstBinding, keyring: keyring, keyringReference: firstKey))
-      #expect(inventory.bindKeyringCopy(secondBinding, keyring: keyring, keyringReference: secondKey))
+      guard var inventory = SecureElementKeyInventory(storage: bindingStorage) else {
+        Issue.record("the inventory did not accept its storage")
+        return
+      }
+      let recorded0 = inventory.record(description: description, slot: 0)
+      let firstBinding = try #require(recorded0)
+      let recorded1 = inventory.record(description: description, slot: 1)
+      let secondBinding = try #require(recorded1)
+      let hoisted3 = inventory.bindKeyringCopy(firstBinding, keyring: keyring, keyringReference: firstKey)
+      #expect(hoisted3)
+      let hoisted4 = inventory.bindKeyringCopy(secondBinding, keyring: keyring, keyringReference: secondKey)
+      #expect(hoisted4)
       try withUnsafeMutablePointer(to: &element) { elementPointer in
         try withUnsafeMutablePointer(to: &keyring) { keyringPointer in
           try withUnsafeMutablePointer(to: &inventory) { inventoryPointer in
@@ -153,7 +164,7 @@ private func withSecureElementEraseFixture(
               secureElement: elementPointer, description: description,
               keyring: keyringPointer, inventory: inventoryPointer,
               enrollment: Enrollment(), userData: UserData())
-            try body(&device, registers, &keyring, firstKey, secondKey)
+            try body(&device, registers, &keyringPointer.pointee, firstKey, secondKey)
           }
         }
       }
@@ -164,7 +175,8 @@ private func withSecureElementEraseFixture(
 struct SecureElementEraseTests {
   @Test func destroyKeysUsesTheCanonicalInventoryAndRetiresEveryCopy() throws {
     try withSecureElementEraseFixture { device, registers, keyring, firstKey, secondKey in
-      #expect(device.destroyKeys())
+      let hoisted5 = device.destroyKeys()
+      #expect(hoisted5)
       let report = try #require(device.lastKeyDestructionReport)
       #expect(report.complete)
       #expect(report.bindingsPresent == 2)
@@ -173,11 +185,14 @@ struct SecureElementEraseTests {
       #expect(report.bindingsRetired == 2)
       #expect(!registers.occupied(0))
       #expect(!registers.occupied(1))
-      #expect(!keyring.usable(firstKey))
-      #expect(!keyring.usable(secondKey))
+      let hoisted6 = keyring.usable(firstKey)
+      #expect(!hoisted6)
+      let hoisted7 = keyring.usable(secondKey)
+      #expect(!hoisted7)
       #expect(registers.eraseCommands == 2)
 
-      #expect(device.destroyKeys())
+      let hoisted8 = device.destroyKeys()
+      #expect(hoisted8)
       #expect(device.lastKeyDestructionReport?.bindingsPresent == 0)
       #expect(registers.eraseCommands == 2)
     }
@@ -185,7 +200,10 @@ struct SecureElementEraseTests {
 
   @Test func eraseStopsBeforeCredentialRemovalAndDataDiscardUntilKeysAreGone() throws {
     try withSecureElementEraseFixture(failingStorage: true) { device, registers, keyring, firstKey, secondKey in
-      var session = try #require(RecoverySession(bootSlot: .recovery, image: .release))
+      guard var session = RecoverySession(bootSlot: .recovery, image: .release) else {
+        Issue.record("the recovery session did not admit its evidence")
+        return
+      }
       let credential = [UInt8](repeating: 7, count: 12)
       let stopped = credential.withUnsafeBytes {
         eraseDevice(session: &session, credential: $0, device: &device)
@@ -196,8 +214,10 @@ struct SecureElementEraseTests {
       #expect(failed.keyringCopiesDestroyed == 2)
       #expect(registers.occupied(0))
       #expect(registers.occupied(1))
-      #expect(!keyring.usable(firstKey))
-      #expect(!keyring.usable(secondKey))
+      let hoisted9 = keyring.usable(firstKey)
+      #expect(!hoisted9)
+      let hoisted10 = keyring.usable(secondKey)
+      #expect(!hoisted10)
 
       registers.storageFailing = false
       #expect(continueErase(session: &session, device: &device) == .erased)
@@ -212,8 +232,10 @@ struct SecureElementEraseTests {
       let credential = [UInt8](repeating: 3, count: 9)
       let verdict = credential.withUnsafeBytes { device.checkCredential($0) }
       #expect(verdict == .confirmed)
-      #expect(device.removeCredential())
-      #expect(device.discardUserData())
+      let hoisted11 = device.removeCredential()
+      #expect(hoisted11)
+      let hoisted12 = device.discardUserData()
+      #expect(hoisted12)
     }
   }
 }
