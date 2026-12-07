@@ -610,6 +610,41 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   {
     completed += 1
   }
+
+  // The process-lifetime composition is itself production control flow: it
+  // owns the image set together with the installer and, for a late framework
+  // load, couples publication to the exact loading-thread initializer drain.
+  // Specialize the complete edge rather than only its lower-level pieces.
+  let compositionSlots = probeBuffer(
+    ProcessImageSlot<LoaderMemoryProbeMachine>.self, 0x63000, count: 1)
+  let compositionLayout = probeMutable(StaticTLSLayout.self, 0x64000)
+  let compositionFrame = probeBuffer(UInt8.self, 0x65000, count: 1)
+  let compositionEntries = probeBuffer(
+    Optional<ProcessImageEntry<Int>>.self, 0x66000, count: 1)
+  let compositionFrames = probeBuffer(
+    Optional<ProcessImageFrame<Int>>.self, 0x67000, count: 1)
+  let compositionModules = probeBuffer(ImageModuleRecord.self, 0x68000, count: 1)
+  let compositionRegistrations = probeBuffer(ProcessImageRecord.self, 0x69000, count: 1)
+  let compositionProvider = CatalogImageProvider(
+    kernel: LoaderMemoryProbeKernel(), space: space, reservations: reservations,
+    processVScale: nil)
+  guard
+    var composition = ProcessImageLoader<LoaderMemoryProbePort, ProbeProvider>(
+      protected: protected, provider: compositionProvider, slots: compositionSlots,
+      objects: objects, space: space, layout: compositionLayout, frame: compositionFrame,
+      entries: compositionEntries, frames: compositionFrames,
+      modules: compositionModules, registrations: compositionRegistrations,
+      context: .loadingThread)
+  else { return completed }
+  if case .openMissing = composition.loadFrameworkClosure(
+    module: module, storage: loadStorage, moduleRecords: compositionModules,
+    invoke: { _ in false })
+  {
+    completed += 1
+  }
+  if case .completed = composition.runLoadingThreadInitializers(invoke: { _ in false }) {
+    completed += 1
+  }
   return completed
 }
 

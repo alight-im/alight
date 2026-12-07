@@ -53,6 +53,55 @@ public enum ProcessImageLoaderClosure: Equatable {
   case loadRefused(ProcessImageClosureLoad)
 }
 
+/// The outcome of one late framework-closure load whose publication is
+/// immediately followed by the loading-thread initializer edge of Tarwin
+/// §7.2 item 5.
+///
+/// `.published` is the only completed-load outcome: every loading-thread
+/// initializer ordered before and inside the new closure returned. The other
+/// initializer outcomes are continuations, not lost state. The closure is
+/// visible, the exact record that could not run remains first, and
+/// `runLoadingThreadInitializers` retries the same record under the process
+/// image exclusion. A foreign-context wait likewise never skips or reorders
+/// the record; the owner of that context must drain it before the late load
+/// can complete.
+public enum ProcessImageLoaderFrameworkClosure: Equatable {
+  /// The closure is visible and every runnable loading-thread initializer
+  /// completed. `initializers` counts invocations made by this edge, including
+  /// any older pending initializer that load order placed before the new
+  /// closure.
+  case published(first: Int, count: Int, initializers: Int)
+  /// Publication succeeded, but the next initializer belongs to the process
+  /// main thread. `ran` counts loading-thread initializers already invoked by
+  /// this edge before the foreign record became first.
+  case initializerWaiting(first: Int, count: Int, ran: Int)
+  /// Publication succeeded, but the invocation edge refused the exact first
+  /// initializer before any part of it ran. The record is still first and the
+  /// operation is completed by `runLoadingThreadInitializers`, never by
+  /// reloading the framework.
+  case initializerNotInvoked(
+    first: Int, count: Int, initializer: ProcessImageInitializer, ran: Int)
+  /// The invocation edge claimed success although the loader cursor could not
+  /// consume the exact record. This is caller or memory corruption evidence;
+  /// user code may already have run, so the composition refuses to continue.
+  case initializerInconsistent(
+    first: Int, count: Int, initializer: ProcessImageInitializer, ran: Int)
+  /// The composition is still assigning new image initializers to the process
+  /// main thread. A late framework load must not silently relabel that user
+  /// code: call this edge only after `startLoadingThreadImages` has completed
+  /// the startup evidence transition.
+  case wrongThreadContext
+  /// The requested root framework is not installed for this process.
+  case openMissing
+  /// Image admission refused the root before it was opened.
+  case openRefused(LoaderAdmissionRefusal)
+  /// No image slot or provider resource remained for the root.
+  case openExhausted
+  /// The root opened, but its closure could not be published. Ownership
+  /// rollback is exactly that of `ProcessImageLoaderClosure.loadRefused`.
+  case loadRefused(ProcessImageClosureLoad)
+}
+
 /// Whether the process-image tables and the installer's lifetime memory are
 /// exact separate backing. The four process tables are already pairwise
 /// disjoint by `ProcessImageSet` construction; this is the cross-object half
@@ -109,10 +158,12 @@ private func processImageLoaderStorageIsOwned<Machine: ImageDataMachine, P: Proc
 /// process-creation root load and `loadFrameworkClosure` is the later
 /// loading-thread root load. Both are atomic at process visibility: either
 /// the closure is published as one dependency-ordered batch or no image of
-/// this operation remains open, placed, bound or registered. The initial
-/// thread and the loading-thread transition are then prepared through the
-/// same object, so those evidence-bearing operations cannot receive a
-/// process set different from the one the load published.
+/// this operation remains open, placed, bound or registered. The late load
+/// then treats signed initializer execution as part of completion rather
+/// than as an optional caller follow-up. The initial thread and the
+/// loading-thread transition are prepared through the same object, so those
+/// evidence-bearing operations cannot receive a process set different from
+/// the one the load published.
 public struct ProcessImageLoader<Port: ProtectedMemoryPort, Provider: ExecutableProcessImageProvider>: ~Copyable {
   public typealias Installer = ProcessImageMemoryInstaller<Port, Provider>
 
@@ -177,17 +228,34 @@ public struct ProcessImageLoader<Port: ProtectedMemoryPort, Provider: Executable
     }
   }
 
-  /// Open one installed framework by module name and atomically publish its
-  /// dependency closure. This is the complete loading-thread operation; the
-  /// caller supplies fixed-capacity closure storage sized for the most
-  /// distinct modules and import words the process permits.
+  /// Open one installed framework by module name, atomically publish its
+  /// dependency closure and drive the loading-thread initializers that the
+  /// publication makes runnable. This is the complete late-load operation of
+  /// Tarwin §7.2: memory installation and process visibility are never a
+  /// successful answer by themselves while signed initializer records remain
+  /// runnable on the thread performing the load.
+  ///
+  /// `invoke` is the same checked indirect-call edge documented by
+  /// `ProcessImageSet.runInitializers`. It is called only after the batch is
+  /// fully installed, registered and sealed, so an initializer can observe a
+  /// process in which its whole dependency closure already exists. The edge
+  /// runs older pending loading-thread initializers first when load order
+  /// requires it; it never skips a process-main-thread record or a refused
+  /// record. If invocation cannot finish, the exact continuation remains in
+  /// this process object and is resumed through
+  /// `runLoadingThreadInitializers` after the thread machine resource exists.
+  /// Reloading the framework is not that continuation: module reuse must
+  /// never execute the same signed initializer a second time.
   public mutating func loadFrameworkClosure(
     module: UnsafeRawBufferPointer, storage: LinkClosureLoadStorage,
-    moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>
-  ) -> ProcessImageLoaderClosure {
+    moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
+    invoke: (ProcessImageInitializer) -> Bool
+  ) -> ProcessImageLoaderFrameworkClosure {
+    guard installer.context == .loadingThread else { return .wrongThreadContext }
+    let loaded: ProcessImageLoaderClosure
     switch installer.open(module: module) {
     case .opened(let root, _):
-      return finishOpenedClosure(root: root, storage: storage, moduleRecords: moduleRecords)
+      loaded = finishOpenedClosure(root: root, storage: storage, moduleRecords: moduleRecords)
     case .missing:
       return .openMissing
     case .refused(let refusal):
@@ -195,6 +263,46 @@ public struct ProcessImageLoader<Port: ProtectedMemoryPort, Provider: Executable
     case .exhausted:
       return .openExhausted
     }
+    let first: Int
+    let count: Int
+    switch loaded {
+    case .published(let madeFirst, let madeCount):
+      first = madeFirst
+      count = madeCount
+    case .loadRefused(let refusal):
+      return .loadRefused(refusal)
+    case .openMissing:
+      return .openMissing
+    case .openRefused(let refusal):
+      return .openRefused(refusal)
+    case .openExhausted:
+      return .openExhausted
+    }
+    switch runLoadingThreadInitializers(invoke: invoke) {
+    case .completed(let ran):
+      return .published(first: first, count: count, initializers: ran)
+    case .waiting(let ran):
+      return .initializerWaiting(first: first, count: count, ran: ran)
+    case .notInvoked(let initializer, let ran):
+      return .initializerNotInvoked(
+        first: first, count: count, initializer: initializer, ran: ran)
+    case .inconsistent(let initializer, let ran):
+      return .initializerInconsistent(
+        first: first, count: count, initializer: initializer, ran: ran)
+    }
+  }
+
+  /// Continue the loading-thread initializer sequence owned by this exact
+  /// process image set. This is the retry edge for a late load whose checked
+  /// invocation edge previously answered false before the first initializer
+  /// ran; it is also the drain edge after the process-main-thread owner has
+  /// removed a foreign-context wait. It never fabricates, reorders or skips a
+  /// signed record: invocation and consumption are the two-phase exact-record
+  /// protocol of `ProcessImageSet.runInitializers`.
+  public mutating func runLoadingThreadInitializers(
+    invoke: (ProcessImageInitializer) -> Bool
+  ) -> ProcessImageInitializerRun {
+    images.runInitializers(on: .loadingThread, invoke: invoke)
   }
 
   /// Admit executable bytes and atomically publish the executable's whole

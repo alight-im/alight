@@ -11,7 +11,19 @@ import XCTest
 private func initializerImage(_ records: [(entry: UInt64, priority: UInt16, index: UInt32)])
   -> [UInt8]
 {
-  var file = [UInt8](repeating: 0, count: 0x4000)
+  var names: [UInt8] = [0]
+  func name(_ text: String) -> UInt64 {
+    defer { names += Array(text.utf8) + [0] }
+    return UInt64(names.count)
+  }
+  let text = name(".text")
+  let initializers = name(".tirinit")
+  let strings = name(".shstrtab")
+  let initializerBytes = 16 + records.count * 20
+  func aligned8(_ value: Int) -> Int { (value + 7) & ~7 }
+  let namesAt = aligned8(0x2000 + initializerBytes)
+  let tableAt = aligned8(namesAt + names.count)
+  var file = [UInt8](repeating: 0, count: tableAt + 4 * 64)
   func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
     for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
   }
@@ -21,7 +33,7 @@ private func initializerImage(_ records: [(entry: UInt64, priority: UInt16, inde
   put(UInt64(ElfMachine.x64), 18, 2)
   put(1, 20, 4)
   put(64, 32, 8)
-  put(0x3000, 40, 8)
+  put(UInt64(tableAt), 40, 8)
   put(64, 52, 2)
   put(56, 54, 2)
   put(1, 56, 2)
@@ -50,31 +62,23 @@ private func initializerImage(_ records: [(entry: UInt64, priority: UInt16, inde
     put(UInt64(record.priority), at + 12, 2)
     put(UInt64(record.index), at + 16, 4)
   }
-  var names: [UInt8] = [0]
-  func name(_ text: String) -> UInt64 {
-    defer { names += Array(text.utf8) + [0] }
-    return UInt64(names.count)
-  }
   func section(_ index: Int, _ name: UInt64, _ type: UInt64, _ flags: UInt64, _ offset: Int,
     _ size: Int)
   {
-    let at = 0x3000 + index * 64
+    let at = tableAt + index * 64
     put(name, at, 4)
     put(type, at + 4, 4)
     put(flags, at + 8, 8)
     put(UInt64(offset), at + 24, 8)
     put(UInt64(size), at + 32, 8)
   }
-  let text = name(".text")
-  let initializers = name(".tirinit")
-  let strings = name(".shstrtab")
-  file[0x2800..<(0x2800 + names.count)] = names[...]
+  file[namesAt..<(namesAt + names.count)] = names[...]
   section(1, text, 1, 6, 0x1000, 0x100)
   if records.isEmpty {
-    section(2, strings, 3, 0, 0x2800, names.count)
+    section(2, strings, 3, 0, namesAt, names.count)
   } else {
-    section(2, initializers, 1, 0, 0x2000, 16 + records.count * 20)
-    section(3, strings, 3, 0, 0x2800, names.count)
+    section(2, initializers, 1, 0, 0x2000, initializerBytes)
+    section(3, strings, 3, 0, namesAt, names.count)
   }
   return file
 }
@@ -1158,6 +1162,37 @@ final class ProcessImageSetClosureAdoptionTests: XCTestCase {
       .refused(.registration(.overlaps)))
     XCTAssertEqual(process.loaded.count, 0)
     XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+  /// Draining initializers is constant work per signed record: each record
+  /// is decoded once, invoked once and never rescanned. The scale point is
+  /// deliberately large for a unit test while remaining a pinned single
+  /// process image, so the time bound catches cursor behavior quadratic in
+  /// already-consumed initializers rather than incidental host noise.
+  func testLoadingThreadInitializerDrainStaysProportionalAtScale() {
+    let width = 2_048
+    var records: [(entry: UInt64, priority: UInt16, index: UInt32)] = []
+    for index in 0..<width {
+      records.append(
+        (entry: index & 1 == 0 ? 0x10 : 0x20,
+         priority: UInt16(index / 2), index: UInt32(index)))
+    }
+    let process = SetProcess(images: 1, depth: 1)
+    process.installer.add(SetImage(name: "late", initializers: records, executable: true))
+    XCTAssertEqual(process.load("late", on: .loadingThread), .loaded(first: 0, count: 1))
+
+    var invoked = 0
+    let start = DispatchTime.now().uptimeNanoseconds
+    let outcome = process.loaded.runInitializers(on: .loadingThread) { initializer in
+      XCTAssertEqual(initializer.functionIndex, UInt32(invoked))
+      invoked += 1
+      return true
+    }
+    let cost = DispatchTime.now().uptimeNanoseconds - start
+
+    XCTAssertEqual(outcome, .completed(ran: width))
+    XCTAssertEqual(invoked, width)
+    XCTAssertLessThan(cost, 25_000_000)
   }
 
   func testRegistrationFailureCommitsNoEntriesOrRegistrations() {

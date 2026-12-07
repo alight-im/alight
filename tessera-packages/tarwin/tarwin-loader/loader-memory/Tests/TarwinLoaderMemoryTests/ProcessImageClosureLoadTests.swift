@@ -52,7 +52,7 @@ private func tld1(imports: [(slot: UInt64, module: String, symbol: String)]) -> 
 struct ClosureImageFixture {
   static let base: UInt64 = 0x10000
   static let textAt = 512
-  static let textBytes = 32
+  static let textBytes = 96
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 4096
@@ -74,7 +74,8 @@ struct ClosureImageFixture {
 
   init(
     imports: [(slot: UInt64, module: String, symbol: String)], exports: [String],
-    tls: Bool = false, processEntry: Bool = false
+    tls: Bool = false, processEntry: Bool = false,
+    initializers: [(tag: UInt32, priority: UInt16, functionIndex: UInt32)] = []
   ) throws {
     let records = tld1(imports: imports)
     var file = [UInt8](repeating: 0, count: Self.notesAt)
@@ -100,6 +101,16 @@ struct ClosureImageFixture {
       file[Self.textAt + 11] = 0xb8
       put(UInt64(TarwinProcessEntry.typeTag), Self.textAt + 12, 4)
       put(0xfa1e_0ff3, Self.textAt + 16, 4)
+    }
+    // Optional initializers are real x64 local-entry shapes, not merely TINI
+    // records: each entry is aligned and carries `mov eax, <tag>` immediately
+    // before its ENDBR64 landing pad, exactly as image validation requires.
+    for (index, initializer) in initializers.enumerated() {
+      let entry = Self.textAt + 32 + index * 16
+      guard entry + 4 <= Self.textAt + Self.textBytes else { throw CancellationError() }
+      file[entry - 5] = 0xb8
+      put(UInt64(initializer.tag), entry - 4, 4)
+      put(0xfa1e_0ff3, entry, 4)
     }
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
@@ -197,10 +208,11 @@ struct ClosureImageFixture {
     let stringsAt = file.count
     file += strings
     aligned()
-    let orderedNames = [
+    var orderedNames = [
       ".shstrtab", ".dynsym", ".dynstr", ".text", ".rodata", ".eh_frame_hdr", ".eh_frame",
       ".tirtrap", ".tirimport", ".data", ".tirload",
     ]
+    if !initializers.isEmpty { orderedNames.append(".tirinit") }
     var names: [UInt8] = [0]
     var nameOffsets: [String: Int] = [:]
     for name in orderedNames {
@@ -211,8 +223,26 @@ struct ClosureImageFixture {
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 12
+    let sectionCount = initializers.isEmpty ? 12 : 13
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
+    var tirinitAt = 0
+    var tirinitBytes = 0
+    if !initializers.isEmpty {
+      // The initializer list is pass-through metadata: it is named by a
+      // section header but deliberately lies outside every PT_LOAD segment.
+      // Its RVA fields still name signed executable-segment entry shapes.
+      tirinitAt = file.count
+      var tirinit: [UInt8] = [84, 73, 78, 73, 1, 0, 0, 0]
+      tirinit += le(UInt64(initializers.count), 4) + le(0, 4)
+      for (index, initializer) in initializers.enumerated() {
+        tirinit += le(Self.base + UInt64(Self.textAt + 32 + index * 16), 8)
+        tirinit += le(UInt64(initializer.tag), 4)
+        tirinit += le(UInt64(initializer.priority), 2) + le(0, 2)
+        tirinit += le(UInt64(initializer.functionIndex), 4)
+      }
+      tirinitBytes = tirinit.count
+      file += tirinit
+    }
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
     put(UInt64(sectionCount), 60, 2)
@@ -248,6 +278,9 @@ struct ClosureImageFixture {
       16 + imports.count * 8)
     writeSection(10, ".data", 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, 128)
     writeSection(11, ".tirload", 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
+    if !initializers.isEmpty {
+      writeSection(12, ".tirinit", 1, 0, 0, tirinitAt, tirinitBytes)
+    }
 
     // The build identifier is the signing identifier of the image with a
     // zero identifier: hash once with zeros, then patch the note.
@@ -2632,10 +2665,11 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let result = Array("ccc".utf8).withUnsafeBytes {
       composition.loadFrameworkClosure(
-        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords)
+        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords,
+        invoke: { _ in true })
     }
 
-    XCTAssertEqual(result, .published(first: 0, count: 3))
+    XCTAssertEqual(result, .published(first: 0, count: 3, initializers: 0))
     XCTAssertEqual(composition.images.count, 3)
     XCTAssertEqual(composition.installer.openCount, 3)
     XCTAssertEqual(harness.provider.lateTLSCalls, 3)
@@ -2682,6 +2716,160 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       storage: pinned.storage, moduleRecords: processStorage.moduleRecords)
 
     XCTAssertEqual(result, .loadRefused(.missing))
+    XCTAssertEqual(composition.images.count, 0)
+    XCTAssertEqual(composition.installer.openCount, 0)
+  }
+
+  /// Late loading is not finished at publication. The composition invokes the
+  /// signed initializer entries of the closure itself, in image dependency
+  /// order and in canonical priority/function order inside one image, before
+  /// it is allowed to report a completed load.
+  func testProcessImageLoaderLateLoadInvokesClosureInitializersInOrder() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let aaaFixture = try ClosureImageFixture(
+      imports: [], exports: ["object"],
+      initializers: [(tag: 0x1000_0001, priority: 8, functionIndex: 31)])
+    let bbbFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["other"],
+      initializers: [(tag: 0x1000_0002, priority: 1, functionIndex: 22)])
+    let cccFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "bbb", "other")], exports: ["rootObject"],
+      initializers: [
+        (tag: 0x1000_0003, priority: 2, functionIndex: 13),
+        (tag: 0x1000_0004, priority: 3, functionIndex: 14),
+      ])
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let bbb = try XCTUnwrap(
+      ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes))
+    let ccc = try XCTUnwrap(
+      ClosureImage(fixture: cccFixture, name: "ccc", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission, resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["ccc"] = (
+      ccc.admission, resources(for: ccc, token: 3, imports: 1, objects: UnsafePointer(harness.objects)))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage, context: .loadingThread) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    XCTAssertTrue(harness.layout.pointee.reserveSurplus())
+    let pinned = ClosureLoadStorageFixture()
+    var invoked: [(index: UInt32, tag: UInt32, image: Int)] = []
+
+    let result = Array("ccc".utf8).withUnsafeBytes {
+      composition.loadFrameworkClosure(
+        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords,
+        invoke: { initializer in
+          invoked.append(
+            (index: initializer.functionIndex, tag: initializer.typeTag, image: initializer.image))
+          return true
+        })
+    }
+
+    XCTAssertEqual(result, .published(first: 0, count: 3, initializers: 4))
+    XCTAssertEqual(invoked.map { $0.index }, [31, 22, 13, 14])
+    XCTAssertEqual(
+      invoked.map { $0.tag }, [0x1000_0001, 0x1000_0002, 0x1000_0003, 0x1000_0004])
+    XCTAssertEqual(invoked.map { $0.image }, [0, 1, 2, 2])
+    composition.unloadAllImages()
+  }
+
+  /// A thread-machine refusal is a continuation of the same load, not a lost
+  /// or duplicated initializer. The first false answer happens before user
+  /// code and leaves the exact record first; retrying through the process
+  /// composition invokes that same record once and only then completes the
+  /// already published late load.
+  func testProcessImageLoaderLateLoadRefusedInitializerRetriesTheExactRecord() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let aaaFixture = try ClosureImageFixture(
+      imports: [], exports: ["object"],
+      initializers: [(tag: 0x2000_0001, priority: 4, functionIndex: 41)])
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage, context: .loadingThread) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    XCTAssertTrue(harness.layout.pointee.reserveSurplus())
+    let pinned = ClosureLoadStorageFixture()
+    var firstCalls = 0
+
+    let refused = Array("aaa".utf8).withUnsafeBytes {
+      composition.loadFrameworkClosure(
+        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords,
+        invoke: { _ in
+          firstCalls += 1
+          return false
+        })
+    }
+
+    guard case .initializerNotInvoked(
+      first: 0, count: 1, initializer: let pending, ran: 0) = refused
+    else {
+      XCTFail("late load did not preserve its refused initializer continuation")
+      return
+    }
+    XCTAssertEqual(firstCalls, 1)
+    XCTAssertEqual(pending.functionIndex, 41)
+    XCTAssertEqual(pending.typeTag, 0x2000_0001)
+
+    var retried: [UInt32] = []
+    let continuation = composition.runLoadingThreadInitializers { initializer in
+      retried.append(initializer.functionIndex)
+      return true
+    }
+    XCTAssertEqual(continuation, .completed(ran: 1))
+    XCTAssertEqual(retried, [41])
+
+    // Consumption is exact and one-way: draining again must not re-enter the
+    // signed initializer of the already loaded module.
+    XCTAssertEqual(composition.runLoadingThreadInitializers { _ in true }, .completed(ran: 0))
+    composition.unloadAllImages()
+  }
+
+  /// The composition refuses to classify a late framework load while it is
+  /// still assigning initializers to process startup. This prevents a caller
+  /// from accidentally moving user code onto the loading thread merely by
+  /// choosing the wrong process edge before startup admission has completed.
+  func testProcessImageLoaderLateLoadRefusesProcessMainThreadContext() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    let aaaFixture = try ClosureImageFixture(imports: [], exports: ["object"])
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+
+    let processStorage = ProcessCompositionStorage()
+    var composition: ProcessImageLoader<ArrayPort, ClosureProvider>
+    switch makeComposition(harness, storage: processStorage, context: .processMainThread) {
+    case .some(let made): composition = made
+    case .none:
+      XCTFail("process image composition does not construct")
+      return
+    }
+    let pinned = ClosureLoadStorageFixture()
+
+    let result = Array("aaa".utf8).withUnsafeBytes {
+      composition.loadFrameworkClosure(
+        module: $0, storage: pinned.storage, moduleRecords: processStorage.moduleRecords,
+        invoke: { _ in true })
+    }
+
+    XCTAssertEqual(result, .wrongThreadContext)
     XCTAssertEqual(composition.images.count, 0)
     XCTAssertEqual(composition.installer.openCount, 0)
   }
