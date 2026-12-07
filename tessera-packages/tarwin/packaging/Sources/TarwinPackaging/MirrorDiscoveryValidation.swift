@@ -394,16 +394,17 @@ func validateTrainMirrorDiscovery(
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainMirrorDiscoveryReport {
   try validMirrorDiscoveryArguments(root: root, releasePrefix: releasePrefix)
-  let extraction = FileManager.default.temporaryDirectory
-    .appendingPathComponent(UUID().uuidString, isDirectory: true)
-  defer { try? FileManager.default.removeItem(at: extraction) }
-  let contents = try extractTrainPackage(path: package, directory: extraction.path, durable: false)
-  let report = try validateTrainPublication(
-    directory: extraction, authority: authority, securityFloor: securityFloor)
-  try checkArchiveHeader(contents: contents, report: report)
-  return try validateExtractedMirrorDiscovery(
-    contents: contents, extraction: extraction, report: report,
-    host: host, port: port, root: root, releasePrefix: releasePrefix)
+  return try withValidatedExtractedArchive(
+    path: package,
+    validate: { extraction in
+      try validateTrainPublication(
+        directory: extraction, authority: authority, securityFloor: securityFloor)
+    }
+  ) { extraction, report, contents in
+    try validateExtractedMirrorDiscovery(
+      contents: contents, extraction: extraction, report: report,
+      host: host, port: port, root: root, releasePrefix: releasePrefix)
+  }
 }
 
 /// Validate that the mirror at `host`:`port` publishes the exact discovery
@@ -413,7 +414,10 @@ func validateTrainMirrorDiscovery(
 /// whose train facts match the authenticated train and whose size and
 /// digest bind the exact served metadata bytes. The package authenticates
 /// end to end under installation trust first; discovery validation can
-/// never describe bytes the artifact did not authenticate.
+/// never describe bytes the artifact did not authenticate. The returned
+/// train report carries the package's size and whole-object digest evidence
+/// established by that same authenticated extraction pass, so validation
+/// evidence never reopens the mutable archive input.
 ///
 /// `root` is the mirror document root's URL path, starting and ending with
 /// `/`; `/` is the server root. `releasePrefix` is the catalog layout
@@ -425,13 +429,11 @@ public func validateTrainMirrorDiscovery(
 ) throws -> TrainMirrorDiscoveryReport {
   try validatedOptions(options)
   try validMirrorDiscoveryArguments(root: root, releasePrefix: releasePrefix)
-  let extraction = FileManager.default.temporaryDirectory
-    .appendingPathComponent(UUID().uuidString, isDirectory: true)
-  defer { try? FileManager.default.removeItem(at: extraction) }
-  let contents = try extractTrainPackage(path: package, directory: extraction.path, durable: false)
-  let report = try validateTrainExtraction(extraction: extraction, options: options)
-  try checkArchiveHeader(contents: contents, report: report)
-  return try validateExtractedMirrorDiscovery(
-    contents: contents, extraction: extraction, report: report,
-    host: host, port: port, root: root, releasePrefix: releasePrefix)
+  return try withValidatedTrainPackageArtifact(
+    path: package, options: options
+  ) { extraction, report, contents in
+    try validateExtractedMirrorDiscovery(
+      contents: contents, extraction: extraction, report: report,
+      host: host, port: port, root: root, releasePrefix: releasePrefix)
+  }
 }

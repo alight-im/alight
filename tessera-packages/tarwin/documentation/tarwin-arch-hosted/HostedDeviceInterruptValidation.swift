@@ -59,5 +59,8 @@ enum HostedDeviceInterruptValidation {
         DocText(#"""
         These tests are strong host-development evidence. They prove masked allocation, exact-sequence completion, wired-line routing, remapping ownership, epoch-keyed release and reverse-route hygiene against the same machine model other hosted architecture tests use. They do not prove a physical interrupt controller's reordering, MSI-X table implementation, processor interrupt prioritization or device-specific acknowledgement side effects. Those remain reference-hardware and emulator acceptance concerns.
         """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.devices.interrupt-controller` executes the vector lifecycle end to end: vectors born masked, acknowledgement held behind the machine mask, sequence-exact completion and withdrawal of reverse routing when the lease releases its vectors.
+        """#)
     }
 }

@@ -44,10 +44,23 @@ enum HostedPanicValidation {
         The behavioral test runs production `PanicState` on hosted CPU zero. Capture writes real bytes and frames into a production `PanicCaptureArea`; publication, recording, debug-dump and reset ordering are observed through the hook journal and machine reset state. A separate forwarding test proves the maskable-versus-forced stop distinction against a live secondary hosted CPU. These are composition tests, not duplicates of tarwin-panic's model-level orchestration tests.
         """#)
 
+        DocText("Panic persistence keeps the strict evidence boundary").docHeading(1).tocID("panic-persistence")
+
+        DocText(#"""
+        Section 28.4 makes panic persistence a two-sided contract: the dying kernel writes a complete evidence record, and the next boot accepts only evidence whose own format still validates. `HostedPanicStores` therefore captures through tarwin-trace's production record writer into the reset domain's reserved RAM, mirrors the committed record into the hosted firmware error store where one exists, and collects through tarwin-trace's production recovery path after warm or cold reset.
+        """#)
+
+        DocText(#"""
+        The two stores are deliberately not equivalent validators. Firmware collection follows the Error Record Serialization Table contract, while reserved-RAM collection runs the stricter panic-record evidence validation, including the kernel-log tail's terminal panic record. Tests therefore use shape-valid kernel log records rather than treating arbitrary bytes as evidence. This is the behavioral distinction that proves the hosted store composes the real recovery rules rather than merely preserving bytes across reset.
+        """#)
+
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
         Hosted evidence proves that the production panic sequence and the hosted machine model compose exactly: stop ownership, interrupt masking, non-maskable delivery, watchdog expiry, capture publication, record ordering and warm reset. It does not prove a physical watchdog's register programming, an SoC's reset propagation time, NMI prioritization or whether a particular platform preserves reserved RAM across every reset shape. Those remain architecture-port and reference-machine acceptance concerns.
+        """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.trace.panic-platform` composes production watchdog servicing and panic orchestration over the hosted hardware edges, including capture, publication, record and dump hook order followed by warm reset.
         """#)
     }
 }

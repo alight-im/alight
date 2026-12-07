@@ -90,9 +90,13 @@ public struct TrainMirrorFetchReport: Equatable {
   public var objects: Int
   /// The bytes fetched across every object.
   public var bytes: UInt64
-  /// The reproduced archive's whole-object SHA-256, equal to the metadata's
-  /// bound package digest.
+  /// The reproduced archive's TPK1 metadata identity: SHA-256 of every byte
+  /// before the digest trailer. This is the digest TRM1 binds.
   public var packageDigest: Digest256
+  /// SHA-256 of the complete reproduced archive object, including its digest
+  /// trailer. Exact artifact validation and TVV subject evidence use this
+  /// conventional whole-object digest rather than the metadata identity.
+  public var wholePackageDigest: Digest256
   /// The reproduced archive's size in bytes.
   public var packageBytes: UInt64
   /// The TPK1 format version the reproduced archive carries.
@@ -101,13 +105,14 @@ public struct TrainMirrorFetchReport: Equatable {
   public init(
     train: TrainPublicationReport, metadata: TrainReleaseMetadata,
     objects: Int, bytes: UInt64, packageDigest: Digest256, packageBytes: UInt64,
-    formatVersion: UInt64
+    formatVersion: UInt64, wholePackageDigest: Digest256 = .zero
   ) {
     self.train = train
     self.metadata = metadata
     self.objects = objects
     self.bytes = bytes
     self.packageDigest = packageDigest
+    self.wholePackageDigest = wholePackageDigest
     self.packageBytes = packageBytes
     self.formatVersion = formatVersion
   }
@@ -537,7 +542,7 @@ func fetchTrainMirrorPackage(
   return TrainMirrorFetchReport(
     train: report, metadata: metadata, objects: objectCount, bytes: byteCount,
     packageDigest: contents.packageDigest, packageBytes: contents.packageBytes,
-    formatVersion: formatVersion)
+    formatVersion: formatVersion, wholePackageDigest: contents.wholePackageDigest)
 }
 
 /// Reconstruct a train package from a mirror with an already composed train
@@ -674,7 +679,7 @@ private func validateTrainMirrorPackageFetch(
     let compared = exactPackagingFileBytesAndDigest(
       packageURL, URL(fileURLWithPath: reproduction)),
     compared.bytes == report.packageBytes,
-    compared.digest == report.packageDigest
+    compared.digest == report.wholePackageDigest
   else {
     throw TrainMirrorFetchError.packageMismatch(
       "presented archive does not reproduce the served package")

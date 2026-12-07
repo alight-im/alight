@@ -206,6 +206,13 @@ extension HostedMachine {
     return admission
   }
 
+  /// The processor model the calling CPU is enforcing; nil when the caller
+  /// executes for no CPU. The model is present before speculation admission
+  /// so architecture initialization can inspect the CPU it is about to
+  /// admit, but it is evidence only together with a non-nil
+  /// `entrySpeculationControl`.
+  public var processorModel: HostedProcessorModel? { current()?.speculation.model }
+
   /// What the calling CPU's entry from user mode does; nil before the CPU
   /// is admitted.
   public var entrySpeculationControl: HostedEntrySpeculationControl? { current()?.speculation.control }

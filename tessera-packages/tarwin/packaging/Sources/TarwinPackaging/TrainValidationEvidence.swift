@@ -45,6 +45,18 @@ import TarwinUpdateAuthority
 // | 240 | eight zero bytes in format version 1 |
 // | 248 | SHA-256 of every preceding byte in format version 1 |
 //
+// In format version 2 offsets 240 and 248 carry the train-population count
+// and digest and the trailer moves to offset 280. Format version 3 uses those
+// offsets as the operation's exact-object binding: the train-population count
+// and digest for catalog-population operations, or the consumed TPK1 package's
+// byte count and whole-object digest for single-train operations that validate
+// a package or one of its derivatives (`trainPublication`, which has no package
+// input, leaves both zero). Version 3 adds the canonical exact
+// train-publication lineage digest at offset 280 and the exact recovery
+// boot-set object lineage digest at offset 312 (zero when the operation does
+// not authenticate a recovery pair), and carries its trailing SHA-256 over
+// bytes 0..<344 at offset 344.
+//
 // Operations are 1 train package validation, 2 complete release-layout
 // validation, 3 macOS ZIP64 transport validation, 4 macOS UDIF transport
 // validation, 5 release-bundle validation, 6 bootable recovery volume-image
@@ -74,8 +86,8 @@ import TarwinUpdateAuthority
 // Format version 1 is the 280-byte record above and attests one train under
 // one effective revocation member. A complete mirror release may authenticate
 // several train versions or architectures, each with its own effective empty
-// revocation member when none is supplied. Complete mirror-release and served
-// mirror-site evidence therefore uses format version 2,
+// revocation member when none is supplied. Legacy complete mirror-release and
+// served mirror-site evidence used format version 2,
 // a 312-byte record whose fields through offset 208 describe the first train
 // in the canonical catalog order and whose shared-policy fields are augmented
 // as follows: `revocationBytes` is the aggregate byte count of every train's
@@ -86,6 +98,22 @@ import TarwinUpdateAuthority
 // boot drivers plus every train's effective revocation member in the same
 // canonical population order, so a multi-train mirror cannot hide a different
 // anti-rollback policy behind the first train's fields.
+//
+// Format version 3 is the 376-byte lineage-bound record new validation emits.
+// Its publication digest covers the complete authenticated train report,
+// including signed train-window and delta-base facts plus the exact object
+// tree evidence validation established. Package-consuming operations also
+// carry the exact TPK1 container's size and whole-object digest, closing the
+// canonical format-version-1/format-version-2 container substitution left by
+// equality of extracted publication bytes. Operations that authenticate a
+// recovery pair also carry a digest covering the boot-set facts and the exact
+// archive/signature bytes supplied to that authentication. These fields close
+// the substitution gap left by semantic equality: an exact operation
+// population cannot mix artifacts that merely describe the same train version
+// while coming from different package containers, publication object trees or
+// recovery bytes. Versions 1 and 2 remain decodable so retained historical
+// evidence can be reproduced byte-for-byte by `evidencecheck` after
+// revalidation.
 
 /// The offline packaging validation operation a TVV evidence record attests.
 public enum TrainValidationEvidenceOperation: UInt64, Equatable, Sendable {
@@ -123,12 +151,18 @@ public let trainValidationEvidenceBytes = 280
 /// Version 2 exists for operations whose subject authenticates a population of
 /// trains rather than one train.
 public let trainValidationEvidenceV2Bytes = 312
+/// The fixed canonical size of a format-version-3 validation evidence record.
+/// Version 3 carries the exact train-publication and recovery-object lineage
+/// bindings an exact evidence-population gate compares across operations.
+public let trainValidationEvidenceV3Bytes = 376
 public let trainValidationEvidenceFormatVersion: UInt64 = 1
 public let trainValidationEvidenceFormatVersion2: UInt64 = 2
+public let trainValidationEvidenceFormatVersion3: UInt64 = 3
 public let trainValidationEvidenceObjectName = "validation.tvv"
 
-/// The train population binding carried by a format-version-2 evidence record.
-/// The digest frames every release prefix and authenticated train identity in
+/// The train population binding carried by format-version-2 and
+/// format-version-3 evidence records whose operation authenticates a catalog
+/// population. The digest frames every release prefix and authenticated train identity in
 /// canonical catalog order; the direct train fields of the record remain the
 /// first entry of that population rather than a substitute for it.
 public struct TrainValidationTrainPopulation: Equatable, Sendable {
@@ -195,7 +229,20 @@ public struct TrainValidationEvidence: Equatable {
   public var subject: TrainValidationSubjectEvidence
   public var outcomeDigest: Digest256
   public var policyDigest: Digest256
-  /// Population binding present in format-version-2 records. It is nil in a
+  /// Canonical digest of the complete authenticated train publication,
+  /// including the exact object-tree evidence validation established. Format
+  /// version 3 requires it; legacy versions 1 and 2 predate the binding.
+  public var trainPublicationLineageDigest: Digest256?
+  /// Canonical digest of the exact recovery boot-set archive/signature pair
+  /// for operations that authenticate one, nil for train-only operations.
+  public var recoveryBootSetLineageDigest: Digest256?
+  /// Whole-object evidence of the exact TPK1 container a single-train
+  /// package-consuming operation validated. Direct publication validation has
+  /// no package input and catalog-population operations use their population
+  /// extension instead, so both leave this nil.
+  public var trainPackageObject: TrainValidationSubjectEvidence?
+  /// Population binding present in format-version-2 records and in the
+  /// population operations of format version 3. It is nil in a
   /// format-version-1 single-train record and non-nil for complete mirror
   /// release or served mirror-site evidence.
   public var trainPopulation: TrainValidationTrainPopulation?
@@ -208,7 +255,10 @@ public struct TrainValidationEvidence: Equatable {
     systemRoot: Digest256, kernelDigest: Digest256,
     subject: TrainValidationSubjectEvidence, outcomeDigest: Digest256,
     policyDigest: Digest256,
-    trainPopulation: TrainValidationTrainPopulation? = nil
+    trainPopulation: TrainValidationTrainPopulation? = nil,
+    trainPublicationLineageDigest: Digest256? = nil,
+    recoveryBootSetLineageDigest: Digest256? = nil,
+    trainPackageObject: TrainValidationSubjectEvidence? = nil
   ) {
     self.operation = operation
     self.train = train
@@ -226,6 +276,9 @@ public struct TrainValidationEvidence: Equatable {
     self.outcomeDigest = outcomeDigest
     self.policyDigest = policyDigest
     self.trainPopulation = trainPopulation
+    self.trainPublicationLineageDigest = trainPublicationLineageDigest
+    self.recoveryBootSetLineageDigest = recoveryBootSetLineageDigest
+    self.trainPackageObject = trainPackageObject
   }
 }
 
@@ -773,22 +826,120 @@ private func recoveryImageOutcomeDigest(
   return evidenceSHA256(writer.bytes)
 }
 
+private func trainPublicationLineageDigest(
+  _ report: TrainPublicationReport
+) throws -> Digest256 {
+  guard let tree = report.tree else {
+    throw TrainValidationEvidenceError.unsupportedReport("publication tree evidence is absent")
+  }
+  var writer = EvidenceOutcomeWriter()
+  try writer.publication(report)
+  writer.word(tree.bytes)
+  writer.digest(tree.digest)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func recoveryBootSetLineageDigest(
+  _ report: RecoveryBootSetReport
+) throws -> Digest256 {
+  guard let object = report.object else {
+    throw TrainValidationEvidenceError.unsupportedReport("recovery boot-set object evidence is absent")
+  }
+  var writer = EvidenceOutcomeWriter()
+  try writer.recovery(report)
+  writer.word(object.bytes)
+  writer.digest(object.digest)
+  return evidenceSHA256(writer.bytes)
+}
+
+/// Whether the operation's input boundary includes one exact TPK1 package
+/// object. Direct publication validation has none, while catalog-population
+/// operations bind their package population through the complete document
+/// tree instead of this single-object extension.
+func operationConsumesTrainPackageObject(
+  _ operation: TrainValidationEvidenceOperation
+) -> Bool {
+  switch operation {
+  case .trainPublication, .mirrorRelease, .servedMirrorSite:
+    return false
+  case .trainPackage, .releaseLayout, .macOSArchive, .macOSDiskImage, .releaseBundle,
+    .recoveryVolumeImage, .recoveryDiskImage, .mirrorLayout, .carriedRecoveryMedia,
+    .bootableRecoveryMedia, .servedMirrorPayload, .servedMirrorDiscovery,
+    .servedMirrorFetch, .servedMirrorSelectedFetch:
+    return true
+  }
+}
+
+func operationAuthenticatesRecoveryBootSet(
+  _ operation: TrainValidationEvidenceOperation
+) -> Bool {
+  switch operation {
+  case .releaseLayout, .macOSArchive, .macOSDiskImage, .releaseBundle,
+    .recoveryVolumeImage, .recoveryDiskImage, .bootableRecoveryMedia:
+    return true
+  case .trainPackage, .mirrorLayout, .carriedRecoveryMedia, .mirrorRelease,
+    .servedMirrorPayload, .servedMirrorDiscovery, .servedMirrorSite, .servedMirrorFetch,
+    .servedMirrorSelectedFetch, .trainPublication:
+    return false
+  }
+}
+
+/// Whether the operation's validation subject is itself the complete TPK1
+/// object rather than a release inventory, media transcript or tree digest
+/// derived from it. For those operations the directly inspectable subject
+/// and the exact package-object extension are two spellings of one boundary;
+/// allowing them to differ would let a manually joined report describe one
+/// artifact while its audit subject named another.
+private func operationSubjectIsTrainPackageObject(
+  _ operation: TrainValidationEvidenceOperation
+) -> Bool {
+  switch operation {
+  case .trainPackage, .servedMirrorFetch, .servedMirrorSelectedFetch:
+    return true
+  case .trainPublication, .releaseLayout, .macOSArchive, .macOSDiskImage,
+    .releaseBundle, .recoveryVolumeImage, .recoveryDiskImage, .mirrorLayout,
+    .carriedRecoveryMedia, .bootableRecoveryMedia, .mirrorRelease,
+    .servedMirrorPayload, .servedMirrorDiscovery, .servedMirrorSite:
+    return false
+  }
+}
+
 private func makeEvidence(
   operation: TrainValidationEvidenceOperation, report: TrainPublicationReport,
   subject: TrainValidationSubjectEvidence, outcomeDigest: Digest256,
-  options: TrainPublicationValidationOptions
+  options: TrainPublicationValidationOptions,
+  recoveryBootSet: RecoveryBootSetReport? = nil,
+  trainPackageObject: TrainValidationSubjectEvidence? = nil
 ) throws -> TrainValidationEvidence {
   guard let architecture = report.kernelArchitecture else {
     throw TrainValidationEvidenceError.unsupportedReport("train kernel architecture is absent")
   }
+  if let trainPackageObject, let reportPackage = report.package, trainPackageObject != reportPackage {
+    throw TrainValidationEvidenceError.unsupportedReport("train package object evidence is inconsistent")
+  }
+  let consumesPackage = operationConsumesTrainPackageObject(operation)
+  let packageObject = consumesPackage ? (trainPackageObject ?? report.package) : nil
+  if consumesPackage, packageObject == nil {
+    throw TrainValidationEvidenceError.unsupportedReport("train package object evidence is absent")
+  }
+  if consumesPackage, let packageObject, (packageObject.bytes == 0 || packageObject.digest.isZero) {
+    throw TrainValidationEvidenceError.unsupportedReport("train package object evidence is unestablished")
+  }
+  if operationSubjectIsTrainPackageObject(operation), packageObject != subject {
+    throw TrainValidationEvidenceError.unsupportedReport("train package object evidence is not the validation subject")
+  }
   let policy = try validationPolicyDigest(options: options, train: report.train)
+  let publicationLineage = try trainPublicationLineageDigest(report)
+  let recoveryLineage = try recoveryBootSet.map(recoveryBootSetLineageDigest)
   return TrainValidationEvidence(
     operation: operation, train: report.train, kernelArchitecture: architecture,
     trust: options.trust, securityVersion: report.securityVersion, now: options.now,
     securityFloor: options.securityFloor, trustedRootCount: UInt64(options.trustedRoots.count),
     bootDriverCount: UInt64(options.bootDrivers.count), revocationBytes: policy.revocationBytes,
     systemRoot: report.systemRoot, kernelDigest: report.kernelDigest, subject: subject,
-    outcomeDigest: outcomeDigest, policyDigest: policy.digest)
+    outcomeDigest: outcomeDigest, policyDigest: policy.digest,
+    trainPublicationLineageDigest: publicationLineage, recoveryBootSetLineageDigest: recoveryLineage,
+    trainPackageObject: packageObject)
 }
 
 private func fileSubjectEvidence(_ path: String) throws -> TrainValidationSubjectEvidence {
@@ -842,7 +993,9 @@ public func makeTrainPackageValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.packageBytes, digest: report.wholePackageDigest),
     outcomeDigest: publicationOutcomeDigest(operation: .trainPackage, report: report.train),
-    options: options)
+    options: options,
+    trainPackageObject: TrainValidationSubjectEvidence(
+      bytes: report.packageBytes, digest: report.wholePackageDigest))
 }
 
 /// Test seam and composition primitive for callers that have independently
@@ -879,7 +1032,7 @@ public func makeTrainReleaseLayoutValidationEvidence(
     operation: .releaseLayout, report: report.train,
     subject: releaseLayoutSubject(report),
     outcomeDigest: layoutOutcomeDigest(operation: .releaseLayout, report: report),
-    options: options)
+    options: options, recoveryBootSet: report.bootSet)
 }
 
 /// Construct evidence for successful canonical ZIP64 transport validation.
@@ -896,7 +1049,7 @@ public func makeMacOSArchiveValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.archiveBytes, digest: report.archiveDigest),
     outcomeDigest: layoutOutcomeDigest(operation: .macOSArchive, report: report.release),
-    options: options)
+    options: options, recoveryBootSet: report.release.bootSet)
 }
 
 /// Construct evidence for successful canonical UDIF transport validation.
@@ -912,7 +1065,7 @@ public func makeMacOSDiskImageValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.imageBytes, digest: report.imageDigest),
     outcomeDigest: diskImageOutcomeDigest(report: report),
-    options: options)
+    options: options, recoveryBootSet: report.release.bootSet)
 }
 
 private func releaseBundleSubject(
@@ -934,7 +1087,7 @@ public func makeTrainReleaseBundleValidationEvidence(
     operation: .releaseBundle, report: report.release.train,
     subject: releaseBundleSubject(report),
     outcomeDigest: bundleOutcomeDigest(report: report),
-    options: options)
+    options: options, recoveryBootSet: report.release.bootSet)
 }
 
 /// Construct evidence for successful exact local mirror-layout validation.
@@ -958,8 +1111,8 @@ public func makeTrainMirrorLayoutValidationEvidence(
 /// Construct evidence for successful complete mirror-release validation. The
 /// subject is the canonical complete-tree transcript whose file entries bind
 /// the catalog, every metadata object and every publication object validated
-/// byte for byte. This is a format-version-2 record because one mirror tree
-/// can authenticate several train versions or kernel architectures; its
+/// byte for byte. This is a format-version-3 population record because one
+/// mirror tree can authenticate several train versions or architectures; its
 /// direct train fields are the first canonical catalog entry, while the
 /// population digest and multi-train policy digest bind every entry.
 /// `sourceRevocations` is keyed by release prefix and supplies each
@@ -978,6 +1131,7 @@ public func makeTrainMirrorReleaseValidationEvidence(
     throw TrainValidationEvidenceError.unsupportedReport("train kernel architecture is absent")
   }
   let population = try mirrorReleaseTrainPopulation(report: report)
+  let publicationLineage = try trainPublicationLineageDigest(primary)
   let policy = try validationPolicyDigest(
     options: options, trains: report.trains,
     revocationOverrides: try mirrorPopulationRevocationOverrides(
@@ -991,7 +1145,8 @@ public func makeTrainMirrorReleaseValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.treeBytes, digest: report.treeDigest),
     outcomeDigest: mirrorReleaseOutcomeDigest(report: report),
-    policyDigest: policy.digest, trainPopulation: population)
+    policyDigest: policy.digest, trainPopulation: population,
+    trainPublicationLineageDigest: publicationLineage)
 }
 
 /// Construct evidence for successful served mirror object-payload validation.
@@ -1034,8 +1189,10 @@ public func makeTrainMirrorDiscoveryValidationEvidence(
 }
 
 /// Construct evidence for successful served mirror package-fetch validation.
-/// The subject is the TPK1 byte object whose digest and size the served
-/// reconstruction bound and the exact local comparison proved. The outcome
+/// The subject is the complete TPK1 byte object whose whole-object digest
+/// (including the trailer) and size the exact local comparison proved; TRM1's
+/// pre-trailer metadata identity remains bound inside the outcome rather than
+/// being confused with the artifact object. The outcome
 /// digest also binds the authenticated publication, canonical metadata,
 /// transfer population and TPK1 format spelling, so evidence cannot be reused
 /// for a different discoverable train even when its package digest collides
@@ -1047,13 +1204,35 @@ public func makeTrainMirrorFetchValidationEvidence(
   try makeEvidence(
     operation: .servedMirrorFetch, report: report.train,
     subject: TrainValidationSubjectEvidence(
-      bytes: report.packageBytes, digest: report.packageDigest),
+      bytes: report.packageBytes, digest: report.wholePackageDigest),
     outcomeDigest: servedMirrorFetchOutcomeDigest(report: report),
-    options: options)
+    options: options,
+    trainPackageObject: TrainValidationSubjectEvidence(
+      bytes: report.packageBytes, digest: report.wholePackageDigest))
+}
+
+/// Construct the historical single-train mirror-fetch evidence shape for
+/// exact reproduction of retained TVV records predating format version 3.
+/// Those records used TRM1's pre-trailer metadata identity as the validation
+/// subject because reconstruction did not yet carry a separate whole-object
+/// digest. This function is for `evidencecheck` compatibility only; new
+/// validation evidence is the whole-object format-version-3 form above.
+public func makeLegacyTrainMirrorFetchValidationEvidence(
+  report: TrainMirrorFetchReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  var evidence = try makeTrainMirrorFetchValidationEvidence(report: report, options: options)
+  evidence.subject = TrainValidationSubjectEvidence(
+    bytes: report.packageBytes, digest: report.packageDigest)
+  evidence.trainPublicationLineageDigest = nil
+  evidence.recoveryBootSetLineageDigest = nil
+  evidence.trainPackageObject = nil
+  return evidence
 }
 
 /// Construct evidence for successful catalog-selected mirror package-fetch
-/// validation. The subject remains the retained TPK1 byte object; the outcome
+/// validation. The subject remains the complete retained TPK1 byte object,
+/// including its digest trailer; the outcome
 /// additionally binds the catalog population count and bytes, the exact
 /// selected catalog entry and the catalog-bound TRM1 document that selected
 /// the release. A manually joined report whose selection metadata is not the
@@ -1076,16 +1255,37 @@ public func makeTrainMirrorSelectedFetchValidationEvidence(
   return try makeEvidence(
     operation: .servedMirrorSelectedFetch, report: report.package.train,
     subject: TrainValidationSubjectEvidence(
-      bytes: report.package.packageBytes, digest: report.package.packageDigest),
+      bytes: report.package.packageBytes, digest: report.package.wholePackageDigest),
     outcomeDigest: servedMirrorSelectedFetchOutcomeDigest(report: report),
-    options: options)
+    options: options,
+    trainPackageObject: TrainValidationSubjectEvidence(
+      bytes: report.package.packageBytes, digest: report.package.wholePackageDigest))
+}
+
+/// Construct the historical catalog-selected mirror-fetch evidence shape for
+/// exact reproduction of retained pre-version-3 records. As with explicit
+/// mirror-fetch evidence, the historical subject is TRM1's pre-trailer
+/// metadata identity rather than the complete package object. New validation
+/// evidence is the whole-object format-version-3 form above.
+public func makeLegacyTrainMirrorSelectedFetchValidationEvidence(
+  report: TrainMirrorSelectedFetchReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  var evidence = try makeTrainMirrorSelectedFetchValidationEvidence(
+    report: report, options: options)
+  evidence.subject = TrainValidationSubjectEvidence(
+    bytes: report.package.packageBytes, digest: report.package.packageDigest)
+  evidence.trainPublicationLineageDigest = nil
+  evidence.recoveryBootSetLineageDigest = nil
+  evidence.trainPackageObject = nil
+  return evidence
 }
 
 /// Construct evidence for successful complete served mirror-site validation.
 /// The subject is the canonical complete document-tree transcript: catalog,
 /// every metadata object and every publication object whose bytes the mirror
-/// proved to serve. This is a format-version-2 record because one site can
-/// authenticate several train versions or kernel architectures; its direct
+/// proved to serve. This is a format-version-3 population record because one
+/// site can authenticate several train versions or kernel architectures; its direct
 /// train fields are the first canonical catalog entry, while the population
 /// digest and multi-train policy digest bind every entry.
 /// `sourceRevocations` is keyed by release prefix and must reproduce every
@@ -1102,6 +1302,7 @@ public func makeTrainMirrorSiteValidationEvidence(
     throw TrainValidationEvidenceError.unsupportedReport("train kernel architecture is absent")
   }
   let population = try mirrorSiteTrainPopulation(report: report)
+  let publicationLineage = try trainPublicationLineageDigest(primary)
   let policy = try validationPolicyDigest(
     options: options, trains: report.trains,
     revocationOverrides: try mirrorPopulationRevocationOverrides(
@@ -1115,7 +1316,8 @@ public func makeTrainMirrorSiteValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.treeBytes, digest: report.treeDigest),
     outcomeDigest: servedMirrorSiteOutcomeDigest(report: report),
-    policyDigest: policy.digest, trainPopulation: population)
+    policyDigest: policy.digest, trainPopulation: population,
+    trainPublicationLineageDigest: publicationLineage)
 }
 
 /// Construct evidence for successful carried-media validation. The subject
@@ -1147,7 +1349,7 @@ public func makeBootableRecoveryMediaValidationEvidence(
     subject: TrainValidationSubjectEvidence(
       bytes: report.mediaBytes, digest: report.mediaDigest),
     outcomeDigest: bootableMediaArtifactOutcomeDigest(report: report),
-    options: options)
+    options: options, recoveryBootSet: report.media.bootSet)
 }
 
 /// Construct evidence for successful deterministic recovery volume-image
@@ -1165,7 +1367,7 @@ public func makeBootableRecoveryVolumeImageValidationEvidence(
     outcomeDigest: recoveryImageOutcomeDigest(
       operation: .recoveryVolumeImage, media: report.media,
       imageBytes: report.imageBytes, imageDigest: report.imageDigest),
-    options: options)
+    options: options, recoveryBootSet: report.media.bootSet)
 }
 
 /// Construct evidence for successful deterministic physical recovery
@@ -1182,20 +1384,23 @@ public func makeBootableRecoveryDiskImageValidationEvidence(
     outcomeDigest: recoveryImageOutcomeDigest(
       operation: .recoveryDiskImage, media: report.media,
       imageBytes: report.imageBytes, imageDigest: report.imageDigest),
-    options: options)
+    options: options, recoveryBootSet: report.media.bootSet)
 }
 
-/// The canonical byte encoding of one validation evidence record. A record
-/// with a train-population binding uses format version 2; a single-train
-/// record remains format version 1 so existing audit artifacts reproduce
-/// byte-for-byte.
+/// The canonical byte encoding of one validation evidence record. Records
+/// constructed without lineage evidence keep legacy format version 1 or 2 so
+/// existing audit artifacts reproduce byte-for-byte; records carrying exact
+/// publication/recovery lineage use format version 3.
 public func encodeTrainValidationEvidence(_ evidence: TrainValidationEvidence) -> [UInt8] {
-  let version = evidence.trainPopulation == nil
-    ? trainValidationEvidenceFormatVersion
-    : trainValidationEvidenceFormatVersion2
-  let byteCount = evidence.trainPopulation == nil
-    ? trainValidationEvidenceBytes
-    : trainValidationEvidenceV2Bytes
+  let hasLineage = evidence.trainPublicationLineageDigest != nil || evidence.recoveryBootSetLineageDigest != nil
+  let version = hasLineage
+    ? trainValidationEvidenceFormatVersion3
+    : (evidence.trainPopulation == nil
+      ? trainValidationEvidenceFormatVersion : trainValidationEvidenceFormatVersion2)
+  let byteCount = hasLineage
+    ? trainValidationEvidenceV3Bytes
+    : (evidence.trainPopulation == nil
+      ? trainValidationEvidenceBytes : trainValidationEvidenceV2Bytes)
   var bytes = [UInt8](repeating: 0, count: byteCount)
   bytes[0] = 0x54
   bytes[1] = 0x56
@@ -1221,7 +1426,23 @@ public func encodeTrainValidationEvidence(_ evidence: TrainValidationEvidence) -
   evidenceCopyDigest(evidence.outcomeDigest, into: &bytes, at: 176)
   evidenceCopyDigest(evidence.policyDigest, into: &bytes, at: 208)
   var hash = SHA256()
-  if let population = evidence.trainPopulation {
+  if hasLineage {
+    if let population = evidence.trainPopulation {
+      evidenceWriteWord(&bytes, at: 240, value: population.count, count: 8)
+      evidenceCopyDigest(population.digest, into: &bytes, at: 248)
+    } else if let package = evidence.trainPackageObject {
+      evidenceWriteWord(&bytes, at: 240, value: package.bytes, count: 8)
+      evidenceCopyDigest(package.digest, into: &bytes, at: 248)
+    }
+    if let publication = evidence.trainPublicationLineageDigest {
+      evidenceCopyDigest(publication, into: &bytes, at: 280)
+    }
+    if let recovery = evidence.recoveryBootSetLineageDigest {
+      evidenceCopyDigest(recovery, into: &bytes, at: 312)
+    }
+    bytes[0..<344].withUnsafeBytes { hash.update($0) }
+    evidenceCopyDigest(hash.finish(), into: &bytes, at: 344)
+  } else if let population = evidence.trainPopulation {
     evidenceWriteWord(&bytes, at: 240, value: population.count, count: 8)
     evidenceCopyDigest(population.digest, into: &bytes, at: 248)
     bytes[0..<280].withUnsafeBytes { hash.update($0) }
@@ -1236,13 +1457,14 @@ public func encodeTrainValidationEvidence(_ evidence: TrainValidationEvidence) -
 /// Parse one validation evidence record, requiring exactly the fixed canonical
 /// spelling of its format version, known operation, trust and architecture
 /// values, zero reserved bytes and the trailing digest over every preceding
-/// byte. Format-version-1 single-train records and format-version-2
-/// train-population records are both accepted; the operation decides which
-/// shape is canonical.
+/// byte. Legacy format-version-1 single-train and format-version-2 population
+/// records are accepted for reproduction; format version 3 is the canonical
+/// lineage-bound form new validation emits.
 public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValidationEvidence {
   let isVersion1Size = bytes.count == trainValidationEvidenceBytes
   let isVersion2Size = bytes.count == trainValidationEvidenceV2Bytes
-  guard isVersion1Size || isVersion2Size else {
+  let isVersion3Size = bytes.count == trainValidationEvidenceV3Bytes
+  guard isVersion1Size || isVersion2Size || isVersion3Size else {
     throw TrainValidationEvidenceError.malformedEvidence("size")
   }
   guard bytes[0] == 0x54, bytes[1] == 0x56, bytes[2] == 0x56, bytes[3] == 0x31 else {
@@ -1252,6 +1474,7 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
   guard
     (isVersion1Size && version == trainValidationEvidenceFormatVersion)
       || (isVersion2Size && version == trainValidationEvidenceFormatVersion2)
+      || (isVersion3Size && version == trainValidationEvidenceFormatVersion3)
   else {
     throw TrainValidationEvidenceError.malformedEvidence("format version")
   }
@@ -1265,8 +1488,8 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
       }
     }
   }
-  let coveredBytes = isVersion1Size ? 248 : 280
-  let trailerOffset = isVersion1Size ? 248 : 280
+  let coveredBytes = isVersion1Size ? 248 : (isVersion2Size ? 280 : 344)
+  let trailerOffset = coveredBytes
   var hash = SHA256()
   bytes[0..<coveredBytes].withUnsafeBytes { hash.update($0) }
   let stored = bytes.withUnsafeBytes { Digest256($0, at: trailerOffset) }
@@ -1285,7 +1508,13 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
   guard let operation = TrainValidationEvidenceOperation(rawValue: fields.0) else {
     throw TrainValidationEvidenceError.malformedEvidence("operation")
   }
-  guard (operation == .mirrorRelease || operation == .servedMirrorSite) == isVersion2Size else {
+  let populationOperation = operation == .mirrorRelease || operation == .servedMirrorSite
+  let encodedPopulationCount = (isVersion2Size || isVersion3Size)
+    ? bytes.withUnsafeBytes { evidenceReadWord($0, at: 240, count: 8) }
+    : 0
+  let hasPopulationShape = isVersion2Size
+    || (isVersion3Size && populationOperation && encodedPopulationCount != 0)
+  guard populationOperation == hasPopulationShape else {
     throw TrainValidationEvidenceError.malformedEvidence("train population format")
   }
   guard let train = TarwinTrainVersion(year: fields.1, month: fields.2, week: fields.3) else {
@@ -1304,17 +1533,62 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
     )
   }
   var population: TrainValidationTrainPopulation?
-  if isVersion2Size {
+  var packageObject: TrainValidationSubjectEvidence?
+  var publicationLineage: Digest256?
+  var recoveryLineage: Digest256?
+  if isVersion2Size || isVersion3Size {
     let populationFields = bytes.withUnsafeBytes { raw -> (UInt64, Digest256) in
       (evidenceReadWord(raw, at: 240, count: 8), Digest256(raw, at: 248))
     }
-    guard populationFields.0 > 0,
-      populationFields.0 <= UInt64(trainReleaseCatalogMaximumEntries)
-    else {
+    if isVersion2Size, populationFields.0 == 0 {
       throw TrainValidationEvidenceError.malformedEvidence("train population count")
     }
-    population = TrainValidationTrainPopulation(
-      count: populationFields.0, digest: populationFields.1)
+    if populationFields.0 != 0 {
+      guard !populationFields.1.isZero else {
+        throw TrainValidationEvidenceError.malformedEvidence("train population binding")
+      }
+      if isVersion2Size || populationOperation {
+        guard populationFields.0 <= UInt64(trainReleaseCatalogMaximumEntries) else {
+          throw TrainValidationEvidenceError.malformedEvidence("train population binding")
+        }
+        population = TrainValidationTrainPopulation(
+          count: populationFields.0, digest: populationFields.1)
+      } else {
+        packageObject = TrainValidationSubjectEvidence(
+          bytes: populationFields.0, digest: populationFields.1)
+      }
+    } else if !populationFields.1.isZero {
+      throw TrainValidationEvidenceError.malformedEvidence("train population binding")
+    }
+  }
+  if isVersion3Size, !populationOperation {
+    if operationConsumesTrainPackageObject(operation) {
+      guard packageObject != nil else {
+        throw TrainValidationEvidenceError.malformedEvidence("train package object")
+      }
+    } else {
+      guard packageObject == nil else {
+        throw TrainValidationEvidenceError.malformedEvidence("train package object")
+      }
+    }
+  }
+  if isVersion3Size {
+    let lineage = bytes.withUnsafeBytes { raw -> (Digest256, Digest256) in
+      (Digest256(raw, at: 280), Digest256(raw, at: 312))
+    }
+    guard !lineage.0.isZero else {
+      throw TrainValidationEvidenceError.malformedEvidence("train publication lineage")
+    }
+    publicationLineage = lineage.0
+    let expectsRecovery = operationAuthenticatesRecoveryBootSet(operation)
+    if expectsRecovery {
+      guard !lineage.1.isZero else {
+        throw TrainValidationEvidenceError.malformedEvidence("recovery boot-set lineage")
+      }
+      recoveryLineage = lineage.1
+    } else if !lineage.1.isZero {
+      throw TrainValidationEvidenceError.malformedEvidence("recovery boot-set lineage")
+    }
   }
   return TrainValidationEvidence(
     operation: operation, train: train, kernelArchitecture: architecture, trust: trust,
@@ -1322,7 +1596,9 @@ public func decodeTrainValidationEvidence(_ bytes: [UInt8]) throws -> TrainValid
     trustedRootCount: fields.9, bootDriverCount: fields.10, revocationBytes: fields.11,
     systemRoot: digests.0, kernelDigest: digests.1,
     subject: TrainValidationSubjectEvidence(bytes: fields.12, digest: digests.2),
-    outcomeDigest: digests.3, policyDigest: digests.4, trainPopulation: population)
+    outcomeDigest: digests.3, policyDigest: digests.4, trainPopulation: population,
+    trainPublicationLineageDigest: publicationLineage, recoveryBootSetLineageDigest: recoveryLineage,
+    trainPackageObject: packageObject)
 }
 
 /// Whether one public evidence value is exactly representable as canonical
@@ -1364,13 +1640,15 @@ public func emitTrainValidationEvidence(
   }
 }
 
-/// Read and decode one validation evidence artifact. The fixed size makes
-/// this a bounded small-object read; suffix or truncated bytes are malformed.
+/// Read and decode one validation evidence artifact. Input is bounded before
+/// allocation to one byte past the largest canonical record, so a foreign large
+/// file cannot become a memory-sized input merely because it carries a TVV
+/// prefix; suffix or truncated bytes are malformed.
 public func verifyTrainValidationEvidence(path: String) throws -> TrainValidationEvidence {
-  guard let data = FileManager.default.contents(atPath: path) else {
-    throw TrainValidationEvidenceError.unreadable(path)
-  }
-  return try decodeTrainValidationEvidence([UInt8](data))
+  try decodeTrainValidationEvidence(readBoundedSmallObject(
+    path: path, maximumBytes: trainValidationEvidenceV3Bytes,
+    unreadable: { TrainValidationEvidenceError.unreadable($0) },
+    oversized: { TrainValidationEvidenceError.malformedEvidence("size") }))
 }
 
 /// Require a retained evidence artifact to decode and reproduce exactly the

@@ -593,7 +593,9 @@ func stageBootableRecoveryDiskImage(
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     try stageRecoveryDiskImage(
       from: extraction, output: output, recoveryBootSet: input,
       systemRoot: report.systemRoot)
@@ -614,7 +616,9 @@ func validateBootableRecoveryDiskImageArtifact(
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     guard let medium = RecoveryVolumeImageFile(updatingAt: image) else {
       throw TrainRecoveryMediaError.unreadable(image)
     }

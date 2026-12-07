@@ -264,6 +264,7 @@ public func securityCases() -> [HostedCase] {
       behavior: "speculative-execution-per-cpu-model",
       title: "entry history clearing and cross-job prediction barriers",
       body: speculationSequence),
-    makeHostedBootEntropyCase(),
+    makeHostedBootEntropyCase(), makeHostedProtectedMemoryCase(),
+    makeHostedUserCopyGateCase(),
   ]
 }

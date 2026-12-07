@@ -214,6 +214,20 @@ public final class HostedGuestInterruptFile: @unchecked Sendable {
       return UInt32(word * 64 + index)
     }
   }
+
+  /// Acknowledges the lowest-numbered deliverable interrupt on behalf of a
+  /// software guest executor.
+  ///
+  /// Real outer-guest execution calls the hardware-side claim inside
+  /// `HostedVirtualizationUnit.enter`. Nested virtualization's inner guest is
+  /// executed by software on the same hardware facts, so its port uses this
+  /// public edge rather than withdrawing a bit (which would not count direct
+  /// delivery) or scanning pending state without the mask and ordering rules.
+  /// Kernel interrupt-controller code must keep using `nextPending` and
+  /// `withdraw`; this operation consumes the interrupt as guest delivery.
+  public func claimDeliverable() -> UInt32? {
+    claim()
+  }
 }
 
 extension HostedVirtualizationUnit {

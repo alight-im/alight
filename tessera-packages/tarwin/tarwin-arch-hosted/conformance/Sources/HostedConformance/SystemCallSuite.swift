@@ -1,12 +1,16 @@
 import TarwinABI
+import TarwinArchHostedMachine
+import TarwinArchHostedSyscall
 import TarwinSyscall
 
 // The System calls suite's dispatcher case (Tarwin.md section 34.1, second
 // row; sections 8.1-8.3 and Appendix A.3). It drives TarwinSyscall's
-// production dispatcher and architecture trap bodies on the hosted machine:
-// LibTessera origin enforcement, assigned-number and signature refusals,
-// register and memory-tail argument gathering, observer pairing, process-exit
-// stack handoff and result register discipline on all three ISAs.
+// production dispatcher, its hosted machine entry and the hardware
+// architecture trap bodies on the hosted machine: LibTessera origin
+// enforcement, assigned-number and signature refusals, register and
+// memory-tail argument gathering, observer pairing, process-exit stack
+// handoff and result register discipline on the hosted row and all three
+// hardware ISAs.
 
 let hostedLibraryCode: Range<UInt64> = 0x1000..<0x2000
 let hostedUserRange: Range<UInt64> = 0x4000..<0x8000
@@ -65,6 +69,20 @@ private struct HostedCallObserver: CallObserver {
     number: UInt64, words: UnsafeBufferPointer<UInt64>, result: CallResult
   ) {
     exits.append((number, Array(words), result))
+  }
+}
+
+/// Mutable provider and observer state behind the machine's `@Sendable`
+/// exception handler. The conformance runner executes one case and one CPU
+/// entry at a time; the box only crosses the handler boundary, it does not
+/// introduce shared concurrent ownership.
+private final class HostedMachineCallState: @unchecked Sendable {
+  var provider: HostedCallProvider
+  var observer = HostedCallObserver()
+  var outcome: DispatchResult?
+
+  init(provider: HostedCallProvider) {
+    self.provider = provider
   }
 }
 
@@ -233,6 +251,50 @@ private func syscallProcessExitHandoffHolds() -> Bool {
     && observer.exits[0].result.status == 0
 }
 
+/// The hosted architecture row is entered as a machine exception rather
+/// than as a direct dispatcher call. The machine supplies the exception,
+/// program-counter, interrupt-mask and thread-pointer mechanics; the port
+/// translates the frame into the same production dispatcher and writes only
+/// the ordinary return's four result registers.
+private func syscallHostedMachineEntryHolds(machine: HostedMachine) -> Bool {
+  let state = HostedMachineCallState(
+    provider: HostedCallProvider(counts: [TarwinCall.timeRead: 2], memory: [:]))
+  guard let scratch = HostedSystemCallScratch(machine: machine, wordsPerCPU: 8)
+  else { return false }
+  machine.setExceptionHandler { frame, cause, disposition in
+    guard cause == .systemCall, disposition == .systemCall,
+      let words = scratch.scratch(on: machine)
+    else { return }
+    state.outcome = dispatchHostedSystemCall(
+      frame: &frame,
+      libraryCode: hostedLibraryCode, userRange: hostedUserRange,
+      scratch: words, provider: &state.provider, observer: &state.observer)
+  }
+
+  machine.userThreadPointer = 0x7000
+  var frame = HostedTrapFrame(origin: .user)
+  frame.programCounter = 0x1100
+  frame.stackPointer = 0x7800
+  frame.flags = 0x34
+  guard let returned = machine.executeSystemCall(
+    &frame, number: TarwinCall.timeRead,
+    arguments: HostedSystemCallArguments(111, 222)),
+    case .returned(let result)? = state.outcome
+  else { return false }
+  return result.status == 0 && result.detail == 11 && result.first == 22
+    && result.second == 33
+    && returned.status == 0 && returned.detail == 11
+    && returned.value0 == 22 && returned.value1 == 33
+    && returned.preservedState
+    && frame[HostedSystemCallConvention.numberRegister] == TarwinCall.timeRead
+    && frame.stackPointer == 0x7800 && frame.flags == 0x34
+    && frame.threadPointer == 0x7000
+    && state.provider.invocations.count == 1
+    && state.provider.invocations[0].words == [111, 222]
+    && state.observer.entries.count == 1 && state.observer.exits.count == 1
+    && machine.exceptionCount == 1
+}
+
 /// The x64 trap body supplies rcx as origin evidence, takes arguments from
 /// the x64 argument registers, writes only the four architectural result
 /// registers and preserves every other general register bit-for-bit.
@@ -358,6 +420,9 @@ func makeSystemCallDispatchCase() -> HostedCase {
         &rows, &failures, behavior: "process-exit-stack-handoff",
         passed: syscallProcessExitHandoffHolds())
       syscallEvidence(
+        &rows, &failures, behavior: "hosted-machine-entry-register-discipline",
+        passed: syscallHostedMachineEntryHolds(machine: context.machine))
+      syscallEvidence(
         &rows, &failures, behavior: "x64-result-register-discipline",
         passed: syscallX64TrapRegisterDisciplineHolds())
       syscallEvidence(
@@ -365,7 +430,7 @@ func makeSystemCallDispatchCase() -> HostedCase {
         passed: syscallArchitectureTrapBodiesHold())
       if failures.isEmpty {
         return .passed(
-          "origin, argument gathering, refusal, exit handoff and ISA register discipline held",
+          "origin, argument gathering, refusal, exit handoff, hosted entry and ISA register discipline held",
           rows: rows)
       }
       return .failed(failures.joined(separator: ","), rows: rows)

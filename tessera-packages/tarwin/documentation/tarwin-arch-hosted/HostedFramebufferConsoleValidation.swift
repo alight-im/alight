@@ -43,5 +43,9 @@ enum HostedFramebufferConsoleValidation {
         DocText(#"""
         The benchmark writes the same fixed text early and late in a large console history. Cost must not grow with output history: the renderer writes bounded glyph memory for the input and the aperture is direct memory, never a scan of prior output. This is development evidence for the boot-chain contract. It does not validate a physical display controller's scanout timing, PCIe BAR placement, resizing or power sequencing, which remain reference-machine evidence.
         """#)
+
+        DocText(#"""
+        The hosted conformance registry carries the same boundary as `hosted.boot.framebuffer-console`. That case builds the handoff wire bytes inside a fresh machine case, admits them through the production composition, proves two production writes by display-state change rather than font constants, and then requires a contradictory physical aperture to be refused without additional pixels. Because the row is part of the executable registry, the validation cannot drift into a compile-only port: the runner must link `TarwinArchHostedBoot`, construct the direct aperture and emit the exact evidence rows before the case can pass.
+        """#)
     }
 }

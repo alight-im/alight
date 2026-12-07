@@ -1,3 +1,4 @@
+import TarwinArchHostedDebug
 import TarwinArchHostedMachine
 import TarwinDebugImage
 
@@ -64,41 +65,13 @@ private func hostedDumpFill(_ memory: UnsafeMutableRawBufferPointer, seed: UInt6
   }
 }
 
-/// The register access the writers are a composition's for: machine MMIO
-/// through the mapped register block, and a calibrated stall that advances
-/// the machine's counter — device time is machine time, so a stalled writer
-/// observes the controller's own clocked execution rather than waiting out
-/// a host clock. A load the machine refuses reads as a controller that is
-/// gone, the convention the writers already use for hardware removal.
-private struct HostedDumpAccess: PolledDeviceAccess {
-  let machine: HostedMachine
-
-  func load(_ address: UInt64, width: UInt8) -> UInt32 {
-    guard let value = machine.mmioLoad(address, width: Int(width)) else { return UInt32.max }
-    return UInt32(truncatingIfNeeded: value)
-  }
-
-  func store(_ address: UInt64, width: UInt8, _ value: UInt32) {
-    _ = machine.mmioStore(UInt64(value), to: address, width: Int(width))
-  }
-
-  func stall(microseconds: UInt64) {
-    _ = machine.advanceCounter(by: max(microseconds, 1))
-  }
-}
-
 /// The allocations and device composition of one run, owned together so a
-/// case failure mid-sequence still frees everything.
+/// case failure mid-sequence still frees everything. Device-side work memory
+/// is owned by `TarwinArchHostedDebug`'s coherent window; this rig owns only
+/// the memory being dumped, which deliberately remains outside the device
+/// domain.
 private final class HostedDumpRig {
-  let machine: HostedMachine
-  let unit: HostedIOMMU
-  let controller: HostedNVMeController
-  let domain: HostedDMADomain
-  let mapping: HostedDeviceMapping
-  /// The work area, page-aligned and contiguous in the device domain.
-  let workMemory: UnsafeMutableRawPointer
-  let workPageCount: Int
-  let workIOVA: UInt64
+  let composition: HostedDebugNVMeComposition
   /// The memory the dump is of. The device is never given its address: the
   /// writer copies it through the transfer buffer, so it is deliberately
   /// not in the device domain.
@@ -106,64 +79,44 @@ private final class HostedDumpRig {
   /// The physical base the composition tells the dump the memory sits at.
   let physicalBase: UInt64 = 0x1_0000_0000
 
+  var machine: HostedMachine { composition.nvme.machine }
+  var unit: HostedIOMMU { composition.nvme.unit }
+  var controller: HostedNVMeController { composition.nvme.controller }
+
   private init(
-    machine: HostedMachine, unit: HostedIOMMU, controller: HostedNVMeController,
-    domain: HostedDMADomain, mapping: HostedDeviceMapping, workMemory: UnsafeMutableRawPointer,
+    composition: HostedDebugNVMeComposition,
     memory: UnsafeMutableRawBufferPointer
   ) {
-    self.machine = machine
-    self.unit = unit
-    self.controller = controller
-    self.domain = domain
-    self.mapping = mapping
-    self.workPageCount = hostedDumpWorkPages
-    self.workMemory = workMemory
-    self.workIOVA = 0x4000_0000
+    self.composition = composition
     self.memory = memory
   }
 
-  /// Composes the machine's storage for one dump: the controller on the
-  /// machine counter, its requester attached to a domain that maps the work
-  /// area and nothing else, and the register block in kernel device memory.
+  /// Composes the machine's storage for one dump through the shared hosted
+  /// debug-image port: the controller on the machine counter, its requester
+  /// attached to a domain that maps the work area and nothing else, and the
+  /// register block in kernel device memory.
   static func make(machine: HostedMachine) -> HostedDumpRig? {
-    guard let unit = HostedIOMMU(
-      pageBytes: 4096, addressBits: 48, domainCapacity: 4,
-      translationCacheEntries: 64),
-      let controller = HostedNVMeController(
-        machine: machine, memoryAccess: unit,
-        namespaces: [HostedNVMeNamespaceDescription(blocks: hostedDumpNamespaceBlocks)!],
-        queueCapacity: 16, executionTicks: 100, readyTicks: 50,
-        standaloneDevice: hostedDumpDevice),
-      let domain = unit.createDomain()
-    else { return nil }
-
-    let workMemory = UnsafeMutableRawPointer.allocate(
-      byteCount: hostedDumpWorkPages * hostedDumpPage, alignment: hostedDumpPage)
-    workMemory.initializeMemory(
-      as: UInt8.self, repeating: 0, count: hostedDumpWorkPages * hostedDumpPage)
     let memory = UnsafeMutableRawBufferPointer.allocate(
       byteCount: hostedDumpMemoryBytes, alignment: hostedDumpPage)
     memory.initializeMemory(as: UInt8.self, repeating: 0, count: hostedDumpMemoryBytes)
-
-    guard unit.attach(device: hostedDumpDevice, to: domain),
-      unit.map(
-        domain, address: 0x4000_0000, host: workMemory, pageCount: hostedDumpWorkPages,
-        access: [.deviceRead, .deviceWrite]),
-      let mapping = machine.mapDeviceMemory(
-        controller, byteCount: HostedNVMeController.registerBytes)
+    guard let namespace = HostedNVMeNamespaceDescription(blocks: hostedDumpNamespaceBlocks),
+      let composition = HostedDebugNVMeComposition(
+        machine: machine,
+        namespaces: [namespace],
+        nvmePageCount: hostedDumpWorkPages,
+        device: hostedDumpDevice,
+        queueCapacity: 16,
+        executionTicks: 100,
+        readyTicks: 50)
     else {
       memory.deallocate()
-      workMemory.deallocate()
       return nil
     }
-    return HostedDumpRig(
-      machine: machine, unit: unit, controller: controller, domain: domain, mapping: mapping,
-      workMemory: workMemory, memory: memory)
+    return HostedDumpRig(composition: composition, memory: memory)
   }
 
   deinit {
     memory.deallocate()
-    workMemory.deallocate()
   }
 
   func extent(_ index: UInt64) -> DumpExtent {
@@ -222,27 +175,18 @@ public func makeDebugDumpCase() -> HostedCase {
     guard let rig = HostedDumpRig.make(machine: machine) else {
       return .notVerified("the hosted storage composition refused its geometry")
     }
-    let access = HostedDumpAccess(machine: machine)
-    guard let area = PolledWorkArea(
-      base: rig.workMemory, bus: rig.workIOVA,
-      bytes: UInt64(rig.workPageCount * hostedDumpPage))
-    else {
-      return .notVerified("the work area is not one the writer can use")
-    }
     let partition = DumpPartition(
       firstBlock: hostedDumpFirstBlock, blockCount: hostedDumpPartitionBlocks)
     let seed = machine.counter() | 1
     hostedDumpFill(rig.memory, seed: seed)
     let monotonic = machine.counter()
 
-    func makeWriter(_ partition: DumpPartition) -> PolledNvme<HostedDumpAccess>? {
-      PolledNvme(
-        access: access, registers: rig.mapping.base, work: area, namespace: 1,
-        partition: partition)
+    func makeWriter(_ partition: DumpPartition) -> PolledNvme<HostedPolledDeviceAccess>? {
+      rig.composition.makeWriter(namespace: 1, partition: partition)
     }
 
     func dump(
-      _ device: inout PolledNvme<HostedDumpAccess>, debugImage: Bool,
+      _ device: inout PolledNvme<HostedPolledDeviceAccess>, debugImage: Bool,
       extent: (UInt64) -> DumpExtent? = { rig.extent($0) },
       map: (DumpExtent) -> UnsafeRawPointer? = { rig.map($0) }
     ) -> KernelDumpResult {
@@ -443,6 +387,10 @@ public func makeDebugDumpCase() -> HostedCase {
 
     rows.append("trace-debug-dump\tseed\t\(seed)")
     rows.append("trace-debug-dump\tmonotonic\t\(monotonic)")
+
+    hostedDumpEvidence(
+      &rows, &failures, behavior: "debug-device-teardown-quarantine",
+      passed: rig.composition.teardown())
 
     if failures.isEmpty {
       return .passed(

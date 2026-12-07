@@ -42,6 +42,41 @@ public let trainRecoveryMediaObjectNames = [
 /// recovery media.
 public let trainRecoveryMediaMaximumFileBytes: UInt64 = 0xFFFF_FFFF
 
+/// Canonical evidence of the exact recovery boot-set archive and detached
+/// signature bytes authentication consumed. The digest covers a fixed binary
+/// transcript of both object sizes followed by their bytes, so two semantically
+/// similar but byte-different recovery inputs are different release inputs.
+public struct RecoveryBootSetObjectEvidence: Equatable, Sendable {
+  public var bytes: UInt64
+  public var digest: Digest256
+
+  public init(bytes: UInt64, digest: Digest256) {
+    self.bytes = bytes
+    self.digest = digest
+  }
+}
+
+private func recoveryObjectUpdateWord(_ hash: inout SHA256, _ value: UInt64) {
+  var frame = [UInt8](repeating: 0, count: 8)
+  for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+  frame.withUnsafeBytes { hash.update($0) }
+}
+
+/// Establish the exact object identity of one recovery boot-set pair. This is
+/// evidence over bytes already supplied to authentication; it never reopens
+/// the caller's paths and therefore has no time-of-check/time-of-use gap.
+public func makeRecoveryBootSetObjectEvidence(
+  archive: [UInt8], signature: [UInt8]
+) -> RecoveryBootSetObjectEvidence {
+  var hash = SHA256()
+  recoveryObjectUpdateWord(&hash, UInt64(archive.count))
+  archive.withUnsafeBytes { hash.update($0) }
+  recoveryObjectUpdateWord(&hash, UInt64(signature.count))
+  signature.withUnsafeBytes { hash.update($0) }
+  return RecoveryBootSetObjectEvidence(
+    bytes: UInt64(archive.count) + UInt64(signature.count), digest: hash.finish())
+}
+
 /// What authenticating a recovery boot set established.
 public struct RecoveryBootSetReport: Equatable {
   public var securityVersion: UInt64
@@ -53,11 +88,16 @@ public struct RecoveryBootSetReport: Equatable {
   /// Caller-supplied test authentication boundaries may leave this nil;
   /// production recovery authentication always establishes it.
   public var kernelArchitecture: KernelImageArchitecture?
+  /// Exact archive/signature object evidence established over the same bytes
+  /// authentication consumed. Reports synthesized outside that boundary may
+  /// leave this nil; validation-evidence construction refuses them.
+  public var object: RecoveryBootSetObjectEvidence?
 
   public init(
     securityVersion: UInt64, systemRoot: Digest256, kernelDigest: Digest256,
     kernelOptions: UInt64, debugImage: Bool,
-    kernelArchitecture: KernelImageArchitecture? = nil
+    kernelArchitecture: KernelImageArchitecture? = nil,
+    object: RecoveryBootSetObjectEvidence? = nil
   ) {
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
@@ -65,7 +105,20 @@ public struct RecoveryBootSetReport: Equatable {
     self.kernelOptions = kernelOptions
     self.debugImage = debugImage
     self.kernelArchitecture = kernelArchitecture
+    self.object = object
   }
+}
+
+/// Attach exact input-object evidence to a recovery authentication report.
+/// The composition already holds the bytes it handed to authentication, so a
+/// custom authentication boundary cannot accidentally omit or substitute this
+/// binding.
+func recoveryBootSetReportWithObjectEvidence(
+  _ report: RecoveryBootSetReport, archive: [UInt8], signature: [UInt8]
+) -> RecoveryBootSetReport {
+  var copy = report
+  copy.object = makeRecoveryBootSetObjectEvidence(archive: archive, signature: signature)
+  return copy
 }
 
 /// What validating a complete bootable recovery medium established.
@@ -747,7 +800,9 @@ func stageBootableRecoveryMedia(
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     try stageMediaTree(
       from: extraction, output: output,
       recoveryBootSet: input)
@@ -770,7 +825,9 @@ func validateBootableRecoveryMediaArtifact(
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     let transcript = RecoveryMediaTranscript(
       domain: "TARWIN-bootable-recovery-media\u{0}", objectCount: trainRecoveryMediaObjectNames.count + 2)
     try checkBootableMediaTree(

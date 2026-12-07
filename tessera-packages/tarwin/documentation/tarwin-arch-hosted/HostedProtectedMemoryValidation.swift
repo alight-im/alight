@@ -35,5 +35,8 @@ enum HostedProtectedMemoryValidation {
         DocText(#"""
         This remains hosted development evidence. It proves the production kernel policy against faithful memory-enforcement behavior in the hosted machine; it does not replace permission-overlay, protection-key or supervisor-access prevention evidence on the reference processors.
         """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.security.protected-memory` runs production protected-data image lifecycle stores through both forms and proves that direct stores are refused by the alias form and faulted by the keyed form.
+        """#)
     }
 }

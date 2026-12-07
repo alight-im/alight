@@ -210,7 +210,9 @@ final class MirrorFetchTests: XCTestCase {
         now: 1_800_000_000, securityFloor: 0))
     XCTAssertEqual(evidence.operation, .servedMirrorFetch)
     XCTAssertEqual(evidence.subject.bytes, report.packageBytes)
-    XCTAssertEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertEqual(evidence.subject.digest, report.wholePackageDigest)
+    XCTAssertNotEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertEqual(evidence.trainPackageObject, evidence.subject)
     XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
   }
 
@@ -606,8 +608,10 @@ final class MirrorFetchTests: XCTestCase {
         now: 1_800_000_000, securityFloor: 0))
     XCTAssertEqual(evidence.operation, .servedMirrorSelectedFetch)
     XCTAssertEqual(evidence.subject.bytes, report.package.packageBytes)
-    XCTAssertEqual(evidence.subject.digest, report.package.packageDigest)
-    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(evidence.subject.digest, report.package.wholePackageDigest)
+    XCTAssertNotEqual(evidence.subject.digest, report.package.packageDigest)
+    XCTAssertEqual(evidence.trainPackageObject, evidence.subject)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceV3Bytes)
     XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
   }
 

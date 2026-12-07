@@ -108,13 +108,20 @@ public struct TrainPublicationReport: Equatable {
   /// may leave this nil; publication-evidence construction refuses those
   /// reports rather than reopening objects to recreate the binding.
   public var tree: TrainPublicationTreeEvidence?
+  /// Whole-object evidence of the canonical TPK1 archive whose verified
+  /// extraction produced this report. Direct publication-directory validation
+  /// leaves this nil; package-consuming operations use it to prove that one
+  /// exact artifact container, not merely one extracted object tree, ran
+  /// through a release evidence population.
+  public var package: TrainValidationSubjectEvidence?
 
   public init(
     train: TarwinTrainVersion, systemRoot: Digest256, securityVersion: UInt64,
     kernelDigest: Digest256, wholeImageBytes: UInt64, kernelChanged: Bool,
     firmwareChanged: Bool, tarbootChanged: Bool, trainWindow: TrainWindow,
     deltaBases: [Digest256], kernelArchitecture: KernelImageArchitecture? = nil,
-    tree: TrainPublicationTreeEvidence? = nil
+    tree: TrainPublicationTreeEvidence? = nil,
+    package: TrainValidationSubjectEvidence? = nil
   ) {
     self.train = train
     self.systemRoot = systemRoot
@@ -128,6 +135,7 @@ public struct TrainPublicationReport: Equatable {
     self.deltaBases = deltaBases
     self.kernelArchitecture = kernelArchitecture
     self.tree = tree
+    self.package = package
   }
 }
 
@@ -167,9 +175,18 @@ private func requireObject(_ root: URL, _ path: String) throws {
   guard objectSize(url.path) != nil else { throw publicationError(.unreadable(path)) }
 }
 
-private func readObject(_ root: URL, _ path: String) throws -> [UInt8] {
+private func readObject(
+  _ root: URL, _ path: String,
+  maximumBytes: Int? = nil, oversized: TrainPublicationValidationError? = nil
+) throws -> [UInt8] {
   let url = fileURL(root, path)
   try requireObject(root, path)
+  if let maximumBytes {
+    return try readBoundedSmallObject(
+      path: url.path, maximumBytes: maximumBytes,
+      unreadable: { _ in publicationError(.unreadable(path)) },
+      oversized: { oversized ?? publicationError(.unreadable(path)) })
+  }
   guard let data = FileManager.default.contents(atPath: url.path) else {
     throw publicationError(.unreadable(path))
   }
@@ -424,7 +441,10 @@ private func checkBootSet(
 ) throws -> CheckedBootSet {
   let letter = slotLetter(slot)
   let archive = try readObject(root, "BOOT-\(letter).TIR")
-  let signature = try readObject(root, "BOOT-\(letter).SIG")
+  let signaturePath = "BOOT-\(letter).SIG"
+  let signature = try readObject(
+    root, signaturePath, maximumBytes: trainSignatureCapacity,
+    oversized: .bootSetAuthentication(slot))
   let authenticated = archive.withUnsafeBytes { archiveBytes in
     signature.withUnsafeBytes { signatureBytes in
       authority.authenticateBootSet(archive: archiveBytes, signature: signatureBytes)
@@ -469,8 +489,15 @@ private func checkEdition(
     guard manifestSize == UInt64(trainManifestBytes) else {
       throw publicationError(.malformedManifest(manifestPath))
     }
-    let manifestBytes = try readObject(root, manifestPath)
-    let signature = try readObject(root, signaturePath)
+    let manifestBytes = try readObject(
+      root, manifestPath, maximumBytes: trainManifestBytes,
+      oversized: .malformedManifest(manifestPath))
+    guard manifestBytes.count == trainManifestBytes else {
+      throw publicationError(.malformedManifest(manifestPath))
+    }
+    let signature = try readObject(
+      root, signaturePath, maximumBytes: trainSignatureCapacity,
+      oversized: .manifestSignature(signaturePath))
     // Update transports bound the object they offer to a device. A signature
     // past that capacity is not a publishable train object even when its
     // bytes are otherwise a valid envelope.

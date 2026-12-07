@@ -413,6 +413,16 @@ private func trainDirectory(_ media: URL) -> URL {
 }
 
 final class RecoveryMediaTests: XCTestCase {
+  func testRecoveryObjectEvidenceFramesArchiveAndSignatureBoundaries() {
+    let first = makeRecoveryBootSetObjectEvidence(archive: [1], signature: [2, 3])
+    let shifted = makeRecoveryBootSetObjectEvidence(archive: [1, 2], signature: [3])
+    XCTAssertEqual(first.bytes, shifted.bytes)
+    XCTAssertNotEqual(first.digest, shifted.digest)
+
+    let changedSignature = makeRecoveryBootSetObjectEvidence(archive: [1], signature: [2, 4])
+    XCTAssertNotEqual(changedSignature.digest, first.digest)
+  }
+
   private func writeRecoveryInputs(
     targetRoot: Digest256
   ) throws -> (directory: URL, archive: String, signature: String, kernel: Digest256) {
@@ -439,7 +449,7 @@ final class RecoveryMediaTests: XCTestCase {
       }
       return RecoveryBootSetReport(
         securityVersion: 7, systemRoot: targetRoot, kernelDigest: kernel,
-        kernelOptions: 0, debugImage: false)
+        kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64)
     }
   }
 
@@ -1864,6 +1874,34 @@ final class RecoveryMediaTests: XCTestCase {
     let validated = try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
     XCTAssertEqual(validated.release.inventory, staged.release.inventory)
     XCTAssertEqual(validated.release.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSArchiveExtractsWithHostDitto() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let archive = parent.appendingPathComponent("release.zip")
+    let extraction = parent.appendingPathComponent("ditto-extract", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+
+    let ditto = "/usr/bin/ditto"
+    guard FileManager.default.fileExists(atPath: ditto) else {
+      throw XCTSkip("ditto is unavailable on this host")
+    }
+    try FileManager.default.createDirectory(at: extraction, withIntermediateDirectories: false)
+    try runHostTool(ditto, arguments: ["-x", "-k", archive.path, extraction.path])
+
+    for name in trainReleaseLayoutObjectNames + [trainReleaseInventoryObjectName] {
+      XCTAssertEqual(
+        FileManager.default.contents(atPath: extraction.appendingPathComponent(name).path),
+        FileManager.default.contents(atPath: release.appendingPathComponent(name).path),
+        "host extraction differs for \(name)")
+    }
   }
 
   func testMacOSArchiveEvidenceKeepsTheDigestValidationProved() throws {

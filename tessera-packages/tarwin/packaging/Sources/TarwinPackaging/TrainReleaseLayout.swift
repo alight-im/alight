@@ -429,9 +429,11 @@ private func checkReleaseNamespace(_ root: URL) throws {
 private func readReleaseInventory(_ root: URL) throws -> TrainReleaseInventory {
   let path = trainReleaseInventoryObjectName
   let url = releaseObjectURL(root, path)
-  guard regularReleaseFile(url), let data = FileManager.default.contents(atPath: url.path)
-  else { throw TrainReleaseLayoutError.unreadable(path) }
-  return try decodeTrainReleaseInventory([UInt8](data))
+  guard regularReleaseFile(url) else { throw TrainReleaseLayoutError.unreadable(path) }
+  return try decodeTrainReleaseInventory(readBoundedSmallObject(
+    path: url.path, maximumBytes: trainReleaseInventoryBytes,
+    unreadable: { _ in TrainReleaseLayoutError.unreadable(path) },
+    oversized: { TrainReleaseLayoutError.malformedInventory("size") }))
 }
 
 private func checkReleaseObjectDigests(
@@ -582,7 +584,9 @@ func stageTrainReleaseLayout(
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
       securityVersion: report.securityVersion, systemRoot: report.systemRoot,
@@ -652,7 +656,9 @@ func validateTrainReleaseLayout(
     path: releaseObjectURL(root, trainReleasePackageObjectName).path,
     authority: authority, securityFloor: securityFloor
   ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let bootSet = recoveryBootSetReportWithObjectEvidence(
+      try authenticateRecovery(input.archive, input.signature, report.train),
+      archive: input.archive, signature: input.signature)
     guard report.train == inventory.train else {
       throw TrainReleaseLayoutError.artifactMismatch("train")
     }

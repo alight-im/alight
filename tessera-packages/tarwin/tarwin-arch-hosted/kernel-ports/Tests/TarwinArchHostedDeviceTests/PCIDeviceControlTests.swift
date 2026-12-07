@@ -81,8 +81,13 @@ final class HostedPCIDeviceControlTests: XCTestCase {
     XCTAssertEqual(controller.transition(to: .d3hot, hardware: &hardware), .complete)
     XCTAssertEqual(configuration.loadIfPresent(offset: functionOffset + 0x44, width: 1)! & 3, 3)
 
-    // D3cold leaves D3hot in the bus register and then takes slot power
-    // away. While it is away the function cannot even complete configuration.
+    // D3cold leaves D3hot in the bus register and then asks the slot to
+    // take power away. That is a real slot command, not completion of the
+    // register store; while it runs the function is still reachable.
+    XCTAssertEqual(controller.transition(to: .d3cold, hardware: &hardware), .uncertain)
+    machine.advanceCounter(by: bridge.timing.slotCommandTicks - 1)
+    XCTAssertEqual(controller.transition(to: .d3cold, hardware: &hardware), .uncertain)
+    machine.advanceCounter(by: 1)
     XCTAssertEqual(controller.transition(to: .d3cold, hardware: &hardware), .complete)
     XCTAssertEqual(controller.current, .d3cold)
     XCTAssertNotEqual(
@@ -91,11 +96,13 @@ final class HostedPCIDeviceControlTests: XCTestCase {
     XCTAssertEqual(hardware.readBusPower(), .state(.d3cold))
 
     // Powering the slot is only the domain step. Configuration does not
-    // complete again until the hosted cold-reset recovery has elapsed.
+    // complete again until the slot command has actuated power and the
+    // hosted cold-reset recovery after it has elapsed.
     XCTAssertEqual(controller.transition(to: .d0, hardware: &hardware), .uncertain)
     XCTAssertEqual(
       configuration.loadIfPresent(offset: bridgeOffset + 0x98, width: 2)! & (1 << 10), 0)
-    machine.advanceCounter(by: bridge.timing.resetRecoveryTicks - 1)
+    machine.advanceCounter(
+      by: bridge.timing.slotCommandTicks + bridge.timing.resetRecoveryTicks - 1)
     XCTAssertEqual(controller.transition(to: .d0, hardware: &hardware), .uncertain)
     machine.advanceCounter(by: 1)
     XCTAssertEqual(controller.transition(to: .d0, hardware: &hardware), .complete)

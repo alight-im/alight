@@ -237,5 +237,6 @@ func timeCases() -> [HostedCase] {
   [
     makeClockPageCase(),
     makeTimerDeadlinesCase(),
+    makeHostedTimeCalibrationCase(),
   ]
 }

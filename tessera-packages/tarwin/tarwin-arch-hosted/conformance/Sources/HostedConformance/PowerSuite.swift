@@ -221,5 +221,7 @@ func powerCases() -> [HostedCase] {
     makePowerConnectedStandbyCase(),
     makePowerWakeCase(),
     makePowerThermalCase(),
+    makeHostedIdleEntryCase(),
+    makeHostedFrequencyActuationCase(),
   ]
 }

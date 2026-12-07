@@ -534,7 +534,10 @@ public final class HostedRuntimeServices: @unchecked Sendable {
 
   /// Where the firmware's runtime services are entered: the physical
   /// address of its first runtime range until a virtual address map is
-  /// set, the address that map gives it afterwards. Nil for firmware with
+  /// set, the address that map gives it afterwards. That first range is
+  /// the firmware entry window: table writers place one sixteen-byte entry
+  /// slot per service there, and boot compositions must describe it as
+  /// runtime-service code in the handoff memory map. Nil for firmware with
   /// no runtime range.
   public var serviceEntryAddress: UInt64? {
     lock.withLock {

@@ -400,7 +400,9 @@ func authenticateRecoveryBootSet(
             securityVersion: bootSet.configuration.securityVersion, systemRoot: systemRoot,
             kernelDigest: kernel, kernelOptions: bootSet.configuration.kernelOptions,
             debugImage: bootSet.configuration.flags & debugImageBootFlag != 0,
-            kernelArchitecture: recoveryArchitecture)
+            kernelArchitecture: recoveryArchitecture,
+            object: makeRecoveryBootSetObjectEvidence(
+              archive: archiveBytes, signature: signatureBytes))
         }
       }
     }

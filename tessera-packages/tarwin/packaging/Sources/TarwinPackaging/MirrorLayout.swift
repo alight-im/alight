@@ -231,8 +231,14 @@ private func stageTrainMirrorLayout(
   defer { if !moved { try? FileManager.default.removeItem(at: staging) } }
 
   let contents = try extractTrainPackage(path: package, directory: staging.path, durable: false)
-  let report = try validate(staging)
+  var report = try validate(staging)
   try checkArchiveHeader(contents: contents, report: report)
+  // Staging's authenticated extraction pass is also the pass that verified
+  // the archive object. Carry that whole-object evidence across the atomic
+  // rename so a successful staging report is as exact as a later validation
+  // report without reopening the mutable package input.
+  report.package = TrainValidationSubjectEvidence(
+    bytes: contents.packageBytes, digest: contents.wholePackageDigest)
   guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
     throw TrainMirrorLayoutError.unwritable(output)
   }
@@ -246,7 +252,9 @@ private func stageTrainMirrorLayout(
 /// Stage the exact document tree release automation uploads for one train.
 /// The output must not exist. Staging never merges into an existing mirror
 /// root because an upload root carrying stale objects is exactly the failure
-/// this contract exists to catch.
+/// this contract exists to catch. The returned train report carries the
+/// package size and whole-object digest established by the same verified
+/// extraction pass, so validation evidence does not reopen the mutable input.
 @discardableResult
 public func stageTrainMirrorLayout(
   package: String, output: String, options: TrainPublicationValidationOptions

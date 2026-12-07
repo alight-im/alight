@@ -53,6 +53,22 @@ public enum TrainValidationEvidenceGateError: Error, Equatable, CustomStringConv
   case nonCanonicalEvidence(TrainValidationEvidenceOperation)
   /// The local and served mirror records bind different train populations.
   case inconsistentTrainPopulation(TrainValidationEvidenceOperation)
+  /// A record predates or omits the exact lineage binding needed to prove
+  /// that independent validations describe the same artifact family.
+  case missingLineage(TrainValidationEvidenceOperation)
+  /// Exact authenticated train-publication lineage differs between operations.
+  case inconsistentTrainPublicationLineage
+  /// Exact recovery boot-set object lineage differs between operations that
+  /// authenticate a recovery pair.
+  case inconsistentRecoveryBootSetLineage
+  /// Exact TPK1 package object evidence differs between package-consuming
+  /// operations. This rejects mixing canonical format-version-1 and
+  /// format-version-2 containers merely because their extracted publications
+  /// are byte-identical.
+  case inconsistentTrainPackageObject
+  /// Local and served mirror evidence do not bind the same complete document
+  /// tree transcript.
+  case inconsistentMirrorSubjects
   /// Direct train facts differ between operations in the retained population.
   case inconsistentTrainFacts(String)
   /// The validation policy digest differs between operations. The digest is
@@ -79,6 +95,16 @@ public enum TrainValidationEvidenceGateError: Error, Equatable, CustomStringConv
       return "validation evidence gate has non-canonical \(trainValidationEvidenceOperationToken(operation)) evidence"
     case .inconsistentTrainPopulation(let operation):
       return "validation evidence gate has inconsistent \(trainValidationEvidenceOperationToken(operation)) train population evidence"
+    case .missingLineage(let operation):
+      return "validation evidence gate misses exact lineage in \(trainValidationEvidenceOperationToken(operation))"
+    case .inconsistentTrainPublicationLineage:
+      return "validation evidence gate train publication lineages differ"
+    case .inconsistentRecoveryBootSetLineage:
+      return "validation evidence gate recovery boot-set lineages differ"
+    case .inconsistentTrainPackageObject:
+      return "validation evidence gate train package objects differ"
+    case .inconsistentMirrorSubjects:
+      return "validation evidence gate mirror document-tree subjects differ"
     case .inconsistentTrainFacts(let detail): return "validation evidence gate train facts differ: \(detail)"
     case .inconsistentPolicy: return "validation evidence gate installation policies differ"
     case .emptyEvidenceSet: return "validation evidence gate has an empty evidence set"
@@ -103,6 +129,15 @@ public struct TrainValidationEvidenceGateReport: Equatable {
   public var bootDriverCount: UInt64
   public var systemRoot: Digest256
   public var kernelDigest: Digest256
+  /// The exact authenticated publication object-tree lineage shared by every operation.
+  public var trainPublicationLineageDigest: Digest256
+  /// The exact recovery boot-set object lineage shared by every operation that
+  /// authenticates a recovery pair, if the population contains one.
+  public var recoveryBootSetLineageDigest: Digest256?
+  /// The exact TPK1 package object shared by every package-consuming operation,
+  /// if the population contains one. Direct publication-only evidence does not
+  /// establish this container identity.
+  public var trainPackageObject: TrainValidationSubjectEvidence?
   /// The canonical installation-policy digest shared by every operation.
   public var policyDigest: Digest256
 
@@ -111,7 +146,9 @@ public struct TrainValidationEvidenceGateReport: Equatable {
     kernelArchitecture: KernelImageArchitecture, trust: InstallationTrust,
     securityVersion: UInt64, now: Int64, securityFloor: UInt64,
     trustedRootCount: UInt64, bootDriverCount: UInt64,
-    systemRoot: Digest256, kernelDigest: Digest256, policyDigest: Digest256
+    systemRoot: Digest256, kernelDigest: Digest256,
+    trainPublicationLineageDigest: Digest256, recoveryBootSetLineageDigest: Digest256?,
+    trainPackageObject: TrainValidationSubjectEvidence? = nil, policyDigest: Digest256
   ) {
     self.operations = operations
     self.train = train
@@ -124,6 +161,9 @@ public struct TrainValidationEvidenceGateReport: Equatable {
     self.bootDriverCount = bootDriverCount
     self.systemRoot = systemRoot
     self.kernelDigest = kernelDigest
+    self.trainPublicationLineageDigest = trainPublicationLineageDigest
+    self.recoveryBootSetLineageDigest = recoveryBootSetLineageDigest
+    self.trainPackageObject = trainPackageObject
     self.policyDigest = policyDigest
   }
 }
@@ -131,9 +171,9 @@ public struct TrainValidationEvidenceGateReport: Equatable {
 /// The coherent mirror-channel facts established when local pre-upload
 /// mirror-release validation and served post-upload mirror-site validation
 /// cover the same catalog train population under the same installation
-/// policy. `firstTrain` is the first catalog train exactly as TVV format
-/// version 2 exposes it; the population digest remains the binding of every
-/// train and release prefix rather than a sample.
+/// policy. `firstTrain` is the first catalog train exactly as TVV exposes it;
+/// the population digest, exact first-publication lineage and complete
+/// document-tree subject bind every train and object rather than a sample.
 public struct TrainMirrorValidationEvidenceGateReport: Equatable {
   public var trainPopulation: TrainValidationTrainPopulation
   public var firstTrain: TarwinTrainVersion
@@ -143,13 +183,18 @@ public struct TrainMirrorValidationEvidenceGateReport: Equatable {
   public var securityFloor: UInt64
   public var systemRoot: Digest256
   public var kernelDigest: Digest256
+  /// Exact first-publication object-tree lineage shared by local and served evidence.
+  public var trainPublicationLineageDigest: Digest256
+  /// Exact complete mirror document-tree transcript evidence shared by both operations.
+  public var documentTree: TrainValidationSubjectEvidence
   public var policyDigest: Digest256
 
   public init(
     trainPopulation: TrainValidationTrainPopulation, firstTrain: TarwinTrainVersion,
     kernelArchitecture: KernelImageArchitecture, securityVersion: UInt64,
     now: Int64, securityFloor: UInt64, systemRoot: Digest256,
-    kernelDigest: Digest256, policyDigest: Digest256
+    kernelDigest: Digest256, trainPublicationLineageDigest: Digest256,
+    documentTree: TrainValidationSubjectEvidence, policyDigest: Digest256
   ) {
     self.trainPopulation = trainPopulation
     self.firstTrain = firstTrain
@@ -159,6 +204,8 @@ public struct TrainMirrorValidationEvidenceGateReport: Equatable {
     self.securityFloor = securityFloor
     self.systemRoot = systemRoot
     self.kernelDigest = kernelDigest
+    self.trainPublicationLineageDigest = trainPublicationLineageDigest
+    self.documentTree = documentTree
     self.policyDigest = policyDigest
   }
 }
@@ -243,6 +290,8 @@ private func sameTrainFacts(
 /// - every required operation must be present exactly once;
 /// - no other operation may be present;
 /// - multi-train mirror population evidence is refused;
+/// - catalog-bearing one-train records must attest the same release-prefix
+///   train population rather than merely the same printable first-train facts;
 /// - train, architecture, target root, kernel digest, security facts and the
 ///   canonical policy digest must agree across every operation.
 ///
@@ -274,6 +323,10 @@ public func validateTrainValidationEvidenceGate(
 
   var present: [UInt64: TrainValidationEvidence] = [:]
   present.reserveCapacity(set.evidence.count)
+  var publicationLineage: Digest256?
+  var recoveryLineage: Digest256?
+  var packageObject: TrainValidationSubjectEvidence?
+  var trainPopulation: TrainValidationTrainPopulation?
   for evidence in set.evidence {
     guard canonicalTrainValidationEvidence(evidence) else {
       throw TrainValidationEvidenceGateError.nonCanonicalEvidence(evidence.operation)
@@ -284,8 +337,58 @@ public func validateTrainValidationEvidenceGate(
     guard present[evidence.operation.rawValue] == nil else {
       throw TrainValidationEvidenceGateError.conflictingOperation(evidence.operation)
     }
-    if let population = evidence.trainPopulation, population.count != 1 {
-      throw TrainValidationEvidenceGateError.multiTrainPopulation(evidence.operation)
+    if let population = evidence.trainPopulation {
+      guard population.count == 1 else {
+        throw TrainValidationEvidenceGateError.multiTrainPopulation(evidence.operation)
+      }
+      if let established = trainPopulation {
+        // One-train catalog evidence is admissible in this artifact-family
+        // gate only when every catalog-bearing operation attests the same
+        // release-prefix population. Equal first-train facts alone would
+        // still allow local and served mirror evidence to describe different
+        // catalog namespaces.
+        guard established == population else {
+          throw TrainValidationEvidenceGateError.inconsistentTrainPopulation(evidence.operation)
+        }
+      } else {
+        trainPopulation = population
+      }
+    }
+    guard let evidencePublicationLineage = evidence.trainPublicationLineageDigest else {
+      throw TrainValidationEvidenceGateError.missingLineage(evidence.operation)
+    }
+    if let established = publicationLineage {
+      guard established == evidencePublicationLineage else {
+        throw TrainValidationEvidenceGateError.inconsistentTrainPublicationLineage
+      }
+    } else {
+      publicationLineage = evidencePublicationLineage
+    }
+    if let evidenceRecoveryLineage = evidence.recoveryBootSetLineageDigest {
+      if let established = recoveryLineage {
+        guard established == evidenceRecoveryLineage else {
+          throw TrainValidationEvidenceGateError.inconsistentRecoveryBootSetLineage
+        }
+      } else {
+        recoveryLineage = evidenceRecoveryLineage
+      }
+    }
+    if operationAuthenticatesRecoveryBootSet(evidence.operation),
+      evidence.recoveryBootSetLineageDigest == nil
+    {
+      throw TrainValidationEvidenceGateError.missingLineage(evidence.operation)
+    }
+    if operationConsumesTrainPackageObject(evidence.operation) {
+      guard let evidencePackageObject = evidence.trainPackageObject else {
+        throw TrainValidationEvidenceGateError.missingLineage(evidence.operation)
+      }
+      if let established = packageObject {
+        guard established == evidencePackageObject else {
+          throw TrainValidationEvidenceGateError.inconsistentTrainPackageObject
+        }
+      } else {
+        packageObject = evidencePackageObject
+      }
     }
     if let disagreement = sameTrainFacts(first, evidence) {
       throw TrainValidationEvidenceGateError.inconsistentTrainFacts(disagreement)
@@ -299,6 +402,9 @@ public func validateTrainValidationEvidenceGate(
     throw TrainValidationEvidenceGateError.missingOperation(operation)
   }
 
+  guard let publicationLineage else {
+    throw TrainValidationEvidenceGateError.emptyEvidenceSet
+  }
   return TrainValidationEvidenceGateReport(
     operations: present.values.sorted { $0.operation.rawValue < $1.operation.rawValue }
       .map(\.operation),
@@ -307,7 +413,8 @@ public func validateTrainValidationEvidenceGate(
     now: first.now, securityFloor: first.securityFloor,
     trustedRootCount: first.trustedRootCount, bootDriverCount: first.bootDriverCount,
     systemRoot: first.systemRoot, kernelDigest: first.kernelDigest,
-    policyDigest: first.policyDigest)
+    trainPublicationLineageDigest: publicationLineage, recoveryBootSetLineageDigest: recoveryLineage,
+    trainPackageObject: packageObject, policyDigest: first.policyDigest)
 }
 
 /// Read a TVE1 artifact and evaluate it as one exact single-train release
@@ -328,8 +435,9 @@ public func validateTrainValidationEvidenceGate(
 /// evidence, unlike the single-train artifact gate, because the catalog
 /// population is itself the subject being bound. Both records must carry a
 /// train-population binding, those count/digest pairs must be identical, and
-/// their directly inspectable first-train facts and canonical installation
-/// policy digests must agree. Any missing, repeated or additional operation
+/// their exact first-publication lineage, complete document-tree subject,
+/// directly inspectable first-train facts and canonical installation-policy
+/// digests must agree. Any missing, repeated or additional operation
 /// fails closed; success means pre-upload and post-upload validation are
 /// evidence of one mirror population rather than two independently valid but
 /// unrelated catalog states.
@@ -369,6 +477,18 @@ public func validateTrainMirrorValidationEvidenceGate(
   guard localPopulation == servedPopulation else {
     throw TrainValidationEvidenceGateError.inconsistentTrainPopulation(.servedMirrorSite)
   }
+  guard let localPublicationLineage = local.trainPublicationLineageDigest else {
+    throw TrainValidationEvidenceGateError.missingLineage(.mirrorRelease)
+  }
+  guard let servedPublicationLineage = served.trainPublicationLineageDigest else {
+    throw TrainValidationEvidenceGateError.missingLineage(.servedMirrorSite)
+  }
+  guard localPublicationLineage == servedPublicationLineage else {
+    throw TrainValidationEvidenceGateError.inconsistentTrainPublicationLineage
+  }
+  guard local.subject == served.subject else {
+    throw TrainValidationEvidenceGateError.inconsistentMirrorSubjects
+  }
   if let disagreement = sameTrainFacts(local, served) {
     throw TrainValidationEvidenceGateError.inconsistentTrainFacts(disagreement)
   }
@@ -380,6 +500,7 @@ public func validateTrainMirrorValidationEvidenceGate(
     kernelArchitecture: local.kernelArchitecture, securityVersion: local.securityVersion,
     now: local.now, securityFloor: local.securityFloor,
     systemRoot: local.systemRoot, kernelDigest: local.kernelDigest,
+    trainPublicationLineageDigest: localPublicationLineage, documentTree: local.subject,
     policyDigest: local.policyDigest)
 }
 

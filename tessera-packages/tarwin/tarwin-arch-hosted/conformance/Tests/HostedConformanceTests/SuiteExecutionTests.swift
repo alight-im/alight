@@ -74,6 +74,16 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testNumaNodeLimitHolds() {
+    let result = run("limits.numa-nodes")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "NUMA node limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tnuma-nodes\tcompleted-passed" })
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0.hasPrefix("machine-processors\t") })
+  }
+
   func testProcessLimitHolds() {
     let result = run("limits.processes")
     XCTAssertEqual(
@@ -753,6 +763,114 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testHypervisorAccessHolds() {
+    let result = run("hv.access")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "hypervisor access wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "hypervisor-behavior\taccess\tcompleted-passed" })
+  }
+
+  func testHypervisorCreatorThreadHolds() {
+    let result = run("hv.creator-thread")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "creator-thread rule wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tcreator-thread\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorMapProtectUnmapHolds() {
+    let result = run("hv.map-protect-unmap")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "guest mapping lifecycle wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tmap-protect-unmap\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorCancelRunningHolds() {
+    let result = run("hv.cancel-running")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "running-guest cancellation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tcancel-running\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorDirtyLogHolds() {
+    let result = run("hv.dirty-log")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "dirty-log invalidation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tdirty-log\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorIdleInterruptHolds() {
+    let result = run("hv.idle-interrupt")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "idle virtual-CPU blocking wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tidle-interrupt\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorInterruptInjectionHolds() {
+    let result = run("hv.interrupt-injection")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "virtual-interrupt injection wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tinterrupt-injection\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorGuestDetectionHolds() {
+    let result = run("hv.guest.detect")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "guest hypervisor detection wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tguest-detect\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorGuestPvClockHolds() {
+    let result = run("hv.guest.pv-clock")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "guest paravirtual clock wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tguest-pv-clock\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorGuestStealTimeHolds() {
+    let result = run("hv.guest.steal-time")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "guest steal time wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tguest-steal-time\tcompleted-passed"
+      })
+  }
+
+  func testHypervisorGuestSpinYieldHolds() {
+    let result = run("hv.guest.spin-yield")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "guest spin and yield wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "hypervisor-behavior\tguest-spin-yield\tcompleted-passed"
+      })
+  }
+
   func testBootABFallbackHolds() {
     let result = run("boot.ab-fallback")
     XCTAssertEqual(
@@ -932,6 +1050,176 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertTrue(
       result.outcome.rows.contains {
         $0 == "sync-behavior\tcounted-wake-fifo\tcompleted-passed"
+      })
+  }
+
+  func testHostedProcessorStartupCompositionHolds() {
+    let result = run("hosted.boot.cpu-startup")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "processor startup wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-behavior\tprocessor-startup-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedFramebufferConsoleCompositionHolds() {
+    let result = run("hosted.boot.framebuffer-console")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "framebuffer console wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-behavior\tframebuffer-console-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedIdleEntryCompositionHolds() {
+    let result = run("hosted.power.idle-entry")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "idle entry wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "power-behavior\tidle-entry-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedFrequencyActuationCompositionHolds() {
+    let result = run("hosted.power.frequency-actuation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "frequency actuation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "power-behavior\tfrequency-actuation-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedNVMeDriverCompositionHolds() {
+    let result = run("hosted.devices.nvme-driver")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "NVMe driver wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\tnvme-production-driver-hosted-machine\tcompleted-passed"
+      })
+  }
+
+  func testHostedTimeCalibrationCompositionHolds() {
+    let result = run("hosted.time.reference-calibration")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "time calibration wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "time-behavior\treference-calibration-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedTranslationInvalidationCompositionHolds() {
+    let result = run("hosted.memory.translation-invalidation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "translation invalidation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "memory-behavior\ttranslation-invalidation-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedProtectedMemoryCompositionHolds() {
+    let result = run("hosted.security.protected-memory")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "protected memory wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "security-behavior\tprotected-memory-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedUserCopyGateCompositionHolds() {
+    let result = run("hosted.security.user-copy-gate")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "user-copy gate wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "security-behavior\tuser-copy-production-gate\tcompleted-passed"
+      })
+  }
+
+  func testHostedSerialConsoleCompositionHolds() {
+    let result = run("hosted.boot.serial-console")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "serial console wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-behavior\tserial-console-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedRuntimeServicesCompositionHolds() {
+    let result = run("hosted.boot.runtime-services")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "runtime services wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-behavior\truntime-services-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedSharedVirtualAddressingCompositionHolds() {
+    let result = run("hosted.memory.shared-virtual-addressing")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "shared virtual addressing wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "memory-behavior\tshared-addressing-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedInterruptControllerCompositionHolds() {
+    let result = run("hosted.devices.interrupt-controller")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "interrupt controller wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\tinterrupt-controller-production-port\tcompleted-passed"
+      })
+  }
+
+  func testHostedMediatedFirmwareCompositionHolds() {
+    let result = run("hosted.devices.mediated-firmware")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "mediated firmware wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\tmediated-firmware-validation-port\tcompleted-passed"
+      })
+  }
+
+  func testHostedDoorbellGrantCompositionHolds() {
+    let result = run("hosted.devices.doorbell-grants")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "doorbell grants wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\tdoorbell-grant-validation-port\tcompleted-passed"
+      })
+  }
+
+  func testHostedPanicPlatformCompositionHolds() {
+    let result = run("hosted.trace.panic-platform")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "panic platform wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tpanic-platform-production-chain\tcompleted-passed"
+      })
+  }
+
+  func testHostedDebugImageCompositionHolds() {
+    let result = run("hosted.trace.debug-image")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "debug image wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tdebug-image-production-chain\tcompleted-passed"
       })
   }
 }

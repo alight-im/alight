@@ -515,6 +515,48 @@ final class TrainPackageArchiveTests: XCTestCase {
     }
   }
 
+  func testVerificationRereadsTheHeaderItAuthenticates() throws {
+    let (root, _) = try makePublication(objectBytes: 4096)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    XCTAssertThrowsError(
+      try verifyTrainPackage(path: archive, beforeVerificationRead: {
+        guard let handle = FileHandle(forUpdatingAtPath: archive) else {
+          throw FixtureFailure.invalid
+        }
+        defer { try? handle.close() }
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data([0]))
+      })
+    ) { error in
+      XCTAssertEqual(error as? TrainPackageArchiveError, .archiveChanged("header"))
+    }
+  }
+
+  func testVerificationRereadsTheIndexItAuthenticates() throws {
+    let (root, _) = try makePublication(objectBytes: 4096)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    XCTAssertThrowsError(
+      try verifyTrainPackage(path: archive, beforeVerificationRead: {
+        guard let handle = FileHandle(forUpdatingAtPath: archive) else {
+          throw FixtureFailure.invalid
+        }
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(trainPackageHeaderBytes))
+        try handle.write(contentsOf: Data([0xFF]))
+      })
+    ) { error in
+      XCTAssertEqual(error as? TrainPackageArchiveError, .archiveChanged("index"))
+    }
+  }
+
   func testExtractionRefusesExistingDirectory() throws {
     let (root, _) = try makePublication()
     defer { try? FileManager.default.removeItem(at: root) }

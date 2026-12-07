@@ -62,6 +62,11 @@ public let trainReleaseCatalogFixedRecordBytes = 132
 public let trainReleaseCatalogTrailerBytes = 32
 public let trainReleaseCatalogMaximumEntries = 1024
 public let trainReleaseCatalogMaximumPrefixBytes = 512
+/// The largest byte spelling the fixed-width catalog format can encode.
+public let trainReleaseCatalogMaximumBytes = trainReleaseCatalogHeaderBytes
+  + trainReleaseCatalogMaximumEntries
+  * (trainReleaseCatalogFixedRecordBytes + trainReleaseCatalogMaximumPrefixBytes)
+  + trainReleaseCatalogTrailerBytes
 /// The fixed name of the discovery catalog at a mirror's document root.
 public let trainReleaseCatalogObjectName = "catalog.trc"
 
@@ -434,20 +439,21 @@ public func decodeTrainReleaseCatalog(_ bytes: [UInt8]) throws -> TrainReleaseCa
 /// Verify that a catalog object is well formed and authentic to its own
 /// bytes, returning what it establishes.
 public func verifyTrainReleaseCatalog(path: String) throws -> TrainReleaseCatalog {
-  guard let data = FileManager.default.contents(atPath: path) else {
-    throw TrainReleaseCatalogError.unreadable(path)
-  }
-  return try decodeTrainReleaseCatalog([UInt8](data))
+  try decodeTrainReleaseCatalog(readBoundedSmallObject(
+    path: path, maximumBytes: trainReleaseCatalogMaximumBytes,
+    unreadable: { TrainReleaseCatalogError.unreadable($0) },
+    oversized: { TrainReleaseCatalogError.malformedCatalog("size") }))
 }
 
 private func readCatalogMetadataInput(
   source: TrainReleaseCatalogSource
 ) throws -> TrainReleaseCatalogInput {
-  guard let data = FileManager.default.contents(atPath: source.metadataPath) else {
-    throw TrainReleaseCatalogError.unreadable(source.metadataPath)
-  }
+  let bytes = try readBoundedSmallObject(
+    path: source.metadataPath, maximumBytes: trainReleaseMetadataMaximumBytes,
+    unreadable: { TrainReleaseCatalogError.unreadable($0) },
+    oversized: { TrainReleaseCatalogError.malformedCatalog("metadata size") })
   return TrainReleaseCatalogInput(
-    releasePrefix: source.releasePrefix, encodedMetadata: [UInt8](data))
+    releasePrefix: source.releasePrefix, encodedMetadata: bytes)
 }
 
 private func makeCatalogFromSources(
@@ -490,8 +496,11 @@ public func checkTrainReleaseCatalog(
 ) throws -> TrainReleaseCatalog {
   let catalog = try verifyTrainReleaseCatalog(path: path)
   let reproduced = try makeCatalogFromSources(sources)
-  guard let bytes = FileManager.default.contents(atPath: path),
-    [UInt8](bytes) == encodeTrainReleaseCatalog(reproduced)
+  let bytes = try readBoundedSmallObject(
+    path: path, maximumBytes: trainReleaseCatalogMaximumBytes,
+    unreadable: { TrainReleaseCatalogError.unreadable($0) },
+    oversized: { TrainReleaseCatalogError.malformedCatalog("size") })
+  guard bytes == encodeTrainReleaseCatalog(reproduced)
   else { throw TrainReleaseCatalogError.catalogMismatch }
   return catalog
 }

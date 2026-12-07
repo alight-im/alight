@@ -21,7 +21,8 @@ private func evidencePublication() throws -> TrainPublicationReport {
     kernelDigest: evidenceDigest([2]), wholeImageBytes: 123_456, kernelChanged: true,
     firmwareChanged: false, tarbootChanged: false, trainWindow: TrainWindow(first: train),
     deltaBases: [evidenceDigest([3]), evidenceDigest([4])], kernelArchitecture: .aarch64,
-    tree: TrainPublicationTreeEvidence(bytes: 98_765, digest: evidenceDigest([5, 5])))
+    tree: TrainPublicationTreeEvidence(bytes: 98_765, digest: evidenceDigest([5, 5])),
+    package: TrainValidationSubjectEvidence(bytes: 12_345, digest: evidenceDigest([5, 6])))
 }
 
 private func evidenceOptions(now: Int64 = 1_800_000_000) -> TrainPublicationValidationOptions {
@@ -40,7 +41,8 @@ private func evidenceBootableMedia() throws -> BootableRecoveryMediaReport {
     bootSet: RecoveryBootSetReport(
       securityVersion: publication.securityVersion,
       systemRoot: publication.systemRoot, kernelDigest: publication.kernelDigest,
-      kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64))
+      kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64,
+      object: makeRecoveryBootSetObjectEvidence(archive: [7, 7], signature: [8, 8])))
 }
 
 private func evidenceMirrorReleaseReport() throws -> TrainMirrorReleaseReport {
@@ -96,7 +98,23 @@ private func evidenceMirrorFetchReport() throws -> TrainMirrorFetchReport {
   let metadata = evidenceMetadata(for: train, entry: entry)
   return TrainMirrorFetchReport(
     train: train, metadata: metadata, objects: 16, bytes: 4_096,
-    packageDigest: entry.packageDigest, packageBytes: entry.packageBytes, formatVersion: 2)
+    packageDigest: entry.packageDigest, packageBytes: entry.packageBytes, formatVersion: 2,
+    wholePackageDigest: evidenceDigest([5, 6]))
+}
+
+private func evidenceMirrorSelectedFetchReport() throws -> TrainMirrorSelectedFetchReport {
+  let package = try evidenceMirrorFetchReport()
+  let entry = TrainReleaseCatalogEntry(
+    releasePrefix: "/trains/aarch64/", train: package.train.train,
+    securityVersion: package.train.securityVersion,
+    kernelArchitecture: .aarch64, systemRoot: package.train.systemRoot,
+    packageDigest: package.packageDigest, packageBytes: package.packageBytes,
+    metadataBytes: 240, metadataDigest: evidenceDigest([6, 7]))
+  return TrainMirrorSelectedFetchReport(
+    selection: TrainMirrorSelectionReport(
+      catalogEntries: 3, catalogBytes: 640, entry: entry,
+      metadata: package.metadata, metadataBytes: 240),
+    package: package)
 }
 
 private func evidenceMirrorSiteReport() throws -> TrainMirrorSiteReport {
@@ -129,19 +147,19 @@ final class TrainValidationEvidenceTests: XCTestCase {
     let report = try evidencePublication()
     let evidence = try makeTrainPackageValidationEvidence(
       report: TrainPackageArtifactValidationReport(
-        train: report, packageBytes: UInt64(packageBytes.count),
-        packageDigest: evidenceDigest(Array(packageBytes.dropLast(32))),
-        wholePackageDigest: evidenceDigest(packageBytes)),
+        train: report, packageBytes: 12_345,
+        packageDigest: evidenceDigest([6, 6]),
+        wholePackageDigest: evidenceDigest([5, 6])),
       options: evidenceOptions())
     XCTAssertEqual(evidence.operation, .trainPackage)
-    XCTAssertEqual(evidence.subject.bytes, 250)
-    XCTAssertEqual(evidence.subject.digest, evidenceDigest(packageBytes))
+    XCTAssertEqual(evidence.subject.bytes, 12_345)
+    XCTAssertEqual(evidence.subject.digest, evidenceDigest([5, 6]))
     XCTAssertEqual(evidence.revocationBytes, 20)
     XCTAssertEqual(evidence.trustedRootCount, 1)
     XCTAssertEqual(evidence.bootDriverCount, 2)
 
     let encoded = encodeTrainValidationEvidence(evidence)
-    XCTAssertEqual(encoded.count, trainValidationEvidenceBytes)
+    XCTAssertEqual(encoded.count, trainValidationEvidenceV3Bytes)
     XCTAssertEqual(try decodeTrainValidationEvidence(encoded), evidence)
 
     let output = root.appendingPathComponent("validation.tvv").path
@@ -150,6 +168,27 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(try checkTrainValidationEvidence(path: output, expected: evidence), evidence)
     let written = try XCTUnwrap(FileManager.default.contents(atPath: output))
     XCTAssertEqual([UInt8](written), encoded)
+  }
+
+  func testLegacyEvidenceShapesRemainExactlyReproducible() throws {
+    let report = try evidencePublication()
+    let current = try makeTrainPublicationValidationEvidence(
+      report: report, options: evidenceOptions())
+    var legacySingle = current
+    legacySingle.trainPublicationLineageDigest = nil
+    legacySingle.recoveryBootSetLineageDigest = nil
+    let singleBytes = encodeTrainValidationEvidence(legacySingle)
+    XCTAssertEqual(singleBytes.count, trainValidationEvidenceBytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(singleBytes), legacySingle)
+
+    let mirror = try makeTrainMirrorReleaseValidationEvidence(
+      report: evidenceMirrorReleaseReport(), options: evidenceOptions())
+    var legacyPopulation = mirror
+    legacyPopulation.trainPublicationLineageDigest = nil
+    legacyPopulation.recoveryBootSetLineageDigest = nil
+    let populationBytes = encodeTrainValidationEvidence(legacyPopulation)
+    XCTAssertEqual(populationBytes.count, trainValidationEvidenceV2Bytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(populationBytes), legacyPopulation)
   }
 
   func testPublicationEvidenceUsesTheValidationEstablishedObjectTree() throws {
@@ -162,6 +201,7 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(evidence.subject.bytes, tree.bytes)
     XCTAssertEqual(evidence.subject.digest, tree.digest)
     XCTAssertNil(evidence.trainPopulation)
+    XCTAssertNotNil(evidence.trainPublicationLineageDigest)
     XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
 
     var changed = report
@@ -171,6 +211,7 @@ final class TrainValidationEvidenceTests: XCTestCase {
       report: changed, options: evidenceOptions())
     XCTAssertNotEqual(changedEvidence, evidence)
     XCTAssertNotEqual(changedEvidence.subject.digest, evidence.subject.digest)
+    XCTAssertNotEqual(changedEvidence.trainPublicationLineageDigest, evidence.trainPublicationLineageDigest)
 
     var synthetic = report
     synthetic.tree = nil
@@ -201,7 +242,8 @@ final class TrainValidationEvidenceTests: XCTestCase {
       bootSet: RecoveryBootSetReport(
         securityVersion: 7, systemRoot: publication.systemRoot,
         kernelDigest: publication.kernelDigest, kernelOptions: 0, debugImage: false,
-        kernelArchitecture: .aarch64),
+        kernelArchitecture: .aarch64,
+        object: makeRecoveryBootSetObjectEvidence(archive: [7, 7], signature: [8, 8])),
       inventory: inventory)
     let evidence = try makeTrainReleaseLayoutValidationEvidence(
       report: report, options: evidenceOptions())
@@ -210,6 +252,67 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(evidence.subject.bytes, UInt64(inventoryBytes.count))
     XCTAssertEqual(evidence.subject.digest, evidenceDigest(inventoryBytes))
     XCTAssertNotEqual(evidence.subject.digest, zeroObject.digest)
+  }
+
+  func testBundleEvidenceUsesTheCanonicalInventoryAsItsSubject() throws {
+    let train = try evidenceTrain()
+    var objects: [TrainReleaseObjectInventory] = []
+    for byte in 0..<6 {
+      objects.append(TrainReleaseObjectInventory(
+        size: UInt64(100 + byte), digest: evidenceDigest([UInt8(byte)])))
+    }
+    let layoutInventory = TrainReleaseInventory(
+      train: train, securityVersion: 7, package: objects[0], metadata: objects[1],
+      recoveryImage: objects[2], recoveryDiskImage: objects[3], recoveryArchive: objects[4],
+      recoverySignature: objects[5])
+    let publication = try evidencePublication()
+    let layout = TrainReleaseLayoutReport(
+      train: publication,
+      bootSet: RecoveryBootSetReport(
+        securityVersion: 7, systemRoot: publication.systemRoot,
+        kernelDigest: publication.kernelDigest, kernelOptions: 0, debugImage: false,
+        kernelArchitecture: .aarch64,
+        object: makeRecoveryBootSetObjectEvidence(archive: [7, 7], signature: [8, 8])),
+      inventory: layoutInventory)
+    let bundleInventory = TrainReleaseBundleInventory(
+      train: train, securityVersion: 7, systemRoot: publication.systemRoot,
+      releaseInventory: TrainReleaseObjectInventory(size: 90, digest: evidenceDigest([9, 0])),
+      archive: TrainReleaseObjectInventory(size: 91, digest: evidenceDigest([9, 1])),
+      diskImage: TrainReleaseObjectInventory(size: 92, digest: evidenceDigest([9, 2])))
+    let report = TrainReleaseBundleReport(
+      release: layout, archiveBytes: 91, diskImageBytes: 92, inventory: bundleInventory)
+    let evidence = try makeTrainReleaseBundleValidationEvidence(
+      report: report, options: evidenceOptions())
+    let inventoryBytes = encodeTrainReleaseBundleInventory(bundleInventory)
+    XCTAssertEqual(evidence.operation, .releaseBundle)
+    XCTAssertEqual(evidence.subject.bytes, UInt64(inventoryBytes.count))
+    XCTAssertEqual(evidence.subject.digest, evidenceDigest(inventoryBytes))
+    XCTAssertNotNil(evidence.trainPublicationLineageDigest)
+    XCTAssertNotNil(evidence.recoveryBootSetLineageDigest)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceV3Bytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+
+    // A bundle describing different transport bytes is different evidence even
+    // when the train inside the family is unchanged.
+    var changedInventory = bundleInventory
+    changedInventory.archive = TrainReleaseObjectInventory(size: 91, digest: evidenceDigest([9, 3]))
+    let changed = try makeTrainReleaseBundleValidationEvidence(
+      report: TrainReleaseBundleReport(
+        release: layout, archiveBytes: 91, diskImageBytes: 92, inventory: changedInventory),
+      options: evidenceOptions())
+    XCTAssertNotEqual(changed.subject.digest, evidence.subject.digest)
+    XCTAssertNotEqual(changed.outcomeDigest, evidence.outcomeDigest)
+    XCTAssertEqual(changed.trainPublicationLineageDigest, evidence.trainPublicationLineageDigest)
+
+    // A release bundle authenticates the recovery pair inside its layout, so
+    // evidence construction refuses a report whose recovery authentication
+    // did not bind exact object bytes.
+    var unboundLayout = layout
+    unboundLayout.bootSet.object = nil
+    XCTAssertThrowsError(try makeTrainReleaseBundleValidationEvidence(
+      report: TrainReleaseBundleReport(
+        release: unboundLayout, archiveBytes: 91, diskImageBytes: 92, inventory: bundleInventory),
+      options: evidenceOptions()))
   }
 
   func testMirrorLayoutEvidenceBindsTheExactObjectTreeTranscript() throws {
@@ -237,6 +340,20 @@ final class TrainValidationEvidenceTests: XCTestCase {
     let changedOutcome = try makeTrainMirrorLayoutValidationEvidence(
       report: changedPopulation, options: evidenceOptions())
     XCTAssertNotEqual(changedOutcome.outcomeDigest, evidence.outcomeDigest)
+  }
+
+  func testPackageConsumingEvidenceRejectsAReportWhosePackageWasNotEstablished() throws {
+    var publication = try evidencePublication()
+    publication.package = nil
+    let report = TrainMirrorLayoutReport(
+      train: publication, objects: 16, bytes: 2_048, treeDigest: evidenceDigest([6, 1]))
+    XCTAssertThrowsError(
+      try makeTrainMirrorLayoutValidationEvidence(report: report, options: evidenceOptions())
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("train package object evidence is absent"))
+    }
   }
 
   func testServedMirrorPayloadEvidenceBindsTheExactObjectTree() throws {
@@ -295,9 +412,11 @@ final class TrainValidationEvidenceTests: XCTestCase {
 
     XCTAssertEqual(evidence.operation, .servedMirrorFetch)
     XCTAssertEqual(evidence.subject.bytes, report.packageBytes)
-    XCTAssertEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertEqual(evidence.subject.digest, report.wholePackageDigest)
+    XCTAssertNotEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertEqual(evidence.trainPackageObject, evidence.subject)
     XCTAssertNil(evidence.trainPopulation)
-    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceV3Bytes)
     XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
 
     var changedFormat = report
@@ -314,6 +433,64 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertNotEqual(changedMetadataEvidence.outcomeDigest, evidence.outcomeDigest)
   }
 
+  func testLegacyMirrorFetchEvidenceKeepsTheHistoricalMetadataIdentitySubject() throws {
+    let report = try evidenceMirrorFetchReport()
+    let evidence = try makeLegacyTrainMirrorFetchValidationEvidence(
+      report: report, options: evidenceOptions())
+
+    XCTAssertEqual(evidence.subject.bytes, report.packageBytes)
+    XCTAssertEqual(evidence.subject.digest, report.packageDigest)
+    XCTAssertNotEqual(evidence.subject.digest, report.wholePackageDigest)
+    XCTAssertNil(evidence.trainPackageObject)
+    XCTAssertNil(evidence.trainPublicationLineageDigest)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+  }
+
+  func testLegacySelectedMirrorFetchEvidenceKeepsTheHistoricalSubject() throws {
+    let report = try evidenceMirrorSelectedFetchReport()
+    let evidence = try makeLegacyTrainMirrorSelectedFetchValidationEvidence(
+      report: report, options: evidenceOptions())
+
+    XCTAssertEqual(evidence.operation, .servedMirrorSelectedFetch)
+    XCTAssertEqual(evidence.subject.bytes, report.package.packageBytes)
+    XCTAssertEqual(evidence.subject.digest, report.package.packageDigest)
+    XCTAssertNotEqual(evidence.subject.digest, report.package.wholePackageDigest)
+    XCTAssertNil(evidence.trainPackageObject)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceBytes)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+  }
+
+  func testMirrorFetchEvidenceRejectsAnUnestablishedWholePackageObject() throws {
+    var report = try evidenceMirrorFetchReport()
+    report.wholePackageDigest = .zero
+
+    XCTAssertThrowsError(
+      try makeTrainMirrorFetchValidationEvidence(report: report, options: evidenceOptions())
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("train package object evidence is unestablished"))
+    }
+  }
+
+  func testPackageEvidenceSubjectMustBeTheExactPackageObject() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let package = root.appendingPathComponent("train.tpk").path
+    try Data([UInt8](repeating: 3, count: 32)).write(to: URL(fileURLWithPath: package))
+
+    XCTAssertThrowsError(
+      try makeTrainPackageValidationEvidence(
+        path: package, report: evidencePublication(), options: evidenceOptions())
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("train package object evidence is not the validation subject"))
+    }
+  }
+
   func testServedMirrorSiteEvidenceRoundTripsAsATrainPopulationRecord() throws {
     let report = try evidenceMirrorSiteReport()
     let evidence = try makeTrainMirrorSiteValidationEvidence(
@@ -324,7 +501,7 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(evidence.subject.digest, report.treeDigest)
     XCTAssertEqual(evidence.trainPopulation?.count, 2)
     XCTAssertEqual(evidence.revocationBytes, 40)
-    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceV2Bytes)
+    XCTAssertEqual(encodeTrainValidationEvidence(evidence).count, trainValidationEvidenceV3Bytes)
     XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
 
     var changedMetadata = report
@@ -356,7 +533,7 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(evidence.revocationBytes, 40)
 
     let encoded = encodeTrainValidationEvidence(evidence)
-    XCTAssertEqual(encoded.count, trainValidationEvidenceV2Bytes)
+    XCTAssertEqual(encoded.count, trainValidationEvidenceV3Bytes)
     XCTAssertEqual(try decodeTrainValidationEvidence(encoded), evidence)
   }
 
@@ -454,16 +631,84 @@ final class TrainValidationEvidenceTests: XCTestCase {
     }
   }
 
-  func testVersionTwoEvidenceIsCanonicalOnlyForMirrorReleaseEvidence() throws {
+  func testPopulationEvidenceIsCanonicalOnlyForMirrorPopulationOperations() throws {
     let report = try evidenceMirrorReleaseReport()
     var evidence = try makeTrainMirrorReleaseValidationEvidence(
       report: report, options: evidenceOptions())
-    evidence.operation = .trainPackage
+    evidence.operation = .trainPublication
     let encoded = encodeTrainValidationEvidence(evidence)
     XCTAssertThrowsError(try decodeTrainValidationEvidence(encoded)) { error in
       XCTAssertEqual(
         error as? TrainValidationEvidenceError,
-        .malformedEvidence("train population format"))
+        .malformedEvidence("train package object"))
+    }
+  }
+
+  func testVersionThreeEvidenceRejectsWrongRecoveryLineageShape() throws {
+    var evidence = try makeTrainPublicationValidationEvidence(
+      report: evidencePublication(), options: evidenceOptions())
+    evidence.recoveryBootSetLineageDigest = evidenceDigest([9, 9])
+    XCTAssertThrowsError(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence))) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError,
+        .malformedEvidence("recovery boot-set lineage"))
+    }
+
+    let media = try evidenceBootableMedia()
+    var missingRecovery = try makeBootableRecoveryVolumeImageValidationEvidence(
+      report: BootableRecoveryVolumeImageValidationReport(
+        media: media, imageBytes: 513, imageDigest: evidenceDigest([8, 1])),
+      options: evidenceOptions())
+    missingRecovery.recoveryBootSetLineageDigest = nil
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(missingRecovery))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError,
+        .malformedEvidence("recovery boot-set lineage"))
+    }
+
+    var missingPublication = evidence
+    missingPublication.recoveryBootSetLineageDigest = nil
+    missingPublication.trainPublicationLineageDigest = nil
+    // Nil lineage is the legacy-version spelling rather than malformed input;
+    // the exact gate is the layer that rejects it for a current release.
+    XCTAssertEqual(
+      encodeTrainValidationEvidence(missingPublication).count,
+      trainValidationEvidenceBytes)
+  }
+
+  func testVersionThreeEvidenceRequiresTheExactPackageObjectShape() throws {
+    let artifact = TrainPackageArtifactValidationReport(
+      train: try evidencePublication(), packageBytes: 12_345,
+      packageDigest: evidenceDigest([6, 6]), wholePackageDigest: evidenceDigest([5, 6]))
+    var missing = try makeTrainPackageValidationEvidence(
+      report: artifact, options: evidenceOptions())
+    missing.trainPackageObject = nil
+    XCTAssertThrowsError(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(missing))) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError, .malformedEvidence("train package object"))
+    }
+
+    var zeroDigest = try makeTrainPackageValidationEvidence(
+      report: artifact, options: evidenceOptions())
+    zeroDigest.trainPackageObject = TrainValidationSubjectEvidence(bytes: 12_345, digest: .zero)
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(zeroDigest))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError, .malformedEvidence("train population binding"))
+    }
+
+    var forbidden = try makeTrainPublicationValidationEvidence(
+      report: evidencePublication(), options: evidenceOptions())
+    forbidden.trainPackageObject = TrainValidationSubjectEvidence(
+      bytes: 12_345, digest: evidenceDigest([5, 6]))
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(forbidden))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError, .malformedEvidence("train package object"))
     }
   }
 
@@ -471,12 +716,60 @@ final class TrainValidationEvidenceTests: XCTestCase {
     var evidence = try makeTrainMirrorReleaseValidationEvidence(
       report: evidenceMirrorReleaseReport(), options: evidenceOptions())
     let populationDigest = try XCTUnwrap(evidence.trainPopulation).digest
+    // Exercise the legacy version-2 decoder shape; version 3 rejects a zero
+    // population even earlier because its operation shape is inconsistent.
+    evidence.trainPublicationLineageDigest = nil
+    evidence.recoveryBootSetLineageDigest = nil
     evidence.trainPopulation = TrainValidationTrainPopulation(
       count: 0, digest: populationDigest)
     XCTAssertThrowsError(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence))) {
       XCTAssertEqual(
         $0 as? TrainValidationEvidenceError,
         .malformedEvidence("train population count"))
+    }
+  }
+
+  func testVersionThreeEvidenceRejectsPopulationBindingDamage() throws {
+    // A population operation whose record carries no population fields at all
+    // is not the canonical shape of that operation, even when every other
+    // field is intact.
+    var missingPopulation = try makeTrainMirrorReleaseValidationEvidence(
+      report: evidenceMirrorReleaseReport(), options: evidenceOptions())
+    missingPopulation.trainPopulation = nil
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(missingPopulation))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError,
+        .malformedEvidence("train population format"))
+    }
+
+    // A nonzero population count with a zero digest is never the digest of a
+    // real catalog population, so the framing is damaged rather than merely
+    // unusual.
+    var zeroDigest = try makeTrainMirrorReleaseValidationEvidence(
+      report: evidenceMirrorReleaseReport(), options: evidenceOptions())
+    zeroDigest.trainPopulation = TrainValidationTrainPopulation(count: 2, digest: .zero)
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(zeroDigest))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError,
+        .malformedEvidence("train population binding"))
+    }
+
+    // A single-train operation cannot smuggle a population binding into the
+    // shared fields: the operation decides the shape.
+    var smuggled = try makeTrainPublicationValidationEvidence(
+      report: evidencePublication(), options: evidenceOptions())
+    let populationDigest = try XCTUnwrap(zeroDigest.trainPopulation).digest
+    smuggled.trainPopulation = TrainValidationTrainPopulation(count: 1, digest: populationDigest)
+    XCTAssertThrowsError(
+      try decodeTrainValidationEvidence(encodeTrainValidationEvidence(smuggled))
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceError,
+        .malformedEvidence("train package object"))
     }
   }
 
@@ -556,15 +849,63 @@ final class TrainValidationEvidenceTests: XCTestCase {
         media: changedMedia, imageBytes: 513, imageDigest: volumeDigest),
       options: evidenceOptions())
     XCTAssertNotEqual(changed.outcomeDigest, volume.outcomeDigest)
+    XCTAssertEqual(volume.recoveryBootSetLineageDigest, disk.recoveryBootSetLineageDigest)
+
+    var changedObjectMedia = media
+    changedObjectMedia.bootSet.object = makeRecoveryBootSetObjectEvidence(
+      archive: [7, 7, 1], signature: [8, 8])
+    let changedObject = try makeBootableRecoveryVolumeImageValidationEvidence(
+      report: BootableRecoveryVolumeImageValidationReport(
+        media: changedObjectMedia, imageBytes: 513, imageDigest: volumeDigest),
+      options: evidenceOptions())
+    XCTAssertNotEqual(changedObject.recoveryBootSetLineageDigest, volume.recoveryBootSetLineageDigest)
+    XCTAssertNotEqual(changedObject, volume)
+  }
+
+  func testRecoveryEvidenceRequiresExactObjectLineage() throws {
+    var media = try evidenceBootableMedia()
+    media.bootSet.object = nil
+    XCTAssertThrowsError(
+      try makeBootableRecoveryVolumeImageValidationEvidence(
+        report: BootableRecoveryVolumeImageValidationReport(
+          media: media, imageBytes: 513, imageDigest: evidenceDigest([8, 1])),
+        options: evidenceOptions())
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainValidationEvidenceError,
+        .unsupportedReport("recovery boot-set object evidence is absent"))
+    }
+  }
+
+  func testRecoveryObjectEvidenceBenchmarkCoversReleaseSizedInputs() throws {
+    var archive = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
+    for index in stride(from: 0, to: archive.count, by: 4096) {
+      archive[index] = UInt8(truncatingIfNeeded: index / 4096)
+    }
+    let signature = [UInt8](repeating: 7, count: 4 * 1024)
+    let start = ContinuousClock.now
+    var digest = makeRecoveryBootSetObjectEvidence(archive: archive, signature: signature)
+    for _ in 0..<16 {
+      digest = makeRecoveryBootSetObjectEvidence(archive: archive, signature: signature)
+    }
+    let elapsed = ContinuousClock.now - start
+    print(
+      "recovery object evidence benchmark: 16 x \(digest.bytes) input bytes digested in \(elapsed)")
+    XCTAssertEqual(digest.bytes, UInt64(archive.count + signature.count))
+    XCTAssertEqual(
+      digest, makeRecoveryBootSetObjectEvidence(archive: archive, signature: signature))
   }
 
   func testPolicyDigestChangesWithEveryPolicyInput() throws {
-    let report = try evidencePublication()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let package = root.appendingPathComponent("train.tpk").path
-    try Data([UInt8](repeating: 7, count: 128)).write(to: URL(fileURLWithPath: package))
+    let packageBytes = [UInt8](repeating: 7, count: 128)
+    try Data(packageBytes).write(to: URL(fileURLWithPath: package))
+    var report = try evidencePublication()
+    report.package = TrainValidationSubjectEvidence(
+      bytes: UInt64(packageBytes.count), digest: evidenceDigest(packageBytes))
     func make(_ mutate: (inout TrainPublicationValidationOptions) -> Void = { _ in }) throws
       -> TrainValidationEvidence
     {
@@ -591,9 +932,13 @@ final class TrainValidationEvidenceTests: XCTestCase {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let package = root.appendingPathComponent("train.tpk").path
-    try Data([UInt8](repeating: 5, count: 32)).write(to: URL(fileURLWithPath: package))
+    let packageBytes = [UInt8](repeating: 5, count: 32)
+    try Data(packageBytes).write(to: URL(fileURLWithPath: package))
     func make(_ report: TrainPublicationReport) throws -> TrainValidationEvidence {
-      try makeTrainPackageValidationEvidence(path: package, report: report, options: evidenceOptions())
+      var report = report
+      report.package = TrainValidationSubjectEvidence(
+        bytes: UInt64(packageBytes.count), digest: evidenceDigest(packageBytes))
+      return try makeTrainPackageValidationEvidence(path: package, report: report, options: evidenceOptions())
     }
     let baseReport = try evidencePublication()
     let base = try make(baseReport)
@@ -645,6 +990,12 @@ final class TrainValidationEvidenceTests: XCTestCase {
     encoded[80] ^= 1
     XCTAssertThrowsError(try decodeTrainValidationEvidence(encoded)) { error in
       XCTAssertEqual(error as? TrainValidationEvidenceError, .evidenceDigestMismatch)
+    }
+
+    let oversized = root.appendingPathComponent("oversized.tvv").path
+    try Data(encoded + [0]).write(to: URL(fileURLWithPath: oversized))
+    XCTAssertThrowsError(try verifyTrainValidationEvidence(path: oversized)) { error in
+      XCTAssertEqual(error as? TrainValidationEvidenceError, .malformedEvidence("size"))
     }
 
     let output = root.appendingPathComponent("validation.tvv").path

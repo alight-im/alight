@@ -351,6 +351,20 @@ extension HostedMachine {
     return cpu.stolen.loadAcquire()
   }
 
+  /// The steal-time record of `index`, as another virtual CPU can read it
+  /// once that record is registered in guest memory. This is the published
+  /// total in `stolenTicks()`; it deliberately does not include a preemption
+  /// still in progress, because the host publishes that time only when the
+  /// virtual CPU runs again. Nil without the facility, for an index outside
+  /// the machine and whenever the target CPU has not enabled its own record
+  /// since it last came online.
+  public func stolenTicks(cpu index: Int) -> UInt64? {
+    guard index >= 0, index < cpuCount, guest.offers(.stealTime) else { return nil }
+    let cpu = cpus[index]
+    guard cpu.stealRecord.loadAcquire() & 1 != 0 else { return nil }
+    return cpu.stolen.loadAcquire()
+  }
+
   /// Whether another CPU is preempted with work to do, which a lock's
   /// waiter reads before it spins on that CPU's holder. One load. False
   /// for a CPU that has not enabled its record; nil without the facility

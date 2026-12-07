@@ -76,13 +76,24 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.gpu,
       cases: [makeGpuMemoryChargingCase()]),
     HostedSuite(
+      name: HostedSuiteName.hypervisor,
+      cases: [
+        makeHypervisorAccessCase(), makeHypervisorCreatorThreadCase(),
+        makeHypervisorMapProtectUnmapCase(), makeHypervisorDirtyLogCase(),
+        makeHypervisorCancelRunningCase(), makeHypervisorIdleInterruptCase(),
+        makeHypervisorInterruptInjectionCase(),
+        makeHypervisorGuestPvClockCase(), makeHypervisorGuestStealTimeCase(),
+        makeHypervisorGuestSpinYieldCase(), makeHypervisorGuestDetectCase(),
+        makeHypervisorNestedVirtualizationCase(),
+      ]),
+    HostedSuite(
       name: HostedSuiteName.probes,
       cases: probeConformanceCases()),
     HostedSuite(
       name: HostedSuiteName.limits,
       cases: [
-        makeCPULimitCase(), makePhysicalMemoryLimitCase(), makeProcessLimitCase(),
-        makeThreadDefaultLimitCase(), makeThreadPolicyLimitCase(),
+        makeCPULimitCase(), makePhysicalMemoryLimitCase(), makeNumaNodeLimitCase(),
+        makeProcessLimitCase(), makeThreadDefaultLimitCase(), makeThreadPolicyLimitCase(),
         makeHandleDefaultLimitCase(), makeHandlePolicyLimitCase(),
         makeChannelByteLimitCase(), makeChannelHandleLimitCase(),
         makeChannelQueueDefaultLimitCase(), makeChannelQueueOptionLimitCase(),
@@ -98,7 +109,8 @@ public func hostedSuites() -> [HostedSuite] {
         makeTraceMonotonicCase(), makeTraceCountersOwnershipCase(),
         makeTraceCounterCallchainsCase(),
         makeDebugDumpCase(),
-        makePanicWarmResetCase(),
+        makePanicWarmResetCase(), makeHostedPanicPlatformCase(),
+        makeHostedDebugImageCase(),
       ]),
   ]
 }

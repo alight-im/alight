@@ -341,7 +341,7 @@ final class MirrorReleaseTests: XCTestCase {
       firstEvidence)
     XCTAssertEqual(
       FileManager.default.contents(atPath: evidencePath)?.count,
-      trainValidationEvidenceV2Bytes)
+      trainValidationEvidenceV3Bytes)
   }
 
   func testMirrorReleaseStagesMultipleArchitecturesInCanonicalCatalogOrder() throws {

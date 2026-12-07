@@ -71,6 +71,7 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
   case extractionConflict(String)
   case outputConflict(String)
   case objectChanged(String)
+  case archiveChanged(String)
 
   public var description: String {
     switch self {
@@ -86,6 +87,7 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
     case .extractionConflict(let path): return "extraction target exists: \(path)"
     case .outputConflict(let path): return "package output exists: \(path)"
     case .objectChanged(let path): return "publication object changed while packing: \(path)"
+    case .archiveChanged(let detail): return "train package archive changed while verifying: \(detail)"
     }
   }
 }
@@ -222,10 +224,12 @@ private func publicationObjectPaths(_ root: URL) throws -> [String] {
 
 private func publicationTrain(_ root: URL) throws -> TrainManifest {
   let manifestURL = root.appendingPathComponent("TRAIN-A.MAN")
-  guard let size = fileSize(manifestURL.path), size == UInt64(trainManifestBytes),
-    let data = FileManager.default.contents(atPath: manifestURL.path),
-    let manifest = data.withUnsafeBytes({ TrainManifest(decoding: $0) })
-  else { throw TrainPackageArchiveError.notPublication("TRAIN-A.MAN is not one train manifest") }
+  let failure = TrainPackageArchiveError.notPublication("TRAIN-A.MAN is not one train manifest")
+  guard let bytes = try? readBoundedSmallObject(
+    path: manifestURL.path, maximumBytes: trainManifestBytes,
+    unreadable: { _ in failure }, oversized: { failure }),
+    let manifest = bytes.withUnsafeBytes({ TrainManifest(decoding: $0) })
+  else { throw failure }
   return manifest
 }
 
@@ -594,27 +598,34 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
     dataStart: indexBytes, formatVersion: parsed.1, header: headerData, records: recordsData)
 }
 
-/// Verify a train package archive in one streaming pass over its bytes: the
-/// whole-package digest of the trailer and every object digest of the index
-/// are checked against the same read, so verification cost is exactly the
-/// archive's size. Returns the archive's contents with its digest filled in.
+/// Verify a train package archive in one streaming pass over its large object
+/// bytes: the bounded header and index are reread into that same authenticated
+/// pass rather than trusted from the separate structural parse, while every
+/// object extent is read once. Verification therefore stays linear in archive
+/// size without holding an image in memory. Returns the archive's contents
+/// with its digest filled in.
 @discardableResult
 public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
+  try verifyTrainPackage(path: path, beforeVerificationRead: {})
+}
+
+/// Verify an archive, with `beforeVerificationRead` internal test machinery
+/// running after the structural parse and before the authenticated streaming
+/// pass. The pass rereads the bounded header and index rather than hashing the
+/// bytes parsing happened to see: without that reread, replacing those small
+/// records between the passes could make one archive's train facts attest
+/// another archive's object bytes.
+@discardableResult
+func verifyTrainPackage(
+  path: String, beforeVerificationRead: () throws -> Void
+) throws -> TrainPackageContents {
   let parsed = try parseTrainPackage(path: path)
+  try beforeVerificationRead()
   let url = URL(fileURLWithPath: path)
   guard let handle = try? FileHandle(forReadingFrom: url) else {
     throw TrainPackageArchiveError.unreadable(path)
   }
   defer { try? handle.close() }
-
-  let objectEnd = parsed.contents.packageBytes - UInt64(trainPackageTrailerBytes)
-  var hash = SHA256()
-  parsed.header.withUnsafeBytes { hash.update($0) }
-  parsed.records.withUnsafeBytes { hash.update($0) }
-  var position = parsed.dataStart
-  do { try handle.seek(toOffset: parsed.dataStart) } catch {
-    throw TrainPackageArchiveError.unreadable(path)
-  }
 
   func readPiece(_ amount: UInt64) throws -> Data {
     let piece: Data
@@ -627,8 +638,21 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
     return piece
   }
 
-  // Parsing has read the header and index exactly once; they are part of the
-  // package digest but not of any object. Stored extents are canonical and
+  let objectEnd = parsed.contents.packageBytes - UInt64(trainPackageTrailerBytes)
+  var hash = SHA256()
+  let verifiedHeader = try readPiece(UInt64(trainPackageHeaderBytes))
+  guard verifiedHeader == parsed.header else {
+    throw TrainPackageArchiveError.archiveChanged("header")
+  }
+  verifiedHeader.withUnsafeBytes { hash.update($0) }
+  let verifiedRecords = try readPiece(UInt64(parsed.records.count))
+  guard verifiedRecords == parsed.records else {
+    throw TrainPackageArchiveError.archiveChanged("index")
+  }
+  verifiedRecords.withUnsafeBytes { hash.update($0) }
+  var position = parsed.dataStart
+
+  // Stored extents are canonical and
   // contiguous; in version 2 that means each object identity is verified at
   // its first record while aliased records share the proof rather than
   // rereading the extent. Object digests and the whole-package digest share

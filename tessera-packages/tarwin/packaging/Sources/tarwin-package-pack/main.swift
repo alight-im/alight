@@ -619,6 +619,14 @@ func printValidationEvidenceGateReport(_ report: TrainValidationEvidenceGateRepo
   print("security version \(report.securityVersion)")
   print("validation instant \(report.now)")
   print("security floor \(report.securityFloor)")
+  print("train publication lineage digest \(hex(report.trainPublicationLineageDigest))")
+  if let recovery = report.recoveryBootSetLineageDigest {
+    print("recovery boot-set lineage digest \(hex(recovery))")
+  }
+  if let package = report.trainPackageObject {
+    print("train package object bytes \(package.bytes)")
+    print("train package object digest \(hex(package.digest))")
+  }
   print("policy digest \(hex(report.policyDigest))")
 }
 
@@ -635,6 +643,9 @@ func printMirrorValidationEvidenceGateReport(_ report: TrainMirrorValidationEvid
   print("security version \(report.securityVersion)")
   print("validation instant \(report.now)")
   print("security floor \(report.securityFloor)")
+  print("train publication lineage digest \(hex(report.trainPublicationLineageDigest))")
+  print("document tree bytes \(report.documentTree.bytes)")
+  print("document tree digest \(hex(report.documentTree.digest))")
   print("policy digest \(hex(report.policyDigest))")
 }
 
@@ -651,6 +662,16 @@ func printValidationEvidence(_ evidence: TrainValidationEvidence) {
   if let population = evidence.trainPopulation {
     print("train population \(population.count)")
     print("train population digest \(hex(population.digest))")
+  }
+  if let publication = evidence.trainPublicationLineageDigest {
+    print("train publication lineage digest \(hex(publication))")
+  }
+  if let recovery = evidence.recoveryBootSetLineageDigest {
+    print("recovery boot-set lineage digest \(hex(recovery))")
+  }
+  if let package = evidence.trainPackageObject {
+    print("train package object bytes \(package.bytes)")
+    print("train package object digest \(hex(package.digest))")
   }
   print("outcome digest \(hex(evidence.outcomeDigest))")
   print("policy digest \(hex(evidence.policyDigest))")
@@ -1029,7 +1050,14 @@ do {
     if !nowSupplied { now = retained.now }
     if !securityFloorSupplied { securityFloor = retained.securityFloor }
     let options = validationOptions()
-    let expected: TrainValidationEvidence
+    var expected: TrainValidationEvidence
+    // TVV versions 1 and 2 predate exact lineage binding. Mirror-fetch
+    // records of those versions also used TRM1's pre-trailer metadata identity
+    // as their subject because reconstruction did not yet carry a separate
+    // whole-object digest. The complete modern validation still runs first;
+    // only the reconstructed audit-record spelling is historical.
+    let retainedPredatesLineage = retained.trainPublicationLineageDigest == nil
+      && retained.recoveryBootSetLineageDigest == nil
     switch retained.operation {
     case .trainPublication:
       guard imagePath == nil, package == nil, let publication else { usage() }
@@ -1114,15 +1142,20 @@ do {
       let report = try validateTrainMirrorPackageFetch(
         host: mirrorHost, port: mirrorPort, root: mirrorRoot,
         releasePrefix: discoveryPrefix, package: package, options: options)
-      expected = try makeTrainMirrorFetchValidationEvidence(report: report, options: options)
+      expected = retainedPredatesLineage
+        ? try makeLegacyTrainMirrorFetchValidationEvidence(report: report, options: options)
+        : try makeTrainMirrorFetchValidationEvidence(report: report, options: options)
     case .servedMirrorSelectedFetch:
       guard imagePath == nil, let package, let mirrorHost, discoveryPrefix == nil
       else { usage() }
       let report = try validateSelectedTrainMirrorPackageFetch(
         host: mirrorHost, port: mirrorPort, root: mirrorRoot,
         kernelArchitecture: retained.kernelArchitecture, package: package, options: options)
-      expected = try makeTrainMirrorSelectedFetchValidationEvidence(
-        report: report, options: options)
+      expected = retainedPredatesLineage
+        ? try makeLegacyTrainMirrorSelectedFetchValidationEvidence(
+          report: report, options: options)
+        : try makeTrainMirrorSelectedFetchValidationEvidence(
+          report: report, options: options)
     case .carriedRecoveryMedia:
       guard imagePath == nil, let package, let mediaPath else { usage() }
       let report = try validateTrainRecoveryMediaArtifact(
@@ -1136,6 +1169,14 @@ do {
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, media: mediaPath, options: options)
       expected = try makeBootableRecoveryMediaValidationEvidence(report: report, options: options)
+    }
+    // Legacy TVV versions predate lineage binding. Reproduce them in their
+    // own format after the same complete validation; newly emitted records
+    // remain format version 3 and are compared with their lineage intact.
+    if retainedPredatesLineage {
+      expected.trainPublicationLineageDigest = nil
+      expected.recoveryBootSetLineageDigest = nil
+      expected.trainPackageObject = nil
     }
     printValidationEvidence(try checkTrainValidationEvidence(path: evidencePath, expected: expected))
   case "evidenceset":

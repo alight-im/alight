@@ -836,5 +836,9 @@ func makeBootRollbackCase() -> HostedCase {
 }
 
 func bootUpdateCases() -> [HostedCase] {
-  [makeBootABFallbackCase(), makeBootRollbackCase()]
+  [
+    makeBootABFallbackCase(), makeBootRollbackCase(),
+    makeHostedProcessorStartupCase(), makeHostedFramebufferConsoleCase(),
+    makeHostedRuntimeServicesCase(), makeHostedSerialConsoleCase(),
+  ]
 }

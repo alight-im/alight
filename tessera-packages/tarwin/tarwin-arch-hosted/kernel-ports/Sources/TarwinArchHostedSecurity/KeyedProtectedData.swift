@@ -137,8 +137,10 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
         machine: machine, pageCount: tables.wordCount / tables.pageWordCount, key: key)
     else { return nil }
     let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
-    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity)
-    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity)
+    // Capacities count usable records; each chained table also needs its
+    // sacrificial backing slot zero, as ProtectedDataLayout's storage does.
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity + 1)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity + 1)
     let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: machine.cpuCount)
     let open = UnsafeMutableBufferPointer<Int>.allocate(capacity: machine.cpuCount)
     guard let port = HostedKeyedProtectedPort(memory: memory, open: open),

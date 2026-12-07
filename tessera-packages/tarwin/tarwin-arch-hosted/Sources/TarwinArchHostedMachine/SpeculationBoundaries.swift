@@ -108,6 +108,42 @@ extension HostedMachine {
   public var guestEntryFlushCount: UInt64 { current()?.speculation.guestEntryFlushes ?? 0 }
   public var guestExitFlushCount: UInt64 { current()?.speculation.guestExitFlushes ?? 0 }
 
+  /// A branch taken by guest code executed in software on the calling CPU.
+  ///
+  /// Real outer-guest instructions train the predictor inside
+  /// `HostedVirtualizationUnit.enter`. Nested virtualization's inner guest is
+  /// interpreted by its exact software engine, but it is still guest execution
+  /// on this CPU: its branch must occupy the same predictor state so the
+  /// guest entry/exit controls admitted for the CPU decide what survives.
+  /// `guest` is the executor's stable identity for that guest; zero is the
+  /// host/user identity and therefore never samples as another guest.
+  public func trainGuestPredictor(guest: UInt, target: UInt64) {
+    guard let cpu = current() else { return }
+    trainPredictor(on: cpu, guest: guest, target: target)
+  }
+
+  /// Data left in the calling CPU's buffers by guest code executed in
+  /// software. The identity rule is the one of `trainGuestPredictor`.
+  public func leaveGuestDataInBuffers(_ value: UInt64, guest: UInt) {
+    guard let cpu = current() else { return }
+    leaveGuestData(value, on: cpu, guest: guest)
+  }
+
+  /// What guest code with identity `guest` samples from the calling CPU's
+  /// buffers after software execution. Zero is both no data and the answer a
+  /// guest receives for its own data, matching the hardware sampling rule.
+  public func sampleGuestBuffers(guest: UInt) -> UInt64 {
+    guard let cpu = current() else { return 0 }
+    return bufferDataSampled(on: cpu, byGuest: guest)
+  }
+
+  /// Where the calling CPU's predictor sends guest code with identity
+  /// `guest` after software execution.
+  public func sampleGuestPredictor(guest: UInt) -> UInt64 {
+    guard let cpu = current() else { return 0 }
+    return predictorTargetSampled(on: cpu, byGuest: guest)
+  }
+
   private func flushForGuestBoundary(_ cpu: HostedCPU, _ control: HostedGuestSpeculationControl) -> Bool {
     if control.flushesPredictor {
       cpu.speculation.target = 0

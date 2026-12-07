@@ -1155,7 +1155,7 @@ final class HostedMachineBenchmarks: XCTestCase {
   }
 
   func testGuestExecutionDoesNotGrowWithGuestMemoryIdentifiersOrMachineSize() throws {
-    func measure(cpus: Int, pages: Int, identifierBits: Int) throws -> (Double, Double, Double) {
+    func measure(cpus: Int, pages: Int, identifierBits: Int) throws -> (Double, Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
       let unit = try XCTUnwrap(
         HostedVirtualizationUnit(machine: machine, identifierBits: identifierBits))
@@ -1206,7 +1206,10 @@ final class HostedMachineBenchmarks: XCTestCase {
           }
           unit.invalidateLocal(identifier: identifier, address: data, pageCount: 1)
         }
-        return (roundTrip, loop, log)
+        let translate = nanosPerOperation(200_000) {
+          _ = space.translation(at: data, for: .read)
+        }
+        return (roundTrip, loop, log, translate)
       }!
     }
     let small = try measure(cpus: 1, pages: 1, identifierBits: 1)
@@ -1214,6 +1217,7 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("guest enter+hypercall exit", small: small.0, large: large.0)
     assertFlat("guest instruction", small: small.1, large: large.1)
     assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
+    assertFlat("uncached stage-two byte translation", small: small.3, large: large.3)
   }
 
   /// Section 23.4: a scaled guest-counter read and a scaling write, on one

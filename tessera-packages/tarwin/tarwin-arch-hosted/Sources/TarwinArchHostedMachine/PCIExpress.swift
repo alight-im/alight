@@ -1252,7 +1252,11 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
   private func refreshHotPlug(_ port: HostedPCIFunction, now: UInt64) {
     if let completion = port.slotCommandCompletionAt, now >= completion {
       port.slotCommandCompletionAt = nil
-      completeSlotCommand(port, now: now)
+      // Power physically changed when the command completed, not when
+      // software next happened to touch configuration space. Recovery and
+      // link training therefore count from the completion timestamp even
+      // though this lazy model performs the state transition on first use.
+      completeSlotCommand(port, now: completion)
     }
     refreshLink(port, now: now)
     updateHotPlugInterrupt(port)

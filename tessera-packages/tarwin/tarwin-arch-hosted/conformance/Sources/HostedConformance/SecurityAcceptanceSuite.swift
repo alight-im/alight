@@ -236,7 +236,9 @@ private func cpuAdmission(_ checks: inout HostedSecurityChecks) -> Bool {
 
 // MARK: security.speculation-cpu-model
 
-private func speculationAdmission(_ checks: inout HostedSecurityChecks) -> Bool {
+private func speculationAdmission(
+  _ machine: HostedMachine, _ checks: inout HostedSecurityChecks
+) -> Bool {
   let train: UInt32 = 2611
   let table = seedMitigationTable(train: train)
   let full = SpeculativeMitigations(
@@ -281,6 +283,99 @@ private func speculationAdmission(_ checks: inout HostedSecurityChecks) -> Bool 
   } else {
     checks.expect(false, "a fully mitigated known aarch64 machine is admitted")
   }
+
+  // The same production admission is then fed by the hosted machine boundary
+  // rather than a hand-written active word. The platform half carries only
+  // the evidence the hosted speculation model cannot observe; the port adds
+  // the CPU's admitted branch, barrier and guest-boundary behavior itself.
+  var hostedPointerKeys = HostedPointerKeys()
+  hostedPointerKeys[.instructionA] = HostedPointerKeyValue(
+    low: 0x9d64_3d2b_15f1_9a37, high: 0x64f7_91c2_3ab5_7d19)
+  hostedPointerKeys[.instructionB] = HostedPointerKeyValue(
+    low: 0x27c1_a439_8d6b_51e7, high: 0xb731_5d29_af43_196d)
+  hostedPointerKeys[.dataA] = HostedPointerKeyValue(
+    low: 0x4b19_7d35_a1c9_62e7, high: 0x1f53_9b27_6d41_83a5)
+  hostedPointerKeys[.dataB] = HostedPointerKeyValue(
+    low: 0x71a3_5b49_c2d7_193f, high: 0x3961_b4d7_25af_8c13)
+  checks.expect(
+    machine.installPointerKeys(hostedPointerKeys),
+    "the hosted CPU installs unpredictable pointer-authentication keys")
+  checks.expect(
+    machine.setExecutionControls([
+      .neverExecuteUser, .neverAccessUser, .branchTargets, .pointerSigning,
+    ]),
+    "the hosted CPU installs the execution controls its hardening evidence reports")
+  checks.expect(
+    machine.admitSpeculation() == .mitigated(.none),
+    "the hosted QEMU-model CPU installs its speculation controls")
+  let hostedProfile = HostedSecurityCPUProfile(
+    features: aarch64AdmissionFeatures(), speculationIdentifier: qemuArm,
+    platformHardening: [
+      .readOnlyAfterInitialization, .protectedDataGating, .heapTypeIsolation,
+      .heapZeroInitialization, .stackProtector, .addressRandomization,
+    ],
+    platformMitigations: full)
+  guard let hostedEvidence = machine.securityEvidence(
+    architecture: .aarch64, profile: hostedProfile)
+  else {
+    checks.expect(false, "the admitted hosted CPU produces speculation evidence")
+    return false
+  }
+  checks.expect(
+    hostedEvidence.hardening.active.isSuperset(of: [
+      .userExecutionPrevention, .userAccessPrevention, .forwardEdgeIntegrity,
+      .backwardEdgeIntegrity, .codePointerAuthentication,
+    ]),
+    "hosted CPU evidence reports the hardening its installed controls enforce")
+  checks.expect(
+    hostedEvidence.speculation.active == full,
+    "hosted CPU evidence carries every mitigation through the production port")
+  if let policy = admission(.aarch64, [hostedEvidence.speculation]) {
+    checks.expect(
+      policy.processPredictorBarrier && policy.coreScheduling
+        && policy.branchHistoryClearOnUserEntry && policy.returnStackFillOnUserEntry
+        && policy.guestEntryFlush && policy.guestExitFlush,
+      "production admission consumes the hosted CPU's evidence without a parallel implementation")
+  } else {
+    checks.expect(false, "the hosted CPU's complete evidence is admitted")
+  }
+
+  // The acceptance boundary is the all-or-nothing boot composition, not the
+  // speculation-table query alone. One CPU is a complete hosted population
+  // here; platform evidence supplies only the software outcomes the machine
+  // cannot observe, while the port supplies the CPU-enforced half.
+  let keyringStorage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 4)
+  let keyringBytes = UnsafeMutableRawBufferPointer(keyringStorage)
+  for index in keyringBytes.indices { keyringBytes[index] = 0 }
+  defer { keyringStorage.deallocate() }
+  var boot: KernelSecurityBoot? = nil
+  [hostedEvidence].withUnsafeBufferPointer { evidenceBuffer in
+    boot = hostedKernelSecurityBoot(
+      securityByte: 0, architecture: .aarch64, randomization: .complete,
+      evidence: evidenceBuffer, table: table, runningTrain: train,
+      keyringStorage: keyringStorage)
+  }
+  var bootAccepted = false
+  var bootPolicyExact = false
+  var keyringCapacityExact = false
+  if let composition = boot {
+    bootAccepted = true
+    let policy = composition.speculationPolicy
+    bootPolicyExact = policy.processPredictorBarrier && policy.coreScheduling
+      && policy.branchHistoryClearOnUserEntry && policy.returnStackFillOnUserEntry
+      && policy.guestEntryFlush && policy.guestExitFlush
+    keyringCapacityExact = composition.keyring.capacity == keyringStorage.count - 1
+  }
+  checks.expect(
+    bootAccepted,
+    "the hosted CPU evidence enters tarwin-security's all-or-nothing boot composition")
+  checks.expect(
+    bootPolicyExact,
+    "the boot composition publishes the hosted CPU's exact speculation obligations")
+  checks.expect(
+    keyringCapacityExact,
+    "the boot composition initializes the keyring only after admission succeeds")
+
   checks.expect(
     admission(.aarch64, []) == nil,
     "a machine with no CPUs is refused")
@@ -677,7 +772,7 @@ private func keyIsolation(_ checks: inout HostedSecurityChecks) -> Bool {
 /// The implemented acceptance security cases, in catalog order.
 func securityAcceptanceCases() -> [HostedCase] {
   controlFlowAcceptanceCases() + [
-    hostedAcceptanceSecurityCase(
+    hostedAcceptanceSecurityMachineCase(
       key: "security.speculation-cpu-model",
       behavior: "speculative-execution-per-cpu-model",
       title: "train-versioned CPU mitigation admission and switch policy",

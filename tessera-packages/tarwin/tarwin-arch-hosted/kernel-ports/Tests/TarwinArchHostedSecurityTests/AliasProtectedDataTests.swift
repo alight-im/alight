@@ -57,6 +57,7 @@ final class AliasProtectedDataTests: XCTestCase {
     XCTAssertFalse(port.openAlias(forWord: 0), "no CPU")
     XCTAssertTrue(port.settleOpenFailure(forWord: 0), "a refusal off every CPU changed nothing")
     machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
       XCTAssertFalse(port.store(0, 1), "closed")
       XCTAssertFalse(port.openAlias(forWord: 0), "ordinary interrupts are not masked")
       XCTAssertTrue(port.settleOpenFailure(forWord: 0), "the unmasked refusal changed nothing")
@@ -96,14 +97,15 @@ final class AliasProtectedDataTests: XCTestCase {
     holder.start()
     opened.wait()
     machine.run(cpu: 1) {
+      machine.restoreInterrupts(0)
       cpuOneResult.append(memory.storeWord(~0, at: 0))
       cpuOneResult.append(memory.openAlias(containing: 0) == nil)
       let prior = machine.maskInterrupts()
       // CPU 1's own window is independent: it may open one, but nothing it
       // does reaches through CPU 0's alias. It writes nothing here.
-      if let alias = memory.openAlias(containing: 0) {
+      if memory.openAlias(containing: 0) != nil {
         cpuOneResult.append(true)
-        XCTAssertEqual(alias, memory.openAlias(containing: 0), "an already open alias is not replaced")
+        XCTAssertNil(memory.openAlias(containing: 0), "an already open alias is not replaced")
         XCTAssertTrue(memory.closeAlias())
       } else {
         cpuOneResult.append(false)

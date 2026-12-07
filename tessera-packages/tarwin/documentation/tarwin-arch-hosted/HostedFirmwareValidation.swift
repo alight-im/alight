@@ -43,5 +43,8 @@ enum HostedFirmwareValidation {
         DocText(#"""
         These tests prove the hosted composition edge: stable enumeration tables, exact lease epochs, scalar input transfer, strict answer-shape validation and bounded fixed metadata. They do not interpret ACPI AML, implement SCMI transport timing, or prove that a physical platform endpoint is idempotent or bounded. Those remain responsibilities of the firmware interpreter, transport driver and reference-machine validation that supply concrete `HostedFirmwareOperation` implementations.
         """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.devices.mediated-firmware` exercises exact scalar invocation, lease/input rejection before firmware entry and malformed-answer faulting at the final hosted edge.
+        """#)
     }
 }

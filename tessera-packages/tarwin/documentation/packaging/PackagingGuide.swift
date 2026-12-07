@@ -81,7 +81,7 @@ enum PackagingGuide {
         """#)
 
         DocText(#"""
-        Packing hashes each publication object once and copies each distinct object identity once in streaming passes. The copy pass independently hashes the bytes reaching the artifact and abandons it when a stored publication object changes between those passes, so the index never names bytes other than the ones the package carries. Verification checks the trailer and every stored object extent's digest in one sequential pass over the archive's bytes without holding an image in memory; aliased records share that digest proof because the index binds them to the same size and SHA-256 identity.
+        Packing hashes each publication object once and copies each distinct object identity once in streaming passes. The copy pass independently hashes the bytes reaching the artifact and abandons it when a stored publication object changes between those passes, so the index never names bytes other than the ones the package carries. Verification checks the trailer and every stored object extent's digest in one sequential pass over the archive's bytes without holding an image in memory; aliased records share that digest proof because the index binds them to the same size and SHA-256 identity. The authenticated pass rereads the bounded header and index it hashes instead of trusting the separate structural parse, so replacing either small record between parsing and verification is a changed-archive failure rather than evidence for bytes that never formed one archive.
         """#)
 
         DocText(#"""

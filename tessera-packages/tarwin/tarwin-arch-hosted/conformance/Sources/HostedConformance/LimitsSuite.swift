@@ -12,12 +12,14 @@ import TarwinTime
 // The section 32 limits cases of section 34.1 that hosted execution can
 // drive through production kernel admission paths: machine processor width
 // through tarwin-mm's kernel-stack admission, physical memory extent through
-// tarwin-mm's map validation, system process population and per-process
-// thread widths through tarwin-object's job-tree and process admission, the
-// ring geometry range and power-of-two rule of Appendix A.4 through the
-// production ring endpoint's attach validation, the message byte and handle
-// maxima through the production channel pair's write admission, channel queue
-// depths through the production queue's own storage admission and FIFO,
+// tarwin-mm's map validation, NUMA-node width through the hosted machine's
+// topology admission and installed access behavior, system process
+// population and per-process thread widths through tarwin-object's job-tree
+// and process admission, the ring geometry range and power-of-two rule of
+// Appendix A.4 through the production ring endpoint's attach validation, the
+// message byte and handle maxima through the production channel pair's write
+// admission, channel queue depths through the production queue's own storage
+// admission and FIFO,
 // process handle widths through production job policy and process backing
 // admission, port packet depth through the production credit accounting, the
 // per-process timer width through tarwin-time's production fixed-slot queue,
@@ -296,6 +298,7 @@ func makeCPULimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -373,6 +376,7 @@ func makePhysicalMemoryLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -382,6 +386,154 @@ func makePhysicalMemoryLimitCase() -> HostedCase {
     if passed {
       return .passed(
         "the 2^52-byte physical-memory maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// One topology candidate for the NUMA-node population boundary. CPU zero is
+/// in node zero and CPU one in node one; the other nodes are memory-only, as
+/// section 5.2 permits. Each node owns one distinct small memory range so
+/// installation and access evidence exercise the machine's complete topology
+/// rather than only its cardinality check.
+private func hostedNumaTopology(nodeCount: Int) -> HostedMemoryNodeTopology? {
+  guard nodeCount >= 0 else { return nil }
+  var nodes: [HostedMemoryNode] = []
+  nodes.reserveCapacity(nodeCount)
+  for index in 0..<nodeCount {
+    guard let memory = HostedFirmwareRange(
+      base: UInt64(index + 1) * 0x1_0000, byteCount: 0x1000)
+    else { return nil }
+    let cpus: [Int]
+    switch index {
+    case 0: cpus = [0]
+    case 1: cpus = [1]
+    default: cpus = []
+    }
+    nodes.append(HostedMemoryNode(cpus: cpus, memory: [memory]))
+  }
+  return HostedMemoryNodeTopology(nodes: nodes)
+}
+
+/// Whether malformed shape facts are refused before a topology exists. These
+/// are behavioral mutations of the boundary object, not examples of tunable
+/// constants: duplicate CPU ownership, overlapping memory and a matrix whose
+/// diagonal or row width is not the architecture's distance contract must
+/// never become firmware-visible machine state.
+private func malformedNumaTopologiesRejected() -> Bool {
+  guard let memoryA = HostedFirmwareRange(base: 0x10_0000, byteCount: 0x1000),
+    let memoryB = HostedFirmwareRange(base: 0x20_0000, byteCount: 0x1000)
+  else { return false }
+  let first = HostedMemoryNode(cpus: [0], memory: [memoryA])
+  let second = HostedMemoryNode(cpus: [1], memory: [memoryB])
+  let duplicateCPU = HostedMemoryNodeTopology(
+    nodes: [first, HostedMemoryNode(cpus: [0], memory: [memoryB])])
+  let overlappingMemory = HostedMemoryNodeTopology(
+    nodes: [
+      first,
+      HostedMemoryNode(cpus: [1], memory: [memoryA]),
+    ])
+  let shortMatrix = HostedMemoryNodeTopology(
+    nodes: [first, second], distances: [[10, 20], [20]])
+  let wrongDiagonal = HostedMemoryNodeTopology(
+    nodes: [first, second], distances: [[11, 20], [20, 10]])
+  return duplicateCPU == nil && overlappingMemory == nil && shortMatrix == nil
+    && wrongDiagonal == nil
+}
+
+/// One actor's boundary evaluation: 64 nodes are admitted exactly, 65 and
+/// zero are refused before topology state exists, and malformed ownership or
+/// distance evidence is refused whole.
+private func numaNodeLimitBoundaryEvidence() -> (Bool, Bool, Bool) {
+  let boundaryAccepted = hostedNumaTopology(nodeCount: 64) != nil
+  let beyondRejected = hostedNumaTopology(nodeCount: 65) == nil
+  let zeroRejected = hostedNumaTopology(nodeCount: 0) == nil
+  let rejectionWhole = beyondRejected && zeroRejected && malformedNumaTopologiesRejected()
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// `limits.numa-nodes`: the 64-node maximum through the hosted machine's
+/// node-topology admission and installation. Boundary topologies are formed
+/// simultaneously on separate virtual CPUs, malformed ownership and distance
+/// forms are rejected whole, and the installed machine answers CPU, memory,
+/// distance and access-cost questions through the same topology rather than
+/// through test-side bookkeeping.
+func makeNumaNodeLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.numa-nodes", suite: HostedSuiteName.limits,
+    title: "NUMA node maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { numaNodeLimitBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          let evidence = numaNodeLimitBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        },
+        second: {
+          let evidence = numaNodeLimitBoundaryEvidence()
+          return evidence.0 && evidence.1 && evidence.2
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    var machineBehavior = false
+    if boundaryAccepted, let topology = hostedNumaTopology(nodeCount: 64) {
+      machineBehavior = machine.installMemoryNodes(topology)
+        && machine.memoryNodeCount == 64
+        && machine.memoryNode(ofCPU: 0) == 0
+        && machine.memoryNode(ofCPU: 1) == 1
+        && machine.memoryNode(ofAddress: 0x1_0000) == 0
+        && machine.memoryNode(ofAddress: 0x40_0000) == 63
+        && machine.memoryNodeDistance(from: 0, to: 0) == HostedMemoryNodeTopology.localDistance
+        && machine.memoryNodeDistance(from: 0, to: 63) == 20
+        && machine.memoryNodeDistance(from: 0, to: 64) == nil
+      if machineBehavior {
+        machineBehavior = machine.run(cpu: 0, {
+          machine.touchMemory(at: 0x1_0000) == HostedMemoryNodeTopology.localDistance
+            && machine.touchMemory(at: 0x40_0000) == 20
+        }) == true
+          && machine.memoryAccessCounts(cpu: 0)?.local == 1
+          && machine.memoryAccessCounts(cpu: 0)?.remote == 1
+      }
+    }
+
+    let passed = boundaryAccepted && rejectionWhole && concurrentUse && machineBehavior
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !machineBehavior { failures.append("machine-behavior") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tnodes")
+    rows.append("boundary-accepted\t64")
+    rows.append("beyond-rejected\t65")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentUse ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tnuma-nodes\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 64-node maximum held exactly and the installed machine used the topology",
         rows: rows)
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
@@ -587,6 +739,7 @@ func makeProcessLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -843,6 +996,7 @@ private func makeThreadLimitCase(
     rows.append("override\t\(exercised ? "exercised" : "not-applicable")")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1018,6 +1172,7 @@ func makeRingEntryLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionClean ? "complete" : "incomplete")")
     rows.append("partial-success\tnone")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1108,6 +1263,7 @@ func makeChannelByteLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1231,6 +1387,7 @@ func makeChannelHandleLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1454,6 +1611,7 @@ private func makeChannelQueueLimitCase(option: Bool) -> HostedCase {
     rows.append("override\t\(option ? "exercised" : "not-applicable")")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1617,6 +1775,7 @@ func makePortPacketLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -1895,6 +2054,7 @@ func makeHandleDefaultLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2011,6 +2171,7 @@ func makeHandlePolicyLimitCase() -> HostedCase {
     rows.append("override\texercised")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2171,6 +2332,7 @@ func makeTimerLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2338,6 +2500,7 @@ func makeMemoryObjectBytesLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2458,6 +2621,7 @@ func makeProbeInstructionsLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2560,6 +2724,7 @@ func makeProbeMapEntriesLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2752,6 +2917,7 @@ func makeMappingsLimitCase() -> HostedCase {
     rows.append("override\tnot-applicable")
     rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
     rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("machine-processors\t\(machine.cpuCount)")
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
@@ -2796,6 +2962,7 @@ private func hostedHypervisorLimitOutcome(
   rows.append("override\tnot-applicable")
   rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
   rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+  rows.append("machine-processors\t\(machine.cpuCount)")
   rows.append("concurrent-actors\t2")
   rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
   rows.append("concurrent-overcommit\tnone")

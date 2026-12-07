@@ -4,13 +4,33 @@ import XCTest
 
 @testable import TarwinArchHostedTrace
 
+/// A shape-valid terminal panic record in the kernel log's wire format.
+/// The panic package owns the 56-byte payload's semantics; trace evidence
+/// validation requires only the correct category, level and length.
+private func terminalLogRecord(monotonicNanos: UInt64 = 900) -> [UInt8] {
+  let entry = KernelLogEntry(
+    monotonicNanos: monotonicNanos, category: .panic, level: .fault,
+    length: 56, truncated: false)
+  var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  encodeKernelLogRecord(entry) { record[Int($0)] = $1 }
+  return record
+}
+
+private func terminalLogTail(records: Int) -> [UInt8] {
+  (0..<records).flatMap { terminalLogRecord(monotonicNanos: 900 + UInt64($0)) }
+}
+
 /// What the panic path snapshots of a stopped machine.
 private struct Snapshots: PanicSnapshots {
   var cpus: UInt32 = 2
-  var log: [UInt8] = Array("the kernel log before the panic".utf8)
+  var log: [UInt8] = terminalLogRecord()
   var cpuCount: UInt32 { cpus }
   func registerByteCount(cpu: UInt32) -> UInt32 { 16 }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(truncatingIfNeeded: cpu &* 16 &+ offset) }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
+    // Byte zero is the capture-status byte required by the production
+    // record format; the following bytes are this test's register content.
+    offset == 0 ? PanicLayout.capturedStopSourceLowest : UInt8(truncatingIfNeeded: cpu &* 16 &+ offset)
+  }
   func frameCount(cpu: UInt32) -> UInt16 { 2 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0010_0000 + UInt64(index) }
   var logBytes: UInt64 { UInt64(log.count) }
@@ -219,7 +239,7 @@ final class PanicStoresTests: XCTestCase {
     end(machine, stores, .cold)
     (machine, stores) = try boot(domain)
     XCTAssertEqual(
-      stores.capture(.kernelAssertionFailed, Snapshots(log: Array("the second panic".utf8))),
+      stores.capture(.kernelAssertionFailed, Snapshots(log: terminalLogRecord(monotonicNanos: 901))),
       .ramAndFirmware)
     let second = reserved(stores)
     XCTAssertEqual(try XCTUnwrap(firmware).recordCount, 1)
@@ -256,7 +276,7 @@ final class PanicStoresTests: XCTestCase {
     let (domain, _) = try platform(
       reservedBytes: 65_536, HostedErrorStoreConfiguration(operationMicroseconds: 1))
     let rounds = 200
-    let log = [UInt8](repeating: 0x61, count: 8_000)
+    let log = terminalLogTail(records: 28)
     let archive = Archive()
     let clock = ContinuousClock()
     var capture = Duration.zero

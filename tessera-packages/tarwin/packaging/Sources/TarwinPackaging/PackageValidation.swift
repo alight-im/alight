@@ -65,8 +65,12 @@ func withValidatedExtractedArchive<R>(
   // so everything validation later reads is digest-bound to the verified
   // index in this one pass over the archive.
   let contents = try extractTrainPackage(path: path, directory: extraction.path, durable: false)
-  let report = try validate(extraction)
+  var report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
+  // The package object binding is established by the same verified extraction
+  // pass, not by reopening the mutable archive path after authentication.
+  report.package = TrainValidationSubjectEvidence(
+    bytes: contents.packageBytes, digest: contents.wholePackageDigest)
   return try body(extraction, report, contents)
 }
 

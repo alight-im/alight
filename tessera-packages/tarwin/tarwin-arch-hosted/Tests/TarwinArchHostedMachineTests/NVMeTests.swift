@@ -189,7 +189,7 @@ final class NVMeTests: XCTestCase {
     let low = rig.load(0x00)
     XCTAssertEqual(low & 0xFFFF, UInt64(HostedNVMeController.maximumQueueEntries - 1))
     XCTAssertEqual(low & 1 << 16, 1 << 16, "contiguous queues are required")
-    XCTAssertNotEqual(low & 1 << 36, 0, "subsystem reset is offered")
+    XCTAssertNotEqual(rig.load(0x04) & 1 << (36 - 32), 0, "subsystem reset is offered")
     XCTAssertEqual(rig.load(0x08), 0x0001_0400, "version 1.4")
     XCTAssertEqual(rig.load(0x1C) & 1, 0, "not ready before enable")
   }
@@ -248,9 +248,37 @@ final class NVMeTests: XCTestCase {
     XCTAssertEqual(rig.memory.dword(page4 + 80), 0x0001_0400, "version in the identify data")
     XCTAssertEqual(rig.memory.dword(page4 + 516), 1, "one namespace")
     XCTAssertEqual(rig.memory.byte(page4 + 77), 6, "MDTS as the controller reports it")
+    let submissionEntry = rig.memory.byte(page4 + 512)
+    let completionEntry = rig.memory.byte(page4 + 513)
+    XCTAssertLessThanOrEqual(submissionEntry & 0xF, 6, "64-byte submission entries are admitted")
+    XCTAssertGreaterThanOrEqual(submissionEntry >> 4, 6, "64-byte submission entries are implemented")
+    XCTAssertLessThanOrEqual(completionEntry & 0xF, 4, "16-byte completion entries are admitted")
+    XCTAssertGreaterThanOrEqual(completionEntry >> 4, 4, "16-byte completion entries are implemented")
     XCTAssertEqual(rig.memory.dword(page4 + 520) & 0xC, 0xC, "dataset management and write zeroes")
     XCTAssertEqual(rig.memory.byte(page4 + 525) & 1, 0,
       "no volatile cache: a completed write is already on the medium")
+  }
+
+  func testCommandSetIdentifyAnswersNvmLimitsAndRefusesAnotherCommandSet() throws {
+    let rig = try XCTUnwrap(NVMeRig())
+    rig.enable()
+    rig.submit(qid: 0, slot: 0, opcode: 0x06, cid: 8, prp1: rig.iova(4), dwords: [10: 6])
+    rig.ringSubmission(0, tail: 1)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 0).status, HostedNVMeStatus.success)
+    let page4 = 4 * 4096
+    XCTAssertNotEqual(rig.memory.byte(page4 + 1), 0, "Write Zeroes has a command-set limit")
+    XCTAssertNotEqual(rig.memory.dword(page4 + 4), 0, "a discard range limit is reported")
+    XCTAssertNotEqual(
+      rig.memory.dword(page4 + 8) | rig.memory.dword(page4 + 12), 0,
+      "a discard total limit is reported")
+
+    rig.submit(
+      qid: 0, slot: 1, opcode: 0x06, cid: 9, prp1: rig.iova(4),
+      dwords: [10: 6, 11: 1 << 24])
+    rig.ringSubmission(0, tail: 2)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 1).status, HostedNVMeStatus.invalidField)
   }
 
   func testIdentifyNamespaceReportsTheMedium() throws {

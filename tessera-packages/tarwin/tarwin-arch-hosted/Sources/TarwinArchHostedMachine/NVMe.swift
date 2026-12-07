@@ -862,6 +862,11 @@ public final class HostedNVMeController: HostedClockedDeviceRegisters, @unchecke
       put16(&page, 78, 1) // CNTLID
       put32(&page, 80, 0x0001_0400) // VER
       put32(&page, 516, UInt32(namespaces.count)) // NN
+      // SQES and CQES: exactly the 64-byte submission and 16-byte
+      // completion entries the register interface accepts, minimum and
+      // maximum nibbles alike.
+      page[512] = 0x66
+      page[513] = 0x44
       // ONCS: dataset management and write zeroes, no compare, no
       // write-uncorrectable, no reservations.
       put16(&page, 520, 1 << 2 | 1 << 3)
@@ -872,6 +877,15 @@ public final class HostedNVMeController: HostedClockedDeviceRegisters, @unchecke
       for index in 0..<min(namespaces.count, 1024) {
         put32(&page, index * 4, UInt32(index + 1))
       }
+    case 6 where dword(command, 11) >> 24 == 0:
+      // NVM command-set-specific Identify Controller. This controller's
+      // only inherent Write Zeroes ceiling is NLB's sixteen bits: with 4
+      // KiB blocks and pages that is 2^16 controller pages. Dataset range
+      // lengths are their thirty-two-bit wire values; the medium's own
+      // capacity, not a lower controller table, bounds what is valid.
+      page[1] = 16 // WZSL
+      put32(&page, 4, UInt32.max) // DMRSL
+      put64(&page, 8, UInt64.max) // DMSL
     default:
       return answered(base, status: HostedNVMeStatus.invalidField)
     }

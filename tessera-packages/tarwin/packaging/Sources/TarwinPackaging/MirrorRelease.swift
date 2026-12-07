@@ -192,19 +192,18 @@ private func deriveMirrorReleaseMetadata(
   }
 }
 
+private struct MirrorReleaseSmallObjectOversized: Error {}
+
 private func exactSmallFile(_ url: URL, expected: [UInt8]) throws -> Bool {
-  guard let handle = try? FileHandle(forReadingFrom: url) else {
-    throw TrainMirrorReleaseError.unreadable(url.path)
-  }
-  defer { try? handle.close() }
-  guard let size = try? handle.seekToEnd(), size == UInt64(expected.count) else {
+  do {
+    let bytes = try readBoundedSmallObject(
+      path: url.path, maximumBytes: expected.count,
+      unreadable: { TrainMirrorReleaseError.unreadable($0) },
+      oversized: { MirrorReleaseSmallObjectOversized() })
+    return bytes == expected
+  } catch is MirrorReleaseSmallObjectOversized {
     return false
   }
-  do { try handle.seek(toOffset: 0) } catch {
-    throw TrainMirrorReleaseError.unreadable(url.path)
-  }
-  let data = handle.readDataToEndOfFile()
-  return [UInt8](data) == expected
 }
 
 private func insertParentDirectories(of path: String, into directories: inout Set<String>) {

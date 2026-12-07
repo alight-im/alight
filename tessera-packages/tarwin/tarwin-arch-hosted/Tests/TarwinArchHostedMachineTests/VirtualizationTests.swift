@@ -581,6 +581,35 @@ final class VirtualizationTests: XCTestCase {
     XCTAssertEqual(guest.space.dirtyPageCount, 0)
   }
 
+  func testUncachedTranslationReflectsEditsAndMarksOnlyWritableWalksDirty() throws {
+    let guest = try makeGuest([.shutdown])
+    let offset: UInt64 = 8
+    let hostBase = UInt64(UInt(bitPattern: guest.memory.page(1)))
+
+    guard case .translated(let host, let access) = guest.space.translation(
+      at: dataAddress + offset, for: .read)
+    else { return XCTFail("a mapped byte did not translate") }
+    XCTAssertEqual(host, hostBase + offset)
+    XCTAssertEqual(access, [.read, .write])
+    XCTAssertEqual(guest.space.dirtyPageCount, 0, "a read walk is not a write")
+
+    guard case .translated = guest.space.translation(at: dataAddress + offset, for: .write)
+    else { return XCTFail("a writable byte did not translate") }
+    XCTAssertEqual(guest.space.dirtyPageCount, 1, "a write lookup is hardware dirty evidence")
+    XCTAssertEqual(
+      guest.space.translation(at: dataAddress + offset, for: .execute), .permission)
+    XCTAssertEqual(guest.space.translation(at: deviceAddress, for: .read), .missing)
+
+    XCTAssertTrue(guest.space.protect(dataAddress, pageCount: 2, access: .read))
+    XCTAssertEqual(
+      guest.space.translation(at: dataAddress + offset, for: .write), .permission)
+    guard case .translated(_, let readOnly) = guest.space.translation(
+      at: dataAddress + offset, for: .read)
+    else { return XCTFail("a readable byte did not translate after protection") }
+    XCTAssertEqual(readOnly, .read)
+    XCTAssertEqual(guest.space.dirtyPageCount, 1, "a refused write walk writes no dirty evidence")
+  }
+
   func testMappingsOutsideTheGuestOrOverOneAnotherAreRefused() throws {
     let guest = try makeGuest([.shutdown])
     let limit = UInt64(1) << UInt64(guest.unit.guestAddressBits)

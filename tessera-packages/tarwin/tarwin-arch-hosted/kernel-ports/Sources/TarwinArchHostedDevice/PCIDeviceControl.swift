@@ -73,10 +73,20 @@ extension HostedPCIDeviceControl: DevicePowerHardware {
     if value != UInt16(truncatingIfNeeded: before) {
       configuration.store(offset: offset, width: 2, value: UInt64(value))
     }
-    // Applying or removing slot power is the domain action. The function's
-    // own power-on recovery is configuration-completion evidence to the bus
-    // write and verification steps, not a guessed wait here.
-    return .complete
+    // Applying or removing slot power is asynchronous slot hardware, not
+    // the register store itself. The function's configuration reachability
+    // is the machine's own evidence of the downstream effect: power-off is
+    // complete once the function is unreachable, and power-on only once it
+    // has completed the cold-reset recovery caused by power returning. This
+    // is stronger than the domain minimum for power-on, but uses no invented
+    // delay and never reports completion while the store merely requested
+    // a still-running slot command.
+    if target == .d3cold {
+      return configuration.loadIfPresent(offset: absolute(0), width: 4) == nil
+        ? .complete : .uncertain
+    }
+    return configuration.loadIfPresent(offset: absolute(0), width: 4) != nil
+      ? .complete : .uncertain
   }
 
   public mutating func writeBusPower(_ target: DevicePowerState) -> DeviceControlCompletion {

@@ -458,6 +458,27 @@ final class TrainReleaseMetadataTests: XCTestCase {
     }
   }
 
+  func testDerivationReprovesEveryObjectItConsumes() throws {
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let digest = sha256([1])
+    let names = [
+      "BOOT-A.TIR", "BOOT-A.SIG", "BOOT-B.TIR", "BOOT-B.SIG",
+      "TRAIN-A.MAN", "TRAIN-A.SIG", "IMAGE-A.TDL",
+      "TRAIN-B.MAN", "TRAIN-B.SIG", "IMAGE-B.TDL",
+    ]
+    let entries = names.map {
+      TrainPackageEntry(path: $0, size: 1, digest: digest, dataOffset: 0)
+    }
+    let contents = TrainPackageContents(
+      train: train, securityVersion: 7, systemRoot: sha256([2]), entries: entries,
+      packageDigest: sha256([3]), packageBytes: 1)
+    XCTAssertThrowsError(
+      try deriveTrainReleaseMetadata(contents: contents) { _ in [0] }
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseMetadataError, .archiveUnverified("BOOT-A.TIR"))
+    }
+  }
+
   func testMetadataReaderRefusesBytesBeyondTheFormatBound() throws {
     let path = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString).path

@@ -138,6 +138,10 @@ public enum HostedSignedPointer {
 struct HostedCPUExecutionState {
   var userBranchTracking = false
   var keys = HostedPointerKeys()
+  /// Whether the kernel has installed this CPU's keys since the CPU came
+  /// online. The initial zeroed key pattern is predictable hardware state,
+  /// not pointer-authentication evidence, even though it has the same type.
+  var keysInstalled = false
 }
 
 /// The machine's kernel code and what its CPUs did that a control would
@@ -390,11 +394,17 @@ extension HostedMachine {
   public func installPointerKeys(_ keys: HostedPointerKeys) -> Bool {
     guard let cpu = current() else { return false }
     cpu.execution.keys = keys
+    cpu.execution.keysInstalled = true
     return true
   }
 
   /// The calling CPU's pointer keys; nil when the caller executes for no CPU.
   public var pointerKeys: HostedPointerKeys? { current()?.execution.keys }
+
+  /// Whether the calling CPU's pointer keys were installed by the kernel
+  /// rather than remaining the predictable online-reset state. False when
+  /// the caller executes for no CPU.
+  public var pointerKeysInstalled: Bool { current()?.execution.keysInstalled ?? false }
 
   /// Signs a pointer with one of the calling CPU's keys and a modifier
   /// (the address of the slot that holds it, for address diversity).

@@ -110,6 +110,7 @@ final class GuestPlatformTests: XCTestCase {
     XCTAssertEqual(machine.isPreempted(cpu: 1), true)
 
     let before = work.total
+    XCTAssertEqual(machine.stolenTicks(cpu: 1), 0, "the unpublished preemption is not guest time yet")
     machine.advanceCounter(by: 500)
     XCTAssertTrue(machine.sendReschedule(to: 1))
     XCTAssertTrue(machine.raiseLine(0))
@@ -122,6 +123,7 @@ final class GuestPlatformTests: XCTestCase {
     XCTAssertEqual(machine.isPreempted(cpu: 1), false)
     waitUntil { seen.count == 2 }
     XCTAssertFalse(machine.isHeldByHypervisor(cpu: 1))
+    XCTAssertEqual(machine.stolenTicks(cpu: 1), 500, "and another CPU can read that published record")
     done.set()
     thread.join()
     XCTAssertEqual(read.total, 500, "the CPU's record holds what was stolen once it runs again")

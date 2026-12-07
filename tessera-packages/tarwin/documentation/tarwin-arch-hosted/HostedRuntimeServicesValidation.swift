@@ -17,7 +17,7 @@ enum HostedRuntimeServicesValidation {
         """#)
 
         DocText(#"""
-        There is no firmware code on the hosted machine for an entry point to name, so the hosted table carries the service's identity instead: distinct, nonzero and sixteen-byte aligned, exactly the properties a physical entry point uses in this composition. The low nibble is clear so a foreign value can never decode to a service by accident.
+        There are no firmware instructions on the hosted machine for an entry point to execute, but the entry point is still a physical firmware address, never a small integer standing in for a service. The first runtime range of the hosted firmware is its entry window: the table publishes one sixteen-byte slot there for every offered service in declaration order, and the composition's immutable memory map must describe that window as runtime-service code. Tarwin-boot's ownership admission can therefore prove exactly what it proves on hardware — no callable address is allocator memory, reserved memory or foreign data — while the hosted transition decodes only slots inside the same window.
         """#)
 
         DocText("The transition is marshalling, not answers").docHeading(1).tocID("transition-marshalling")
@@ -39,7 +39,7 @@ enum HostedRuntimeServicesValidation {
         DocText("What the tests prove").docHeading(1).tocID("what-tests-prove")
 
         DocText(#"""
-        The port tests drive the complete chain rather than its halves: publication, production admission, the production serialized caller, the marshalling transition and the firmware model. The clock is set and read back through the wire with its exact device-error-before-set behavior; the wake alarm arms and reports; variables are written, read, sized with the buffer-too-small protocol, enumerated from the empty name and deleted with the zero-data write, all against the machine's real variable store; query-variable-info answers the configured store sizes; a reset through the wire records its reason in the firmware model and really resets the machine; a capsule query answers the configured maximum and reset kind. What remains hosted development evidence, as with every hosted port: no physical firmware, no reference-platform boot and no acceptance-suite substitution.
+        The port tests drive the complete chain rather than its halves: publication, production admission, the production serialized caller, the marshalling transition and the firmware model. The clock is set and read back through the wire with its exact device-error-before-set behavior; the wake alarm arms and reports; variables are written, read, sized with the buffer-too-small protocol, enumerated from the empty name and deleted with the zero-data write, all against the machine's real variable store; query-variable-info answers the configured store sizes; a reset through the wire records its reason in the firmware model and really resets the machine; a capsule query answers the configured maximum and reset kind. The supplemental conformance row `hosted.boot.runtime-services` carries the same boundary through immutable handoff admission and memory-map ownership: a correctly owned entry window admits and services the machine, while the same checksummed table is refused when that window is only reserved memory. What remains hosted development evidence, as with every hosted port: no physical firmware, no reference-platform boot and no acceptance-suite substitution.
         """#)
     }
 }

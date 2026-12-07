@@ -47,7 +47,7 @@ public let trainValidationEvidenceSetTrailerBytes = 32
 /// Maximum number of validation records one canonical set may carry.
 public let trainValidationEvidenceSetMaximumEntries = 4096
 /// Largest canonical embedded TVV record currently defined.
-public let trainValidationEvidenceSetMaximumEvidenceBytes = trainValidationEvidenceV2Bytes
+public let trainValidationEvidenceSetMaximumEvidenceBytes = trainValidationEvidenceV3Bytes
 /// Maximum possible byte size of one canonical TVE1 artifact.
 public let trainValidationEvidenceSetMaximumBytes = trainValidationEvidenceSetHeaderBytes
   + trainValidationEvidenceSetMaximumEntries
@@ -226,6 +226,7 @@ public func decodeTrainValidationEvidenceSet(_ bytes: [UInt8]) throws -> TrainVa
     offset += trainValidationEvidenceSetEntryHeaderBytes
     guard evidenceBytes == UInt64(trainValidationEvidenceBytes)
       || evidenceBytes == UInt64(trainValidationEvidenceV2Bytes)
+      || evidenceBytes == UInt64(trainValidationEvidenceV3Bytes)
     else {
       throw TrainValidationEvidenceSetError.malformedEvidenceSet("entry byte count")
     }
@@ -291,21 +292,10 @@ public func emitTrainValidationEvidenceSet(
 /// file cannot become a memory-sized input merely because it carries a TVE1
 /// prefix.
 public func verifyTrainValidationEvidenceSet(path: String) throws -> TrainValidationEvidenceSet {
-  let url = URL(fileURLWithPath: path)
-  guard let handle = try? FileHandle(forReadingFrom: url) else {
-    throw TrainValidationEvidenceSetError.unreadable(path)
-  }
-  defer { try? handle.close() }
-  let data: Data
-  do {
-    data = try handle.read(upToCount: trainValidationEvidenceSetMaximumBytes + 1) ?? Data()
-  } catch {
-    throw TrainValidationEvidenceSetError.unreadable(path)
-  }
-  guard data.count <= trainValidationEvidenceSetMaximumBytes else {
-    throw TrainValidationEvidenceSetError.malformedEvidenceSet("size")
-  }
-  return try decodeTrainValidationEvidenceSet([UInt8](data))
+  try decodeTrainValidationEvidenceSet(readBoundedSmallObject(
+    path: path, maximumBytes: trainValidationEvidenceSetMaximumBytes,
+    unreadable: { TrainValidationEvidenceSetError.unreadable($0) },
+    oversized: { TrainValidationEvidenceSetError.malformedEvidenceSet("size") }))
 }
 
 /// Require a retained evidence set to decode and reproduce exactly the

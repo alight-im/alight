@@ -6,31 +6,46 @@ import TarwinBoot
 // runtime services table firmware published in memory, and tarwin-boot's
 // admission and serialized caller own validation, the reentry rules and the
 // argument contract. On hardware the architecture performs the firmware
-// calling-convention transition; the hosted machine has no firmware code to
-// call, so the entry point the hosted table publishes is the service's own
-// identifier and the transition is the marshalling below, which reads and
-// writes the caller's memory exactly as the firmware of the interface
-// contract would. Nothing in this file re-implements tarwin-boot's
-// validation: the tables are real checksummed bytes because production
-// admission refuses anything less, and the busy, absent-service and
-// forbidden-service evidence stays in `UEFIRuntimeServiceCaller` where it
-// belongs.
+// calling-convention transition; the hosted machine has no firmware
+// instructions to execute, but every entry point is still a physical slot in
+// runtime-code memory rather than a service number. The transition is the
+// marshalling below, which reads and writes the caller's memory exactly as
+// the firmware of the interface contract would. Nothing in this file
+// re-implements tarwin-boot's validation: the tables are real checksummed
+// bytes because production admission refuses anything less, and the busy,
+// absent-service and forbidden-service evidence stays in
+// `UEFIRuntimeServiceCaller` where it belongs.
 
-/// The entry point the hosted firmware table publishes for a service. There
-/// is no firmware code for an entry point to name on the hosted machine, so
-/// the table carries the service's identity instead: distinct, nonzero and
-/// sixteen-byte aligned, exactly the properties a physical entry point uses
-/// in this composition. The low nibble is clear so a malformed or foreign
-/// entry point can never decode to a service by accident.
-public func hostedUEFIEntryPoint(_ service: UEFIRuntimeService) -> UInt64 {
-  (UInt64(service.rawValue) + 1) << 4
+/// The entry point the hosted firmware table publishes for a service.
+///
+/// The hosted machine has no firmware instructions to execute, but the entry
+/// point is still a physical firmware address rather than a service number:
+/// the first runtime region of the platform's runtime firmware is its entry
+/// window, and each service occupies one sixteen-byte slot in it in interface
+/// order. Keeping the addresses inside that window lets tarwin-boot's real
+/// ownership admission prove they are runtime-service code; decoding uses the
+/// same window rather than treating any small integer as a service.
+public func hostedUEFIEntryPoint(
+  _ service: UEFIRuntimeService, entryBase: UInt64
+) -> UInt64? {
+  guard entryBase & 0xF == 0 else { return nil }
+  let (offset, overflow) = UInt64(service.rawValue).multipliedReportingOverflow(by: 16)
+  guard !overflow else { return nil }
+  let (entry, wraps) = entryBase.addingReportingOverflow(offset)
+  return wraps ? nil : entry
 }
 
-/// The service a hosted entry point names, or nil for any value the table
-/// writer never publishes.
-func hostedUEFIService(forEntryPoint entryPoint: UInt64) -> UEFIRuntimeService? {
-  guard entryPoint & 0xF == 0, entryPoint >> 4 >= 1, entryPoint >> 4 <= 14 else { return nil }
-  return UEFIRuntimeService(rawValue: UInt8((entryPoint >> 4) - 1))
+/// The service a hosted entry point names in the window beginning at
+/// `entryBase`, or nil for any value the table writer never publishes.
+func hostedUEFIService(
+  forEntryPoint entryPoint: UInt64, entryBase: UInt64
+) -> UEFIRuntimeService? {
+  guard entryBase & 0xF == 0, entryPoint >= entryBase else { return nil }
+  let offset = entryPoint - entryBase
+  guard offset & 0xF == 0 else { return nil }
+  let slot = offset >> 4
+  guard slot < 14 else { return nil }
+  return UEFIRuntimeService(rawValue: UInt8(slot))
 }
 
 /// The machine model's service-set bit of one interface service. The two
@@ -105,12 +120,16 @@ public struct HostedUEFITables: Equatable, Sendable {
 /// table's physical address within the zero-indexed pinned window and must
 /// be eight-byte aligned; the runtime-services pointer is the corresponding
 /// nonzero physical table address, never a relative offset mistaken for one.
-/// Nil when the buffer cannot hold both tables at that address. `offered`
+/// `entryBase` is the physical base of firmware's runtime-service entry
+/// window; the composition must describe that window as runtime-service code
+/// in the immutable memory map. Nil when the buffer cannot hold both tables
+/// at that address or the entry base cannot form the window. `offered`
 /// names the entry points published; a firmware that omits a required service
 /// is a useful negative-test machine, so the writer does not correct it.
 public func publishHostedUEFITables(
   into buffer: UnsafeMutableRawBufferPointer,
   systemTableOffset: Int = 0,
+  entryBase: UInt64,
   offered: HostedRuntimeServiceSet = .all
 ) -> HostedUEFITables? {
   // The buffer is the pinned physical window indexed from zero. The system
@@ -119,7 +138,9 @@ public func publishHostedUEFITables(
   guard systemTableOffset >= 0, systemTableOffset % 8 == 0,
     systemTableOffset <= buffer.count,
     buffer.count - systemTableOffset >= hostedUEFITableWindowBytes,
-    buffer.baseAddress != nil
+    buffer.baseAddress != nil,
+    entryBase & 0xF == 0,
+    entryBase <= UInt64.max - 13 * 16
   else { return nil }
   for index in 0..<hostedUEFITableWindowBytes { buffer[systemTableOffset + index] = 0 }
 
@@ -145,8 +166,10 @@ public func publishHostedUEFITables(
   writeLE(buffer, runtime + 12, UInt64(hostedUEFIRuntimeTableBytes), bytes: 4)
   var raw: UInt8 = 0
   while raw < 14 {
-    if let service = UEFIRuntimeService(rawValue: raw), offered.contains(hostedServiceBit(service)) {
-      writeLE(buffer, runtime + Int(service.tableOffset), hostedUEFIEntryPoint(service), bytes: 8)
+    if let service = UEFIRuntimeService(rawValue: raw), offered.contains(hostedServiceBit(service)),
+      let entryPoint = hostedUEFIEntryPoint(service, entryBase: entryBase)
+    {
+      writeLE(buffer, runtime + Int(service.tableOffset), entryPoint, bytes: 8)
     }
     raw += 1
   }
@@ -255,15 +278,23 @@ private func writeFirmwareTime(_ time: HostedFirmwareTime, to address: UInt64) {
 /// itself would return for it.
 public struct HostedRuntimeServiceInvoker: Sendable {
   public let access: HostedRuntimeServicesAccess
+  /// Base of the runtime firmware's entry window. This is machine firmware
+  /// evidence captured when the invoker is constructed; it is never inferred
+  /// from a service number or from the table being invoked.
+  public let entryBase: UInt64
 
-  /// Nil when the platform has no runtime firmware.
+  /// Nil when the platform has no runtime firmware or no runtime entry
+  /// window.
   public init?(machine: HostedMachine) {
     guard let access = HostedRuntimeServicesAccess(machine: machine) else { return nil }
-    self.access = access
+    self.init(access: access)
   }
 
-  public init(access: HostedRuntimeServicesAccess) {
+  /// Nil when the firmware has no runtime entry window.
+  public init?(access: HostedRuntimeServicesAccess) {
+    guard let entryBase = access.services.serviceEntryAddress else { return nil }
     self.access = access
+    self.entryBase = entryBase
   }
 
   /// The closure shape tarwin-boot's caller expects: entry point first,
@@ -272,7 +303,7 @@ public struct HostedRuntimeServiceInvoker: Sendable {
     _ entryPoint: UInt64, _ arg0: UInt64, _ arg1: UInt64, _ arg2: UInt64,
     _ arg3: UInt64, _ arg4: UInt64
   ) -> UInt64 {
-    guard let service = hostedUEFIService(forEntryPoint: entryPoint) else {
+    guard let service = hostedUEFIService(forEntryPoint: entryPoint, entryBase: entryBase) else {
       return UEFIStatus.unsupported.rawValue
     }
     switch service {

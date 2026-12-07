@@ -51,12 +51,25 @@ private func coherentGateEvidence(
   evidence.subject = TrainValidationSubjectEvidence(
     bytes: UInt64(10_000 + salt), digest: setTestDigest(8, index: salt))
   evidence.outcomeDigest = setTestDigest(9, index: salt)
+  // Exact lineage is deliberately independent of the subject and outcome so a
+  // coherent release gate exercises only the release object binding.
+  evidence.trainPublicationLineageDigest = setTestDigest(14, index: 1)
+  switch operation {
+  case .releaseLayout, .macOSArchive, .macOSDiskImage, .releaseBundle,
+    .recoveryVolumeImage, .recoveryDiskImage, .bootableRecoveryMedia:
+    evidence.recoveryBootSetLineageDigest = setTestDigest(15, index: 1)
+  default:
+    evidence.recoveryBootSetLineageDigest = nil
+  }
   if operation == .mirrorRelease || operation == .servedMirrorSite {
     evidence.trainPopulation = TrainValidationTrainPopulation(
-      count: 1, digest: setTestDigest(10, index: salt))
+      count: 1, digest: setTestDigest(10, index: 1))
   } else {
     evidence.trainPopulation = nil
   }
+  evidence.trainPackageObject = operationConsumesTrainPackageObject(operation)
+    ? TrainValidationSubjectEvidence(bytes: 20_000, digest: setTestDigest(16, index: 1))
+    : nil
   return evidence
 }
 
@@ -204,6 +217,20 @@ final class TrainValidationEvidenceSetTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: output))
   }
 
+  func testEvidenceSetRoundTripsMixedLegacyAndLineageBoundRecords() throws {
+    let legacy = try setTestEvidence(operation: .trainPackage, index: 1)
+    let current = try coherentGateEvidence(operation: .releaseLayout, salt: 2)
+    let set = try makeTrainValidationEvidenceSet(evidence: [legacy, current])
+    let encoded = encodeTrainValidationEvidenceSet(set)
+    XCTAssertEqual(try decodeTrainValidationEvidenceSet(encoded), set)
+    XCTAssertEqual(
+      encoded.count,
+      trainValidationEvidenceSetHeaderBytes
+        + 2 * trainValidationEvidenceSetEntryHeaderBytes
+        + trainValidationEvidenceBytes + trainValidationEvidenceV3Bytes
+        + trainValidationEvidenceSetTrailerBytes)
+  }
+
   func testMalformedEmbeddedEvidenceIsNamedAsSetMemberDamage() throws {
     let first = try setTestEvidence(operation: .trainPackage, index: 1)
     let second = try setTestEvidence(operation: .releaseLayout, index: 2)
@@ -296,6 +323,8 @@ final class TrainValidationEvidenceSetTests: XCTestCase {
     XCTAssertEqual(report.kernelArchitecture, .aarch64)
     XCTAssertEqual(report.systemRoot, members[0].systemRoot)
     XCTAssertEqual(report.policyDigest, members[0].policyDigest)
+    XCTAssertEqual(report.trainPublicationLineageDigest, try XCTUnwrap(members[0].trainPublicationLineageDigest))
+    XCTAssertEqual(report.recoveryBootSetLineageDigest, members[1].recoveryBootSetLineageDigest)
 
     let output = root.appendingPathComponent(trainValidationEvidenceSetObjectName).path
     try emitTrainValidationEvidenceSet(set, output: output)
@@ -371,6 +400,81 @@ final class TrainValidationEvidenceSetTests: XCTestCase {
     }
   }
 
+  func testEvidenceGateRejectsLineageSubstitutionAndLegacyRecords() throws {
+    let first = try coherentGateEvidence(operation: .trainPackage, salt: 1)
+    var substitutedPublication = try coherentGateEvidence(operation: .releaseLayout, salt: 2)
+    substitutedPublication.trainPublicationLineageDigest = setTestDigest(14, index: 2)
+    let publicationSet = try makeTrainValidationEvidenceSet(evidence: [first, substitutedPublication])
+    XCTAssertThrowsError(
+      try validateTrainValidationEvidenceGate(
+        set: publicationSet, requiredOperations: [.trainPackage, .releaseLayout])
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceGateError, .inconsistentTrainPublicationLineage)
+    }
+
+    // Recovery lineage inconsistency needs two operations that both
+    // authenticate a recovery pair: a train package carries no recovery
+    // binding of its own, so a mismatch against it is absence rather than
+    // substitution.
+    let coherentRecovery = try coherentGateEvidence(operation: .releaseLayout, salt: 1)
+    var substitutedRecovery = try coherentGateEvidence(operation: .macOSArchive, salt: 3)
+    substitutedRecovery.recoveryBootSetLineageDigest = setTestDigest(15, index: 3)
+    let recoverySet = try makeTrainValidationEvidenceSet(
+      evidence: [coherentRecovery, substitutedRecovery])
+    XCTAssertThrowsError(
+      try validateTrainValidationEvidenceGate(
+        set: recoverySet, requiredOperations: [.releaseLayout, .macOSArchive])
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceGateError, .inconsistentRecoveryBootSetLineage)
+    }
+
+    // Byte-identical extracted publications can still come from different
+    // canonical containers (notably TPK1 format versions 1 and 2). The gate
+    // therefore compares the exact package object each package-consuming
+    // operation validated rather than flattening them to publication lineage.
+    var substitutedPackage = try coherentGateEvidence(operation: .releaseLayout, salt: 5)
+    substitutedPackage.trainPackageObject = TrainValidationSubjectEvidence(
+      bytes: 20_001, digest: setTestDigest(16, index: 2))
+    let packageSet = try makeTrainValidationEvidenceSet(evidence: [first, substitutedPackage])
+    XCTAssertThrowsError(
+      try validateTrainValidationEvidenceGate(
+        set: packageSet, requiredOperations: [.trainPackage, .releaseLayout])
+    ) {
+      XCTAssertEqual($0 as? TrainValidationEvidenceGateError, .inconsistentTrainPackageObject)
+    }
+
+    let legacy = try setTestEvidence(operation: .trainPackage, index: 1)
+    let coherent = try coherentGateEvidence(operation: .releaseLayout, salt: 4)
+    let legacySet = try makeTrainValidationEvidenceSet(evidence: [legacy, coherent])
+    XCTAssertThrowsError(
+      try validateTrainValidationEvidenceGate(
+        set: legacySet, requiredOperations: [.trainPackage, .releaseLayout])
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceGateError, .missingLineage(.trainPackage))
+    }
+  }
+
+  func testEvidenceGateRejectsOneTrainPopulationSubstitution() throws {
+    var local = try coherentGateEvidence(operation: .mirrorRelease, salt: 1)
+    local.trainPopulation = TrainValidationTrainPopulation(
+      count: 1, digest: setTestDigest(12, index: 1))
+    var served = try coherentGateEvidence(operation: .servedMirrorSite, salt: 2)
+    served.trainPopulation = TrainValidationTrainPopulation(
+      count: 1, digest: setTestDigest(12, index: 2))
+    let set = TrainValidationEvidenceSet(evidence: [local, served])
+    XCTAssertThrowsError(
+      try validateTrainValidationEvidenceGate(
+        set: set, requiredOperations: [.mirrorRelease, .servedMirrorSite])
+    ) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceGateError,
+        .inconsistentTrainPopulation(.servedMirrorSite))
+    }
+  }
+
   func testEvidenceGateRejectsMultiTrainPopulationEvidence() throws {
     let first = try coherentGateEvidence(operation: .trainPackage, salt: 1)
     var mirror = try coherentGateEvidence(operation: .mirrorRelease, salt: 2)
@@ -395,11 +499,14 @@ final class TrainValidationEvidenceSetTests: XCTestCase {
     local.trainPopulation = population
     var served = try coherentGateEvidence(operation: .servedMirrorSite, salt: 2)
     served.trainPopulation = population
+    served.subject = local.subject
     let set = try makeTrainValidationEvidenceSet(evidence: [served, local])
     let report = try validateTrainMirrorValidationEvidenceGate(set: set)
     XCTAssertEqual(report.trainPopulation, population)
     XCTAssertEqual(report.firstTrain, local.train)
     XCTAssertEqual(report.policyDigest, local.policyDigest)
+    XCTAssertEqual(report.trainPublicationLineageDigest, try XCTUnwrap(local.trainPublicationLineageDigest))
+    XCTAssertEqual(report.documentTree, local.subject)
 
     let output = root.appendingPathComponent(trainValidationEvidenceSetObjectName).path
     try emitTrainValidationEvidenceSet(set, output: output)
@@ -418,6 +525,16 @@ final class TrainValidationEvidenceSetTests: XCTestCase {
       XCTAssertEqual(
         $0 as? TrainValidationEvidenceGateError,
         .inconsistentTrainPopulation(.servedMirrorSite))
+    }
+
+    var substitutedSubject = try coherentGateEvidence(operation: .servedMirrorSite, salt: 4)
+    substitutedSubject.trainPopulation = population
+    substitutedSubject.subject = TrainValidationSubjectEvidence(
+      bytes: substitutedSubject.subject.bytes, digest: setTestDigest(16, index: 4))
+    let subjectSet = TrainValidationEvidenceSet(evidence: [local, substitutedSubject])
+    XCTAssertThrowsError(try validateTrainMirrorValidationEvidenceGate(set: subjectSet)) {
+      XCTAssertEqual(
+        $0 as? TrainValidationEvidenceGateError, .inconsistentMirrorSubjects)
     }
 
     var unbound = try coherentGateEvidence(operation: .mirrorRelease, salt: 3)

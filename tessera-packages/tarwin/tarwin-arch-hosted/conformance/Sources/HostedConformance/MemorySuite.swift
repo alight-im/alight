@@ -1139,5 +1139,7 @@ func memoryCases() -> [HostedCase] {
     makeMemoryLargePagesCase(),
     makeMemoryTaggingPreservationCase(),
     makeMemorySharedVirtualAddressingCase(),
+    makeHostedTranslationInvalidationCase(),
+    makeHostedSharedVirtualAddressingCase(),
   ]
 }

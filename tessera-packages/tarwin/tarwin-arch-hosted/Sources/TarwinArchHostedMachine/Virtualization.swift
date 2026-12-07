@@ -19,6 +19,22 @@ public struct HostedGuestAccess: OptionSet, Sendable {
   var isValid: Bool { !isEmpty && rawValue <= 7 }
 }
 
+/// The uncached stage-two table answer for one guest byte address.
+///
+/// This is the table walk a composed software executor needs, not the cached
+/// translation a CPU in the guest uses: it reflects edits immediately and a
+/// write lookup marks the table entry dirty exactly as a hardware write walk
+/// does. The host address includes the byte offset inside its page.
+public enum HostedGuestTranslation: Equatable, Sendable {
+  /// The byte is translated to a host address with the page's complete
+  /// access set.
+  case translated(hostAddress: UInt64, access: HostedGuestAccess)
+  /// No stage-two entry covers the byte.
+  case missing
+  /// An entry covers the byte but not the requested access.
+  case permission
+}
+
 struct HostedStageTwoEntry {
   var host: UInt
   var access: HostedGuestAccess
@@ -99,6 +115,26 @@ public final class HostedGuestSpace: @unchecked Sendable {
       for offset in 0..<range.count { pages[range.first + offset]?.access = access }
       return true
     }
+  }
+
+  /// Walks the stage-two tables once for one byte address.
+  ///
+  /// `access` must be exactly one of `.read`, `.write` or `.execute`; any
+  /// other set is answered as a permission fault. A write uses the same table
+  /// dirty update as a hardware write walk, so software that executes a guest
+  /// access through this answer cannot make the store invisible to dirty
+  /// logging. No CPU translation cache is read or changed: invalidation
+  /// behavior remains visible to real guest execution.
+  public func translation(at address: UInt64, for access: HostedGuestAccess)
+    -> HostedGuestTranslation
+  {
+    guard access == .read || access == .write || access == .execute else { return .permission }
+    guard address < addressLimit else { return .missing }
+    let page = address >> pageShift
+    guard let entry = access == .write ? walkForStore(page) : walk(page) else { return .missing }
+    guard entry.access.contains(access) else { return .permission }
+    let host = UInt64(entry.host) + (address & UInt64(pageBytes - 1))
+    return .translated(hostAddress: host, access: entry.access)
   }
 
   public var mappedPageCount: Int { lock.withLock { pages.count } }
@@ -521,6 +557,18 @@ public final class HostedGuestCPU: @unchecked Sendable {
     exitRequest.storeSeqCst(1)
   }
 
+  /// Consumes a latched exit request without entering the guest.
+  ///
+  /// This is for a software executor that composes with the same vCPU, such
+  /// as nested virtualization's inner-guest engine: the request is the one
+  /// run-control latch of the outer vCPU and must be reported once across the
+  /// whole composition, never again to the outer hardware entry. Ordinary
+  /// callers use `requestExit` and receive the answer as `.canceled` from
+  /// `HostedVirtualizationUnit.enter` instead of consuming the latch.
+  public func consumeExitRequest() -> Bool {
+    exitRequest.exchangeRelease(0) != 0
+  }
+
   public func register(_ index: Int) -> UInt64? {
     idle {
       guard index >= 0, index < Self.registerCount else { return nil }
@@ -627,6 +675,20 @@ extension HostedMachine {
     if cpu.deadline != .max, counter() >= cpu.deadline { return true }
     let alarm = cpu.wakeAlarm.loadAcquire()
     return alarm != .max && counter() >= alarm
+  }
+
+  /// Whether a physical interrupt is pending for the calling hosted CPU,
+  /// masked or not.
+  ///
+  /// Guest execution itself consumes this edge inside
+  /// `HostedVirtualizationUnit.enter`. The public read exists for software
+  /// executors composed with that hardware, especially the nested
+  /// virtualization engine, so they apply the same outer run-control rule
+  /// rather than substituting a test interrupt flag. False when the caller
+  /// executes for no hosted CPU.
+  public func physicalInterruptPendingForCurrentCPU() -> Bool {
+    guard let cpu = current() else { return false }
+    return physicalInterruptPending(on: cpu)
   }
 }
 

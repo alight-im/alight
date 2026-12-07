@@ -162,6 +162,18 @@ final class MirrorDiscoveryTests: XCTestCase {
     XCTAssertEqual(report.catalogBytes, UInt64(fixture.encodedCatalog.count))
     XCTAssertEqual(report.metadata, fixture.metadata)
     XCTAssertNotEqual(report.documentDigest, .zero)
+    let archiveURL = URL(fileURLWithPath: fixture.package.archive)
+    let artifact = try XCTUnwrap(exactPackagingFileBytesAndDigest(archiveURL, archiveURL))
+    let packageEvidence = TrainValidationSubjectEvidence(
+      bytes: artifact.bytes, digest: artifact.digest)
+    XCTAssertEqual(report.train.package, packageEvidence)
+    let evidence = try makeTrainMirrorDiscoveryValidationEvidence(
+      report: report,
+      options: TrainPublicationValidationOptions(
+        trustedRoots: [TrustedSigningRoot(der: [1, 2, 3], signerClass: .tesseraRelease)],
+        trust: .certified, bootDrivers: ["drivers/nvme"], revocations: nil,
+        now: 1_800_000_000, securityFloor: 0))
+    XCTAssertEqual(evidence.trainPackageObject, packageEvidence)
   }
 
   func testCatalogWithUnrelatedReleasesStillValidates() throws {

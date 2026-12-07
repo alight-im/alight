@@ -42,5 +42,8 @@ enum HostedBootConsoleValidation {
         DocText(#"""
         These tests are hosted development evidence. They prove the production driver's startup, newline behavior, binary writes, bounded polling and exact register indexing against a stateful UART model. They do not prove a reference board's input clock, divisor selection, interrupt routing, RS-232 flow-control wiring or the electrical behavior of a serial cable. Those remain boot-chain and reference-machine validation concerns.
         """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.boot.serial-console` executes this boundary as one registry-visible hosted case: production startup identification, logical newline expansion, paced binary ordering and exact byte-wide register discipline. It remains development evidence rather than acceptance on a reference serial part.
+        """#)
     }
 }

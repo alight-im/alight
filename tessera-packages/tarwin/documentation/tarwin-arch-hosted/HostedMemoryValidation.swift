@@ -53,6 +53,20 @@ enum HostedMemoryValidation {
         A separate composition test instantiates tarwin-mm's production `DirectMapTableMemory` with the hosted invalidator. It allocates, clears, writes and releases real caller-owned table memory and observes the table memory's invalidation counter. This keeps the adapter honest in both directions: the machine model is not reimplemented in tarwin-mm, and the memory package's table lifecycle is not bypassed by tests that call the machine directly.
         """#)
 
+        DocText(#"""
+        The executable conformance registry carries the supplemental `hosted.memory.translation-invalidation` row. It caches two real host-backed user pages on two fresh hosted CPUs, removes one through the production invalidator shape, requires whole-machine completion in the machine's own stale-translation evidence, and proves by later CPU accesses that the removed page faults while its neighbour remains cached. This makes registry drift visible: if the memory validation port is not linked into the hosted composition, the row fails rather than leaving the port as package-test-only evidence.
+        """#)
+
+        DocText("NUMA topology evidence").docHeading(1).tocID("numa-topology-evidence")
+
+        DocText(#"""
+        The hosted machine also carries the section 32 node-population boundary in the place that can enforce it today: `HostedMemoryNodeTopology` admits at most 64 nodes, requires an exact square distance matrix with local diagonal entries, rejects duplicate CPU ownership and overlapping memory, and `HostedMachine.installMemoryNodes` publishes one topology only when every machine CPU is placed exactly once. The executable conformance registry carries `limits.numa-nodes` over that real machine behavior. It forms the 64-node boundary independently on two hosted processors, refuses 65-node, empty and malformed topologies before state exists, installs the boundary topology and then reads CPU placement, memory placement, distances and local/remote access accounting back from the machine.
+        """#)
+
+        DocText(#"""
+        This row is deliberately narrower than the other memory-limit rows. tarwin-mm does not yet have a production NUMA placement or admission object for the hosted port to compose, so the case must not claim kernel memory-placement conformance. It is architecture evidence that firmware-visible node topology, exact section 32 cardinality and machine access accounting behave correctly beneath that future kernel composition. Once tarwin-mm gains the production placement surface, the same boundary must be driven through it rather than treating this machine-level row as the finished requirement.
+        """#)
+
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""

@@ -228,6 +228,47 @@ final class TrainReleaseCatalogTests: XCTestCase {
     }
   }
 
+  func testCatalogFileInputIsBoundedByTheWireFormat() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let metadata = catalogTestMetadata(
+      year: 26, week: 1, architecture: .aarch64, securityVersion: 7, seed: 22)
+    let catalog = try makeTrainReleaseCatalog(inputs: [
+      catalogTestInput(prefix: "/train/", metadata: metadata)
+    ])
+    var bytes = encodeTrainReleaseCatalog(catalog)
+    bytes += [UInt8](
+      repeating: 0, count: trainReleaseCatalogMaximumBytes + 1 - bytes.count)
+    let path = directory.appendingPathComponent("catalog.trc").path
+    try Data(bytes).write(to: URL(fileURLWithPath: path))
+
+    XCTAssertThrowsError(try verifyTrainReleaseCatalog(path: path)) { error in
+      XCTAssertEqual(error as? TrainReleaseCatalogError, .malformedCatalog("size"))
+    }
+  }
+
+  func testCatalogMetadataInputIsBoundedByTheMetadataWireFormat() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let metadata = catalogTestMetadata(
+      year: 26, week: 1, architecture: .aarch64, securityVersion: 7, seed: 23)
+    var bytes = encodeTrainReleaseMetadata(metadata)
+    bytes += [UInt8](
+      repeating: 0, count: trainReleaseMetadataMaximumBytes + 1 - bytes.count)
+    let metadataPath = directory.appendingPathComponent("train.trm").path
+    try Data(bytes).write(to: URL(fileURLWithPath: metadataPath))
+
+    XCTAssertThrowsError(
+      try emitTrainReleaseCatalog(sources: [
+        TrainReleaseCatalogSource(releasePrefix: "/train/", metadataPath: metadataPath)
+      ], output: directory.appendingPathComponent("catalog.trc").path)
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseCatalogError, .malformedCatalog("metadata size"))
+    }
+  }
+
   func testCatalogMaximumEntriesReproduceAndBenchmark() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

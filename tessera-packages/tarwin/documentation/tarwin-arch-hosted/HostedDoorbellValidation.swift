@@ -53,5 +53,8 @@ enum HostedDoorbellValidation {
         DocText(#"""
         These tests prove the hosted composition edge: exact designation, write-only enforcement, aperture translation, tuple-exact teardown and bounded metadata. They do not prove a reference machine's uncached memory-type implementation, write-combining interactions, a real device's side effects for doorbell writes or the behavior of a malformed device that aliases several physical pages. Those remain hardware and emulator validation concerns.
         """#)
+        DocText(#"""
+        The supplemental conformance row `hosted.devices.doorbell-grants` proves the same boundary behaviorally: exact designation, write-only user access, a device-visible register write, stale-epoch non-destruction and exact unmapping.
+        """#)
     }
 }

@@ -46,7 +46,10 @@ final class RuntimeServicesPortTests: XCTestCase {
   private func admit(
     _ memory: TableMemory, offered: HostedRuntimeServiceSet = .all
   ) throws -> UEFIRuntimeServiceCaller {
-    guard publishHostedUEFITables(into: memory.buffer, offered: offered) != nil else {
+    guard publishHostedUEFITables(
+      into: memory.buffer, entryBase: HostedRuntimeServicesConfiguration().runtimeRegions[0].physicalBase,
+      offered: offered) != nil
+    else {
       throw NSError(domain: "publish", code: 1)
     }
     let source = BufferSource(bytes: UnsafeRawBufferPointer(memory.buffer))
@@ -67,18 +70,56 @@ final class RuntimeServicesPortTests: XCTestCase {
     XCTAssertEqual(caller.table.runtimeTableAddress, UInt64(hostedUEFIRuntimeTableOffset))
     // Every service the interface defines has its hosted entry point in
     // declaration order.
+    let entryBase = HostedRuntimeServicesConfiguration().runtimeRegions[0].physicalBase
     var raw: UInt8 = 0
     while raw < 14 {
-      if let service = UEFIRuntimeService(rawValue: raw) {
-        XCTAssertEqual(caller.table.entryPoint(service), hostedUEFIEntryPoint(service))
+      if let service = UEFIRuntimeService(rawValue: raw),
+        let entryPoint = caller.table.entryPoint(service)
+      {
+        XCTAssertEqual(entryPoint, hostedUEFIEntryPoint(service, entryBase: entryBase))
+        XCTAssertEqual(entryPoint & 0xF, 0)
+        XCTAssertGreaterThanOrEqual(entryPoint, entryBase)
+        XCTAssertLessThan(entryPoint, entryBase + 14 * 16)
       }
       raw += 1
     }
   }
 
+  func testPublicationRefusesAnEntryBaseThatCannotHoldAlignedSlots() throws {
+    let memory = TableMemory()
+    XCTAssertNil(
+      publishHostedUEFITables(
+        into: memory.buffer, entryBase: 7,
+        offered: .all),
+      "a byte-granular base cannot form the entry window")
+    XCTAssertNil(
+      publishHostedUEFITables(
+        into: memory.buffer, entryBase: UInt64.max - 15,
+        offered: .all),
+      "an overflowing base cannot form every entry address")
+  }
+
+  func testTheTransitionRefusesAnAddressOutsideTheEntryWindowBeforeFirmwareEntry() throws {
+    let rig = try platform()
+    let before = rig.services.counts
+    XCTAssertEqual(
+      rig.invoker.invoke(0x10, 0, 0, 0, 0, 0), UEFIStatus.unsupported.rawValue,
+      "a small foreign integer is not a service identity")
+    XCTAssertEqual(
+      rig.invoker.invoke(
+        HostedRuntimeServicesConfiguration().runtimeRegions[0].physicalBase + 1,
+        0, 0, 0, 0, 0),
+      UEFIStatus.unsupported.rawValue,
+      "an unaligned address in the window is no published slot")
+    XCTAssertEqual(rig.services.counts, before, "no firmware service ran")
+  }
+
   func testAdmissionRefusesTamperedAndIncompleteTables() throws {
     let memory = TableMemory()
-    guard publishHostedUEFITables(into: memory.buffer) != nil else { return XCTFail() }
+    guard publishHostedUEFITables(
+      into: memory.buffer,
+      entryBase: HostedRuntimeServicesConfiguration().runtimeRegions[0].physicalBase) != nil
+    else { return XCTFail() }
     memory.buffer[40] ^= 0xff
     let source = BufferSource(bytes: UnsafeRawBufferPointer(memory.buffer))
     guard case .failure(let failure) = TarwinBoot.admitUEFIRuntimeServices(source, systemTable: 0)
@@ -88,7 +129,10 @@ final class RuntimeServicesPortTests: XCTestCase {
     // A firmware that does not publish a required service is exact
     // evidence, not a machine the composition can boot with.
     let missing = TableMemory()
-    guard publishHostedUEFITables(into: missing.buffer, offered: [.getTime]) != nil
+    guard publishHostedUEFITables(
+      into: missing.buffer,
+      entryBase: HostedRuntimeServicesConfiguration().runtimeRegions[0].physicalBase,
+      offered: [.getTime]) != nil
     else { return XCTFail() }
     let incomplete = BufferSource(bytes: UnsafeRawBufferPointer(missing.buffer))
     guard case .failure(let second) = TarwinBoot.admitUEFIRuntimeServices(incomplete, systemTable: 0)

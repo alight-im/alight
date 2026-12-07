@@ -330,20 +330,14 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
     editions: editions)
 }
 
-/// Read one metadata object only after proving it is inside the format's
-/// fixed size bound. TRM1 is a small discovery document; its byte count must
-/// never decide how much memory validation allocates.
+/// Read one metadata object without allowing its host file size to determine
+/// allocation. TRM1 is a small discovery document; its byte count must never
+/// decide how much memory validation allocates.
 private func readBoundedTrainReleaseMetadata(path: String) throws -> [UInt8] {
-  guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-    let size = (attributes[.size] as? NSNumber)?.uint64Value
-  else { throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(path)") }
-  guard size <= UInt64(trainReleaseMetadataMaximumBytes) else {
-    throw TrainReleaseMetadataError.malformedMetadata("size")
-  }
-  guard let data = FileManager.default.contents(atPath: path) else {
-    throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(path)")
-  }
-  return [UInt8](data)
+  try readBoundedSmallObject(
+    path: path, maximumBytes: trainReleaseMetadataMaximumBytes,
+    unreadable: { TrainReleaseMetadataError.malformedMetadata("unreadable: \($0)") },
+    oversized: { TrainReleaseMetadataError.malformedMetadata("size") })
 }
 
 /// Verify a train release metadata object is well formed and authentic to
@@ -530,14 +524,29 @@ private func manifestsDescribeOneTrain(_ a: TrainManifest, _ b: TrainManifest) -
 /// against the archived boot-set, signature and image objects they name in
 /// both slots; the kernel architecture comes from the kernel images whose
 /// member digests the manifests name, and every edition must carry one train.
-/// Anything less is not release metadata and emission refuses it.
+/// Every byte array `objectBytes` returns is itself checked against the entry's
+/// indexed size and digest before derivation consumes it. Anything less is not
+/// release metadata and emission refuses it.
 public func deriveTrainReleaseMetadata(
   contents: TrainPackageContents, objectBytes: (TrainPackageEntry) throws -> [UInt8]
 ) throws -> TrainReleaseMetadata {
+  // Verification establishes what the archive contained during its streaming
+  // pass, but metadata derivation necessarily reopens objects of that mutable
+  // host file. Re-prove every returned object's exact indexed identity in the
+  // same boundary that consumes it; otherwise a replaced boot set or manifest
+  // could carry facts the verified bytes never contained.
+  func checkedObjectBytes(_ entry: TrainPackageEntry) throws -> [UInt8] {
+    let bytes = try objectBytes(entry)
+    guard UInt64(bytes.count) == entry.size,
+      bytes.withUnsafeBytes({ SHA256.hash($0) }) == entry.digest
+    else { throw TrainReleaseMetadataError.archiveUnverified(entry.path) }
+    return bytes
+  }
+
   let editions = try findEditions(contents)
   let bootObjects = try findBootObjects(contents)
-  let bootA = try objectBytes(bootObjects.archiveA)
-  let bootB = try objectBytes(bootObjects.archiveB)
+  let bootA = try checkedObjectBytes(bootObjects.archiveA)
+  let bootB = try checkedObjectBytes(bootObjects.archiveB)
   guard let architectureA = bootSetArtifactArchitecture(bootA),
     let architectureB = bootSetArtifactArchitecture(bootB)
   else { throw TrainReleaseMetadataError.bootSetInconsistent("kernel architecture is unknown") }
@@ -556,11 +565,11 @@ public func deriveTrainReleaseMetadata(
     let manifestA = try checkedSlotManifest(
       editionPrefix: edition.prefix, slot: .a, objects: edition.a,
       bootArchive: bootObjects.archiveA, bootSignature: bootObjects.signatureA,
-      kernelDigest: kernelDigestA, objectBytes: objectBytes)
+      kernelDigest: kernelDigestA, objectBytes: checkedObjectBytes)
     let manifestB = try checkedSlotManifest(
       editionPrefix: edition.prefix, slot: .b, objects: edition.b,
       bootArchive: bootObjects.archiveB, bootSignature: bootObjects.signatureB,
-      kernelDigest: kernelDigestB, objectBytes: objectBytes)
+      kernelDigest: kernelDigestB, objectBytes: checkedObjectBytes)
     guard manifestA.train == contents.train, manifestB.train == contents.train,
       manifestA.securityVersion == contents.securityVersion,
       manifestB.securityVersion == contents.securityVersion,
