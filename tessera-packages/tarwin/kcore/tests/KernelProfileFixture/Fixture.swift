@@ -77,8 +77,69 @@ public func sleepableCaller(_ spin: inout Spin, _ flags: KernelAllocationContext
 @_semantics("tarwin.recursion.bound.8")
 public func bounded(_ depth: Int) -> Int { depth >= 7 ? 0 : bounded(depth &+ 1) }
 
-@_semantics("tarwin.floatingpoint")
-public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
+// The section 12.10 bracket entry points. In a kernel these are the
+// architecture port's lazy save and restore of the current user state; the
+// fixture only needs the declarations the checker reads.
+#if !FP_BRACKETLESS
+  @_semantics("tarwin.floatingpoint.save")
+  public func fixtureSaveFloatingPoint() {}
+
+  @_semantics("tarwin.floatingpoint.restore")
+  public func fixtureRestoreFloatingPoint() {}
+#endif
+
+#if FP_BRACKETLESS
+  // No program entry point declares the bracket, so the marking cannot be
+  // honoured at all.
+  @_semantics("tarwin.floatingpoint")
+  public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
+#elseif FP_NO_SAVE
+  @_semantics("tarwin.floatingpoint")
+  public func scaled(_ value: Int) -> Double {
+    let result = Double(value) * 0.5
+    fixtureRestoreFloatingPoint()
+    return result
+  }
+#elseif FP_NO_RESTORE
+  @_semantics("tarwin.floatingpoint")
+  public func scaled(_ value: Int) -> Double {
+    fixtureSaveFloatingPoint()
+    return Double(value) * 0.5
+  }
+#elseif FP_NO_BRACKET
+  @_semantics("tarwin.floatingpoint")
+  public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
+#else
+  @_semantics("tarwin.floatingpoint")
+  public func scaled(_ value: Int) -> Double {
+    fixtureSaveFloatingPoint()
+    let result = Double(value) * 0.5
+    fixtureRestoreFloatingPoint()
+    return result
+  }
+#endif
+
+#if FP_CONDITIONAL
+  #if !FP_BRACKETLESS
+    // The bracket follows control flow, not flat instruction order: the
+    // integer-only path may omit it entirely, while the vector-using path
+    // saves first and must restore before control rejoins the return.
+    @_semantics("tarwin.floatingpoint")
+    public func conditionallyScaled(_ value: Int, useFloatingPoint: Bool) -> Int {
+      var result = value
+      if useFloatingPoint {
+        fixtureSaveFloatingPoint()
+        result = Int(Double(value) * 0.5)
+        #if FP_CONDITIONAL_NO_RESTORE
+          if value != 0 { fixtureRestoreFloatingPoint() }
+        #else
+          fixtureRestoreFloatingPoint()
+        #endif
+      }
+      return result
+    }
+  #endif
+#endif
 
 #if DIRECT_CALL
   @_semantics("tarwin.context.any")
@@ -206,3 +267,10 @@ public func threadEntry() { sleeps() }
 @unsafe public func stated(_ pointer: UnsafePointer<UInt8>) -> UInt8 {
   unsafe pointer.pointee
 }
+
+#if ASSERTED_CONTEXT
+  // The escape hatch: context stated, body unproven. It is evidence debt the
+  // composition inventories rather than a profile violation.
+  @_semantics("tarwin.context.any.asserted")
+  public func assertedLeaf(_ value: Int) -> Int { value &+ 1 }
+#endif

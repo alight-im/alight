@@ -50,7 +50,7 @@ final class DiagnosticsBenchmarks: XCTestCase {
         perOperation(rounds) {
           for _ in 0..<rounds {
             _ = calls.call(TarwinCall.traceCounter, words)
-            XCTAssertEqual(service.step { _ in true }, .progress)
+            XCTAssertEqual(service.drain { _ in true }, .empty)
           }
         })
       XCTAssertEqual(host.lostEvents(), 0)
@@ -74,6 +74,92 @@ final class DiagnosticsBenchmarks: XCTestCase {
           for _ in 0..<rounds { _ = calls.call(TarwinCall.traceEnabled, [c, 6]) }
         })
       print("DiagnosticsBenchmarks Trace.enabled, bitmap of \(bytes) bytes: \(costs.last!) ns")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// The logger service drain keeps pace beside a small ring and one 256
+  /// times larger; validation and copying cost the record, not ring history.
+  func testLogServiceDrainBesideALargeHistoryBenchmark() {
+    var costs: [Double] = []
+    for capacity in [32_768, 8 << 20] {
+      let host = Host(cpus: 1, logCapacity: capacity)
+      let s = host.place(Array("com.example.app".utf8), at: 0)
+      let c = host.place(Array("net".utf8), at: 64)
+      let m = host.place([UInt8](repeating: 0x42, count: 200), at: 128)
+      var calls = LogCalls(context: host.context())
+      let words: [UInt64] = [3, s, 15, c, 3, m, 200]
+      let reader = UserLogReader(mapping: host.space.pointee.logRegion)!
+      var service = reader.serviceRing(0)!
+      let rounds = 8_000
+      costs.append(
+        perOperation(rounds) {
+          for _ in 0..<rounds {
+            _ = calls.call(TarwinCall.logWrite, words)
+            XCTAssertEqual(service.drain { _ in true }, .empty)
+          }
+        })
+      XCTAssertEqual(service.step { _ in true }, .empty)
+      print("DiagnosticsBenchmarks validated log drain, ring of \(capacity) bytes: \(costs.last!) ns")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
+  }
+
+  /// System crash recording and validated draining stay bounded by one
+  /// report, not by retained history or slot count: a small full detached
+  /// ring and one 128 times larger have comparable end-to-end cost.
+  func testCrashRecordBesideALargeHistoryBenchmark() {
+    final class Machine: KernelCrashReportMachine {
+      let crashReports: UnsafePointer<KernelCrashReportSpace>
+      init(space: UnsafePointer<KernelCrashReportSpace>) { crashReports = space }
+    }
+
+    var costs: [Double] = []
+    for slots in [8, 1024] {
+      let payloadBytes = 512
+      let bytes = KernelCrashReportLayout.regionBytes(slots: slots, payloadBytes: payloadBytes)!
+      let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+      let cursor = UnsafeMutablePointer<KernelCrashReportCursor>.allocate(capacity: 1)
+      cursor.initialize(to: KernelCrashReportCursor())
+      var space = KernelCrashReportSpace(
+        storage: storage, slots: slots, payloadBytes: payloadBytes, cursor: cursor)!
+      var registers: [UInt64] = [1, 2]
+      var frames: [UInt64] = [0x1000, 0x2000]
+      registers.withUnsafeBufferPointer { registerBuffer in
+        frames.withUnsafeBufferPointer { frameBuffer in
+          let message = ExceptionMessage(
+            cause: .permission, threadKoid: 2, processKoid: 1, faultingAddress: 3,
+            registers: registerBuffer, backtrace: frameBuffer)!
+          withUnsafePointer(to: &space) { spacePointer in
+            let machine = Machine(space: spacePointer)
+            let identity = KernelCrashIdentity(
+              application: 1, team: 0, signingSource: 0, developerMode: false)
+            for _ in 0..<(slots * 4) {
+              _ = KernelCrashReportRecorder.recordException(
+                message, identity: identity, machine: machine)
+            }
+            let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: payloadBytes, alignment: 16)
+            var service = KernelCrashReportService(mapping: space.serviceRegion, scratch: scratch)!
+            let rounds = 10_000
+            costs.append(
+              perOperation(rounds) {
+                for _ in 0..<rounds {
+                  _ = KernelCrashReportRecorder.recordException(
+                    message, identity: identity, machine: machine)
+                  guard service.drain(skip: { _ in }, sink: { _ in true }) == .empty else {
+                    XCTFail("published crash report must drain")
+                    return
+                  }
+                }
+              })
+            scratch.deallocate()
+          }
+        }
+      }
+      cursor.deinitialize(count: 1)
+      cursor.deallocate()
+      storage.deallocate()
+      print("DiagnosticsBenchmarks crash record, ring of \(slots) slots: \(costs.last!) ns")
     }
     XCTAssertLessThan(costs[1], costs[0] * 4)
   }

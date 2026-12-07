@@ -53,7 +53,10 @@ public protocol MemoryErrorMachine: ExceptionMachine {
   /// that can be held while a process lock is taken: this is an innermost
   /// bounded diagnostic write made while the victim's process lock excludes
   /// settlement.
-  func recordMemoryErrorCrash(_ evidence: borrowing MemoryErrorCrashEvidence)
+  func recordMemoryErrorCrash(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  )
 
   /// Write the process's MemoryError crash report to `reporter`. False means
   /// the channel could not take it (a closed peer or a full bounded queue);
@@ -136,7 +139,7 @@ extension KernelTaskSpace {
     if let reporter = unsafe reporter {
       _ = unsafe machine.sendMemoryErrorReport(evidence, to: reporter)
     }
-    machine.recordMemoryErrorCrash(evidence)
+    unsafe machine.recordMemoryErrorCrash(evidence, of: process)
     unsafe process.pointee.lock.unlock()
 
     if let reporter = unsafe reporter {

@@ -54,6 +54,10 @@ enum SyscallDispatchGuide {
         """#)
 
         DocText(#"""
+        Bad-origin termination instead reaches the canonical kernel log as TARWIN-S0001. `TarwinDiagnosticsKernel` supplies the composition adapters for both the exact decoders and the current production decoders: dispatch remains unchanged, observer behavior is untouched and only the `terminateBadOrigin` outcome writes one synchronous bounded report. The report carries the process koid, CPU-local timestamp supplied by trap composition and the reconstructed instruction address tested by the origin proof (or the malformed raw saved PC when reconstruction is impossible). A full or unattended ring never alters mandatory termination; diagnostics are evidence, not authority.
+        """#)
+
+        DocText(#"""
         Successful `Process.exit` and `Thread.exit` are terminal dispatch. The dispatcher returns `stopCaller` rather than treating success as an ordinary register result, because the calling context must never resume. Refused exits are ordinary results and do return. The coverage-guided fuzzer seeds both terminal paths and refusal paths so a provider cannot accidentally make termination observable as a user result.
         """#)
 

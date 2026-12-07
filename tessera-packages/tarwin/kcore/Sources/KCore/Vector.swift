@@ -123,6 +123,46 @@ public struct KernelVector<Element>: ~Copyable {
     return true
   }
 
+  /// Insert one element at `index`, preserving the order of the elements on
+  /// both sides of it. Insertion at `count` is append. Growth uses the same
+  /// geometric reserve rule as `append`; an allocation failure leaves every
+  /// element, count and capacity untouched.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. The
+  // backward move always writes a slot the just-vacated source made
+  // uninitialized (first the unused slot at `count`), so no element is
+  // initialized twice or lost before `count` is advanced.
+  @_semantics("tarwin.context.any")
+  public mutating func insert<A: KernelAllocator>(
+    _ element: Element, at index: Int, allocator: inout A,
+    context: KernelAllocationContext
+  ) -> Bool {
+    guard index >= 0, index <= count else { return false }
+    if count == capacity {
+      if capacity == 0 {
+        guard reserveCapacity(1, allocator: &allocator, context: context) else { return false }
+      } else {
+        guard capacity <= Int.max / 2,
+          reserveCapacity(capacity * 2, allocator: &allocator, context: context)
+        else { return false }
+      }
+    }
+    guard let base = unsafe storage, count < capacity else { return false }
+    var cursor = count
+    while cursor > index {
+      let source = unsafe base.advanced(by: (cursor - 1) * Self.stride)
+        .assumingMemoryBound(to: Element.self)
+      let target = unsafe base.advanced(by: cursor * Self.stride)
+        .assumingMemoryBound(to: Element.self)
+      unsafe target.moveInitialize(from: source, count: 1)
+      cursor -= 1
+    }
+    unsafe base.advanced(by: index * Self.stride).assumingMemoryBound(to: Element.self)
+      .initialize(to: element)
+    count += 1
+    return true
+  }
+
   /// Replace an initialized element and return its old value.
   // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
   // for `Element`, of which exactly the first `count` are initialized. Pointers
@@ -148,6 +188,28 @@ public struct KernelVector<Element>: ~Copyable {
     guard count != 0, let pointer = unsafe elementPointer(count - 1) else { return nil }
     count -= 1
     return unsafe pointer.move()
+  }
+
+  /// Remove one element without preserving order: the last element moves
+  /// into the vacated position. This is the correct removal primitive for
+  /// fixed kernel work sets whose entries have no observable ordering; callers
+  /// that do expose order must use `remove(at:)`, which pays the shift.
+  // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
+  // for `Element`, of which exactly the first `count` are initialized. The
+  // removed slot is moved out before the last element is move-initialized
+  // into it, and the final slot is then outside the new count.
+  @_semantics("tarwin.context.any")
+  public mutating func swapRemove(at index: Int) -> Element? {
+    guard let pointer = unsafe elementPointer(index), let base = unsafe storage else { return nil }
+    let last = count - 1
+    let removed = unsafe pointer.move()
+    if index != last {
+      let source = unsafe base.advanced(by: last * Self.stride)
+        .assumingMemoryBound(to: Element.self)
+      unsafe pointer.moveInitialize(from: source, count: 1)
+    }
+    count -= 1
+    return removed
   }
 
   /// Remove one element, preserving the order of the elements after it.

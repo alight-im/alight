@@ -40,6 +40,7 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
+    compile_module TarwinSyscallExact tarwin-syscall/edge/Sources/TarwinSyscallExact
     compile_module TarwinDiagnosticsKernel tarwin-syscall/diagnostics/Sources/TarwinDiagnosticsKernel
     echo "Compiled TarwinDiagnosticsKernel: $target"
 done

@@ -23,7 +23,8 @@ fi
 source=$here/KernelProfileFixture/Fixture.swift
 fixture() { # name, swiftc defines...
   name=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -strict-memory-safety -module-name Fixture "$@" \
+  nice -n 10 swiftc -wmo -parse-as-library -strict-memory-safety -strict-concurrency=complete \
+    -module-name Fixture "$@" \
     -emit-silgen -Xllvm -sil-print-debuginfo "$source" -o "$out/$name.sil" 2>"$out/$name.log" \
     || { cat "$out/$name.log" >&2; exit 1; }
 }
@@ -90,6 +91,23 @@ refused c TARWIN-K0001 "calls 'fixture_c_routine', which no annotation declares 
 printf 'anycontext fixture_c_routine  # a leaf that masks nothing and waits for nothing\n' \
   >"$out/c.annotations"
 check c --annotations "$out/c.annotations"
+
+# The asserted-context inventory names exactly the evidence debt the
+# composition is trusting: here the one annotated foreign routine, and
+# nothing when no escape hatch exists at all.
+check c --annotations "$out/c.annotations" --emit-context-debt "$out/debt"
+grep -Fx 'asserted fixture_c_routine annotation' "$out/debt" >/dev/null || { cat "$out/debt" >&2; exit 1; }
+[ "$(wc -l <"$out/debt")" -eq 1 ] || { cat "$out/debt" >&2; exit 1; }
+check clean --emit-context-debt "$out/debt-clean"
+[ ! -s "$out/debt-clean" ] || { cat "$out/debt-clean" >&2; exit 1; }
+
+# The attribute form of the same debt appears under its own symbol, and the
+# profile still holds: asserted context is an audited escape hatch, not a
+# violation.
+fixture asserted -DASSERTED_CONTEXT
+check asserted --emit-context-debt "$out/debt-asserted"
+grep -E '^asserted \$s7Fixture12assertedLeafyS2iF semantics$' "$out/debt-asserted" >/dev/null \
+  || { cat "$out/debt-asserted" >&2; exit 1; }
 printf 'sleepable fixture_c_routine\n' >"$out/bad.annotations"
 if check c --annotations "$out/bad.annotations" 2>"$out/log"; then
   echo "kernel profile check accepted a malformed annotation" >&2; exit 1
@@ -116,6 +134,34 @@ refused clean TARWIN-K0001 "entry 'fixture_missing_entry' is entered in @AnyCont
 
 fixture float -DFLOATING_POINT
 refused float "'breaksFloatingPoint(_:)'" "uses a floating-point or vector type outside @KernelFloatingPoint"
+
+# Section 12.10 rule 2: the marking is accepted only over a declared bracket
+# whose save and restore the marked function itself performs around its use.
+# The clean fixture's `scaled(_:)` brackets exactly so; each refusal below
+# removes one half of the evidence.
+fixture fpbracketless -DFP_BRACKETLESS
+refused fpbracketless "'scaled(_:)' is @KernelFloatingPoint" \
+  "in a program that declares no complete floating-point bracket"
+
+fixture fpbracket -DFP_NO_BRACKET
+count=2 refused fpbracket "'scaled(_:)' is @KernelFloatingPoint but never performs the bracketing lazy save" \
+  "never restores the saved user floating-point and vector state"
+unset count
+
+fixture fpnosave -DFP_NO_SAVE
+refused fpnosave "'scaled(_:)' is @KernelFloatingPoint" "never performs the bracketing lazy save"
+
+fixture fnrestore -DFP_NO_RESTORE
+refused fnrestore "'scaled(_:)' is @KernelFloatingPoint" "never restores the saved user floating-point and vector state"
+
+# On compiler-emitted control flow, a path that never uses vector state may
+# omit the whole bracket. The vector-using path still must restore before it
+# rejoins the common return.
+fixture fpconditional -DFP_CONDITIONAL
+check fpconditional
+fixture fpconditionalnorestore -DFP_CONDITIONAL -DFP_CONDITIONAL_NO_RESTORE
+refused fpconditionalnorestore "'conditionallyScaled(_:useFloatingPoint:)' has a control-flow path" \
+  "returns without restoring the saved user floating-point and vector state"
 
 fixture recursion -DRECURSION
 refused recursion TARWIN-K0002 "'unbounded(_:)' is recursive without a stated depth bound"
@@ -150,6 +196,7 @@ grep -E '^activations \$s7Fixture7bounded[A-Za-z0-9_]* 8$' "$out/activations" >/
 nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
   -enable-experimental-feature Embedded -enable-experimental-feature Extern \
   -enable-experimental-feature RawLayout -enable-builtin-module -strict-memory-safety \
+  -strict-concurrency=complete \
   -module-name KCore -emit-silgen -Xllvm -sil-print-debuginfo \
   "$root"/Sources/KCore/*.swift -o "$out/kcore.sil" 2>"$out/kcore.log" \
   || { cat "$out/kcore.log" >&2; exit 1; }
@@ -171,6 +218,7 @@ object() { # module, extra swiftc arguments..., sources
   nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
+    -strict-memory-safety -strict-concurrency=complete \
     -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
     -Xfrontend -disable-stack-protector \
     -module-name "$module" "$@" -c -o "$out/$module.o" 2>"$out/$module.object.log" \

@@ -311,4 +311,181 @@ public struct UserLogReader {
         message: start + subsystem + category..<start + subsystem + category + message)
     }
   }
+
+  /// The composed service end of `ring`: a validated drain cursor whose
+  /// copies are stable before the logger acts on them. Nil when `ring` is
+  /// outside the checked region.
+  public func serviceRing(_ ring: Int) -> UserLogServiceRing? {
+    guard ring >= 0, ring < rings else { return nil }
+    return UserLogServiceRing(base: ringBase(ring), capacity: capacity)
+  }
+}
+
+/// One log record copied out of shared memory before validation. `record`'s
+/// ranges index the fixed copied bytes reached through `byte(_:)`; neither
+/// refers back to the shared ring, so the logger service cannot observe a
+/// record change after accepting it.
+public struct UserLogServiceRecord: Sendable {
+  public let record: UserLogRecord
+  public let length: Int
+  private let bytes: InlineArray<4224, UInt8>
+
+  init(record: UserLogRecord, length: Int, bytes: InlineArray<4224, UInt8>) {
+    self.record = record
+    self.length = length
+    self.bytes = bytes
+  }
+
+  /// Byte `index` of the copied record, zero outside the validated record.
+  public func byte(_ index: Int) -> UInt8 {
+    index >= 0 && index < length ? bytes[index] : 0
+  }
+}
+
+public enum UserLogServiceDrainResult: Equatable {
+  case empty, progress, backpressure, invalid
+}
+
+/// The logger service's composed end of one CPU's user-log ring. Validation
+/// and output backpressure complete before the cursor moves: malformed shared
+/// evidence is reported in place and a record the sink refuses is offered
+/// again, never skipped silently. The ring itself remains lossy by design
+/// (EX-017); this cursor makes the service side exact while the bytes remain.
+@safe
+public struct UserLogServiceRing: ~Copyable {
+  // Invariant: `base` is the checked ring base in the mapped region whose
+  // geometry `UserLogReader.init` validated; the service owns the mapping
+  // for as long as this value exists.
+  private let base: UnsafeMutableRawPointer
+  public let capacity: Int
+  public private(set) var position: UInt64
+
+  init(base: UnsafeMutableRawPointer, capacity: Int) {
+    unsafe self.base = base
+    self.capacity = capacity
+    position = 0
+  }
+
+  /// Bytes the kernel has published on this ring.
+  public func head() -> UInt64 {
+    // Invariant: `base` is a checked ring base, so the head word lies in
+    // its header page.
+    unsafe sharedWord(base, UserLogLayout.headOffset).pointee.load(ordering: .sequentiallyConsistent)
+  }
+
+  /// The oldest position still whole, as published by the kernel.
+  public func oldest() -> UInt64 {
+    // Invariant: `base` is a checked ring base, so the oldest word lies in
+    // its header page.
+    unsafe sharedWord(base, UserLogLayout.oldestOffset).pointee.load(ordering: .sequentiallyConsistent)
+  }
+
+  // Invariant: Positions are reduced by the capacity, a power of two, so
+  // the byte read is inside the ring's record bytes.
+  private func byte(at position: UInt64) -> UInt8 {
+    let at = UserLogLayout.recordsOffset + Int(position & UInt64(capacity - 1))
+    return unsafe base.load(fromByteOffset: at, as: UInt8.self)
+  }
+
+  /// Drain whole records until the ring is empty or a terminal service
+  /// condition stops the pass. Progress is the only looped outcome: malformed
+  /// shared evidence and sink backpressure remain exactly where `step` leaves
+  /// them, so a service never skips either merely because it is catching up.
+  public mutating func drain(
+    sink: (borrowing UserLogServiceRecord) -> Bool
+  ) -> UserLogServiceDrainResult {
+    while true {
+      let result = step(sink: sink)
+      guard result == .progress else { return result }
+    }
+  }
+
+  /// The sleeping-service publication race sequence: drain first, publish the
+  /// waiting announcement through the region owner, then drain once more. A
+  /// record published between the first drain and the announcement clears the
+  /// announcement and wakes the service; one published after it is reached by
+  /// the second drain. `announce` is supplied by the region owner because this
+  /// per-ring cursor deliberately does not know the directory page.
+  public mutating func prepareForSleep(
+    announce: () -> Void,
+    sink: (borrowing UserLogServiceRecord) -> Bool
+  ) -> UserLogServiceDrainResult {
+    let first = drain(sink: sink)
+    guard first == .empty else { return first }
+    announce()
+    return drain(sink: sink)
+  }
+
+  /// Copy, validate and deliver at most one record. `sink` returning false
+  /// is service backpressure, not consumption: the cursor does not move.
+  // Invariant: The fixed copy can hold every record admitted by the layout;
+  // every write to it is below the validated length.
+  public mutating func step(
+    sink: (borrowing UserLogServiceRecord) -> Bool
+  ) -> UserLogServiceDrainResult {
+    while true {
+      let head = head()
+      let oldest = oldest()
+      guard oldest <= head, head &- oldest <= UInt64(capacity) else { return .invalid }
+      if position < oldest || position > head || position & 7 != 0 { position = oldest }
+      guard position != head else { return .empty }
+
+      var length: UInt32 = 0
+      var index = 0
+      while index < 4 {
+        length |= UInt32(byte(at: position &+ UInt64(index))) << UInt32(index * 8)
+        index += 1
+      }
+      guard length & 7 == 0, length >= UInt32(UserLogLayout.recordHeaderBytes),
+        length <= UInt32(UserLogLayout.maximumRecordBytes),
+        UInt64(length) <= head &- position
+      else { return .invalid }
+
+      var copied: InlineArray<4224, UInt8> = .init(repeating: 0)
+      index = 0
+      while index < Int(length) {
+        copied[index] = byte(at: position &+ UInt64(index))
+        index += 1
+      }
+      // The kernel moves `oldest` before overwriting. If it moved past this
+      // record while it was copied, discard the possibly torn copy and start
+      // at the first record still whole.
+      let after = oldest()
+      if after > position {
+        position = after
+        continue
+      }
+
+      let subsystem = Int(copied[5])
+      let category = Int(copied[6])
+      let message = Int(copied[40]) | Int(copied[41]) << 8 | Int(copied[42]) << 16
+        | Int(copied[43]) << 24
+      let level = copied[4]
+      guard level <= 6, subsystem <= UserLogLayout.maximumSubsystem,
+        category <= UserLogLayout.maximumCategory, message <= UserLogLayout.maximumMessage,
+        UserLogLayout.recordBytes(subsystem: subsystem, category: category, message: message)
+          == Int(length)
+      else { return .invalid }
+
+      func word(_ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        var byteIndex = 0
+        while byteIndex < 8 {
+          value |= UInt64(copied[offset + byteIndex]) << UInt64(byteIndex * 8)
+          byteIndex += 1
+        }
+        return value
+      }
+      let start = UserLogLayout.recordHeaderBytes
+      let parsed = UserLogRecord(
+        level: level, sequence: word(8), monotonicNanos: word(16), process: word(24),
+        thread: word(32), subsystem: start..<start + subsystem,
+        category: start + subsystem..<start + subsystem + category,
+        message: start + subsystem + category..<start + subsystem + category + message)
+      let stable = UserLogServiceRecord(record: parsed, length: Int(length), bytes: copied)
+      guard sink(stable) else { return .backpressure }
+      position &+= UInt64(length)
+      return .progress
+    }
+  }
 }

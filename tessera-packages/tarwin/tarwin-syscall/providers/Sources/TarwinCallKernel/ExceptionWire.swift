@@ -12,8 +12,11 @@ public let exceptionWireInterfaceVersion: UInt32 = 202612
 public func exceptionWireOrdinal() -> UInt64 {
   let service = StaticString("TarwinException/offer")
   var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-  for byte in unsafe UnsafeBufferPointer(start: service.utf8Start, count: service.utf8CodeUnitCount) {
+  var index = 0
+  while index < service.utf8CodeUnitCount {
+    let byte = unsafe service.utf8Start[index]
     hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+    index += 1
   }
   return hash
 }
@@ -168,38 +171,42 @@ public func encodeExceptionMessage(
   into out: UnsafeMutableRawBufferPointer
 ) -> Int? {
   guard exchange != 0, message.threadKoid != 0, message.processKoid != 0,
-    !message.registers.isEmpty,
+    !(unsafe message.registers).isEmpty,
     let count = exceptionWireByteCount(
-      registers: message.registers.count, backtrace: message.backtrace.count),
-    out.count >= count, out.baseAddress != nil
+      registers: (unsafe message.registers).count, backtrace: (unsafe message.backtrace).count),
+    out.count >= count, unsafe out.baseAddress != nil
   else { return nil }
   let (laneKind, laneSubject) = laneParts(lane)
   let tirCode = UInt32(message.tirRuntimeCode ?? 0)
   if case .tirTrap(let code) = message.cause, code == 0 { return nil }
   guard laneKind != 4 ? laneSubject != 0 : laneSubject == 0 else { return nil }
 
-  put64(exchange, into: out, at: 0)
-  put64(exceptionWireOrdinal(), into: out, at: 8)
-  put32(1 << 2, into: out, at: 16)
-  put32(exceptionWireInterfaceVersion, into: out, at: 20)
-  put32(exceptionCauseCode(message.cause), into: out, at: 24)
-  put32(laneKind, into: out, at: 28)
-  put32(tirCode, into: out, at: 32)
-  put32(0, into: out, at: 36)
-  put64(message.threadKoid, into: out, at: 40)
-  put64(message.processKoid, into: out, at: 48)
-  put64(message.faultingAddress, into: out, at: 56)
-  put64(laneSubject, into: out, at: 64)
-  put64(UInt64(message.registers.count), into: out, at: 72)
+  unsafe put64(exchange, into: out, at: 0)
+  unsafe put64(exceptionWireOrdinal(), into: out, at: 8)
+  unsafe put32(1 << 2, into: out, at: 16)
+  unsafe put32(exceptionWireInterfaceVersion, into: out, at: 20)
+  unsafe put32(exceptionCauseCode(message.cause), into: out, at: 24)
+  unsafe put32(laneKind, into: out, at: 28)
+  unsafe put32(tirCode, into: out, at: 32)
+  unsafe put32(0, into: out, at: 36)
+  unsafe put64(message.threadKoid, into: out, at: 40)
+  unsafe put64(message.processKoid, into: out, at: 48)
+  unsafe put64(message.faultingAddress, into: out, at: 56)
+  unsafe put64(laneSubject, into: out, at: 64)
+  unsafe put64(UInt64(message.registers.count), into: out, at: 72)
   var offset = 80
-  for word in unsafe message.registers {
-    put64(word, into: out, at: offset)
+  var registerIndex = 0
+  while registerIndex < (unsafe message.registers).count {
+    unsafe put64(message.registers[registerIndex], into: out, at: offset)
+    registerIndex += 1
     offset += 8
   }
-  put64(UInt64(message.backtrace.count), into: out, at: offset)
+  unsafe put64(UInt64(message.backtrace.count), into: out, at: offset)
   offset += 8
-  for word in unsafe message.backtrace {
-    put64(word, into: out, at: offset)
+  var frameIndex = 0
+  while frameIndex < (unsafe message.backtrace).count {
+    unsafe put64(message.backtrace[frameIndex], into: out, at: offset)
+    frameIndex += 1
     offset += 8
   }
   return offset
@@ -222,37 +229,37 @@ public func encodeExceptionMessage(
 public func decodeExceptionMessage(
   bytes: UnsafeRawBufferPointer
 ) -> ExceptionWireMessage? {
-  guard bytes.count >= 80, bytes.count <= 65_536, bytes.baseAddress != nil,
-    load64(bytes, at: 0) != 0,
-    load64(bytes, at: 8) == exceptionWireOrdinal(),
-    load32(bytes, at: 16) == 1 << 2,
-    load32(bytes, at: 20) == exceptionWireInterfaceVersion,
-    load32(bytes, at: 36) == 0
+  guard bytes.count >= 80, bytes.count <= 65_536, unsafe bytes.baseAddress != nil,
+    unsafe load64(bytes, at: 0) != 0,
+    unsafe load64(bytes, at: 8) == exceptionWireOrdinal(),
+    unsafe load32(bytes, at: 16) == 1 << 2,
+    unsafe load32(bytes, at: 20) == exceptionWireInterfaceVersion,
+    unsafe load32(bytes, at: 36) == 0
   else { return nil }
-  let tirCode = load32(bytes, at: 32)
+  let tirCode = unsafe load32(bytes, at: 32)
   guard tirCode <= UInt32(UInt16.max),
-    let cause = exceptionCause(code: load32(bytes, at: 24), tirCode: tirCode),
-    let lane = exceptionLane(kind: load32(bytes, at: 28), subject: load64(bytes, at: 64))
+    let cause = exceptionCause(code: unsafe load32(bytes, at: 24), tirCode: tirCode),
+    let lane = exceptionLane(kind: unsafe load32(bytes, at: 28), subject: unsafe load64(bytes, at: 64))
   else { return nil }
 
-  let registerCount64 = load64(bytes, at: 72)
+  let registerCount64 = unsafe load64(bytes, at: 72)
   guard registerCount64 <= UInt64((bytes.count - 80) / 8), registerCount64 != 0
   else { return nil }
   let registerCount = Int(registerCount64)
   let registerEnd = 80 + registerCount * 8
   guard registerEnd + 8 <= bytes.count else { return nil }
-  let backtraceCount64 = load64(bytes, at: registerEnd)
+  let backtraceCount64 = unsafe load64(bytes, at: registerEnd)
   guard backtraceCount64 <= UInt64((bytes.count - registerEnd - 8) / 8) else { return nil }
   let backtraceCount = Int(backtraceCount64)
   let backtraceStart = registerEnd + 8
   let end = backtraceStart + backtraceCount * 8
   guard end == bytes.count else { return nil }
 
-  let base = unsafe bytes.baseAddress!
-  return ExceptionWireMessage(
-    cause: cause, exchange: load64(bytes, at: 0), lane: lane,
-    threadKoid: load64(bytes, at: 40), processKoid: load64(bytes, at: 48),
-    faultingAddress: load64(bytes, at: 56),
+  let base = bytes.baseAddress!
+  return unsafe ExceptionWireMessage(
+    cause: cause, exchange: unsafe load64(bytes, at: 0), lane: lane,
+    threadKoid: unsafe load64(bytes, at: 40), processKoid: unsafe load64(bytes, at: 48),
+    faultingAddress: unsafe load64(bytes, at: 56),
     registers: ExceptionWireVector(
       bytes: unsafe UnsafeRawBufferPointer(start: base + 80, count: registerCount * 8),
       count: registerCount),

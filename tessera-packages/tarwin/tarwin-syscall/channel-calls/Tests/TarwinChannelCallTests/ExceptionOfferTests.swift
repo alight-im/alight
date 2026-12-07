@@ -145,6 +145,10 @@ final class OfferMachine: ExceptionChannelMachine {
   }
 
   func recordCrash(_ message: borrowing ExceptionMessage) { fatalError() }
+  func recordCrash(
+    _ message: borrowing ExceptionMessage,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) { fatalError() }
   func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (DeadWord) -> R) -> R? { fatalError() }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { fatalError() }

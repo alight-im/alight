@@ -131,3 +131,124 @@ private struct VectorTestAllocator: KernelAllocator {
   vector.destroy(allocator: &allocator)
   #expect(allocator.liveAllocations == 0)
 }
+
+@Test func kernelVectorInsertionPreservesOrderAndSwapRemoveUsesTheLastElement() {
+  var allocator = VectorTestAllocator()
+  var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0003)
+  for value in [UInt64(1), 2, 4] {
+    let appended = vector.append(value, allocator: &allocator, context: .anyContext)
+    #expect(appended)
+  }
+  let insertedMiddle = vector.insert(3, at: 2, allocator: &allocator, context: .anyContext)
+  let insertedFront = vector.insert(0, at: 0, allocator: &allocator, context: .anyContext)
+  let endIndex = vector.count
+  let insertedEnd = vector.insert(5, at: endIndex, allocator: &allocator, context: .anyContext)
+  #expect(insertedMiddle)
+  #expect(insertedFront)
+  #expect(insertedEnd)
+  for index in 0..<6 where vector.element(index) != UInt64(index) {
+    Issue.record("ordered insertion mismatch at \(index)")
+  }
+  let insertedNegative = vector.insert(99, at: -1, allocator: &allocator, context: .anyContext)
+  let insertedPastEnd = vector.insert(99, at: 7, allocator: &allocator, context: .anyContext)
+  #expect(!insertedNegative)
+  #expect(!insertedPastEnd)
+  if vector.count != 6 { Issue.record("count after ordered insertion") }
+
+  let removed = vector.swapRemove(at: 1)
+  #expect(removed == 1)
+  if vector.count != 5 { Issue.record("count after swap removal") }
+  // The ordering relaxation is exact and observable: the last element fills
+  // the hole, while every other element keeps its position.
+  if vector.element(0) != 0 || vector.element(1) != 5 || vector.element(2) != 2
+    || vector.element(3) != 3 || vector.element(4) != 4
+  {
+    Issue.record("swap removal moved the wrong elements")
+  }
+  let outOfRangeSwapRemoval = vector.swapRemove(at: 5)
+  #expect(outOfRangeSwapRemoval == nil)
+  vector.destroy(allocator: &allocator)
+  #expect(allocator.liveAllocations == 0)
+}
+
+@Test func kernelVectorInsertionAndRemovalMatchAnArrayModelUnderChurn() {
+  var allocator = VectorTestAllocator()
+  var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0004)
+  var model: [UInt64] = []
+  var nextValue: UInt64 = 0
+  var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+  func random() -> UInt64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+  }
+
+  for step in 0..<800 {
+    if model.isEmpty || random() % 5 < 2 {
+      let position = Int(random() % UInt64(model.count + 1))
+      let inserted = vector.insert(
+        nextValue, at: position, allocator: &allocator, context: .anyContext)
+      #expect(inserted)
+      model.insert(nextValue, at: position)
+      nextValue += 1
+    } else {
+      let position = Int(random() % UInt64(model.count))
+      if random() % 2 == 0 {
+        let removed = vector.remove(at: position)
+        #expect(removed == model[position])
+        model.remove(at: position)
+      } else {
+        let removed = vector.swapRemove(at: position)
+        #expect(removed == model[position])
+        let last = model.removeLast()
+        if position != model.count {
+          model[position] = last
+        }
+      }
+    }
+    if vector.count != model.count { Issue.record("count mismatch at \(step)") }
+    if step % 23 == 0 {
+      for index in model.indices where vector.element(index) != model[index] {
+        Issue.record("element mismatch at \(step), index \(index)")
+      }
+    }
+  }
+  while !model.isEmpty {
+    let position = Int(random() % UInt64(model.count))
+    let drained = vector.remove(at: position)
+    #expect(drained == model[position])
+    model.remove(at: position)
+  }
+  if !vector.isEmpty { Issue.record("drained vector not empty") }
+  vector.destroy(allocator: &allocator)
+  #expect(allocator.liveAllocations == 0)
+}
+
+@Test func kernelVectorFailedInsertionGrowthLeavesTheWholeVectorUntouched() {
+  var allocator = VectorTestAllocator()
+  var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0005)
+  let reserved = vector.reserveCapacity(4, allocator: &allocator, context: .anyContext)
+  #expect(reserved)
+  for value in 0..<4 {
+    let appended = vector.append(UInt64(value + 20), allocator: &allocator, context: .anyContext)
+    #expect(appended)
+  }
+  let before = (0..<4).map { vector.element($0) }
+  let beforeCount = vector.count
+  let beforeCapacity = vector.capacity
+  allocator.failNextAllocation = true
+  let failedInsertion = vector.insert(99, at: 1, allocator: &allocator, context: .anyContext)
+  #expect(!failedInsertion)
+  if vector.count != beforeCount || vector.capacity != beforeCapacity {
+    Issue.record("failed insertion changed vector state")
+  }
+  for index in 0..<4 where vector.element(index) != before[index] {
+    Issue.record("failed insertion changed element \(index)")
+  }
+  let recoveredInsertion = vector.insert(99, at: 1, allocator: &allocator, context: .anyContext)
+  #expect(recoveredInsertion)
+  if vector.element(1) != 99 { Issue.record("recovered insertion misplaced") }
+  vector.destroy(allocator: &allocator)
+  #expect(allocator.liveAllocations == 0)
+}

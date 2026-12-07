@@ -422,6 +422,33 @@ public struct UserTraceCallServiceRing: ~Copyable {
     return unsafe base.load(fromByteOffset: at, as: UInt8.self)
   }
 
+  /// Drain whole fallback trace events until the ring is empty or a terminal
+  /// service condition stops the pass. Backpressure and malformed shared
+  /// evidence retain exactly the same ownership semantics as one `step`.
+  public mutating func drain(
+    sink: (borrowing UserTraceCallRecord) -> Bool
+  ) -> UserTraceCallDrainResult {
+    while true {
+      let result = step(sink: sink)
+      guard result == .progress else { return result }
+    }
+  }
+
+  /// The sleeping-service publication race sequence: drain first, publish the
+  /// waiting announcement through the region owner, then drain once more. The
+  /// region owner supplies `announce` because this per-ring cursor does not
+  /// know the directory page; the second drain closes the race without moving
+  /// a tail ahead of accepted evidence.
+  public mutating func prepareForSleep(
+    announce: () -> Void,
+    sink: (borrowing UserTraceCallRecord) -> Bool
+  ) -> UserTraceCallDrainResult {
+    let first = drain(sink: sink)
+    guard first == .empty else { return first }
+    announce()
+    return drain(sink: sink)
+  }
+
   /// Copy, validate and deliver at most one fallback trace event. The shared
   /// tail advances only after `sink` has accepted the stable snapshot.
   public mutating func step(

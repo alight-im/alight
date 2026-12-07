@@ -11,8 +11,11 @@ public let crashReportWireInterfaceVersion: UInt32 = 202612
 public func crashReportWireOrdinal() -> UInt64 {
   let service = StaticString("TarwinCrash/report")
   var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-  for byte in unsafe UnsafeBufferPointer(start: service.utf8Start, count: service.utf8CodeUnitCount) {
+  var index = 0
+  while index < service.utf8CodeUnitCount {
+    let byte = unsafe service.utf8Start[index]
     hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+    index += 1
   }
   return hash
 }
@@ -32,7 +35,7 @@ public enum CrashReportCause: Equatable, Sendable {
 /// both facts in the single `reason: u32` field LibTessera §20.2 defines.
 // Invariant: only canonical cause/TIR combinations are produced; arithmetic
 // is fixed-width bit selection.
-func crashReportReasonCode(_ cause: CrashReportCause) -> UInt32 {
+public func crashReportReasonCode(_ cause: CrashReportCause) -> UInt32 {
   switch cause {
   case .exception(let exception):
     return exceptionCauseCode(exception) | UInt32(exception.tirRuntimeCode ?? 0) << 16
@@ -109,7 +112,7 @@ public func encodeCrashReport(
   guard message.threadKoid != 0, message.processKoid != 0
   else { return nil }
   if case .exception(.tirTrap(let code)) = cause, code == 0 { return nil }
-  return encodeCrashReportFields(
+  return unsafe encodeCrashReportFields(
     threadKoid: message.threadKoid, faultingAddress: message.faultingAddress,
     registers: message.registers, backtrace: message.backtrace, cause: cause, into: out)
 }
@@ -121,7 +124,7 @@ public func encodeCrashReport(
 public func encodeMemoryErrorCrashReport(
   _ evidence: borrowing MemoryErrorCrashEvidence, into out: UnsafeMutableRawBufferPointer
 ) -> Int? {
-  encodeCrashReportFields(
+  return unsafe encodeCrashReportFields(
     threadKoid: evidence.threadKoid, faultingAddress: evidence.retiredPage,
     registers: evidence.registers, backtrace: evidence.backtrace, cause: .memoryError,
     into: out)
@@ -138,27 +141,31 @@ private func encodeCrashReportFields(
   guard !registers.isEmpty,
     let count = crashReportWireByteCount(
       registers: registers.count, backtrace: backtrace.count),
-    out.count >= count, out.baseAddress != nil
+    out.count >= count, unsafe out.baseAddress != nil
   else { return nil }
 
-  put64(0, into: out, at: 0)
-  put64(crashReportWireOrdinal(), into: out, at: 8)
-  put32(1 << 2, into: out, at: 16)
-  put32(crashReportWireInterfaceVersion, into: out, at: 20)
-  put64(threadKoid, into: out, at: 24)
-  put32(crashReportReasonCode(cause), into: out, at: 32)
-  put32(0, into: out, at: 36)
-  put64(faultingAddress, into: out, at: 40)
-  put64(UInt64(registers.count * 8), into: out, at: 48)
+  unsafe put64(0, into: out, at: 0)
+  unsafe put64(crashReportWireOrdinal(), into: out, at: 8)
+  unsafe put32(1 << 2, into: out, at: 16)
+  unsafe put32(crashReportWireInterfaceVersion, into: out, at: 20)
+  unsafe put64(threadKoid, into: out, at: 24)
+  unsafe put32(crashReportReasonCode(cause), into: out, at: 32)
+  unsafe put32(0, into: out, at: 36)
+  unsafe put64(faultingAddress, into: out, at: 40)
+  unsafe put64(UInt64(registers.count * 8), into: out, at: 48)
   var offset = 56
-  for word in unsafe registers {
-    put64(word, into: out, at: offset)
+  var registerIndex = 0
+  while registerIndex < registers.count {
+    unsafe put64(registers[registerIndex], into: out, at: offset)
+    registerIndex += 1
     offset += 8
   }
-  put64(UInt64(backtrace.count), into: out, at: offset)
+  unsafe put64(UInt64(backtrace.count), into: out, at: offset)
   offset += 8
-  for word in unsafe backtrace {
-    put64(word, into: out, at: offset)
+  var frameIndex = 0
+  while frameIndex < backtrace.count {
+    unsafe put64(backtrace[frameIndex], into: out, at: offset)
+    frameIndex += 1
     offset += 8
   }
   return offset
@@ -170,7 +177,7 @@ private func encodeCrashReportFields(
 public func encodeCrashReport(
   _ message: borrowing ExceptionMessage, into out: UnsafeMutableRawBufferPointer
 ) -> Int? {
-  encodeCrashReport(message, cause: .exception(message.cause), into: out)
+  return unsafe encodeCrashReport(message, cause: .exception(message.cause), into: out)
 }
 
 /// Decode and validate one canonical kernel crash report. Validation is exact
@@ -186,16 +193,16 @@ public func encodeCrashReport(
 // behind an explicit bounds guard. Vector base pointers are formed only after
 // both their byte range and the backing buffer were proved.
 public func decodeCrashReport(bytes: UnsafeRawBufferPointer) -> CrashReportWireMessage? {
-  guard bytes.count >= 64, bytes.count <= 65_536, bytes.baseAddress != nil,
-    load64(bytes, at: 0) == 0,
-    load64(bytes, at: 8) == crashReportWireOrdinal(),
-    load32(bytes, at: 16) == 1 << 2,
-    load32(bytes, at: 20) == crashReportWireInterfaceVersion,
-    load32(bytes, at: 36) == 0,
-    let cause = crashReportCause(reason: load32(bytes, at: 32))
+  guard bytes.count >= 64, bytes.count <= 65_536, unsafe bytes.baseAddress != nil,
+    unsafe load64(bytes, at: 0) == 0,
+    unsafe load64(bytes, at: 8) == crashReportWireOrdinal(),
+    unsafe load32(bytes, at: 16) == 1 << 2,
+    unsafe load32(bytes, at: 20) == crashReportWireInterfaceVersion,
+    unsafe load32(bytes, at: 36) == 0,
+    let cause = crashReportCause(reason: unsafe load32(bytes, at: 32))
   else { return nil }
 
-  let registerBytes64 = load64(bytes, at: 48)
+  let registerBytes64 = unsafe load64(bytes, at: 48)
   guard registerBytes64 != 0, registerBytes64 & 7 == 0,
     registerBytes64 <= UInt64(bytes.count - 56)
   else { return nil }
@@ -203,16 +210,16 @@ public func decodeCrashReport(bytes: UnsafeRawBufferPointer) -> CrashReportWireM
   let registerCount = registerBytes / 8
   let registerEnd = 56 + registerBytes
   guard registerEnd + 8 <= bytes.count else { return nil }
-  let backtraceCount64 = load64(bytes, at: registerEnd)
+  let backtraceCount64 = unsafe load64(bytes, at: registerEnd)
   guard backtraceCount64 <= UInt64((bytes.count - registerEnd - 8) / 8) else { return nil }
   let backtraceCount = Int(backtraceCount64)
   let backtraceStart = registerEnd + 8
   let end = backtraceStart + backtraceCount * 8
   guard end == bytes.count else { return nil }
 
-  let base = unsafe bytes.baseAddress!
-  return CrashReportWireMessage(
-    cause: cause, threadKoid: load64(bytes, at: 24), faultingAddress: load64(bytes, at: 40),
+  let base = bytes.baseAddress!
+  return unsafe CrashReportWireMessage(
+    cause: cause, threadKoid: unsafe load64(bytes, at: 24), faultingAddress: unsafe load64(bytes, at: 40),
     registers: ExceptionWireVector(
       bytes: unsafe UnsafeRawBufferPointer(start: base + 56, count: registerBytes),
       count: registerCount),

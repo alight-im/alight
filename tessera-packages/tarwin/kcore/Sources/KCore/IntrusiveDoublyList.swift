@@ -136,6 +136,86 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
     return true
   }
 
+  /// Insert one detached node immediately after an attached node in O(1).
+  /// Pool exclusion is the ownership invariant: an attached link in this
+  /// pinned pool belongs to this list, so no scan is needed to prove the
+  /// anchor's membership. False changes neither node nor list.
+  // Invariant: `nodes` is the pinned exclusive pool of the initializer
+  // contract. Both indices are range-checked before use; an attached anchor's
+  // neighbours were range-checked when attached and boundary sentinels are
+  // tested before use as indices.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ index: Int, after anchor: Int) -> Bool {
+    guard detached(index), unsafe nodes.indices.contains(anchor),
+      unsafe nodes[anchor].doublyLink.next != -2,
+      unsafe nodes[anchor].doublyLink.previous != -2
+    else { return false }
+    let next = unsafe nodes[anchor].doublyLink.next
+    unsafe nodes[index].doublyLink.previous = anchor
+    unsafe nodes[index].doublyLink.next = next
+    unsafe nodes[anchor].doublyLink.next = index
+    if next == -1 {
+      tail = index
+    } else {
+      unsafe nodes[next].doublyLink.previous = index
+    }
+    count += 1
+    return true
+  }
+
+  /// Insert one detached node immediately before an attached node in O(1),
+  /// with the same exact ownership rule as insertion after an anchor.
+  // Invariant: `nodes` is the pinned exclusive pool of the initializer
+  // contract. Both indices are range-checked before use; an attached anchor's
+  // neighbours were range-checked when attached and boundary sentinels are
+  // tested before use as indices.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ index: Int, before anchor: Int) -> Bool {
+    guard detached(index), unsafe nodes.indices.contains(anchor),
+      unsafe nodes[anchor].doublyLink.next != -2,
+      unsafe nodes[anchor].doublyLink.previous != -2
+    else { return false }
+    let previous = unsafe nodes[anchor].doublyLink.previous
+    unsafe nodes[index].doublyLink.previous = previous
+    unsafe nodes[index].doublyLink.next = anchor
+    unsafe nodes[anchor].doublyLink.previous = index
+    if previous == -1 {
+      head = index
+    } else {
+      unsafe nodes[previous].doublyLink.next = index
+    }
+    count += 1
+    return true
+  }
+
+  /// Move an attached node to the head in O(1), preserving the order of the
+  /// other nodes. A node already at the head is exact success and unchanged.
+  // Invariant: removal detaches only a node this list owns and prepend then
+  // reuses that same initialized pool index; no foreign storage is formed.
+  @_semantics("tarwin.context.any")
+  public mutating func moveToFront(_ index: Int) -> Bool {
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].doublyLink.next != -2,
+      unsafe nodes[index].doublyLink.previous != -2
+    else { return false }
+    if head == index { return true }
+    guard remove(index) else { return false }
+    return prepend(index)
+  }
+
+  /// Move an attached node to the tail in O(1), preserving the order of the
+  /// other nodes. A node already at the tail is exact success and unchanged.
+  // Invariant: removal detaches only a node this list owns and append then
+  // reuses that same initialized pool index; no foreign storage is formed.
+  @_semantics("tarwin.context.any")
+  public mutating func moveToBack(_ index: Int) -> Bool {
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].doublyLink.next != -2,
+      unsafe nodes[index].doublyLink.previous != -2
+    else { return false }
+    if tail == index { return true }
+    guard remove(index) else { return false }
+    return append(index)
+  }
+
   /// Remove an attached node by pool index in O(1). False means the index is
   /// foreign, detached or outside the pinned pool and nothing changed.
   // Invariant: `nodes` (with its side arrays) is the pool the initializer's

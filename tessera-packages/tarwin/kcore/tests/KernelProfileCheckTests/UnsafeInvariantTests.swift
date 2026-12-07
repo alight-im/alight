@@ -44,6 +44,26 @@ private func lines(_ source: String) -> [Int] {
       }
       /* Invariant: block comments count too. */
       func d(_ p: UnsafePointer<UInt8>) -> UInt8 { unsafe p.pointee }
+      // Invariant: the caller pinned `p` for the whole call.
+      @unsafe private borrowing func e(_ p: UnsafePointer<UInt8>)
+        -> UInt8
+      {
+        return unsafe p.pointee
+      }
+      // Invariant: the caller pinned `p` for the whole constrained call.
+      func f<T: BinaryInteger>(_ value: T, _ p: UnsafePointer<UInt8>)
+        -> UInt8
+        where T.Magnitude: UnsignedInteger
+      {
+        return unsafe p.pointee
+      }
+      // Invariant: the caller pinned `raw` for the whole conversion.
+      private static func g(_ raw: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<
+        UInt8
+      >? {
+        guard let raw = unsafe raw else { return nil }
+        return unsafe raw.assumingMemoryBound(to: UInt8.self)
+      }
       """
     ).isEmpty)
 }

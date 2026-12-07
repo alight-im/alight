@@ -206,6 +206,46 @@ private func parameterApplicationModule(noEscape: Bool) -> String {
     ])
 }
 
+/// Forwarding a caller-supplied non-escaping parameter through one
+/// non-sleeping primitive into another is not a fresh opaque function value:
+/// every caller of the forwarding @AnyContext boundary already owes the body
+/// proof. A sleepable forwarder has no such boundary proof and remains a
+/// laundering point, so only it is refused.
+@Test func declaredNonEscapingParametersCanForwardOnlyThroughAnyContextBoundaries() {
+  let sil = """
+    sil_stage raw
+
+    // consume(_:), loc "f.swift":2:6, scope 1
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = tuple (), loc "f.swift":3:1, scope 1
+      return %1, loc "f.swift":3:1, scope 1
+    } // end sil function '$s1M7consumeyyyXEF'
+
+    // forwardAny(_:), loc "f.swift":5:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M10forwardAnyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = function_ref @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":6:3, scope 2
+      %2 = apply %1(%0) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":6:3, scope 2
+      %3 = tuple (), loc "f.swift":7:1, scope 2
+      return %3, loc "f.swift":7:1, scope 2
+    } // end sil function '$s1M10forwardAnyyyyXEF'
+
+    // forwardSleepable(_:), loc "f.swift":9:6, scope 3
+    sil [ossa] @$s1M16forwardSleepableyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = function_ref @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":10:3, scope 3
+      %2 = apply %1(%0) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":10:3, scope 3
+      %3 = tuple (), loc "f.swift":11:1, scope 3
+      return %3, loc "f.swift":11:1, scope 3
+    } // end sil function '$s1M16forwardSleepableyyyXEF'
+    """
+  #expect(
+    check(sil) == [
+      "f.swift:10:3: error: TARWIN-K0001: 'forwardSleepable(_:)' passes a non-escaping function value whose context is not declared to @AnyContext 'consume(_:)'"
+    ])
+}
+
 @Test func indirectAnyContextConsumerStillChecksTheClosureItReceives() {
   let sil = """
     sil_stage raw
@@ -627,6 +667,351 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     checker.floatingPointDiagnostics().map(\.rendered) == [
       "f.swift:2:3: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
       "f.swift:2:9: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
+      "f.swift:1:6: error: 'declared(_:)' is @KernelFloatingPoint in a program that declares no complete floating-point bracket, so its use cannot be bracketed with the section 12.10 lazy save and restore",
+    ])
+}
+
+/// Section 12.10 rule 2 over hand-written SIL: a correctly bracketed marked
+/// function is clean; a missing save, a missing restore, use before the save
+/// and use after the final restore are each refused, whether the bracket's
+/// entry points are Swift functions carrying the semantics attribute or
+/// assembly routines an annotation file states.
+@Test func floatingPointUseMustBeBracketed() {
+  // One program shape, mutated per case: `save`/`restore` are the bracket,
+  // `bracketed` uses floating point between them, in the order the cases
+  // name. `%2` is the use; `%1` and `%3` are the save and restore calls.
+  func program(saveFirst: Bool, restorePresent: Bool, savePresent: Bool = true) -> String {
+    var lines: [String] = []
+    if savePresent {
+      lines.append(
+        "%1 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc \"b.swift\":2:3, scope 2\n    %9 = apply %1() : $@convention(thin) () -> (), loc \"b.swift\":2:3, scope 2")
+    }
+    lines.append(
+      "%2 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc \"b.swift\":3:9, scope 2")
+    if restorePresent {
+      lines.append(
+        "%3 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc \"b.swift\":4:3, scope 2\n    %8 = apply %3() : $@convention(thin) () -> (), loc \"b.swift\":4:3, scope 2")
+    }
+    if !saveFirst, savePresent {
+      // Move the save reference after the use: same instructions, wrong order.
+      lines = [lines[1], lines[0]] + Array(lines.dropFirst(2))
+    }
+    let body = lines.joined(separator: "\n    ")
+    return """
+      sil_stage raw
+
+      // save(), loc "b.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "b.swift":1:20, scope 1
+        return %0, loc "b.swift":1:20, scope 1
+      } // end sil function '$s1F4saveyyF'
+
+      // restore(), loc "b.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "b.swift":1:20, scope 1
+        return %0, loc "b.swift":1:20, scope 1
+      } // end sil function '$s1F7restoreyyF'
+
+      // bracketed(), loc "b.swift":1:6, scope 2
+      sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+      bb0:
+        \(body)
+        %7 = tuple (), loc "b.swift":5:1, scope 2
+        return %7, loc "b.swift":5:1, scope 2
+      } // end sil function '$s1F9bracketedyyF'
+      """
+  }
+
+  func diagnostics(of sil: String, annotations: String = "") -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    let checker = KernelContextChecker(
+      program: program, modules: ["F"], annotations: ContextAnnotations(text: annotations)!)
+    return checker.floatingPointDiagnostics().map(\.rendered)
+  }
+
+  #expect(diagnostics(of: program(saveFirst: true, restorePresent: true)).isEmpty)
+  #expect(
+    diagnostics(of: program(saveFirst: true, restorePresent: false, savePresent: false)) == [
+      "b.swift:1:6: error: 'bracketed()' is @KernelFloatingPoint but never performs the bracketing lazy save of the current user floating-point and vector state",
+      "b.swift:1:6: error: 'bracketed()' is @KernelFloatingPoint but never restores the saved user floating-point and vector state before returning",
+    ])
+  #expect(
+    diagnostics(of: program(saveFirst: true, restorePresent: false)) == [
+      "b.swift:1:6: error: 'bracketed()' is @KernelFloatingPoint but never restores the saved user floating-point and vector state before returning"
+    ])
+  #expect(
+    diagnostics(of: program(saveFirst: false, restorePresent: true)) == [
+      "b.swift:1:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+}
+
+/// The bracket is a property of every control-flow path, not of the flat
+/// instruction order. A conditional path may omit the whole bracket when it
+/// performs no vector use, but it may not use vector state before the save,
+/// after the restore or return while a save is still unrestored.
+@Test func floatingPointBracketFollowsControlFlowPaths() {
+  func program(body: String) -> String {
+    """
+    sil_stage raw
+
+    // save(), loc "cf.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "cf.swift":1:20, scope 1
+      return %0, loc "cf.swift":1:20, scope 1
+    } // end sil function '$s1F4saveyyF'
+
+    // restore(), loc "cf.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "cf.swift":1:20, scope 1
+      return %0, loc "cf.swift":1:20, scope 1
+    } // end sil function '$s1F7restoreyyF'
+
+    // bracketed(), loc "cf.swift":2:6, scope 2
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+    \(body)
+    } // end sil function '$s1F9bracketedyyF'
+    """
+  }
+
+  func diagnostics(of sil: String) -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    return KernelContextChecker(program: program, modules: ["F"])
+      .floatingPointDiagnostics().map(\.rendered)
+  }
+
+  func indented(_ text: String) -> String {
+    var result = ""
+    for character in text {
+      result.append(character)
+      if character == "\n" { result += "  " }
+    }
+    return result
+  }
+
+  let save = """
+    %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "cf.swift":3:3, scope 2
+    %11 = apply %10() : $@convention(thin) () -> (), loc "cf.swift":3:3, scope 2
+    """
+  let use = """
+    %20 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "cf.swift":4:9, scope 2
+    """
+  let restore = """
+    %30 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "cf.swift":5:3, scope 2
+    %31 = apply %30() : $@convention(thin) () -> (), loc "cf.swift":5:3, scope 2
+    """
+  let epilogue = """
+    bb3:
+      %90 = tuple (), loc "cf.swift":8:1, scope 2
+      return %90, loc "cf.swift":8:1, scope 2
+    """
+
+  // The no-use path never enters the bracket at all. That still brackets
+  // every use: the used path saves before the use and restores before join.
+  let exactConditional = program(body: """
+    bb0:
+      cond_br %1, bb1, bb2, loc "cf.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "cf.swift":6:3, scope 2
+    bb2:
+      br bb3, loc "cf.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactConditional).isEmpty)
+
+  // The save dominates both paths, but only one restores before the join.
+  let missingRestorePath = program(body: """
+    bb0:
+      \(indented(save))
+      cond_br %1, bb1, bb2, loc "cf.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "cf.swift":6:3, scope 2
+    bb2:
+      br bb3, loc "cf.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: missingRestorePath) == [
+      "cf.swift:2:6: error: 'bracketed()' has a control-flow path that returns without restoring the saved user floating-point and vector state"
+    ])
+
+  // Only one incoming edge of the merge passes through the save, so the use
+  // after the merge is before the bracket on the other edge.
+  let useBeforeSavePath = program(body: """
+    bb0:
+      cond_br %1, bb1, bb2, loc "cf.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      br bb3, loc "cf.swift":6:3, scope 2
+    bb2:
+      br bb3, loc "cf.swift":7:3, scope 2
+    bb3:
+      \(indented(use))
+      \(indented(restore))
+      %90 = tuple (), loc "cf.swift":8:1, scope 2
+      return %90, loc "cf.swift":8:1, scope 2
+    """)
+  #expect(
+    diagnostics(of: useBeforeSavePath) == [
+      "cf.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // A loop carries the post-restore state back to the use. This both refuses
+  // the cyclic path and proves the fixed point cannot hide it behind the
+  // first correctly bracketed iteration.
+  let cyclicUseAfterRestore = program(body: """
+    bb0:
+      \(indented(save))
+      br bb1, loc "cf.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb2, loc "cf.swift":6:3, scope 2
+    bb2:
+      \(indented(restore))
+      cond_br %1, bb1, bb3, loc "cf.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: cyclicUseAfterRestore) == [
+      "cf.swift:2:6: error: 'bracketed()' uses floating-point or vector state after the final restore of the user state it saved"
+    ])
+
+  // `unreachable` is not a return toward user execution. The path owes no
+  // restore after it, while the ordinary path still restores before return.
+  let unreachablePath = program(body: """
+    bb0:
+      \(indented(save))
+      \(indented(use))
+      cond_br %1, bb1, bb2, loc "cf.swift":2:5, scope 2
+    bb1:
+      unreachable
+    bb2:
+      \(indented(restore))
+      %90 = tuple (), loc "cf.swift":8:1, scope 2
+      return %90, loc "cf.swift":8:1, scope 2
+    """)
+  #expect(diagnostics(of: unreachablePath).isEmpty)
+
+  // Forming a function value does not perform the bracket. Only applying it
+  // invokes the lazy save or restore on that control-flow path.
+  let unappliedSaveReference = program(body: """
+    bb0:
+      %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "cf.swift":3:3, scope 2
+      \(indented(use))
+      \(indented(restore))
+      %90 = tuple (), loc "cf.swift":8:1, scope 2
+      return %90, loc "cf.swift":8:1, scope 2
+    """)
+  #expect(
+    diagnostics(of: unappliedSaveReference) == [
+      "cf.swift:2:6: error: 'bracketed()' is @KernelFloatingPoint but never performs the bracketing lazy save of the current user floating-point and vector state"
+    ])
+
+  // A representation conversion does not change which body an application
+  // invokes. The bracket proof follows that static provenance even though
+  // context discipline separately treats the call as indirect.
+  let indirectSaveApplication = program(body: """
+    bb0:
+      %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "cf.swift":3:3, scope 2
+      %11 = thin_to_thick_function %10 : $@convention(thin) () -> () to $@convention(thick) () -> (), loc "cf.swift":3:4, scope 2
+      %12 = apply %11() : $@convention(thick) () -> (), loc "cf.swift":3:5, scope 2
+      \(indented(use))
+      \(indented(restore))
+      %90 = tuple (), loc "cf.swift":8:1, scope 2
+      return %90, loc "cf.swift":8:1, scope 2
+    """)
+  #expect(diagnostics(of: indirectSaveApplication).isEmpty)
+}
+
+/// A return that hands a floating-point result to the caller is use the rule
+/// counts everywhere, but it is not evidence of bracket misordering: the
+/// restore correctly stands before it in a bracketed body.
+@Test func floatingPointReturnIsUseButNotMisordering() {
+  let sil = """
+    sil_stage raw
+
+    // save(), loc "r.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "r.swift":1:20, scope 1
+      return %0, loc "r.swift":1:20, scope 1
+    } // end sil function '$s1F4saveyyF'
+
+    // restore(), loc "r.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "r.swift":1:20, scope 1
+      return %0, loc "r.swift":1:20, scope 1
+    } // end sil function '$s1F7restoreyyF'
+
+    // scaled(), loc "r.swift":2:6, scope 2
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F6scaledySdSiF : $@convention(thin) (Int) -> Double {
+    bb0(%0 : $Int):
+      %1 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "r.swift":3:3, scope 2
+      %2 = apply %1() : $@convention(thin) () -> (), loc "r.swift":3:3, scope 2
+      %3 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "r.swift":4:9, scope 2
+      %6 = struct_extract %3 : $Builtin.FPIEEE64, loc "r.swift":4:10, scope 2
+      %4 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "r.swift":5:3, scope 2
+      %5 = apply %4() : $@convention(thin) () -> (), loc "r.swift":5:3, scope 2
+      return %6 : $Double, loc "r.swift":6:3, scope 2
+    } // end sil function '$s1F6scaledySdSiF'
+    """
+  var program = SILProgram()
+  program.add(sil: sil)
+  let checker = KernelContextChecker(program: program, modules: ["F"])
+  #expect(checker.floatingPointDiagnostics().isEmpty)
+}
+
+/// The bracket's entry points may be assembly routines: the annotation file
+/// states what no Swift attribute can, and the marked function is held to
+/// the same ordering against those symbols.
+@Test func floatingPointBracketMayBeAnnotatedAssembly() {
+  let sil = """
+    sil_stage raw
+
+    // bracketed(), loc "a.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+    bb0:
+      %1 = function_ref @fixture_fp_save : $@convention(thin) () -> (), loc "a.swift":2:3, scope 1
+      %2 = apply %1() : $@convention(thin) () -> (), loc "a.swift":2:3, scope 1
+      %3 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "a.swift":3:9, scope 1
+      %4 = function_ref @fixture_fp_restore : $@convention(thin) () -> (), loc "a.swift":4:3, scope 1
+      %5 = apply %4() : $@convention(thin) () -> (), loc "a.swift":4:3, scope 1
+      %6 = tuple (), loc "a.swift":5:1, scope 1
+      return %6, loc "a.swift":5:1, scope 1
+    } // end sil function '$s1F9bracketedyyF'
+
+    // fixture_fp_save
+    sil @fixture_fp_save : $@convention(thin) () -> ()
+
+    // fixture_fp_restore
+    sil @fixture_fp_restore : $@convention(thin) () -> ()
+    """
+  var program = SILProgram()
+  program.add(sil: sil)
+  let checker = KernelContextChecker(
+    program: program, modules: ["F"],
+    annotations: ContextAnnotations(text: "fpsave fixture_fp_save\nfprestore fixture_fp_restore\n")!)
+  #expect(checker.floatingPointDiagnostics().isEmpty)
+  // Without one half of the annotation the program has no complete bracket.
+  var halved = SILProgram()
+  halved.add(sil: sil)
+  let partial = KernelContextChecker(
+    program: halved, modules: ["F"],
+    annotations: ContextAnnotations(text: "fpsave fixture_fp_save\n")!)
+  #expect(
+    partial.floatingPointDiagnostics().map(\.rendered) == [
+      "a.swift:1:6: error: 'bracketed()' is @KernelFloatingPoint in a program that declares no complete floating-point bracket, so its use cannot be bracketed with the section 12.10 lazy save and restore"
     ])
 }
 
@@ -934,4 +1319,169 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
   let large = seconds(50_000)
   print("kernel profile check: 5,000 functions \(small) s, 50,000 functions \(large) s")
   #expect(large < small * 30 + 1)
+}
+
+/// Diagnostics of an inherited-context body are accounted to every function
+/// that reaches it, but accounting must not copy the whole downstream list
+/// into every frame of the walk: a chain of nested closures each adding one
+/// violation costs the chain depth once, not its square. Deep chains are the
+/// shape reabstraction thunks and accessor nesting produce in real modules.
+@Test func violationAccountingDoesNotCopyTheChainAtEveryFrame() {
+  func sil(depth: Int) -> String {
+    var text = "sil_stage raw\n\n"
+    for index in 1...depth {
+      text += """
+
+        // sleeps\(index)(), loc "s.swift":\(index):1, scope \(index)
+        sil [ossa] @$s1S6sleeps\(index)yyF : $@convention(thin) () -> () {
+        bb0:
+          %0 = tuple (), loc "s.swift":\(index):2, scope \(index)
+          return %0 : $()
+        } // end sil function '$s1S6sleeps\(index)yyF'
+
+        // closure #\(index) in root(), loc "s.swift":\(index):3, scope \(index)
+        sil [ossa] @$s1S4rootyyFclosure\(index) : $@convention(thin) () -> () {
+        bb0:
+          %0 = function_ref @$s1S6sleeps\(index)yyF : $@convention(thin) () -> (), loc "s.swift":\(index):4, scope \(index)
+          %1 = apply %0() : $@convention(thin) () -> (), loc "s.swift":\(index):4, scope \(index)
+
+        """
+      if index < depth {
+        text += """
+            %2 = function_ref @$s1S4rootyyFclosure\(index + 1) : $@convention(thin) () -> (), loc "s.swift":\(index):5, scope \(index)
+
+          """
+      }
+      text += """
+          %9 = tuple (), loc "s.swift":\(index):6, scope \(index)
+          return %9 : $()
+        } // end sil function '$s1S4rootyyFclosure\(index)'
+
+
+        """
+    }
+    text += """
+
+      // root(), loc "s.swift":1:1, scope 999
+      sil [_semantics "tarwin.context.any"] [ossa] @$s1S4rootyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = function_ref @$s1S4rootyyFclosure1 : $@convention(thin) () -> (), loc "s.swift":1:2, scope 999
+        %9 = tuple (), loc "s.swift":1:3, scope 999
+        return %9 : $()
+      } // end sil function '$s1S4rootyyF'
+      """
+    return text
+  }
+  let clock = ContinuousClock()
+  func seconds(depth: Int) -> (Double, Int) {
+    var program = SILProgram()
+    program.add(sil: sil(depth: depth))
+    var checker = KernelContextChecker(program: program, modules: ["S"])
+    var count = 0
+    let elapsed = clock.measure {
+      count = checker.contextDiagnostics().count
+    }
+    return (
+      Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18, count
+    )
+  }
+  let small = seconds(depth: 256)
+  let large = seconds(depth: 1024)
+  // Every frame contributes exactly one violation of its own.
+  #expect(small.1 == 256)
+  #expect(large.1 == 1024)
+  print("violation accounting: \(small.0) s at depth 256, \(large.0) s at depth 1024")
+  // Copying the downstream list into every frame is quadratic in depth: four
+  // times the depth would cost sixteen times the time. Honest accounting is
+  // linear in the diagnostics it emits.
+  #expect(large.0 < small.0 * 8 + 0.5)
+}
+
+/// Control-flow bracket validation is linear in the CFG the compiler
+/// printed, not in the number of times a loop might execute. The generated
+/// chain is deliberately printed opposite control-flow order and includes
+/// cyclic edges, so a whole-graph pass that merely hopes print order will
+/// propagate facts becomes quadratic while the block worklist stays linear.
+@Test func floatingPointBracketControlFlowCostFollowsGraphSize() {
+  func sil(blocks: Int) -> String {
+    var body = """
+      bb0:
+        %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "scale.swift":2:3, scope 2
+        %11 = apply %10() : $@convention(thin) () -> (), loc "scale.swift":2:3, scope 2
+        br bb1, loc "scale.swift":2:4, scope 2
+
+      """
+    for index in stride(from: blocks - 1, through: 1, by: -1) {
+      body += """
+        bb\(index):
+          %\(20 + index) = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "scale.swift":3:\(index), scope 2
+
+        """
+      if index % 7 == 0 {
+        // A restore-free cycle that remains inside the bracket. Printing the
+        // blocks backwards makes forward control flow arrive after the target
+        // has already had its place in a naive whole-graph iteration order.
+        body += """
+            cond_br %1, bb\(index + 1), bb\(index), loc "scale.swift":4:\(index), scope 2
+
+          """
+      } else {
+        body += """
+            br bb\(index + 1), loc "scale.swift":4:\(index), scope 2
+
+          """
+      }
+    }
+    body += """
+      bb\(blocks):
+        %1000 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "scale.swift":5:3, scope 2
+        %1001 = apply %1000() : $@convention(thin) () -> (), loc "scale.swift":5:3, scope 2
+        %1002 = tuple (), loc "scale.swift":6:1, scope 2
+        return %1002, loc "scale.swift":6:1, scope 2
+      """
+    return """
+      sil_stage raw
+
+      // save(), loc "scale.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "scale.swift":1:20, scope 1
+        return %0, loc "scale.swift":1:20, scope 1
+      } // end sil function '$s1F4saveyyF'
+
+      // restore(), loc "scale.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "scale.swift":1:20, scope 1
+        return %0, loc "scale.swift":1:20, scope 1
+      } // end sil function '$s1F7restoreyyF'
+
+      // bracketed(), loc "scale.swift":2:6, scope 2
+      sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+      \(body)
+      } // end sil function '$s1F9bracketedyyF'
+      """
+  }
+
+  let clock = ContinuousClock()
+  func seconds(blocks: Int) -> (Double, Int) {
+    var program = SILProgram()
+    program.add(sil: sil(blocks: blocks))
+    var count = -1
+    let elapsed = clock.measure {
+      count = KernelContextChecker(program: program, modules: ["F"])
+        .floatingPointDiagnostics().count
+    }
+    return (
+      Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18,
+      count
+    )
+  }
+
+  let small = seconds(blocks: 256)
+  let large = seconds(blocks: 1024)
+  #expect(small.1 == 0)
+  #expect(large.1 == 0)
+  print("floating-point control-flow check: \(small.0) s at 256 blocks, \(large.0) s at 1,024 blocks")
+  #expect(large.0 < small.0 * 10 + 0.5)
 }

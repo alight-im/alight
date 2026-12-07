@@ -6,7 +6,10 @@ import XCTest
 
 
 extension OfferMachine: MemoryErrorMachine {
-  func recordMemoryErrorCrash(_ evidence: borrowing MemoryErrorCrashEvidence) {}
+  func recordMemoryErrorCrash(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {}
 }
 
 final class CrashReportTransportTests: XCTestCase {

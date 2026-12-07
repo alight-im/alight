@@ -188,11 +188,17 @@ public enum UnsafeInvariantChecker {
       guard let first = code.firstIndex(where: { $0 != 0x20 && $0 != 0x09 }) else { continue }
       let lead = code[first]
       // `.member`, `?`, `:` and binary operators continue the statement
-      // above; so does a line after one ending in an operator or comma.
+      // above; so do an opening brace of a multiline declaration or control
+      // statement, a trailing effect/where-clause line, and a line after one
+      // ending in an operator or comma.
+      let firstWordEnd = isIdentifierByte(lead) ? word(code, at: first).end : first
+      let firstWord = String(decoding: code[first..<firstWordEnd], as: UTF8.self)
       let continues =
         parens > 0 || previousEndsOpen
-        || [0x2E, 0x3F, 0x3A, 0x26, 0x7C, 0x3D, 0x2B, 0x2A, 0x25, 0x3E, 0x3C].contains(lead)
+        || [0x2E, 0x3F, 0x3A, 0x26, 0x7C, 0x3D, 0x2B, 0x2A, 0x25, 0x3E, 0x3C, 0x7B]
+          .contains(lead)
         || (lead == 0x2D && first + 1 < code.count && code[first + 1] == 0x3E)
+        || ["where", "async", "throws", "rethrows"].contains(firstWord)
       if fresh || !continues {
         statementStart = number
         statementWords = []
@@ -284,8 +290,8 @@ public enum UnsafeInvariantChecker {
       fresh = false
       let tail = code.last { $0 != 0x20 && $0 != 0x09 } ?? 0x20
       previousEndsOpen =
-        [0x2C, 0x3D, 0x2B, 0x2A, 0x2F, 0x25, 0x26, 0x7C, 0x3F, 0x2E, 0x2D].contains(tail)
-        || (tail == 0x3E && code.count >= 2 && code[code.count - 2] == 0x2D)
+        [0x2C, 0x3D, 0x2B, 0x2A, 0x2F, 0x25, 0x26, 0x7C, 0x3F, 0x2E, 0x2D, 0x3C, 0x3E]
+          .contains(tail)
         || ["return", "try", "throw", "unsafe", "await"].contains(lastWord)
     }
     return result

@@ -16,9 +16,20 @@ public protocol ExceptionMachine: CallMachine {
   ) -> Bool
 
   /// Nothing handled `message`: the crash handler records its report
-  /// (Tarwin §11.4 rule 3, §28.4). Called once per unhandled exception, by
-  /// the faulting thread, before its process is told to terminate.
+  /// (Tarwin §11.4 rule 3, §28.4). This one-argument requirement remains for
+  /// source compatibility with existing machine implementations; kernel code
+  /// invokes the process-state overload below, whose default implementation
+  /// delegates here.
   func recordCrash(_ message: borrowing ExceptionMessage)
+
+  /// Nothing handled `message`: the crash handler records its report using
+  /// the crashing process's exact pinned state. `process` supplies the signing
+  /// identity recorded at creation; implementations that can use it must not
+  /// guess the identity from mutable user-controlled evidence.
+  func recordCrash(
+    _ message: borrowing ExceptionMessage,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  )
 
   /// Nothing handled `message` and its process registered `reporter` with
   /// `Crash.setReporter` (LibTessera 20.2): write the process's crash report
@@ -31,6 +42,21 @@ public protocol ExceptionMachine: CallMachine {
   func sendCrashReport(
     _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool
+}
+
+
+extension ExceptionMachine {
+  /// Compatibility default for machine implementations written before crash
+  /// recording took exact process state. Production machines that implement
+  /// `KernelCrashReportMachine` use the overload itself, so this delegation is
+  /// only the legacy path.
+  @_semantics("tarwin.context.any")
+  public func recordCrash(
+    _ message: borrowing ExceptionMessage,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
+    recordCrash(message)
+  }
 }
 
 extension KernelTaskContext where M: ExceptionMachine {
@@ -69,7 +95,7 @@ extension KernelTaskContext where M: ExceptionMachine {
         unsafe destroyObject(exceptions.pointee.space, machine, reporter)
       }
     }
-    machine.recordCrash(message)
+    unsafe machine.recordCrash(message, of: process)
     unsafe tasks.pointee.terminate(
       process, cause: TaskExit(.crashed, code: Int64(message.tirRuntimeCode ?? 0)),
       machine: machine)

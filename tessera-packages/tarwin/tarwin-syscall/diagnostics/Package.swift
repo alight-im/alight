@@ -14,6 +14,7 @@ let package = Package(
   dependencies: [
     .package(name: "TarwinSyscall", path: ".."),
     .package(name: "TarwinProviders", path: "../providers"),
+    .package(name: "TarwinSyscallEdge", path: "../edge"),
     .package(name: "TarwinTrace", path: "../../tarwin-trace"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
@@ -24,8 +25,12 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
+        .product(name: "TarwinSyscallExact", package: "TarwinSyscallEdge"),
         .product(name: "TarwinTrace", package: "TarwinTrace"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinSync", package: "tarwin-sync"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinDiagnosticsKernelTests",
@@ -37,6 +42,7 @@ let package = Package(
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinSyscallExact", package: "TarwinSyscallEdge"),
         .product(name: "TarwinTrace", package: "TarwinTrace"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),

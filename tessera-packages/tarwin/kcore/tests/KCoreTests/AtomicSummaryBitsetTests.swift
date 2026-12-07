@@ -186,7 +186,14 @@ private func deallocateAtomicSummaryBitsetWords(
     Issue.record("atomic summary bitset view was not initialized")
     return
   }
+  // Before the explicit initialization-time rebuild the validator must not
+  // mistake the seeded leaf state for a correct summary merely because the
+  // leaves themselves are readable.
+  let validBeforeRebuild = bits.validate()
+  #expect(!validBeforeRebuild)
   bits.rebuildSummaryDuringInitialization()
+  let validAfterRebuild = bits.validate()
+  #expect(validAfterRebuild)
   #expect(bits.firstSetSeqCst() == 3)
   #expect(bits.firstClearSeqCst() == 0)
 }
@@ -227,6 +234,7 @@ private func deallocateAtomicSummaryBitsetWords(
   }
   exact = exact && bits.firstSetSeqCst() == firstModelSet
   exact = exact && bits.firstClearSeqCst() == firstModelClear
+  exact = exact && bits.validate()
   #expect(exact)
 }
 
@@ -275,8 +283,77 @@ private func deallocateAtomicSummaryBitsetWords(
     if set, firstModelSet == nil { firstModelSet = bit }
     if !set, firstModelClear == nil { firstModelClear = bit }
   }
+  let validAfterConcurrentChurn = bits.validate()
   #expect(bits.firstSetSeqCst() == firstModelSet)
   #expect(bits.firstClearSeqCst() == firstModelClear)
+  #expect(validAfterConcurrentChurn)
+}
+
+/// Stress the propagation path that concurrent allocation maps hit hardest:
+/// many processors repeatedly force bottom counter zero crossings whose
+/// repairs contend in the shared upper summary lane. The final leaves are
+/// authoritative, and after every mutator returns the full-width counter path
+/// must have summed every zero/nonzero crossing.
+@Test func atomicSummaryBitsetSameLaneStormLeavesExactQuiescentTrees() {
+  // Eight leaf groups share one upper root lane. Half the processors hammer
+  // the only candidate bit in otherwise empty bottom lane zero, exercising
+  // set-present zero crossings; half hammer the one initially clear bit in
+  // otherwise full bottom lane one, exercising clear-present zero crossings.
+  // Both kinds of propagation contend through the same upper layout level.
+  let bitCount = 4_096
+  let threadCount = 8
+  let iterations = 600
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  if let seedBits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  {
+    for bit in 513..<1_024 { _ = seedBits.testAndSetSeqCst(bit) }
+  }
+
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  let group = DispatchGroup()
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      defer { group.leave() }
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else { return }
+      for step in 0..<iterations {
+        let bit = (thread & 1) == 0 ? 0 : 512
+        if ((step + thread) & 1) == 0 {
+          _ = bits.testAndSetSeqCst(bit)
+        } else {
+          _ = bits.testAndClearSeqCst(bit)
+        }
+      }
+    }
+  }
+  group.wait()
+
+  guard let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset view was not initialized")
+    return
+  }
+  var firstModelSet: Int?
+  var firstModelClear: Int?
+  for bit in 0..<bitCount {
+    let set = bits.containsSeqCst(bit)
+    if set, firstModelSet == nil { firstModelSet = bit }
+    if !set, firstModelClear == nil { firstModelClear = bit }
+  }
+  let validAfterStorm = bits.validate()
+  #expect(bits.firstSetSeqCst() == firstModelSet)
+  #expect(bits.firstClearSeqCst() == firstModelClear)
+  #expect(validAfterStorm)
 }
 
 @Test func atomicSummaryBitsetClaimsAreUniqueAcrossContendingProcessors() {
@@ -324,7 +401,7 @@ private func deallocateAtomicSummaryBitsetWords(
   if let bits = KernelAtomicSummaryBitset(
     words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
   {
-    quiescentExact = bits.firstClearSeqCst() == nil
+    quiescentExact = bits.firstClearSeqCst() == nil && bits.validate()
   }
   // Successful clear-to-set transitions are serialized in the authoritative
   // leaf words. If two processors receive the same bit the total exceeds the

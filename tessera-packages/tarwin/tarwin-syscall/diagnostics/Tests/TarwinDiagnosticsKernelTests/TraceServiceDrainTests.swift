@@ -91,4 +91,29 @@ final class TraceServiceDrainTests: XCTestCase {
     XCTAssertEqual(seen, [(20, 2)])
     XCTAssertEqual(replacement.step { _ in true }, .empty)
   }
+
+  /// The service sleep sequence closes the publication race: an event that
+  /// appears after the first drain and during the waiting announcement is
+  /// delivered by the second drain before the service parks.
+  func testPrepareForSleepClosesPublicationRace() {
+    let host = Host(cpus: 1)
+    makeEvent(host, value: 8)
+    let reader = UserTraceReader(mapping: host.space.pointee.traceRegion)!
+    var ring = reader.serviceRing(0)!
+    var announced = false
+    var values: [UInt64] = []
+    let result = ring.prepareForSleep(
+      announce: {
+        announced = true
+        host.trace(TarwinCall.traceCounter, "io", name: "queued", tail: [9])
+      },
+      sink: { record in
+        values.append(record.header.value)
+        return true
+      })
+    XCTAssertEqual(result, .empty)
+    XCTAssertTrue(announced)
+    XCTAssertEqual(values, [8, 9])
+    XCTAssertEqual(ring.step { _ in true }, .empty)
+  }
 }

@@ -2,12 +2,15 @@
 //
 //   tarwin-kernel-check --module <Name> --sil <file> [--module … --sil …]
 //                       [--annotations <file>]… [--source <file.swift>]…
-//                       [--emit-activations <file>]
+//                       [--emit-activations <file>] [--emit-context-debt <file>]
 //
 // An annotation file states what no Swift attribute can, one fact a line:
 // `anycontext <symbol>` for a C or assembly routine that never blocks,
 // `entry <symbol>` for a C name under which the entry assembly gives control
-// to Swift where nothing may block.
+// to Swift where nothing may block, `fpsave <symbol>` and
+// `fprestore <symbol>` for the assembly routines that perform the
+// section 12.10 floating-point bracket's lazy save and restore of the
+// current user state.
 //
 // `--sil` files are `swiftc -emit-silgen -Xllvm -sil-print-debuginfo`
 // output of the kernel's modules; `--source` files are checked for
@@ -32,6 +35,7 @@ var silPaths: [String] = []
 var sourcePaths: [String] = []
 var annotations = ContextAnnotations()
 var activationsPath: String?
+var contextDebtPath: String?
 
 var arguments = CommandLine.arguments.dropFirst()
 while let option = arguments.popFirst() {
@@ -41,6 +45,7 @@ while let option = arguments.popFirst() {
   case "--sil": silPaths.append(value)
   case "--source": sourcePaths.append(value)
   case "--emit-activations": activationsPath = value
+  case "--emit-context-debt": contextDebtPath = value
   case "--annotations":
     guard let parsed = ContextAnnotations(text: read(value)) else {
       fail("\(value): malformed annotation")
@@ -91,6 +96,19 @@ if let activationsPath {
     .joined()
   guard FileManager.default.createFile(atPath: activationsPath, contents: Data(text.utf8)) else {
     fail("cannot write \(activationsPath)")
+  }
+}
+
+if let contextDebtPath {
+  // The asserted-context evidence-debt inventory, one row per trusted symbol
+  // (`asserted <symbol> semantics` or `asserted <symbol> annotation`). The
+  // composition diffs or audits this file when it justifies its escape
+  // hatches; rows it cannot justify are evidence debt to remove, not
+  // diagnostics the check itself can refuse.
+  let text = checker.contextDebt().map { "asserted \($0.symbol) \($0.assertedBy)\n" }
+    .joined()
+  guard FileManager.default.createFile(atPath: contextDebtPath, contents: Data(text.utf8)) else {
+    fail("cannot write \(contextDebtPath)")
   }
 }
 

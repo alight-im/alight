@@ -43,7 +43,7 @@ extension Host {
     exceptionEvents().offers
   }
 
-  func recordedCrashes() -> [(thread: UInt64, address: UInt64, code: UInt16?)] {
+  func recordedCrashes() -> [(thread: UInt64, address: UInt64, code: UInt16?, process: UInt64)] {
     exceptionEvents().crashes
   }
 }
@@ -129,6 +129,7 @@ final class ExceptionTests: XCTestCase {
     XCTAssertTrue(host.offered().allSatisfy { $0.address == 0x1234 })
     XCTAssertEqual(host.recordedCrashes().count, 1)
     XCTAssertEqual(host.recordedCrashes().first?.thread, world.thread)
+    XCTAssertEqual(host.recordedCrashes().first?.process, world.process.pointee.koid)
     XCTAssertEqual(host.recordedCrashes().first?.code, ExceptionCause.stackProtector.tirRuntimeCode)
     XCTAssertTrue(exiting(world))
     // The process is already ending: a later kill changes nothing.
@@ -190,6 +191,7 @@ final class ExceptionTests: XCTestCase {
       XCTAssertEqual(outcome, .processTerminatedUnhandled)
       XCTAssertTrue(world.host.offered().isEmpty)
       XCTAssertEqual(world.host.recordedCrashes().count, 1)
+      XCTAssertEqual(world.host.recordedCrashes().first?.process, world.process.pointee.koid)
       XCTAssertTrue(exiting(world))
     }
   }

@@ -249,3 +249,230 @@ import Testing
   print("summary bitset: \(probes) set/clear pairs in \(small) at 64 bits, \(large) at 4194304 bits")
   #expect(large < small * 20 + .milliseconds(10))
 }
+
+/// Population is part of the bitmap state, not a reporting scan that may
+/// become linear when the tree is added. Drive several widths through a
+/// deterministic mutation sequence and compare every count with an
+/// independent flat reference, including duplicate set and clear operations.
+@Test func fixedSummaryBitsetPopulationMatchesReferenceUnderChurn() {
+  for leafCount in [1, 2, 63, 64, 65, 257, 1_024] {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("summary bitset storage was refused")
+          return
+        }
+        var reference = [Bool](repeating: false, count: leafCount * 64)
+        var expected = 0
+        var state: UInt64 = UInt64(leafCount) &* 0x9e37_79b9_7f4a_7c15
+        for step in 0..<2_000 {
+          state = state &* 6364136223846793005 &+ 1442695040888963407
+          let bit = Int((state >> 33) % UInt64(reference.count))
+          let shouldSet = (state & 0x2000) != 0
+          let accepted = shouldSet ? bits.set(bit) : bits.clear(bit)
+          #expect(accepted)
+          if reference[bit] != shouldSet {
+            reference[bit] = shouldSet
+            expected += shouldSet ? 1 : -1
+          }
+          #expect(bits.count() == expected)
+          if step & 127 == 0 {
+            // Repeating the same transition must not move the population.
+            let repeated = shouldSet ? bits.set(bit) : bits.clear(bit)
+            #expect(repeated)
+            #expect(bits.count() == expected)
+          }
+        }
+        bits.clearAll()
+        #expect(bits.count() == 0)
+      }
+    }
+  }
+}
+
+/// Benchmark: exact population lookup is one root-counter read. If count
+/// scans leaf storage, raising the bitmap width by 65,536 times multiplies
+/// the measured cost far beyond the bounded constant factor allowed here.
+@Test func fixedSummaryBitsetPopulationCostDoesNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 200_000
+  func measure(leafCount: Int) -> Duration {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    var best: Duration?
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("summary bitset storage was refused")
+          return
+        }
+        let seedAccepted = bits.set(leafCount * 64 - 1)
+        #expect(seedAccepted)
+        for _ in 0..<5 {
+          var total = 0
+          let elapsed = clock.measure {
+            for _ in 0..<probes { total += bits.count() }
+          }
+          #expect(total == probes)
+          best = best.map { min($0, elapsed) } ?? elapsed
+        }
+      }
+    }
+    guard let best else {
+      Issue.record("summary population benchmark did not run")
+      return .zero
+    }
+    return best
+  }
+  let small = measure(leafCount: 1)
+  let large = measure(leafCount: 1 << 16)
+  print("summary population: \(probes) counts in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(large < small * 8 + .milliseconds(5))
+}
+
+/// Rank and select are inverse population-tree operations. Drive several
+/// widths through deterministic churn and compare both against independent
+/// flat-reference scans at boundaries, random positions and random ranks.
+@Test func fixedSummaryBitsetRankSelectMatchReferenceUnderChurn() {
+  var exact = true
+  for leafCount in [1, 2, 63, 64, 65, 257, 1_024] {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("summary bitset storage was refused")
+          exact = false
+          return
+        }
+        let capacity = leafCount * 64
+        var reference = [UInt64](repeating: 0, count: leafCount)
+        var referencePopulation = 0
+        var state = UInt64(leafCount) &* 0x9e37_79b9_7f4a_7c15
+        func advance() {
+          state = state &* 6364136223846793005 &+ 1442695040888963407
+        }
+        func referenceRank(before bit: Int) -> Int {
+          var result = 0
+          let fullWords = bit / 64
+          for index in 0..<fullWords { result += reference[index].nonzeroBitCount }
+          let inside = bit & 63
+          if inside != 0 {
+            result += (reference[fullWords] & ((UInt64(1) << UInt64(inside)) - 1)).nonzeroBitCount
+          }
+          return result
+        }
+        func referenceSelect(_ rank: Int) -> Int? {
+          var remaining = rank
+          for wordIndex in reference.indices {
+            let word = reference[wordIndex]
+            let population = word.nonzeroBitCount
+            if remaining >= population {
+              remaining -= population
+              continue
+            }
+            for offset in 0..<64 where word & (UInt64(1) << UInt64(offset)) != 0 {
+              if remaining == 0 { return wordIndex * 64 + offset }
+              remaining -= 1
+            }
+          }
+          return nil
+        }
+
+        exact = exact && bits.rank(before: 0) == 0
+        exact = exact && bits.rank(before: capacity) == 0
+        exact = exact && bits.rank(before: -1) == nil
+        exact = exact && bits.rank(before: capacity + 1) == nil
+        exact = exact && bits.select(0) == nil
+
+        for step in 0..<1_200 {
+          advance()
+          let bit = Int((state >> 33) % UInt64(capacity))
+          let referenceWord = bit / 64
+          let referenceMask = UInt64(1) << UInt64(bit & 63)
+          let referenceWasSet = reference[referenceWord] & referenceMask != 0
+          if (state & 0x4000) != 0 {
+            exact = bits.set(bit) && exact
+            reference[referenceWord] |= referenceMask
+            if !referenceWasSet { referencePopulation += 1 }
+          } else {
+            exact = bits.clear(bit) && exact
+            reference[referenceWord] &= ~referenceMask
+            if referenceWasSet { referencePopulation -= 1 }
+          }
+
+          advance()
+          let query = step % 5 == 0
+            ? capacity
+            : Int((state >> 32) % UInt64(capacity + 1))
+          let expectedRank = referenceRank(before: query)
+          exact = exact && bits.rank(before: query) == expectedRank
+
+          let population = referencePopulation
+          if population != 0 {
+            advance()
+            let rank = Int((state >> 35) % UInt64(population))
+            exact = exact && bits.select(rank) == referenceSelect(rank)
+            if let selected = bits.select(rank) {
+              exact = exact && bits.rank(before: selected) == rank
+            } else {
+              exact = false
+            }
+          }
+          exact = exact && bits.select(population) == nil
+        }
+      }
+    }
+  }
+  #expect(exact)
+}
+
+/// Benchmark: rank/select use the population tree rather than scanning leaf
+/// storage. The large bitmap is 65,536 times wider than the small one; a
+/// leaf scan would grow by that factor, while the tree adds only a few fixed
+/// 64-way levels.
+@Test func fixedSummaryBitsetRankSelectCostDoesNotScanCapacity() {
+  let clock = ContinuousClock()
+  let probes = 100_000
+  var exact = true
+  func measure(leafCount: Int) -> Duration {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    var best: Duration?
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("summary rank/select benchmark storage was refused")
+          return
+        }
+        let high = leafCount * 64 - 1
+        exact = bits.set(high) && exact
+        for _ in 0..<5 {
+          var hits = 0
+          let elapsed = clock.measure {
+            for _ in 0..<probes {
+              if bits.rank(before: high) == 0, bits.select(0) == high { hits += 1 }
+            }
+          }
+          exact = hits == probes && exact
+          best = best.map { min($0, elapsed) } ?? elapsed
+        }
+      }
+    }
+    guard let best else {
+      Issue.record("summary rank/select benchmark did not run")
+      return .zero
+    }
+    return best
+  }
+  let small = measure(leafCount: 1)
+  let large = measure(leafCount: 1 << 16)
+  print("summary rank/select: \(probes) pairs in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(exact && large < small * 24 + .milliseconds(10))
+}

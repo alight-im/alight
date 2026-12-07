@@ -70,3 +70,161 @@ private struct DoublyRecord: IntrusiveDoublyNode {
   // fails closed instead of creating two writers for the same links.
   if case .some = IntrusiveDoublyList(nodes: storage) { Issue.record("attached pool accepted") }
 }
+
+@Test func doublyListPositionalInsertionAndReorderingPreserveNeighbors() {
+  let storage = UnsafeMutableBufferPointer<DoublyRecord>.allocate(capacity: 4)
+  defer { storage.deallocate() }
+  for i in 0..<4 { storage[i] = DoublyRecord(payload: UInt64(i)) }
+  guard var list = IntrusiveDoublyList(nodes: storage) else {
+    Issue.record("init")
+    return
+  }
+  if !list.append(0) || !list.append(2) { Issue.record("initial append") }
+  if !list.insert(1, after: 0) { Issue.record("insert after head") }
+  if !list.insert(3, before: 2) { Issue.record("insert before tail") }
+  if list.count != 4 || list.next(after: 0) != 1 || list.next(after: 1) != 3
+    || list.previous(before: 2) != 3 || !list.validate()
+  {
+    Issue.record("positional insertion order")
+  }
+  if list.insert(1, after: 0) || list.insert(9, after: 0) || list.insert(-1, before: 0) {
+    Issue.record("invalid positional insertion accepted")
+  }
+  if !list.moveToFront(2) { Issue.record("move to front") }
+  if list.first != 2 || list.next(after: 2) != 0 || !list.validate() {
+    Issue.record("front order")
+  }
+  if !list.moveToBack(0) { Issue.record("move to back") }
+  if list.last != 0 || list.previous(before: 0) != 3 || list.count != 4 || !list.validate() {
+    Issue.record("back order")
+  }
+  if list.moveToFront(9) || list.moveToBack(-1) { Issue.record("foreign move accepted") }
+  if !list.remove(3) || !list.remove(0) { Issue.record("detached-anchor fixture removal") }
+  let countBeforeRefusals = list.count
+  if list.insert(0, after: 3) || list.insert(0, before: 3) {
+    Issue.record("detached anchor accepted")
+  }
+  if list.count != countBeforeRefusals || !list.validate() {
+    Issue.record("refused positional insertion mutated the list")
+  }
+}
+
+/// Positional insertion and reordering are ownership operations, not merely
+/// endpoint operations. Compare random operation sequences with a plain array
+/// model whose elements are the same pool indices; every refused operation
+/// must leave both representations untouched.
+@Test func doublyListPositionalOperationsMatchArrayModelUnderChurn() {
+  let capacity = 32
+  let storage = UnsafeMutableBufferPointer<DoublyRecord>.allocate(capacity: capacity)
+  defer { storage.deallocate() }
+  for i in 0..<capacity { storage[i] = DoublyRecord(payload: UInt64(i)) }
+  guard var list = IntrusiveDoublyList(nodes: storage) else {
+    Issue.record("init")
+    return
+  }
+
+  var active = [Bool](repeating: false, count: capacity)
+  var model: [Int] = []
+  var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+  func random() -> UInt64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+  }
+  func randomIndex() -> Int { Int(random() % UInt64(capacity)) }
+  func randomActive() -> Int? {
+    guard !model.isEmpty else { return nil }
+    return model[Int(random() % UInt64(model.count))]
+  }
+
+  for step in 0..<2_500 {
+    switch random() % 8 {
+    case 0:
+      let index = randomIndex()
+      let expected = !active[index]
+      if list.append(index) != expected { Issue.record("append mismatch at \(step)") }
+      if expected {
+        active[index] = true
+        model.append(index)
+      }
+    case 1:
+      let index = randomIndex()
+      let expected = !active[index]
+      if list.prepend(index) != expected { Issue.record("prepend mismatch at \(step)") }
+      if expected {
+        active[index] = true
+        model.insert(index, at: 0)
+      }
+    case 2, 3:
+      let index = randomIndex()
+      guard let anchor = randomActive(), index != anchor, !active[index] else { continue }
+      let after = random() % 2 == 0
+      let inserted =
+        after ? list.insert(index, after: anchor) : list.insert(index, before: anchor)
+      if !inserted { Issue.record("positional insertion refused at \(step)") }
+      active[index] = true
+      if let position = model.firstIndex(of: anchor) {
+        model.insert(index, at: after ? position + 1 : position)
+      } else {
+        Issue.record("model anchor missing")
+      }
+    case 4:
+      guard let index = randomActive() else { continue }
+      if !list.moveToFront(index) { Issue.record("move-to-front refused at \(step)") }
+      if let position = model.firstIndex(of: index) {
+        model.remove(at: position)
+        model.insert(index, at: 0)
+      }
+    case 5:
+      guard let index = randomActive() else { continue }
+      if !list.moveToBack(index) { Issue.record("move-to-back refused at \(step)") }
+      if let position = model.firstIndex(of: index) {
+        model.remove(at: position)
+        model.append(index)
+      }
+    case 6:
+      guard let index = randomActive() else { continue }
+      if !list.remove(index) { Issue.record("remove refused at \(step)") }
+      active[index] = false
+      if let position = model.firstIndex(of: index) { model.remove(at: position) }
+    default:
+      if random() % 2 == 0 {
+        if let popped = list.popFirst() {
+          if model.isEmpty || model.first != popped {
+            Issue.record("pop-first identity at \(step)")
+          } else {
+            active[popped] = false
+            model.removeFirst()
+          }
+        } else if !model.isEmpty {
+          Issue.record("pop-first empty while model nonempty")
+        }
+      } else {
+        if let popped = list.popLast() {
+          if model.isEmpty || model.last != popped {
+            Issue.record("pop-last identity at \(step)")
+          } else {
+            active[popped] = false
+            model.removeLast()
+          }
+        } else if !model.isEmpty {
+          Issue.record("pop-last empty while model nonempty")
+        }
+      }
+    }
+
+    if list.count != model.count { Issue.record("count mismatch at \(step)") }
+    if !list.validate() { Issue.record("invalid after mutation at \(step)") }
+    if step % 37 == 0 {
+      var walked: [Int] = []
+      var cursor = list.first
+      while let index = cursor {
+        walked.append(index)
+        cursor = list.next(after: index)
+      }
+      if walked != model { Issue.record("order mismatch at \(step): \(walked) != \(model)") }
+      if !list.validate() { Issue.record("validation failure at \(step)") }
+    }
+  }
+}

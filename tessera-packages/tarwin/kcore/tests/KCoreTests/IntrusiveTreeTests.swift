@@ -81,14 +81,14 @@ private struct TreeRecord: IntrusiveTreeNode {
     #expect(backward == Array(keys.sorted().reversed()))
 
     guard let minimum = tree.minimum(), let maximum = tree.maximum() else { Issue.record(); return }
-    #expect(tree.predecessor(of: minimum) == nil)
-    #expect(tree.successor(of: maximum) == nil)
-    #expect(tree.successor(of: -1) == nil)
-    #expect(tree.predecessor(of: storage.count) == nil)
+    if tree.predecessor(of: minimum) != nil { Issue.record("minimum predecessor") }
+    if tree.successor(of: maximum) != nil { Issue.record("maximum successor") }
+    if tree.successor(of: -1) != nil { Issue.record("negative successor") }
+    if tree.predecessor(of: storage.count) != nil { Issue.record("oversized predecessor") }
     let removedMinimum = tree.remove(minimum)
     #expect(removedMinimum)
-    #expect(tree.successor(of: minimum) == nil)
-    #expect(tree.predecessor(of: minimum) == nil)
+    if tree.successor(of: minimum) != nil { Issue.record("detached successor") }
+    if tree.predecessor(of: minimum) != nil { Issue.record("detached predecessor") }
   }
 }
 
@@ -164,5 +164,133 @@ private struct TreeRecord: IntrusiveTreeNode {
     }
     let empty = tree.isEmpty
     #expect(empty)
+    if tree.count != 0 { Issue.record("count after drain") }
+  }
+}
+
+@Test func intrusiveTreePopulationEvidenceTracksPinnedCapacity() {
+  var nodes = [TreeRecord(treeKey: 30, payload: 0), TreeRecord(treeKey: 10, payload: 1)]
+  nodes.withUnsafeMutableBufferPointer { storage in
+    guard var tree = IntrusiveTree(nodes: storage) else { Issue.record(); return }
+    if tree.capacity != storage.count { Issue.record("capacity is not the pinned pool width") }
+    if !tree.isEmpty || tree.isFull { Issue.record("empty population evidence") }
+    if tree.lowerBound(of: 0) != nil || tree.upperBound(of: UInt64.max) != nil
+      || tree.floor(of: UInt64.max) != nil
+    {
+      Issue.record("empty boundary query found a node")
+    }
+    if !tree.insert(0) { Issue.record("first insertion") }
+    if tree.count != 1 || tree.isEmpty || tree.isFull { Issue.record("partial population evidence") }
+    if !tree.insert(1) { Issue.record("final insertion") }
+    if tree.count != storage.count || !tree.isFull { Issue.record("full population evidence") }
+    if !tree.remove(0) { Issue.record("population removal") }
+    if tree.count != 1 || tree.isFull { Issue.record("post-removal population evidence") }
+    if !tree.validate() { Issue.record("population validation") }
+  }
+}
+
+@Test func intrusiveTreeBoundaryQueriesUseExactKeyOrder() {
+  let keys: [UInt64] = [80, 20, 60, 40]
+  var nodes = keys.enumerated().map { TreeRecord(treeKey: $0.element, payload: UInt64($0.offset)) }
+  nodes.withUnsafeMutableBufferPointer { storage in
+    guard var tree = IntrusiveTree(nodes: storage) else { Issue.record(); return }
+    for index in storage.indices {
+      let inserted = tree.insert(index)
+      #expect(inserted)
+    }
+    if tree.count != keys.count { Issue.record("boundary fixture count") }
+    func key(_ index: Int?) -> UInt64? {
+      guard let index else { return nil }
+      return storage[index].treeKey
+    }
+    if key(tree.lowerBound(of: 0)) != 20 { Issue.record("lower bound 0") }
+    if key(tree.lowerBound(of: 20)) != 20 { Issue.record("lower bound exact") }
+    if key(tree.lowerBound(of: 21)) != 40 { Issue.record("lower bound gap") }
+    if tree.lowerBound(of: 81) != nil { Issue.record("lower bound past end") }
+    if key(tree.upperBound(of: 0)) != 20 { Issue.record("upper bound 0") }
+    if key(tree.upperBound(of: 20)) != 40 { Issue.record("upper bound exact") }
+    if key(tree.upperBound(of: 79)) != 80 { Issue.record("upper bound gap") }
+    if tree.upperBound(of: 80) != nil { Issue.record("upper bound past end") }
+    if tree.floor(of: 19) != nil { Issue.record("floor before start") }
+    if key(tree.floor(of: 20)) != 20 { Issue.record("floor exact") }
+    if key(tree.floor(of: 79)) != 60 { Issue.record("floor gap") }
+    if key(tree.floor(of: UInt64.max)) != 80 { Issue.record("floor maximum") }
+  }
+}
+
+/// Boundary selection is the part of an ordered tree a sorted exact-match
+/// search cannot replace. Under random insertion and removal, compare every
+/// lower bound, strict upper bound and floor answer with a sorted-array
+/// reference over the live key set, including queries between keys and at the
+/// integer edges.
+@Test func intrusiveTreeBoundaryQueriesMatchSortedReferenceUnderChurn() {
+  let capacity = 192
+  var nodes = (0..<capacity).map {
+    TreeRecord(treeKey: UInt64($0 * 8), payload: UInt64($0))
+  }
+  nodes.withUnsafeMutableBufferPointer { storage in
+    guard var tree = IntrusiveTree(nodes: storage) else { Issue.record(); return }
+    var active = [Bool](repeating: false, count: capacity)
+    var liveCount = 0
+    var state: UInt64 = 0x243f_6a88_85a3_08d3
+    func random() -> UInt64 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      return state
+    }
+    func sortedKeys() -> [UInt64] {
+      var keys: [UInt64] = []
+      for index in 0..<capacity where active[index] { keys.append(storage[index].treeKey) }
+      return keys.sorted()
+    }
+    func answerKey(_ index: Int?) -> UInt64? {
+      guard let index else { return nil }
+      return storage[index].treeKey
+    }
+
+    for step in 0..<4_000 {
+      let index = Int(random() % UInt64(capacity))
+      if random() & 1 == 0 {
+        let expected = !active[index]
+        if tree.insert(index) != expected { Issue.record("insert mismatch at \(step)") }
+        if expected {
+          active[index] = true
+          liveCount += 1
+        }
+      } else {
+        let expected = active[index]
+        if tree.remove(index) != expected { Issue.record("remove mismatch at \(step)") }
+        if expected {
+          active[index] = false
+          liveCount -= 1
+        }
+      }
+      if tree.count != liveCount { Issue.record("count mismatch at \(step)") }
+
+      if step % 17 == 0 {
+        let keys = sortedKeys()
+        let probe: UInt64
+        switch step % 5 {
+        case 0: probe = 0
+        case 1: probe = UInt64.max
+        default: probe = random() % UInt64(capacity * 8 + 16)
+        }
+        let expectedLower = keys.first { $0 >= probe }
+        let expectedUpper = keys.first { $0 > probe }
+        let expectedFloor = keys.last { $0 <= probe }
+        if answerKey(tree.lowerBound(of: probe)) != expectedLower {
+          Issue.record("lower bound mismatch at \(step) probe \(probe)")
+        }
+        if answerKey(tree.upperBound(of: probe)) != expectedUpper {
+          Issue.record("upper bound mismatch at \(step) probe \(probe)")
+        }
+        if answerKey(tree.floor(of: probe)) != expectedFloor {
+          Issue.record("floor mismatch at \(step) probe \(probe)")
+        }
+      }
+      if step % 211 == 0, !tree.validate() { Issue.record("invalid tree at \(step)") }
+    }
+    if !tree.validate() { Issue.record("final invalid") }
   }
 }

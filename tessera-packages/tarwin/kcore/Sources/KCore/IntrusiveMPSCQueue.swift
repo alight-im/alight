@@ -1,7 +1,7 @@
 /// Result of one consumer attempt on an intrusive multi-producer/single-consumer
 /// queue.
 @unsafe
-public enum KernelIntrusiveMPSCDequeue: Equatable {
+public enum KernelIntrusiveMPSCDequeue: @unsafe Equatable {
   /// No node is currently linked and no producer's link publication is known
   /// to be in flight.
   case empty
@@ -14,6 +14,28 @@ public enum KernelIntrusiveMPSCDequeue: Equatable {
   /// transfers entirely to the consumer.
   case node(
     UnsafeMutablePointer<KernelIntrusiveMPSCNode>, payload: UInt64)
+
+  /// Compare two dequeue outcomes. Pointer equality is an address comparison
+  /// only: it neither dereferences nor retains the node, and it exists so
+  /// tests and diagnostic state machines can compare outcomes without
+  /// reimplementing the enum's shape. The strict-memory-safety proof is
+  /// explicit because the payload type is unsafe even though comparison does
+  /// not access the memory it names.
+  // Invariant: every unsafe typed value is only pattern-matched or compared
+  // by address inside the marked expressions; no node memory is dereferenced.
+  @_semantics("tarwin.context.any")
+  public static func == (
+    left: KernelIntrusiveMPSCDequeue, right: KernelIntrusiveMPSCDequeue
+  ) -> Bool {
+    switch (unsafe left, unsafe right) {
+    case (.empty, .empty), (.busy, .busy):
+      return true
+    case let (.node(leftNode, payload: leftPayload), .node(rightNode, payload: rightPayload)):
+      return unsafe leftNode == rightNode && leftPayload == rightPayload
+    default:
+      return false
+    }
+  }
 }
 
 /// The fixed link cell of `KernelIntrusiveMPSCQueue`. The cell is normally

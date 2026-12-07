@@ -85,7 +85,7 @@ final class Host: @unchecked Sendable {
     [(lane: ExceptionDestination, exchange: UInt64, handler: UInt64, address: UInt64)] = []
   /// Every crash the crash handler recorded.
   private var threadObjects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
-  private(set) var crashes: [(thread: UInt64, address: UInt64, code: UInt16?)] = []
+  private(set) var crashes: [(thread: UInt64, address: UInt64, code: UInt16?, process: UInt64)] = []
   /// Every crash report written to a process's reporter, in order, with how
   /// many crashes the crash handler had recorded by then.
   private(set) var reports: [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] = []
@@ -263,7 +263,7 @@ final class Host: @unchecked Sendable {
   /// The exception messages offered and the crashes recorded so far.
   func exceptionEvents() -> (
     offers: [(lane: ExceptionDestination, exchange: UInt64, handler: UInt64, address: UInt64)],
-    crashes: [(thread: UInt64, address: UInt64, code: UInt16?)]
+    crashes: [(thread: UInt64, address: UInt64, code: UInt16?, process: UInt64)]
   ) {
     condition.lock()
     defer { condition.unlock() }
@@ -715,7 +715,15 @@ extension Host.Machine: ExceptionMachine {
     return host.onOffer?(lane, exchange, koid) ?? true
   }
   func recordCrash(_ message: borrowing ExceptionMessage) {
-    let entry = (message.threadKoid, message.faultingAddress, message.tirRuntimeCode)
+    let entry = (thread: message.threadKoid, address: message.faultingAddress, code: message.tirRuntimeCode, process: message.processKoid)
+    host.record { $0.crashes.append(entry) }
+  }
+
+  func recordCrash(
+    _ message: borrowing ExceptionMessage,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
+    let entry = (thread: message.threadKoid, address: message.faultingAddress, code: message.tirRuntimeCode, process: process.pointee.koid)
     host.record { $0.crashes.append(entry) }
   }
   func sendCrashReport(
@@ -732,7 +740,10 @@ extension Host.Machine: ExceptionMachine {
 }
 
 extension Host.Machine: MemoryErrorMachine {
-  func recordMemoryErrorCrash(_ evidence: borrowing MemoryErrorCrashEvidence) {
+  func recordMemoryErrorCrash(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
     let entry = (evidence.threadKoid, evidence.processKoid, evidence.retiredPage)
     host.record { $0.memoryCrashes.append(entry) }
   }

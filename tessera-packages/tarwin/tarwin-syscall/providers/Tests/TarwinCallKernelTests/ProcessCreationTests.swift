@@ -243,6 +243,7 @@ final class ProcessCreationTests: XCTestCase {
     // Malformed options are refused before anything is resolved from them.
     XCTAssertEqual(code(kernel.call(TarwinCall.processCreate, fixture.arguments(flags: 4))), 1)
     XCTAssertEqual(code(kernel.call(TarwinCall.processCreate, fixture.arguments(reserved: 1))), 1)
+    XCTAssertEqual(code(kernel.call(TarwinCall.processCreate, fixture.arguments(source: 0x100))), 1)
     var outside = fixture.arguments()
     outside[2] = 8
     XCTAssertEqual(code(kernel.call(TarwinCall.processCreate, outside)), 1)

@@ -1,0 +1,393 @@
+import Foundation
+import KCore
+import Testing
+
+private struct ScaleDoublyRecord: IntrusiveDoublyNode {
+  var doublyLink = IntrusiveDoublyLink()
+}
+
+private struct ScaleTreeRecord: IntrusiveTreeNode {
+  var treeLink = IntrusiveTreeLink()
+  var treeKey: UInt64
+}
+
+private struct ScaleVectorAllocator: KernelAllocator {
+  var liveAllocations = 0
+
+  mutating func allocate(
+    size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext
+  ) -> UnsafeMutableRawPointer? {
+    guard size != 0, size <= UInt64(Int.max), alignment <= UInt64(Int.max) else { return nil }
+    let pointer = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: Int(alignment))
+    liveAllocations += 1
+    return pointer
+  }
+
+  mutating func allocateCounted(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext
+  ) -> UnsafeMutableRawPointer? { nil }
+
+  mutating func allocateUnique(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext
+  ) -> UnsafeMutableRawPointer? { nil }
+
+  mutating func reallocate(
+    _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
+    flags: KernelAllocationContext
+  ) -> UnsafeMutableRawPointer? { nil }
+
+  mutating func free(_ pointer: UnsafeMutableRawPointer) {
+    liveAllocations -= 1
+    pointer.deallocate()
+  }
+
+  mutating func retain(_ pointer: UnsafeMutableRawPointer) {}
+  mutating func release(_ pointer: UnsafeMutableRawPointer) {}
+  mutating func weakNew(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? { nil }
+  mutating func weakLoad(_ token: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? { nil }
+  mutating func weakRelease(_ token: UnsafeMutableRawPointer) {}
+}
+
+/// Splitmix64, the same avalanche mix kcore uses for integer keys: cheap
+/// spread-behavioral input for scale benchmarks without depending on the
+/// type under test.
+private func scaleMixed(_ state: inout UInt64) -> UInt64 {
+  state &+= 0x9e37_79b9_7f4a_7c15
+  var z = state
+  z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+  z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+  return z ^ (z >> 31)
+}
+
+private func nanoseconds(_ duration: ContinuousClock.Duration) -> Double {
+  Double(duration.components.seconds) * 1e9 + Double(duration.components.attoseconds) / 1e9
+}
+
+/// Positional insertion, removal and LRU movement must remain link-local:
+/// their cost cannot scan the unrelated population of the list. The large
+/// list has more cache footprint, so a bounded constant factor is allowed;
+/// a scan would grow with the 64-fold capacity ratio.
+@Test func doublyListPositionalOperationCostDoesNotFollowPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleDoublyRecord>.allocate(capacity: capacity)
+    defer { storage.deallocate() }
+    for index in storage.indices { storage[index] = ScaleDoublyRecord() }
+    guard var list = IntrusiveDoublyList(nodes: storage) else {
+      Issue.record("scale list refused")
+      return .infinity
+    }
+    for index in 1..<capacity where !list.append(index) {
+      Issue.record("scale append failed")
+    }
+    let anchor = capacity / 2
+    var best = Double.infinity
+    for _ in 0..<5 {
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if !list.insert(0, after: anchor) || !list.remove(0)
+            || !list.insert(0, before: anchor) || !list.remove(0)
+            || !list.moveToFront(anchor) || !list.moveToBack(anchor)
+          {
+            Issue.record("scale list operation failed")
+            return
+          }
+        }
+      }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 6))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 64, rounds: 20_000)
+  let large = cost(capacity: 4_096, rounds: 1_000)
+  print("doubly positional operations: \(small) ns at 64 nodes, \(large) ns at 4096 nodes")
+  #expect(large < small * 12 + 150)
+}
+
+/// Boundary queries may cost tree height, which is logarithmic in live node
+/// count, but must not scan unrelated leaves. Sixteen times the population
+/// adds only a few AVL levels, while a scan would cost sixteen times as much.
+@Test func intrusiveTreeBoundaryQueryCostFollowsHeightNotPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleTreeRecord>.allocate(capacity: capacity)
+    defer { storage.deallocate() }
+    for index in storage.indices {
+      storage[index] = ScaleTreeRecord(treeKey: UInt64(index * 4))
+    }
+    guard var tree = IntrusiveTree(nodes: storage) else {
+      Issue.record("scale tree refused")
+      return .infinity
+    }
+    for index in storage.indices where !tree.insert(index) {
+      Issue.record("scale tree insert failed")
+    }
+    let probe = UInt64(capacity * 2 - 1)
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if let index = tree.lowerBound(of: probe) { sink ^= index }
+          if let index = tree.upperBound(of: probe) { sink ^= index }
+          if let index = tree.floor(of: probe) { sink ^= index }
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 3))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 256, rounds: 50_000)
+  let large = cost(capacity: 4_096, rounds: 20_000)
+  print("tree boundary queries: \(small) ns at 256 nodes, \(large) ns at 4096 nodes")
+  #expect(large < small * 6 + 100)
+}
+
+/// Ordered insertion at the front legitimately shifts the live elements, but
+/// unused reserved capacity must not participate. Two vectors with the same
+/// live population and very different spare capacity therefore cost the same
+/// insert/remove pair. The allocator's backing is live for the whole pair.
+@Test func kernelVectorOrderedInsertionCostFollowsLiveElementsNotReservedCapacity() {
+  let clock = ContinuousClock()
+  func cost(liveCount: Int, reservedCapacity: Int, rounds: Int) -> Double {
+    var allocator = ScaleVectorAllocator()
+    var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0100)
+    guard vector.reserveCapacity(reservedCapacity, allocator: &allocator, context: .anyContext)
+    else {
+      Issue.record("vector reserve refused")
+      return .infinity
+    }
+    for value in 0..<liveCount {
+      guard vector.append(UInt64(value), allocator: &allocator, context: .anyContext) else {
+        Issue.record("vector append refused")
+        return .infinity
+      }
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      let elapsed = clock.measure {
+        for round in 0..<rounds {
+          let value = UInt64(liveCount + round)
+          if !vector.insert(value, at: 0, allocator: &allocator, context: .anyContext)
+            || vector.remove(at: 0) != value
+          {
+            Issue.record("vector scale operation failed")
+            return
+          }
+        }
+      }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 2))
+    }
+    vector.destroy(allocator: &allocator)
+    if allocator.liveAllocations != 0 { Issue.record("vector benchmark leaked storage") }
+    return best
+  }
+
+  let exact = cost(liveCount: 1_024, reservedCapacity: 1_025, rounds: 500)
+  let spare = cost(liveCount: 1_024, reservedCapacity: 65_536, rounds: 500)
+  print("vector ordered insertion: \(exact) ns with minimal spare, \(spare) ns with large reservation")
+  #expect(spare < exact * 4 + 100)
+}
+
+/// swapRemove touches only the removed slot and the last slot. The append
+/// that restores the population is also constant-position, so the pair must
+/// not scan the vector as its population grows.
+@Test func kernelVectorSwapRemoveCostDoesNotFollowPopulation() {
+  let clock = ContinuousClock()
+  func cost(count: Int, rounds: Int) -> Double {
+    var allocator = ScaleVectorAllocator()
+    var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0101)
+    guard vector.reserveCapacity(count, allocator: &allocator, context: .anyContext) else {
+      Issue.record("vector reserve refused")
+      return .infinity
+    }
+    for value in 0..<count {
+      guard vector.append(UInt64(value), allocator: &allocator, context: .anyContext) else {
+        Issue.record("vector append refused")
+        return .infinity
+      }
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          guard let removed = vector.swapRemove(at: 0) else {
+            Issue.record("vector swap remove failed")
+            return
+          }
+          let restoredIndex = vector.count
+          guard vector.insert(
+              removed, at: restoredIndex, allocator: &allocator, context: .anyContext)
+          else {
+            Issue.record("vector swap benchmark operation failed")
+            return
+          }
+        }
+      }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 2))
+    }
+    vector.destroy(allocator: &allocator)
+    if allocator.liveAllocations != 0 { Issue.record("vector benchmark leaked storage") }
+    return best
+  }
+
+  let small = cost(count: 64, rounds: 20_000)
+  let large = cost(count: 16_384, rounds: 2_000)
+  print("vector swap-remove/append: \(small) ns at 64 elements, \(large) ns at 16384 elements")
+  #expect(large < small * 12 + 150)
+}
+
+private struct ScaleHeapRecord: IntrusiveHeapNode {
+  var heapLink = IntrusiveHeapLink()
+  var heapPriority: UInt64
+}
+
+/// Insert, arbitrary removal, priority repair and pop all cost tree height
+/// through the reverse position index. Sixteen times the population adds four
+/// binary-heap levels, while a scan of the node pool or the position array
+/// would multiply cost by the population ratio. The steady-state mixture
+/// keeps the heap full of spread priorities so every operation really sifts.
+@Test func intrusiveHeapOperationCostFollowsHeightNotPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let nodeStorage = UnsafeMutableBufferPointer<ScaleHeapRecord>.allocate(capacity: capacity)
+    let positionStorage = UnsafeMutableBufferPointer<Int>.allocate(capacity: capacity)
+    defer {
+      nodeStorage.deallocate()
+      positionStorage.deallocate()
+    }
+    var state: UInt64 = UInt64(capacity) &* 0x9e37_79b9
+    for index in nodeStorage.indices {
+      nodeStorage[index] = ScaleHeapRecord(heapPriority: scaleMixed(&state))
+    }
+    guard var heap = IntrusiveMinHeap(nodes: nodeStorage, positions: positionStorage) else {
+      Issue.record("scale heap refused")
+      return .infinity
+    }
+    for index in nodeStorage.indices where !heap.insert(index) {
+      Issue.record("scale heap insert failed")
+    }
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for round in 0..<rounds {
+          let slot = round % capacity
+          // Reprioritize one attached node in place, remove and reinsert a
+          // second, then pop the minimum and reinsert it: five operations
+          // that must each stay height-bounded.
+          nodeStorage[slot].heapPriority = scaleMixed(&state)
+          if !heap.priorityDidChange(slot) {
+            Issue.record("scale heap repair failed")
+            return
+          }
+          let victim = (slot &+ capacity / 2 + 1) % capacity
+          if !heap.remove(victim) {
+            Issue.record("scale heap removal failed")
+            return
+          }
+          nodeStorage[victim].heapPriority = scaleMixed(&state)
+          if !heap.insert(victim) {
+            Issue.record("scale heap reinsertion failed")
+            return
+          }
+          guard let minimum = heap.popMinimum() else {
+            Issue.record("scale heap pop failed")
+            return
+          }
+          sink ^= minimum
+          nodeStorage[minimum].heapPriority = scaleMixed(&state)
+          if !heap.insert(minimum) {
+            Issue.record("scale heap pop reinsertion failed")
+            return
+          }
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 5))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 512, rounds: 4_000)
+  let large = cost(capacity: 8_192, rounds: 2_000)
+  print("heap mixed operations: \(small) ns at 512 nodes, \(large) ns at 8192 nodes")
+  #expect(large < small * 8 + 150)
+}
+
+/// AVL insertion and removal rebalance along one root path, so their cost is
+/// the tree's height. Sixteen times the population adds only a few levels;
+/// any scan of unrelated nodes would multiply cost by the population ratio.
+/// The churn keeps the tree at steady population with spread keys so every
+/// operation really descends and rebalances.
+@Test func intrusiveTreeInsertionAndRemovalCostFollowsHeightNotPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleTreeRecord>.allocate(capacity: capacity)
+    defer { storage.deallocate() }
+    var state: UInt64 = UInt64(capacity) &* 0xbf58_476d
+    // A shuffled key order keeps the AVL shape honest: sequential keys would
+    // still balance, but the mixture should not depend on insertion order.
+    var permutation = [Int](0..<capacity)
+    for index in stride(from: capacity - 1, through: 1, by: -1) {
+      let swap = Int(scaleMixed(&state) % UInt64(index + 1))
+      permutation.swapAt(index, swap)
+    }
+    for index in storage.indices {
+      storage[index] = ScaleTreeRecord(treeKey: UInt64(permutation[index] * 4))
+    }
+    guard var tree = IntrusiveTree(nodes: storage) else {
+      Issue.record("scale tree refused")
+      return .infinity
+    }
+    var population = 0
+    for index in 0..<(capacity / 2) {
+      if !tree.insert(index) {
+        Issue.record("scale tree insert failed")
+        return .infinity
+      }
+      population += 1
+    }
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for round in 0..<rounds {
+          // Retire a live slot and readmit it under a changed key, twice per
+          // round at opposite ends of the slot range: the population stays
+          // constant, the keys stay unique because each slot owns one base
+          // value spaced four apart with only a sub-spacing offset added, and
+          // the changing keys force real descents and rebalancing.
+          for lane in 0..<2 {
+            let retired = (round + lane * capacity / 4) % (capacity / 2)
+            if !tree.remove(retired) {
+              Issue.record("scale tree removal failed")
+              return
+            }
+            storage[retired].treeKey =
+              UInt64(permutation[retired] * 4) &+ UInt64((round + lane) % 3)
+            if !tree.insert(retired) {
+              Issue.record("scale tree insertion failed")
+              return
+            }
+          }
+          sink ^= tree.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 4))
+    }
+    if tree.count != population { Issue.record("scale tree population drifted") }
+    return best
+  }
+
+  let small = cost(capacity: 512, rounds: 2_000)
+  let large = cost(capacity: 8_192, rounds: 1_000)
+  print("tree insertion/removal: \(small) ns at 256 live nodes, \(large) ns at 4096 live nodes")
+  #expect(large < small * 8 + 150)
+}

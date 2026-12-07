@@ -93,7 +93,29 @@ enum SILEvent {
   case apply(callee: SILValue, arguments: [SILValue], position: SourcePosition?)
   /// Construction of `KernelAllocationContext.sleepable`.
   case sleepingFlags(position: SourcePosition?)
-  case floatingPoint(position: SourcePosition?)
+  /// A mention of a floating-point or vector type. `terminator` marks the
+  /// mentions of a `return` or `throw` instruction: handing a result to the
+  /// caller is a use the section 8.1 rule counts, but it is not evidence
+  /// about where inside the body the section 12.10 bracket's restore may
+  /// stand, because a correctly bracketed function restores before it
+  /// returns toward its caller.
+  case floatingPoint(position: SourcePosition?, terminator: Bool)
+}
+
+/// One SIL basic block as control-flow evidence. Events remain in the
+/// function's flat event vector; the range is this block's slice of that
+/// vector. Successors are the labels named by the block terminator.
+/// `exitsFunction` marks `return` and `throw`, the terminators through which
+/// control reaches a caller. `stopsWithoutReturn` marks `unreachable`, which
+/// ends the path without user execution and therefore cannot owe the restore
+/// half of the floating-point contract; a successorless block with neither
+/// property is malformed fallthrough and remains fail-closed evidence.
+struct SILBasicBlock {
+  var label: String
+  var eventRange: Range<Int>
+  var successors: [String]
+  var exitsFunction: Bool
+  var stopsWithoutReturn: Bool
 }
 
 public struct SILFunction {
@@ -106,6 +128,7 @@ public struct SILFunction {
   public var hasBody: Bool
   var genericParameters: [String] = []
   var events: [SILEvent] = []
+  var basicBlocks: [SILBasicBlock] = []
 
   /// A C or assembly symbol: nothing Swift mangled it.
   public var isForeign: Bool { !(symbol.hasPrefix("$s") || symbol.hasPrefix("$e")) }
@@ -406,6 +429,21 @@ struct SILParser {
     var memoryContents: [Int: SILMemoryContent] = [:]
     var index = start + 1
     var firstBlock = true
+    var blockLabel: String?
+    var blockStart = 0
+    var blockSuccessors: [String] = []
+    var blockExitsFunction = false
+    var blockStopsWithoutReturn = false
+
+    func closeBlock(end: Int) {
+      guard let label = blockLabel else { return }
+      result.basicBlocks.append(
+        SILBasicBlock(
+          label: label, eventRange: blockStart..<end, successors: blockSuccessors,
+          exitsFunction: blockExitsFunction, stopsWithoutReturn: blockStopsWithoutReturn))
+      blockLabel = nil
+    }
+
     while index < lines.count {
       let raw = lines[index]
       if raw.hasPrefix("} // end sil function") { break }
@@ -413,8 +451,14 @@ struct SILParser {
       index += 1
       if text.isEmpty || text.hasPrefix("//") { continue }
       if text.hasPrefix("bb") {
+        closeBlock(end: result.events.count)
+        blockLabel = SILParser.basicBlockLabel(in: text)
+        blockStart = result.events.count
+        blockSuccessors = []
+        blockExitsFunction = false
+        blockStopsWithoutReturn = false
         if SILParser.mentionsFloatingPoint(text) {
-          result.events.append(.floatingPoint(position: result.position))
+          result.events.append(.floatingPoint(position: result.position, terminator: false))
         }
         if firstBlock {
           for parameter in SILParser.blockParameters(in: text) {
@@ -427,12 +471,99 @@ struct SILParser {
         }
         continue
       }
+      let opcode = SILParser.opcode(in: text)
+      if SILParser.transfersControl(opcode) {
+        blockSuccessors = SILParser.basicBlockReferences(in: text)
+      }
+      if opcode == "return" || opcode == "throw" {
+        blockExitsFunction = true
+      }
+      if opcode == "unreachable" {
+        blockStopsWithoutReturn = true
+      }
       instruction(
         text, into: &result, values: &values, memoryBases: &memoryBases,
         memoryContents: &memoryContents)
     }
+    closeBlock(end: result.events.count)
     functions.append(result)
     return index + 1
+  }
+
+  /// The opcode of an instruction, skipping an SSA result assignment.
+  static func opcode(in line: Line) -> String {
+    var cursor = line.bytes.startIndex
+    if let equals = line.find(" = "),
+      line.bytes[cursor] == 0x25 || line.bytes[cursor] == 0x28
+    {
+      cursor = equals + 3
+    }
+    var end = cursor
+    while end < line.bytes.endIndex, line.bytes[end] != 0x20 { end += 1 }
+    var opcode = line.string(cursor..<end)
+    // Zero-operand terminators carry their debug location after a comma
+    // without an intervening operand (`unreachable, loc ...`).
+    if opcode.hasSuffix(",") { opcode.removeLast() }
+    return opcode
+  }
+
+  /// The label of `bbN` or `bbN(parameters):`.
+  static func basicBlockLabel(in line: Line) -> String? {
+    guard line.hasPrefix("bb") else { return nil }
+    var end = line.bytes.startIndex + 2
+    while end < line.bytes.endIndex, isIdentifierByte(line.bytes[end]) { end += 1 }
+    guard end > line.bytes.startIndex + 2 else { return nil }
+    return line.string(line.bytes.startIndex..<end)
+  }
+
+  /// Whether the opcode is a terminator whose target labels matter to a
+  /// control-flow proof. `try_apply` is both an application and such a
+  /// terminator; the context checks consume its apply event while the
+  /// control-flow checks consume its normal and error edges.
+  static func transfersControl(_ opcode: String) -> Bool {
+    switch opcode {
+    case "br", "cond_br", "switch_enum", "switch_enum_addr", "switch_value",
+      "dynamic_method_br", "checked_cast_br", "checked_cast_addr_br", "try_apply":
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// Basic-block labels referenced by a terminator, in the order printed.
+  /// Labels in SIL are numeric `bbN` tokens; restricting the scan to that
+  /// shape keeps type and identifier text from becoming control flow.
+  static func basicBlockReferences(in line: Line) -> [String] {
+    var result: [String] = []
+    let end = line.find(" // ") ?? line.bytes.endIndex
+    var cursor = line.bytes.startIndex
+    while cursor + 2 < end {
+      guard line.bytes[cursor] == 0x62, line.bytes[cursor + 1] == 0x62,
+        line.bytes[cursor + 2] >= 0x30, line.bytes[cursor + 2] <= 0x39
+      else {
+        cursor += 1
+        continue
+      }
+      if cursor > line.bytes.startIndex {
+        let before = line.bytes[cursor - 1]
+        if isIdentifierByte(before) || before == 0x25 || before == 0x24 {
+          cursor += 1
+          continue
+        }
+      }
+      var targetEnd = cursor + 2
+      while targetEnd < end, line.bytes[targetEnd] >= 0x30, line.bytes[targetEnd] <= 0x39 {
+        targetEnd += 1
+      }
+      if targetEnd < end, isIdentifierByte(line.bytes[targetEnd]) {
+        cursor = targetEnd + 1
+        continue
+      }
+      let label = line.string(cursor..<targetEnd)
+      if !result.contains(label) { result.append(label) }
+      cursor = targetEnd
+    }
+    return result
   }
 
   /// Every `%N` on the line from `start`, stopping at the trailing comment.
@@ -591,7 +722,10 @@ struct SILParser {
     let isLiteral = opcode == "string_literal"
     let position = SILParser.position(in: text)
     if !isLiteral, SILParser.mentionsFloatingPoint(text) {
-      function.events.append(.floatingPoint(position: position ?? function.position))
+      function.events.append(
+        .floatingPoint(
+          position: position ?? function.position,
+          terminator: opcode == "return" || opcode == "throw"))
     }
     let commentStart = isLiteral ? text.bytes.endIndex : (text.find(" // ") ?? text.bytes.endIndex)
     let typeStart = text.find(" : $", from: opcodeEnd) ?? commentStart

@@ -22,8 +22,23 @@ public protocol IntrusiveTreeNode {
 public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
   private let nodes: UnsafeMutableBufferPointer<Node>
   private var root = -1
+  /// Number of attached nodes. The count is exact population evidence: it is
+  /// maintained only after the structural insertion or removal succeeds and
+  /// is independently checked by `validate`.
+  public private(set) var count = 0
+  /// Whether no nodes are attached.
   @_semantics("tarwin.context.any")
-  public var isEmpty: Bool { root == -1 }
+  public var isEmpty: Bool { count == 0 }
+  /// Number of node slots in the caller-pinned pool. Reaching this population
+  /// does not allocate; further insertions simply have no detached slot to
+  /// accept unless the caller supplies a larger pool and constructs a new owner.
+  // Invariant: Reads only a buffer's count, never the memory behind it.
+  @_semantics("tarwin.context.any")
+  public var capacity: Int { unsafe nodes.count }
+  /// Whether every caller-pinned node slot is attached.
+  // Invariant: Reads only a buffer's count, never the memory behind it.
+  @_semantics("tarwin.context.any")
+  public var isFull: Bool { unsafe count == nodes.count }
 
   /// Pin and exclusively serialize the node pool for the tree's lifetime.
   /// Only this tree may change tree links; remove every node before reuse.
@@ -195,6 +210,75 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
     return index
   }
 
+  /// First node whose key is greater than or equal to `key`, in O(height).
+  /// This is the ordered insertion and range-start primitive: unlike exact
+  /// `find`, it identifies where a key absent from the tree belongs without
+  /// scanning unrelated nodes.
+  // Invariant: `nodes` is the pinned exclusive pool of the initializer
+  // contract. Every cursor starts as `root` or a child link of an attached
+  // node, both range-checked at insertion; negative absence ends the walk.
+  @_semantics("tarwin.context.any")
+  public func lowerBound(of key: UInt64) -> Int? {
+    var cursor = root
+    var candidate = -1
+    while cursor >= 0 {
+      let nodeKey = unsafe nodes[cursor].treeKey
+      if key == nodeKey { return cursor }
+      if key < nodeKey {
+        candidate = cursor
+        cursor = unsafe nodes[cursor].treeLink.left
+      } else {
+        cursor = unsafe nodes[cursor].treeLink.right
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// First node whose key is strictly greater than `key`, in O(height). The
+  /// half-open upper boundary it forms with `lowerBound` is exact for range
+  /// scans and duplicate-free insertion positioning.
+  // Invariant: `nodes` is the pinned exclusive pool of the initializer
+  // contract. Every cursor starts as `root` or a child link of an attached
+  // node, both range-checked at insertion; negative absence ends the walk.
+  @_semantics("tarwin.context.any")
+  public func upperBound(of key: UInt64) -> Int? {
+    var cursor = root
+    var candidate = -1
+    while cursor >= 0 {
+      let nodeKey = unsafe nodes[cursor].treeKey
+      if key < nodeKey {
+        candidate = cursor
+        cursor = unsafe nodes[cursor].treeLink.left
+      } else {
+        cursor = unsafe nodes[cursor].treeLink.right
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Last node whose key is less than or equal to `key`, in O(height). This
+  /// is the containment query of an ordered allocator or interval index when
+  /// the exact start key may not be present.
+  // Invariant: `nodes` is the pinned exclusive pool of the initializer
+  // contract. Every cursor starts as `root` or a child link of an attached
+  // node, both range-checked at insertion; negative absence ends the walk.
+  @_semantics("tarwin.context.any")
+  public func floor(of key: UInt64) -> Int? {
+    var cursor = root
+    var candidate = -1
+    while cursor >= 0 {
+      let nodeKey = unsafe nodes[cursor].treeKey
+      if key == nodeKey { return cursor }
+      if key < nodeKey {
+        cursor = unsafe nodes[cursor].treeLink.left
+      } else {
+        candidate = cursor
+        cursor = unsafe nodes[cursor].treeLink.right
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
   /// In-order successor of an attached pool node in O(height). This is the
   /// ordered traversal primitive needed by range-oriented kernel collections;
   /// it performs no allocation and does not copy node storage.
@@ -268,6 +352,7 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
     guard root >= 0 else {
       unsafe nodes[index].treeLink.parent = -1
       root = index
+      count = 1
       return true
     }
     var parent = -1
@@ -290,6 +375,7 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
       unsafe nodes[parent].treeLink.right = index
     }
     rebalanceUpward(from: parent)
+    count += 1
     return true
   }
 
@@ -351,6 +437,7 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
       unsafe nodes[successor].treeLink.height = unsafe nodes[index].treeLink.height
     }
     unsafe nodes[index].treeLink = IntrusiveTreeLink()
+    count -= 1
     if repair >= 0 { rebalanceUpward(from: repair) }
     return true
   }
@@ -366,33 +453,39 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
   /// height is logarithmic; recursion depth is statically bounded above.
   @_semantics("tarwin.context.any")
   public func validate() -> Bool {
-    // Depths 0 through `maximumHeight` each hold one activation.
+    // Depths 0 through `maximumHeight` each hold one activation. The return
+    // is the exact subtree population, or -1 for the first invariant failure;
+    // population is part of validation because `count` is externally visible
+    // evidence rather than a hint.
     // Invariant: Called only with `root` or a child link of an attached node,
     // both range-checked at insertion; negative (absent) indices return before
     // the pool is read.
     @_semantics("tarwin.context.any")
     @_semantics("tarwin.recursion.bound.91")
-    func check(_ index: Int, lower: UInt64?, upper: UInt64?, depth: Int) -> Bool {
-      if index < 0 { return true }
-      guard depth < Self.maximumHeight else { return false }
+    func checkedPopulation(_ index: Int, lower: UInt64?, upper: UInt64?, depth: Int) -> Int {
+      if index < 0 { return 0 }
+      guard depth < Self.maximumHeight else { return -1 }
       let key = unsafe nodes[index].treeKey
-      if let lower, key <= lower { return false }
-      if let upper, key >= upper { return false }
+      if let lower, key <= lower { return -1 }
+      if let upper, key >= upper { return -1 }
       let left = unsafe nodes[index].treeLink.left
       let right = unsafe nodes[index].treeLink.right
-      if unsafe left >= 0 && nodes[left].treeLink.parent != index { return false }
-      if unsafe right >= 0 && nodes[right].treeLink.parent != index { return false }
+      if unsafe left >= 0 && nodes[left].treeLink.parent != index { return -1 }
+      if unsafe right >= 0 && nodes[right].treeLink.parent != index { return -1 }
       let lh = unsafe left >= 0 ? nodes[left].treeLink.height : 0
       let rh = unsafe right >= 0 ? nodes[right].treeLink.height : 0
       guard abs(lh - rh) <= 1, unsafe nodes[index].treeLink.height == 1 + max(lh, rh) else {
-        return false
+        return -1
       }
-      return check(left, lower: lower, upper: key, depth: depth + 1)
-        && check(right, lower: key, upper: upper, depth: depth + 1)
+      let leftCount = checkedPopulation(left, lower: lower, upper: key, depth: depth + 1)
+      if leftCount < 0 { return -1 }
+      let rightCount = checkedPopulation(right, lower: key, upper: upper, depth: depth + 1)
+      if rightCount < 0 { return -1 }
+      return 1 + leftCount + rightCount
     }
     // Invariant: `root` is -1 or the index of an attached node, range-checked
     // when it was inserted; the negative case is tested first.
     if unsafe root >= 0 && nodes[root].treeLink.parent != -1 { return false }
-    return check(root, lower: nil, upper: nil, depth: 0)
+    return checkedPopulation(root, lower: nil, upper: nil, depth: 0) == count
   }
 }

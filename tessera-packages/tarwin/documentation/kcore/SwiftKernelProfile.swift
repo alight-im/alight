@@ -7,7 +7,7 @@ import DocKit
 enum SwiftKernelProfile {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The Swift kernel profile is the contract that lets Tarwin write kernel mechanism in Swift without importing the behavior of a hosted Swift process. Kernel code is Embedded Swift, compiled with implicit allocation disabled and strict memory safety where the package or image gate applies it. Only the Embedded Swift core library and the kernel's own machine support may link into the image. The profile is therefore not a style preference: it is the boundary that makes allocation, blocking, floating-point state, unwinding and stack use auditable.
+        The Swift kernel profile is the contract that lets Tarwin write kernel mechanism in Swift without importing the behavior of a hosted Swift process. Kernel code is Embedded Swift, compiled with implicit allocation disabled, strict memory safety and complete strict-concurrency checking where the package or image gate applies it. Only the Embedded Swift core library and the kernel's own machine support may link into the image. The profile is therefore not a style preference: it is the boundary that makes allocation, blocking, floating-point state, unwinding, data-race discipline and stack use auditable.
         """#)
 
         DocText(#"""
@@ -17,7 +17,7 @@ enum SwiftKernelProfile {
         DocText("Context vocabulary").docHeading(1).tocID("context-vocabulary")
 
         DocText(#"""
-        Swift has no user-defined declaration attribute suitable for this contract, so kernel code states facts with semantics strings that survive into SIL: @_semantics("tarwin.context.any") for @AnyContext, @_semantics("tarwin.context.sleepable") for explicit sleepable code, @_semantics("tarwin.floatingpoint") for @KernelFloatingPoint, and @_semantics("tarwin.recursion.bound.N") for a stated recursion bound. tarwin.context.any.asserted is an escape hatch that states the context without asking the checker to prove the body; it is evidence debt and must be justified by the composition that uses it.
+        Swift has no user-defined declaration attribute suitable for this contract, so kernel code states facts with semantics strings that survive into SIL: @_semantics("tarwin.context.any") for @AnyContext, @_semantics("tarwin.context.sleepable") for explicit sleepable code, @_semantics("tarwin.floatingpoint") for @KernelFloatingPoint, @_semantics("tarwin.floatingpoint.save") and @_semantics("tarwin.floatingpoint.restore") for the section 12.10 bracket's entry points, and @_semantics("tarwin.recursion.bound.N") for a stated recursion bound. tarwin.context.any.asserted is an escape hatch that states the context without asking the checker to prove the body; it is evidence debt and must be justified by the composition that uses it. Because the debt may sit in a dependency module the composition reads only as SIL, the checker emits its exact inventory with --emit-context-debt: one row per trusted symbol, distinguishing the semantics attribute form from the foreign anycontext annotation form, so a composition audits what it is trusting rather than grepping the sources it happens to own. The Embedded Swift core library's assumed context is not debt; it is the compiler's contract under section 8.2.
         """#)
 
         DocText(#"""
@@ -25,7 +25,7 @@ enum SwiftKernelProfile {
         """#)
 
         DocText(#"""
-        Assembly and C symbols cannot carry Swift attributes. Annotation files state anycontext <symbol> for foreign routines that never block and entry <symbol> for an assembly entry that transfers control to Swift where blocking is impossible. An entry with no analysed Swift definition is refused because the build has no body on which to prove the rule.
+        Assembly and C symbols cannot carry Swift attributes. Annotation files state anycontext <symbol> for foreign routines that never block, entry <symbol> for an assembly entry that transfers control to Swift where blocking is impossible, and fpsave <symbol> or fprestore <symbol> for an assembly routine that performs one half of the floating-point bracket. An entry with no analysed Swift definition is refused because the build has no body on which to prove the rule.
         """#)
 
         DocText("TARWIN-K0001: blocking context").docHeading(1).tocID("context-rule")
@@ -39,7 +39,7 @@ enum SwiftKernelProfile {
         """#)
 
         DocText(#"""
-        Function-value discipline is deliberately narrow. A direct function_ref call is a direct call even though SIL represents the callee as an SSA value. Once thin_to_thick_function, thick_to_thin_function, convert_function, convert_escape_to_noescape, partial_apply, copy_block, copy_block_without_escaping or one of the differentiation function-value instructions forms a function value, applying that value is not a direct call. Provenance conversions preserve the non-escaping bit and the identity of the body written at the call site, so representation changes cannot launder a sleeping closure past the pass-site check. Only a value representationally identical to a parameter declared non-escaping at the function boundary may be invoked as that parameter: convert_escape_to_noescape does not retroactively create the caller-side obligation for a parameter declared escaping, and a partial application is a new compiler-formed object even when it captures the parameter. Loading a function value back from memory keeps provenance only while the checker can prove one consistent store to a local slot whose address does not escape; an ambiguous or escaped slot is refused for the same reason. This prevents a sleeping callee from being laundered behind storage that the whole-program context proof cannot inspect.
+        Function-value discipline is deliberately narrow. A direct function_ref call is a direct call even though SIL represents the callee as an SSA value. Once thin_to_thick_function, thick_to_thin_function, convert_function, convert_escape_to_noescape, partial_apply, copy_block, copy_block_without_escaping or one of the differentiation function-value instructions forms a function value, applying that value is not a direct call. Provenance conversions preserve the non-escaping bit and the identity of the body written at the call site, so representation changes cannot launder a sleeping closure past the pass-site check. Only a value representationally identical to a parameter declared non-escaping at the function boundary may be invoked as that parameter: convert_escape_to_noescape does not retroactively create the caller-side obligation for a parameter declared escaping, and a partial application is a new compiler-formed object even when it captures the parameter. An @AnyContext primitive may forward that exact parameter to another @AnyContext primitive because every caller of the first boundary already owed the closure proof; a sleepable forwarder cannot make that claim and is still refused. Loading a function value back from memory keeps provenance only while the checker can prove one consistent store to a local slot whose address does not escape; an ambiguous or escaped slot is refused for the same reason. This prevents a sleeping callee from being laundered behind storage that the whole-program context proof cannot inspect.
         """#)
 
         DocText("TARWIN-K0002: recursion").docHeading(1).tocID("recursion-rule")
@@ -55,7 +55,7 @@ enum SwiftKernelProfile {
         DocText("TARWIN-K0003: unsafe invariants").docHeading(1).tocID("unsafe-rule")
 
         DocText(#"""
-        TARWIN-K0003 requires every unsafe expression to carry a nearby comment containing Invariant:. The comment belongs on the expression line, the first line of its statement, directly above that statement, or directly above an enclosing block up to the function, initializer, subscript or property. A comment on a type covers nothing because type layout does not by itself prove the lifetime, pinning, exclusivity, alignment or bounds of one access.
+        TARWIN-K0003 requires every unsafe expression to carry a nearby comment containing Invariant:. The comment belongs on the expression line, the first line of its statement, directly above that statement, or directly above an enclosing block up to the function, initializer, subscript or property. Multiline declarations and control statements keep that association when their opening brace is on a following line; formatting cannot move an unsafe access outside the invariant that was written for it. A comment on a type covers nothing because type layout does not by itself prove the lifetime, pinning, exclusivity, alignment or bounds of one access.
         """#)
 
         DocText(#"""
@@ -69,7 +69,21 @@ enum SwiftKernelProfile {
         """#)
 
         DocText(#"""
+        The marking alone is not the rule. Section 12.10 requires a marked function to bracket its use with the lazy save of the current user floating-point and vector state and to restore that state before any return, so the checker also holds the marking to the bracket. The bracket's entry points declare themselves: a Swift implementation carries @_semantics("tarwin.floatingpoint.save") or @_semantics("tarwin.floatingpoint.restore"), and an assembly routine is stated in an annotation file as fpsave <symbol> or fprestore <symbol>. A program that declares no complete bracket cannot satisfy the rule at all, so every marked function in it is refused rather than the marking being accepted as decoration. Over a declared bracket the checker reads the function's SIL basic blocks and terminators as a control-flow graph and follows the three bracket states — before save, inside the bracket and after restore — through every path, including merges and loops. A conditional path that never uses vector state may omit the whole bracket; a path that uses it must save first, and every path that leaves while a save is active must restore first. Merely forming a function_ref to the save or restore is not the bracket: the function value must be applied on that control-flow path, with statically known indirect provenance counted as the invocation it denotes. Use before the save, use after a restore and a control-flow path returning with the save unrestored are each refused. A return that hands a floating-point result to the caller is still use the type rule counts everywhere, but it is not evidence of misordering, because a correctly bracketed body restores before it returns.
+        """#)
+
+        DocText(#"""
+        This is the checkable core of the bracket rule, not a proof of it. What static control flow can refuse — no bracket at all, a save or restore never performed, use outside the bracket, a conditional path around either half and a cyclic path that returns to use after restore — it refuses; what it cannot see stays with the composition. The bracket operations themselves must be safe under nesting and interrupted kernel execution, kernel floating-point state must never leak into a user frame, and a bracket hidden behind an opaque function value remains the composition's contract to enforce. The scan's value is that the unbracketed cases are exactly how kernel vector state corruption has historically entered kernels: a path that uses vector registers with no save at all.
+        """#)
+
+        DocText(#"""
         General kernel code is compiled for general-purpose registers on architectures that offer such a mode. The lazy floating-point state machinery exists so a kernel path that genuinely needs vector or floating-point computation brackets it explicitly rather than corrupting the interrupted thread's state. An object scan that passes merely proves absence outside the allowed routines; it does not prove a bracket is correctly composed.
+        """#)
+
+        DocText("Checker cost discipline").docHeading(1).tocID("checker-cost")
+
+        DocText(#"""
+        The checker itself is held to the same cost discipline as the primitives it checks, because it runs in every kernel build over real compiler output. Violation accounting is iterative rather than recursive: an explicit machine on the heap walks each body once, pausing at inherited-context dependencies until they are computed, so deep reabstraction-thunk and accessor chains cannot exhaust whatever small thread stack a test runner or build daemon offers. Bodies shared through the call graph are memoized as persistent concatenations shared by reference, never copied into every frame that reaches them; the final report is one in-order traversal of that structure that emits each diagnostic at its first occurrence. Floating-point bracket analysis is a finite three-state dataflow worklist over the blocks the compiler already printed: a block is reinterpreted only when its input gains one of the three states, so cost follows the printed graph rather than a loop’s dynamic trip count and a malformed terminator fails closed instead of exempting the function. A chain's cost is therefore its length, not its length copied into every link, and the scale tests pin this by measuring the same accounting at depths an order of magnitude apart.
         """#)
 
         DocText("Unwinding and machine-code gates").docHeading(1).tocID("machine-code")

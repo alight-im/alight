@@ -39,4 +39,8 @@ extension LockClass {
   public static var callExceptions: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(24) }
   }
+  /// `KernelCrashReportSpace.lock`: bounded system crash-report slots.
+  public static var callCrashReports: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(30) }
+  }
 }

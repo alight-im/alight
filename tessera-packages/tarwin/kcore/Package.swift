@@ -16,7 +16,11 @@ let package = Package(
       dependencies: [],
       swiftSettings: [
         .enableExperimentalFeature("RawLayout"),
-        .unsafeFlags(["-enable-builtin-module"]),
+        .unsafeFlags([
+          "-enable-builtin-module",
+          "-strict-memory-safety",
+          "-strict-concurrency=complete",
+        ]),
       ]),
     // Host build tools: the section 8.1 kernel profile checks. Never linked
     // into the kernel.

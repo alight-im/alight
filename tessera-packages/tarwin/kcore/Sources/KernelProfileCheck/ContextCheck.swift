@@ -8,6 +8,9 @@
 //     @_semantics("tarwin.context.any.asserted")  @AnyContext, body not checked
 //     @_semantics("tarwin.context.sleepable")     @Sleepable (also the default)
 //     @_semantics("tarwin.floatingpoint")         @KernelFloatingPoint
+//     @_semantics("tarwin.floatingpoint.save")    the bracket's lazy save of
+//                                                 the current user state
+//     @_semantics("tarwin.floatingpoint.restore") the bracket's restore
 //     @_semantics("tarwin.recursion.bound.<N>")   recursion at most N deep
 
 public enum KernelSemantics {
@@ -15,6 +18,15 @@ public enum KernelSemantics {
   public static let anyContextAsserted = "tarwin.context.any.asserted"
   public static let sleepable = "tarwin.context.sleepable"
   public static let floatingPoint = "tarwin.floatingpoint"
+  /// Section 12.10 rule 2: a function marked `@KernelFloatingPoint` must
+  /// bracket its floating-point or vector use with the lazy save of the
+  /// current user state and restore that state before any return. The two
+  /// entry points of that bracket are declared by these attributes (or, for
+  /// an assembly routine, by `fpsave`/`fprestore` annotation lines), which
+  /// is what lets the check hold a marked function to the bracket instead
+  /// of accepting the marking alone.
+  public static let floatingPointSave = "tarwin.floatingpoint.save"
+  public static let floatingPointRestore = "tarwin.floatingpoint.restore"
   public static let recursionBoundPrefix = "tarwin.recursion.bound."
 }
 
@@ -45,10 +57,22 @@ public struct KernelDiagnostic: Equatable, Hashable, Sendable {
 ///                             exported under this C name where nothing may
 ///                             block (an exception or interrupt vector, a
 ///                             path that runs with interrupts masked)
+///     fpsave <symbol>         the routine performs the section 12.10
+///                             bracket's lazy save of the current user
+///                             floating-point and vector state
+///     fprestore <symbol>      the routine restores that saved state
 public struct ContextAnnotations: Sendable {
   public private(set) var anyContext: Set<String> = []
   /// In the order stated, so diagnostics are stable.
   public private(set) var entries: [String] = []
+  /// Assembly entry points of the section 12.10 floating-point bracket.
+  /// Swift implementations declare the same fact with
+  /// `@_semantics("tarwin.floatingpoint.save")` and
+  /// `@_semantics("tarwin.floatingpoint.restore")`; a program whose whole
+  /// bracket is assembled states it here so the check can hold
+  /// `@KernelFloatingPoint` functions to it.
+  public private(set) var floatingPointSaves: Set<String> = []
+  public private(set) var floatingPointRestores: Set<String> = []
 
   public init() {}
 
@@ -62,6 +86,8 @@ public struct ContextAnnotations: Sendable {
       case "anycontext": anyContext.insert(String(words[1]))
       case "entry":
         if !entries.contains(String(words[1])) { entries.append(String(words[1])) }
+      case "fpsave": floatingPointSaves.insert(String(words[1]))
+      case "fprestore": floatingPointRestores.insert(String(words[1]))
       default: return nil
       }
     }
@@ -69,8 +95,77 @@ public struct ContextAnnotations: Sendable {
 
   public mutating func formUnion(_ other: ContextAnnotations) {
     anyContext.formUnion(other.anyContext)
+    floatingPointSaves.formUnion(other.floatingPointSaves)
+    floatingPointRestores.formUnion(other.floatingPointRestores)
     for entry in other.entries where !entries.contains(entry) { entries.append(entry) }
   }
+}
+
+/// A persistent ordered concatenation of kernel-profile diagnostics.
+///
+/// The context walk accounts the violations of an inherited-context body to
+/// every frame that reaches it. Concatenating plain arrays copies the whole
+/// downstream list into every frame, so a chain of nested frames costs the
+/// square of its depth in time and memory; the real module shapes — deep
+/// reabstraction-thunk and accessor chains — made the check exhaust memory or
+/// the thread stack on exactly that pattern. Concatenation here is one node
+/// allocation, the memoized violation structure of a shared body is reused by
+/// reference, and flattening performs one in-order traversal that emits every
+/// shared node once, which is exactly the deduplicated order the copying walk
+/// produced.
+private final class DiagnosticConcatenation {
+  enum Kind {
+    case empty
+    case items([KernelDiagnostic])
+    case concat(DiagnosticConcatenation, DiagnosticConcatenation)
+  }
+
+  let kind: Kind
+  /// The first diagnostic in concatenation order, memoized at construction
+  /// so a dispatch that needs only the first violation of an implementation
+  /// never walks the structure.
+  let first: KernelDiagnostic?
+
+  init(kind: Kind) {
+    self.kind = kind
+    switch kind {
+    case .empty:
+      first = nil
+    case .items(let items):
+      first = items.first
+    case .concat(let left, let right):
+      first = left.first ?? right.first
+    }
+  }
+
+  static func join(
+    _ left: DiagnosticConcatenation, _ right: DiagnosticConcatenation
+  ) -> DiagnosticConcatenation {
+    if case .empty = left.kind { return right }
+    if case .empty = right.kind { return left }
+    return DiagnosticConcatenation(kind: .concat(left, right))
+  }
+
+  static func item(_ diagnostic: KernelDiagnostic) -> DiagnosticConcatenation {
+    DiagnosticConcatenation(kind: .items([diagnostic]))
+  }
+}
+
+/// Control-flow state of the section 12.10 floating-point bracket. A path
+/// is inside the bracket after a save until the matching restore; restoring
+/// first or using vector state outside that interval is a violation.
+private enum FloatingPointBracketState: Hashable {
+  case beforeSave
+  case inside
+  case afterRestore
+}
+
+private struct FloatingPointBracketObservation {
+  var sawSave = false
+  var sawRestore = false
+  var useBeforeSave = false
+  var useAfterRestore = false
+  var exitWithoutRestore = false
 }
 
 enum FunctionContext {
@@ -92,8 +187,26 @@ public struct KernelContextChecker {
   let source: (SourcePosition) -> String?
 
   private var contexts: [String: FunctionContext] = [:]
-  private var visited: [String: [KernelDiagnostic]] = [:]
-  private var inProgress: Set<String> = []
+  /// Memoized violation concatenation of each analysed symbol. The values
+  /// are persistent shared DAG nodes: a deep chain of inherited-context
+  /// frames shares one structure instead of copying the downstream list
+  /// into every frame of the walk.
+  private var violationBags: [String: DiagnosticConcatenation] = [:]
+
+  /// One iteration of the violation walk over `symbol`'s events, so the
+  /// explicit machine can resume it after computing a dependency.
+  private struct ViolationFrame {
+    let symbol: String
+    let events: [SILEvent]
+    var index = 0
+    var accumulated = DiagnosticConcatenation(kind: .empty)
+    /// The dependency a pause was taken for. Its concatenation is joined when
+    /// the frame resumes, exactly where the recursive walk concatenated it.
+    var pendingJoin: String?
+    /// When the frame paused inside a witness or class dispatch, the
+    /// dispatch's remaining work. See the event loop in `computeViolations`.
+    var dynamic: (targets: [String], targetIndex: Int, what: String, subject: String, place: SourcePosition?)?
+  }
 
   public init(
     program: SILProgram, modules: [String], annotations: ContextAnnotations = .init(),
@@ -163,118 +276,319 @@ public struct KernelContextChecker {
     return result
   }
 
-  /// Everything wrong with running `symbol`'s body where nothing may block.
-  private mutating func violations(in symbol: String) -> [KernelDiagnostic] {
-    if let known = visited[symbol] { return known }
-    guard let function = program.functions[symbol], function.hasBody,
-      !inProgress.contains(symbol)
-    else { return [] }
-    inProgress.insert(symbol)
-    var found: [KernelDiagnostic] = []
-    let subject = "'\(function.name)'"
-
-    for event in function.events {
-      switch event {
-      case .sleepingFlags(let position):
-        found.append(
-          KernelDiagnostic(
-            code: "TARWIN-K0001", position: position ?? function.position,
-            message: "\(subject) runs in @AnyContext but allocates with sleeping flags"))
-      case .reference(let target, _):
-        // A closure written in this body runs where this body runs.
-        if let callee = program.functions[target], KernelContextChecker.isClosure(callee) {
-          found += violations(in: target)
-        }
-      case .apply(let callee, _, let position):
-        let place = position ?? function.position
-        switch callee.origin {
-        case .function(let target):
-          found += call(target, from: subject, at: place)
-        case .witness(let key, let type):
-          let requirement = KernelContextChecker.requirement(key)
-          if program.protocols.contains(requirement.protocol) {
-            // The requirement's own declaration decides; each conformance
-            // is held to it in `contextDiagnostics`.
-            if program.requirements[requirement.key] != true {
-              found.append(
-                KernelDiagnostic(
-                  code: "TARWIN-K0001", position: place,
-                  message:
-                    "\(subject) runs in @AnyContext but calls requirement '\(requirement.key)', which is @Sleepable"
-                ))
-            }
-          } else {
-            found += dynamicCall(
-              witnessTargets(key: key, type: type, in: function), of: "requirement '\(key)'",
-              from: subject, at: place)
-          }
-        case .classMethod(let key):
-          found += dynamicCall(
-            program.classMethods[key] ?? [], of: "class method '\(key)'", from: subject,
-            at: place)
-        case .parameter:
-          // Only a parameter declared non-escaping at this function's own
-          // boundary has its body checked where the caller hands it over. A
-          // local conversion of an escaping parameter to a non-escaping type
-          // does not create that caller-side obligation.
-          if !callee.isDeclaredNonEscapingParameter {
-            found.append(
-              KernelDiagnostic(
-                code: "TARWIN-K0001", position: place,
-                message:
-                  "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
-              ))
-          }
-        case .unknown:
-          // Representation conversions erase the parameter origin for the
-          // indirect-call proof. They do not erase the fact that the object
-          // is still exactly a declared non-escaping parameter; that one
-          // provenance case remains admissible under KC-021. A conversion
-          // that merely makes an escaping parameter non-escaping in this body
-          // does not carry the fact and is refused here.
-          let exactDeclaredParameter =
-            callee.indirectOrigin == .parameter && callee.isDeclaredNonEscapingParameter
-          if !exactDeclaredParameter {
-            found.append(
-              KernelDiagnostic(
-                code: "TARWIN-K0001", position: place,
-                message:
-                  "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
-              ))
-          }
-        }
-      case .floatingPoint:
-        break
-      }
-    }
-    inProgress.remove(symbol)
-    visited[symbol] = found
-    return found
+  /// Everything wrong with running `symbol`'s body where nothing may block,
+  /// as a persistent concatenation shared by every frame that reaches it.
+  private mutating func violationBag(for symbol: String) -> DiagnosticConcatenation {
+    if let known = violationBags[symbol] { return known }
+    computeViolations(root: symbol)
+    return violationBags[symbol] ?? DiagnosticConcatenation(kind: .empty)
   }
 
-  private mutating func call(
+  /// Compute the violation concatenations of `symbol` and every inherited
+  /// body it reaches, iteratively. A recursive spelling of this walk exhausts
+  /// the thread stack on the deep reabstraction-thunk and accessor chains real
+  /// modules produce, because one recursion frame per chain link is large in
+  /// an unoptimized build and the check runs on whatever stack the build
+  /// system gives it. The machine below keeps one small frame per link on the
+  /// heap instead, and its memoized results are shared persistent
+  /// concatenations rather than copies, so a chain's cost is its length, not
+  /// its length copied into every link.
+  private mutating func computeViolations(root symbol: String) {
+    guard violationBags[symbol] == nil, let rootFunction = program.functions[symbol],
+      rootFunction.hasBody
+    else { return }
+    var inProgress: Set<String> = [symbol]
+    var frames: [ViolationFrame] = [
+      ViolationFrame(symbol: symbol, events: rootFunction.events)
+    ]
+    while let top = frames.last {
+      var frame = top
+      frames.removeLast()
+      var paused = false
+      if let pending = frame.pendingJoin {
+        frame.pendingJoin = nil
+        if let bag = violationBags[pending] {
+          frame.accumulated = DiagnosticConcatenation.join(frame.accumulated, bag)
+        }
+      }
+      if frame.dynamic != nil {
+        // Resumed inside a witness or class dispatch. A pause re-queues the
+        // frame below its dependency inside `dynamicStep` itself. A finished
+        // dispatch is cleared so a later pause of this frame cannot re-enter
+        // it: the rewritten emission path leaves the state in place.
+        if dynamicStep(&frame, frames: &frames, inProgress: &inProgress) { continue }
+        frame.dynamic = nil
+      }
+      eventLoop: while frame.index < frame.events.count {
+        let event = frame.events[frame.index]
+        frame.index += 1
+        guard let function = program.functions[frame.symbol] else { break }
+        let subject = "'\(function.name)'"
+        switch event {
+        case .sleepingFlags(let position):
+          frame.accumulated = DiagnosticConcatenation.join(
+            frame.accumulated,
+            .item(
+              KernelDiagnostic(
+                code: "TARWIN-K0001", position: position ?? function.position,
+                message: "\(subject) runs in @AnyContext but allocates with sleeping flags")))
+        case .reference(let target, _):
+          // A closure written in this body runs where this body runs.
+          if let callee = program.functions[target], KernelContextChecker.isClosure(callee) {
+            if let bag = violationBags[target] {
+              frame.accumulated = DiagnosticConcatenation.join(frame.accumulated, bag)
+            } else if !inProgress.contains(target), callee.hasBody {
+              // Pause this frame until the dependency is computed; the
+              // dependency frame sits above it and finishes first, and the
+              // join happens where this event stood when the frame resumes.
+              frame.pendingJoin = target
+              frames.append(frame)
+              frames.append(ViolationFrame(symbol: target, events: callee.events))
+              inProgress.insert(target)
+              paused = true
+              break eventLoop
+            }
+          }
+        case .apply(let callee, _, let position):
+          let place = position ?? function.position
+          switch callee.origin {
+          case .function(let target):
+            switch directCallEvaluation(target, from: subject, at: place) {
+            case .clean:
+              break
+            case .diagnostic(let diagnostic):
+              frame.accumulated = DiagnosticConcatenation.join(
+                frame.accumulated, .item(diagnostic))
+            case .inheritedBody:
+              if let bag = violationBags[target] {
+                frame.accumulated = DiagnosticConcatenation.join(frame.accumulated, bag)
+              } else if !inProgress.contains(target),
+                let body = program.functions[target], body.hasBody
+              {
+                frame.pendingJoin = target
+                frames.append(frame)
+                frames.append(ViolationFrame(symbol: target, events: body.events))
+                inProgress.insert(target)
+                paused = true
+                break eventLoop
+              }
+            }
+          case .witness(let key, let type):
+            let requirement = KernelContextChecker.requirement(key)
+            if program.protocols.contains(requirement.protocol) {
+              // The requirement's own declaration decides; each conformance
+              // is held to it in `contextDiagnostics`.
+              if program.requirements[requirement.key] != true {
+                frame.accumulated = DiagnosticConcatenation.join(
+                  frame.accumulated,
+                  .item(
+                    KernelDiagnostic(
+                      code: "TARWIN-K0001", position: place,
+                      message:
+                        "\(subject) runs in @AnyContext but calls requirement '\(requirement.key)', which is @Sleepable"
+                    )))
+              }
+            } else {
+              frame.dynamic = (
+                targets: witnessTargets(key: key, type: type, in: function), targetIndex: 0,
+                what: "requirement '\(key)'", subject: subject, place: place
+              )
+              if dynamicStep(&frame, frames: &frames, inProgress: &inProgress) {
+                paused = true
+                break eventLoop
+              }
+              frame.dynamic = nil
+            }
+          case .classMethod(let key):
+            frame.dynamic = (
+              targets: program.classMethods[key] ?? [], targetIndex: 0,
+              what: "class method '\(key)'", subject: subject, place: place
+            )
+            if dynamicStep(&frame, frames: &frames, inProgress: &inProgress) {
+              paused = true
+              break eventLoop
+            }
+            frame.dynamic = nil
+          case .parameter:
+            // Only a parameter declared non-escaping at this function's own
+            // boundary has its body checked where the caller hands it over. A
+            // local conversion of an escaping parameter to a non-escaping type
+            // does not create that caller-side obligation.
+            if !callee.isDeclaredNonEscapingParameter {
+              frame.accumulated = DiagnosticConcatenation.join(
+                frame.accumulated,
+                .item(
+                  KernelDiagnostic(
+                    code: "TARWIN-K0001", position: place,
+                    message:
+                      "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+                  )))
+            }
+          case .unknown:
+            // Representation conversions erase the parameter origin for the
+            // indirect-call proof. They do not erase the fact that the object
+            // is still exactly a declared non-escaping parameter; that one
+            // provenance case remains admissible under KC-021. A conversion
+            // that merely makes an escaping parameter non-escaping in this body
+            // does not carry the fact and is refused here.
+            let exactDeclaredParameter =
+              callee.indirectOrigin == .parameter && callee.isDeclaredNonEscapingParameter
+            if !exactDeclaredParameter {
+              frame.accumulated = DiagnosticConcatenation.join(
+                frame.accumulated,
+                .item(
+                  KernelDiagnostic(
+                    code: "TARWIN-K0001", position: place,
+                    message:
+                      "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+                  )))
+            }
+          }
+        case .floatingPoint:
+          break
+        }
+      }
+      if paused {
+        // The frame was appended below its dependency already.
+        continue
+      }
+      // An unpaused frame left the event loop only by finishing every event;
+      // a dispatch it entered either paused it or was cleared in place.
+      violationBags[frame.symbol] = frame.accumulated
+      inProgress.remove(frame.symbol)
+    }
+  }
+
+  /// One step of a witness or class dispatch inside the violation machine.
+  /// Returns true when the frame paused for a dependency and must be
+  /// resumed; false when the dispatch is fully evaluated. Exactly the old
+  /// recursive `dynamicCall` semantics: implementations are tried in order,
+  /// the first one that may block is reported once as a rewrite of its own
+  /// first violation, and nothing else the implementation would have
+  /// produced is accounted here.
+  private mutating func dynamicStep(
+    _ frame: inout ViolationFrame,
+    frames: inout [ViolationFrame],
+    inProgress: inout Set<String>
+  ) -> Bool {
+    guard var dynamic = frame.dynamic else { return false }
+    while dynamic.targetIndex < dynamic.targets.count {
+      let target = dynamic.targets[dynamic.targetIndex]
+      guard let callee = program.functions[target] else {
+        dynamic.targetIndex += 1
+        frame.dynamic = dynamic
+        continue
+      }
+      let first: KernelDiagnostic?
+      switch context(of: callee) {
+      case .anyContext, .asserted:
+        dynamic.targetIndex += 1
+        frame.dynamic = dynamic
+        continue
+      case .sleepable:
+        let what =
+          callee.isForeign
+          ? "'\(callee.symbol)', which no annotation declares `anycontext`"
+          : "'\(callee.name)', which is @Sleepable"
+        first = KernelDiagnostic(
+          code: "TARWIN-K0001", position: dynamic.place,
+          message:
+            "\(dynamic.subject) \(dynamic.subject.hasPrefix("the conformance") ? "" : "runs in @AnyContext but ")calls \(what)"
+        )
+      case .inherited:
+        if let bag = violationBags[target] {
+          guard let firstViolation = bag.first else {
+            dynamic.targetIndex += 1
+            frame.dynamic = dynamic
+            continue
+          }
+          first = firstViolation
+        } else if !inProgress.contains(target), callee.hasBody {
+          // Pause the frame until this implementation is computed. The target
+          // index deliberately does not advance: resuming re-evaluates the
+          // same target, whose concatenation is then memoized.
+          frame.dynamic = dynamic
+          frames.append(frame)
+          frames.append(ViolationFrame(symbol: target, events: callee.events))
+          inProgress.insert(target)
+          return true
+        } else {
+          dynamic.targetIndex += 1
+          frame.dynamic = dynamic
+          continue
+        }
+      }
+      guard let first else { continue }
+      // The part of the message after "… runs in @AnyContext but ".
+      let words = first.message.split(separator: " ", omittingEmptySubsequences: false)
+      let cut = words.firstIndex(of: "but").map { $0 + 1 } ?? 0
+      let reason = words[cut...].joined(separator: " ")
+      let implementation = program.functions[target]?.name ?? target
+      frame.accumulated = DiagnosticConcatenation.join(
+        frame.accumulated,
+        .item(
+          KernelDiagnostic(
+            code: "TARWIN-K0001", position: dynamic.place,
+            message:
+              "\(dynamic.subject) runs in @AnyContext but calls \(dynamic.what), whose implementation '\(implementation)' \(reason)"
+          )))
+      return false
+    }
+    frame.dynamic = nil
+    return false
+  }
+
+  /// What a direct call of `target` means for the body being checked.
+  private enum DirectCallEvaluation {
+    /// Nothing to account: `@AnyContext` or asserted code, or a body the
+    /// walk cannot reach because it is already being computed above.
+    case clean
+    /// One diagnostic, as the recursive walk produced it in place.
+    case diagnostic(KernelDiagnostic)
+    /// The callee inherits its callers' contexts; its own violation
+    /// concatenation belongs here.
+    case inheritedBody
+  }
+
+  private mutating func directCallEvaluation(
     _ target: String, from subject: String, at place: SourcePosition?
-  ) -> [KernelDiagnostic] {
-    guard let callee = program.functions[target] else { return [] }
+  ) -> DirectCallEvaluation {
+    guard let callee = program.functions[target] else { return .clean }
     switch context(of: callee) {
     case .anyContext, .asserted:
-      return []
+      return .clean
     case .inherited:
-      return violations(in: target)
+      return .inheritedBody
     case .sleepable:
       let what =
         callee.isForeign
         ? "'\(callee.symbol)', which no annotation declares `anycontext`"
         : "'\(callee.name)', which is @Sleepable"
-      return [
+      return .diagnostic(
         KernelDiagnostic(
           code: "TARWIN-K0001", position: place,
           message:
             "\(subject) \(subject.hasPrefix("the conformance") ? "" : "runs in @AnyContext but ")calls \(what)"
-        )
-      ]
+        ))
     }
   }
+
+  /// The violations a direct call of `target` accounts to its caller, in
+  /// the persistent concatenation form. Used where the walk has no machine
+  /// running: the closure pass-site rule and the witness conformance rule.
+  private mutating func call(
+    _ target: String, from subject: String, at place: SourcePosition?
+  ) -> DiagnosticConcatenation {
+    switch directCallEvaluation(target, from: subject, at: place) {
+    case .clean:
+      return DiagnosticConcatenation(kind: .empty)
+    case .diagnostic(let diagnostic):
+      return .item(diagnostic)
+    case .inheritedBody:
+      return violationBag(for: target)
+    }
+  }
+
 
   /// `Protocol.requirement` of a witness key such as `P.value!getter`.
   static func requirement(_ key: String) -> (protocol: String, key: String) {
@@ -290,29 +604,6 @@ public struct KernelContextChecker {
       rest = rest[rest.index(after: next)...]
     }
     return (String(name), "\(name).\(rest)")
-  }
-
-  /// A call that dispatches to one of `targets`: reported once, where the
-  /// call is, naming the first implementation that may block.
-  private mutating func dynamicCall(
-    _ targets: [String], of what: String, from subject: String, at place: SourcePosition?
-  ) -> [KernelDiagnostic] {
-    for target in targets {
-      guard let first = call(target, from: subject, at: place).first else { continue }
-      // The part of the message after "… runs in @AnyContext but ".
-      let words = first.message.split(separator: " ", omittingEmptySubsequences: false)
-      let cut = words.firstIndex(of: "but").map { $0 + 1 } ?? 0
-      let reason = words[cut...].joined(separator: " ")
-      let implementation = program.functions[target]?.name ?? target
-      return [
-        KernelDiagnostic(
-          code: "TARWIN-K0001", position: place,
-          message:
-            "\(subject) runs in @AnyContext but calls \(what), whose implementation '\(implementation)' \(reason)"
-        )
-      ]
-    }
-    return []
   }
 
   /// The witnesses a `witness_method` can reach. For a concrete type that
@@ -380,8 +671,8 @@ public struct KernelContextChecker {
   /// provenance and are ignored.
   private mutating func capturedClosureDiagnostics(
     of value: SILValue, calleeName: String, at position: SourcePosition?
-  ) -> [KernelDiagnostic] {
-    var result: [KernelDiagnostic] = []
+  ) -> DiagnosticConcatenation {
+    var result = DiagnosticConcatenation(kind: .empty)
     var pending = value.captures
     var seen: Set<Int> = []
     while let capture = pending.popLast() {
@@ -391,15 +682,18 @@ public struct KernelContextChecker {
       // in repeated captures; -1 is only an opaque leaf with no children.
       if capture.provenanceID >= 0, !seen.insert(capture.provenanceID).inserted { continue }
       if case .function(let target) = capture.origin {
-        result += call(
-          target, from: "'\(calleeName)'", at: program.functions[target]?.position)
+        result = DiagnosticConcatenation.join(
+          result,
+          call(target, from: "'\(calleeName)'", at: program.functions[target]?.position))
       } else if capture.noEscape, capture.origin == .unknown {
-        result.append(
-          KernelDiagnostic(
-            code: "TARWIN-K0001", position: position,
-            message:
-              "a function value passed to @AnyContext '\(calleeName)' captures a non-escaping function value whose context is not declared"
-          ))
+        result = DiagnosticConcatenation.join(
+          result,
+          .item(
+            KernelDiagnostic(
+              code: "TARWIN-K0001", position: position,
+              message:
+                "a function value passed to @AnyContext '\(calleeName)' captures a non-escaping function value whose context is not declared"
+            )))
       }
       pending.append(contentsOf: capture.captures)
     }
@@ -410,10 +704,12 @@ public struct KernelContextChecker {
   /// non-escaping closure handed to one, calls only `@AnyContext` code and
   /// never builds sleeping allocation flags.
   public mutating func contextDiagnostics() -> [KernelDiagnostic] {
-    var result: [KernelDiagnostic] = []
+    var result = DiagnosticConcatenation(kind: .empty)
     for symbol in program.order {
       guard let function = program.functions[symbol], function.hasBody else { continue }
-      if context(of: function) == .anyContext { result += violations(in: symbol) }
+      if context(of: function) == .anyContext {
+        result = DiagnosticConcatenation.join(result, violationBag(for: symbol))
+      }
       for case .apply(let callee, let arguments, let position) in function.events {
         guard calleeIsAnyContextForClosureArgument(callee, in: function) else { continue }
         let calleeName =
@@ -424,21 +720,41 @@ public struct KernelContextChecker {
           case .parameter, .unknown: "a function value"
           }
         for argument in arguments where argument.noEscape {
+          // A declared non-escaping parameter of an @AnyContext function is
+          // not a new opaque body at a forwarding call: its caller-side proof
+          // was already required where the parameter entered this boundary,
+          // and representation conversions that preserve that exact object
+          // keep the proof. This is what lets a locking primitive forward
+          // `pause` through another non-sleeping locking primitive without
+          // making every wrapper a diagnostic cascade. The boundary fact is
+          // essential: in a sleepable forwarding function the same parameter
+          // is still opaque because its callers owe no @AnyContext proof.
+          let boundaryAlreadyChecked = switch context(of: function) {
+          case .anyContext, .asserted: true
+          case .sleepable, .inherited: false
+          }
+          if boundaryAlreadyChecked, argument.isDeclaredNonEscapingParameter { continue }
           guard case .function(let passed) = argument.origin else {
             // The callee will run the value in @AnyContext. If dataflow cannot
             // name the function written here, there is no body the check can
             // hold to that context; accepting it would make memory a launder.
-            result.append(
-              KernelDiagnostic(
-                code: "TARWIN-K0001", position: position ?? function.position,
-                message:
-                  "'\(function.name)' passes a non-escaping function value whose context is not declared to @AnyContext '\(calleeName)'"
-              ))
+            result = DiagnosticConcatenation.join(
+              result,
+              .item(
+                KernelDiagnostic(
+                  code: "TARWIN-K0001", position: position ?? function.position,
+                  message:
+                    "'\(function.name)' passes a non-escaping function value whose context is not declared to @AnyContext '\(calleeName)'"
+                )))
             continue
           }
-          result += call(passed, from: "'\(calleeName)'", at: program.functions[passed]?.position)
-          result += capturedClosureDiagnostics(
-            of: argument, calleeName: calleeName, at: position ?? function.position)
+          result = DiagnosticConcatenation.join(
+            result,
+            call(passed, from: "'\(calleeName)'", at: program.functions[passed]?.position))
+          result = DiagnosticConcatenation.join(
+            result,
+            capturedClosureDiagnostics(
+              of: argument, calleeName: calleeName, at: position ?? function.position))
         }
       }
     }
@@ -448,15 +764,59 @@ public struct KernelContextChecker {
       let requirement = KernelContextChecker.requirement(key)
       guard program.requirements[requirement.key] == true else { continue }
       for entry in program.witnesses[key] ?? [] {
-        result += call(
-          entry.symbol,
-          from:
-            "the conformance of '\(entry.type)' to @AnyContext requirement '\(requirement.key)'",
-          at: program.functions[entry.symbol]?.position)
+        result = DiagnosticConcatenation.join(
+          result,
+          call(
+            entry.symbol,
+            from:
+              "the conformance of '\(entry.type)' to @AnyContext requirement '\(requirement.key)'",
+            at: program.functions[entry.symbol]?.position))
       }
     }
-    result += entryDiagnostics()
-    return unique(result)
+    for diagnostic in entryDiagnostics() {
+      result = DiagnosticConcatenation.join(result, .item(diagnostic))
+    }
+    return flatten(result)
+  }
+
+  /// The deduplicated diagnostics of a concatenation in order. One in-order
+  /// traversal emits every node once: because the concatenation is a DAG of
+  /// shared memoized bodies rather than a tree of copies, a node already
+  /// traversed contributes nothing new wherever it is reached again, which is
+  /// exactly what the copying walk's final deduplication produced without the
+  /// copies. The check's recursion depth follows the DAG's depth here only in
+  /// the iterative stack's size, never in machine frames.
+  private func flatten(_ root: DiagnosticConcatenation) -> [KernelDiagnostic] {
+    var result: [KernelDiagnostic] = []
+    var seen: Set<KernelDiagnostic> = []
+    var expanded: Set<ObjectIdentifier> = []
+    var stack: [DiagnosticConcatenation] = []
+    var current: DiagnosticConcatenation? = root
+    while current != nil || !stack.isEmpty {
+      while let node = current {
+        let identity = ObjectIdentifier(node)
+        if !expanded.insert(identity).inserted {
+          current = nil
+          break
+        }
+        switch node.kind {
+        case .empty:
+          current = nil
+        case .items(let items):
+          for diagnostic in items where seen.insert(diagnostic).inserted {
+            result.append(diagnostic)
+          }
+          current = nil
+        case .concat(let left, _):
+          stack.append(node)
+          current = left
+        }
+      }
+      if let node = stack.popLast(), case .concat(_, let right) = node.kind {
+        current = right
+      }
+    }
+    return result
   }
 
   /// An `entry` annotation names a C symbol the entry assembly calls where
@@ -517,9 +877,157 @@ public struct KernelContextChecker {
     return result
   }
 
+  /// Observe the floating-point bracket over the function's control-flow
+  /// graph. The lattice has only the three bracket states, so the forward
+  /// fixed point is small and exact for the questions the rule asks: whether
+  /// some path reaches vector use before a save, some path reaches vector use
+  /// after a restore, or some path returns while a save remains unrestored.
+  /// Merges keep every reaching state rather than choosing one; a violation
+  /// on any feasible control-flow path is a violation of the function.
+  private static func floatingPointBracketObservation(
+    of function: SILFunction,
+    saves: Set<String>,
+    restores: Set<String>
+  ) -> FloatingPointBracketObservation {
+    func invokedBracketTarget(of callee: SILValue) -> String? {
+      if case .function(let target) = callee.origin { return target }
+      if let indirect = callee.indirectOrigin, case .function(let target) = indirect {
+        return target
+      }
+      return nil
+    }
+
+    var observation = FloatingPointBracketObservation()
+    for event in function.events {
+      if case .apply(let callee, _, _) = event, let target = invokedBracketTarget(of: callee) {
+        if saves.contains(target) { observation.sawSave = true }
+        if restores.contains(target) { observation.sawRestore = true }
+      }
+    }
+
+    var blocks = function.basicBlocks
+    if blocks.isEmpty, !function.events.isEmpty {
+      // Compiler SIL always has basic blocks. This fallback keeps malformed
+      // or minimized textual input fail-closed instead of silently exempting
+      // it from the bracket rule.
+      blocks = [
+        SILBasicBlock(
+          label: "bb0", eventRange: 0..<function.events.count, successors: [],
+          exitsFunction: true, stopsWithoutReturn: false)
+      ]
+    }
+    guard let entry = blocks.indices.first else { return observation }
+    var indexes: [String: Int] = [:]
+    for index in blocks.indices where indexes[blocks[index].label] == nil {
+      indexes[blocks[index].label] = index
+    }
+
+    func advance(_ state: FloatingPointBracketState, event: SILEvent) -> FloatingPointBracketState {
+      switch event {
+      case .reference:
+        return state
+      case .apply(let callee, _, _):
+        guard let target = invokedBracketTarget(of: callee) else { return state }
+        var result = state
+        if saves.contains(target) { result = .inside }
+        if restores.contains(target) { result = .afterRestore }
+        return result
+      case .floatingPoint(_, let terminator):
+        guard !terminator else { return state }
+        switch state {
+        case .beforeSave:
+          observation.useBeforeSave = true
+        case .inside:
+          break
+        case .afterRestore:
+          observation.useAfterRestore = true
+        }
+        return state
+      case .sleepingFlags:
+        return state
+      }
+    }
+
+    // A block is revisited only when its input gains a state it did not
+    // have. With three states total, every block is therefore interpreted at
+    // most three times: cyclic graphs still converge exactly, and the check's
+    // cost follows the printed CFG rather than its dynamic loop trip count.
+    var inputs: [Int: Set<FloatingPointBracketState>] = [entry: [.beforeSave]]
+    var worklist = [entry]
+    var inWorklist: Set<Int> = [entry]
+    while let blockIndex = worklist.popLast() {
+      inWorklist.remove(blockIndex)
+      guard let entering = inputs[blockIndex], !entering.isEmpty else { continue }
+      let block = blocks[blockIndex]
+      var outputs: Set<FloatingPointBracketState> = []
+      for initial in entering {
+        var state = initial
+        for event in function.events[block.eventRange] {
+          state = advance(state, event: event)
+        }
+        outputs.insert(state)
+      }
+
+      let malformedFallthrough = block.successors.isEmpty && !block.exitsFunction
+        && !block.stopsWithoutReturn
+      if (block.exitsFunction || malformedFallthrough), outputs.contains(.inside) {
+        observation.exitWithoutRestore = true
+      }
+
+      var targets: [Int] = []
+      var unknownSuccessor = false
+      for label in block.successors {
+        if let target = indexes[label] {
+          targets.append(target)
+        } else {
+          unknownSuccessor = true
+        }
+      }
+      if unknownSuccessor {
+        // A terminator the parser cannot resolve is not permission to assume
+        // anything about control flow. Propagate conservatively to every
+        // block; the fixed point remains tiny and malformed input is checked
+        // rather than exempted.
+        targets = Array(blocks.indices)
+      }
+      for target in targets {
+        let existing = inputs[target] ?? []
+        let added = outputs.subtracting(existing)
+        guard !added.isEmpty else { continue }
+        inputs[target] = existing.union(added)
+        if inWorklist.insert(target).inserted { worklist.append(target) }
+      }
+    }
+    return observation
+  }
+
   /// Rule 2: floating-point and vector types appear only in functions
-  /// marked `@KernelFloatingPoint` and the closures written in them.
+  /// marked `@KernelFloatingPoint` and the closures written in them, and
+  /// section 12.10 rule 2: such a function brackets its use with the lazy
+  /// save of the current user state and restores that state before any
+  /// return. The bracket's entry points are the functions carrying the
+  /// `tarwin.floatingpoint.save`/`tarwin.floatingpoint.restore` semantics
+  /// and the symbols an annotation file states as `fpsave`/`fprestore`.
+  ///
+  /// The bracket half is the checkable core of the rule, not a proof of it:
+  /// the marked function must itself invoke a save before vector state is
+  /// used and a restore after that use on every control-flow path through its
+  /// own body. That refuses the cases the rule exists for — no bracket at
+  /// all, a save or restore never performed, use outside the bracket, a
+  /// conditional path around either half and a return with a save still
+  /// unrestored — while what it cannot see (a bracketing helper reached
+  /// through an opaque function value) stays with the composition, whose
+  /// bracket contract must additionally be safe under nesting and interrupted
+  /// execution. A program that declares no save or no restore entry point
+  /// cannot satisfy the rule at all, so every marked function in it is
+  /// refused rather than the marking being accepted as decoration.
   public func floatingPointDiagnostics() -> [KernelDiagnostic] {
+    var saves = annotations.floatingPointSaves
+    var restores = annotations.floatingPointRestores
+    for (symbol, function) in program.functions {
+      if function.semantics.contains(KernelSemantics.floatingPointSave) { saves.insert(symbol) }
+      if function.semantics.contains(KernelSemantics.floatingPointRestore) { restores.insert(symbol) }
+    }
     var allowed: Set<String> = []
     var work: [String] = []
     for (symbol, function) in program.functions
@@ -536,14 +1044,67 @@ public struct KernelContextChecker {
       }
     }
     var result: [KernelDiagnostic] = []
-    for symbol in program.order where !allowed.contains(symbol) {
+    for symbol in program.order {
       guard let function = program.functions[symbol], function.hasBody else { continue }
-      for case .floatingPoint(let position) in function.events {
+      if !allowed.contains(symbol) {
+        for case .floatingPoint(let position, _) in function.events {
+          result.append(
+            KernelDiagnostic(
+              code: "", position: position ?? function.position,
+              message:
+                "'\(function.name)' uses a floating-point or vector type outside @KernelFloatingPoint"
+            ))
+        }
+      }
+      guard function.semantics.contains(KernelSemantics.floatingPoint) else { continue }
+      guard !(saves.isEmpty || restores.isEmpty) else {
         result.append(
           KernelDiagnostic(
-            code: "", position: position ?? function.position,
+            code: "", position: function.position,
             message:
-              "'\(function.name)' uses a floating-point or vector type outside @KernelFloatingPoint"
+              "'\(function.name)' is @KernelFloatingPoint in a program that declares no complete floating-point bracket, so its use cannot be bracketed with the section 12.10 lazy save and restore"
+          ))
+        continue
+      }
+      let bracket = Self.floatingPointBracketObservation(of: function, saves: saves, restores: restores)
+      if !bracket.sawSave {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: function.position,
+            message:
+              "'\(function.name)' is @KernelFloatingPoint but never performs the bracketing lazy save of the current user floating-point and vector state"
+          ))
+      }
+      if !bracket.sawRestore {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: function.position,
+            message:
+              "'\(function.name)' is @KernelFloatingPoint but never restores the saved user floating-point and vector state before returning"
+          ))
+      }
+      if bracket.sawSave, bracket.useBeforeSave {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: function.position,
+            message:
+              "'\(function.name)' uses floating-point or vector state before the bracketing lazy save"
+          ))
+      }
+      if bracket.useAfterRestore {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: function.position,
+            message:
+              "'\(function.name)' uses floating-point or vector state after the final restore of the user state it saved"
+          ))
+      }
+      if bracket.sawRestore, bracket.exitWithoutRestore {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: function.position,
+            message:
+              "'\(function.name)' has a control-flow path that returns without restoring the saved user floating-point and vector state"
           ))
       }
     }
@@ -733,6 +1294,46 @@ public struct KernelContextChecker {
       {
         result.append((symbol, bound))
       }
+    }
+    return result
+  }
+
+  /// The program's asserted-context evidence debt, in a stable order.
+  ///
+  /// `@_semantics("tarwin.context.any.asserted")` states a context the check
+  /// does not prove from the body, and an `anycontext` annotation states the
+  /// same for a foreign routine whose machine code the check cannot read.
+  /// Both are deliberate escape hatches a composition must justify, so the
+  /// composition needs the exact inventory of what it is trusting: grepping
+  /// one package's sources cannot produce it, because the debt may sit in a
+  /// dependency module the composition only reads as SIL. The report
+  /// distinguishes the two forms because their justification differs: a
+  /// semantics assertion is discharged by reading the Swift body it hides,
+  /// while an annotation assertion is discharged by the foreign routine's
+  /// own evidence. The Embedded Swift core library's assumed context is not
+  /// debt and is not listed: it is the compiler's contract under section
+  /// 8.2, not a claim the kernel makes about itself.
+  ///
+  /// Each row is `(symbol, assertedBy)` where `assertedBy` is `semantics`
+  /// for the attribute form and `annotation` for the foreign-routine form.
+  /// Rows are ordered as the program's symbols are, with the annotated
+  /// foreign routines that no analysed module defines sorted after them, so
+  /// the inventory is byte-identical for an unchanged program.
+  public func contextDebt() -> [(symbol: String, assertedBy: String)] {
+    var result: [(symbol: String, assertedBy: String)] = []
+    var definedAnnotations: Set<String> = []
+    for symbol in program.order {
+      guard let function = program.functions[symbol] else { continue }
+      if annotations.anyContext.contains(symbol) { definedAnnotations.insert(symbol) }
+      if function.semantics.contains(KernelSemantics.anyContextAsserted) {
+        result.append((symbol, "semantics"))
+      } else if function.isForeign, annotations.anyContext.contains(symbol) {
+        result.append((symbol, "annotation"))
+      }
+    }
+    for symbol in annotations.anyContext.sorted()
+    where !definedAnnotations.contains(symbol) && program.functions[symbol] == nil {
+      result.append((symbol, "annotation"))
     }
     return result
   }

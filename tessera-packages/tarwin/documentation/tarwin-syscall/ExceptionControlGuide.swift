@@ -39,6 +39,30 @@ enum ExceptionControlGuide {
         The system crash-handler lane is not part of this Debug interface. Boot binds it as a kernel entry because its authority is the kernel's own failure policy, not a user-held Debug resource. `Crash.setReporter` likewise remains the process fatal-fault reporting path: it may observe a crash after exception routing, but it is not a debugger attachment and cannot resume or terminate the faulting thread.
         """#)
 
+        DocText("Memory-fault causes").docHeading(1).tocID("memory-fault-causes")
+
+        DocText(#"""
+        Architecture ports decode machine syndromes into their own memory-fault values while deliberately staying below TarwinMM. `TarwinFaultJoin` is the single composition join that revalidates those access, origin and cause tags into `PageFault` and then revalidates either TarwinMM's `PageFaultException` or the production coordinator's parallel `VirtFaultException` before translating it into an `ExceptionCause`. It does not infer a cause from raw machine registers and it does not erase architecture evidence: aarch64 guarded-control-stack, x64 shadow-stack and rv64 Zicfiss violations remain `.shadowStack` even when the memory manager classified the address as permission or unmapped.
+        """#)
+
+        DocText(#"""
+        Guard translation is ownership-sensitive. A fault in the guard below the faulting thread's own stack mapping is `.stackOverflowGuard`; the same memory-manager outcome for another mapping is `.pageNotMapped`. A backing failure resolves as its own evidence rather than any user exception because it is not proof that the thread made a bad access: pager, signature, decompression and swap failures must follow the composition's backing-error or memory-error policy rather than masquerading as permission or missing memory.
+        """#)
+
+        DocText("Control and instruction faults").docHeading(1).tocID("control-fault-causes")
+
+        DocText(#"""
+        Faults that never enter the memory manager — alignment violations, undefined instructions, breakpoints, control-flow and shadow-stack violations, aarch64 tag checks — join through the same package rather than through TarwinMM. Each architecture port classifies its machine evidence into a coarse user-fault kind, and `TarwinFaultJoin`'s control-fault resolution converts that kind plus the faulting program counter into the canonical `ExceptionCause` in one place for all three architectures. The composition never re-derives a cause from raw machine registers.
+        """#)
+
+        DocText(#"""
+        The `.tirtrap` trap-site table is consulted only for trap-instruction-capable kinds — undefined instructions and debug-class faults — and is injected as a program-counter-to-code closure so the join has no dependency on the loader. A registered site with a nonzero code is a `.tirTrap` carrying that TIR runtime code; a miss falls through to the plain architectural cause. Because a hardware breakpoint, watchpoint or software step is architecturally merged with `brk`/`int3`/`ebreak` evidence and Tarwin exposes no user watchpoint machinery, non-trap debug evidence resolves as `.breakpoint`. An architectural forward-edge violation is `.controlFlow` without a runtime code: the same CET or pointer-authentication mechanism guards every user image, so it is never proof that TIR's own forward-edge check fired — TIR-tagged evidence comes only from the trap-site table.
+        """#)
+
+        DocText(#"""
+        Evidence the specification does not name is never coerced into a named cause. Arithmetic traps, floating-point access failures, physical memory-access faults, security-violation classes, unsupported execution states, unknown future encodings and memory faults misrouted past TarwinMM resolve as explicit `unmappedEvidence` whose crash policy the composition owns. This fail-closed boundary keeps a divide error or an access fault from masquerading as an undefined instruction or a permission failure, the same discipline the memory join applies to backing failures.
+        """#)
+
         DocText("Exception event wire contract").docHeading(1).tocID("wire-contract")
 
         DocText(#"""
@@ -56,7 +80,11 @@ enum ExceptionControlGuide {
         """#)
 
         DocText(#"""
-        The same channel-machine primitives carry crash reports through the production bounded queue. The write still happens before termination and still cannot block termination behind a full diagnostic channel; failure consumes nothing and the system crash handler records the crash. Exact decoding rejects nonzero transactions, reserved padding, ambiguous cause/code pairs, non-word register bytes, truncation and trailing bytes, so a receiver never mistakes a damaged report for a second valid interpretation.
+        The same channel-machine primitives carry crash reports through the production bounded queue. The write still happens before termination and still cannot block termination behind a full diagnostic channel. Whether that process report succeeds or fails, the system crash report is recorded in the diagnostics package's fixed commit-last slot region for the crash-handler service. Exact channel decoding rejects nonzero transactions, reserved padding, ambiguous cause/code pairs, non-word register bytes, truncation and trailing bytes, so a receiver never mistakes a damaged report for a second valid interpretation.
+        """#)
+
+        DocText(#"""
+        System recording is not a second exception lane and does not allocate diagnostic memory at crash time. `KernelCrashReportSpace` owns fixed slots whose payload is the canonical tarwin-trace crash container; mandatory identity and register evidence is written whole or the report is rejected, while only the tail of a bounded frame chain may truncate. `KernelCrashReportRecorder` joins exception or memory-error evidence to the exact process signing identity and the production `ExceptionMachine`/`MemoryErrorMachine` hooks. The memory-error form uses the same innermost bounded write while the victim process lock is still held. `KernelCrashReportService` is the drain-side half of the same contract: it copies one validated report into pinned service scratch, validates the copy, leaves sink backpressure unconsumed, exposes circular overwrite as an explicit skip and moves the shared tail only after the archive accepts the stable copy.
         """#)
 
         DocText("Memory-error crashes").docHeading(1).tocID("memory-error-crashes")

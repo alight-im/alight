@@ -91,7 +91,7 @@ public protocol ProcessCreationContext {
 /// Inspect | Manage | Duplicate | Transfer) and the process identifier;
 /// `Process.start(process)` runs its main thread. `options` is 64 bytes:
 /// executable @0, bootstrap @8, appId @16, team @24, entitlements @32,
-/// stackSize @40, signingSource u32 @48, flags u32 @52 (bit 0 developer
+/// stackSize @40, one-byte signingSource zero-extended to u32 @48, flags u32 @52 (bit 0 developer
 /// mode, bit 1 main process), reserved @56 (zero).
 public struct ProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
   public var context: C
@@ -161,7 +161,7 @@ public struct ProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
     guard copied else { return Self.error(1) }
     let source = storage[6] & 0xffff_ffff
     let flags = storage[6] >> 32
-    guard flags & ~3 == 0, storage[7] == 0 else { return Self.error(1) }
+    guard flags & ~3 == 0, source <= 0xff, storage[7] == 0 else { return Self.error(1) }
     return Self.result(
       context.createProcess(
         ProcessCreateRequest(
