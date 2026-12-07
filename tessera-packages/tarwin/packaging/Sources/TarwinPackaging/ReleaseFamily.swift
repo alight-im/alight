@@ -367,7 +367,7 @@ private func stageReleaseBundleTree(
   stageRelease: (_ output: String) throws -> TrainReleaseLayoutReport
 ) throws -> TrainReleaseBundleReport {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseBundleError.outputConflict(output)
   }
   let parent = finalRoot.deletingLastPathComponent()
@@ -398,7 +398,7 @@ private func stageReleaseBundleTree(
   let inventory = try makeReleaseBundleInventory(
     release: release, releaseRoot: releaseURL, archiveURL: archiveURL, diskImageURL: diskImageURL)
   try writeReleaseBundleInventory(encodeTrainReleaseBundleInventory(inventory), to: inventoryURL)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseBundleError.outputConflict(output)
   }
   guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {

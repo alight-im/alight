@@ -383,7 +383,7 @@ func writeMacOSReleaseDiskImage(
   let imageBytes = layout.totalBytes + UInt64(placeholderXML.count + macOSUDIFTrailerBytes)
 
   let finalImage = URL(fileURLWithPath: output, isDirectory: false)
-  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
+  guard !atomicOutputExists(at: finalImage) else {
     throw MacOSReleaseDiskImageError.outputConflict(output)
   }
   let parent = finalImage.deletingLastPathComponent()
@@ -452,7 +452,7 @@ func writeMacOSReleaseDiskImage(
 
   do { try medium.close() } catch { throw MacOSReleaseDiskImageError.unwritable(output) }
   closed = true
-  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
+  guard !atomicOutputExists(at: finalImage) else {
     throw MacOSReleaseDiskImageError.outputConflict(output)
   }
   guard moveAtomicOutputIntoPlace(staging: staging, final: finalImage) else {

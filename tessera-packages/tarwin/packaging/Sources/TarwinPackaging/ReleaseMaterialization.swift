@@ -15,7 +15,7 @@ func materializeValidatedReleaseTree(
   validate: (String) throws -> TrainReleaseLayoutReport
 ) throws -> TrainReleaseLayoutReport {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseLayoutError.outputConflict(output)
   }
   let parent = finalRoot.deletingLastPathComponent()
@@ -27,7 +27,7 @@ func materializeValidatedReleaseTree(
 
   try extract(staging)
   let report = try validate(staging.path)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseLayoutError.outputConflict(output)
   }
   guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {

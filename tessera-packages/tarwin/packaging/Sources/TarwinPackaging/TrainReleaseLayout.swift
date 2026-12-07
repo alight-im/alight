@@ -333,7 +333,7 @@ private func stageReleaseTree(
   recoveryBootSet: (archive: [UInt8], signature: [UInt8])
 ) throws -> TrainReleaseInventory {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseLayoutError.outputConflict(output)
   }
   let parent = finalRoot.deletingLastPathComponent()
@@ -387,7 +387,7 @@ private func stageReleaseTree(
     to: releaseObjectURL(staging, trainReleaseInventoryObjectName),
     path: trainReleaseInventoryObjectName)
 
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainReleaseLayoutError.outputConflict(output)
   }
   guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {

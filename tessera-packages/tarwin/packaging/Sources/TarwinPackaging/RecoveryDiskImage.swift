@@ -262,10 +262,10 @@ func stageRecoveryVolumeAndDiskImages(
   guard volumeImage.path != diskImage.path else {
     throw TrainRecoveryMediaError.outputConflict(diskOutput)
   }
-  guard !FileManager.default.fileExists(atPath: volumeImage.path) else {
+  guard !atomicOutputExists(at: volumeImage) else {
     throw TrainRecoveryMediaError.outputConflict(volumeOutput)
   }
-  guard !FileManager.default.fileExists(atPath: diskImage.path) else {
+  guard !atomicOutputExists(at: diskImage) else {
     throw TrainRecoveryMediaError.outputConflict(diskOutput)
   }
   for output in [volumeImage, diskImage] {
@@ -341,7 +341,7 @@ func stageRecoveryDiskImage(
   }
 
   let finalImage = URL(fileURLWithPath: output, isDirectory: false)
-  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
+  guard !atomicOutputExists(at: finalImage) else {
     throw TrainRecoveryMediaError.outputConflict(output)
   }
   let parent = finalImage.deletingLastPathComponent()
@@ -378,7 +378,7 @@ func stageRecoveryDiskImage(
   else { throw TrainRecoveryMediaError.unwritable(output) }
   try medium.close()
   closed = true
-  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
+  guard !atomicOutputExists(at: finalImage) else {
     throw TrainRecoveryMediaError.outputConflict(output)
   }
   guard moveAtomicOutputIntoPlace(staging: staging, final: finalImage) else {

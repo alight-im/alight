@@ -374,7 +374,7 @@ private func stageTrainMirrorRelease(
 ) throws -> TrainMirrorReleaseReport {
   try validateMirrorReleasePrefixes(sources)
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainMirrorReleaseError.outputConflict(output)
   }
   let staging = atomicStagingURL(for: finalRoot)

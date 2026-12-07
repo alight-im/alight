@@ -41,6 +41,52 @@ private func write(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
   try Data(bytes).write(to: url, options: .atomic)
 }
 
+/// Canonical format-version-1 archive bytes for small namespace-shape tests.
+/// The signed-manifest fields only need to decode as a train; these tests
+/// exercise object layout rather than installation authentication.
+private func archiveBytes(objects: [(path: String, bytes: [UInt8])]) -> [UInt8] {
+  var bytes = [UInt8](
+    repeating: 0, count: trainPackageHeaderBytes + objects.count * trainPackageRecordBytes)
+  bytes[0] = 0x54
+  bytes[1] = 0x50
+  bytes[2] = 0x4B
+  bytes[3] = 0x31
+  bytes[4] = 1
+  bytes[8] = UInt8(objects.count)
+  bytes[16] = 26
+  bytes[17] = 11
+  bytes[18] = 1
+  var dataOffset: UInt64 = 0
+  for objectIndex in objects.indices {
+    let object = objects[objectIndex]
+    let record = trainPackageHeaderBytes + objectIndex * trainPackageRecordBytes
+    for index in 0..<8 {
+      bytes[record + index] = UInt8((UInt64(object.bytes.count) >> UInt64(index * 8)) & 0xff)
+      bytes[record + 40 + index] = UInt8((dataOffset >> UInt64(index * 8)) & 0xff)
+    }
+    let digest = sha256(object.bytes)
+    for index in 0..<32 { bytes[record + 8 + index] = digest.byte(index) }
+    let pathBytes = Array(object.path.utf8)
+    bytes[record + 48] = UInt8(pathBytes.count)
+    for index in pathBytes.indices { bytes[record + 50 + index] = pathBytes[index] }
+    dataOffset += UInt64(object.bytes.count)
+  }
+  for object in objects { bytes += object.bytes }
+  var packageHash = SHA256()
+  bytes.withUnsafeBytes { packageHash.update($0) }
+  let packageDigest = packageHash.finish()
+  for index in 0..<32 { bytes.append(packageDigest.byte(index)) }
+  return bytes
+}
+
+private func writeArchive(objects: [(path: String, bytes: [UInt8])]) throws -> String {
+  let archive = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString).path
+  try Data(archiveBytes(objects: objects)).write(
+    to: URL(fileURLWithPath: archive), options: .atomic)
+  return archive
+}
+
 /// A minimal publication-shaped tree: the archive format does not authenticate
 /// it, so plain objects stand in for signed ones.
 private func makePublication(objectBytes: Int = 700_000) throws -> (URL, Digest256) {
@@ -196,6 +242,57 @@ final class TrainPackageArchiveTests: XCTestCase {
     try extractTrainPackage(path: archive, directory: extraction)
     XCTAssertEqual(
       try treeBytes(root), try treeBytes(URL(fileURLWithPath: extraction)))
+  }
+
+  func testPackingRefusesADanglingSymbolicLinkAtOutput() throws {
+    let (root, _) = try makePublication(objectBytes: 128)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try FileManager.default.createSymbolicLink(
+      atPath: archive, withDestinationPath: archive + ".missing-target")
+
+    XCTAssertThrowsError(try packTrainPublication(directory: root.path, output: archive)) {
+      XCTAssertEqual($0 as? TrainPackageArchiveError, .outputConflict(archive))
+    }
+  }
+
+  func testArchiveRejectsAFileUsedAsADirectoryComponent() throws {
+    let archive = try writeArchive(objects: [("A", [1]), ("A/B", [2])])
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+
+    XCTAssertThrowsError(try verifyTrainPackage(path: archive)) {
+      XCTAssertEqual($0 as? TrainPackageArchiveError, .malformedArchive("namespace conflict"))
+    }
+  }
+
+  func testExtractionNeverMergesHostNamespaceCollisions() throws {
+    let archive = try writeArchive(objects: [("A", [1]), ("a", [2])])
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try verifyTrainPackage(path: archive)
+
+    let probeRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: probeRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: probeRoot) }
+    try Data([1]).write(to: probeRoot.appendingPathComponent("CASE-PROBE"))
+    let hostCollapsesCase = FileManager.default.fileExists(
+      atPath: probeRoot.appendingPathComponent("case-probe").path)
+
+    let extraction = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: extraction) }
+    if hostCollapsesCase {
+      XCTAssertThrowsError(try extractTrainPackage(path: archive, directory: extraction)) {
+        XCTAssertEqual($0 as? TrainPackageArchiveError, .unrepresentableObjectPath("a"))
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: extraction))
+    } else {
+      try extractTrainPackage(path: archive, directory: extraction)
+      XCTAssertEqual(FileManager.default.contents(atPath: extraction + "/A"), Data([1]))
+      XCTAssertEqual(FileManager.default.contents(atPath: extraction + "/a"), Data([2]))
+    }
   }
 
   func testFormatVersionOneArchivesRemainReadable() throws {

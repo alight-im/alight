@@ -320,7 +320,7 @@ func fetchTrainMirrorPackage(
     throw TrainMirrorFetchError.invalidArguments(
       "host, document root or release prefix cannot appear in a request")
   }
-  guard !FileManager.default.fileExists(atPath: output) else {
+  guard !atomicOutputExists(atPath: output) else {
     throw TrainMirrorFetchError.outputConflict(output)
   }
 
@@ -521,11 +521,11 @@ func fetchTrainMirrorPackage(
     guard contents.packageDigest == metadata.packageDigest,
       contents.packageBytes == metadata.packageBytes
     else { continue }
-    guard !FileManager.default.fileExists(atPath: output) else {
+    guard !atomicOutputExists(atPath: output) else {
       throw TrainMirrorFetchError.outputConflict(output)
     }
     guard moveAtomicOutputIntoPlace(staging: candidate, final: finalOutput) else {
-      if FileManager.default.fileExists(atPath: output) {
+      if atomicOutputExists(atPath: output) {
         throw TrainMirrorFetchError.outputConflict(output)
       }
       throw TrainMirrorFetchError.unwritable(output)

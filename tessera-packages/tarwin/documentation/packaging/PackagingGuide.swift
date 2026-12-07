@@ -69,11 +69,11 @@ enum PackagingGuide {
         """#, language: "sh")
 
         DocText(#"""
-        The TPK1 format is reproducible: the same publication bytes pack to the same archive bytes on every host and every run. Entries are ordered by path bytes and no timestamps, permissions or host paths enter the output. New archives use format version 2: each distinct object size/SHA-256 identity is stored once in the order its first record appears, and later records of byte-identical objects alias that extent. A train's `IMAGE-A.TDL` and `IMAGE-B.TDL` are byte-identical by the publication contract, as are their delta-edition counterparts, so the transport archive does not carry every system image twice; extraction still writes both slot objects independently. Archives produced before this contract, format version 1 with one concatenated object per record, remain readable and are checked by the same digest rules.
+        The TPK1 format is reproducible: the same publication bytes pack to the same archive bytes on every host and every run. Entries are ordered by path bytes, form one filesystem namespace in which no file record may also be a directory component of another record, and no timestamps, permissions or host paths enter the output. New archives use format version 2: each distinct object size/SHA-256 identity is stored once in the order its first record appears, and later records of byte-identical objects alias that extent. A train's `IMAGE-A.TDL` and `IMAGE-B.TDL` are byte-identical by the publication contract, as are their delta-edition counterparts, so the transport archive does not carry every system image twice; extraction still writes both slot objects independently. Archives produced before this contract, format version 1 with one concatenated object per record, remain readable and are checked by the same digest rules.
         """#)
 
         DocText(#"""
-        The header carries the train version, security version and target system root decoded from the publication's root manifest, so the artifact is self-describing without trusting its filename. A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest; release metadata names the artifact by it and reproduction is checked against it. Object paths are portable relative names with no dot components or host separators, so extraction can never write outside its target directory; extraction refuses a directory that already exists.
+        The header carries the train version, security version and target system root decoded from the publication's root manifest, so the artifact is self-describing without trusting its filename. A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest; release metadata names the artifact by it and reproduction is checked against it. Object paths are portable relative names with no dot components or host separators, so extraction can never write outside its target directory. The archive namespace is byte-exact: on a case-insensitive or normalizing host filesystem, extraction refuses object or parent paths the host would resolve onto one another rather than merging two archive entries or putting a child below the wrong logical parent. Extraction refuses a directory that already exists.
         """#)
 
         DocText(#"""
@@ -85,7 +85,7 @@ enum PackagingGuide {
         """#)
 
         DocText(#"""
-        `pack` refuses incomplete `*.partial` objects, non-regular publication entries and directories whose `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and extraction outputs must not already exist: output bytes are written under a temporary sibling and moved into place only when complete, with file artifacts synchronized before that rename, so failure never replaces or exposes a partial artifact.
+        `pack` refuses incomplete `*.partial` objects, non-regular publication entries and directories whose `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and extraction outputs must not already exist, including as a symbolic link whose target is absent: output bytes are written under a temporary sibling and moved into place only when complete, with file artifacts synchronized before that rename, so failure never replaces or exposes a partial artifact.
         """#)
 
         DocText("End-to-end archive authentication").docHeading(1).tocID("archive-authentication")

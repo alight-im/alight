@@ -32,6 +32,36 @@ func atomicStagingURL(for finalURL: URL) -> URL {
     .appendingPathComponent(".tarwin-output-\(UUID().uuidString)")
 }
 
+/// Whether any filesystem object occupies `url`, without following a symbolic
+/// link. `FileManager.fileExists` answers false for a dangling link although
+/// that link is still a namespace object an output must never replace. Cocoa's
+/// item attributes classify the link itself on the supported hosts, including
+/// when its target is absent. When even that lookup cannot decide, fail closed:
+/// an output conflict is always safer than replacing foreign namespace.
+func atomicOutputExists(at url: URL) -> Bool {
+  do {
+    _ = try FileManager.default.attributesOfItem(atPath: url.path)
+    return true
+  } catch let error as NSError {
+    let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    if (error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError)
+      || (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == 2)
+    {
+      return false
+    }
+    // Any lookup failure other than proven absence is undecidable foreign
+    // damage; treating it as present keeps the no-overwrite boundary
+    // conservative rather than destructive.
+    return true
+  }
+}
+
+/// Whether any filesystem object occupies `path`, without following a symbolic
+/// link at that final component.
+func atomicOutputExists(atPath path: String) -> Bool {
+  atomicOutputExists(at: URL(fileURLWithPath: path))
+}
+
 #if !os(Windows) && !os(WASI)
 private func synchronizeHostedFileDescriptor(_ descriptor: Int32) -> Bool {
   #if canImport(Darwin)
@@ -134,6 +164,7 @@ func synchronizeAtomicTree(
 /// rather than recursively removing a path that concurrent foreign damage may
 /// have replaced.
 func moveAtomicOutputIntoPlace(staging: URL, final: URL) -> Bool {
+  guard !atomicOutputExists(at: final) else { return false }
   do { try FileManager.default.moveItem(at: staging, to: final) }
   catch { return false }
   return synchronizeAtomicDirectoryChain(at: final.deletingLastPathComponent())
@@ -183,7 +214,7 @@ struct AtomicFileOutput {
 
 func openAtomicFileOutput(_ output: String) throws -> AtomicFileOutput {
   let finalURL = URL(fileURLWithPath: output)
-  guard !FileManager.default.fileExists(atPath: finalURL.path) else {
+  guard !atomicOutputExists(at: finalURL) else {
     throw AtomicOutputError.conflict
   }
   let stagingURL = atomicStagingURL(for: finalURL)

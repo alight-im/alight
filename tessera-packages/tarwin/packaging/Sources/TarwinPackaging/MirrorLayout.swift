@@ -223,7 +223,7 @@ private func stageTrainMirrorLayout(
   validate: (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorLayoutReport {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainMirrorLayoutError.outputConflict(output)
   }
   let staging = atomicStagingURL(for: finalRoot)

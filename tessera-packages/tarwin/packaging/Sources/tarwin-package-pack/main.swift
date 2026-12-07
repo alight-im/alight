@@ -354,7 +354,14 @@ var now = Int64(Date().timeIntervalSince1970)
 var nowSupplied = false
 var securityFloor: UInt64 = 0
 var securityFloorSupplied = false
+// Source-specific revocations bind only to the source package argument they
+// textually follow. The window is therefore one argument wide: beginning
+// another option, source prefix or unrelated assignment closes it before the
+// switch below can accidentally reattach the member to an earlier train.
+var packageRevocationsAttachmentOpen = false
 while !arguments.isEmpty {
+  let packageRevocationsAttachmentWasOpen = packageRevocationsAttachmentOpen
+  packageRevocationsAttachmentOpen = false
   let name = arguments.removeFirst()
   guard !arguments.isEmpty else { stop(2, "\(name) needs a value") }
   let value = arguments.removeFirst()
@@ -370,6 +377,7 @@ while !arguments.isEmpty {
       }
       mirrorReleaseSourcesInput.append((prefix: prefix, packagePath: value, revocations: nil))
       pendingMirrorReleasePrefix = nil
+      packageRevocationsAttachmentOpen = true
     } else {
       package = value
     }
@@ -460,9 +468,10 @@ while !arguments.isEmpty {
     guard mode == "mirrorrelease" || mode == "mirrorreleasecheck" || mode == "mirrorsitecheck"
       || mode == "evidencecheck"
     else { stop(2, "unknown option \(name)") }
-    guard let last = mirrorReleaseSourcesInput.indices.last,
+    guard packageRevocationsAttachmentWasOpen,
+      let last = mirrorReleaseSourcesInput.indices.last,
       mirrorReleaseSourcesInput[last].revocations == nil
-    else { stop(2, "--package-revocations follows its source's --package once") }
+    else { stop(2, "--package-revocations immediately follows its source's --package once") }
     mirrorReleaseSourcesInput[last].revocations = objectBytes(value)
   case "--revocations": revocations = objectBytes(value)
   case "--trust": trustText = value

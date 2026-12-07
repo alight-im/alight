@@ -70,6 +70,9 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
   case packageDigestMismatch
   case extractionConflict(String)
   case outputConflict(String)
+  /// The archive namespace is byte-distinct but this host filesystem resolves
+  /// one object or parent directory to another object's namespace entry.
+  case unrepresentableObjectPath(String)
   case objectChanged(String)
   case archiveChanged(String)
 
@@ -86,6 +89,8 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
     case .packageDigestMismatch: return "package digest mismatch"
     case .extractionConflict(let path): return "extraction target exists: \(path)"
     case .outputConflict(let path): return "package output exists: \(path)"
+    case .unrepresentableObjectPath(let path):
+      return "archive object path cannot be represented distinctly on this host filesystem: \(path)"
     case .objectChanged(let path): return "publication object changed while packing: \(path)"
     case .archiveChanged(let detail): return "train package archive changed while verifying: \(detail)"
     }
@@ -173,6 +178,49 @@ private func objectFileURL(_ root: URL, _ path: String) -> URL {
   var url = root
   for component in path.split(separator: "/") { url.appendPathComponent(String(component)) }
   return url
+}
+
+/// The logical directory namespace extraction has already created. Host
+/// filesystems may resolve case or Unicode-spelling variants to one object
+/// even though the archive namespace correctly treats their bytes as distinct
+/// names. Track the exact archive paths extraction meant to create and ask
+/// the host whether a not-yet-created variant already resolves: when it does,
+/// writing through that spelling would merge two archive objects or put a
+/// child below the wrong logical parent. This is a host-representation
+/// failure, never permission to overwrite or merge the colliding namespace.
+private struct ExtractionNamespace {
+  private var directories = Set<String>([""])
+
+  mutating func requireDirectory(root: URL, path: String) throws {
+    guard !path.isEmpty, !directories.contains(path) else { return }
+    var prefix = ""
+    for component in path.split(separator: "/") {
+      if !prefix.isEmpty { prefix += "/" }
+      prefix += String(component)
+      guard !directories.contains(prefix) else { continue }
+      let url = objectFileURL(root, prefix)
+      guard !atomicOutputExists(at: url) else {
+        throw TrainPackageArchiveError.unrepresentableObjectPath(prefix)
+      }
+      do {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+      } catch {
+        throw TrainPackageArchiveError.unwritable(prefix)
+      }
+      directories.insert(prefix)
+    }
+  }
+
+  func requireDistinctObject(root: URL, path: String) throws {
+    guard !atomicOutputExists(at: objectFileURL(root, path)) else {
+      throw TrainPackageArchiveError.unrepresentableObjectPath(path)
+    }
+  }
+}
+
+private func archiveParentPath(_ path: String) -> String {
+  guard let separator = path.lastIndex(of: "/") else { return "" }
+  return String(path[..<separator])
 }
 
 private func fileSize(_ path: String) -> UInt64? {
@@ -538,11 +586,29 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
   guard entries.count == count else {
     throw TrainPackageArchiveError.malformedArchive("index")
   }
-  // Canonical archives order records by path bytes. Version 1 packs one
-  // object per record back to back. Version 2 assigns one contiguous extent
-  // when an object identity first appears and requires every later record of
-  // that identity to repeat exactly that extent; anything else is not an
-  // output of this packaging and the reader must not guess at its layout.
+  // Canonical archives order records by path bytes. They also form one
+  // filesystem namespace: because records denote files and their parent
+  // directories are implicit, no earlier file may be a path component of a
+  // later file. Such an archive cannot be the canonical packing of any
+  // publication tree, even when its index arithmetic and digests agree.
+  var filePaths = Set<String>()
+  for entry in entries {
+    var prefix = ""
+    for component in entry.path.split(separator: "/", omittingEmptySubsequences: false).dropLast() {
+      if !prefix.isEmpty { prefix += "/" }
+      prefix += String(component)
+      guard !filePaths.contains(prefix) else {
+        throw TrainPackageArchiveError.malformedArchive("namespace conflict")
+      }
+    }
+    filePaths.insert(entry.path)
+  }
+
+  // Version 1 packs one object per record back to back. Version 2 assigns
+  // one contiguous extent when an object identity first appears and requires
+  // every later record of that identity to repeat exactly that extent;
+  // anything else is not an output of this packaging and the reader must not
+  // guess at its layout.
   var extentOffsets: [TrainPackageObjectKey: UInt64] = [:]
   for index in 0..<entries.count {
     let entry = entries[index]
@@ -731,9 +797,12 @@ private func updateTreeDigestEntryHeader(
 
 /// Verify an archive and extract its objects into a directory, reproducing
 /// the original publication tree byte for byte. The directory must not
-/// exist: extraction never merges into or overwrites existing content. The
-/// tree is written below a temporary sibling and moved into place only when
-/// every object is complete.
+/// exist: extraction never merges into or overwrites existing content. Object
+/// and parent paths that this host filesystem resolves onto one another are
+/// refused rather than merged, because the archive namespace is byte-exact
+/// even on case-insensitive or normalizing filesystems. The tree is written
+/// below a temporary sibling and moved into place only when every object is
+/// complete.
 @discardableResult
 public func extractTrainPackage(path: String, directory: String) throws -> TrainPackageContents {
   try extractTrainPackage(path: path, directory: directory, durable: true)
@@ -749,7 +818,7 @@ func extractTrainPackage(
 ) throws -> TrainPackageContents {
   var contents = try verifyTrainPackage(path: path)
   let root = URL(fileURLWithPath: directory, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: root.path) else {
+  guard !atomicOutputExists(at: root) else {
     throw TrainPackageArchiveError.extractionConflict(directory)
   }
   let stagingRoot = atomicStagingURL(for: root)
@@ -771,13 +840,13 @@ func extractTrainPackage(
   // data cannot shift a record boundary without changing the digest input.
   updateTreeDigestBytes(&treeHash, Array("TPK1-extracted-tree\0".utf8))
   updateTreeDigestWord(&treeHash, UInt64(contents.entries.count))
+  var extractionNamespace = ExtractionNamespace()
   for entry in contents.entries {
     updateTreeDigestEntryHeader(&treeHash, path: entry.path, size: entry.size)
     let target = objectFileURL(stagingRoot, entry.path)
-    do {
-      try FileManager.default.createDirectory(
-        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-    } catch { throw TrainPackageArchiveError.unwritable(entry.path) }
+    try extractionNamespace.requireDirectory(
+      root: stagingRoot, path: archiveParentPath(entry.path))
+    try extractionNamespace.requireDistinctObject(root: stagingRoot, path: entry.path)
     guard FileManager.default.createFile(atPath: target.path, contents: nil),
       let output = try? FileHandle(forWritingTo: target)
     else { throw TrainPackageArchiveError.unwritable(entry.path) }

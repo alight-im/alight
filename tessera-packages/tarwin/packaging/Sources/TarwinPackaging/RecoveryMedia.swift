@@ -341,7 +341,7 @@ private func stageMediaTree(
   recoveryBootSet: (archive: [UInt8], signature: [UInt8])? = nil
 ) throws {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
-  guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+  guard !atomicOutputExists(at: finalRoot) else {
     throw TrainRecoveryMediaError.outputConflict(output)
   }
   let parent = finalRoot.deletingLastPathComponent()
@@ -369,7 +369,7 @@ private func stageMediaTree(
         named: "BOOT-RECOVERY.SIG", bytes: recoveryBootSet.signature, into: tarwin,
         mediaPath: recoveryBootSetSignatureMediaPath)
     }
-    guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
+    guard !atomicOutputExists(at: finalRoot) else {
       throw TrainRecoveryMediaError.outputConflict(output)
     }
     guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
