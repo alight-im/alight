@@ -94,7 +94,7 @@ extension Store {
         }
         return try await withTaskExecutorPreference(threads) { try await job.runConcurrently() }
       } else {
-        try await job.runConcurrently()
+        return try await job.runConcurrently()
       }
     #endif
   }
