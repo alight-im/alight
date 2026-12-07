@@ -61,5 +61,19 @@ enum TarwinAarch64VirtualInterruptCPUInterfaceGuide {
         DocText(#"""
         On aarch64 the package also owns the privileged register-transfer primitive used by a serialized EL2 composition: exact ICH_VTR/VMCR/HCR/MISR/EISR/ELRSR access, indexed ICH_LRn access and group-selected ICH_AP0Rn/ICH_AP1Rn access. Those primitives deliberately do not imply vCPU residency. The caller must already own the local CPU, disable or serialize the vCPU correctly, order VMCR, active-priority, list-register and HCR publication, and fold maintenance evidence before reusing state. Machine access therefore remains small and exact while residency, virtual redistributor ownership and physical backing stay with the hypervisor composition that can prove their ordering.
         """#)
+
+        DocText("GICv4.1 direct injection").docHeading(1).tocID("direct-injection")
+
+        DocText(#"""
+        Direct injection is an additional exact machine contract rather than an escape from the CPU-interface invariants. VMAPP associates a vPE with a redistributor and its pending/configuration tables, VMAPTI or VMOVI associates translated events, VMOVP moves the vPE when the machine proves the single-command form, and VSYNC is command-completion evidence. Those commands do not make a virtual interrupt well-formed: the virtual interrupt identifier, group and priority still have to satisfy the same machine-wide vCPU-interface evidence before direct delivery can be trusted.
+        """#)
+
+        DocText(#"""
+        Residency is split at the architectural boundary. Writing GICR_VPENDBASER.Valid with VPEID and group-enable bits is local publication to a redistributor; it is not proof that every ITS has accepted VMAPP or that migration is complete. Parking is polarized state, not a zero register. The live deschedule is a clean-resident read-modify-write transition after the initial Dirty scan has completed: Valid is cleared while the resident vPE and group fields are preserved. A blocked vCPU clears PendingLast and requests its default doorbell with the DB bit. A preempted but runnable vCPU sets PendingLast instead, so ordinary loss of the CPU cannot consume a doorbell interrupt. Dirty and PendingLast in later readback are completion evidence the scheduler must interpret with its own bounded deadline; they are never folded silently into the write encoder.
+        """#)
+
+        DocText(#"""
+        Virtual SGIs use their own vPE-indexed machine state. They have one machine-evidence requirement beyond vLPI direct injection: the CPU-interface GICv4.1 feature must be present in the machine-wide processor-feature intersection before a VSGI command is admitted. A VSGI command carries one of sixteen architectural interrupt numbers, the four-bit high nibble of the priority byte, group and enable. The architecture package refuses a priority whose low nibble is nonzero because truncating it would silently change interrupt ordering. A non-clearing command changes configuration while preserving pending state; a clearing command clears pending state while preserving configuration, so no encoder pretends one command performs both transitions. GITS_SGIR is the trigger register, GICR_VSGIR selects the vPE whose GICR_VSGIPENDR state is being sampled, and Busy means the sample is progress evidence rather than a stable answer. INVDB is the only direct-injection command that invalidates cached doorbell state for the vPE; it is not interchangeable with vLPI invalidation.
+        """#)
     }
 }

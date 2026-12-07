@@ -40,12 +40,25 @@ public enum ArmPMU {
   public static let counterMask: UInt64 = 0xffff_ffff
   public static let longestPeriod: UInt64 = 0x7fff_ffff
 
-  /// PMCR.E, the global PMU enable bit, and PMCR.LP, the optional long
-  /// (64-bit) event-counter mode. The watchdog owns this global mode for the
-  /// PMU composition: profiling shares the other counters under the same base
-  /// 32-bit contract, so every control write here keeps LP clear.
+  /// PMCR.E, the global PMU enable bit, PMCR.LC, the architected cycle
+  /// counter's 64-bit mode, and PMCR.LP, the optional long (64-bit)
+  /// event-counter mode. The watchdog owns the general-counter half of this
+  /// global mode for the PMU composition: profiling shares the other event
+  /// counters under the same base 32-bit contract, so every general-counter
+  /// control write keeps LP clear. LC is independent architectural state for
+  /// PMCCNTR and is owned by the architected cycle-counter session.
   public static let controlEnable: UInt64 = 1
+  public static let controlLongCycleCounter: UInt64 = 1 << 6
   public static let controlLongEventCounters: UInt64 = 1 << 7
+
+  /// PMCCNTR's architectural bit in PMCNTEN, PMINTEN and PMOVS. Bit
+  /// thirty-one is not a valid index into PMEVCNTRn/PMEVTYPERn; it belongs
+  /// only to the separate cycle counter.
+  public static let cycleCounterBit: UInt64 = UInt64(1) << 31
+
+  /// The filter byte shared by PMEVTYPER and PMCCFILTR. Event-number bits
+  /// are deliberately outside this mask because PMCCFILTR has no event field.
+  public static let counterFilterMask: UInt64 = 0xff << 24
 
   /// Whether ID_AA64DFR0_EL1.PMUVer names an architected PMUv3 train whose
   /// register contract this file uses. Zero is no PMU and fifteen is an
@@ -272,7 +285,20 @@ public struct ArmHardLockupSource: Equatable, Sendable {
   /// fresh whole period is loaded.
   @_semantics("tarwin.context.any")
   public func claim<M: ArmPerformanceMonitorMachine>(_ machine: inout M) -> ArmHardLockupClaim {
-    guard machine.readOverflowStatus() & counter.bit != 0,
+    claim(pendingOverflows: machine.readOverflowStatus(), machine: &machine)
+  }
+
+  /// Claim this counter in one already-sampled architectural overflow bitmap.
+  /// The shared performance-interrupt route reads PMOVSCLR once after masking
+  /// its PPI and gives every owner that same generation; using this overload
+  /// prevents a bit that arrives during another owner's restart from being
+  /// retrospectively attributed to the interrupt already being serviced.
+  @_semantics("tarwin.context.any")
+  public func claim<M: ArmPerformanceMonitorMachine>(
+    pendingOverflows: UInt64,
+    machine: inout M
+  ) -> ArmHardLockupClaim {
+    guard pendingOverflows & counter.bit != 0,
       machine.readInterruptEnable() & counter.bit != 0,
       machine.readCounterEnable() & counter.bit != 0,
       machine.readEventType(counter.index) & ArmPMU.lockupEventTypeMask

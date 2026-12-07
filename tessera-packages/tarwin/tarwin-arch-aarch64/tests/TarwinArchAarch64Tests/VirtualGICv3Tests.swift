@@ -236,8 +236,10 @@ private func control() -> ArmVirtualGICVMControl {
   #expect(bank.rawRegister(1) == second.rawValue)
   #expect(bank.rawRegister(3) == 0)
   #expect(bank.rawRegister(16) == nil)
-  #expect(!bank.write(4, first))
-  #expect(bank.write(0, nil))
+  let writeBeyondImplementedRejected = bank.write(4, first)
+  #expect(!writeBeyondImplementedRejected)
+  let firstSlotCleared = bank.write(0, nil)
+  #expect(firstSlotCleared)
   #expect(bank.emptyStatus == 0xd)
   #expect(bank.installFirstEmpty(first) == 0)
   #expect(bank.contains(virtualInterruptID: 42))
@@ -267,11 +269,13 @@ private func control() -> ArmVirtualGICVMControl {
   let wideIdentifier = try #require(
     ArmVirtualGICListRegister(
       virtualInterruptID: 0x1_0000, priority: 0x80, group1: true, state: .pending))
-  #expect(!bank.write(0, wideIdentifier))
+  let wideIdentifierRejected = bank.write(0, wideIdentifier)
+  #expect(!wideIdentifierRejected)
   let lowPriorityBits = try #require(
     ArmVirtualGICListRegister(
       virtualInterruptID: 43, priority: 0x81, group1: true, state: .pending))
-  #expect(!bank.write(0, lowPriorityBits))
+  let lowPriorityBitsRejected = bank.write(0, lowPriorityBits)
+  #expect(!lowPriorityBitsRejected)
 }
 
 @Test func acknowledgeMatchesReferencePriorityArithmeticAndUpdatesStateAtomically() throws {
@@ -383,7 +387,8 @@ private func control() -> ArmVirtualGICVMControl {
     .contains(.noPending))
 
   #expect(bank.installFirstEmpty(interrupt) == 1)
-  #expect(bank.write(0, nil))
+  let maintenanceSlotCleared = bank.write(0, nil)
+  #expect(maintenanceSlotCleared)
   #expect(bank.emptyStatus & 1 == 1)
   #expect(bank.installFirstEmpty(interrupt) == 0)
 
@@ -431,7 +436,8 @@ private func control() -> ArmVirtualGICVMControl {
   // Special identifiers are ignored before the architectural priority drop,
   // so the active-priority bank remains unchanged.
   #expect(active.dropHighestActivePriority() == 0xff)
-  #expect(active.activate(priority: 0x40, group1: true, vmcr: combinedVMCR))
+  let combinedActivation = active.activate(priority: 0x40, group1: true, vmcr: combinedVMCR)
+  #expect(combinedActivation)
   #expect(armVirtualGICEndOfInterrupt(
     group1: true, virtualInterruptID: 1023, vmcr: combinedVMCR,
     listRegisters: &hardwareBank, activePriorities: &active) == .ignored)
@@ -449,8 +455,10 @@ private func control() -> ArmVirtualGICVMControl {
   let capabilities = try #require(vgicCapabilities(preemptions: 5))
   var active = ArmVirtualGICActivePriorities(capabilities: capabilities)
   #expect(active.isIdle)
-  #expect(active.activate(priority: 0x80, group1: true, vmcr: control()))
-  #expect(active.activate(priority: 0x40, group1: false, vmcr: control()))
+  let activation80 = active.activate(priority: 0x80, group1: true, vmcr: control())
+  #expect(activation80)
+  let activation40 = active.activate(priority: 0x40, group1: false, vmcr: control())
+  #expect(activation40)
   #expect(active.highestActivePriority == 0x40)
   #expect(active.dropHighestActivePriority() == 0x40)
   #expect(active.highestActivePriority == 0x80)
@@ -460,8 +468,10 @@ private func control() -> ArmVirtualGICVMControl {
   // An exact priority tie across the two groups clears group zero first,
   // matching the architectural active-priority scan order.
   var tied = ArmVirtualGICActivePriorities(capabilities: capabilities)
-  #expect(tied.activate(priority: 0x40, group1: true, vmcr: control()))
-  #expect(tied.activate(priority: 0x40, group1: false, vmcr: control()))
+  let tiedGroup1Activation = tied.activate(priority: 0x40, group1: true, vmcr: control())
+  #expect(tiedGroup1Activation)
+  let tiedGroup0Activation = tied.activate(priority: 0x40, group1: false, vmcr: control())
+  #expect(tiedGroup0Activation)
   #expect(tied.dropHighestActivePriority() == 0x40)
   #expect(tied.words(group1: false).0 == 0)
   #expect(tied.words(group1: true).0 != 0)

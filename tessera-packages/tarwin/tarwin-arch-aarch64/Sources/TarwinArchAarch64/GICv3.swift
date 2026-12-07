@@ -370,6 +370,17 @@ public enum ArmGICRedistributorOffset: UInt64, Sendable {
   case peripheralID2 = 0xffe8
 }
 
+/// GICv4/GICv4.1 virtual-LPI frame offsets. On the redistributor layouts
+/// Tarwin admits this frame starts 128 KiB after RD_base, immediately after
+/// the RD and SGI frames. These offsets are architectural register positions
+/// within that frame; mapping the frame remains machine-composition evidence.
+public enum ArmGICVirtualLPIFrameOffset: UInt64, Sendable {
+  case virtualPropertiesBase = 0x0070
+  case virtualPendingBase = 0x0078
+  case virtualSGI = 0x0080
+  case virtualSGIPending = 0x0088
+}
+
 public enum ArmGICRedistributorControl {
   public static let enableLPIs: UInt32 = 1 << 0
   public static let controlErrorSignaling: UInt32 = 1 << 1
@@ -724,6 +735,7 @@ public enum ArmGICITSOffset: UInt64, Sendable {
   case commandRead = 0x0090
   case tableBase0 = 0x0100
   case translater = 0x10040
+  case virtualSGITrigger = 0x20020
   case peripheralID2 = 0xffe8
 }
 
@@ -852,10 +864,12 @@ public enum ArmITSCommandOpcode: UInt64, Sendable {
   case discard = 0x0f
   case moveVirtualInterrupt = 0x21
   case moveVirtualPE = 0x22
+  case virtualSGI = 0x23
   case virtualSynchronize = 0x25
   case mapVirtualPE = 0x29
   case mapVirtualEventToInterrupt = 0x2a
   case invalidateVirtualAll = 0x2d
+  case invalidateDoorbell = 0x2e
 }
 
 @_semantics("tarwin.context.any")
@@ -1109,12 +1123,48 @@ public func armGICv41VPEPendingBaseResidentValue(vpe: UInt16, group0: Bool, grou
     | UInt64(vpe)
 }
 
-/// The GICR_VPENDBASER write that makes the vPE non-resident. Bit 62 requests
-/// the default doorbell while parked; a preempted but runnable vCPU passes
-/// false so preemption itself does not cost a doorbell interrupt.
+/// The control-only GICR_VPENDBASER non-resident bit pattern, used when no
+/// resident fields need to be preserved (notably initial table teardown). A
+/// live vCPU deschedule normally starts from clean machine readback with
+/// `armGICv41VPEPendingBaseNonResidentTransition`. When the vCPU
+/// is blocked, bit 62 requests its default doorbell if another interrupt becomes
+/// pending while it is parked. When the vCPU was merely preempted and remains
+/// runnable, bit 61 is written instead: that is the architecture's
+/// pending-last/no-doorbell parking state, because a preempted vCPU must not
+/// consume a doorbell merely for losing the CPU. Passing zero here would ask
+/// for neither behavior and could strand a wake-producing interrupt.
 @_semantics("tarwin.context.any")
 public func armGICv41VPEPendingBaseNonResidentValue(requestDoorbell: Bool) -> UInt64 {
-  requestDoorbell ? UInt64(1) << 62 : 0
+  UInt64(1) << (requestDoorbell ? 62 : 61)
+}
+
+/// Form the exact non-resident transition write from a current resident
+/// GICR_VPENDBASER sample whose initial pending-table scan is complete. The
+/// architecture uses read-modify-write polarity here: Valid is cleared, but
+/// the resident vPE/group fields already present in the sample are preserved;
+/// a blocked vCPU clears PendingLast and sets DB so a later wake requests its
+/// doorbell, while a preempted runnable vCPU sets PendingLast and clears DB.
+/// Nil means the input is not a clean resident sample (Valid clear or Dirty
+/// still set), so writing a parking value now would conflate incomplete
+/// machine evidence with a deliberate deschedule.
+@_semantics("tarwin.context.any")
+public func armGICv41VPEPendingBaseNonResidentTransition(
+  currentReadback: UInt64, requestDoorbell: Bool
+) -> UInt64? {
+  let valid = UInt64(1) << 63
+  let dirty = UInt64(1) << 60
+  let pendingLast = UInt64(1) << 61
+  let doorbell = UInt64(1) << 62
+  guard currentReadback & valid != 0, currentReadback & dirty == 0 else { return nil }
+  var value = currentReadback & ~valid
+  if requestDoorbell {
+    value &= ~pendingLast
+    value |= doorbell
+  } else {
+    value &= ~doorbell
+    value |= pendingLast
+  }
+  return value
 }
 
 /// The two completion facts software reads back from GICR_VPENDBASER after a
@@ -1214,6 +1264,18 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
     }
     @_semantics("tarwin.context.any")
     public func write64(at offset: UInt64, _ value: UInt64) { mmioStore64(address(offset), value) }
+    /// Trigger one already configured virtual SGI through GITS_SGIR. False
+    /// means the architectural SGI number is unrepresentable; vPE width and
+    /// configuration correctness are validated before this machine write by
+    /// the direct-injection composition.
+    @_semantics("tarwin.context.any")
+    public func triggerVirtualSGI(vpe: UInt16, interrupt: UInt8) -> Bool {
+      guard let value = armGICv41VirtualSGITriggerValue(vpe: vpe, interrupt: interrupt)
+      else { return false }
+      write64(.virtualSGITrigger, value)
+      return true
+    }
+
     @_semantics("tarwin.context.any")
     public func synchronize() { mmioSync() }
 
@@ -1268,6 +1330,10 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
     public let rdBase: UInt64
     @_semantics("tarwin.context.any")
     public var sgiBase: UInt64 { rdBase + 65536 }
+    /// The architectural vLPI frame in the redistributor layout. On GICv4.1
+    /// this frame carries vPE table/residency and virtual-SGI registers.
+    @_semantics("tarwin.context.any")
+    public var vlpiBase: UInt64 { rdBase + 131072 }
 
     @_semantics("tarwin.context.any")
     public init?(rdBase: UInt64) {
@@ -1412,6 +1478,101 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
       write32(.control, control | ArmGICRedistributorControl.enableLPIs)
       mmioSync()
       return read32(.control) & ArmGICRedistributorControl.enableLPIs != 0
+    }
+
+    /// Read or write one architectural register in this redistributor's vLPI
+    /// frame. The caller must already have proved the frame exists (GICR_TYPER
+    /// virtual-LPI evidence), mapped it as device memory and serialized the
+    /// vPE/residency transition it is performing. These are exact register
+    /// access primitives, not a hidden parking or completion policy.
+    @_semantics("tarwin.context.any")
+    public func readVirtualLPI32(_ offset: ArmGICVirtualLPIFrameOffset) -> UInt32 {
+      mmioLoad32(vlpiBase + offset.rawValue)
+    }
+    @_semantics("tarwin.context.any")
+    public func writeVirtualLPI32(_ offset: ArmGICVirtualLPIFrameOffset, _ value: UInt32) {
+      mmioStore32(vlpiBase + offset.rawValue, value)
+    }
+    @_semantics("tarwin.context.any")
+    public func readVirtualLPI64(_ offset: ArmGICVirtualLPIFrameOffset) -> UInt64 {
+      mmioLoad64(vlpiBase + offset.rawValue)
+    }
+    @_semantics("tarwin.context.any")
+    public func writeVirtualLPI64(_ offset: ArmGICVirtualLPIFrameOffset, _ value: UInt64) {
+      mmioStore64(vlpiBase + offset.rawValue, value)
+    }
+
+    /// Probe this redistributor's vPE-table page granularity and read-only
+    /// entry size before any valid table exists. Nil means a table is already
+    /// live; probing then would mutate machine state rather than discover it.
+    /// The caller performs this before publishing `ArmGICv41VPETableBase` and
+    /// uses the exact returned entry size in the table shape.
+    @_semantics("tarwin.context.any")
+    public func probeVPETableGeometry() -> ArmGICv41VPETableDiscovery? {
+      guard readVirtualLPI64(.virtualPropertiesBase) & (UInt64(1) << 63) == 0
+      else { return nil }
+      writeVirtualLPI64(
+        .virtualPropertiesBase, armGICv41VPETablePageSizeProbeWrite(.page64K))
+      mmioSync()
+      return ArmGICv41VPETableDiscovery(rawValue: readVirtualLPI64(.virtualPropertiesBase))
+    }
+
+    /// Publish a validated vPE table exactly once and prove the complete
+    /// architectural register value by readback. False means a table is
+    /// already valid or the machine did not retain the exact publication;
+    /// replacing a live table is a composition teardown sequence, never an
+    /// overwrite hidden inside this primitive.
+    @_semantics("tarwin.context.any")
+    public func publishVPETableBase(_ table: ArmGICv41VPETableBase) -> Bool {
+      guard readVirtualLPI64(.virtualPropertiesBase) & (UInt64(1) << 63) == 0
+      else { return false }
+      writeVirtualLPI64(.virtualPropertiesBase, table.rawValue)
+      mmioSync()
+      return readVirtualLPI64(.virtualPropertiesBase) == table.rawValue
+    }
+
+    /// Publish a resident vPE exactly and prove the architectural lane by
+    /// readback. This does not imply that the ITS VMAPP/VSYNC residency proof
+    /// has completed; it is only the local redistributor write half.
+    @_semantics("tarwin.context.any")
+    public func publishVPEResident(vpe: UInt16, group0: Bool, group1: Bool) -> Bool {
+      let value = armGICv41VPEPendingBaseResidentValue(vpe: vpe, group0: group0, group1: group1)
+      writeVirtualLPI64(.virtualPendingBase, value)
+      mmioSync()
+      return readVirtualLPI64(.virtualPendingBase) & 0x8c00_0000_0000_ffff == value
+    }
+
+    /// Park the current vPE in the exact blocked or preempted form when the
+    /// present readback is a clean resident sample, then return one immediate
+    /// post-write sample. Nil means no write was made because the machine was
+    /// still dirty or not resident; the caller decides the bounded retry and
+    /// interprets Dirty/PendingLast completion evidence.
+    @_semantics("tarwin.context.any")
+    public func parkVPE(requestDoorbell: Bool) -> UInt64? {
+      let current = readVirtualLPI64(.virtualPendingBase)
+      guard
+        let transition = armGICv41VPEPendingBaseNonResidentTransition(
+          currentReadback: current, requestDoorbell: requestDoorbell)
+      else { return nil }
+      writeVirtualLPI64(.virtualPendingBase, transition)
+      mmioSync()
+      return readVirtualLPI64(.virtualPendingBase)
+    }
+
+    /// Select one vPE for a subsequent GICR_VSGIPENDR sample. Selection and
+    /// sampling are separate because the busy bit is architectural completion
+    /// evidence; composing them into a bounded poll remains caller policy.
+    @_semantics("tarwin.context.any")
+    public func selectVirtualSGIPendingVPE(_ vpe: UInt16) {
+      writeVirtualLPI32(.virtualSGI, UInt32(vpe))
+    }
+
+    /// One validated virtual-SGI pending sample after selection. Busy remains
+    /// explicit in the result; nil is reserved malformed machine evidence,
+    /// never an empty pend bitmap.
+    @_semantics("tarwin.context.any")
+    public func virtualSGIPendingStatus() -> ArmGICv41VirtualSGIPendingStatus? {
+      ArmGICv41VirtualSGIPendingStatus(rawValue: readVirtualLPI32(.virtualSGIPending))
     }
 
     /// Directly invalidate one physical LPI configuration entry. The caller

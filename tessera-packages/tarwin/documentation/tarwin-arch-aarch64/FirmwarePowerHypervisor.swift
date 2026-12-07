@@ -28,6 +28,12 @@ enum TarwinAarch64FirmwarePowerHypervisorGuide {
         The architectural WFI remains the fallback wake wait when no firmware idle state is admitted. It is a wake boundary, not a complete power state: whoever idles the CPU must have already decided no runnable work exists and must re-check its own conditions after the wait because a wake can be spurious or caused by an interrupt that remains masked.
         """#)
 
+        DocText("Frequency evidence").docHeading(1).tocID("frequency-evidence")
+
+        DocText(#"""
+        aarch64 has no model-specific frequency-control register: frequency requests are firmware or platform composition, never an architectural MSR write. What the architecture does supply is exact frequency evidence. FEAT_AMUv1 activity monitors count processor cycles against constant-frequency cycles in the architected counter group, so the ratio of their deltas over one sampling window is the delivered fraction of the reference frequency — the same evidence x64 draws from APERF and MPERF. The package decodes AMCGCR_EL0 counter-group state exactly (a machine with fewer than the four architected group-zero counters, or any reserved nonzero bit, is fail-closed evidence), samples the four counters CPU-locally, and widens the ratio arithmetic exactly: windows whose product cannot be represented are refused rather than clipped into a falsely low delivery ratio, and windows with no reference cycles are no evidence rather than zero frequency. Instructions-retired and memory-stall rates over the same window are the work-intensity evidence the scheduler's utilization decay compares against, so a stalled processor is never mistaken for a fast one. Whether the counters keep running in a firmware idle state is platform evidence the power composition must establish before treating a flat counter as idleness rather than as a stopped clock.
+        """#)
+
         DocText("Reset and firmware interrupt evidence").docHeading(1).tocID("reset-firmware-interrupts")
 
         DocText(#"""

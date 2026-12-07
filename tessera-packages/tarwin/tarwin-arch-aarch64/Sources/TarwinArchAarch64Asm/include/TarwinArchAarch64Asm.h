@@ -277,6 +277,13 @@ uint64_t tarwin_aarch64_pmu_read_pmceid0(void);
 uint64_t tarwin_aarch64_pmu_read_pmceid1(void);
 uint64_t tarwin_aarch64_pmu_read_pmuserenr(void);
 void tarwin_aarch64_pmu_write_pmuserenr(uint64_t value);
+/* PMCCNTR_EL0/PMCCFILTR_EL0 are the separate architected cycle counter and
+ * its privilege filter; bit thirty-one of the shared PMU bitmaps is never an
+ * index into the PMEVCNTRn/PMEVTYPERn families below. */
+uint64_t tarwin_aarch64_pmu_read_pmccntr(void);
+void tarwin_aarch64_pmu_write_pmccntr(uint64_t value);
+uint64_t tarwin_aarch64_pmu_read_pmccfiltr(void);
+void tarwin_aarch64_pmu_write_pmccfiltr(uint64_t value);
 uint64_t tarwin_aarch64_pmu_read_pmevcntr(uint64_t index);
 void tarwin_aarch64_pmu_write_pmevcntr(uint64_t index, uint64_t value);
 uint64_t tarwin_aarch64_pmu_read_pmevtyper(uint64_t index);

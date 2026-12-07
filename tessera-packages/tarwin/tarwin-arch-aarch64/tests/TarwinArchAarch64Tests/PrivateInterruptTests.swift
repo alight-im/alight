@@ -6,7 +6,7 @@ import Testing
 /// Set/clear registers have their architectural side effects rather than
 /// behaving as ordinary memory, so tests observe the ownership state produced
 /// by the implementation instead of restating register constants.
-private struct PrivateMachine: ArmGICPrivateInterruptMachine {
+struct PrivateMachine: ArmGICPrivateInterruptMachine {
   var typer: UInt64
   var control: UInt32 = 0
   var group = [UInt32](repeating: 0, count: 3)
@@ -18,6 +18,7 @@ private struct PrivateMachine: ArmGICPrivateInterruptMachine {
   var configuration = [UInt32](repeating: 0, count: 5)
   var neverSettles = false
   var dropsWrites = false
+  var dropWritesAfterCount: Int? = nil
   var writeCount = 0
   var synchronizations = 0
 
@@ -75,6 +76,7 @@ private struct PrivateMachine: ArmGICPrivateInterruptMachine {
   mutating func writePrivateWord(at offset: UInt64, _ value: UInt32) {
     writeCount += 1
     guard !dropsWrites else { return }
+    if let limit = dropWritesAfterCount, writeCount > limit { return }
     if let index = Self.wordIndex(offset, base: ArmGICPrivateRegisterKind.group.baseOffset),
       index < group.count
     {
@@ -136,6 +138,7 @@ private struct PrivateMachine: ArmGICPrivateInterruptMachine {
 
   mutating func writePrivateByte(at offset: UInt64, _ value: UInt8) {
     writeCount += 1
+    if let limit = dropWritesAfterCount, writeCount > limit { return }
     guard !dropsWrites,
       let index = Self.byteIndex(offset, base: 0x0400), index < priority.count
     else { return }

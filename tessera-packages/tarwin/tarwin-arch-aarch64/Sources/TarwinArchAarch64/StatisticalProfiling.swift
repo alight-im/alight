@@ -1,9 +1,10 @@
 /// Arm Statistical Profiling Extension support for Tarwin's EL2&0 host
 /// regime (section 28.3). The architecture package owns discovery, exact
-/// system-register programming, buffer-boundary validation and service
-/// attribution. It does not own the performance-session object, call-chain
-/// reconstruction, sample parsing or the policy that decides whether a
-/// process may collect physical addresses or system-wide evidence.
+/// system-register programming, buffer-boundary validation, service
+/// attribution and architectural record-packet decoding. It does not own the
+/// performance-session object, call-chain reconstruction, grouping packets
+/// into serialized samples or the policy that decides whether a process may
+/// collect physical addresses or system-wide evidence.
 ///
 /// Tarwin's host kernel runs at non-secure EL2 with host user execution at
 /// EL0. The profiling-enable register is therefore PMSCR_EL2 (E2SPE and
@@ -62,19 +63,69 @@ public struct ArmStatisticalProfilingFeatures: OptionSet, Equatable, Sendable {
   public static let extendedTypeFilter = Self(rawValue: 1 << 7)
   /// PMSIDR.FDS: data-source filtering through PMSDSFR is implemented.
   public static let dataSourceFilter = Self(rawValue: 1 << 8)
-  /// PMSIDR.CRR: call-return mode is implemented. Tarwin exposes discovery
-  /// evidence now; the record-consumption contract remains composition work.
+  /// PMSIDR.CRR: call-return branch records are implemented. There is no
+  /// separate PMSCR enable in the architectural host control; the packet
+  /// decoder exposes their branch and previous-target evidence, while
+  /// correlating packets into a serialized call chain remains composition work.
   public static let callReturn = Self(rawValue: 1 << 9)
   /// PMSIDR.SME: SME operations can be sampled.
   public static let scalableMatrix = Self(rawValue: 1 << 10)
+  /// PMSIDR.PBT: previous-branch-target address packets are implemented.
+  /// These packets are the address-side evidence used with call-return branch
+  /// records; the decoder exposes them under address index four.
+  public static let previousBranchTarget = Self(rawValue: 1 << 11)
+  /// PMSIDR.FPF: floating-point operation filtering evidence is implemented.
+  /// This is exact discovery evidence; this port does not use it to relax the
+  /// existing conservative EFT requirement for FP/SIMD type-filter bits.
+  public static let floatingPointFilter = Self(rawValue: 1 << 12)
+}
+
+/// PMSIDR_EL1.ALTCLK, the implementation's alternative-clock support for
+/// statistical-profiling timestamps. Tarwin currently admits only the
+/// architectural virtual and physical counters in a program; this discovery
+/// value prevents a reserved encoding from being mistaken for either one.
+public enum ArmStatisticalProfilingAlternativeClockSupport: UInt8, Equatable, Sendable {
+  case notImplemented = 0
+  case implemented = 1
+  case implementationDefined = 15
+}
+
+/// How this implementation reports an error while writing the profiling
+/// buffer, as described by PMBIDR_EL1.EA.
+public enum ArmStatisticalProfilingBufferErrorReporting: UInt8, Equatable, Sendable {
+  /// The implementation does not describe its buffer-error reporting.
+  case notDescribed = 0
+  /// The error is ignored for profiling purposes.
+  case ignored = 1
+  /// The error is reported as a system error.
+  case systemError = 2
+}
+
+/// The operational capability facts needed to validate one profiling
+/// program or buffer. One CPU's discovery supplies these facts directly;
+/// machine-wide admission supplies their conservative intersection. The
+/// protocol deliberately excludes raw identification registers and error
+/// policy evidence: those are diagnostics or admission policy, not inputs to
+/// the architectural encodings validated here.
+public protocol ArmStatisticalProfilingOperationalCapabilities {
+  var version: ArmStatisticalProfilingVersion { get }
+  var features: ArmStatisticalProfilingFeatures { get }
+  var alignment: UInt64 { get }
+  var maximumRecordSize: UInt64 { get }
+  var counterBits: UInt8 { get }
+  var recommendedMinimumInterval: UInt32 { get }
+  var supportedEventMask: UInt64 { get }
 }
 
 /// The exact discovery evidence of one CPU's statistical profiler. Every
 /// scalar is architectural evidence, not a policy choice: buffer alignment,
-/// maximum record size, the implemented saturating-count width and the event
-/// bits implemented by the device. Machine-wide admission is the composition's
+/// maximum record size, the implemented saturating-count width, exact support
+/// for record format zero and the event bits implemented by the device.
+/// Machine-wide admission is the composition's
 /// intersection of these values over every CPU on which a session may run.
-public struct ArmStatisticalProfilingCapabilities: Equatable, Sendable {
+public struct ArmStatisticalProfilingCapabilities: ArmStatisticalProfilingOperationalCapabilities,
+  Equatable, Sendable
+{
   public let version: ArmStatisticalProfilingVersion
   public let features: ArmStatisticalProfilingFeatures
   /// Minimum byte alignment of a profiling-buffer write boundary.
@@ -91,6 +142,12 @@ public struct ArmStatisticalProfilingCapabilities: Equatable, Sendable {
   public let supportedEventMask: UInt64
   /// Raw PMSIDR_EL1 retained for diagnostics and future composition gates.
   public let profilingID: UInt64
+  /// PMSIDR_EL1.ALTCLK, typed before any future timestamp-counter policy can
+  /// use implementation-specific clock evidence.
+  public let alternativeClockSupport: ArmStatisticalProfilingAlternativeClockSupport
+  /// PMBIDR_EL1.EA, typed before policy decides whether a platform's error
+  /// behavior is acceptable for a profiling session.
+  public let bufferErrorReporting: ArmStatisticalProfilingBufferErrorReporting
   /// Raw PMBIDR_EL1 retained for diagnostics.
   public let bufferID: UInt64
 
@@ -114,12 +171,24 @@ public struct ArmStatisticalProfilingCapabilities: Equatable, Sendable {
     else { return nil }
     let bufferID = machine.readBufferID()
     guard bufferID & bufferOwnedElsewhere == 0 else { return nil }
+    guard let bufferErrorReporting = ArmStatisticalProfilingBufferErrorReporting(
+      rawValue: UInt8((bufferID >> 8) & 0xf))
+    else { return nil }
 
     let alignmentField = bufferID & 0xf
     let alignment = UInt64(1) << alignmentField
     guard alignment <= 2048 else { return nil }
 
     let profilingID = machine.readProfilingID()
+    // PMSIDR.FORMAT describes the record-packet format. This port implements
+    // format zero, the architectural stream decoded by
+    // `StatisticalProfilingRecords.swift`. A nonzero format may be a newer or
+    // implementation-defined incompatible stream; admitting it here would make
+    // the exact decoder silently misinterpret hardware evidence.
+    guard (profilingID >> 20) & 0xf == 0 else { return nil }
+    guard let alternativeClockSupport = ArmStatisticalProfilingAlternativeClockSupport(
+      rawValue: UInt8((profilingID >> 28) & 0xf))
+    else { return nil }
     var features: ArmStatisticalProfilingFeatures = []
     if profilingID & 1 != 0 { features.insert(.eventFilter) }
     if profilingID & (1 << 6) != 0 { features.insert(.inverseEventFilter) }
@@ -132,6 +201,8 @@ public struct ArmStatisticalProfilingCapabilities: Equatable, Sendable {
     if profilingID & (1 << 7) != 0 { features.insert(.dataSourceFilter) }
     if profilingID & (1 << 25) != 0 { features.insert(.callReturn) }
     if profilingID & (UInt64(1) << 32) != 0 { features.insert(.scalableMatrix) }
+    if profilingID & (1 << 24) != 0 { features.insert(.previousBranchTarget) }
+    if profilingID & (1 << 27) != 0 { features.insert(.floatingPointFilter) }
     if version.rawValue >= ArmStatisticalProfilingVersion.v1p2.rawValue {
       // Discard is architectural from SPEv1p2 even though it has no PMSIDR bit.
     }
@@ -175,7 +246,139 @@ public struct ArmStatisticalProfilingCapabilities: Equatable, Sendable {
       recommendedMinimumInterval: recommendedMinimumInterval,
       supportedEventMask: supportedEventMask,
       profilingID: profilingID,
+      alternativeClockSupport: alternativeClockSupport,
+      bufferErrorReporting: bufferErrorReporting,
       bufferID: bufferID)
+  }
+}
+
+/// Every PMBIDR.EA reporting kind observed in a processor set. This is a
+/// union rather than an intersection because error-reporting policy must know
+/// about every behavior that can occur on a CPU running the session.
+public struct ArmStatisticalProfilingBufferErrorReportingSet: OptionSet, Equatable, Sendable {
+  public let rawValue: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+  public static let notDescribed = Self(rawValue: 1 << 0)
+  public static let ignored = Self(rawValue: 1 << 1)
+  public static let systemError = Self(rawValue: 1 << 2)
+
+  @_semantics("tarwin.context.any")
+  public init(_ reporting: ArmStatisticalProfilingBufferErrorReporting) {
+    switch reporting {
+    case .notDescribed: self = .notDescribed
+    case .ignored: self = .ignored
+    case .systemError: self = .systemError
+    }
+  }
+}
+
+/// Conservative operational evidence for a statistical-profiling session
+/// that may run on any CPU in one machine-wide set. Version and feature bits
+/// are the common subset; event support is intersected; buffer alignment,
+/// maximum record size and the recommended minimum interval use the largest
+/// requirement any CPU can impose; the saturating-count width uses the
+/// narrowest implementation. The result is intentionally free of raw
+/// identification registers: those belong to each CPU's discovery evidence
+/// and must not be presented as one hardware value.
+public struct ArmStatisticalProfilingMachineWideCapabilities:
+  ArmStatisticalProfilingOperationalCapabilities, Equatable, Sendable
+{
+  public let version: ArmStatisticalProfilingVersion
+  public let features: ArmStatisticalProfilingFeatures
+  public let alignment: UInt64
+  public let maximumRecordSize: UInt64
+  public let counterBits: UInt8
+  public let recommendedMinimumInterval: UInt32
+  public let supportedEventMask: UInt64
+  /// Every buffer-error reporting behavior present in the set.
+  public let bufferErrorReporting: ArmStatisticalProfilingBufferErrorReportingSet
+  /// The one alternative-clock behavior shared by every CPU, or nil when the
+  /// set is heterogeneous. Nil is mixture evidence, not a claim that no CPU
+  /// implements an alternative clock.
+  public let uniformAlternativeClockSupport: ArmStatisticalProfilingAlternativeClockSupport?
+
+  @_semantics("tarwin.context.any")
+  init(
+    version: ArmStatisticalProfilingVersion,
+    features: ArmStatisticalProfilingFeatures,
+    alignment: UInt64,
+    maximumRecordSize: UInt64,
+    counterBits: UInt8,
+    recommendedMinimumInterval: UInt32,
+    supportedEventMask: UInt64,
+    bufferErrorReporting: ArmStatisticalProfilingBufferErrorReportingSet,
+    uniformAlternativeClockSupport: ArmStatisticalProfilingAlternativeClockSupport?
+  ) {
+    self.version = version
+    self.features = features
+    self.alignment = alignment
+    self.maximumRecordSize = maximumRecordSize
+    self.counterBits = counterBits
+    self.recommendedMinimumInterval = recommendedMinimumInterval
+    self.supportedEventMask = supportedEventMask
+    self.bufferErrorReporting = bufferErrorReporting
+    self.uniformAlternativeClockSupport = uniformAlternativeClockSupport
+  }
+}
+
+/// Fixed-size accumulator for machine-wide statistical-profiling evidence.
+/// The SMP enumerator folds the exact discovery of every online CPU into this
+/// value before a migratory or system-wide profiling session is admitted. It
+/// performs no allocation and does not scan prior CPUs: each fold is constant
+/// cost because every field is scalar architectural evidence.
+public struct ArmStatisticalProfilingProcessorSet: Equatable, Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  public private(set) var machineWide: ArmStatisticalProfilingMachineWideCapabilities?
+  /// CPU-count storage overflowed. This is fail-closed composition evidence,
+  /// not a machine with no profiler.
+  public private(set) var evidenceOverflowed = false
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Fold one online CPU's exact discovery into the machine-wide answer.
+  /// CPU membership and duplicate detection belong to the processor
+  /// enumerator; this accumulator owns only the arithmetic intersection.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ cpu: ArmStatisticalProfilingCapabilities) {
+    guard cpuCount != UInt32.max else {
+      evidenceOverflowed = true
+      machineWide = nil
+      return
+    }
+    cpuCount += 1
+    guard let existing = machineWide else {
+      machineWide = ArmStatisticalProfilingMachineWideCapabilities(
+        version: cpu.version,
+        features: cpu.features,
+        alignment: cpu.alignment,
+        maximumRecordSize: cpu.maximumRecordSize,
+        counterBits: cpu.counterBits,
+        recommendedMinimumInterval: cpu.recommendedMinimumInterval,
+        supportedEventMask: cpu.supportedEventMask,
+        bufferErrorReporting: ArmStatisticalProfilingBufferErrorReportingSet(cpu.bufferErrorReporting),
+        uniformAlternativeClockSupport: cpu.alternativeClockSupport)
+      return
+    }
+
+    let version = cpu.version.rawValue < existing.version.rawValue ? cpu.version : existing.version
+    machineWide = ArmStatisticalProfilingMachineWideCapabilities(
+      version: version,
+      features: existing.features.intersection(cpu.features),
+      alignment: max(existing.alignment, cpu.alignment),
+      maximumRecordSize: max(existing.maximumRecordSize, cpu.maximumRecordSize),
+      counterBits: min(existing.counterBits, cpu.counterBits),
+      recommendedMinimumInterval: max(
+        existing.recommendedMinimumInterval, cpu.recommendedMinimumInterval),
+      supportedEventMask: existing.supportedEventMask & cpu.supportedEventMask,
+      bufferErrorReporting: existing.bufferErrorReporting.union(
+        ArmStatisticalProfilingBufferErrorReportingSet(cpu.bufferErrorReporting)),
+      uniformAlternativeClockSupport:
+        existing.uniformAlternativeClockSupport == cpu.alternativeClockSupport
+        ? existing.uniformAlternativeClockSupport : nil)
   }
 }
 
@@ -250,13 +453,14 @@ public struct ArmStatisticalProfilingProgram: Equatable, Sendable {
   public let minimumLatency: UInt16
   public let discardWhenFull: Bool
 
-  /// Validate a session against one CPU's exact capabilities. Nil refuses
-  /// unsupported filters, random perturbation, discard mode and reserved type
-  /// bits before any system register is written. Entitlement decisions about
-  /// physical addresses, kernel evidence and system-wide access remain above
-  /// this layer.
+  /// Validate a session against exact per-CPU or machine-wide operational
+  /// capabilities. Nil refuses unsupported filters, random perturbation,
+  /// intervals the implementation's PMSICR width cannot represent, discard
+  /// mode and reserved type bits before any system register is written.
+  /// Entitlement decisions about physical addresses, kernel evidence
+  /// and system-wide access remain above this layer.
   @_semantics("tarwin.context.any")
-  public init?(
+  public init?<C: ArmStatisticalProfilingOperationalCapabilities>(
     scope: ArmStatisticalProfilingScope,
     interval: UInt32,
     randomizeInterval: Bool = false,
@@ -270,9 +474,14 @@ public struct ArmStatisticalProfilingProgram: Equatable, Sendable {
     inverseDataSourceFilter: UInt64 = 0,
     minimumLatency: UInt16 = 0,
     discardWhenFull: Bool = false,
-    capabilities: ArmStatisticalProfilingCapabilities
+    capabilities: C
   ) {
-    guard interval > 0, interval <= 0xff_ffff, typeFilter.isExact else { return nil }
+    let maximumCount = capabilities.counterBits >= 32
+      ? UInt32.max
+      : (UInt32(1) << capabilities.counterBits) - 1
+    guard interval > 0, interval <= 0xff_ffff, interval <= maximumCount,
+      typeFilter.isExact
+    else { return nil }
     if randomizeInterval, !capabilities.features.contains(.exactRandomInterval) { return nil }
     if typeFilter.rawValue != 0 {
       guard capabilities.features.contains(.typeFilter) else { return nil }
@@ -374,10 +583,10 @@ public struct ArmStatisticalProfilingBuffer: Equatable, Sendable {
   public let limitAddress: UInt64
 
   @_semantics("tarwin.context.any")
-  public init?(
+  public init?<C: ArmStatisticalProfilingOperationalCapabilities>(
     baseAddress: UInt64,
     length: UInt64,
-    capabilities: ArmStatisticalProfilingCapabilities
+    capabilities: C
   ) {
     guard baseAddress != 0, length != 0,
       baseAddress & (capabilities.alignment - 1) == 0,
@@ -429,12 +638,24 @@ public enum ArmStatisticalProfilingServiceKind: UInt8, Equatable, Sendable {
 /// The exact state attributed to one profiling-buffer service interrupt.
 public struct ArmStatisticalProfilingService: Equatable, Sendable {
   public let kind: ArmStatisticalProfilingServiceKind
+  /// PMBSR.EC, the exact architectural event class before its `kind`
+  /// classification. Keeping the raw six-bit class distinguishes a known class
+  /// from a future encoding without consulting `rawStatus`.
+  public let eventCode: UInt8
+  /// PMBSR.MSS, the event-specific syndrome bits. Their interpretation depends
+  /// on `eventCode`; the architecture surface preserves them exactly rather
+  /// than discarding fault detail after classification.
+  public let managementSpecificSyndrome: UInt16
   /// Bytes validly written before the interrupt, when the pointer is inside
   /// the programmed buffer. Nil means hardware left impossible pointer
   /// evidence and the session must be treated as corrupted.
   public let bytesWritten: UInt64?
   /// PMBSR_EL1.DL: at least one record or record fragment was lost.
   public let dataLost: Bool
+  /// PMBSR_EL1.EA: the buffer-management event carries external-abort
+  /// evidence. The precise abort behavior is implementation-described by
+  /// PMBIDR.EA; this bit preserves the hardware fact beside EC/MSS.
+  public let externalAbort: Bool
   /// PMBSR_EL1.COLL: two samples collided; raising the interval is composition
   /// policy, but the evidence is never discarded here.
   public let collision: Bool
@@ -502,24 +723,35 @@ public protocol ArmStatisticalProfilingMachine {
   mutating func synchronizeProfiling()
 }
 
-/// One CPU-local statistical-profiling session. The value is deliberately
-/// small and CPU-local; migration, object lifetime, memory pinning, sample
+/// One statistical-profiling session admitted under either exact per-CPU
+/// capabilities or the machine-wide operational intersection. The value is
+/// deliberately small; migration, object lifetime, memory pinning, sample
 /// parsing and per-process attribution belong to performance-session
 /// composition. `arm` and `rearm` verify every ownership-significant write.
 public struct ArmStatisticalProfilingSession: Equatable, Sendable {
-  public let capabilities: ArmStatisticalProfilingCapabilities
+  /// The feature intersection under which this session was admitted. The
+  /// complete capability value is deliberately not retained: after admission
+  /// the arm and rearm paths need only feature presence and strictest buffer
+  /// alignment. Retaining per-CPU facts would falsely imply that a migratory
+  /// session still belongs to one CPU's implementation.
+  public let features: ArmStatisticalProfilingFeatures
+  /// The strictest buffer-write alignment under which the session was
+  /// admitted. Rearm offsets must satisfy this intersection on every CPU the
+  /// session may execute on.
+  public let alignment: UInt64
   public let program: ArmStatisticalProfilingProgram
   public let registers: ArmStatisticalProfilingRegisterProgram
   public let buffer: ArmStatisticalProfilingBuffer
   public private(set) var running = false
 
   @_semantics("tarwin.context.any")
-  public init(
-    capabilities: ArmStatisticalProfilingCapabilities,
+  public init<C: ArmStatisticalProfilingOperationalCapabilities>(
+    capabilities: C,
     program: ArmStatisticalProfilingProgram,
     buffer: ArmStatisticalProfilingBuffer
   ) {
-    self.capabilities = capabilities
+    features = capabilities.features
+    alignment = capabilities.alignment
     self.program = program
     registers = ArmStatisticalProfilingRegisterProgram(program: program)
     self.buffer = buffer
@@ -530,11 +762,11 @@ public struct ArmStatisticalProfilingSession: Equatable, Sendable {
   /// is not architecturally guaranteed, so absence is not probed by a write.
   @_semantics("tarwin.context.any")
   private func writeOptionalFilters<M: ArmStatisticalProfilingMachine>(_ machine: inout M) -> Bool {
-    if capabilities.features.contains(.inverseEventFilter) {
+    if features.contains(.inverseEventFilter) {
       machine.writeInverseEventFilter(registers.inverseEventFilter)
       guard machine.readInverseEventFilter() == registers.inverseEventFilter else { return false }
     }
-    if capabilities.features.contains(.dataSourceFilter) {
+    if features.contains(.dataSourceFilter) {
       machine.writeInverseDataSourceFilter(registers.inverseDataSourceFilter)
       guard machine.readInverseDataSourceFilter() == registers.inverseDataSourceFilter else { return false }
     }
@@ -607,6 +839,28 @@ public struct ArmStatisticalProfilingSession: Equatable, Sendable {
     return offset
   }
 
+  /// Construct the packet cursor for bytes already drained or frozen from
+  /// this session's pinned buffer. The cursor deliberately uses
+  /// `buffer.baseAddress` as its architectural alignment base: copying the
+  /// bytes elsewhere must not change alignment-packet decoding.
+  ///
+  /// The caller of this `@unsafe` method vouches that the buffer's first
+  /// `bytesWritten` bytes are readable for the cursor's use, normally because
+  /// profiling has been stopped and the pinned pages remain owned by the
+  /// draining performance session. No byte is written through the cursor.
+  @_semantics("tarwin.context.any")
+  @unsafe public func drainedRecordCursor(
+    bytesWritten: UInt64
+  ) -> ArmStatisticalProfilingRecordCursor<ArmStatisticalProfilingRecordMemory>? {
+    guard bytesWritten <= buffer.length,
+      let address = UInt(exactly: buffer.baseAddress),
+      let base = unsafe UnsafePointer<UInt8>(bitPattern: address)
+    else { return nil }
+    let memory = unsafe ArmStatisticalProfilingRecordMemory(base: base, count: bytesWritten)
+    return ArmStatisticalProfilingRecordCursor(
+      source: memory, length: bytesWritten, bufferAddress: buffer.baseAddress)
+  }
+
   /// Attribute the calling CPU's profiling-buffer interrupt. A clear service
   /// bit is spurious or foreign evidence and writes nothing. A set bit is
   /// decoded exactly; the status register is deliberately not cleared here,
@@ -624,7 +878,10 @@ public struct ArmStatisticalProfilingSession: Equatable, Sendable {
     let kind: ArmStatisticalProfilingServiceKind
     switch event {
     case 0:
-      let bufferStatus = status & 0x3f
+      // For EC=BUF the whole MSS field is the buffer-status code. Masking
+      // only six bits would misclassify nonzero upper syndrome bits as an
+      // architectural full-buffer condition.
+      let bufferStatus = status & 0xffff
       kind = bufferStatus == 1 ? .full : .unknown
     case 0b100100: kind = .stageOneFault
     case 0b100101: kind = .stageTwoFault
@@ -634,8 +891,11 @@ public struct ArmStatisticalProfilingSession: Equatable, Sendable {
     }
     return ArmStatisticalProfilingService(
       kind: kind,
+      eventCode: UInt8(event),
+      managementSpecificSyndrome: UInt16(status & 0xffff),
       bytesWritten: bytesWritten(in: pointer),
       dataLost: status & (1 << 19) != 0,
+      externalAbort: status & (1 << 18) != 0,
       collision: status & (1 << 16) != 0,
       rawStatus: status,
       rawPointer: pointer)
@@ -649,7 +909,7 @@ public struct ArmStatisticalProfilingSession: Equatable, Sendable {
   public mutating func rearm<M: ArmStatisticalProfilingMachine>(
     offset: UInt64, machine: inout M
   ) -> Bool {
-    guard buffer.containsOffset(offset, alignment: capabilities.alignment) else {
+    guard buffer.containsOffset(offset, alignment: alignment) else {
       running = false
       return false
     }

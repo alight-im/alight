@@ -8,8 +8,10 @@
  * package's own code, turns translation on and continues at its linked
  * address.  It then enters a real EL0 thread whose checked call, syscall and
  * return prove live user GCSPR_EL0 capture and restoration through the
- * package's vectors.  Semihosting is the harness exit path, not kernel
- * functionality.
+ * package's vectors.  Independent link and return-label evidence exposed here
+ * lets the trap handlers validate the production walker's hardware pop order
+ * rather than merely rereading the shadow bytes.  Semihosting is the harness
+ * exit path, not kernel functionality.
  */
 .arch armv8.5-a
 
@@ -61,6 +63,8 @@ probe_high_entry:
 probe_guarded_entry:
     bti c
     bl probe_guarded            /* does not return */
+.globl probe_guarded_return
+probe_guarded_return:
     mov x0, #0xff
     b probe_fail
 
@@ -117,6 +121,7 @@ address_of probe_image_end_address, probe_image_end
 address_of probe_boot_stack_top_address, probe_boot_stack_top
 address_of probe_high_entry_address, probe_high_entry
 address_of probe_guarded_entry_address, probe_guarded_entry
+address_of probe_guarded_return_address, probe_guarded_return
 address_of probe_second_entry_address, probe_second_entry
 address_of probe_second_stack_top, probe_second_stack_end
 address_of probe_exception_stack_top, probe_exception_stack_end
@@ -125,8 +130,11 @@ address_of probe_contexts_address, probe_contexts
 address_of probe_vectors_address, tarwin_aarch64_vectors
 address_of probe_user_text_start_address, probe_user_text_start
 address_of probe_user_main_address, probe_user_main
+address_of probe_user_return_address, probe_user_return
 address_of probe_roots_address, probe_roots
 address_of probe_user_frame_address, probe_user_frame
+address_of probe_user_load_access_address, tarwin_aarch64_ldtr8_access
+address_of probe_user_load_fixup_address, tarwin_aarch64_ldtr8_fixup
 
 /* ID registers the admission decision reads. */
 .macro id_register name, register
@@ -166,6 +174,8 @@ probe_call_depth:
 .globl probe_kernel_trap
 probe_kernel_trap:
     bti c
+    adrp x9, probe_kernel_trap_link
+    str x30, [x9, :lo12:probe_kernel_trap_link]
     svc #0x55
     ret
 
@@ -269,6 +279,16 @@ probe_last_syndrome:
     ldr x0, [x0, :lo12:probe_syndrome]
     ret
 
+/* uint64_t probe_kernel_trap_link_value(void): the interrupted call's exact
+ * x30 return target, captured before its SVC. */
+.balign 16
+.globl probe_kernel_trap_link_value
+probe_kernel_trap_link_value:
+    bti c
+    adrp x0, probe_kernel_trap_link
+    ldr x0, [x0, :lo12:probe_kernel_trap_link]
+    ret
+
 /* A synchronous exception from EL2 on SP_EL2 is expected only while a
  * recovery address is armed.  The handler uses x9-x11, which the accessors
  * above treat as scratch, so it needs no stack and makes no call. */
@@ -318,6 +338,8 @@ probe_user_text_start:
 .globl probe_user_main
 probe_user_main:
     bl probe_user_call
+.globl probe_user_return
+probe_user_return:
     svc #0x67
     brk #0
 .balign 16
@@ -340,6 +362,7 @@ trap_message: .asciz "FAIL unexpected exception\n"
 .balign 8
 probe_recover: .quad 0
 probe_syndrome: .quad 0
+probe_kernel_trap_link: .quad 0
 fail_digits: .asciz "FAIL aa\n"
 
 .section .bss,"aw",%nobits

@@ -183,6 +183,8 @@ public struct ArmDataAbortSyndrome: Equatable, Sendable {
   // Data-abort ISS2 fields. These are zero when unsupported by the CPU or
   // invalid for the fault; they are never inferred.
   @_semantics("tarwin.context.any")
+  public var hdbssFault: Bool { syndrome2 & (1 << 11) != 0 }
+  @_semantics("tarwin.context.any")
   public var tagAccess: Bool { syndrome2 & (1 << 9) != 0 }
   @_semantics("tarwin.context.any")
   public var guardedControlStackAccess: Bool { syndrome2 & (1 << 8) != 0 }

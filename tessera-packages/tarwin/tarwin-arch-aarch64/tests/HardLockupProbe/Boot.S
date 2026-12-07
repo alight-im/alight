@@ -130,7 +130,7 @@ pmu_versioned:
     str w10, [x9, #0x80]           /* GICR_IGROUPR0 */
     str w10, [x9, #0x180]          /* GICR_ICENABLER0 */
     str w10, [x9, #0x280]          /* GICR_ICPENDR0 */
-    mov w11, #0x20                 /* watchdog band: passes an ordinary mask */
+    mov w11, #0x10                 /* watchdog band: passes an ordinary mask */
     strb w11, [x9, #(0x400 + PMU_PPI)]
     dsb sy
 
@@ -246,7 +246,7 @@ pmu_versioned:
     bl await_heartbeat
 
     /* Round three: close the ordinary priority gate. The watchdog band at
-     * 0x20 passes a mask of 0x30 that ordinary interrupts cannot; the next
+     * 0x10 passes a mask of 0x30 that ordinary interrupts cannot; the next
      * heartbeat must still arrive. */
     mov x10, #0x30
     msr icc_pmr_el1, x10

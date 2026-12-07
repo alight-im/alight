@@ -446,7 +446,7 @@ public struct ArmVirtualGICListRegister: Equatable, Sendable {
     else { return nil }
     var value = UInt64(virtualInterruptID) | UInt64(priority) << 48 | UInt64(state.rawValue) << 62
     if group1 { value |= Self.group1Bit }
-    if let physicalInterruptID {
+    if let physicalInterruptID = hardwareBackedPhysicalID {
       guard physicalInterruptID < 1020, !armGICIsSpecialID(physicalInterruptID) else { return nil }
       value |= Self.hardwareBackedBit | UInt64(physicalInterruptID) << 32
     } else if endOfInterruptMaintenance {

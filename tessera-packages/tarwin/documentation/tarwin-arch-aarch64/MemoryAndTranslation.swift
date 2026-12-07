@@ -60,6 +60,14 @@ enum TarwinAarch64MemoryTranslationGuide {
         Hardware access and dirty updates are optional architectural machinery whose use requires exact descriptor support. The package models the update bits and their interactions with permissions and live edits explicitly. Dirty evidence is never inferred from a write fault after the fact when hardware has already been asked to track it, and software-only fallback remains a memory-composition decision rather than an accidental mixed mode.
         """#)
 
+        DocText(#"""
+        FEAT_HAFT adds access aging to table descriptors, not merely to leaves. Bit 10 of a table descriptor is aging evidence rather than a permission: clearing it never faults and hardware sets it again when a walk visits that table. Descriptor construction therefore starts table links clean, validators preserve either state, and rearming is an exact descriptor transformation. A hardware update must never make the package's own private-root walker report corruption; equally, accepting the architectural access bit is not license to mask foreign hierarchical permission, attribute or reserved bits. Table validation reconstructs the complete encoding and rejects everything that is not the architecture package's exact link.
+        """#)
+
+        DocText(#"""
+        This design deliberately separates evidence production from aging policy. Architecture primitives expose constructors, exact state readers and clean rearm encodings. Memory composition decides whether the feature is machine-wide, when rearming is safe, which translations are sampled and how a clear-to-set transition influences reclaim. That boundary matters on asymmetric systems: publishing pre-accessed links on unproved hardware or treating a table access bit as a software permission would silently lose either safety or evidence.
+        """#)
+
         DocText("What remains composition").docHeading(1).tocID("composition-boundary")
 
         DocText(#"""

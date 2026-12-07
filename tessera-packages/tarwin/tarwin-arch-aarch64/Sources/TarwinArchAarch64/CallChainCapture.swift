@@ -207,6 +207,200 @@ extension ArmTrapFrame {
   }
 }
 
+
+// MARK: - Guarded-control-stack capture
+
+/// One contiguous guarded-control-stack extent. The base and length are
+/// eight-byte aligned because every GCS entry is one aligned word; page
+/// ownership, guarded permissions and exclusion from ordinary writable
+/// aliases remain composition proofs. The window is memory evidence only,
+/// never authority to write the stack.
+public struct ArmGuardedControlStackWindow: Equatable, Sendable {
+  public let baseAddress: UInt64
+  public let length: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init?(baseAddress: UInt64, length: UInt64) {
+    guard length >= 8, baseAddress & 7 == 0, length & 7 == 0,
+      baseAddress <= UInt64.max - length
+    else { return nil }
+    self.baseAddress = baseAddress
+    self.length = length
+  }
+
+  @_semantics("tarwin.context.any")
+  public var endAddress: UInt64 { baseAddress + length }
+
+  /// Whether `pointer` names one complete GCS entry in the window. GCSPR
+  /// itself is the address of the next entry hardware would pop; when it is
+  /// equal to `endAddress` the live chain is empty.
+  @_semantics("tarwin.context.any")
+  public func containsEntry(at pointer: UInt64) -> Bool {
+    pointer & 7 == 0 && pointer >= baseAddress && pointer < endAddress
+  }
+}
+
+/// Why guarded-control-stack walking stopped.
+public enum ArmGuardedControlCallChainTermination: UInt8, Equatable, Sendable {
+  /// GCSPR reached the top of the validated guarded-stack window.
+  case complete = 0
+  /// The caller's bounded entry-examination depth was reached. More return
+  /// entries may exist. Control entries consume this budget as well as PCs
+  /// so interrupt-context capture stays bounded even across stack switches.
+  case depthLimit = 1
+  /// GCSPR was zero, unaligned or outside the validated window before the
+  /// top of the stack was reached.
+  case invalidPointer = 2
+  /// The composition's safe reader could not supply an entry.
+  case unreadableEntry = 3
+  /// An entry is neither an A64-aligned return address nor a valid GCS cap
+  /// token. Exception-shaped data, in-progress switch tokens and unrelated
+  /// memory are deliberately not interpreted as return addresses; the already
+  /// captured prefix remains exact evidence.
+  case malformedEntry = 4
+}
+
+/// A fixed-depth guarded-control-stack return chain. Element zero is the
+/// newest live return entry and later elements are older entries in pop
+/// order, from the current GCSPR upward in memory. The interrupted PC is not
+/// part of this chain: it is not a GCS entry and already leads the frame
+/// chain of the same sample. AArch64 GCS pushes decrement GCSPR by eight and
+/// pops read the entry before advancing it by eight, so increasing addresses
+/// are the architectural chain order. A zero entry is the architecture's
+/// end-of-stack marker and ends the chain; a valid cap token is control-flow
+/// switching evidence rather than a PC and is filtered without being emitted.
+/// The 128-entry maximum matches the architecture-neutral performance-sample
+/// record's per-chain capacity.
+public struct ArmGuardedControlCallChain: Equatable, Sendable {
+  public static let maximumDepth = 128
+
+  private var addresses = InlineArray<128, UInt64>(repeating: 0)
+  public private(set) var count: UInt8 = 0
+  public private(set) var termination: ArmGuardedControlCallChainTermination = .complete
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Semantic equality over the live capture rather than unused fixed storage.
+  @_semantics("tarwin.context.any")
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.count == rhs.count, lhs.termination == rhs.termination else { return false }
+    var index: UInt8 = 0
+    while index < lhs.count {
+      guard lhs.addresses[Int(index)] == rhs.addresses[Int(index)] else { return false }
+      index += 1
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public subscript(index: UInt8) -> UInt64? {
+    guard index < count else { return nil }
+    return addresses[Int(index)]
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func append(_ address: UInt64) -> Bool {
+    guard count < Self.maximumDepth else { return false }
+    addresses[Int(count)] = address
+    count += 1
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func terminate(_ reason: ArmGuardedControlCallChainTermination) {
+    termination = reason
+  }
+}
+
+/// Bounded reader of live GCS return entries. The walker deliberately does
+/// not use ordinary frame-pointer shape: a guarded stack has no caller-link
+/// word, and entries already proven are kept when later memory or control-flow
+/// evidence is malformed.
+public struct ArmGuardedControlCallChainWalker: Equatable, Sendable {
+  public let window: ArmGuardedControlStackWindow
+  public let depth: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init?(window: ArmGuardedControlStackWindow, depth: UInt8) {
+    guard depth > 0, depth <= ArmGuardedControlCallChain.maximumDepth else { return nil }
+    self.window = window
+    self.depth = depth
+  }
+
+  /// Capture the return chain rooted at `gcsPointer`. `gcsPointer` must be
+  /// the interrupted context's architectural GCSPR value: GCSPR_EL0 for a
+  /// user frame and the interrupted EL2 pointer for a kernel frame. Passing
+  /// the exception stack's current pointer instead would capture the
+  /// sampler's own execution rather than the interrupted thread, so ownership
+  /// of that choice is explicit in this API.
+  @_semantics("tarwin.context.any")
+  public func capture<M: ArmCallChainMemory>(
+    gcsPointer: UInt64,
+    memory: inout M
+  ) -> ArmGuardedControlCallChain {
+    var chain = ArmGuardedControlCallChain()
+    var entriesVisited: UInt16 = 0
+    var current = gcsPointer
+    while current != window.endAddress {
+      guard entriesVisited < UInt16(depth) else {
+        chain.terminate(.depthLimit)
+        return chain
+      }
+      entriesVisited += 1
+      guard window.containsEntry(at: current) else {
+        chain.terminate(.invalidPointer)
+        return chain
+      }
+      guard let entry = memory.readWord(at: current) else {
+        chain.terminate(.unreadableEntry)
+        return chain
+      }
+      if entry == 0 {
+        chain.terminate(.complete)
+        return chain
+      }
+      if entry & 3 != 0 {
+        // A valid cap is the cap's own address in bits 63...12 with the
+        // valid token value in bits 11...0. It is evidence of a checked stack
+        // switch or signal boundary, not a return PC, so exact sampling keeps
+        // walking older entries without publishing the token as one.
+        let capAddressBits = ~UInt64(0xfff)
+        if (entry & 0xfff) == 1, (entry & capAddressBits) == (current & capAddressBits) {
+          current += 8
+          continue
+        }
+        chain.terminate(.malformedEntry)
+        return chain
+      }
+      guard chain.append(entry) else {
+        chain.terminate(.depthLimit)
+        return chain
+      }
+      current += 8
+    }
+    chain.terminate(.complete)
+    return chain
+  }
+}
+
+extension ArmTrapFrame {
+  /// Capture the interrupted context's guarded-control-stack chain. The trap
+  /// frame carries two architectural pointers: user GCSPR_EL0 for an EL0
+  /// frame and the interrupted kernel GCSPR_EL2 for a kernel frame. Selecting
+  /// by the frame's own exception level prevents a user sample from being
+  /// silently attributed to the kernel exception stack.
+  @_semantics("tarwin.context.any")
+  public func captureGuardedControlCallChain<M: ArmCallChainMemory>(
+    walker: ArmGuardedControlCallChainWalker,
+    memory: inout M
+  ) -> ArmGuardedControlCallChain {
+    walker.capture(
+      gcsPointer: isUserException ? userGCSPointer : kernelGCSPointer,
+      memory: &memory)
+  }
+}
+
 /// The exact evidence a sampling performance session can hand to its owner
 /// after proving a PMU overflow. The architecture package does not serialize
 /// this as a profile record: process identity, privilege, timestamp policy and
@@ -216,17 +410,24 @@ public struct ArmPerformanceSampleEvidence: Equatable, Sendable {
   public let event: ArmPerformanceCounterEvent
   public let sampleOrdinal: UInt64
   public let callChain: ArmFramePointerCallChain
+  /// Guarded-control-stack corroboration when the interrupted machine has
+  /// FEAT_GCS state to sample. Nil means the composition did not prove a
+  /// guarded stack for this context; it is not evidence that the chain was
+  /// empty or complete.
+  public let guardedControlCallChain: ArmGuardedControlCallChain?
 
   @_semantics("tarwin.context.any")
   public init(
     counterIndex: UInt8,
     event: ArmPerformanceCounterEvent,
     sampleOrdinal: UInt64,
-    callChain: ArmFramePointerCallChain
+    callChain: ArmFramePointerCallChain,
+    guardedControlCallChain: ArmGuardedControlCallChain? = nil
   ) {
     self.counterIndex = counterIndex
     self.event = event
     self.sampleOrdinal = sampleOrdinal
     self.callChain = callChain
+    self.guardedControlCallChain = guardedControlCallChain
   }
 }

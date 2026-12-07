@@ -144,10 +144,9 @@ private func armStage2PhysicalSizeEncoding(_ bits: UInt8) -> UInt64? {
 
 /// A complete Tarwin-produced VTCR_EL2 value and its architectural meaning.
 /// The value fixes inner-shareable write-back/write-allocate table walks,
-/// the 16 KiB granule, nonsecure stage-two operation, no hardware use of
-/// descriptor high bits and no stage-two permission indirection or overlay.
-/// Those optional mechanisms need separate machine evidence and are never
-/// inherited accidentally.
+/// the 16 KiB granule, nonsecure stage-two operation and no hardware use of
+/// descriptor high bits. Stage-two permission indirection and overlay are
+/// explicit machine-evidenced controls rather than inherited accidental state.
 public struct ArmStage2TranslationControl: Equatable, Sendable {
   public let rawValue: UInt64
   public let inputAddressBits: UInt8
@@ -156,6 +155,17 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
   public let format: ArmStage2DescriptorFormat
   public let hardwareAccessFlag: Bool
   public let hardwareDirtyState: Bool
+  /// FEAT_HDBSS dirty-state tracking-structure use. This is independent
+  /// architectural evidence from descriptor DBM updates.
+  public let hardwareDirtyTrackingStructure: Bool
+  /// FEAT_S2PIE base-permission indirection. When true the direct HAP/DBM/XN
+  /// leaf positions instead carry the scattered PIIndex.
+  public let permissionIndirection: Bool
+  /// FEAT_S2POE permission overlay. When true leaf bits [62:59] name the
+  /// S2POR_EL1 entry that masks the indirect base permission. Tarwin admits
+  /// overlay only with indirection rather than silently ignoring the mask on
+  /// a direct-permission leaf.
+  public let permissionOverlay: Bool
   public let geometry: ArmStage2TranslationGeometry
 
   /// Construct exact VTCR_EL2 evidence. `outputAddressBits` is the stage-two
@@ -165,6 +175,8 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
   /// in turn requires machine-wide FEAT_LPA2 stage-two evidence. Sixteen-bit
   /// VMIDs require exact FEAT_VMID16 evidence. Hardware dirty state requires
   /// hardware access-flag update architecturally and in feature evidence.
+  /// HDBSS is effective only together with both hardware access and dirty
+  /// updates, so Tarwin never publishes an architecturally inert control.
   @_semantics("tarwin.context.any")
   public init?(
     inputAddressBits: UInt8,
@@ -173,6 +185,9 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
     format: ArmStage2DescriptorFormat,
     hardwareAccessFlag: Bool,
     hardwareDirtyState: Bool,
+    hardwareDirtyTrackingStructure: Bool = false,
+    permissionIndirection: Bool = false,
+    permissionOverlay: Bool = false,
     optionalFeatures: ArmOptionalProcessorFeatures
   ) {
     guard let geometry = ArmStage2TranslationGeometry(inputAddressBits: inputAddressBits),
@@ -185,6 +200,12 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
       !hardwareAccessFlag || optionalFeatures.contains(.hardwareAccessFlag),
       !hardwareDirtyState || optionalFeatures.contains(.hardwareDirtyState),
       !hardwareDirtyState || hardwareAccessFlag,
+      !hardwareDirtyTrackingStructure
+        || (hardwareAccessFlag && hardwareDirtyState
+          && optionalFeatures.contains(.hardwareDirtyBitmap)),
+      !permissionIndirection || optionalFeatures.contains(.stage2PermissionIndirection),
+      !permissionOverlay
+        || (permissionIndirection && optionalFeatures.contains(.stage2PermissionOverlay)),
       let ps = armStage2PhysicalSizeEncoding(outputAddressBits)
     else { return nil }
 
@@ -194,6 +215,9 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
     self.format = format
     self.hardwareAccessFlag = hardwareAccessFlag
     self.hardwareDirtyState = hardwareDirtyState
+    self.hardwareDirtyTrackingStructure = hardwareDirtyTrackingStructure
+    self.permissionIndirection = permissionIndirection
+    self.permissionOverlay = permissionOverlay
     self.geometry = geometry
 
     let t0sz = UInt64(64 - inputAddressBits)
@@ -210,6 +234,9 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
       | (hardwareAccessFlag ? UInt64(1) << 21 : 0)
       | (hardwareDirtyState ? UInt64(1) << 22 : 0)
       | (format == .bits52 ? UInt64(1) << 32 : 0)
+      | (permissionIndirection ? UInt64(1) << 36 : 0)
+      | (permissionOverlay ? UInt64(1) << 37 : 0)
+      | (hardwareDirtyTrackingStructure ? armStage2HDBSSControlBit : 0)
   }
 
   /// Decode a VTCR_EL2 value accepted as Tarwin-produced stage-two control.
@@ -233,9 +260,9 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
     else { return nil }
 
     // Produced bits are T0SZ, SL0, IRGN0/ORGN0/SH0/TG0/PS, VS, HA, HD,
-    // DS and the RES1 bit. Every other bit is reserved or belongs to an
-    // optional mechanism this architecture boundary deliberately does not
-    // infer from nonzero machine state.
+    // DS, S2PIE, S2POE, HDBSS and the RES1 bit. Every other bit is reserved
+    // or belongs to an optional mechanism this architecture boundary
+    // deliberately does not infer from nonzero machine state.
     let produced = UInt64(0x3f)
       | UInt64(3) << 6
       | UInt64(0xff) << 8
@@ -244,14 +271,20 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
       | UInt64(3) << 21
       | UInt64(1) << 31
       | UInt64(1) << 32
+      | UInt64(3) << 36
+      | armStage2HDBSSControlBit
     guard rawValue & ~produced == 0 else { return nil }
 
     let access = rawValue & (UInt64(1) << 21) != 0
     let dirty = rawValue & (UInt64(1) << 22) != 0
-    guard !dirty || access else { return nil }
+    let tracking = rawValue & armStage2HDBSSControlBit != 0
+    guard !dirty || access,
+      !tracking || (access && dirty)
+    else { return nil }
     let format: ArmStage2DescriptorFormat = rawValue & (UInt64(1) << 32) != 0 ? .bits52 : .bits48
     guard output <= (format == .bits52 ? 52 : 48),
-      input <= (format == .bits52 ? 51 : 48)
+      input <= (format == .bits52 ? 51 : 48),
+      rawValue & (UInt64(1) << 37) == 0 || rawValue & (UInt64(1) << 36) != 0
     else { return nil }
 
     self.rawValue = rawValue
@@ -261,6 +294,9 @@ public struct ArmStage2TranslationControl: Equatable, Sendable {
     self.format = format
     hardwareAccessFlag = access
     hardwareDirtyState = dirty
+    hardwareDirtyTrackingStructure = tracking
+    permissionIndirection = rawValue & (UInt64(1) << 36) != 0
+    permissionOverlay = rawValue & (UInt64(1) << 37) != 0
     self.geometry = geometry
   }
 }

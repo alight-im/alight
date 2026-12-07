@@ -71,9 +71,27 @@ public struct ArmPerformanceCounterEvent: Equatable, Sendable {
 /// architectural events 0...31 and PMCEID1 events 32...63; a set bit is exact
 /// support for the same-numbered event.
 public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
+  /// Whether ID_AA64DFR0_EL1.PMUVer named an architected PMU train this port
+  /// implements. This is independent of the number of general event counters:
+  /// PMCCNTR can exist on a machine whose PMCR.N is zero, while counter and
+  /// event bits are meaningless when the version itself is not architectural.
+  public let hasArchitectedPMU: Bool
   public let counterCount: UInt8
   public let architecturalEventSupport0: UInt64
   public let architecturalEventSupport1: UInt64
+
+  @_semantics("tarwin.context.any")
+  init(
+    hasArchitectedPMU: Bool,
+    counterCount: UInt8,
+    architecturalEventSupport0: UInt64,
+    architecturalEventSupport1: UInt64
+  ) {
+    self.hasArchitectedPMU = hasArchitectedPMU
+    self.counterCount = counterCount
+    self.architecturalEventSupport0 = architecturalEventSupport0
+    self.architecturalEventSupport1 = architecturalEventSupport1
+  }
 
   @_semantics("tarwin.context.any")
   public init(
@@ -84,18 +102,23 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
   ) {
     let version = (debugFeature0 >> 8) & 0xf
     guard ArmPMU.architectedVersion(version) else {
-      counterCount = 0
-      self.architecturalEventSupport0 = 0
-      self.architecturalEventSupport1 = 0
+      self.init(
+        hasArchitectedPMU: false,
+        counterCount: 0,
+        architecturalEventSupport0: 0,
+        architecturalEventSupport1: 0)
       return
     }
-    counterCount = UInt8((control >> 11) & 0x1f)
-    self.architecturalEventSupport0 = architecturalEventSupport0
-    self.architecturalEventSupport1 = architecturalEventSupport1
+    self.init(
+      hasArchitectedPMU: true,
+      counterCount: UInt8((control >> 11) & 0x1f),
+      architecturalEventSupport0: architecturalEventSupport0,
+      architecturalEventSupport1: architecturalEventSupport1)
   }
 
   @_semantics("tarwin.context.any")
   public func supports(_ event: ArmPerformanceCounterEvent) -> Bool {
+    guard hasArchitectedPMU else { return false }
     if event.rawEvent < 32 {
       return architecturalEventSupport0 & (UInt64(1) << event.rawEvent) != 0
     }
@@ -117,7 +140,47 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   public func implements(counter index: UInt8) -> Bool {
-    index < counterCount
+    hasArchitectedPMU && index < counterCount
+  }
+}
+
+/// Fixed-size cross-CPU admission evidence for migratory or machine-wide
+/// performance sessions. A counter index exists for such a session only when
+/// every CPU implements it, and an architectural event exists only in the
+/// intersection of every CPU's PMCEID evidence. The accumulator is constant
+/// cost per CPU: machine construction must never become proportional to the
+/// number of counters, sessions or previously inserted CPUs.
+public struct ArmPerformanceCounterProcessorSet: Equatable, Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  public private(set) var machineWide: ArmPerformanceCounterMachineEvidence?
+  /// CPU-count storage overflowed. This is fail-closed composition evidence,
+  /// not a machine with no PMU.
+  public private(set) var evidenceOverflowed = false
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Fold one online CPU's exact discovery into the machine-wide answer. CPU
+  /// membership and duplicate detection belong to the processor enumerator.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ cpu: ArmPerformanceCounterMachineEvidence) {
+    guard cpuCount != UInt32.max else {
+      evidenceOverflowed = true
+      machineWide = nil
+      return
+    }
+    cpuCount += 1
+    guard let existing = machineWide else {
+      machineWide = cpu
+      return
+    }
+    machineWide = ArmPerformanceCounterMachineEvidence(
+      hasArchitectedPMU: existing.hasArchitectedPMU && cpu.hasArchitectedPMU,
+      counterCount: min(existing.counterCount, cpu.counterCount),
+      architecturalEventSupport0: existing.architecturalEventSupport0
+        & cpu.architecturalEventSupport0,
+      architecturalEventSupport1: existing.architecturalEventSupport1
+        & cpu.architecturalEventSupport1)
   }
 }
 
@@ -136,7 +199,7 @@ public struct ArmPerformanceCounterAllocator: Equatable, Sendable {
     evidence: ArmPerformanceCounterMachineEvidence,
     reservedCounters: UInt64
   ) {
-    guard evidence.counterCount > 0 else { return nil }
+    guard evidence.hasArchitectedPMU, evidence.counterCount > 0 else { return nil }
     let implemented = evidence.counterCount == 31 ? UInt64(0x7fff_ffff) : (UInt64(1) << evidence.counterCount) - 1
     guard reservedCounters & ~implemented == 0, reservedCounters != implemented else { return nil }
     self.evidence = evidence
@@ -225,7 +288,10 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     mode: ArmPerformanceCounterMode,
     evidence: ArmPerformanceCounterMachineEvidence
   ) {
-    guard evidence.implements(counter: counterIndex), evidence.supports(event) else { return nil }
+    guard evidence.hasArchitectedPMU,
+      evidence.implements(counter: counterIndex),
+      evidence.supports(event)
+    else { return nil }
     if case .sampling(let period) = mode {
       guard period > 0, period <= ArmPMU.longestPeriod else { return nil }
     }
@@ -340,22 +406,43 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     return (verified, raw)
   }
 
-  /// Attribute one shared PMU overflow interrupt. Ownership requires the
-  /// overflow bit, per-counter interrupt enable, counter enable and exact
-  /// event programming together; the lockup owner uses the same discipline on
-  /// its own counter, so neither side consumes the other's evidence. After a
-  /// valid claim the register is stopped, the exact bit is acknowledged and a
-  /// fresh sample period is loaded before counting resumes.
+  /// Attribute one shared PMU overflow interrupt outside the one-snapshot
+  /// shared service. This form samples PMOVSCLR itself; inside the shared
+  /// route every owner must instead consume the single masked bitmap, so the
+  /// route always uses the `pendingOverflows` overload.
   @_semantics("tarwin.context.any")
   public mutating func serviceOverflow<M: ArmPerformanceMonitorMachine>(
     _ machine: inout M
   ) -> ArmPerformanceCounterOverflowClaim {
+    serviceOverflow(pendingOverflows: machine.readOverflowStatus(), machine: &machine)
+  }
+
+  /// Attribute this counter in one already-sampled architectural overflow
+  /// bitmap. Ownership requires the snapshot bit, per-counter interrupt
+  /// enable, counter enable and exact event programming together; the lockup
+  /// owner uses the same discipline on its own counter, so neither side
+  /// consumes the other's evidence. The bitmap is never re-read here: a bit
+  /// that arrives during another owner's restart belongs to the next masked
+  /// generation, not retrospectively to the interrupt already being serviced.
+  /// After a valid claim the register is stopped, the exact bit is
+  /// acknowledged and a fresh sample period is loaded before counting
+  /// resumes. The stopped counter cannot overflow again during service, so a
+  /// set bit after the acknowledge write is not new sample evidence; exact
+  /// write failure evidence is carried by the counter-enable readbacks.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflow<M: ArmPerformanceMonitorMachine>(
+    pendingOverflows: UInt64, machine: inout M
+  ) -> ArmPerformanceCounterOverflowClaim {
     guard running, mode.samplePeriod != nil,
-      machine.readOverflowStatus() & counterBit != 0,
+      pendingOverflows & counterBit != 0,
       machine.readCounterEnable() & counterBit != 0,
       ownershipEvidenceHolds(&machine)
     else { return .foreign }
     machine.writeCounterEnableClear(counterBit)
+    guard machine.readCounterEnable() & counterBit == 0 else {
+      running = false
+      return .restartFailed
+    }
     let raw = machine.readEventCounter(counterIndex) & ArmPMU.counterMask
     total &+= (raw &- lastRaw) & ArmPMU.counterMask
     machine.writeOverflowClear(counterBit)
@@ -387,7 +474,22 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     walker: ArmFramePointerCallChainWalker,
     memory: inout C
   ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
-    let claim = serviceOverflow(&machine)
+    serviceOverflowSample(
+      pendingOverflows: machine.readOverflowStatus(),
+      machine: &machine, frame: frame, walker: walker, memory: &memory)
+  }
+
+  /// The one-snapshot form of `serviceOverflowSample`: the ownership claim
+  /// attributes the shared masked bitmap rather than re-reading PMOVSCLR.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflowSample<M: ArmPerformanceMonitorMachine, C: ArmCallChainMemory>(
+    pendingOverflows: UInt64,
+    machine: inout M,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C
+  ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
+    let claim = serviceOverflow(pendingOverflows: pendingOverflows, machine: &machine)
     guard claim == .restarted,
       let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
     else { return (claim, nil) }
@@ -395,6 +497,64 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
       claim,
       ArmPerformanceSampleEvidence(
         counterIndex: counterIndex, event: event, sampleOrdinal: overflows, callChain: chain))
+  }
+
+  /// The FEAT_GCS sampling form of `serviceOverflowSample`. Both chains are
+  /// captured only after the same counter-ownership claim. The frame chain
+  /// remains the primary architectural chain; the guarded-control chain is
+  /// independent backward-edge corroboration of section 28.3 rather than a
+  /// replacement whose entries could have been rewritten through ordinary
+  /// store instructions. The two memory readers may be the same composition
+  /// object or different safe-copy authorities for ordinary and guarded
+  /// memory. A malformed guarded chain is returned as partial evidence beside
+  /// the frame chain, never silently discarded.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflowSampleWithGuardedControl<
+    M: ArmPerformanceMonitorMachine,
+    C: ArmCallChainMemory,
+    G: ArmCallChainMemory
+  >(
+    _ machine: inout M,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    guardedWalker: ArmGuardedControlCallChainWalker,
+    guardedMemory: inout G
+  ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
+    serviceOverflowSampleWithGuardedControl(
+      pendingOverflows: machine.readOverflowStatus(),
+      machine: &machine, frame: frame, walker: walker, memory: &memory,
+      guardedWalker: guardedWalker, guardedMemory: &guardedMemory)
+  }
+
+  /// The one-snapshot form of `serviceOverflowSampleWithGuardedControl`: the
+  /// ownership claim attributes the shared masked bitmap rather than
+  /// re-reading PMOVSCLR.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflowSampleWithGuardedControl<
+    M: ArmPerformanceMonitorMachine,
+    C: ArmCallChainMemory,
+    G: ArmCallChainMemory
+  >(
+    pendingOverflows: UInt64,
+    machine: inout M,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    guardedWalker: ArmGuardedControlCallChainWalker,
+    guardedMemory: inout G
+  ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
+    let claim = serviceOverflow(pendingOverflows: pendingOverflows, machine: &machine)
+    guard claim == .restarted,
+      let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
+    else { return (claim, nil) }
+    let guarded = frame.captureGuardedControlCallChain(
+      walker: guardedWalker, memory: &guardedMemory)
+    return (
+      claim,
+      ArmPerformanceSampleEvidence(
+        counterIndex: counterIndex, event: event, sampleOrdinal: overflows,
+        callChain: chain, guardedControlCallChain: guarded))
   }
 }
 

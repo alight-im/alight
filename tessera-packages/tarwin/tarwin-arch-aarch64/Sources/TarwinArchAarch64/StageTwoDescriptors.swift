@@ -46,14 +46,28 @@ public enum ArmStage2Access: UInt8, Equatable, Sendable {
   /// Guest data writes are permitted while loads and fetches fault.
   case writeOnly = 3
 
-  /// Whether this access admits `operation`.
+  /// Whether this direct access shape admits `operation`. Tarwin never
+  /// publishes split user/privileged execution in a direct descriptor, so
+  /// `.readExecute` admits all three instruction-fetch query forms.
   @_semantics("tarwin.context.any")
   public func permits(_ operation: ArmStage2AccessOperation) -> Bool {
     switch operation {
     case .read: return self != .writeOnly
     case .write: return self == .readWrite || self == .writeOnly
-    case .instructionFetch: return self == .readExecute
+    case .instructionFetch, .userInstructionFetch, .privilegedInstructionFetch:
+      return self == .readExecute
     }
+  }
+
+  /// The same shape as an exact permission set. Direct Tarwin execution is
+  /// deliberately unified across guest EL0 and EL1.
+  @_semantics("tarwin.context.any")
+  public var permissionSet: ArmStage2PermissionSet {
+    ArmStage2PermissionSet(
+      read: self != .writeOnly,
+      write: self == .readWrite || self == .writeOnly,
+      userExecute: self == .readExecute,
+      privilegedExecute: self == .readExecute)
   }
 }
 
@@ -78,7 +92,21 @@ public enum ArmStage2DirtyState: UInt8, Equatable, Sendable {
 public enum ArmStage2AccessOperation: UInt8, Equatable, Sendable {
   case read = 0
   case write = 1
+  /// Unified legacy fetch query: permission must exist at both lower levels.
   case instructionFetch = 2
+  /// Guest EL0 instruction fetch.
+  case userInstructionFetch = 3
+  /// Guest EL1 instruction fetch.
+  case privilegedInstructionFetch = 4
+}
+
+/// Which permission encoding one canonical stage-two leaf uses. Direct leaves
+/// carry HAP/DBM/XN. Indirect leaves carry the scattered PIIndex and a POIndex;
+/// the index values are preserved exactly even when VTCR currently disables
+/// overlay interpretation.
+public enum ArmStage2LeafPermissionEncoding: Equatable, Sendable {
+  case direct
+  case indirect(baseIndex: UInt8, overlayIndex: UInt8)
 }
 
 /// Byte span covered by a stage-two leaf at architecturally numbered `level`
@@ -231,6 +259,121 @@ public func armStage2LeafDescriptor(
     | executeNever
 }
 
+/// Construct one canonical FEAT_S2PIE stage-two leaf. The host access is a
+/// PIIndex into Tarwin's fixed S2PIR_EL2 rather than direct HAP/XN evidence.
+/// Descriptor bit 7 is the indirect encoding's dirty bit: untracked memory
+/// publishes it set so writes do not fault as writable-clean, a tracked-clean
+/// writable leaf publishes it clear, and the observed-write transition sets
+/// it again. Overlay index bits are preserved exactly; VTCR_EL2.S2POE decides
+/// whether hardware interprets them.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectLeafDescriptor(
+  physicalAddress: UInt64,
+  level: UInt8,
+  baseIndex: ArmStage2BasePermissionIndex,
+  overlayIndex: UInt8 = 0,
+  memoryType: ArmStage2MemoryType,
+  format: ArmStage2DescriptorFormat,
+  contiguous: Bool = false,
+  accessed: Bool = true,
+  dirtyState: ArmStage2DirtyState = .notTracked
+) -> UInt64? {
+  guard let bytes = armStage2LevelBytes(level),
+    level == 3 || armStage2SupportsBlock(level: level, format: format),
+    physicalAddress & (bytes - 1) == 0,
+    physicalAddress <= format.physicalLimit &- bytes,
+    !contiguous || level == 3,
+    let access = baseIndex.access,
+    memoryType == .normalWriteBack || access != .readExecute,
+    dirtyState == .notTracked || access == .readWrite,
+    dirtyState == .notTracked || memoryType != .deviceNGnRE,
+    let piIndex = ArmStage2PermissionEncoding.baseIndexBits(baseIndex.rawValue),
+    let poIndex = ArmStage2PermissionEncoding.overlayIndexBits(overlayIndex)
+  else { return nil }
+
+  let descriptorType: UInt64 = level == 3 ? 3 : 1
+  let dirtyBit: UInt64 = dirtyState == .clean ? 0 : UInt64(1) << 7
+  let shareability: UInt64 = format == .bits48 ? UInt64(3) << 8 : 0
+  return armStage2OutputAddressBits(physicalAddress, format: format)
+    | descriptorType
+    | UInt64(memoryType.rawValue) << 2
+    | dirtyBit
+    | shareability
+    | (accessed ? UInt64(1) << 10 : 0)
+    | (contiguous ? UInt64(1) << 52 : 0)
+    | piIndex
+    | poIndex
+}
+
+/// Decode one canonical indirect-permission leaf using the register evidence
+/// that hardware would use. `dirtyStateTracking` is composition evidence:
+/// with tracking off a set dirty bit is ordinary untracked writable state;
+/// with tracking on it is consumed dirty evidence. Overlay interpretation is
+/// independent of whether the leaf carries POIndex bits.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectLeafDecode(
+  _ descriptor: UInt64,
+  intermediatePhysicalBase: UInt64 = 0,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool,
+  dirtyStateTracking: Bool
+) -> ArmStage2Leaf? {
+  guard let bytes = armStage2LevelBytes(level),
+    level == 3 || armStage2SupportsBlock(level: level, format: format)
+  else { return nil }
+  let expectedType: UInt64 = level == 3 ? 3 : 1
+  guard descriptor & 3 == expectedType,
+    let memoryType = ArmStage2MemoryType(rawValue: UInt8((descriptor >> 2) & 0xf))
+  else { return nil }
+
+  let baseIndexValue = ArmStage2PermissionEncoding.baseIndex(ofLeaf: descriptor)
+  let overlayIndex = ArmStage2PermissionEncoding.overlayIndex(ofLeaf: descriptor)
+  guard let baseIndex = ArmStage2BasePermissionIndex(rawValue: baseIndexValue),
+    let flattened = state.permissions(
+      baseIndex: baseIndexValue, overlayIndex: overlayIndex, overlayEnabled: overlayEnabled)
+  else { return nil }
+  guard let access = baseIndex.access else { return nil }
+
+  let dirtyBit = descriptor & (UInt64(1) << 7) != 0
+  let dirtyState: ArmStage2DirtyState
+  if access == .readWrite, !dirtyBit {
+    dirtyState = .clean
+  } else if access == .readWrite, dirtyStateTracking {
+    dirtyState = .dirty
+  } else {
+    dirtyState = .notTracked
+  }
+  let contiguous = descriptor & (UInt64(1) << 52) != 0
+  let accessed = descriptor & (1 << 10) != 0
+  let physicalBase = armStage2OutputAddress(of: descriptor, format: format)
+  guard let canonical = armStage2IndirectLeafDescriptor(
+    physicalAddress: physicalBase,
+    level: level,
+    baseIndex: baseIndex,
+    overlayIndex: overlayIndex,
+    memoryType: memoryType,
+    format: format,
+    contiguous: contiguous,
+    accessed: accessed,
+    dirtyState: dirtyState
+  ), canonical == descriptor else { return nil }
+
+  return ArmStage2Leaf(
+    intermediatePhysicalBase: intermediatePhysicalBase,
+    physicalBase: physicalBase,
+    byteCount: bytes,
+    level: level,
+    access: access,
+    memoryType: memoryType,
+    contiguous: contiguous,
+    accessed: accessed,
+    dirtyState: dirtyState,
+    permissionEncoding: .indirect(baseIndex: baseIndexValue, overlayIndex: overlayIndex),
+    effectivePermissions: flattened)
+}
+
 /// The exact meaning of one canonical Tarwin stage-two leaf.
 public struct ArmStage2Leaf: Equatable, Sendable {
   /// Guest-physical base of the leaf that produced this translation.
@@ -241,6 +384,9 @@ public struct ArmStage2Leaf: Equatable, Sendable {
   public let byteCount: UInt64
   /// Architecturally numbered level of the leaf.
   public let level: UInt8
+  /// Tarwin's canonical access shape before any overlay mask. In a direct
+  /// leaf this is also the complete permission shape; in an indirect leaf use
+  /// `effectivePermissions` for architectural access decisions.
   public let access: ArmStage2Access
   public let memoryType: ArmStage2MemoryType
   /// Whether the contiguous hint is present. It is valid only at level three.
@@ -248,9 +394,14 @@ public struct ArmStage2Leaf: Equatable, Sendable {
   /// Current descriptor access flag, whether set at publication or by the
   /// architecture's hardware access update.
   public let accessed: Bool
-  /// Exact direct-permission dirty tracking state. For non-writable access
-  /// this is always `.notTracked`.
+  /// Exact dirty tracking state. For non-writable access this is always
+  /// `.notTracked`.
   public let dirtyState: ArmStage2DirtyState
+  /// Whether the descriptor used direct HAP/DBM/XN or indirect PI/PO indices.
+  public let permissionEncoding: ArmStage2LeafPermissionEncoding
+  /// Effective architectural permission after S2PIR/S2POR flattening. Direct
+  /// leaves have exactly `access.permissionSet`.
+  public let effectivePermissions: ArmStage2PermissionSet
 
   @_semantics("tarwin.context.any")
   public init(
@@ -262,7 +413,9 @@ public struct ArmStage2Leaf: Equatable, Sendable {
     memoryType: ArmStage2MemoryType,
     contiguous: Bool,
     accessed: Bool,
-    dirtyState: ArmStage2DirtyState
+    dirtyState: ArmStage2DirtyState,
+    permissionEncoding: ArmStage2LeafPermissionEncoding = .direct,
+    effectivePermissions: ArmStage2PermissionSet? = nil
   ) {
     self.intermediatePhysicalBase = intermediatePhysicalBase
     self.physicalBase = physicalBase
@@ -273,6 +426,15 @@ public struct ArmStage2Leaf: Equatable, Sendable {
     self.contiguous = contiguous
     self.accessed = accessed
     self.dirtyState = dirtyState
+    self.permissionEncoding = permissionEncoding
+    self.effectivePermissions = effectivePermissions ?? access.permissionSet
+  }
+
+  /// Whether this leaf admits `operation` after its encoding's complete
+  /// permission interpretation. Overlay cannot widen access beyond `access`.
+  @_semantics("tarwin.context.any")
+  public func permits(_ operation: ArmStage2AccessOperation) -> Bool {
+    effectivePermissions.permits(operation)
   }
 
   /// Translate one guest-physical byte address inside this leaf.
@@ -355,7 +517,9 @@ public func armStage2LeafDecode(
     memoryType: memoryType,
     contiguous: contiguous,
     accessed: accessed,
-    dirtyState: dirtyState)
+    dirtyState: dirtyState,
+    permissionEncoding: .direct,
+    effectivePermissions: access.permissionSet)
 }
 
 /// Whether a contiguous-hinted level-three leaf has the architectural
@@ -450,6 +614,155 @@ public func armStage2DirtySealedReadOnlyEntry(
   return descriptor & ~(UInt64(1) << 7) & ~(UInt64(1) << 51)
 }
 
+/// Reconstruct one decoded indirect leaf with only selected architectural
+/// state changed. nil refuses an index outside Tarwin's fixed canonical set.
+@_semantics("tarwin.context.any")
+private func armStage2ReencodedIndirectLeaf(
+  _ leaf: ArmStage2Leaf,
+  format: ArmStage2DescriptorFormat,
+  baseIndex: ArmStage2BasePermissionIndex? = nil,
+  accessed: Bool? = nil,
+  dirtyState: ArmStage2DirtyState? = nil
+) -> UInt64? {
+  guard case .indirect(let encodedBaseIndex, let overlayIndex) = leaf.permissionEncoding,
+    let originalBaseIndex = ArmStage2BasePermissionIndex(rawValue: encodedBaseIndex)
+  else { return nil }
+  return armStage2IndirectLeafDescriptor(
+    physicalAddress: leaf.physicalBase,
+    level: leaf.level,
+    baseIndex: baseIndex ?? originalBaseIndex,
+    overlayIndex: overlayIndex,
+    memoryType: leaf.memoryType,
+    format: format,
+    contiguous: leaf.contiguous,
+    accessed: accessed ?? leaf.accessed,
+    dirtyState: dirtyState ?? leaf.dirtyState)
+}
+
+/// Replace only the access flag of a canonical indirect-permission leaf.
+/// Permission register evidence is required because mutation of architectural
+/// state without knowing the leaf's exact interpreted shape is not valid.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectLeafWithAccessFlag(
+  _ descriptor: UInt64,
+  accessed: Bool,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool,
+  dirtyStateTracking: Bool
+) -> UInt64? {
+  guard let leaf = armStage2IndirectLeafDecode(
+    descriptor,
+    level: level,
+    format: format,
+    permissions: state,
+    overlayEnabled: overlayEnabled,
+    dirtyStateTracking: dirtyStateTracking)
+  else { return nil }
+  return armStage2ReencodedIndirectLeaf(leaf, format: format, accessed: accessed)
+}
+
+/// Answer the software half of an indirect dirty-bit write fault. Exactly a
+/// canonical writable-clean indirect leaf may be republished with descriptor
+/// bit 7 set; hardware semantics do not permit widening any other shape.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectDirtyAfterWriteEntry(
+  _ descriptor: UInt64,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool
+) -> UInt64? {
+  guard let leaf = armStage2IndirectLeafDecode(
+    descriptor,
+    level: level,
+    format: format,
+    permissions: state,
+    overlayEnabled: overlayEnabled,
+    dirtyStateTracking: true),
+    leaf.dirtyState == .clean || leaf.dirtyState == .dirty
+  else { return nil }
+  return armStage2ReencodedIndirectLeaf(leaf, format: format, dirtyState: .dirty)
+}
+
+/// The first-publication form of an untracked writable indirect leaf whose
+/// dirty state is to be tracked: descriptor bit 7 clear. As with the direct
+/// encoding this is valid only before publication; it must never erase
+/// evidence of uncontrolled completed writes.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectDirtyTrackingInitialEntry(
+  _ descriptor: UInt64,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool
+) -> UInt64? {
+  guard let leaf = armStage2IndirectLeafDecode(
+    descriptor,
+    level: level,
+    format: format,
+    permissions: state,
+    overlayEnabled: overlayEnabled,
+    dirtyStateTracking: false),
+    leaf.access == .readWrite,
+    leaf.dirtyState == .notTracked,
+    leaf.memoryType != .deviceNGnRE
+  else { return nil }
+  return armStage2ReencodedIndirectLeaf(leaf, format: format, dirtyState: .clean)
+}
+
+/// Re-arm a consumed dirty indirect leaf after writeback by clearing the
+/// indirect dirty bit. nil refuses untracked, malformed or noncanonical input.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectDirtyRearmedEntry(
+  _ descriptor: UInt64,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool
+) -> UInt64? {
+  guard let leaf = armStage2IndirectLeafDecode(
+    descriptor,
+    level: level,
+    format: format,
+    permissions: state,
+    overlayEnabled: overlayEnabled,
+    dirtyStateTracking: true),
+    leaf.dirtyState == .dirty
+  else { return nil }
+  return armStage2ReencodedIndirectLeaf(leaf, format: format, dirtyState: .clean)
+}
+
+/// Seal writable indirect memory genuinely read-only by changing its base
+/// permission index to Tarwin's read-only index and clearing dirty tracking.
+/// The overlay index is preserved exactly: overlay masking is independent
+/// architectural state and must not be rewritten as a side effect of sealing.
+@_semantics("tarwin.context.any")
+public func armStage2IndirectDirtySealedReadOnlyEntry(
+  _ descriptor: UInt64,
+  level: UInt8,
+  format: ArmStage2DescriptorFormat,
+  permissions state: ArmStage2IndirectPermissionState,
+  overlayEnabled: Bool,
+  dirtyStateTracking: Bool
+) -> UInt64? {
+  guard let leaf = armStage2IndirectLeafDecode(
+    descriptor,
+    level: level,
+    format: format,
+    permissions: state,
+    overlayEnabled: overlayEnabled,
+    dirtyStateTracking: dirtyStateTracking),
+    leaf.access == .readWrite
+  else { return nil }
+  return armStage2ReencodedIndirectLeaf(
+    leaf,
+    format: format,
+    baseIndex: .readOnly,
+    dirtyState: .notTracked)
+}
+
 /// Physical-table memory used by the architectural stage-two walker. The
 /// implementation is supplied by the composition because only that owner can
 /// prove the pinned table memory and its exclusion from untrusted mutation.
@@ -469,6 +782,9 @@ public enum ArmStage2TranslationFailure: Equatable, Sendable {
   /// A nonzero table or leaf word is outside the canonical architectural
   /// contract Tarwin publishes.
   case malformedDescriptor(level: UInt8, descriptorAddress: UInt64)
+  /// VTCR selects indirect or overlay permissions but the walker was not
+  /// given the register evidence hardware would use to interpret the leaf.
+  case missingPermissionEvidence
   /// The walk reached an invalid descriptor. This is the architecture's
   /// translation-fault shape, not corruption evidence.
   case translationFault(level: UInt8, ipa: UInt64)
@@ -523,8 +839,15 @@ public struct ArmStage2Walker: Equatable, Sendable {
   public func translate<M: ArmStage2TableMemory>(
     intermediatePhysicalAddress ipa: UInt64,
     operation: ArmStage2AccessOperation,
-    memory: inout M
+    memory: inout M,
+    permissions permissionState: ArmStage2IndirectPermissionState? = nil,
+    dirtyStateTracking: Bool? = nil
   ) -> ArmStage2TranslationOutcome {
+    if control.permissionIndirection {
+      guard let permissionState,
+        !control.permissionOverlay || permissionState.overlayRegister != nil
+      else { return .failed(.missingPermissionEvidence) }
+    }
     guard ipa < control.geometry.inputLimit else {
       return .failed(.outsideInput(ipa: ipa))
     }
@@ -560,11 +883,24 @@ public struct ArmStage2Walker: Equatable, Sendable {
       }
       let leafBase = armStage2LevelBytes(level).map { ipa & ~($0 - 1) } ?? ipa
       let outputLimit = UInt64(1) << UInt64(control.outputAddressBits)
-      guard let leaf = armStage2LeafDecode(
-        descriptor,
-        intermediatePhysicalBase: leafBase,
-        level: level,
-        format: control.format),
+      let decodedLeaf: ArmStage2Leaf?
+      if control.permissionIndirection, let permissionState {
+        decodedLeaf = armStage2IndirectLeafDecode(
+          descriptor,
+          intermediatePhysicalBase: leafBase,
+          level: level,
+          format: control.format,
+          permissions: permissionState,
+          overlayEnabled: control.permissionOverlay,
+          dirtyStateTracking: dirtyStateTracking ?? control.hardwareDirtyState)
+      } else {
+        decodedLeaf = armStage2LeafDecode(
+          descriptor,
+          intermediatePhysicalBase: leafBase,
+          level: level,
+          format: control.format)
+      }
+      guard let leaf = decodedLeaf,
         leaf.byteCount <= outputLimit,
         leaf.physicalBase <= outputLimit - leaf.byteCount,
         !leaf.contiguous || armStage2ContiguousGeometryMatches(
@@ -575,10 +911,10 @@ public struct ArmStage2Walker: Equatable, Sendable {
       if !leaf.accessed {
         return .accessFlagUpdate(leaf: leaf)
       }
-      if operation == .write, leaf.dirtyState == .clean {
+      if operation == .write, leaf.dirtyState == .clean, leaf.effectivePermissions.write {
         return .dirtyStateWrite(leaf: leaf)
       }
-      guard leaf.access.permits(operation), let host = leaf.hostAddress(for: ipa) else {
+      guard leaf.permits(operation), let host = leaf.hostAddress(for: ipa) else {
         return .failed(.permissionFault(leaf: leaf, operation: operation))
       }
       return .translated(leaf: leaf, hostAddress: host)

@@ -3,6 +3,9 @@
 # FEAT_GCS) on QEMU: the shadow-stack page permission, turning the stack on,
 # a forged return, a thread switch, the exception shadow stack and live user
 # GCSPR_EL0 capture/restoration across a checked user call, syscall and return.
+# While those traps are live the production guarded-control-chain walker proves
+# kernel and user entries in the order hardware returns consume them, against
+# independently saved link/assembly return evidence rather than against itself.
 #
 # The emulator is `$QEMU`, or `qemu-system-aarch64` from PATH. One whose
 # `max` CPU has no FEAT_GCS or FEAT_S1PIE cannot run the probe: that is

@@ -3910,6 +3910,43 @@ tarwin_aarch64_pmu_write_pmuserenr:
     isb
     ret
 
+/* PMCCNTR_EL0 and PMCCFILTR_EL0 are separate architectural registers, not
+ * index thirty-one of PMEVCNTRn/PMEVTYPERn.  They are exported directly so
+ * the architected cycle-counter owner cannot accidentally program event
+ * counter thirty-one (which the indexed accessors deliberately treat as
+ * absent).  Writes carry ISB because counter ownership and filtering must be
+ * architectural before counting or overflow service continues.
+ */
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmccntr
+tarwin_aarch64_pmu_read_pmccntr:
+    bti c
+    mrs x0, pmccntr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmccntr
+tarwin_aarch64_pmu_write_pmccntr:
+    bti c
+    msr pmccntr_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmccfiltr
+tarwin_aarch64_pmu_read_pmccfiltr:
+    bti c
+    mrs x0, pmccfiltr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmccfiltr
+tarwin_aarch64_pmu_write_pmccfiltr:
+    bti c
+    msr pmccfiltr_el0, x0
+    isb
+    ret
+
 .macro TARWIN_PMU_READ_CASE reg, index
     cmp x9, #\index
     b.ne 1f

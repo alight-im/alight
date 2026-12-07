@@ -26,6 +26,31 @@ private struct ArmPrivateRoot: ~Copyable {
   @_semantics("tarwin.context.any")
   var tablePageCapacity: Int { unsafe words.count / 2048 }
 
+  /// Decode one link to a table page inside this private arena. FEAT_HAFT
+  /// hardware may set bit 10 after publication, so exact zero-low-bits pattern
+  /// matching would misclassify a live hardware update as corruption. The
+  /// decode reconstructs Tarwin's whole table encoding instead: the access
+  /// flag is accepted in either state and every other reserved or foreign bit
+  /// still refuses the path.
+  @_semantics("tarwin.context.any")
+  fileprivate func ownedTableChild(_ entry: UInt64, parent: Int) -> Int? {
+    guard armTableDescriptorValid(entry, format: format) else { return nil }
+    let target = format.outputAddress(entry)
+    guard target >= physicalRoot + 16384, target & 16383 == 0 else { return nil }
+    let child = (target - physicalRoot) >> 14
+    guard child > UInt64(parent), child < UInt64(usedPages) else { return nil }
+    return Int(child)
+  }
+
+  /// The link this root publishes for one of its child tables. New roots
+  /// start with the HAFT access bit clear so a machine that implements
+  /// FEAT_HAFT can produce exact first-walk evidence; a machine without the
+  /// feature simply never sets it. Aging policy owns later rearming.
+  @_semantics("tarwin.context.any")
+  fileprivate func childTableLink(_ table: Int) -> UInt64 {
+    armTableDescriptor(physicalRoot + UInt64(table * 16384), format: format)
+  }
+
   // Invariant: `backing` is checked to be non-nil, word-aligned and a whole
   // number of 16 KiB pages; the caller of this `@unsafe` initializer vouches
   // that it is dedicated RAM that nothing else uses, so binding it to words and
@@ -65,16 +90,14 @@ private struct ArmPrivateRoot: ~Copyable {
       let cell = table * 2048 + Int(armWalkIndex(virtual, level: UInt8(level), inputBits: inputBits))
       let value = unsafe words[cell]
       if value != 0 {
-        guard value & 16383 == 3, value >= physicalRoot + 3 else { return false }
-        let child = (value - 3 - physicalRoot) >> 14
-        guard child > table, child < UInt64(usedPages) else { return false }
-        table = Int(child)
+        guard let child = ownedTableChild(value, parent: table) else { return false }
+        table = child
       } else {
         // Preflight every missing table before changing the first descriptor.
         guard unsafe 3 - level <= words.count / 2048 - usedPages else { return false }
         table = usedPages
         usedPages += 1
-        unsafe words[cell] = physicalRoot + UInt64(table * 16384) + 3
+        unsafe words[cell] = childTableLink(table)
       }
     }
     let entry = table * 2048 + Int(armWalkIndex(virtual, level: 3, inputBits: inputBits))
@@ -113,17 +136,13 @@ private struct ArmPrivateRoot: ~Copyable {
         }
         missing += 1
       } else {
-        guard rootLink & 16383 == 3, rootLink >= physicalRoot + 3 else { return nil }
-        let level1 = (rootLink - 3 - physicalRoot) >> 14
-        guard level1 > 0, level1 < UInt64(usedPages) else { return nil }
-        let link = unsafe words[Int(level1) * 2048 + Int(armWalkIndex(va, level: 1, inputBits: inputBits))]
+        guard let level1 = ownedTableChild(rootLink, parent: 0) else { return nil }
+        let link = unsafe words[level1 * 2048 + Int(armWalkIndex(va, level: 1, inputBits: inputBits))]
         if link == 0 {
           missing += 1
         } else {
-          guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
-          let level2 = (link - 3 - physicalRoot) >> 14
-          guard level2 > level1, level2 < UInt64(usedPages) else { return nil }
-          var entry = Int(level2) * 2048 + Int(first)
+          guard let level2 = ownedTableChild(link, parent: level1) else { return nil }
+          var entry = level2 * 2048 + Int(first)
           let end = entry + Int(run)
           while entry < end {
             guard unsafe words[entry] == 0 else { return nil }
@@ -154,16 +173,14 @@ private struct ArmPrivateRoot: ~Copyable {
       let cell = table * 2048 + Int(armWalkIndex(virtual, level: UInt8(level), inputBits: inputBits))
       let value = unsafe words[cell]
       if value != 0 {
-        guard value & 16383 == 3, value >= physicalRoot + 3 else { return false }
-        let child = (value - 3 - physicalRoot) >> 14
-        guard child > table, child < UInt64(usedPages) else { return false }
-        table = Int(child)
+        guard let child = ownedTableChild(value, parent: table) else { return false }
+        table = child
       } else {
         // Preflight every missing table before changing the first descriptor.
         guard unsafe 2 - level <= words.count / 2048 - usedPages else { return false }
         table = usedPages
         usedPages += 1
-        unsafe words[cell] = physicalRoot + UInt64(table * 16384) + 3
+        unsafe words[cell] = childTableLink(table)
       }
     }
     let entry = table * 2048 + Int(armWalkIndex(virtual, level: 2, inputBits: inputBits))
@@ -186,10 +203,8 @@ private struct ArmPrivateRoot: ~Copyable {
     for level in 0..<3 {
       let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level), inputBits: inputBits))]
       if link == 0 { return (nil, 3 - level, false) }
-      guard link & 16383 == 3, link >= physicalRoot + 3 else { return (nil, 0, true) }
-      let child = (link - 3 - physicalRoot) >> 14
-      guard child > table, child < UInt64(usedPages) else { return (nil, 0, true) }
-      table = Int(child)
+      guard let child = ownedTableChild(link, parent: table) else { return (nil, 0, true) }
+      table = child
     }
     return (table, 0, false)
   }
@@ -206,10 +221,8 @@ private struct ArmPrivateRoot: ~Copyable {
   fileprivate func level1Cell(_ va: UInt64) -> Int? {
     let link = unsafe words[Int(armWalkIndex(va, level: 0, inputBits: inputBits))]
     if link == 0 { return -1 }
-    guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
-    let child = (link - 3 - physicalRoot) >> 14
-    guard child > 0, child < UInt64(usedPages) else { return nil }
-    return Int(child) * 2048 + Int(armWalkIndex(va, level: 1, inputBits: inputBits))
+    guard let child = ownedTableChild(link, parent: 0) else { return nil }
+    return child * 2048 + Int(armWalkIndex(va, level: 1, inputBits: inputBits))
   }
 
   /// Store a 64 GiB block at level one, which only the 52-bit format has.
@@ -231,7 +244,7 @@ private struct ArmPrivateRoot: ~Copyable {
       let table = usedPages
       usedPages += 1
       unsafe words[Int(armWalkIndex(virtual, level: 0, inputBits: inputBits))] =
-        physicalRoot + UInt64(table * 16384) + 3
+        childTableLink(table)
       cell = table * 2048 + Int(armWalkIndex(virtual, level: 1, inputBits: inputBits))
     }
     guard unsafe words[cell] == 0 else { return false }
@@ -250,10 +263,8 @@ private struct ArmPrivateRoot: ~Copyable {
     for level in 0..<2 {
       let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level), inputBits: inputBits))]
       if link == 0 { return -1 }
-      guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
-      let child = (link - 3 - physicalRoot) >> 14
-      guard child > table, child < UInt64(usedPages) else { return nil }
-      table = Int(child)
+      guard let child = ownedTableChild(link, parent: table) else { return nil }
+      table = child
     }
     return table * 2048 + Int(armWalkIndex(va, level: 2, inputBits: inputBits))
   }
@@ -270,10 +281,8 @@ private struct ArmPrivateRoot: ~Copyable {
     for level in 0..<3 {
       let link = unsafe words[table * 2048 + Int(armWalkIndex(va, level: UInt8(level), inputBits: inputBits))]
       if link == 0 { return -1 }
-      guard link & 16383 == 3, link >= physicalRoot + 3 else { return nil }
-      let child = (link - 3 - physicalRoot) >> 14
-      guard child > table, child < UInt64(usedPages) else { return nil }
-      table = Int(child)
+      guard let child = ownedTableChild(link, parent: table) else { return nil }
+      table = child
     }
     return table * 2048 + Int(armWalkIndex(va, level: 3, inputBits: inputBits))
   }

@@ -62,6 +62,18 @@ for symbol in \
   tarwin_aarch64_write_cnthctl \
   tarwin_aarch64_read_cntvoff \
   tarwin_aarch64_write_cntvoff \
+  tarwin_aarch64_read_cntv_ctl \
+  tarwin_aarch64_write_cntv_ctl \
+  tarwin_aarch64_read_cntv_cval \
+  tarwin_aarch64_write_cntv_cval \
+  tarwin_aarch64_read_cntv_tval \
+  tarwin_aarch64_write_cntv_tval \
+  tarwin_aarch64_read_cntp_ctl \
+  tarwin_aarch64_write_cntp_ctl \
+  tarwin_aarch64_read_cntp_cval \
+  tarwin_aarch64_write_cntp_cval \
+  tarwin_aarch64_read_cntp_tval \
+  tarwin_aarch64_write_cntp_tval \
   tarwin_aarch64_read_cnthp_ctl \
   tarwin_aarch64_write_cnthp_ctl \
   tarwin_aarch64_read_cnthp_cval \
@@ -74,6 +86,19 @@ for symbol in \
   tarwin_aarch64_write_vtcr \
   tarwin_aarch64_read_vttbr \
   tarwin_aarch64_write_vttbr \
+  tarwin_aarch64_read_s2pir \
+  tarwin_aarch64_write_s2pir \
+  tarwin_aarch64_read_s2por \
+  tarwin_aarch64_write_s2por \
+  tarwin_aarch64_read_hdbssbr \
+  tarwin_aarch64_write_hdbssbr \
+  tarwin_aarch64_read_hdbssprod \
+  tarwin_aarch64_write_hdbssprod \
+  tarwin_aarch64_read_amcgcr \
+  tarwin_aarch64_read_amevcntr00 \
+  tarwin_aarch64_read_amevcntr01 \
+  tarwin_aarch64_read_amevcntr02 \
+  tarwin_aarch64_read_amevcntr03 \
   tarwin_aarch64_guest_run \
   tarwin_aarch64_guest_vectors \
   tarwin_aarch64_cache_clean_poc \
@@ -113,6 +138,15 @@ for symbol in \
   tarwin_w1_switch_guarded_root \
   tarwin_w1_switch_guarded_root_tagged; do
   grep -q " $symbol\$" "$defined"
+done
+
+# Lower-level timer primitives are exact system-register accesses, not
+# pseudo-operations that drop the architectural TVAL frame or confuse the
+# virtual and physical timers. Each register has exactly one read and one
+# write entry point in this object.
+for register in cntv_ctl_el0 cntv_cval_el0 cntv_tval_el0 cntp_ctl_el0 cntp_cval_el0 cntp_tval_el0 cntkctl_el1; do
+  test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi "mrs[[:space:]]+x0,[[:space:]]*$register")" -eq 1
+  test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi "msr[[:space:]]+$register,[[:space:]]*x0")" -eq 1
 done
 
 undefined="$out/undefined"
@@ -489,6 +523,19 @@ printf '%s\n' "$icachesync" | grep -Eiq 'dc[[:space:]]+cvau,[[:space:]]*x4'
 printf '%s\n' "$icachesync" | grep -Eiq 'ic[[:space:]]+ivau,[[:space:]]*x4'
 test "$(printf '%s\n' "$icachesync" | grep -cE 'dsb[[:space:]]+ish')" -eq 2
 printf '%s\n' "$icachesync" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+
+# The architected PMU cycle counter is not an indexed PMEVCNTRn access. Each
+# value/filter register has exactly one read and one write primitive, with
+# instruction synchronization after writes so subsequent ownership evidence is
+# not sampled before the control transfer is architecturally visible.
+for register in pmccntr_el0 pmccfiltr_el0; do
+  test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi "mrs[[:space:]]+x0,[[:space:]]*$register")" -eq 1
+  test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi "msr[[:space:]]+$register,[[:space:]]*x0")" -eq 1
+done
+printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_pmu_write_pmccntr>:/,/^$/p')" \
+  | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
+printf '%s\n' "$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_pmu_write_pmccfiltr>:/,/^$/p')" \
+  | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
 
 # CPACR_EL1, not CPTR_EL2, is the lower-exception-level lazy floating-point
 # and vector trap control used for user threads in the VHE host regime.

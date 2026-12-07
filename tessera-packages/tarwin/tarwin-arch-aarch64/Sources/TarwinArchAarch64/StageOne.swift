@@ -351,23 +351,86 @@ public func armKernelDevicePage(
     | armKernelLeafPermissions(write ? .data : .readOnly, layout: layout)
 }
 
+/// Bit 10 of a stage-one table descriptor: the access flag hardware sets
+/// during a translation walk when every online CPU has FEAT_HAFT. Unlike a
+/// leaf access flag, a clear table access flag does not fault. It is aging
+/// evidence only: software may clear it and a later walk sets it again.
+public let armTableAccessFlagBit = UInt64(1) << 10
+
 /// The descriptor of a next-level table at `pa`: no hierarchical permission
-/// or attribute bits, so every permission is the leaf's own. Zero refuses a
-/// misaligned table and one at or above 2^48. Frame zero is a frame here
-/// too: its descriptor is nonzero.
+/// or attribute bits, so every permission is the leaf's own. `accessed`
+/// publishes the FEAT_HAFT table access flag; it is not a permission bit and
+/// must never be set without machine-wide `.hardwareTableAccessFlag` evidence.
+/// Zero refuses a misaligned table and one at or above the format's output
+/// limit. Frame zero is a frame here too: its descriptor is nonzero.
 @_semantics("tarwin.context.any")
-public func armTableDescriptor(_ pa: UInt64, format: ArmDescriptorFormat = .bits48) -> UInt64 {
+public func armTableDescriptor(
+  _ pa: UInt64, format: ArmDescriptorFormat = .bits48, accessed: Bool = false
+) -> UInt64 {
   if pa & 0x3fff != 0 || pa >= format.physicalLimit { return 0 }
   return format.addressBits(pa, shareability: 0) | 3
+    | (accessed ? armTableAccessFlagBit : 0)
+}
+
+/// Whether `entry` is a valid table descriptor of `format` whose exact
+/// architectural encoding is the one Tarwin publishes. In particular bits
+/// that are reserved in a table descriptor are not silently masked away, and
+/// the FEAT_HAFT access bit is preserved rather than treated as corruption.
+/// This exactness matters after hardware updates the bit in live memory:
+/// walkers and validators must accept the update while still rejecting every
+/// foreign permission or attribute bit.
+@_semantics("tarwin.context.any")
+public func armTableDescriptorValid(_ entry: UInt64, format: ArmDescriptorFormat = .bits48) -> Bool {
+  guard entry & 3 == 3 else { return false }
+  let target = format.outputAddress(entry)
+  return armTableDescriptor(
+    target, format: format, accessed: entry & armTableAccessFlagBit != 0) == entry
+}
+
+/// Whether a valid table descriptor has its FEAT_HAFT access flag set.
+/// nil means the entry is not one of Tarwin's exact table descriptors.
+@_semantics("tarwin.context.any")
+public func armTableDescriptorAccessed(
+  _ entry: UInt64, format: ArmDescriptorFormat = .bits48
+) -> Bool? {
+  guard armTableDescriptorValid(entry, format: format) else { return nil }
+  return entry & armTableAccessFlagBit != 0
+}
+
+/// Re-arm table access aging after the composition has consumed the evidence:
+/// the same descriptor with the access bit clear. Hardware makes it dirty
+/// again on a later walk; a clear bit never faults, so this transition is
+/// measurement policy rather than access control. Zero is refusal rather
+/// than a partially masked foreign descriptor.
+@_semantics("tarwin.context.any")
+public func armTableDescriptorRearmedEntry(
+  _ entry: UInt64, format: ArmDescriptorFormat = .bits48
+) -> UInt64 {
+  guard armTableDescriptorValid(entry, format: format),
+    entry & armTableAccessFlagBit != 0
+  else { return 0 }
+  return entry & ~armTableAccessFlagBit
+}
+
+/// Mark a valid table descriptor as already accessed, normally when a root
+/// is first published on a machine whose HAFT support has not been proved.
+/// Zero is refusal; existing accessed state is returned unchanged because it
+/// is already the exact result.
+@_semantics("tarwin.context.any")
+public func armTableDescriptorAccessedEntry(
+  _ entry: UInt64, format: ArmDescriptorFormat = .bits48
+) -> UInt64 {
+  guard armTableDescriptorValid(entry, format: format) else { return 0 }
+  return entry | armTableAccessFlagBit
 }
 
 /// The table a descriptor found at walk `level` (0 the root, 3 the last)
-/// names, or nil when the entry is invalid, a block, or at the last level,
-/// where the same low bits are a page.
+/// names, or nil when the entry is invalid, a block, not Tarwin's exact table
+/// encoding, or at the last level, where the same low bits are a page.
 @_semantics("tarwin.context.any")
 public func armTableDescriptorTarget(
   _ entry: UInt64, level: UInt8, format: ArmDescriptorFormat = .bits48
 ) -> UInt64? {
-  guard level < 3, entry & 3 == 3 else { return nil }
+  guard level < 3, armTableDescriptorValid(entry, format: format) else { return nil }
   return format.outputAddress(entry)
 }

@@ -128,8 +128,9 @@ import Testing
   let tableAccessDecoded = try #require(
     tableAccessEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(tableAccessDecoded.optionalFeatures.contains(.hardwareAccessFlag))
-  #expect(!tableAccessDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  #expect(tableAccessDecoded.optionalFeatures.contains(.hardwareDirtyState))
   #expect(tableAccessDecoded.optionalFeatures.contains(.hardwareTableAccessFlag))
+  #expect(!tableAccessDecoded.optionalFeatures.contains(.hardwareDirtyBitmap))
 
   var dirtyBitmapEncoding = v
   dirtyBitmapEncoding[7] &= ~UInt64(15)
@@ -137,7 +138,8 @@ import Testing
   let dirtyBitmapDecoded = try #require(
     dirtyBitmapEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareAccessFlag))
-  #expect(!dirtyBitmapDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareTableAccessFlag))
   #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareDirtyBitmap))
 
   var reservedOverlay = v

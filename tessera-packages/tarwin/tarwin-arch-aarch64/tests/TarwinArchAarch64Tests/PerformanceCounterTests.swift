@@ -7,7 +7,7 @@ import Testing
 /// counting only while enabled and overflow publication when a 32-bit counter
 /// wraps. Work is classified by the same EL0 exclusion and non-secure EL2
 /// inclusion bits the architecture programs.
-private struct CounterMachine: ArmPerformanceCounterMachine {
+private struct CounterMachine: ArmPerformanceCounterMachine, ArmPerformanceCycleCounterMachine {
   var debugFeature0: UInt64 = UInt64(6) << 8
   var control: UInt64
   var support0: UInt64 = (1 << 0x08) | (1 << 0x11)
@@ -15,6 +15,8 @@ private struct CounterMachine: ArmPerformanceCounterMachine {
   var userEnable: UInt64 = 0
   var counters: [UInt64]
   var eventTypes: [UInt64]
+  var cycleCounter: UInt64 = 0
+  var cycleCounterFilter: UInt64 = 0
   var counterEnable: UInt64 = 0
   var interruptEnable: UInt64 = 0
   var overflowStatus: UInt64 = 0
@@ -31,7 +33,7 @@ private struct CounterMachine: ArmPerformanceCounterMachine {
   mutating func writeControl(_ value: UInt64) {
     guard !dropsWrites else { return }
     control = (control & (0x1f << 11))
-      | (value & (ArmPMU.controlEnable | ArmPMU.controlLongEventCounters))
+      | (value & (ArmPMU.controlEnable | ArmPMU.controlLongCycleCounter | ArmPMU.controlLongEventCounters))
   }
   mutating func readCommonEventSupport0() -> UInt64 { support0 }
   mutating func readCommonEventSupport1() -> UInt64 { support1 }
@@ -69,6 +71,39 @@ private struct CounterMachine: ArmPerformanceCounterMachine {
   mutating func writeOverflowClear(_ bits: UInt64) {
     if !dropsWrites { overflowStatus &= ~bits }
   }
+  mutating func readCycleCounter() -> UInt64 { cycleCounter }
+  mutating func writeCycleCounter(_ value: UInt64) {
+    if !dropsWrites { cycleCounter = value }
+  }
+  mutating func readCycleCounterFilter() -> UInt64 { cycleCounterFilter }
+  mutating func writeCycleCounterFilter(_ value: UInt64) {
+    if !dropsWrites { cycleCounterFilter = value }
+  }
+
+  private func counts(filter: UInt64, mode: ArmPerformanceCounterScope) -> Bool {
+    switch mode {
+    case .user:
+      return filter & ArmPMU.excludeEL0 == 0
+    case .kernel:
+      return filter & ArmPMU.includeEL2 != 0
+    case .system:
+      return (filter & ArmPMU.includeEL2 != 0) || (filter & ArmPMU.excludeEL0 == 0)
+    }
+  }
+
+  /// Run processor cycles for the architected cycle counter alone. General
+  /// event counters are instruction-event state in this model and are not
+  /// advanced here.
+  mutating func executeCycles(_ cycles: UInt64, mode: ArmPerformanceCounterScope) {
+    guard control & ArmPMU.controlEnable != 0,
+      counterEnable & ArmPMU.cycleCounterBit != 0,
+      counts(filter: cycleCounterFilter, mode: mode)
+    else { return }
+    let old = cycleCounter
+    let new = old &+ cycles
+    cycleCounter = new
+    if new < old { overflowStatus |= ArmPMU.cycleCounterBit }
+  }
 
   mutating func execute(_ instructions: UInt64, mode: ArmPerformanceCounterScope) {
     guard control & ArmPMU.controlEnable != 0 else { return }
@@ -96,7 +131,11 @@ private struct CounterMachine: ArmPerformanceCounterMachine {
 
 private struct SampleMemory: ArmCallChainMemory {
   var words: [UInt64: UInt64]
-  mutating func readWord(at address: UInt64) -> UInt64? { words[address] }
+  var reads = 0
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    reads += 1
+    return words[address]
+  }
 }
 
 private func evidence(_ machine: inout CounterMachine) -> ArmPerformanceCounterMachineEvidence {
@@ -131,6 +170,50 @@ private func retiredInstructions(
 
   #expect(ArmPerformanceCounterAllocator(evidence: evidence, reservedCounters: 0xf) == nil)
   #expect(ArmPerformanceCounterAllocator(evidence: evidence, reservedCounters: 0x10) == nil)
+}
+
+private struct OverflowSampleSink: ArmPerformanceCounterOverflowSampleSink {
+  var capacity: Int
+  private(set) var samples: [ArmPerformanceSampleEvidence] = []
+
+  mutating func consumeOverflowSample(_ sample: ArmPerformanceSampleEvidence) -> Bool {
+    guard samples.count < capacity else { return false }
+    samples.append(sample)
+    return true
+  }
+}
+
+@Test func machineWideCounterEvidenceUsesOnlyCountersAndEventsPresentOnEveryCPU() throws {
+  var firstMachine = CounterMachine(counterCount: 6)
+  let first = evidence(&firstMachine)
+  var secondMachine = CounterMachine(counterCount: 4)
+  secondMachine.support0 = 1 << 0x08
+  secondMachine.support1 = 0
+  let second = evidence(&secondMachine)
+
+  var processorSet = ArmPerformanceCounterProcessorSet()
+  #expect(processorSet.machineWide == nil)
+  processorSet.insert(first)
+  processorSet.insert(second)
+  #expect(processorSet.cpuCount == 2)
+  #expect(!processorSet.evidenceOverflowed)
+  let machineWide = try #require(processorSet.machineWide)
+  #expect(machineWide.counterCount == 4)
+  #expect(machineWide.supports(try retiredInstructions(.user)))
+  #expect(!machineWide.supports(try #require(ArmPerformanceCounterEvent(
+    rawEvent: 0x11, scope: .user))))
+  #expect(!machineWide.supports(try #require(ArmPerformanceCounterEvent(
+    rawEvent: 32, scope: .user))))
+  #expect(ArmPerformanceCounterSession(
+    counterIndex: 3,
+    event: try retiredInstructions(.user),
+    mode: .counting,
+    evidence: machineWide) != nil)
+  #expect(ArmPerformanceCounterSession(
+    counterIndex: 4,
+    event: try retiredInstructions(.user),
+    mode: .counting,
+    evidence: machineWide) == nil)
 }
 
 @Test func architecturalAndImplementationDefinedEventsHaveDistinctEvidenceRules() throws {
@@ -258,6 +341,96 @@ private func retiredInstructions(
   #expect(foreign.sample == nil)
 }
 
+
+@Test func anOwnedSamplingOverflowCapturesGuardedControlCorroborationWithItsFrameChain() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  var session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  let armed = session.arm(&machine)
+  #expect(armed)
+  machine.execute(110, mode: .kernel)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let base = try #require(bytes.baseAddress)
+  base.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  base.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  base.storeBytes(of: UInt64(0x4800), toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = SampleMemory(words: [
+    0x1800: 0,
+    0x1808: 0xaaaa_0000,
+  ])
+  let guardedWindow = try #require(ArmGuardedControlStackWindow(baseAddress: 0x4800, length: 0x10))
+  let guardedWalker = try #require(ArmGuardedControlCallChainWalker(window: guardedWindow, depth: 8))
+  var guardedMemory = SampleMemory(words: [
+    0x4800: 0xbbbb_0000,
+    0x4808: 0xdddd_0000,
+  ])
+
+  let result = session.serviceOverflowSampleWithGuardedControl(
+    &machine, frame: frame, walker: walker, memory: &memory,
+    guardedWalker: guardedWalker, guardedMemory: &guardedMemory)
+  #expect(result.claim == .restarted)
+  let sample = try #require(result.sample)
+  #expect(sample.callChain.count == 2)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
+  let guarded = try #require(sample.guardedControlCallChain)
+  #expect(guarded.termination == .complete)
+  #expect(guarded.count == 2)
+  #expect(guarded[0] == 0xbbbb_0000)
+  #expect(guarded[1] == 0xdddd_0000)
+}
+
+@Test func aForeignOverflowDoesNotSpendInterruptTimeWalkingOrdinaryOrGuardedMemory() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  var session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  let armed = session.arm(&machine)
+  #expect(armed)
+  machine.execute(110, mode: .kernel)
+  // Another owner rewrote the counter after the overflow was posted. The
+  // interrupt handler must classify it as foreign before touching either
+  // memory authority: walking one would cost interrupt time and the other
+  // could expose guarded-control evidence across ownership boundaries.
+  machine.eventTypes[1] ^= ArmPMU.includeEL2
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = SampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  let guardedWindow = try #require(ArmGuardedControlStackWindow(baseAddress: 0x4800, length: 0x10))
+  let guardedWalker = try #require(ArmGuardedControlCallChainWalker(window: guardedWindow, depth: 8))
+  var guardedMemory = SampleMemory(words: [0x4800: 0xbbbb_0000])
+
+  let result = session.serviceOverflowSampleWithGuardedControl(
+    &machine, frame: frame, walker: walker, memory: &memory,
+    guardedWalker: guardedWalker, guardedMemory: &guardedMemory)
+  #expect(result.claim == .foreign)
+  #expect(result.sample == nil)
+  #expect(memory.reads == 0)
+  #expect(guardedMemory.reads == 0)
+}
+
 @Test func brokenOwnershipEvidenceStopsReadsWithoutErasingPriorEvidence() throws {
   var machine = CounterMachine()
   let evidence = evidence(&machine)
@@ -312,13 +485,222 @@ private func retiredInstructions(
     counterIndex: 0, event: unsupported, mode: .counting, evidence: evidence) == nil)
 }
 
+@Test func overflowRouterAdmitsOnlySamplingCountersAndNeverRemovesARunningOwner() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let counting = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: try retiredInstructions(.kernel), mode: .counting,
+    evidence: evidence))
+  let sampling = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+
+  var router = ArmPerformanceCounterOverflowRouter()
+  let countingInstalled = router.install(counting)
+  let samplingInstalled = router.install(sampling)
+  let duplicateInstalled = router.install(sampling)
+  #expect(!countingInstalled)
+  #expect(samplingInstalled)
+  #expect(!duplicateInstalled)
+  #expect(router.contains(counterIndex: 1))
+  #expect(!router.contains(counterIndex: 2))
+
+  let armed = router.arm(counterIndex: 1, machine: &machine)
+  #expect(armed)
+  #expect(machine.counterEnable & (UInt64(1) << 1) != 0)
+  let runningRemoval = router.removeStopped(counterIndex: 1)
+  #expect(runningRemoval == .running)
+  let stopped = router.stop(counterIndex: 1, machine: &machine)
+  #expect(stopped != nil)
+  guard case .removed(let removed) = router.removeStopped(counterIndex: 1) else {
+    Issue.record("stopped sampling session was not removable")
+    return
+  }
+  #expect(removed.counterIndex == 1)
+  let absentRemoval = router.removeStopped(counterIndex: 1)
+  #expect(absentRemoval == .absent)
+  let absentCycleIndexRemoval = router.removeStopped(counterIndex: 31)
+  #expect(absentCycleIndexRemoval == .absent)
+  #expect(!router.contains(counterIndex: 1))
+}
+
+@Test func overflowRouterAttributesSharedPendingBitsWithoutScanningForeignCounters() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let first = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  let second = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+
+  var router = ArmPerformanceCounterOverflowRouter()
+  let firstInstalled = router.install(first)
+  let secondInstalled = router.install(second)
+  let firstArmed = router.arm(counterIndex: 0, machine: &machine)
+  let secondArmed = router.arm(counterIndex: 1, machine: &machine)
+  #expect(firstInstalled)
+  #expect(secondInstalled)
+  #expect(firstArmed)
+  #expect(secondArmed)
+  machine.execute(130, mode: .kernel)
+  let summary = router.serviceOverflows(&machine)
+  #expect(summary.pendingBits == 0b11)
+  #expect(summary.restartedBits == 0b11)
+  #expect(summary.unownedOverflowBits == 0)
+  #expect(summary.foreignSessionBits == 0)
+  #expect(summary.restartFailedBits == 0)
+  #expect(machine.overflowStatus == 0)
+
+  machine.overflowStatus = UInt64(1) << 2
+  let unowned = router.serviceOverflows(&machine)
+  #expect(unowned.pendingBits == UInt64(1) << 2)
+  #expect(unowned.unownedOverflowBits == UInt64(1) << 2)
+  #expect(unowned.restartedBits == 0)
+
+  machine.overflowStatus = 0
+  machine.interruptEnable &= ~first.counterBit
+  machine.execute(130, mode: .kernel)
+  let mixed = router.serviceOverflows(&machine)
+  #expect(mixed.foreignSessionBits == first.counterBit)
+  #expect(mixed.restartedBits == second.counterBit)
+  #expect(machine.overflowStatus == first.counterBit)
+
+  machine.interruptEnable |= second.counterBit
+  machine.overflowStatus = second.counterBit
+  machine.dropsWrites = true
+  let failed = router.serviceOverflows(&machine)
+  #expect(failed.restartFailedBits == second.counterBit)
+  #expect(failed.restartedBits == 0)
+}
+
+@Test func overflowRouterPublishesSamplesAndLossEvidenceWithoutInterruptStackStorage() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let installed = router.install(session)
+  let armed = router.arm(counterIndex: 1, machine: &machine)
+  #expect(installed)
+  #expect(armed)
+  machine.execute(110, mode: .kernel)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let base = try #require(bytes.baseAddress)
+  base.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  base.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = SampleMemory(words: [
+    0x1800: 0,
+    0x1808: 0xaaaa_0000,
+  ])
+  var sink = OverflowSampleSink(capacity: 1)
+
+  let summary = router.serviceOverflowSamples(
+    &machine, frame: frame, walker: walker, memory: &memory, sink: &sink)
+  #expect(summary.restartedBits == session.counterBit)
+  #expect(summary.acceptedSampleBits == session.counterBit)
+  #expect(summary.lostSampleBits == 0)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.counterIndex == 1)
+  #expect(sample.callChain[0] == 0xcccc_0000)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
+
+  machine.execute(110, mode: .kernel)
+  let loss = router.serviceOverflowSamples(
+    &machine, frame: frame, walker: walker, memory: &memory, sink: &sink)
+  #expect(loss.restartedBits == session.counterBit)
+  #expect(loss.acceptedSampleBits == 0)
+  #expect(loss.lostSampleBits == session.counterBit)
+  #expect(sink.samples.count == 1)
+}
+
+@Test func overflowRouterCarriesGuardedControlCorroborationBesideFrameEvidence() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let installed = router.install(session)
+  let armed = router.arm(counterIndex: 1, machine: &machine)
+  #expect(installed)
+  #expect(armed)
+  machine.execute(110, mode: .kernel)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let base = try #require(bytes.baseAddress)
+  base.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  base.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  base.storeBytes(of: UInt64(0x4800), toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = SampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  let guardedWindow = try #require(ArmGuardedControlStackWindow(baseAddress: 0x4800, length: 0x10))
+  let guardedWalker = try #require(ArmGuardedControlCallChainWalker(window: guardedWindow, depth: 8))
+  var guardedMemory = SampleMemory(words: [0x4800: 0xbbbb_0000, 0x4808: 0xdddd_0000])
+  var sink = OverflowSampleSink(capacity: 1)
+
+  let summary = router.serviceOverflowSamplesWithGuardedControl(
+    &machine, frame: frame, walker: walker, memory: &memory,
+    guardedWalker: guardedWalker, guardedMemory: &guardedMemory, sink: &sink)
+  #expect(summary.restartedBits == session.counterBit)
+  #expect(summary.acceptedSampleBits == session.counterBit)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
+  let guarded = try #require(sample.guardedControlCallChain)
+  #expect(guarded[0] == 0xbbbb_0000)
+  #expect(guarded[1] == 0xdddd_0000)
+}
+
+@Test func overflowRouterRegistrationStaysFixedCostAtScale() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  let clock = ContinuousClock()
+  var checksum: UInt64 = 0
+  var router = ArmPerformanceCounterOverflowRouter()
+  let elapsed = clock.measure {
+    for _ in 0..<100_000 {
+      if router.install(session), case .removed(let removed) = router.removeStopped(counterIndex: 1) {
+        checksum &+= UInt64(removed.counterIndex)
+      }
+    }
+  }
+  #expect(checksum != 0)
+  let summary = router.serviceOverflows(&machine)
+  #expect(summary.pendingBits == 0)
+  print("aarch64 PMU overflow router: 100000 install/remove rounds in \(elapsed)")
+}
+
 @Test func counterDiscoveryAllocationAndProgrammingStayConstantCostAtScale() throws {
   let clock = ContinuousClock()
   var checksum: UInt64 = 0
+  var processorSet = ArmPerformanceCounterProcessorSet()
   let elapsed = clock.measure {
     for iteration in 0..<100_000 {
       var machine = CounterMachine(counterCount: UInt8(1 + iteration % 31))
       let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
+      processorSet.insert(evidence)
       if var allocator = ArmPerformanceCounterAllocator(
         evidence: evidence, reservedCounters: UInt64(iteration & 1)),
         let claimed = allocator.claim(),
@@ -331,5 +713,211 @@ private func retiredInstructions(
     }
   }
   #expect(checksum != 0)
+  #expect(processorSet.cpuCount == 100_000)
+  #expect(processorSet.machineWide != nil)
   print("aarch64 performance counters: 100000 discovery/allocation rounds in \(elapsed)")
+}
+
+@Test func architectedCycleCounterIsAdmittedEvenWithoutGeneralCountersAndKeepsExactScope() throws {
+  var machine = CounterMachine(counterCount: 0)
+  let evidence = evidence(&machine)
+  #expect(evidence.hasArchitectedPMU)
+  #expect(evidence.counterCount == 0)
+  var session = try #require(ArmPerformanceCycleCounterSession(
+    scope: .user, mode: .counting, evidence: evidence))
+  let userCycleArmed = session.arm(&machine)
+  #expect(userCycleArmed)
+  #expect(machine.control & ArmPMU.controlLongCycleCounter != 0)
+  #expect(machine.control & ArmPMU.controlLongEventCounters == 0)
+  #expect(machine.interruptEnable & ArmPMU.cycleCounterBit == 0)
+  #expect(machine.counterEnable & ArmPMU.cycleCounterBit != 0)
+
+  machine.executeCycles(100, mode: .kernel)
+  let kernelCycleRead = session.read(&machine)
+  #expect(kernelCycleRead == 0)
+  machine.executeCycles(250, mode: .user)
+  let userCycleRead = session.read(&machine)
+  #expect(userCycleRead == 250)
+  machine.cycleCounterFilter ^= ArmPMU.includeEL2
+  machine.executeCycles(50, mode: .user)
+  let unscopedCycleRead = session.read(&machine)
+  #expect(unscopedCycleRead == nil)
+  #expect(session.total == 250)
+  let stopped = session.stop(&machine)
+  #expect(stopped.verifiedTotal == nil)
+  #expect(machine.counterEnable & ArmPMU.cycleCounterBit == 0)
+  #expect(!session.running)
+}
+
+@Test func architectedCycleCounterSamplingOverflowIsOwnedAndRestartedInSixtyFourBits() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  var session = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 100), evidence: evidence))
+  let samplingCycleArmed = session.arm(&machine)
+  #expect(samplingCycleArmed)
+  let initialLoad = machine.cycleCounter
+  #expect(initialLoad == UInt64.max - 99)
+  #expect(machine.interruptEnable & ArmPMU.cycleCounterBit != 0)
+
+  machine.executeCycles(130, mode: .user)
+  #expect(machine.overflowStatus & ArmPMU.cycleCounterBit == 0)
+  machine.executeCycles(130, mode: .kernel)
+  #expect(machine.overflowStatus & ArmPMU.cycleCounterBit != 0)
+  let cycleOverflowClaim = session.serviceOverflow(&machine)
+  #expect(cycleOverflowClaim == .restarted)
+  #expect(session.overflows == 1)
+  #expect(session.total == 130)
+  #expect(machine.cycleCounter == initialLoad)
+  #expect(machine.overflowStatus & ArmPMU.cycleCounterBit == 0)
+  #expect(machine.counterEnable & ArmPMU.cycleCounterBit != 0)
+
+  machine.executeCycles(40, mode: .kernel)
+  let foreignCycleClaim = session.serviceOverflow(&machine)
+  #expect(foreignCycleClaim == .foreign)
+  let postCycleOverflowRead = session.read(&machine)
+  #expect(postCycleOverflowRead == 170)
+}
+
+@Test func invalidCycleCounterEvidenceAndSamplingShapeAreRefusedBeforeProgramming() throws {
+  var machine = CounterMachine()
+  let presentEvidence = evidence(&machine)
+  #expect(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 0), evidence: presentEvidence) == nil)
+  #expect(ArmPerformanceCycleCounterSession(
+    scope: .kernel,
+    mode: .sampling(period: ArmPerformanceCycleCounterSession.longestPeriod + 1),
+    evidence: presentEvidence) == nil)
+  machine.debugFeature0 = 0
+  machine.support0 = 0
+  machine.support1 = 0
+  let absentEvidence = evidence(&machine)
+  #expect(!absentEvidence.hasArchitectedPMU)
+  #expect(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .counting, evidence: absentEvidence) == nil)
+}
+
+@Test func overflowRouterOwnsCycleCounterLifecycleWithoutIndexingItAsAGeneralCounter() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let counting = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .counting, evidence: evidence))
+  let sampling = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 100), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let countingCycleInstalled = router.installCycleCounter(counting)
+  #expect(!countingCycleInstalled)
+  let samplingCycleInstalled = router.installCycleCounter(sampling)
+  #expect(samplingCycleInstalled)
+  let duplicateCycleInstalled = router.installCycleCounter(sampling)
+  #expect(!duplicateCycleInstalled)
+  #expect(router.contains(counterIndex: 31))
+  #expect(router.registeredCounters & ArmPMU.cycleCounterBit != 0)
+  #expect(router.session(counterIndex: 31) == nil)
+  let indexedCycleArmRefused = !router.arm(counterIndex: 31, machine: &machine)
+  #expect(indexedCycleArmRefused)
+  let indexedCycleRead = router.read(counterIndex: 31, machine: &machine)
+  #expect(indexedCycleRead == nil)
+  let indexedCycleStop = router.stop(counterIndex: 31, machine: &machine)
+  #expect(indexedCycleStop == nil)
+
+  let cycleArmed = router.armCycleCounter(machine: &machine)
+  #expect(cycleArmed)
+  let runningCycleRemoval = router.removeStoppedCycleCounter()
+  #expect(runningCycleRemoval == .running)
+  let stoppedCycle = router.stopCycleCounter(machine: &machine)
+  #expect(stoppedCycle != nil)
+  guard case .removed(let removed) = router.removeStoppedCycleCounter() else {
+    Issue.record("stopped cycle-counter session was not removable")
+    return
+  }
+  #expect(removed.counterIndex == 31)
+  let absentCycleRemoval = router.removeStoppedCycleCounter()
+  #expect(absentCycleRemoval == .absent)
+  #expect(router.registeredCounters & ArmPMU.cycleCounterBit == 0)
+}
+
+@Test func overflowRouterAttributesCycleAndGeneralCounterBitsInOneArchitecturalBitmap() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let general = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0,
+    event: try retiredInstructions(.kernel),
+    mode: .sampling(period: 100),
+    evidence: evidence))
+  let cycle = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 100), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let generalInstalled = router.install(general)
+  #expect(generalInstalled)
+  let cycleInstalled = router.installCycleCounter(cycle)
+  #expect(cycleInstalled)
+  let generalArmed = router.arm(counterIndex: 0, machine: &machine)
+  #expect(generalArmed)
+  let cycleArmed = router.armCycleCounter(machine: &machine)
+  #expect(cycleArmed)
+
+  machine.execute(130, mode: .kernel)
+  machine.executeCycles(130, mode: .kernel)
+  let summary = router.serviceOverflowsWithCycleCounter(&machine)
+  let expected = general.counterBit | ArmPMU.cycleCounterBit
+  #expect(summary.pendingBits == expected)
+  #expect(summary.restartedBits == expected)
+  #expect(summary.unownedOverflowBits == 0)
+  #expect(summary.foreignSessionBits == 0)
+  #expect(summary.restartFailedBits == 0)
+  #expect(machine.overflowStatus == 0)
+
+  machine.overflowStatus = ArmPMU.cycleCounterBit | 2
+  let runningCycleRemoval = router.removeStoppedCycleCounter()
+  #expect(runningCycleRemoval == .running)
+  machine.dropsWrites = true
+  let stopped = router.stopCycleCounter(machine: &machine)
+  #expect(stopped != nil)
+  machine.dropsWrites = false
+  guard case .removed = router.removeStoppedCycleCounter() else {
+    Issue.record("cycle owner could not be removed for the unattributed-bit check")
+    return
+  }
+  let unowned = router.serviceOverflowsWithCycleCounter(&machine)
+  #expect(unowned.unownedOverflowBits & ArmPMU.cycleCounterBit != 0)
+  #expect(machine.overflowStatus & ArmPMU.cycleCounterBit != 0)
+}
+
+@Test func cycleCounterSamplingPublishesFrameEvidenceUnderArchitecturalBit31() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let cycle = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 100), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let cycleInstalled = router.installCycleCounter(cycle)
+  #expect(cycleInstalled)
+  let cycleArmed = router.armCycleCounter(machine: &machine)
+  #expect(cycleArmed)
+  machine.executeCycles(110, mode: .kernel)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let base = try #require(bytes.baseAddress)
+  base.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  base.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = SampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  var sink = OverflowSampleSink(capacity: 1)
+  let summary = router.serviceOverflowSamplesWithCycleCounter(
+    &machine, frame: frame, walker: walker, memory: &memory, sink: &sink)
+  #expect(summary.restartedBits == ArmPMU.cycleCounterBit)
+  #expect(summary.acceptedSampleBits == ArmPMU.cycleCounterBit)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.counterIndex == 31)
+  #expect(sample.event.rawEvent == UInt16(ArmPMU.cpuCyclesEvent))
+  #expect(sample.callChain[0] == 0xcccc_0000)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
 }

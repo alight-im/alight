@@ -32,8 +32,16 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   public static let vmid16 = Self(rawValue: 1 << 18)
   /// FEAT_HAFT hardware update of table-descriptor access flags.
   public static let hardwareTableAccessFlag = Self(rawValue: 1 << 19)
-  /// FEAT_HDBSS hardware dirty-state bitmap support.
+  /// FEAT_HDBSS hardware dirty-state tracking-structure support.
   public static let hardwareDirtyBitmap = Self(rawValue: 1 << 20)
+  /// FEAT_S2PIE stage-two permission indirection.
+  public static let stage2PermissionIndirection = Self(rawValue: 1 << 21)
+  /// FEAT_S2POE stage-two permission overlay.
+  public static let stage2PermissionOverlay = Self(rawValue: 1 << 22)
+  /// FEAT_AMUv1 activity-monitor counters. FEAT_AMUv1p1 supplies the same
+  /// architected group-zero evidence Tarwin uses and is admitted as the same
+  /// capability; the later extension's additional behavior is not required.
+  public static let activityMonitors = Self(rawValue: 1 << 23)
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
@@ -159,16 +167,27 @@ public struct ArmProcessorFeatures {
     if optionalField(15, 0) == 1 { optional.insert(.translationControl2) }
     if optionalField(15, 8) == 1 { optional.insert(.stage1PermissionIndirection) }
     if optionalField(15, 16) == 1 { optional.insert(.stage1PermissionOverlay) }
-    // ID_AA64MMFR1.HAFDBS is not a wholly monotonic scale after the original
-    // AF/DBM encodings: three is FEAT_HAFT and four is FEAT_HDBSS. Every
-    // nonzero encoding has access-flag update, but only encoding two is the
-    // descriptor dirty-bit-state mechanism the architecture names for VTCR.HD
-    // and TCR.HD. Newer bitmap/table mechanisms must not masquerade as it.
+    // ID_AA64MMFR3.S2PIE is bits [15:12] and S2POE bits [23:20]. Encoding
+    // one is implementation; other encodings are reserved evidence, never a
+    // reason to assume the mechanism exists.
+    if optionalField(15, 12) == 1 { optional.insert(.stage2PermissionIndirection) }
+    if optionalField(15, 20) == 1 { optional.insert(.stage2PermissionOverlay) }
+    // ID_AA64PFR0.AMU is bits [47:44]: encoding one is FEAT_AMUv1 and
+    // encoding two is FEAT_AMUv1p1, which preserves the architected
+    // group-zero counters. Other encodings are reserved evidence, never a
+    // reason to assume any counter exists.
+    if (1...2).contains(field(1, 44)) { optional.insert(.activityMonitors) }
+    // ID_AA64MMFR1.HAFDBS is a threshold scale: nonzero supplies hardware
+    // access-flag update, two and above supply dirty-bit update, three and
+    // above supply table access-flag update, and four and above supply the
+    // HDBSS tracking structure. The later mechanisms architecturally imply
+    // the earlier update machinery, so treating them as mutually exclusive
+    // would incorrectly withhold VTCR.HD or VTCR.HAFT capability.
     let hardwareUpdate = field(7, 0)
     if hardwareUpdate != 0 { optional.insert(.hardwareAccessFlag) }
-    if hardwareUpdate == 2 { optional.insert(.hardwareDirtyState) }
-    if hardwareUpdate == 3 { optional.insert(.hardwareTableAccessFlag) }
-    if hardwareUpdate == 4 { optional.insert(.hardwareDirtyBitmap) }
+    if hardwareUpdate >= 2 { optional.insert(.hardwareDirtyState) }
+    if hardwareUpdate >= 3 { optional.insert(.hardwareTableAccessFlag) }
+    if hardwareUpdate >= 4 { optional.insert(.hardwareDirtyBitmap) }
     // VMIDBits has exactly the same recognized shape as ASIDBits: zero for
     // eight bits and two for sixteen. Other values are reserved, never a
     // reason to assume the narrower architecture.

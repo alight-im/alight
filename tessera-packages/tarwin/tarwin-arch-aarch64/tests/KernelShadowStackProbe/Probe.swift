@@ -15,7 +15,10 @@
 // real EL0 thread runs with user GCS enabled: a checked call is live when a
 // syscall traps, the vector captures and restores GCSPR_EL0 exactly, the
 // checked return completes, and a second syscall proves the user control
-// stack popped back to its initial end marker.
+// stack popped back to its initial end marker. At the kernel and user traps
+// the production guarded-control-chain walker is additionally compared with
+// independent hardware return-order evidence: the interrupted kernel call's
+// captured x30 target and the user return's known position in its mapping.
 //
 // A nonzero result or the argument of `probe_fail` is a failure number,
 // printed by Boot.S as two letters ('a' is 0): the high and low four bits.
@@ -36,6 +39,7 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_boot_stack_top_address") func bootStackTop() -> UInt64
 @_extern(c, "probe_high_entry_address") func highEntry() -> UInt64
 @_extern(c, "probe_guarded_entry_address") func guardedEntry() -> UInt64
+@_extern(c, "probe_guarded_return_address") func guardedReturnAddress() -> UInt64
 @_extern(c, "probe_second_entry_address") func secondEntry() -> UInt64
 @_extern(c, "probe_second_stack_top") func secondStackTop() -> UInt64
 @_extern(c, "probe_exception_stack_top") func exceptionStackTop() -> UInt64
@@ -54,10 +58,14 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_try_write") func tryWrite(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_try_forged_return") func tryForgedReturn() -> UInt64
 @_extern(c, "probe_last_syndrome") func lastSyndrome() -> UInt64
+@_extern(c, "probe_kernel_trap_link_value") func kernelTrapLinkValue() -> UInt64
 @_extern(c, "probe_user_text_start_address") func userTextStart() -> UInt64
 @_extern(c, "probe_user_main_address") func userMain() -> UInt64
+@_extern(c, "probe_user_return_address") func userReturnAddress() -> UInt64
 @_extern(c, "probe_roots_address") func probeRootsAddress() -> UInt64
 @_extern(c, "probe_user_frame_address") func userFrameAddress() -> UInt64
+@_extern(c, "probe_user_load_access_address") func userLoadAccessAddress() -> UInt64
+@_extern(c, "probe_user_load_fixup_address") func userLoadFixupAddress() -> UInt64
 
 struct ProbeRoots: ~Copyable {
   let host: ArmFinishedKernelRoot
@@ -357,6 +365,83 @@ func within(_ pointer: UInt64, _ range: Range<UInt64>) -> Bool {
   pointer > range.lowerBound && pointer <= range.upperBound && pointer & 7 == 0
 }
 
+/// Non-faulting reads of live kernel guarded-control memory for the
+/// architectural walker. `try_read` is the probe's safe memory primitive: a
+/// translation or permission failure is nil evidence, never a guessed word.
+struct ProbeKernelGuardedMemory: ArmCallChainMemory {
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    read(address)
+  }
+}
+
+/// Non-faulting reads of the current user thread's guarded-control memory
+/// through user permissions. Kernel shadow memory is privileged and can use
+/// `try_read`; user shadow memory is deliberately not privileged-readable, so
+/// the same architectural walker must receive an unprivileged user-load
+/// authority just as a composition's safe-copy reader would. Dispatch below
+/// recognizes only this primitive's exact architectural access/fixup pair.
+struct ProbeUserGuardedMemory: ArmCallChainMemory {
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    var value: UInt64 = 0
+    // Invariant: `value` is a live local for the whole access, which stores
+    // at most one word through the pointer.
+    let completed = withUnsafeMutablePointer(to: &value) {
+      unsafe armLoadUserWordUnprivileged(address: address, into: $0)
+    }
+    return completed ? value : nil
+  }
+}
+
+/// Prove that the walker sees the interrupted boot thread's live kernel GCS
+/// in the same order hardware returns consume it. The first answer is the x30
+/// value `probe_kernel_trap` captured immediately before its SVC; that is not
+/// memory the walker already read. The second is the assembly return point of
+/// the call that entered `probe_guarded`. Anything else means the walker's
+/// architectural pop order has diverged from hardware, even if both happen to
+/// contain nonzero entries.
+func validatesKernelGuardedPopOrder(_ frameAddress: UInt64) -> Bool {
+  guard let frameBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(frameAddress)),
+    let window = ArmGuardedControlStackWindow(
+      baseAddress: bootShadow.lowerBound, length: bootShadow.upperBound - bootShadow.lowerBound),
+    let walker = ArmGuardedControlCallChainWalker(window: window, depth: 8)
+  else { return false }
+  let bytes = unsafe UnsafeMutableRawBufferPointer(
+    start: frameBase, count: ArmTrapLayout.allocationSize)
+  guard case .some(let frame) = unsafe ArmTrapFrame(bytes: bytes) else { return false }
+  var memory = ProbeKernelGuardedMemory()
+  let chain = frame.captureGuardedControlCallChain(walker: walker, memory: &memory)
+  let trapReturn = kernelTrapLinkValue()
+  return chain.termination == .complete && chain.count == 2
+    && chain[0] == trapReturn && trapReturn != 0
+    && chain[1] == guardedReturnAddress()
+    && chain[2] == nil
+}
+
+/// Prove the same architectural order on the live user GCS. The expected
+/// first answer is the user-virtual address of the instruction after the
+/// checked user call, derived from the user mapping rather than from the
+/// shadow memory being tested. After that return has completed the initial
+/// zero end marker is all that remains, so the second syscall must capture a
+/// complete empty chain.
+func validatesUserGuardedPopOrder(_ frameAddress: UInt64, firstTrap: Bool) -> Bool {
+  guard let frameBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(frameAddress)),
+    let window = ArmGuardedControlStackWindow(
+      baseAddress: userShadow.lowerBound, length: userShadow.upperBound - userShadow.lowerBound),
+    let walker = ArmGuardedControlCallChainWalker(window: window, depth: 8)
+  else { return false }
+  let bytes = unsafe UnsafeMutableRawBufferPointer(
+    start: frameBase, count: ArmTrapLayout.allocationSize)
+  guard case .some(let frame) = unsafe ArmTrapFrame(bytes: bytes) else { return false }
+  var memory = ProbeUserGuardedMemory()
+  let chain = frame.captureGuardedControlCallChain(walker: walker, memory: &memory)
+  guard chain.termination == .complete else { return false }
+  if firstTrap {
+    let expected = userCodePage + userReturnAddress() - userTextStart()
+    return chain.count == 1 && chain[0] == expected && chain[1] == nil
+  }
+  return chain.count == 0 && chain[0] == nil
+}
+
 @_cdecl("probe_high")
 public func probeHigh(_ argument: UInt64) -> UInt64 {
   // The walker's view of a shadow-stack page: an ordinary load reads it, an
@@ -503,6 +588,15 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
     sp >= exceptionStackTop() - 32768, pointerOneCallDown() == pointer - 8
   else { fail(0x50) }
   let syndrome = ArmExceptionSyndrome(rawValue: load(frame, ArmTrapLayout.esr))
+  if syndrome.exceptionClass == .dataAbortCurrent {
+    // The user-shadow walker reads through the production LDTR primitive.
+    // Its exact access/fixup pair is the non-faulting memory authority: only
+    // that one faulting instruction is redirected, so an unrelated kernel
+    // data abort remains fatal evidence instead of being hidden here.
+    guard load(frame, ArmTrapLayout.elr) == userLoadAccessAddress() else { fail(0x56) }
+    store(frame, ArmTrapLayout.elr, userLoadFixupAddress())
+    return
+  }
   guard syndrome.exceptionClass == .svc64 else { fail(0x51) }
   if slot == UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue) {
     let initialPointer = userShadow.upperBound - 8
@@ -513,13 +607,20 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
     switch syndrome.immediate16 {
     case 0x66:
       // The SVC is inside the user call: the entry is live and exactly one
-      // return-address entry below the initial end marker.
-      guard userTraps == 0, captured == initialPointer - 8 else { fail(0x71) }
+      // return-address entry below the initial end marker. Walk it through the
+      // production walker and compare the first answer with the user-virtual
+      // return target the hardware will actually consume.
+      guard userTraps == 0, captured == initialPointer - 8,
+        validatesUserGuardedPopOrder(frame, firstTrap: true)
+      else { fail(0x71) }
       userTraps = 1
     case 0x67:
       // The first return restored that pointer exactly, the checked user ret
-      // popped it, and this second trap captured the initial end marker.
-      guard userTraps == 1, captured == initialPointer else { fail(0x72) }
+      // popped it, and this second trap captured the initial end marker. The
+      // walker must agree that no live return entries remain.
+      guard userTraps == 1, captured == initialPointer,
+        validatesUserGuardedPopOrder(frame, firstTrap: false)
+      else { fail(0x72) }
       reportPass()
       while true {}
     default:
@@ -531,9 +632,12 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
   switch syndrome.immediate16 {
   case 0x55, 0x56:
     // First level: the frame holds the thread's pointer, and this CPU's
-    // exception shadow stack was empty.
+    // exception shadow stack was empty. On the 0x55 trap the live walker also
+    // proves its pop order against the interrupted call's independently saved
+    // x30 target before hardware resumes and consumes that entry.
     guard within(saved, bootShadow),
-      load(perCPUAddress(), ArmPerCPUExceptionLayout.exceptionNesting) == 1
+      load(perCPUAddress(), ArmPerCPUExceptionLayout.exceptionNesting) == 1,
+      syndrome.immediate16 != 0x55 || validatesKernelGuardedPopOrder(frame)
     else { fail(0x52) }
     interruptedPointer = saved
     outerExceptionPointer = pointer
