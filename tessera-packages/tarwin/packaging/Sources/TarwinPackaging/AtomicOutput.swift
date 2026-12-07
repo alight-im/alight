@@ -161,8 +161,12 @@ func synchronizeAtomicTree(
   for object in objects {
     var isDirectory = ObjCBool(false)
     guard FileManager.default.fileExists(atPath: object.path, isDirectory: &isDirectory),
-      let values = try? object.resourceValues(forKeys: [.isRegularFileKey])
+      let values = try? object.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
     else { return false }
+    // A link inside an output tree is foreign damage, never synchronizable
+    // content: its target's kind must not classify the tree object whether or
+    // not the host's resource values resolve links.
+    guard values.isSymbolicLink != true else { return false }
     let directory = isDirectory.boolValue
     guard directory || values.isRegularFile == true else { return false }
     guard synchronize(object, directory) else { return false }

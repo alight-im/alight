@@ -1,6 +1,17 @@
 import KCore
 import Testing
 
+@inline(never)
+private func allocateContextIDSpaceStorage(capacity: Int) -> (
+  bits: UnsafeMutableBufferPointer<UInt64>, summary: UnsafeMutableBufferPointer<UInt64>
+) {
+  let bits = UnsafeMutableBufferPointer<UInt64>.allocate(
+    capacity: ContextIDSpace.bitWordCount(forCapacity: capacity))
+  let summary = UnsafeMutableBufferPointer<UInt64>.allocate(
+    capacity: ContextIDSpace.summaryWordCount(forCapacity: capacity))
+  return (bits, summary)
+}
+
 @Test func checkedArithmeticNeverWrapsIntoPermission() {
   #expect(checkedSum(UInt64(3), UInt64(4)) == 7)
   #expect(checkedSum(UInt64.max, UInt64(1)) == nil)
@@ -16,9 +27,14 @@ import Testing
 }
 
 @Test func contextIDSpaceAllocatesReleasesAndBoundsExactly() {
-  let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 64)
-  defer { storage.deallocate() }
-  guard var space = ContextIDSpace(bits: storage, capacity: 128) else {
+  let storage = allocateContextIDSpaceStorage(capacity: 128)
+  defer {
+    storage.bits.deallocate()
+    storage.summary.deallocate()
+  }
+  guard var space = ContextIDSpace(
+    bits: storage.bits, summary: storage.summary, capacity: 128)
+  else {
     Issue.record("init")
     return
   }
@@ -40,18 +56,41 @@ import Testing
   #expect(c == 0)
   let outOfRange = space.release(200)
   #expect(!outOfRange)
-  let zeroSpace = ContextIDSpace(bits: storage, capacity: 0)
+  #expect(space.validate())
+
+  let rejectedStorage = allocateContextIDSpaceStorage(capacity: 4)
+  defer {
+    rejectedStorage.bits.deallocate()
+    rejectedStorage.summary.deallocate()
+  }
+  let zeroSpace = ContextIDSpace(
+    bits: rejectedStorage.bits, summary: rejectedStorage.summary, capacity: 0)
   if case .some = zeroSpace { Issue.record("zero capacity accepted") }
+
+  let smallStorage = allocateContextIDSpaceStorage(capacity: 4)
+  defer {
+    smallStorage.bits.deallocate()
+    smallStorage.summary.deallocate()
+  }
   var ids: [UInt16] = []
-  guard var small = ContextIDSpace(bits: storage, capacity: 4) else { return }
+  guard var small = ContextIDSpace(
+    bits: smallStorage.bits, summary: smallStorage.summary, capacity: 4)
+  else { return }
   while let id = small.allocate() { ids.append(id) }
   #expect(ids == [0, 1, 2, 3])
+  #expect(small.activeCount == 4)
+  #expect(small.validate())
 
   // A 16-bit aarch64/rv64 ASID space has 65,536 identities, one more than
   // UInt16.max; the space capacity therefore cannot itself be a UInt16.
-  let wideStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1024)
-  defer { wideStorage.deallocate() }
-  guard var wide = ContextIDSpace(bits: wideStorage, capacity: 65536) else {
+  let wideStorage = allocateContextIDSpaceStorage(capacity: 65536)
+  defer {
+    wideStorage.bits.deallocate()
+    wideStorage.summary.deallocate()
+  }
+  guard var wide = ContextIDSpace(
+    bits: wideStorage.bits, summary: wideStorage.summary, capacity: 65536)
+  else {
     Issue.record("16-bit identity space rejected")
     return
   }
@@ -64,4 +103,60 @@ import Testing
   #expect(seen == 65536)
   #expect(last == UInt16.max)
   #expect(wide.activeCount == 65536)
+  #expect(wide.validate())
+}
+
+@Test func contextIDSpaceRefusesForeignLeafGeometry() {
+  let storage = allocateContextIDSpaceStorage(capacity: 128)
+  defer {
+    storage.bits.deallocate()
+    storage.summary.deallocate()
+  }
+  let wider = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: storage.bits.count + 1)
+  defer { wider.deallocate() }
+  let wideBits = ContextIDSpace(bits: wider, summary: storage.summary, capacity: 128)
+  if case .some = wideBits { Issue.record("oversized leaf storage accepted") }
+
+  let wideLeaf = UnsafeMutableBufferPointer<UInt64>.allocate(
+    capacity: ContextIDSpace.bitWordCount(forCapacity: 65536))
+  defer { wideLeaf.deallocate() }
+  let shortSummary = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+  defer { shortSummary.deallocate() }
+  let narrow = ContextIDSpace(bits: wideLeaf, summary: shortSummary, capacity: 65536)
+  if case .some = narrow { Issue.record("undersized summary storage accepted") }
+}
+
+@Test func contextIDSpacePreservingFormationAndReservationAreExact() {
+  let capacity = 65
+  let storage = allocateContextIDSpaceStorage(capacity: capacity)
+  defer {
+    storage.bits.deallocate()
+    storage.summary.deallocate()
+  }
+  storage.bits.initialize(repeating: 0)
+  // Bit zero is authoritative initial ownership. Bit 100 is padding in the
+  // second leaf for capacity 65 and must not become population even when it
+  // was seeded before formation.
+  storage.bits[0] = 1
+  storage.bits[1] = UInt64(1) << UInt64(100 - 64)
+  guard var space = ContextIDSpace(
+    preservingBits: storage.bits, summary: storage.summary, capacity: capacity)
+  else {
+    Issue.record("preserving formation refused")
+    return
+  }
+  #expect(space.activeCount == 1)
+  #expect(space.contains(0))
+  #expect(space.validate())
+
+  let first = space.allocate()
+  #expect(first == 1)
+  let reserved = space.reserve(3)
+  let repeated = space.reserve(3)
+  let outOfRange = space.reserve(65)
+  #expect(reserved)
+  #expect(!repeated)
+  #expect(!outOfRange)
+  #expect(space.activeCount == 3)
+  #expect(space.validate())
 }

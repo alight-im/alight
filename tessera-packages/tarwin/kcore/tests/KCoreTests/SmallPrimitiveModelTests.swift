@@ -20,10 +20,15 @@ private struct SplitMix {
   // exactly when every identity is live. Capacities cross the word boundary
   // in both directions so spare-bit handling is exercised.
   for capacity in [1, 63, 64, 65, 129, 1024] {
-    let words = (capacity + 63) / 64
+    let words = ContextIDSpace.bitWordCount(forCapacity: capacity)
     let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: words)
-    defer { storage.deallocate() }
-    guard var space = ContextIDSpace(bits: storage, capacity: capacity) else {
+    let summary = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: ContextIDSpace.summaryWordCount(forCapacity: capacity))
+    defer {
+      storage.deallocate()
+      summary.deallocate()
+    }
+    guard var space = ContextIDSpace(bits: storage, summary: summary, capacity: capacity) else {
       Issue.record("capacity \(capacity) refused")
       continue
     }
@@ -63,6 +68,7 @@ private struct SplitMix {
     }
     let liveCount = live.count
     #expect(space.activeCount == liveCount)
+    #expect(space.validate())
   }
 }
 
@@ -124,8 +130,13 @@ private struct SplitMix {
   // word. Those bits are not identities: the space must exhaust exactly at
   // capacity and must never hand out or contain an identity above it.
   let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
-  defer { storage.deallocate() }
-  guard var space = ContextIDSpace(bits: storage, capacity: 65) else {
+  let summary = UnsafeMutableBufferPointer<UInt64>.allocate(
+    capacity: ContextIDSpace.summaryWordCount(forCapacity: 65))
+  defer {
+    storage.deallocate()
+    summary.deallocate()
+  }
+  guard var space = ContextIDSpace(bits: storage, summary: summary, capacity: 65) else {
     Issue.record("init")
     return
   }
@@ -143,4 +154,5 @@ private struct SplitMix {
   #expect(refilled == 64)
   let exhaustedAgain = space.allocate()
   #expect(exhaustedAgain == nil)
+  #expect(space.validate())
 }

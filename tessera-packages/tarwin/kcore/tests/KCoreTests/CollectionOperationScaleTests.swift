@@ -503,3 +503,60 @@ private struct ScaleHeapRecord: IntrusiveHeapNode {
   print("SPSC batch operations: \(small) ns/element at 64 slots, \(large) ns/element at 4096 slots")
   #expect(large < small * 12 + 100)
 }
+
+/// Context identity allocation must follow the fixed summary-tree height, not
+/// scan the identity width. Both spaces are filled and their highest identity
+/// is then repeatedly released, allocated, counted and released again: a flat
+/// bitmap scan would cross every full leaf before reaching that hole, while
+/// the summary tree descends directly to it. Population must stay exact in the
+/// same constant-width evidence because `activeCount` reads the population
+/// tree root rather than recounting live bits.
+@Test func contextIDSpaceOperationCostDoesNotFollowIdentityWidth() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let bits = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: ContextIDSpace.bitWordCount(forCapacity: capacity))
+    let summary = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: ContextIDSpace.summaryWordCount(forCapacity: capacity))
+    defer {
+      bits.deallocate()
+      summary.deallocate()
+    }
+    guard var space = ContextIDSpace(bits: bits, summary: summary, capacity: capacity) else {
+      Issue.record("scale context identity space refused")
+      return .infinity
+    }
+    while space.allocate() != nil {}
+    let highest = UInt16(capacity - 1)
+    guard space.release(highest) else {
+      Issue.record("scale context identity setup release failed")
+      return .infinity
+    }
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          guard let id = space.allocate(), id == highest else {
+            Issue.record("scale context identity allocation failed")
+            return
+          }
+          let active = space.activeCount
+          guard space.release(id) else {
+            Issue.record("scale context identity release failed")
+            return
+          }
+          sink ^= active ^ Int(id)
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 3))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 256, rounds: 20_000)
+  let large = cost(capacity: 65_536, rounds: 2_000)
+  print("context identity operations: \(small) ns at 256 identities, \(large) ns at 65536 identities")
+  #expect(large < small * 8 + 150)
+}
